@@ -247,7 +247,8 @@ fn create_model(cmd: &str, options: &[OsString]) -> Result<(), String> {
             "invalid model name `{raw}`: use ASCII letters, digits, and underscores (starting with a letter or `_`)"
         ));
     }
-    let in_go_module = go_mode || (dir.join("go.mod").is_file() && !dir.join("Cargo.toml").is_file());
+    let in_go_module =
+        go_mode || (dir.join("go.mod").is_file() && !dir.join("Cargo.toml").is_file());
     let file = if !in_go_module && (dir.join("Cargo.toml").is_file() || dir.join("src").is_dir()) {
         let src = dir.join("src");
         fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;

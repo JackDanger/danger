@@ -108,14 +108,23 @@ fn probe_attr_name(word: &str) -> Option<&'static str> {
     }
 }
 
-fn rewrite_attr_body(tokens: &Tokens, from: usize, to: usize, edits: &mut Vec<(usize, usize, String)>) {
+fn rewrite_attr_body(
+    tokens: &Tokens,
+    from: usize,
+    to: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
     if from >= to || tokens.kind(from) != Some(Kind::Ident) {
         return;
     }
     let word = tokens.spelling(from);
     if let Some(probe) = probe_attr_name(word) {
         if from + 1 == to || tokens.kind(from + 1) == Some(Kind::Open(b'(')) {
-            edits.push((tokens.list[from].start, tokens.list[from].end, format!("::__danger_pm::{probe}")));
+            edits.push((
+                tokens.list[from].start,
+                tokens.list[from].end,
+                format!("::__danger_pm::{probe}"),
+            ));
             return;
         }
     }
@@ -148,7 +157,12 @@ fn rewrite_attr_body(tokens: &Tokens, from: usize, to: usize, edits: &mut Vec<(u
     }
 }
 
-fn scan_proc_macro_rules(tokens: &Tokens, open: usize, close: usize, edits: &mut Vec<(usize, usize, String)>) {
+fn scan_proc_macro_rules(
+    tokens: &Tokens,
+    open: usize,
+    close: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
     let mut at = open + 1;
     while at < close {
         let Some(Kind::Open(_)) = tokens.kind(at) else {
@@ -211,22 +225,36 @@ fn scan_proc_macro_attrs(
 }
 
 fn instrument_package_sources(dir: &Path, root: &Path, top: bool) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
-        let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if top && matches!(name, "tests" | "benches" | "examples" | "build.rs" | "target") {
+        let path = entry
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if top
+            && matches!(
+                name,
+                "tests" | "benches" | "examples" | "build.rs" | "target"
+            )
+        {
             continue;
         }
         if path.is_dir() {
             instrument_package_sources(&path, root, false)?;
         } else if name.ends_with(".rs") {
             let is_root = path == root;
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             if is_root || text.contains("proc_macro") {
-                let rewritten = instrument_proc_macro_attrs(&text, is_root).map_err(|e| format!("{}: {e}", path.display()))?;
+                let rewritten = instrument_proc_macro_attrs(&text, is_root)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 if rewritten != text {
-                    std::fs::write(&path, rewritten).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                    std::fs::write(&path, rewritten)
+                        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
                 }
             }
         }
@@ -248,8 +276,14 @@ pub fn parse_exports_tsv(text: &str) -> Result<Vec<MacroDef>, String> {
             Some("bang") => MacroKind::Bang,
             other => return Err(format!("unexpected proc-macro export kind: {other:?}")),
         };
-        let name = parts.next().ok_or("malformed proc-macro export line")?.to_string();
-        let function = parts.next().ok_or("malformed proc-macro export line")?.to_string();
+        let name = parts
+            .next()
+            .ok_or("malformed proc-macro export line")?
+            .to_string();
+        let function = parts
+            .next()
+            .ok_or("malformed proc-macro export line")?
+            .to_string();
         let helpers: Vec<String> = parts
             .next()
             .unwrap_or("")
@@ -257,7 +291,12 @@ pub fn parse_exports_tsv(text: &str) -> Result<Vec<MacroDef>, String> {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
-        let def = MacroDef { kind, name, function, helpers };
+        let def = MacroDef {
+            kind,
+            name,
+            function,
+            helpers,
+        };
         if !definitions.contains(&def) {
             definitions.push(def);
         }
@@ -285,14 +324,32 @@ impl Expander {
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot start the expander {}: {e}", program.display()))?;
-        let input = child.stdin.take().ok_or("the expander has no standard input")?;
-        let output = BufReader::new(child.stdout.take().ok_or("the expander has no standard output")?);
-        Ok(Expander { child, input, output })
+        let input = child
+            .stdin
+            .take()
+            .ok_or("the expander has no standard input")?;
+        let output = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or("the expander has no standard output")?,
+        );
+        Ok(Expander {
+            child,
+            input,
+            output,
+        })
     }
 
     pub fn set_env(&mut self, key: &str, value: &str) -> Result<(), String> {
         let broken = |e: std::io::Error| format!("the expander stopped: {e}");
-        write!(self.input, "env {} {}\n{key}{value}", key.len(), value.len()).map_err(broken)?;
+        write!(
+            self.input,
+            "env {} {}\n{key}{value}",
+            key.len(),
+            value.len()
+        )
+        .map_err(broken)?;
         self.input.flush().map_err(broken)
     }
 
@@ -300,19 +357,39 @@ impl Expander {
     /// EXPANSION ATTRIBUTE-BYTES ITEM-BYTES`, a newline and the two texts; the answer as `ok
     /// BYTES` or `error BYTES`, a newline and the text. `expansion` numbers the call within its
     /// crate, and makes the names that hygiene gives unique.
-    pub fn expand(&mut self, kind: MacroKind, name: &str, expansion: usize, attribute: &str, item: &str) -> Result<Result<String, String>, String> {
+    pub fn expand(
+        &mut self,
+        kind: MacroKind,
+        name: &str,
+        expansion: usize,
+        attribute: &str,
+        item: &str,
+    ) -> Result<Result<String, String>, String> {
         let broken = |e: std::io::Error| format!("the expander stopped: {e}");
-        write!(self.input, "{} {name} {expansion} {} {}\n{attribute}{item}", kind.word(), attribute.len(), item.len()).map_err(broken)?;
+        write!(
+            self.input,
+            "{} {name} {expansion} {} {}\n{attribute}{item}",
+            kind.word(),
+            attribute.len(),
+            item.len()
+        )
+        .map_err(broken)?;
         self.input.flush().map_err(broken)?;
         let mut header = String::new();
         if self.output.read_line(&mut header).map_err(broken)? == 0 {
             return Err("the expander stopped".to_string());
         }
-        let (status, length) = header.trim_end().split_once(' ').ok_or("the expander answered with no length")?;
-        let length: usize = length.parse().map_err(|_| "the expander answered with no length".to_string())?;
+        let (status, length) = header
+            .trim_end()
+            .split_once(' ')
+            .ok_or("the expander answered with no length")?;
+        let length: usize = length
+            .parse()
+            .map_err(|_| "the expander answered with no length".to_string())?;
         let mut text = vec![0; length];
         self.output.read_exact(&mut text).map_err(broken)?;
-        let text = String::from_utf8(text).map_err(|_| "the expander answered with text that is not UTF-8".to_string())?;
+        let text = String::from_utf8(text)
+            .map_err(|_| "the expander answered with text that is not UTF-8".to_string())?;
         Ok(if status == "ok" { Ok(text) } else { Err(text) })
     }
 }
@@ -342,8 +419,14 @@ pub fn package_env(package: &Package, crate_name: &str, dir: &Path) -> Vec<(Stri
     let minor = numbers.next().unwrap_or("0").to_string();
     let rest = numbers.next().unwrap_or("0");
     let (patch, pre) = match rest.split_once('-') {
-        Some((patch, pre)) => (patch.to_string(), pre.split('+').next().unwrap_or("").to_string()),
-        None => (rest.split('+').next().unwrap_or("0").to_string(), String::new()),
+        Some((patch, pre)) => (
+            patch.to_string(),
+            pre.split('+').next().unwrap_or("").to_string(),
+        ),
+        None => (
+            rest.split('+').next().unwrap_or("0").to_string(),
+            String::new(),
+        ),
     };
     vec![
         ("CARGO_PKG_NAME".to_string(), package.name.clone()),
@@ -353,11 +436,20 @@ pub fn package_env(package: &Package, crate_name: &str, dir: &Path) -> Vec<(Stri
         ("CARGO_PKG_VERSION_PATCH".to_string(), patch),
         ("CARGO_PKG_VERSION_PRE".to_string(), pre),
         ("CARGO_PKG_AUTHORS".to_string(), package.authors.join(":")),
-        ("CARGO_PKG_DESCRIPTION".to_string(), package.description.clone()),
+        (
+            "CARGO_PKG_DESCRIPTION".to_string(),
+            package.description.clone(),
+        ),
         ("CARGO_PKG_HOMEPAGE".to_string(), package.homepage.clone()),
-        ("CARGO_PKG_REPOSITORY".to_string(), package.repository.clone()),
+        (
+            "CARGO_PKG_REPOSITORY".to_string(),
+            package.repository.clone(),
+        ),
         ("CARGO_PKG_LICENSE".to_string(), package.license.clone()),
-        ("CARGO_PKG_RUST_VERSION".to_string(), package.rust_version.clone()),
+        (
+            "CARGO_PKG_RUST_VERSION".to_string(),
+            package.rust_version.clone(),
+        ),
         ("CARGO_CRATE_NAME".to_string(), crate_name.to_string()),
         ("CARGO_MANIFEST_DIR".to_string(), dir.display().to_string()),
     ]
@@ -366,12 +458,20 @@ pub fn package_env(package: &Package, crate_name: &str, dir: &Path) -> Vec<(Stri
 /// Copies a package's folder, leaving out what no build reads.
 pub fn copy_package(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
-    let entries = std::fs::read_dir(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?;
+    let entries =
+        std::fs::read_dir(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", from.display()))?;
         let name = entry.file_name();
-        let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
-        if kind.is_symlink() || matches!(name.to_str(), Some("target" | ".git" | ".env" | "node_modules")) {
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+        if kind.is_symlink()
+            || matches!(
+                name.to_str(),
+                Some("target" | ".git" | ".env" | "node_modules")
+            )
+        {
             continue;
         }
         let path = entry.path();
@@ -379,7 +479,8 @@ pub fn copy_package(from: &Path, to: &Path) -> Result<(), String> {
         if kind.is_dir() && !path.join("CACHEDIR.TAG").is_file() {
             copy_package(&path, &destination)?;
         } else if path.is_file() {
-            std::fs::copy(entry.path(), &destination).map_err(|e| format!("cannot copy {}: {e}", entry.path().display()))?;
+            std::fs::copy(entry.path(), &destination)
+                .map_err(|e| format!("cannot copy {}: {e}", entry.path().display()))?;
         }
     }
     Ok(())
@@ -1324,15 +1425,28 @@ fn pm2_patch_version(version: &str) -> Option<(u32, u32, u32)> {
 impl HostBuild<'_> {
     fn rustc(&self) -> Command {
         let mut command = Command::new(&self.rustc);
-        command.args(["--cap-lints", "allow", "-C", "opt-level=1", "-C", "debuginfo=0", "-L"]);
+        command.args([
+            "--cap-lints",
+            "allow",
+            "-C",
+            "opt-level=1",
+            "-C",
+            "debuginfo=0",
+            "-L",
+        ]);
         command.arg(format!("dependency={}", self.deps.display()));
         command
     }
 
     fn run(mut command: Command, what: &str) -> Result<(), String> {
-        let output = command.output().map_err(|e| format!("cannot run rustc for {what}: {e}"))?;
+        let output = command
+            .output()
+            .map_err(|e| format!("cannot run rustc for {what}: {e}"))?;
         if !output.status.success() {
-            return Err(format!("rustc could not compile {what} for the host:\n{}", String::from_utf8_lossy(&output.stderr)));
+            return Err(format!(
+                "rustc could not compile {what} for the host:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
         }
         Ok(())
     }
@@ -1353,10 +1467,22 @@ impl HostBuild<'_> {
             std::env::consts::DLL_SUFFIX
         ));
         if !probe.exists() {
-            std::fs::write(&source, PROBE).map_err(|e| format!("cannot write {}: {e}", source.display()))?;
+            std::fs::write(&source, PROBE)
+                .map_err(|e| format!("cannot write {}: {e}", source.display()))?;
             let mut command = self.rustc();
-            command.args(["--crate-type", "proc-macro", "--crate-name", "danger_pm_probe", "--edition", "2021"]);
-            command.arg("-C").arg(format!("metadata={hash}")).arg("-C").arg(format!("extra-filename=-{hash}"));
+            command.args([
+                "--crate-type",
+                "proc-macro",
+                "--crate-name",
+                "danger_pm_probe",
+                "--edition",
+                "2021",
+            ]);
+            command
+                .arg("-C")
+                .arg(format!("metadata={hash}"))
+                .arg("-C")
+                .arg(format!("extra-filename=-{hash}"));
             command.arg("--out-dir").arg(&self.deps);
             command.arg(&source);
             Self::run(command, "Danger's proc-macro export probe")?;
@@ -1374,10 +1500,14 @@ impl HostBuild<'_> {
         build_rs: &Path,
         features: &[String],
     ) -> Result<Output, String> {
-        let out_dir = self.deps.join(format!("build-{}-{}-out", package.name, package.version));
+        let out_dir = self
+            .deps
+            .join(format!("build-{}-{}-out", package.name, package.version));
         std::fs::create_dir_all(&out_dir)
             .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
-        let bin = self.deps.join(format!("build-{}-{}", package.name, package.version));
+        let bin = self
+            .deps
+            .join(format!("build-{}-{}", package.name, package.version));
         if !bin.exists() {
             let mut compile = self.rustc();
             compile
@@ -1400,9 +1530,16 @@ impl HostBuild<'_> {
             .env("OPT_LEVEL", "0")
             .env("DEBUG", "true")
             .env("PROFILE", "debug")
-            .envs(package_env(package, &package.name.replace('-', "_"), &package.dir));
+            .envs(package_env(
+                package,
+                &package.name.replace('-', "_"),
+                &package.dir,
+            ));
         for feat in features {
-            let key = format!("CARGO_FEATURE_{}", feat.to_ascii_uppercase().replace('-', "_"));
+            let key = format!(
+                "CARGO_FEATURE_{}",
+                feat.to_ascii_uppercase().replace('-', "_")
+            );
             run.env(key, "1");
         }
         let stdout = run
@@ -1440,7 +1577,10 @@ impl HostBuild<'_> {
             return Ok(path.clone());
         }
         let package = self.graph.package(id)?.clone();
-        let lib = package.lib.clone().ok_or_else(|| format!("{} has no library", package.name))?;
+        let lib = package
+            .lib
+            .clone()
+            .ok_or_else(|| format!("{} has no library", package.name))?;
         let is_proc_macro2 = self.proc_macro2.as_deref() == Some(id);
         let is_macro_crate = macro_crates.contains(id);
         let mut features: Vec<String> = self.graph.node(id).features;
@@ -1456,58 +1596,115 @@ impl HostBuild<'_> {
                 }
             }
         }
-        let cfgs = if is_proc_macro2 { vec!["span_locations".to_string()] } else { output.cfgs.clone() };
+        let cfgs = if is_proc_macro2 {
+            vec!["span_locations".to_string()]
+        } else {
+            output.cfgs.clone()
+        };
         let uses_shim = is_macro_crate || (!is_proc_macro2 && self.shim.is_some());
         let mut externs = Vec::new();
         for dep in self.graph.normal_deps(id) {
             let rlib = if macro_crates.contains(&dep.package) {
                 self.native(&dep.package, macro_crates)?
             } else {
-                self.built.get(&dep.package).cloned().ok_or_else(|| format!("{} is compiled before its dependency {}", package.name, dep.package))?
+                self.built.get(&dep.package).cloned().ok_or_else(|| {
+                    format!(
+                        "{} is compiled before its dependency {}",
+                        package.name, dep.package
+                    )
+                })?
             };
             externs.push((dep.extern_name, rlib));
         }
         if uses_shim {
-            externs.push(("proc_macro".to_string(), self.shim.clone().ok_or("no proc-macro2 is compiled to stand in for proc_macro")?));
+            externs.push((
+                "proc_macro".to_string(),
+                self.shim
+                    .clone()
+                    .ok_or("no proc-macro2 is compiled to stand in for proc_macro")?,
+            ));
         }
-        let probe = if is_macro_crate { Some(self.compile_probe()?) } else { None };
-        let mut key = vec![id.to_string(), lib.edition.clone(), self.rustc_version.clone(), HYGIENE_PATCH.iter().map(|(_, patched)| *patched).collect::<String>()];
+        let probe = if is_macro_crate {
+            Some(self.compile_probe()?)
+        } else {
+            None
+        };
+        let mut key = vec![
+            id.to_string(),
+            lib.edition.clone(),
+            self.rustc_version.clone(),
+            HYGIENE_PATCH
+                .iter()
+                .map(|(_, patched)| *patched)
+                .collect::<String>(),
+        ];
         if let Some(probe_path) = &probe {
             key.push(PROBE.to_string());
             key.push(probe_path.display().to_string());
         }
         key.extend(features.iter().cloned());
         key.extend(cfgs.iter().cloned());
-        key.extend(externs.iter().map(|(name, path)| format!("{name}={}", path.display())));
+        key.extend(
+            externs
+                .iter()
+                .map(|(name, path)| format!("{name}={}", path.display())),
+        );
         let hash = digest(&key.iter().map(String::as_str).collect::<Vec<_>>());
         let rlib = self.deps.join(format!("lib{}-{hash}.rlib", lib.crate_name));
-        let exports_path = self.deps.join(format!("lib{}-{hash}.exports", lib.crate_name));
-        let needs_build = !rlib.exists() || (is_macro_crate && !exports_path.exists()) || Self::is_path_package(id);
+        let exports_path = self
+            .deps
+            .join(format!("lib{}-{hash}.exports", lib.crate_name));
+        let needs_build = !rlib.exists()
+            || (is_macro_crate && !exports_path.exists())
+            || Self::is_path_package(id);
         if needs_build {
             let root = if is_macro_crate {
-                let copy = self.sources.join(format!("{}-{}-{hash}", package.name, package.version));
+                let copy = self
+                    .sources
+                    .join(format!("{}-{}-{hash}", package.name, package.version));
                 if copy.exists() {
                     let _ = std::fs::remove_dir_all(&copy);
                 }
                 copy_package(&package.dir, &copy)?;
-                let relative = lib.root.strip_prefix(&package.dir).map_err(|_| format!("{}'s root is outside its folder", package.name))?;
+                let relative = lib
+                    .root
+                    .strip_prefix(&package.dir)
+                    .map_err(|_| format!("{}'s root is outside its folder", package.name))?;
                 let copy_root = copy.join(relative);
                 instrument_package_sources(&copy, &copy_root, true)?;
                 copy_root
             } else if is_proc_macro2 {
-                let copy = self.sources.join(format!("{}-{}", package.name, package.version));
+                let copy = self
+                    .sources
+                    .join(format!("{}-{}", package.name, package.version));
                 copy_package(&package.dir, &copy)?;
                 let fallback = copy.join("src").join("fallback.rs");
-                let text = std::fs::read_to_string(&fallback).map_err(|e| format!("cannot read {}: {e}", fallback.display()))?;
-                std::fs::write(&fallback, patch_proc_macro2(&text, &package.version)?).map_err(|e| format!("cannot write {}: {e}", fallback.display()))?;
-                let relative = lib.root.strip_prefix(&package.dir).map_err(|_| format!("{}'s root is outside its folder", package.name))?;
+                let text = std::fs::read_to_string(&fallback)
+                    .map_err(|e| format!("cannot read {}: {e}", fallback.display()))?;
+                std::fs::write(&fallback, patch_proc_macro2(&text, &package.version)?)
+                    .map_err(|e| format!("cannot write {}: {e}", fallback.display()))?;
+                let relative = lib
+                    .root
+                    .strip_prefix(&package.dir)
+                    .map_err(|_| format!("{}'s root is outside its folder", package.name))?;
                 copy.join(relative)
             } else {
                 lib.root.clone()
             };
             let mut command = self.rustc();
-            command.args(["--crate-type", "rlib", "--crate-name", &lib.crate_name, "--edition", &lib.edition]);
-            command.arg("-C").arg(format!("metadata={hash}")).arg("-C").arg(format!("extra-filename=-{hash}"));
+            command.args([
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                &lib.crate_name,
+                "--edition",
+                &lib.edition,
+            ]);
+            command
+                .arg("-C")
+                .arg(format!("metadata={hash}"))
+                .arg("-C")
+                .arg(format!("extra-filename=-{hash}"));
             command.arg("--out-dir").arg(&self.deps);
             for feature in &features {
                 command.arg("--cfg").arg(format!("feature=\"{feature}\""));
@@ -1516,12 +1713,23 @@ impl HostBuild<'_> {
                 command.arg("--cfg").arg(cfg);
             }
             for (name, path) in &externs {
-                command.arg("--extern").arg(format!("{name}={}", path.display()));
+                command
+                    .arg("--extern")
+                    .arg(format!("{name}={}", path.display()));
             }
-            let exports_tmp = is_macro_crate.then(|| self.deps.join(format!("lib{}-{hash}.exports.tmp.{}", lib.crate_name, std::process::id())));
+            let exports_tmp = is_macro_crate.then(|| {
+                self.deps.join(format!(
+                    "lib{}-{hash}.exports.tmp.{}",
+                    lib.crate_name,
+                    std::process::id()
+                ))
+            });
             if let (Some(probe_path), Some(tmp)) = (&probe, &exports_tmp) {
-                std::fs::write(tmp, "").map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
-                command.arg("--extern").arg(format!("__danger_pm={}", probe_path.display()));
+                std::fs::write(tmp, "")
+                    .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+                command
+                    .arg("--extern")
+                    .arg(format!("__danger_pm={}", probe_path.display()));
                 command.env("DANGER_PM_EXPORTS", tmp);
             }
             command.envs(package_env(&package, &lib.crate_name, &package.dir));
@@ -1563,10 +1771,9 @@ impl HostBuild<'_> {
     /// Whether a package reaches a procedural macro crate or proc-macro2, so the shim's build of it
     /// differs from rustc's own.
     fn reaches_macros(&self, id: &str, macro_crates: &HashSet<String>) -> bool {
-        self.graph
-            .closure(id)
-            .iter()
-            .any(|(found, _)| macro_crates.contains(found) || self.proc_macro2.as_deref() == Some(found.as_str()))
+        self.graph.closure(id).iter().any(|(found, _)| {
+            macro_crates.contains(found) || self.proc_macro2.as_deref() == Some(found.as_str())
+        })
     }
 
     /// Compiles a package as rustc itself would, against the toolchain's `proc_macro`, and returns
@@ -1580,7 +1787,10 @@ impl HostBuild<'_> {
             return self.library(id, macro_crates);
         }
         let package = self.graph.package(id)?.clone();
-        let lib = package.lib.clone().ok_or_else(|| format!("{} has no library", package.name))?;
+        let lib = package
+            .lib
+            .clone()
+            .ok_or_else(|| format!("{} has no library", package.name))?;
         let features: Vec<String> = self.graph.node(id).features;
         let output = self.scripts.get(id).cloned().unwrap_or_default();
         let mut externs = Vec::new();
@@ -1588,21 +1798,51 @@ impl HostBuild<'_> {
             let path = self.native(&dep.package, macro_crates)?;
             externs.push((dep.extern_name, path));
         }
-        let kind = if lib.is_proc_macro { "proc-macro" } else { "rlib" };
-        let mut key = vec!["native".to_string(), id.to_string(), kind.to_string(), lib.edition.clone(), self.rustc_version.clone()];
+        let kind = if lib.is_proc_macro {
+            "proc-macro"
+        } else {
+            "rlib"
+        };
+        let mut key = vec![
+            "native".to_string(),
+            id.to_string(),
+            kind.to_string(),
+            lib.edition.clone(),
+            self.rustc_version.clone(),
+        ];
         key.extend(features.iter().cloned());
         key.extend(output.cfgs.iter().cloned());
-        key.extend(externs.iter().map(|(name, path)| format!("{name}={}", path.display())));
+        key.extend(
+            externs
+                .iter()
+                .map(|(name, path)| format!("{name}={}", path.display())),
+        );
         let hash = digest(&key.iter().map(String::as_str).collect::<Vec<_>>());
         let path = if lib.is_proc_macro {
-            self.deps.join(format!("{}{}-{hash}{}", std::env::consts::DLL_PREFIX, lib.crate_name, std::env::consts::DLL_SUFFIX))
+            self.deps.join(format!(
+                "{}{}-{hash}{}",
+                std::env::consts::DLL_PREFIX,
+                lib.crate_name,
+                std::env::consts::DLL_SUFFIX
+            ))
         } else {
             self.deps.join(format!("lib{}-{hash}.rlib", lib.crate_name))
         };
         if !path.exists() || Self::is_path_package(id) {
             let mut command = self.rustc();
-            command.args(["--crate-type", kind, "--crate-name", &lib.crate_name, "--edition", &lib.edition]);
-            command.arg("-C").arg(format!("metadata={hash}")).arg("-C").arg(format!("extra-filename=-{hash}"));
+            command.args([
+                "--crate-type",
+                kind,
+                "--crate-name",
+                &lib.crate_name,
+                "--edition",
+                &lib.edition,
+            ]);
+            command
+                .arg("-C")
+                .arg(format!("metadata={hash}"))
+                .arg("-C")
+                .arg(format!("extra-filename=-{hash}"));
             command.arg("--out-dir").arg(&self.deps);
             if lib.is_proc_macro {
                 command.args(["--extern", "proc_macro"]);
@@ -1614,7 +1854,9 @@ impl HostBuild<'_> {
                 command.arg("--cfg").arg(cfg);
             }
             for (name, extern_path) in &externs {
-                command.arg("--extern").arg(format!("{name}={}", extern_path.display()));
+                command
+                    .arg("--extern")
+                    .arg(format!("{name}={}", extern_path.display()));
             }
             command.envs(package_env(&package, &lib.crate_name, &package.dir));
             if let Some(out_dir) = &output.out_dir {
@@ -1629,9 +1871,20 @@ impl HostBuild<'_> {
     }
 
     fn compile_shim(&mut self) -> Result<(), String> {
-        let proc_macro2 = self.proc_macro2.clone().ok_or("no proc-macro2 in the lock to stand in for proc_macro")?;
-        let rlib = self.built.get(&proc_macro2).cloned().ok_or("proc-macro2 is not compiled")?;
-        let version = self.graph.package(&proc_macro2).map(|p| p.version.as_str()).unwrap_or("");
+        let proc_macro2 = self
+            .proc_macro2
+            .clone()
+            .ok_or("no proc-macro2 in the lock to stand in for proc_macro")?;
+        let rlib = self
+            .built
+            .get(&proc_macro2)
+            .cloned()
+            .ok_or("proc-macro2 is not compiled")?;
+        let version = self
+            .graph
+            .package(&proc_macro2)
+            .map(|p| p.version.as_str())
+            .unwrap_or("");
         let parsed = pm2_patch_version(version);
         let mut shim_cfgs = Vec::new();
         if parsed.is_some_and(|v| v >= (1, 0, 72)) {
@@ -1644,19 +1897,38 @@ impl HostBuild<'_> {
             shim_cfgs.push("pm2_file");
         }
         let cfgs_key = shim_cfgs.join(",");
-        let hash = digest(&[&rlib.display().to_string(), &self.rustc_version, &cfgs_key, SHIM]);
+        let hash = digest(&[
+            &rlib.display().to_string(),
+            &self.rustc_version,
+            &cfgs_key,
+            SHIM,
+        ]);
         let source = self.sources.join(format!("danger_proc_macro-{hash}.rs"));
         let shim = self.deps.join(format!("libdanger_proc_macro-{hash}.rlib"));
         if !shim.exists() {
-            std::fs::write(&source, SHIM).map_err(|e| format!("cannot write {}: {e}", source.display()))?;
+            std::fs::write(&source, SHIM)
+                .map_err(|e| format!("cannot write {}: {e}", source.display()))?;
             let mut command = self.rustc();
-            command.args(["--crate-type", "rlib", "--crate-name", "danger_proc_macro", "--edition", "2021"]);
-            command.arg("-C").arg(format!("metadata={hash}")).arg("-C").arg(format!("extra-filename=-{hash}"));
+            command.args([
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "danger_proc_macro",
+                "--edition",
+                "2021",
+            ]);
+            command
+                .arg("-C")
+                .arg(format!("metadata={hash}"))
+                .arg("-C")
+                .arg(format!("extra-filename=-{hash}"));
             command.arg("--out-dir").arg(&self.deps);
             for cfg in &shim_cfgs {
                 command.arg("--cfg").arg(cfg);
             }
-            command.arg("--extern").arg(format!("proc_macro2={}", rlib.display()));
+            command
+                .arg("--extern")
+                .arg(format!("proc_macro2={}", rlib.display()));
             command.arg(&source);
             Self::run(command, "Danger's proc_macro")?;
         }
@@ -1666,29 +1938,70 @@ impl HostBuild<'_> {
 
     fn expander(&self, id: &str, definitions: &[MacroDef], rlib: &Path) -> Result<PathBuf, String> {
         let package = self.graph.package(id)?;
-        let crate_name = package.lib.as_ref().map(|lib| lib.crate_name.clone()).unwrap_or_default();
+        let crate_name = package
+            .lib
+            .as_ref()
+            .map(|lib| lib.crate_name.clone())
+            .unwrap_or_default();
         let arms: String = definitions
             .iter()
             .map(|definition| {
-                let arguments = if definition.kind == MacroKind::Attribute { "attribute, item" } else { "item" };
-                format!("        ({:?}, {:?}) => Some({crate_name}::{}({arguments})),\n", definition.kind.word(), definition.name, definition.function)
+                let arguments = if definition.kind == MacroKind::Attribute {
+                    "attribute, item"
+                } else {
+                    "item"
+                };
+                format!(
+                    "        ({:?}, {:?}) => Some({crate_name}::{}({arguments})),\n",
+                    definition.kind.word(),
+                    definition.name,
+                    definition.function
+                )
             })
             .collect();
-        let source = EXPANDER.replace("{arms}", &arms).replace("{{crate}}", &format!("{} {}", package.name, package.version));
-        let native: Vec<String> = self.native.iter().map(|(flag, value)| format!("{flag}{value}")).collect();
-        let shim = self.shim.clone().ok_or("no proc-macro2 is compiled to stand in for proc_macro")?;
-        let hash = digest(&[&source, &rlib.display().to_string(), &shim.display().to_string(), &native.join(" ")]);
+        let source = EXPANDER.replace("{arms}", &arms).replace(
+            "{{crate}}",
+            &format!("{} {}", package.name, package.version),
+        );
+        let native: Vec<String> = self
+            .native
+            .iter()
+            .map(|(flag, value)| format!("{flag}{value}"))
+            .collect();
+        let shim = self
+            .shim
+            .clone()
+            .ok_or("no proc-macro2 is compiled to stand in for proc_macro")?;
+        let hash = digest(&[
+            &source,
+            &rlib.display().to_string(),
+            &shim.display().to_string(),
+            &native.join(" "),
+        ]);
         let program = self.deps.join(format!("expand-{crate_name}-{hash}"));
         if program.exists() && !Self::is_path_package(id) {
             return Ok(program);
         }
         let main = self.sources.join(format!("expand-{crate_name}-{hash}.rs"));
-        std::fs::write(&main, source).map_err(|e| format!("cannot write {}: {e}", main.display()))?;
+        std::fs::write(&main, source)
+            .map_err(|e| format!("cannot write {}: {e}", main.display()))?;
         let mut command = self.rustc();
-        command.args(["--crate-type", "bin", "--crate-name", "danger_expand", "--edition", "2021", "-o"]);
+        command.args([
+            "--crate-type",
+            "bin",
+            "--crate-name",
+            "danger_expand",
+            "--edition",
+            "2021",
+            "-o",
+        ]);
         command.arg(&program);
-        command.arg("--extern").arg(format!("proc_macro={}", shim.display()));
-        command.arg("--extern").arg(format!("{crate_name}={}", rlib.display()));
+        command
+            .arg("--extern")
+            .arg(format!("proc_macro={}", shim.display()));
+        command
+            .arg("--extern")
+            .arg(format!("{crate_name}={}", rlib.display()));
         for (flag, value) in &self.native {
             command.arg(flag).arg(value);
         }
@@ -1699,12 +2012,20 @@ impl HostBuild<'_> {
 }
 
 fn rustc_version(rustc: &str) -> Result<String, String> {
-    let output = Command::new(rustc).arg("-vV").output().map_err(|e| format!("cannot run {rustc}: {e}"))?;
+    let output = Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .map_err(|e| format!("cannot run {rustc}: {e}"))?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Builds an expander for each procedural macro crate, in `work/host`.
-pub fn build(graph: &Graph, scripts: &HashMap<String, Output>, work: &Path, macro_packages: &[String]) -> Result<HashMap<String, MacroCrate>, String> {
+pub fn build(
+    graph: &Graph,
+    scripts: &HashMap<String, Output>,
+    work: &Path,
+    macro_packages: &[String],
+) -> Result<HashMap<String, MacroCrate>, String> {
     if macro_packages.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1713,9 +2034,15 @@ pub fn build(graph: &Graph, scripts: &HashMap<String, Output>, work: &Path, macr
     let deps = work.join("host").join("deps");
     let sources = work.join("host").join("src");
     for dir in [&deps, &sources] {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    let proc_macro2 = graph.packages.values().filter(|package| package.name == "proc-macro2").map(|package| package.id.clone()).max();
+    let proc_macro2 = graph
+        .packages
+        .values()
+        .filter(|package| package.name == "proc-macro2")
+        .map(|package| package.id.clone())
+        .max();
     let mut roots: Vec<String> = proc_macro2.iter().cloned().collect();
     roots.extend(macro_packages.iter().cloned());
     let order = graph.in_dependency_order(&roots);
@@ -1749,10 +2076,20 @@ pub fn build(graph: &Graph, scripts: &HashMap<String, Output>, work: &Path, macr
     }
     let mut crates = HashMap::new();
     for id in macro_packages {
-        let rlib = host.built.get(id).cloned().ok_or_else(|| format!("{id} was not compiled"))?;
+        let rlib = host
+            .built
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("{id} was not compiled"))?;
         let found = host.definitions.remove(id).unwrap_or_default();
         let expander = host.expander(id, &found, &rlib)?;
-        crates.insert(id.clone(), MacroCrate { definitions: found, expander });
+        crates.insert(
+            id.clone(),
+            MacroCrate {
+                definitions: found,
+                expander,
+            },
+        );
     }
     Ok(crates)
 }
@@ -1760,8 +2097,8 @@ pub fn build(graph: &Graph, scripts: &HashMap<String, Output>, work: &Path, macr
 #[cfg(test)]
 mod tests {
     use super::{
-        instrument_proc_macro_attrs, parse_exports_tsv, patch_proc_macro2, MacroDef,
-        MacroKind, HYGIENE_PATCH, PROBE, SHIM,
+        instrument_proc_macro_attrs, parse_exports_tsv, patch_proc_macro2, MacroDef, MacroKind,
+        HYGIENE_PATCH, PROBE, SHIM,
     };
     use std::process::Command;
 
@@ -1785,8 +2122,22 @@ mod tests {
             )
             .unwrap();
         }
-        let graph = Graph::load(&dir.join("outer/Cargo.toml"), &dir, &Selection::default(), TargetPlatform::X86_64_LINUX).unwrap();
-        let id = |name: &str| graph.packages.values().find(|p| p.name == name).unwrap().id.clone();
+        let graph = Graph::load(
+            &dir.join("outer/Cargo.toml"),
+            &dir,
+            &Selection::default(),
+            TargetPlatform::X86_64_LINUX,
+        )
+        .unwrap();
+        let id = |name: &str| {
+            graph
+                .packages
+                .values()
+                .find(|p| p.name == name)
+                .unwrap()
+                .id
+                .clone()
+        };
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
         let scripts = HashMap::new();
         let mut host = super::HostBuild {
@@ -1810,18 +2161,29 @@ mod tests {
         let rlib = host.library(&id("model"), &macro_crates).unwrap();
         assert!(rlib.is_file());
         let dylib = &host.native_built[&id("mac")];
-        assert!(dylib.extension().is_some_and(|ext| ext == std::env::consts::DLL_EXTENSION), "{}", dylib.display());
+        assert!(
+            dylib
+                .extension()
+                .is_some_and(|ext| ext == std::env::consts::DLL_EXTENSION),
+            "{}",
+            dylib.display()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn patches_proc_macro2_for_hygiene_or_refuses() {
-        let original: String = HYGIENE_PATCH.iter().map(|(original, _)| format!("{original}\n")).collect();
+        let original: String = HYGIENE_PATCH
+            .iter()
+            .map(|(original, _)| format!("{original}\n"))
+            .collect();
         let patched = patch_proc_macro2(&original, "1.0.107").unwrap();
         assert!(patched.contains("Span { lo: 0, hi: 1 }"));
         assert!(patched.contains("fn is_mixed_site"));
         assert!(patch_proc_macro2(&patched, "1.0.107").is_err());
-        assert!(patch_proc_macro2("", "9.0.0").unwrap_err().contains("refused"));
+        assert!(patch_proc_macro2("", "9.0.0")
+            .unwrap_err()
+            .contains("refused"));
     }
 
     #[test]
@@ -1842,7 +2204,8 @@ mod tests {
         let rewritten = instrument_proc_macro_attrs(text, true).unwrap();
         assert!(rewritten.starts_with("//! Crate doc.\n#![allow(unused)]\n#[allow(unused_extern_crates)] extern crate __danger_pm;\n"));
         assert!(rewritten.contains("#[::__danger_pm::bang]"));
-        assert!(rewritten.contains("#[cfg_attr(feature = \"a\", ::__danger_pm::derive(Foo, attributes(foo)))]"));
+        assert!(rewritten
+            .contains("#[cfg_attr(feature = \"a\", ::__danger_pm::derive(Foo, attributes(foo)))]"));
         assert!(rewritten.contains("stringify!(#[proc_macro])"));
         assert!(rewritten.contains("mod inner { #[proc_macro] fn untouched() {} }"));
     }
@@ -1872,7 +2235,15 @@ mod tests {
             std::env::consts::DLL_SUFFIX
         ));
         let status = Command::new("rustc")
-            .args(["--crate-type", "proc-macro", "--crate-name", "danger_pm_probe", "--edition", "2021", "-o"])
+            .args([
+                "--crate-type",
+                "proc-macro",
+                "--crate-name",
+                "danger_pm_probe",
+                "--edition",
+                "2021",
+                "-o",
+            ])
             .arg(&probe_dylib)
             .arg(&probe_rs)
             .status()
@@ -1920,7 +2291,17 @@ pub fn inactive_after_attr(_a: TokenStream, item: TokenStream) -> TokenStream { 
         let rlib = dir.join("libsample.rlib");
 
         let output = Command::new("rustc")
-            .args(["--crate-type", "rlib", "--crate-name", "sample", "--edition", "2021", "--cfg", "feature=\"enabled\"", "-o"])
+            .args([
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "sample",
+                "--edition",
+                "2021",
+                "--cfg",
+                "feature=\"enabled\"",
+                "-o",
+            ])
             .arg(&rlib)
             .arg("--extern")
             .arg(format!("__danger_pm={}", probe_dylib.display()))
@@ -1938,11 +2319,36 @@ pub fn inactive_after_attr(_a: TokenStream, item: TokenStream) -> TokenStream { 
         assert_eq!(
             parsed,
             vec![
-                MacroDef { kind: MacroKind::Bang, name: "date".into(), function: "date".into(), helpers: vec![] },
-                MacroDef { kind: MacroKind::Bang, name: "datetime".into(), function: "datetime".into(), helpers: vec![] },
-                MacroDef { kind: MacroKind::Bang, name: "offset".into(), function: "offset".into(), helpers: vec![] },
-                MacroDef { kind: MacroKind::Derive, name: "KnownLayout".into(), function: "derive_known_layout".into(), helpers: vec!["zerocopy".into()] },
-                MacroDef { kind: MacroKind::Bang, name: "active_fn".into(), function: "active_fn".into(), helpers: vec![] },
+                MacroDef {
+                    kind: MacroKind::Bang,
+                    name: "date".into(),
+                    function: "date".into(),
+                    helpers: vec![]
+                },
+                MacroDef {
+                    kind: MacroKind::Bang,
+                    name: "datetime".into(),
+                    function: "datetime".into(),
+                    helpers: vec![]
+                },
+                MacroDef {
+                    kind: MacroKind::Bang,
+                    name: "offset".into(),
+                    function: "offset".into(),
+                    helpers: vec![]
+                },
+                MacroDef {
+                    kind: MacroKind::Derive,
+                    name: "KnownLayout".into(),
+                    function: "derive_known_layout".into(),
+                    helpers: vec!["zerocopy".into()]
+                },
+                MacroDef {
+                    kind: MacroKind::Bang,
+                    name: "active_fn".into(),
+                    function: "active_fn".into(),
+                    helpers: vec![]
+                },
             ]
         );
         std::fs::remove_dir_all(&dir).unwrap();

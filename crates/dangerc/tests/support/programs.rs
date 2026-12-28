@@ -121,7 +121,11 @@ impl Maker<'_> {
             return Expr::Local(visible[self.rng.below(visible.len())].1);
         }
         if self.rng.chance(45) {
-            let f = if self.copies && self.rng.chance(70) { "same" } else { self.rng.pick(&["same", "next", "half", "low", "drop_low"]) };
+            let f = if self.copies && self.rng.chance(70) {
+                "same"
+            } else {
+                self.rng.pick(&["same", "next", "half", "low", "drop_low"])
+            };
             return Expr::Call(f, Box::new(self.expr(scope, depth - 1)));
         }
         let op = self.rng.pick(&['+', '+', '-', '*', '/', '%']);
@@ -139,7 +143,11 @@ impl Maker<'_> {
         match self.rng.below(if self.copies { 7 } else { 10 }) {
             0..=5 => Source::Load(word),
             6 => Source::Swap(word, self.expr(scope, 1)),
-            7 => Source::Fetch(word, self.rng.pick(&['+', '-', '&', '|']), self.rng.pick(&[1, 2])),
+            7 => Source::Fetch(
+                word,
+                self.rng.pick(&['+', '-', '&', '|']),
+                self.rng.pick(&[1, 2]),
+            ),
             _ => Source::Expr(self.expr(scope, 2)),
         }
     }
@@ -148,13 +156,19 @@ impl Maker<'_> {
         let visible = Self::visible(scope);
         (!visible.is_empty()).then(|| {
             let slot = visible[self.rng.below(visible.len())].1;
-            (slot, self.rng.pick(&["<", ">", "==", "!="]), self.rng.pick(&[0, 1, 2, 3]))
+            (
+                slot,
+                self.rng.pick(&["<", ">", "==", "!="]),
+                self.rng.pick(&[0, 1, 2, 3]),
+            )
         })
     }
 
     fn body(&mut self, scope: &Scope, depth: usize, locked: bool) -> Vec<Stmt> {
         let mut scope = scope.clone();
-        (0..1 + self.rng.below(4)).map(|_| self.stmt(&mut scope, depth, locked)).collect()
+        (0..1 + self.rng.below(4))
+            .map(|_| self.stmt(&mut scope, depth, locked))
+            .collect()
     }
 
     fn stmt(&mut self, scope: &mut Scope, depth: usize, locked: bool) -> Stmt {
@@ -182,14 +196,22 @@ impl Maker<'_> {
             }
             28..=49 => Stmt::Store(word, self.expr(scope, 2)),
             50..=59 if self.copies => Stmt::Store(word, self.expr(scope, 1)),
-            50..=55 => Stmt::Fetch(word, self.rng.pick(&['+', '-', '&', '|']), self.rng.pick(&[1, 2])),
+            50..=55 => Stmt::Fetch(
+                word,
+                self.rng.pick(&['+', '-', '&', '|']),
+                self.rng.pick(&[1, 2]),
+            ),
             56..=59 => Stmt::Cas(word, self.rng.pick(&[0, 1, 2]), self.rng.pick(&[1, 2, 3])),
             60..=75 if !locked => Stmt::Lock(self.body(scope, depth - 1, true)),
             60..=79 => Stmt::Block(self.body(scope, depth - 1, locked)),
             80..=86 => match self.cond(scope) {
                 Some(cond) => {
                     let then = self.body(scope, depth - 1, locked);
-                    let otherwise = if self.rng.chance(60) { self.body(scope, depth - 1, locked) } else { Vec::new() };
+                    let otherwise = if self.rng.chance(60) {
+                        self.body(scope, depth - 1, locked)
+                    } else {
+                        Vec::new()
+                    };
                     Stmt::If(cond, then, otherwise)
                 }
                 None => Stmt::Store(word, self.expr(scope, 2)),
@@ -243,7 +265,9 @@ fn compile(stmts: &[Stmt], code: &mut Vec<Code>) {
     };
     for stmt in stmts {
         match stmt {
-            Stmt::Let(_, slot, source) | Stmt::Assign(_, slot, source) => code.push(Code::Set(*slot, source.clone())),
+            Stmt::Let(_, slot, source) | Stmt::Assign(_, slot, source) => {
+                code.push(Code::Set(*slot, source.clone()))
+            }
             Stmt::Store(word, value) => code.push(Code::Store(*word, value.clone())),
             Stmt::Fetch(word, op, by) => code.push(Code::Fetch(*word, *op, *by)),
             Stmt::Cas(word, old, new) => code.push(Code::Cas(*word, *old, *new)),
@@ -334,7 +358,12 @@ fn value(e: &Expr, locals: &[u8], wraps: bool) -> Option<u8> {
     match e {
         Expr::Num(n) => Some(*n),
         Expr::Local(slot) => Some(locals[*slot]),
-        Expr::Bin(op, a, b) => arith(*op, value(a, locals, wraps)?, value(b, locals, wraps)?, wraps),
+        Expr::Bin(op, a, b) => arith(
+            *op,
+            value(a, locals, wraps)?,
+            value(b, locals, wraps)?,
+            wraps,
+        ),
         Expr::Call(f, a) => call(f, value(a, locals, wraps)?, wraps),
     }
 }
@@ -363,7 +392,11 @@ impl Claim {
             if copies && rng.chance(60) {
                 return (word, rng.pick(&["==", "<=", ">="]), init[word]);
             }
-            (word, rng.pick(&["<=", "<=", ">=", "==", "!=", "<"]), rng.pick(&[0, 1, 2, 3, 4, 100]))
+            (
+                word,
+                rng.pick(&["<=", "<=", ">=", "==", "!=", "<"]),
+                rng.pick(&[0, 1, 2, 3, 4, 100]),
+            )
         };
         let (a, b) = (atom(), atom());
         match rng.below(10) {
@@ -392,7 +425,12 @@ impl Program {
     pub fn random(rng: &mut Rng, assigns: bool) -> Self {
         let init = [rng.pick(&[0, 1, 2]), rng.pick(&[0, 1, 3])];
         let copies = rng.chance(50);
-        let mut maker = Maker { rng, slots: Vec::new(), assigns, copies };
+        let mut maker = Maker {
+            rng,
+            slots: Vec::new(),
+            assigns,
+            copies,
+        };
         let mut procs = Vec::new();
         for _ in 0..1 + maker.rng.below(2) {
             let depth = 1 + maker.rng.below(2);
@@ -405,7 +443,12 @@ impl Program {
         }
         let slots = maker.slots;
         let claim = Claim::random(rng, init, copies);
-        Program { init, procs, slots, claim }
+        Program {
+            init,
+            procs,
+            slots,
+            claim,
+        }
     }
 
     fn claimed(&self, words: [u8; 2]) -> bool {
@@ -424,7 +467,13 @@ impl Program {
     pub fn claiming(&self, rng: &mut Rng, count: usize) -> Vec<(String, Program)> {
         let one = |_| {
             let claim = Claim::random(rng, self.init, false);
-            (claim.text(), Program { claim, ..self.clone() })
+            (
+                claim.text(),
+                Program {
+                    claim,
+                    ..self.clone()
+                },
+            )
         };
         (0..count).map(one).collect()
     }
@@ -451,7 +500,10 @@ impl Program {
         let first = State {
             words: self.init,
             holder: None,
-            procs: codes.iter().map(|_| (0, vec![0; self.slots.len()])).collect(),
+            procs: codes
+                .iter()
+                .map(|_| (0, vec![0; self.slots.len()]))
+                .collect(),
         };
         let mut seen = HashSet::from([first.clone()]);
         let mut open = vec![first];
@@ -464,7 +516,9 @@ impl Program {
                 return Outcome::Unfinished;
             }
             for (me, code) in codes.iter().enumerate() {
-                let Some(step) = code.get(state.procs[me].0) else { continue };
+                let Some(step) = code.get(state.procs[me].0) else {
+                    continue;
+                };
                 let mut next = state.clone();
                 let (pc, locals) = &mut next.procs[me];
                 *pc += 1;
@@ -476,14 +530,15 @@ impl Program {
                             locals[*slot] = words[*word];
                             Some(())
                         }
-                        Source::Swap(word, e) => {
-                            value(e, locals, wraps).map(|v| locals[*slot] = std::mem::replace(&mut words[*word], v))
-                        }
+                        Source::Swap(word, e) => value(e, locals, wraps)
+                            .map(|v| locals[*slot] = std::mem::replace(&mut words[*word], v)),
                         Source::Fetch(word, op, by) => arith(*op, words[*word], *by, wraps)
                             .map(|v| locals[*slot] = std::mem::replace(&mut words[*word], v)),
                     },
                     Code::Store(word, e) => value(e, locals, wraps).map(|v| words[*word] = v),
-                    Code::Fetch(word, op, by) => arith(*op, words[*word], *by, wraps).map(|v| words[*word] = v),
+                    Code::Fetch(word, op, by) => {
+                        arith(*op, words[*word], *by, wraps).map(|v| words[*word] = v)
+                    }
                     Code::Cas(word, old, new) => {
                         if words[*word] == *old {
                             words[*word] = *new;
@@ -526,7 +581,10 @@ impl Program {
             Expr::Local(slot) => self.slots[*slot].to_owned(),
             Expr::Bin(op, a, b) => {
                 let side = |e: &Expr, right: bool| match e {
-                    Expr::Bin(inner, ..) if right || (matches!(op, '*' | '/' | '%') && matches!(inner, '+' | '-')) => {
+                    Expr::Bin(inner, ..)
+                        if right
+                            || (matches!(op, '*' | '/' | '%') && matches!(inner, '+' | '-')) =>
+                    {
                         format!("({})", self.expr(e))
                     }
                     _ => self.expr(e),
@@ -552,11 +610,21 @@ impl Program {
         for stmt in stmts {
             out.push_str(&gap);
             match stmt {
-                Stmt::Let(name, _, source) => writeln!(out, "let mut {name}: u8 = {};", self.source_text(source)).unwrap(),
-                Stmt::Assign(name, _, source) => writeln!(out, "{name} = {};", self.source_text(source)).unwrap(),
-                Stmt::Store(word, e) => writeln!(out, "store {} = {};", WORDS[*word], self.expr(e)).unwrap(),
-                Stmt::Fetch(word, op, by) => writeln!(out, "fetch {} {op}= {by};", WORDS[*word]).unwrap(),
-                Stmt::Cas(word, old, new) => writeln!(out, "cas {}: {old} => {new};", WORDS[*word]).unwrap(),
+                Stmt::Let(name, _, source) => {
+                    writeln!(out, "let mut {name}: u8 = {};", self.source_text(source)).unwrap()
+                }
+                Stmt::Assign(name, _, source) => {
+                    writeln!(out, "{name} = {};", self.source_text(source)).unwrap()
+                }
+                Stmt::Store(word, e) => {
+                    writeln!(out, "store {} = {};", WORDS[*word], self.expr(e)).unwrap()
+                }
+                Stmt::Fetch(word, op, by) => {
+                    writeln!(out, "fetch {} {op}= {by};", WORDS[*word]).unwrap()
+                }
+                Stmt::Cas(word, old, new) => {
+                    writeln!(out, "cas {}: {old} => {new};", WORDS[*word]).unwrap()
+                }
                 Stmt::Lock(body) => self.nest("lock g = m", body, pad, out),
                 Stmt::Block(body) => self.nest("", body, pad, out),
                 Stmt::If(cond, then, otherwise) => {
@@ -572,7 +640,9 @@ impl Program {
                     self.nest(&format!("{name} =>"), rest, pad, out);
                     writeln!(out, "{gap}}}").unwrap();
                 }
-                Stmt::For(name, _, end, body) => self.nest(&format!("for {name} in 0..{end}u8"), body, pad, out),
+                Stmt::For(name, _, end, body) => {
+                    self.nest(&format!("for {name} in 0..{end}u8"), body, pad, out)
+                }
                 Stmt::Loop(body, cond) => {
                     out.push_str("loop {\n");
                     self.stmts(body, pad + 1, out);
@@ -597,7 +667,11 @@ impl Program {
             self.init[0], self.init[1]
         );
         for (n, (count, body)) in self.procs.iter().enumerate() {
-            let many = if *count > 1 { format!("[i in 0..{count}]") } else { String::new() };
+            let many = if *count > 1 {
+                format!("[i in 0..{count}]")
+            } else {
+                String::new()
+            };
             writeln!(out, "proc p{n}{many} {{").unwrap();
             self.stmts(body, 1, &mut out);
             out.push_str("}\n");

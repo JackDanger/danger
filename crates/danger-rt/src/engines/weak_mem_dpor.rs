@@ -2,7 +2,9 @@
 //! supporting `Rc11`, `X86Tso`, `Arm64`, persistent memory (`Px86`: `CLWB`+`SFENCE`), and
 //! custom `.cat`-style acyclicity rules.
 
-use crate::exec_graph::{enumerate_consistent_graphs, Event, EventKind, ExecutionGraph, MemOrder, MemoryModel};
+use crate::exec_graph::{
+    enumerate_consistent_graphs, Event, EventKind, ExecutionGraph, MemOrder, MemoryModel,
+};
 
 /// Persistent-memory ordering model extending x86-TSO with cache-line writeback tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +66,13 @@ where
         let candidates: &[MemOrder] = match kind {
             EventKind::Load => &[MemOrder::Relaxed, MemOrder::Acquire, MemOrder::SeqCst],
             EventKind::Store => &[MemOrder::Relaxed, MemOrder::Release, MemOrder::SeqCst],
-            EventKind::Rmw => &[MemOrder::Relaxed, MemOrder::Acquire, MemOrder::Release, MemOrder::AcqRel, MemOrder::SeqCst],
+            EventKind::Rmw => &[
+                MemOrder::Relaxed,
+                MemOrder::Acquire,
+                MemOrder::Release,
+                MemOrder::AcqRel,
+                MemOrder::SeqCst,
+            ],
             EventKind::Init | EventKind::Fence => &[],
         };
         let orig = current[idx].order;
@@ -94,16 +102,60 @@ mod tests {
         // Message Passing (MP): T1: data=42; flag=1  ||  T2: r1=flag; r2=data
         // Invariant: if r1 == 1 then r2 == 42.
         let events = vec![
-            Event { id: 0, thread: 0, loc: 0, kind: EventKind::Init, order: MemOrder::Relaxed, val: 0 },
-            Event { id: 1, thread: 0, loc: 1, kind: EventKind::Init, order: MemOrder::Relaxed, val: 0 },
-            Event { id: 2, thread: 1, loc: 0, kind: EventKind::Store, order: MemOrder::SeqCst, val: 42 },
-            Event { id: 3, thread: 1, loc: 1, kind: EventKind::Store, order: MemOrder::SeqCst, val: 1 },
-            Event { id: 4, thread: 2, loc: 1, kind: EventKind::Load, order: MemOrder::SeqCst, val: 0 },
-            Event { id: 5, thread: 2, loc: 0, kind: EventKind::Load, order: MemOrder::SeqCst, val: 0 },
+            Event {
+                id: 0,
+                thread: 0,
+                loc: 0,
+                kind: EventKind::Init,
+                order: MemOrder::Relaxed,
+                val: 0,
+            },
+            Event {
+                id: 1,
+                thread: 0,
+                loc: 1,
+                kind: EventKind::Init,
+                order: MemOrder::Relaxed,
+                val: 0,
+            },
+            Event {
+                id: 2,
+                thread: 1,
+                loc: 0,
+                kind: EventKind::Store,
+                order: MemOrder::SeqCst,
+                val: 42,
+            },
+            Event {
+                id: 3,
+                thread: 1,
+                loc: 1,
+                kind: EventKind::Store,
+                order: MemOrder::SeqCst,
+                val: 1,
+            },
+            Event {
+                id: 4,
+                thread: 2,
+                loc: 1,
+                kind: EventKind::Load,
+                order: MemOrder::SeqCst,
+                val: 0,
+            },
+            Event {
+                id: 5,
+                thread: 2,
+                loc: 0,
+                kind: EventKind::Load,
+                order: MemOrder::SeqCst,
+                val: 0,
+            },
         ];
-        let synthesized = synthesize_weakest_orderings(&events, ExtendedMemoryModel::Base(MemoryModel::Arm64), |g| {
-            !(g.read_val(4) == Some(1) && g.read_val(5) != Some(42))
-        })
+        let synthesized = synthesize_weakest_orderings(
+            &events,
+            ExtendedMemoryModel::Base(MemoryModel::Arm64),
+            |g| !(g.read_val(4) == Some(1) && g.read_val(5) != Some(42)),
+        )
         .expect("starting SeqCst MP must be sound");
 
         let by_id = |id: usize| synthesized.iter().find(|(i, _)| *i == id).unwrap().1;
@@ -116,12 +168,54 @@ mod tests {
     #[test]
     fn px86_allows_sb_without_seqcst() {
         let events = vec![
-            Event { id: 0, thread: 0, loc: 0, kind: EventKind::Init, order: MemOrder::Relaxed, val: 0 },
-            Event { id: 1, thread: 0, loc: 1, kind: EventKind::Init, order: MemOrder::Relaxed, val: 0 },
-            Event { id: 2, thread: 1, loc: 0, kind: EventKind::Store, order: MemOrder::Relaxed, val: 1 },
-            Event { id: 3, thread: 1, loc: 1, kind: EventKind::Load, order: MemOrder::Relaxed, val: 0 },
-            Event { id: 4, thread: 2, loc: 1, kind: EventKind::Store, order: MemOrder::Relaxed, val: 1 },
-            Event { id: 5, thread: 2, loc: 0, kind: EventKind::Load, order: MemOrder::Relaxed, val: 0 },
+            Event {
+                id: 0,
+                thread: 0,
+                loc: 0,
+                kind: EventKind::Init,
+                order: MemOrder::Relaxed,
+                val: 0,
+            },
+            Event {
+                id: 1,
+                thread: 0,
+                loc: 1,
+                kind: EventKind::Init,
+                order: MemOrder::Relaxed,
+                val: 0,
+            },
+            Event {
+                id: 2,
+                thread: 1,
+                loc: 0,
+                kind: EventKind::Store,
+                order: MemOrder::Relaxed,
+                val: 1,
+            },
+            Event {
+                id: 3,
+                thread: 1,
+                loc: 1,
+                kind: EventKind::Load,
+                order: MemOrder::Relaxed,
+                val: 0,
+            },
+            Event {
+                id: 4,
+                thread: 2,
+                loc: 1,
+                kind: EventKind::Store,
+                order: MemOrder::Relaxed,
+                val: 1,
+            },
+            Event {
+                id: 5,
+                thread: 2,
+                loc: 0,
+                kind: EventKind::Load,
+                order: MemOrder::Relaxed,
+                val: 0,
+            },
         ];
         let res = verify_under_model(&events, ExtendedMemoryModel::Px86, |g| {
             !(g.read_val(3) == Some(0) && g.read_val(5) == Some(0))

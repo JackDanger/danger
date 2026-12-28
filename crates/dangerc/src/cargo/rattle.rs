@@ -155,7 +155,11 @@ pub(crate) fn explore(inv: &Invocation, direct: &DirectSource) -> Result<ExitCod
         );
     }
     if let Some(root) = &direct.project_root {
-        crate::relaxed::judge_sources(&mut output, inv, &crate::relaxed::sources(&root.join("src")));
+        crate::relaxed::judge_sources(
+            &mut output,
+            inv,
+            &crate::relaxed::sources(&root.join("src")),
+        );
     }
     crate::search::mir(&mut output, inv, None);
     Ok(cli::report::check(inv, "mir", output))
@@ -178,7 +182,10 @@ pub(crate) fn build(
     if !library
         && !inv.on_host
         && !inv.json
-        && matches!(build.backend, backend::Backend::Rattle | backend::Backend::RattleO3)
+        && matches!(
+            build.backend,
+            backend::Backend::Rattle | backend::Backend::RattleO3
+        )
     {
         let project = build.project_root.ok_or(
             "--rattle-deps needs src/main.rt or src/lib.rt in a Rattle project. Omit it for a standalone file.",
@@ -237,8 +244,7 @@ pub(crate) fn build(
             }
             let daemon_key =
                 crate::cli::toolchain::sha256_bytes(key_mat.as_bytes())[..24].to_string();
-            let use_daemon =
-                build.backend == backend::Backend::Rattle && crate::daemon::enabled();
+            let use_daemon = build.backend == backend::Backend::Rattle && crate::daemon::enabled();
             let spec = crate::daemon::DirectRattleSpec {
                 rattle: tc.rattle.clone(),
                 backend: build.backend,
@@ -259,7 +265,11 @@ pub(crate) fn build(
             if inv.verbose {
                 let secs = started.elapsed().as_secs_f64();
                 if secs < 1.0 {
-                    eprintln!("danger: {} Rattle crates in {:.1} ms", units.len(), secs * 1000.0);
+                    eprintln!(
+                        "danger: {} Rattle crates in {:.1} ms",
+                        units.len(),
+                        secs * 1000.0
+                    );
                 } else {
                     eprintln!("danger: {} Rattle crates in {:.2} s", units.len(), secs);
                 }

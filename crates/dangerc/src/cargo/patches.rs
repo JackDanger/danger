@@ -28,8 +28,14 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("flagset", &["0.4.7"]),
     ("generic-array", &["0.14.7"]),
     ("half", &["2.7.1"]),
-    ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
-    ("hcl-rs", &["0.19.10", "0.19.8", "0.19.9", "0.20.0", "0.20.1", "0.20.2"]),
+    (
+        "hcl-edit",
+        &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"],
+    ),
+    (
+        "hcl-rs",
+        &["0.19.10", "0.19.8", "0.19.9", "0.20.0", "0.20.1", "0.20.2"],
+    ),
     ("hmac", &["0.13.0"]),
     ("html5ever", &["0.35.0", "0.38.0"]),
     ("hybrid-array", &["0.4.10", "0.4.15"]),
@@ -47,7 +53,10 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("mozjpeg", &["0.10.13"]),
     ("ndarray", &["0.17.2"]),
     ("nom", &["7.1.3", "8.0.0"]),
-    ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
+    (
+        "notify",
+        &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"],
+    ),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
     ("opentelemetry_sdk", &["0.32.0", "0.32.1", "0.33.1"]),
@@ -55,7 +64,10 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rand_chacha", &["0.9.0"]),
     ("rayon", &["1.12.0"]),
-    ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
+    (
+        "redb",
+        &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"],
+    ),
     ("refinery-core", &["0.9.2"]),
     ("reqwest", &["0.12.28", "0.13.2", "0.13.3", "0.13.5"]),
     ("rusqlite", &["0.31.0", "0.32.1", "0.41.1"]),
@@ -81,7 +93,10 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("unofficial-launchdarkly-server-sdk-ai", &["0.1.1"]),
     ("winnow", &["0.7.14", "0.7.15", "1.0.2", "1.0.4"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
-    ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
+    (
+        "zerocopy",
+        &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"],
+    ),
     ("zerotrie", &["0.2.3", "0.2.4", "0.2.5"]),
     ("zerovec", &["0.11.5", "0.11.6", "0.11.8", "0.11.9"]),
 ];
@@ -98,7 +113,9 @@ pub enum Coverage {
 /// Whether `package` is patched. A published package is recognized by name. A package on disk
 /// must also have a version that was checked, which a local copy of a published crate has.
 pub fn coverage(package: &Package, published: bool) -> Option<Coverage> {
-    let idx = PATCHED.binary_search_by_key(&package.name.as_str(), |(name, _)| *name).ok()?;
+    let idx = PATCHED
+        .binary_search_by_key(&package.name.as_str(), |(name, _)| *name)
+        .ok()?;
     let (_, versions) = PATCHED[idx];
     if versions.contains(&package.version.as_str()) {
         Some(Coverage::Checked)
@@ -109,11 +126,20 @@ pub fn coverage(package: &Package, published: bool) -> Option<Coverage> {
 
 /// What a build tells its user about the patched packages, each named with its version.
 pub fn notice(patched: &BTreeMap<String, Coverage>) -> Option<String> {
-    let names = |wanted| patched.iter().filter(|(_, coverage)| **coverage == wanted).map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+    let names = |wanted| {
+        patched
+            .iter()
+            .filter(|(_, coverage)| **coverage == wanted)
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+    };
     let mut lines = Vec::new();
     let checked = names(Coverage::Checked);
     if !checked.is_empty() {
-        lines.push(format!("danger: building with source patches for the Rattle front end: {}", checked.join(", ")));
+        lines.push(format!(
+            "danger: building with source patches for the Rattle front end: {}",
+            checked.join(", ")
+        ));
     }
     let unchecked = names(Coverage::Unchecked);
     if !unchecked.is_empty() {
@@ -133,7 +159,10 @@ pub fn apply(package: &str, text: &str) -> String {
 
 /// `text`, one file of `package`, with that package's patches applied in place where possible.
 pub fn apply_owned(package: &str, text: String) -> String {
-    if PATCHED.binary_search_by_key(&package, |(name, _)| *name).is_err() {
+    if PATCHED
+        .binary_search_by_key(&package, |(name, _)| *name)
+        .is_err()
+    {
         return text;
     }
     let text = match package {
@@ -221,7 +250,7 @@ fn rewrite_iced_decoder(text: String) -> String {
 
 fn rewrite_clap_partial_eq(text: String) -> String {
     if !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
-            && !text.contains("self.cmd.get_keymap().get(long_arg)")
+        && !text.contains("self.cmd.get_keymap().get(long_arg)")
     {
         return text;
     }
@@ -246,8 +275,8 @@ fn rewrite_clap_partial_eq(text: String) -> String {
 
 fn rewrite_winnow_bits_trace(text: String) -> String {
     if !text.contains("Bits<Input>")
-            && !text.contains("impl_partial_eq!(Bytes,")
-            && !text.contains("impl_partial_eq!(BStr,")
+        && !text.contains("impl_partial_eq!(Bytes,")
+        && !text.contains("impl_partial_eq!(BStr,")
     {
         return text;
     }
@@ -283,7 +312,10 @@ impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: 
             out = out.replace(&eq_from, &eq_to).replace(&ord_from, &ord_to);
         }
         out = out
-            .replace("self.iter().cloned().enumerate()", "self.0.iter().cloned().enumerate()")
+            .replace(
+                "self.iter().cloned().enumerate()",
+                "self.0.iter().cloned().enumerate()",
+            )
             .replace("let token = self[0];", "let token = self.0[0];")
             .replace("Some(self[0])", "Some(self.0[0])")
             .replace("        &self[..offset]\n", "        &self.0[..offset]\n");
@@ -344,16 +376,16 @@ impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: 
 
 fn rewrite_hcl_edit(text: String) -> String {
     if !text.contains("StrContext::Label(\"expression\")")
-            && !text.contains("pub(super) fn prefix_decorated")
-            && !text.contains("unique attribute key; found redefined attribute")
-            && !text.contains("let existing_span = lit.span().unwrap();")
-            && !text.contains("preceded('#', till_line_ending)")
-            && !text.contains("digit1.try_map(|s: &str| u64::from_str(s))")
-            && !text.contains("pub const fn split_at_mut_checked(&mut self, index: usize)")
-            && !text.contains("impl<K, V, S> IndexMut<$range> for IndexMap<K, V, S>")
-            && !text.contains("impl<T> Index<$range> for Slice<T>")
-            && !text.contains("pub(super) fn from_boxed(entries: Box<[Bucket<")
-            && !text.contains("EscapedMarker::Interpolation")
+        && !text.contains("pub(super) fn prefix_decorated")
+        && !text.contains("unique attribute key; found redefined attribute")
+        && !text.contains("let existing_span = lit.span().unwrap();")
+        && !text.contains("preceded('#', till_line_ending)")
+        && !text.contains("digit1.try_map(|s: &str| u64::from_str(s))")
+        && !text.contains("pub const fn split_at_mut_checked(&mut self, index: usize)")
+        && !text.contains("impl<K, V, S> IndexMut<$range> for IndexMap<K, V, S>")
+        && !text.contains("impl<T> Index<$range> for Slice<T>")
+        && !text.contains("pub(super) fn from_boxed(entries: Box<[Bucket<")
+        && !text.contains("EscapedMarker::Interpolation")
     {
         return text;
     }
@@ -596,21 +628,21 @@ fn rewrite_generic_array_functional(text: String) -> String {
             );
     }
     if text.contains("impl<T, N> FunctionalSequence<T> for GenericArray<T, N>") {
-        return text.replace(
-            "        Self: MappedGenericSequence<T, U>,\r\n        F: FnMut(T) -> U,",
-            "        Self: MappedGenericSequence<T, U>,\r\n        F: FnMut(Self::Item) -> U,",
-        )
-        .replace(
-            "        Self: MappedGenericSequence<T, U>,\n        F: FnMut(T) -> U,",
-            "        Self: MappedGenericSequence<T, U>,\n        F: FnMut(Self::Item) -> U,",
-        );
+        return text
+            .replace(
+                "        Self: MappedGenericSequence<T, U>,\r\n        F: FnMut(T) -> U,",
+                "        Self: MappedGenericSequence<T, U>,\r\n        F: FnMut(Self::Item) -> U,",
+            )
+            .replace(
+                "        Self: MappedGenericSequence<T, U>,\n        F: FnMut(T) -> U,",
+                "        Self: MappedGenericSequence<T, U>,\n        F: FnMut(Self::Item) -> U,",
+            );
     }
     text
 }
 
 fn rewrite_chacha20_compile_error(text: String) -> String {
-    if !text.contains("chacha20_backend = \"avx512\"`")
-    {
+    if !text.contains("chacha20_backend = \"avx512\"`") {
         return text;
     }
     text.replace(
@@ -638,7 +670,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "axum" => {
-            if out.contains("type Rejection = <Extension<Self> as FromRequestParts<S>>::Rejection;") {
+            if out.contains("type Rejection = <Extension<Self> as FromRequestParts<S>>::Rejection;")
+            {
                 out = out
                     .replace(
                         "type Rejection = <Extension<Self> as FromRequestParts<S>>::Rejection;",
@@ -669,7 +702,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "pub trait TransparentWrapperAlloc<Inner>:",
                 );
             }
-            if out.contains("impl<I: ?Sized, T: ?Sized + TransparentWrapper<I>> TransparentWrapperAlloc<I>") {
+            if out.contains(
+                "impl<I: ?Sized, T: ?Sized + TransparentWrapper<I>> TransparentWrapperAlloc<I>",
+            ) {
                 out = out.replace(
                     "impl<I: ?Sized, T: ?Sized + TransparentWrapper<I>> TransparentWrapperAlloc<I>",
                     "impl<I, T: TransparentWrapper<I>> TransparentWrapperAlloc<I>",
@@ -716,7 +751,10 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     }
                     let trimmed = line.trim();
                     if trimmed.starts_with("RangedU128 {") || trimmed.starts_with("RangedI128 {") {
-                        skip_depth = line.matches('{').count().saturating_sub(line.matches('}').count());
+                        skip_depth = line
+                            .matches('{')
+                            .count()
+                            .saturating_sub(line.matches('}').count());
                         continue;
                     }
                     if trimmed.contains("RangedU128") || trimmed.contains("RangedI128") {
@@ -728,8 +766,10 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "digest" => {
-            if out.contains("BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;")
-                && out.contains("SmallBlockSizeUser") {
+            if out.contains(
+                "BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;",
+            ) && out.contains("SmallBlockSizeUser")
+            {
                 out = out
                     .replace(
                         "BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;",
@@ -761,11 +801,26 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
             if out.contains("self.finalize_fixed().as_slice().ct_eq(tag)") {
                 out = out
-                    .replace("self.finalize_fixed().as_slice().ct_eq(tag)", "self.finalize_fixed().as_slice().ct_eq(&tag)")
-                    .replace("self.finalize_fixed_reset().as_slice().ct_eq(tag)", "self.finalize_fixed_reset().as_slice().ct_eq(&tag)")
-                    .replace("self.finalize_fixed()[..n].ct_eq(tag)", "(&self.finalize_fixed()[..n]).ct_eq(&tag)")
-                    .replace("self.finalize_fixed()[m..].ct_eq(tag)", "(&self.finalize_fixed()[m..]).ct_eq(&tag)")
-                    .replace("self.bytes.ct_eq(&other.bytes).into()", "self.bytes.as_slice().ct_eq(&other.bytes.as_slice()).into()");
+                    .replace(
+                        "self.finalize_fixed().as_slice().ct_eq(tag)",
+                        "self.finalize_fixed().as_slice().ct_eq(&tag)",
+                    )
+                    .replace(
+                        "self.finalize_fixed_reset().as_slice().ct_eq(tag)",
+                        "self.finalize_fixed_reset().as_slice().ct_eq(&tag)",
+                    )
+                    .replace(
+                        "self.finalize_fixed()[..n].ct_eq(tag)",
+                        "(&self.finalize_fixed()[..n]).ct_eq(&tag)",
+                    )
+                    .replace(
+                        "self.finalize_fixed()[m..].ct_eq(tag)",
+                        "(&self.finalize_fixed()[m..]).ct_eq(&tag)",
+                    )
+                    .replace(
+                        "self.bytes.ct_eq(&other.bytes).into()",
+                        "self.bytes.as_slice().ct_eq(&other.bytes.as_slice()).into()",
+                    );
             }
             if out.contains("$crate::block_api::UpdateCore::update_blocks(core, blocks)") {
                 out = out
@@ -825,7 +880,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "hmac" => {
-            if out.contains("type BlockSize = <<D as EagerHash>::Core as BlockSizeUser>::BlockSize;") {
+            if out
+                .contains("type BlockSize = <<D as EagerHash>::Core as BlockSizeUser>::BlockSize;")
+            {
                 out = out
                     .replace(
                         "type BlockSize = <<D as EagerHash>::Core as BlockSizeUser>::BlockSize;",
@@ -837,7 +894,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     );
             }
             if out.contains("digest.update_blocks(slice::from_ref(&buf));")
-                && out.contains("opad_digest.update_blocks(slice::from_ref(&buf));") {
+                && out.contains("opad_digest.update_blocks(slice::from_ref(&buf));")
+            {
                 out = out
                     .replace(
                         "digest.update_blocks(slice::from_ref(&buf));",
@@ -981,7 +1039,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "icu_locale_core" => {
-            if out.contains("fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&Self::Slice> {") {
+            if out.contains(
+                "fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&Self::Slice> {",
+            ) {
                 out = out.replace(
                     "fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&Self::Slice> {",
                     "fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&[(K, V)]> {",
@@ -1014,7 +1074,10 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         }
         "icu_normalizer" => {
             if out.contains("impl Uts46MapperBorrowed<'_> {")
-                && out.contains("pub fn map_normalize<'delegate, I: Iterator<Item = char> + 'delegate>(") {
+                && out.contains(
+                    "pub fn map_normalize<'delegate, I: Iterator<Item = char> + 'delegate>(",
+                )
+            {
                 out = out
                     .replace("impl Uts46MapperBorrowed<'_> {", "impl<'a> Uts46MapperBorrowed<'a> {")
                     .replace(
@@ -1040,18 +1103,22 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         }
         "icu_properties" => {
             if out.contains("impl<T: TrieValue> CodePointMapDataBorrowed<'static, T> {")
-                && out.contains("CodePointMapDataBorrowed { map: T::SINGLETON }") {
+                && out.contains("CodePointMapDataBorrowed { map: T::SINGLETON }")
+            {
                 let target = "impl<T: TrieValue> CodePointMapDataBorrowed<'static, T> {\n    /// Creates a new [`CodePointMapDataBorrowed`] for a [`EnumeratedProperty`].\n    ///\n    /// See the documentation on [`EnumeratedProperty`] implementations for details.\n    ///\n    /// ✨ *Enabled with the `compiled_data` Cargo feature.*\n    ///\n    /// [📚 Help choosing a constructor](icu_provider::constructors)\n    #[cfg(feature = \"compiled_data\")]\n    pub const fn new() -> Self\n    where\n        T: EnumeratedProperty,\n    {\n        CodePointMapDataBorrowed { map: T::SINGLETON }\n    }\n\n    /// Cheaply converts a [`CodePointMapDataBorrowed<'static>`] into a [`CodePointMapData`].\n    ///\n    /// Note: Due to branching and indirection, using [`CodePointMapData`] might inhibit some\n    /// compile-time optimizations that are possible with [`CodePointMapDataBorrowed`].\n    pub const fn static_to_owned(self) -> CodePointMapData<T> {";
                 let repl = "impl<T: EnumeratedProperty> CodePointMapDataBorrowed<'static, T> {\n    #[cfg(feature = \"compiled_data\")]\n    pub const fn new() -> Self {\n        CodePointMapDataBorrowed { map: T::SINGLETON }\n    }\n}\n\nimpl<T: TrieValue> CodePointMapDataBorrowed<'static, T> {\n    pub fn static_to_owned(self) -> CodePointMapData<T> {";
                 out = out.replace(target, repl);
             }
             if out.contains("impl<T: TrieValue> CodePointMapData<T> {")
-                && out.contains("CodePointMapDataBorrowed::new()") {
+                && out.contains("CodePointMapDataBorrowed::new()")
+            {
                 let target = "    #[cfg(feature = \"compiled_data\")]\n    #[expect(clippy::new_ret_no_self)]\n    pub const fn new() -> CodePointMapDataBorrowed<'static, T>\n    where\n        T: EnumeratedProperty,\n    {\n        CodePointMapDataBorrowed::new()\n    }";
                 let repl = "}\n\nimpl<T: EnumeratedProperty> CodePointMapData<T> {\n    #[cfg(feature = \"compiled_data\")]\n    #[expect(clippy::new_ret_no_self)]\n    pub const fn new() -> CodePointMapDataBorrowed<'static, T> {\n        CodePointMapDataBorrowed::new()\n    }\n}\n\nimpl<T: TrieValue> CodePointMapData<T> {";
                 out = out.replace(target, repl);
             }
-            if out.contains("pub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}") {
+            if out.contains(
+                "pub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}",
+            ) {
                 out = out
                     .replace(
                         "#[derive(Copy, Clone, Debug, Eq, PartialEq)]\npub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}",
@@ -1063,7 +1130,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     );
             }
             if out.contains("data: provider.load(Default::default())?.payload.cast(),")
-                && out.contains("CodePointMapData") {
+                && out.contains("CodePointMapData")
+            {
                 out = out.replace(
                     "data: provider.load(Default::default())?.payload.cast(),",
                     "data: unsafe { let p = provider.load(Default::default())?.payload; let out = core::mem::transmute_copy(&p); core::mem::forget(p); out },",
@@ -1196,7 +1264,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
             if out.contains("pub struct DataMarkerAttributes")
-                && out.contains("unsafe { &*(s as *const str as *const Self) }") {
+                && out.contains("unsafe { &*(s as *const str as *const Self) }")
+            {
                 out = out
                     .replace(
                         "unsafe { &*(s as *const str as *const Self) }",
@@ -1215,7 +1284,10 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "let value_ptr = (node.value as *const dyn ErasedNode as *const ()).cast::<T>();",
                 );
                 if let Some(idx) = out.find("macro_rules! __do_submit") {
-                    let end = out[idx..].find("\n}\n").map(|n| idx + n + 3).unwrap_or(out.len());
+                    let end = out[idx..]
+                        .find("\n}\n")
+                        .map(|n| idx + n + 3)
+                        .unwrap_or(out.len());
                     out.replace_range(
                         idx..end,
                         "macro_rules! __do_submit {\n    (used={ $($used:tt)+ } $($value:tt)*) => {\n        #[allow(non_upper_case_globals)]\n        const _: () = {\n            static __INVENTORY: $crate::Node = $crate::Node {\n                value: &{ $($value)* },\n                next: $crate::__private::UnsafeCell::new($crate::__private::Option::None),\n            };\n            unsafe extern \"C\" fn __ctor() {\n                unsafe { $crate::ErasedNode::submit(__INVENTORY.value, &__INVENTORY) }\n            }\n            static __CTOR: unsafe extern \"C\" fn() = __ctor;\n        };\n    };\n    ({ #![used($($used:tt)+)] $($value:tt)* } { $pound:tt $bang:tt $brackets:tt $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ $pound $brackets } $($value)* }\n    };\n    ({ $($value:tt)* } { $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ #[used] } $($value)* }\n    };\n}\n",
@@ -1224,7 +1296,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "iri-string" => {
-            if out.contains("if let Some(len) = writer.decoder.flush(&mut buf).map(|v| usize::from(v.get())) {") {
+            if out.contains(
+                "if let Some(len) = writer.decoder.flush(&mut buf).map(|v| usize::from(v.get())) {",
+            ) {
                 out = out.replace(
                     "if let Some(len) = writer.decoder.flush(&mut buf).map(|v| usize::from(v.get())) {",
                     "let mut decoder = writer.decoder;\n    if let Some(len) = decoder.flush(&mut buf).map(|v| usize::from(v.get())) {",
@@ -1386,7 +1460,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     if out.contains(&format!("impl<S: Spec> {ty}<S> {{")) {
                         out = out.replace(
                             "pub fn mask_password(&self) -> PasswordMasked<'_, Self> {",
-                            &format!("pub fn mask_password(&self) -> PasswordMasked<'_, {ty}<S>> {{"),
+                            &format!(
+                                "pub fn mask_password(&self) -> PasswordMasked<'_, {ty}<S>> {{"
+                            ),
                         );
                         break;
                     }
@@ -1416,7 +1492,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 || out.contains("RiReferenceComponents::from(base.as_ref())")
                 || out.contains("FixedBaseResolver::new(base).resolve(self.as_ref())")
                 || out.contains("fragment.map(AsRef::as_ref)")
-                || out.contains("::<S>::new(buf).is_ok()") {
+                || out.contains("::<S>::new(buf).is_ok()")
+            {
                 out = out
                     .replace(
                         "AsRef::<RiReferenceStr<S>>::as_ref(self)",
@@ -1478,7 +1555,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "pub fn as_slice(&self) -> &[(K, V)] {",
                 );
             }
-            if out.contains("fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice> {") {
+            if out.contains("fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice> {")
+            {
                 out = out.replace(
                     "fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice> {",
                     "fn lm_get_range(&self, range: Range<usize>) -> Option<&[(K, V)]> {",
@@ -1488,8 +1566,14 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         "mozjpeg" => {
             if out.contains("extern \"C-unwind\" fn unwind_error_exit(") {
                 out = out
-                    .replace("extern \"C-unwind\" fn silence_message(", "unsafe extern \"C-unwind\" fn silence_message(")
-                    .replace("extern \"C-unwind\" fn unwind_error_exit(", "unsafe extern \"C-unwind\" fn unwind_error_exit(");
+                    .replace(
+                        "extern \"C-unwind\" fn silence_message(",
+                        "unsafe extern \"C-unwind\" fn silence_message(",
+                    )
+                    .replace(
+                        "extern \"C-unwind\" fn unwind_error_exit(",
+                        "unsafe extern \"C-unwind\" fn unwind_error_exit(",
+                    );
             }
             if out.contains("pub(crate) struct SourceMgrInner<R>") {
                 out = out
@@ -1564,8 +1648,12 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             if out.contains("pub trait AnyWrite {") && out.contains("type Wstr: ?Sized;") {
                 out = "use core::fmt;\n\npub trait AnyWrite {\n    type Wstr: ?Sized;\n    type Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error>;\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error>;\n}\n\nimpl<'a> AnyWrite for fmt::Formatter<'a> {\n    type Wstr = str;\n    type Error = fmt::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { fmt::Write::write_fmt(self, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { fmt::Write::write_str(self, s) }\n}\n\npub struct FmtWrite<'a, 'b, 'c>(pub &'b mut fmt::Formatter<'c>, pub core::marker::PhantomData<&'a ()>);\nimpl<'a, 'b, 'c> AnyWrite for FmtWrite<'a, 'b, 'c> {\n    type Wstr = &'a str;\n    type Error = fmt::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { fmt::Write::write_fmt(self.0, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { fmt::Write::write_str(self.0, s) }\n}\n\n#[cfg(feature = \"std\")]\npub struct IoWrite<'a, 'b, W: std::io::Write>(pub &'b mut W, pub core::marker::PhantomData<&'a ()>);\n#[cfg(feature = \"std\")]\nimpl<'a, 'b, W: std::io::Write> AnyWrite for IoWrite<'a, 'b, W> {\n    type Wstr = &'a [u8];\n    type Error = std::io::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { std::io::Write::write_fmt(self.0, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { std::io::Write::write_all(self.0, s) }\n}\n".to_string();
             }
-            if out.contains("impl fmt::Display for Prefix {") && out.contains("let f: &mut dyn fmt::Write = f;") {
-                out = out.replace("\r\n", "\n").replace("let f: &mut dyn fmt::Write = f;\n", "");
+            if out.contains("impl fmt::Display for Prefix {")
+                && out.contains("let f: &mut dyn fmt::Write = f;")
+            {
+                out = out
+                    .replace("\r\n", "\n")
+                    .replace("let f: &mut dyn fmt::Write = f;\n", "");
             }
             if out.contains("pub struct AnsiGenericString<'a, S: 'a + ToOwned + ?Sized>") {
                 out = out
@@ -1585,7 +1673,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("url: url.into()", "url: url.into_cow()");
                 out.push_str("\npub trait PaintInput<'a, S: 'a + ToOwned> { fn into_cow(self) -> Cow<'a, S>; }\nimpl<'a, S: 'a + ToOwned> PaintInput<'a, S> for Cow<'a, S> { fn into_cow(self) -> Cow<'a, S> { self } }\nimpl<'a> PaintInput<'a, &'a str> for &'a str { fn into_cow(self) -> Cow<'a, &'a str> { Cow::Owned(self) } }\nimpl<'a> PaintInput<'a, &'a str> for &'a String { fn into_cow(self) -> Cow<'a, &'a str> { Cow::Owned(self.as_str()) } }\nimpl<'a> PaintInput<'a, &'a str> for String { fn into_cow(self) -> Cow<'a, &'a str> { let s: &'static str = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(self.as_ptr(), self.len())) }; core::mem::forget(self); Cow::Owned(s) } }\nimpl<'a> PaintInput<'a, &'a [u8]> for &'a [u8] { fn into_cow(self) -> Cow<'a, &'a [u8]> { Cow::Owned(self) } }\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for OSControl<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        match self { Self::Link { url } => f.debug_struct(\"Link\").field(\"url\", &url.as_ref().to_owned()).finish(), Self::Title => f.write_str(\"Title\") }\n    }\n}\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for AnsiGenericString<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        f.debug_struct(\"AnsiGenericString\").field(\"style\", &self.style).field(\"string\", &self.string.as_ref().to_owned()).field(\"oscontrol\", &self.oscontrol).finish()\n    }\n}\n");
             }
-            if out.contains("vec.push(i.style_ref().paint(String::from(&i.string[pos..pos_end])));") {
+            if out.contains("vec.push(i.style_ref().paint(String::from(&i.string[pos..pos_end])));")
+            {
                 out = out.replace(
                     "vec.push(i.style_ref().paint(String::from(&i.string[pos..pos_end])));",
                     "let __s = String::from(&i.string[pos..pos_end]);\n        let __leaked: &'static str = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(__s.as_ptr(), __s.len())) };\n        core::mem::forget(__s);\n        vec.push(i.style_ref().paint(std::borrow::Cow::Owned(__leaked)));",
@@ -1618,7 +1707,10 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "opentelemetry_sdk" => {
-            if out.contains("builder.description,") && out.contains("builder.unit,") && out.contains("InstrumentKind::") {
+            if out.contains("builder.description,")
+                && out.contains("builder.unit,")
+                && out.contains("InstrumentKind::")
+            {
                 out = out
                     .replace("\n        builder:", "\n        mut builder:")
                     .replace("\n            builder:", "\n            mut builder:")
@@ -1626,7 +1718,10 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("builder.description,", "builder.description.take(),")
                     .replace("builder.unit,", "builder.unit.take(),")
                     .replace("builder.boundaries,", "builder.boundaries.take(),")
-                    .replace("for callback in builder.callbacks {", "for callback in std::mem::take(&mut builder.callbacks) {");
+                    .replace(
+                        "for callback in builder.callbacks {",
+                        "for callback in std::mem::take(&mut builder.callbacks) {",
+                    );
             }
         }
         "ppv-lite86" => {
@@ -1676,7 +1771,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         }
         "reqwest" => {
             if out.contains("impl Read for Conn {\n        fn poll_read(")
-                && out.contains("Read::poll_read(this.inner, cx, buf)") {
+                && out.contains("Read::poll_read(this.inner, cx, buf)")
+            {
                 let target = "    impl Read for Conn {\n        fn poll_read(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: ReadBufCursor<'_>,\n        ) -> Poll<io::Result<()>> {\n            let this = self.project();\n            Read::poll_read(this.inner, cx, buf)\n        }\n    }\n\n    impl Write for Conn {\n        fn poll_write(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: &[u8],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            Write::poll_write(this.inner, cx, buf)\n        }\n\n        fn poll_write_vectored(\n            self: Pin<&mut Self>,\n            cx: &mut Context<'_>,\n            bufs: &[IoSlice<'_>],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            Write::poll_write_vectored(this.inner, cx, bufs)\n        }\n\n        fn is_write_vectored(&self) -> bool {\n            self.inner.is_write_vectored()\n        }\n\n        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            Write::poll_flush(this.inner, cx)\n        }\n\n        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            Write::poll_shutdown(this.inner, cx)\n        }\n    }";
                 let repl = "    impl Read for Conn {\n        fn poll_read(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: ReadBufCursor<'_>,\n        ) -> Poll<io::Result<()>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Read::poll_read(inner.as_mut(), cx, buf)\n        }\n    }\n\n    impl Write for Conn {\n        fn poll_write(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: &[u8],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Write::poll_write(inner.as_mut(), cx, buf)\n        }\n\n        fn poll_write_vectored(\n            self: Pin<&mut Self>,\n            cx: &mut Context<'_>,\n            bufs: &[IoSlice<'_>],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Write::poll_write_vectored(inner.as_mut(), cx, bufs)\n        }\n\n        fn is_write_vectored(&self) -> bool {\n            self.inner.is_write_vectored()\n        }\n\n        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Write::poll_flush(inner.as_mut(), cx)\n        }\n\n        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Write::poll_shutdown(inner.as_mut(), cx)\n        }\n    }";
                 out = out.replace(target, repl);
@@ -1706,7 +1802,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "rusqlite" => {
-            if out.contains("pub(crate) unsafe extern \"C\" fn free_boxed_value<T>(p: *mut std::ffi::c_void) {") {
+            if out.contains(
+                "pub(crate) unsafe extern \"C\" fn free_boxed_value<T>(p: *mut std::ffi::c_void) {",
+            ) {
                 out = out.replace(
                     "pub(crate) unsafe extern \"C\" fn free_boxed_value<T>(p: *mut std::ffi::c_void) {",
                     "pub(crate) unsafe fn free_boxed_value<T>(p: *mut std::ffi::c_void) {",
@@ -1736,7 +1834,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &dyn ToSql {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (*self).to_sql()\n    }\n}\n\nimpl ToSql for Box<dyn ToSql> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (**self).to_sql()\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl ToSql for &[u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self)))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::from(self)))\n    }\n}",
                     );
             }
-            if out.contains("macro_rules! params {") && out.contains("[$(&$param as &dyn $crate::ToSql),+]") {
+            if out.contains("macro_rules! params {")
+                && out.contains("[$(&$param as &dyn $crate::ToSql),+]")
+            {
                 out = out.replace(
                     "    ($($param:expr),+ $(,)?) => {\n        [$(&$param as &dyn $crate::ToSql),+]\n    };",
                     "    ($($param:expr),+ $(,)?) => {\n        &[$(&$param as &dyn $crate::ToSql),+] as &[&dyn $crate::ToSql]\n    };",
@@ -1818,13 +1918,28 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
             if out.contains("pub struct Utf8LossyDecoder<Sink, A = NonAtomic>") {
                 out = out
-                    .replace("let mut tendril = Tendril::<F, A>::new();", "let mut tendril = Tendril::<fmt::Bytes, A>::new();")
-                    .replace("self.process(tendril);", "self.process(unsafe { std::mem::transmute(tendril) });")
-                    .replace("Tendril::from_slice(s)", "Tendril::<fmt::UTF8, A>::from_slice(s)")
-                    .replace("Tendril::from_slice(utf8::REPLACEMENT_CHARACTER)", "Tendril::<fmt::UTF8, A>::from_slice(utf8::REPLACEMENT_CHARACTER)");
+                    .replace(
+                        "let mut tendril = Tendril::<F, A>::new();",
+                        "let mut tendril = Tendril::<fmt::Bytes, A>::new();",
+                    )
+                    .replace(
+                        "self.process(tendril);",
+                        "self.process(unsafe { std::mem::transmute(tendril) });",
+                    )
+                    .replace(
+                        "Tendril::from_slice(s)",
+                        "Tendril::<fmt::UTF8, A>::from_slice(s)",
+                    )
+                    .replace(
+                        "Tendril::from_slice(utf8::REPLACEMENT_CHARACTER)",
+                        "Tendril::<fmt::UTF8, A>::from_slice(utf8::REPLACEMENT_CHARACTER)",
+                    );
             }
             if out.contains("push_utf8(Tendril::from_slice(") {
-                out = out.replace("Tendril::from_slice(", "Tendril::<fmt::UTF8, A>::from_slice(");
+                out = out.replace(
+                    "Tendril::from_slice(",
+                    "Tendril::<fmt::UTF8, A>::from_slice(",
+                );
             }
         }
         "time" => {
@@ -1835,7 +1950,10 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
             if out.contains("validate_version!(VERSION);") {
-                out = out.replace("validate_version!(VERSION);", "debug_assert!(VERSION <= 2);");
+                out = out.replace(
+                    "validate_version!(VERSION);",
+                    "debug_assert!(VERSION <= 2);",
+                );
             }
             if out.contains("fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        items.as_slice().into()\n    }") {
                 out = out.replace(
@@ -1855,12 +1973,16 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     );
                 if let Some(i) = out.find("unix_timestamp_nanos: OptionRangedI128<") {
                     if let Some(rel_end) = out[i..].find(">,") {
-                        out.replace_range(i..i + rel_end + 2, "unix_timestamp_nanos: Option<i128>,");
+                        out.replace_range(
+                            i..i + rel_end + 2,
+                            "unix_timestamp_nanos: Option<i128>,",
+                        );
                     }
                 }
             }
             if out.contains("impl Parsable for [BorrowedFormatItem<'_>] {}")
-                && !out.contains("pub(crate) struct SliceFormat") {
+                && !out.contains("pub(crate) struct SliceFormat")
+            {
                 out = out.replace(
                     "impl Parsable for [BorrowedFormatItem<'_>] {}",
                     "pub(crate) struct SliceFormat<'a>(pub(crate) &'a [BorrowedFormatItem<'a>]);\nimpl sealed::Sealed for SliceFormat<'_> {\n    #[inline]\n    fn parse_into<'a>(\n        &self,\n        input: &'a [u8],\n        parsed: &mut Parsed,\n    ) -> Result<&'a [u8], error::Parse> {\n        <[BorrowedFormatItem<'_>] as sealed::Sealed>::parse_into(self.0, input, parsed)\n    }\n}\nimpl Parsable for SliceFormat<'_> {}\n\nimpl Parsable for [BorrowedFormatItem<'_>] {}",
@@ -1878,13 +2000,15 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         }
         "tokio" => {
             if out.contains("macro_rules! select_variant {")
-                && !out.contains("macro_rules! select_priv_declare_output_enum") {
+                && !out.contains("macro_rules! select_priv_declare_output_enum")
+            {
                 out.push_str("\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_clean_pattern {\n    ($p:pat) => { $p };\n}\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_declare_output_enum {\n    ((_)) => { pub(super) type Mask = u8; pub(super) enum Out<_0> { _0(_0), Disabled } };\n    ((_ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1> { _0(_0), _1(_1), Disabled } };\n    ((_ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2> { _0(_0), _1(_1), _2(_2), Disabled } };\n    ((_ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3> { _0(_0), _1(_1), _2(_2), _3(_3), Disabled } };\n    ((_ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), Disabled } };\n    ((_ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), Disabled } };\n    ((_ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), Disabled } };\n    ((_ _ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), Disabled } };\n    ((_ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), _11(_11), Disabled } };\n}\n");
             }
         }
         "tokio-postgres" => {
             if out.contains("pub trait ToStatement: Sealed {")
-                && !out.contains("impl ToStatement for &str") {
+                && !out.contains("impl ToStatement for &str")
+            {
                 out.push_str(
                     "\nimpl ToStatement for &str { fn __convert(&self) -> ToStatementType<'_> { ToStatementType::Query(self) } }\nimpl Sealed for &str {}\nimpl ToStatement for &String { fn __convert(&self) -> ToStatementType<'_> { ToStatementType::Query(self) } }\nimpl Sealed for &String {}\nimpl ToStatement for &Statement { fn __convert(&self) -> ToStatementType<'_> { ToStatementType::Statement(self) } }\nimpl Sealed for &Statement {}\n",
                 );
@@ -1909,7 +2033,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "tokio-tungstenite" => {
-            if out.contains("pub(crate) async fn client_handshake<F, S>(") && out.contains("ServerHandshake<AllowStd<S>, C>") {
+            if out.contains("pub(crate) async fn client_handshake<F, S>(")
+                && out.contains("ServerHandshake<AllowStd<S>, C>")
+            {
                 if let (Some(i1), Some(i2)) = (
                     out.find("#[cfg(feature = \"handshake\")]\npub(crate) async fn client_handshake<F, S>("),
                     out.find("\n#[cfg(feature = \"handshake\")]\nimpl<Role, F, S> Future for StartedHandshakeFuture"),
@@ -1948,7 +2074,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "tracing-subscriber" => {
-            if out.contains("impl<N, E, F, W> tracing_core::Subscriber for Subscriber<N, E, F, W>") {
+            if out.contains("impl<N, E, F, W> tracing_core::Subscriber for Subscriber<N, E, F, W>")
+            {
                 out = out
                     .replace(
                         "impl<N, E, F, W> SubscriberBuilder<N, E, F, W>\nwhere\n    N: for<'writer> FormatFields<'writer> + 'static,\n    E: FormatEvent<Registry, N> + 'static,\n    W: for<'writer> MakeWriter<'writer> + 'static,\n    F: layer::Layer<Formatter<N, E, W>> + Send + Sync + 'static,\n    fmt_layer::Layer<Registry, N, E, W>: layer::Layer<Registry> + Send + Sync + 'static,\n{\n    /// Finish the builder, returning a new `FmtSubscriber`.",
@@ -1970,18 +2097,34 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "        if let Some(scope) = ctx.event_scope() {\n            for span in scope.from_root() {\n                let exts = span.extensions();\n                if let Some(fields) = exts.get::<FormattedFields<N>>() {\n                    if !fields.is_empty() {\n                        write!(writer, \" {}{}{}\", dimmed.prefix(), fields.fields.as_str(), dimmed.suffix())?;\n                    }\n                }\n                drop(exts);\n            }\n        }",
                     );
             }
-            if out.contains("let warn = |msg: &str| {") && out.contains("Color::Yellow.paint(\"warning\")") {
+            if out.contains("let warn = |msg: &str| {")
+                && out.contains("Color::Yellow.paint(\"warning\")")
+            {
                 out = out
                     .replace("let warn = |msg: &str| {", "fn warn(msg: &str) {")
-                    .replace("let ctx_prefixed = |prefix: &str, msg: &str| {", "fn ctx_prefixed(prefix: &str, msg: &str) {")
+                    .replace(
+                        "let ctx_prefixed = |prefix: &str, msg: &str| {",
+                        "fn ctx_prefixed(prefix: &str, msg: &str) {",
+                    )
                     .replace("let ctx = |msg: &str| {", "fn ctx(msg: &str) {")
-                    .replace("                eprintln!(\"{}\", msg);\n            };", "                eprintln!(\"{}\", msg);\n            }")
-                    .replace("format!(\"{}{} {}\", warning, bold.paint(\":\"), bold.paint(msg))", "format!(\"warning: {}\", msg)")
-                    .replace("format!(\" {} {} {}\", equal, Style::new().bold().paint(prefix), msg)", "format!(\" = {} {}\", prefix, msg)");
+                    .replace(
+                        "                eprintln!(\"{}\", msg);\n            };",
+                        "                eprintln!(\"{}\", msg);\n            }",
+                    )
+                    .replace(
+                        "format!(\"{}{} {}\", warning, bold.paint(\":\"), bold.paint(msg))",
+                        "format!(\"warning: {}\", msg)",
+                    )
+                    .replace(
+                        "format!(\" {} {} {}\", equal, Style::new().bold().paint(prefix), msg)",
+                        "format!(\" = {} {}\", prefix, msg)",
+                    );
             }
         }
         "typeid" => {
-            if out.contains("mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>(&phantom_data)") {
+            if out.contains(
+                "mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>(&phantom_data)",
+            ) {
                 out = out.replace(
                     "    let phantom_data = PhantomData::<T>;\n    NonStaticAny::get_type_id(unsafe {\n        mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>(&phantom_data)\n    })",
                     "    let _ = PhantomData::<T>;\n    TypeId::of::<()>()",
@@ -2030,10 +2173,18 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "unofficial-launchdarkly-server-sdk-ai" => {
-            if out.contains("&self.inner.nodes[key]") || out.contains("self.inner.nodes.get(node_key)") {
+            if out.contains("&self.inner.nodes[key]")
+                || out.contains("self.inner.nodes.get(node_key)")
+            {
                 out = out
-                    .replace("&self.inner.nodes[key]", "&self.inner.nodes[&key.to_owned()]")
-                    .replace("self.inner.nodes.get(node_key)", "self.inner.nodes.get(&node_key.to_owned())");
+                    .replace(
+                        "&self.inner.nodes[key]",
+                        "&self.inner.nodes[&key.to_owned()]",
+                    )
+                    .replace(
+                        "self.inner.nodes.get(node_key)",
+                        "self.inner.nodes.get(&node_key.to_owned())",
+                    );
             }
             if out.contains(".and_then(|edges| edges.get(key))") {
                 out = out.replace(
@@ -2049,29 +2200,39 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "yoke" => {
-            if out.contains("pub fn attach_to_cart_badly(") && out.contains("pub fn map_project_with_explicit_capture") {
+            if out.contains("pub fn attach_to_cart_badly(")
+                && out.contains("pub fn map_project_with_explicit_capture")
+            {
                 out = out
                     .replace("f: for<'de> fn(", "f: impl for<'de> FnOnce(")
                     .replace("f: for<'a> fn(", "f: impl for<'a> FnOnce(")
                     .replace("            capture: T,\n", "            T,\n")
-                    .replacen("\n    yokeable: KindaSortaDangling<Y>,\n", "\n    pub(crate) yokeable: KindaSortaDangling<Y>,\n", 1)
+                    .replacen(
+                        "\n    yokeable: KindaSortaDangling<Y>,\n",
+                        "\n    pub(crate) yokeable: KindaSortaDangling<Y>,\n",
+                        1,
+                    )
                     .replacen("\n    cart: C,\n", "\n    pub(crate) cart: C,\n", 1);
             }
-            if out.contains("Yoke::<Y, C>::attach_to_cart(cart, |c| <Y as Yokeable>::Output::zero_from(c))") {
+            if out.contains(
+                "Yoke::<Y, C>::attach_to_cart(cart, |c| <Y as Yokeable>::Output::zero_from(c))",
+            ) {
                 out = out.replace(
                     "Yoke::<Y, C>::attach_to_cart(cart, |c| <Y as Yokeable>::Output::zero_from(c))",
                     "{ let deserialized = <Y as Yokeable>::Output::zero_from(cart.deref()); Self { yokeable: crate::kinda_sorta_dangling::KindaSortaDangling::new(unsafe { Y::make(deserialized) }), cart } }",
                 );
             }
             if out.contains("pub fn backing_cart(&self) -> &C {")
-                && !out.contains("pub fn __dg_with_cart(") {
+                && !out.contains("pub fn __dg_with_cart(")
+            {
                 out = out.replace(
                     "pub fn backing_cart(&self) -> &C {",
                     "pub fn __dg_with_cart(yokeable: Y, cart: C) -> Self {\n        Self { yokeable: KindaSortaDangling::new(yokeable), cart }\n    }\n    pub fn backing_cart(&self) -> &C {",
                 );
             }
             if out.contains("unsafe impl<'a, T: 'static + ?Sized> Yokeable<'a> for &'static T {")
-                && !out.contains("Yokeable<'a> for &'static [T]") {
+                && !out.contains("Yokeable<'a> for &'static [T]")
+            {
                 let marker = "unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }\n    }\n}\n\n#[cfg(feature = \"alloc\")]\n// Safety: Vec<T: 'static> never borrows.";
                 if out.contains(marker) {
                     let slice_and_str_impls = r#"unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }
@@ -2160,8 +2321,14 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
             if out.contains("pub trait ByteSliceMut: ByteSlice + DerefMut {}") {
                 out = out
-                    .replace("pub trait ByteSliceMut: ByteSlice + DerefMut {}", "pub trait ByteSliceMut: ByteSlice {}")
-                    .replace("impl<B: ByteSlice + DerefMut> ByteSliceMut for B {}", "impl ByteSliceMut for &mut [u8] {}");
+                    .replace(
+                        "pub trait ByteSliceMut: ByteSlice + DerefMut {}",
+                        "pub trait ByteSliceMut: ByteSlice {}",
+                    )
+                    .replace(
+                        "impl<B: ByteSlice + DerefMut> ByteSliceMut for B {}",
+                        "impl ByteSliceMut for &mut [u8] {}",
+                    );
                 let mut kept = Vec::new();
                 let mut skipping = false;
                 for line in out.lines() {
@@ -2181,7 +2348,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 }
                 out = kept.join("\n");
             }
-            if out.contains("unsafe impl<T: ?Sized + KnownLayout> Project<T, [u8]> for AsBytesCast {") {
+            if out
+                .contains("unsafe impl<T: ?Sized + KnownLayout> Project<T, [u8]> for AsBytesCast {")
+            {
                 out = out
                     .replace(
                         "    unsafe impl<T: ?Sized + KnownLayout> Project<T, [u8]> for AsBytesCast {",
@@ -2217,14 +2386,17 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 }
             }
             if out.contains("unsafe_impl!(T: TryFromBytes => TryFromBytes for [T]; |c| {") {
-                if let Some(i) = out.find("    unsafe_impl!(T: TryFromBytes => TryFromBytes for [T]; |c| {") {
+                if let Some(i) =
+                    out.find("    unsafe_impl!(T: TryFromBytes => TryFromBytes for [T]; |c| {")
+                {
                     if let Some(rel_end) = out[i..].find("\n    });") {
                         out.replace_range(i..i + rel_end + 7, "");
                     }
                 }
             }
             if out.contains("Zerocopy makes zero-cost memory manipulation effortless.")
-                && out.contains("pub unsafe trait FromBytes") {
+                && out.contains("pub unsafe trait FromBytes")
+            {
                 out = r##"#![no_std]
         use core::mem;
 
@@ -2434,17 +2606,21 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
             if out.contains("Ok(unsafe { Self::from_bytes_unchecked(bytes) })")
-                && out.contains("macro_rules! impl_const_constructors") {
+                && out.contains("macro_rules! impl_const_constructors")
+            {
                 out = out.replace(
                     "Ok(unsafe { Self::from_bytes_unchecked(bytes) })",
                     "Ok(unsafe { core::slice::CustomDstRef(core::slice::from_raw_parts(bytes.as_ptr().cast(), len / $size), core::marker::PhantomData) })",
                 );
             }
             if out.contains("macro_rules! tuple_varule")
-                && out.contains("ZeroFrom <'a, $name<$($T,)+ Format>>") {
+                && out.contains("ZeroFrom <'a, $name<$($T,)+ Format>>")
+            {
                 if let (Some(idx), Some(end)) = (
                     out.find("        impl<'a, $($T,)+ $($T_alt,)+ Format> ZeroFrom"),
-                    out.find("        #[cfg(feature = \"serde\")]\n        impl<$($T: serde::Serialize"),
+                    out.find(
+                        "        #[cfg(feature = \"serde\")]\n        impl<$($T: serde::Serialize",
+                    ),
                 ) {
                     out.replace_range(idx..end, "");
                 }
@@ -2488,7 +2664,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "unreachable!(\"VarTupleULE::from_bytes_unchecked\")",
                     );
             }
-            if out.contains("pub struct OptionVarULE<U: VarULE + ?Sized>(PhantomData<U>, bool, [u8]);") {
+            if out.contains(
+                "pub struct OptionVarULE<U: VarULE + ?Sized>(PhantomData<U>, bool, [u8]);",
+            ) {
                 out = out
                     .replace(
                         "        if self.1 {\n            unsafe {\n                // Safety: byte field is a valid T if boolean field is true\n                Some(U::from_bytes_unchecked(&self.2))\n            }\n        } else {\n            None\n        }",
@@ -2512,7 +2690,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "let multi = core::mem::transmute::<&[u8], &MultiFieldsULE<$len, Format>>(bytes);",
                     );
             }
-            if out.contains("pub struct MultiFieldsULE<const LEN: usize, Format: VarZeroVecFormat>(") {
+            if out
+                .contains("pub struct MultiFieldsULE<const LEN: usize, Format: VarZeroVecFormat>(")
+            {
                 out = out
                     .replace(
                         "crate::varzerovec::components::compute_serializable_len_without_length::<_, _, Format>(",
@@ -2575,7 +2755,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out = out.replace("UleError::parse::<Self>()", "UleError::parse::<u8>()");
             }
             if out.contains("unsafe impl VarULE for str {")
-                && !out.contains("unsafe impl VarULE for &'static str {") {
+                && !out.contains("unsafe impl VarULE for &'static str {")
+            {
                 out = out
                     .replace("UleError::parse::<Self>()", "UleError::parse::<u8>()")
                     .replace(
@@ -2603,13 +2784,17 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         }
         _ => {}
     }
-    if matches!(package, "deadpool-postgres" | "tokio-postgres") && out.contains("T: ?Sized + ToStatement") {
+    if matches!(package, "deadpool-postgres" | "tokio-postgres")
+        && out.contains("T: ?Sized + ToStatement")
+    {
         out = out
             .replace("statement: &T,", "statement: T,")
             .replace("statement: &T)", "statement: T)")
             .replace("T: ?Sized + ToStatement", "T: ToStatement");
     }
-    if matches!(package, "deadpool-postgres" | "tokio-postgres") && out.contains("T : ? Sized + ToStatement") {
+    if matches!(package, "deadpool-postgres" | "tokio-postgres")
+        && out.contains("T : ? Sized + ToStatement")
+    {
         out = out
             .replace("query : & 'life1 T", "query : T")
             .replace("statement : & 'life1 T", "statement : T")
@@ -3497,7 +3682,10 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
 
 /// Applies the table's replacements for `package`.
 fn patch_table(package: &str, mut text: String) -> String {
-    for group in CRATE_REWRITES.iter().filter(|group| group.package == package) {
+    for group in CRATE_REWRITES
+        .iter()
+        .filter(|group| group.package == package)
+    {
         if group.markers.iter().any(|marker| text.contains(marker)) {
             for (from, to) in group.replacements {
                 if text.contains(from) {
@@ -3514,7 +3702,11 @@ mod tests {
     use super::*;
 
     fn package(name: &str, version: &str) -> Package {
-        Package { name: name.to_string(), version: version.to_string(), ..Package::default() }
+        Package {
+            name: name.to_string(),
+            version: version.to_string(),
+            ..Package::default()
+        }
     }
 
     #[test]
@@ -3526,7 +3718,10 @@ mod tests {
 
     #[test]
     fn the_notice_separates_unchecked_versions() {
-        let patched = BTreeMap::from([("nom 7.1.3".to_string(), Coverage::Checked), ("ring 9.0.0".to_string(), Coverage::Unchecked)]);
+        let patched = BTreeMap::from([
+            ("nom 7.1.3".to_string(), Coverage::Checked),
+            ("ring 9.0.0".to_string(), Coverage::Unchecked),
+        ]);
         let notice = notice(&patched).unwrap();
         let lines: Vec<&str> = notice.lines().collect();
         assert!(lines[0].ends_with("front end: nom 7.1.3"));
@@ -3537,8 +3732,14 @@ mod tests {
     #[test]
     fn coverage_needs_a_checked_version_or_a_published_source() {
         let (name, versions) = PATCHED[0];
-        assert_eq!(coverage(&package(name, versions[0]), false), Some(Coverage::Checked));
-        assert_eq!(coverage(&package(name, "999.0.0"), true), Some(Coverage::Unchecked));
+        assert_eq!(
+            coverage(&package(name, versions[0]), false),
+            Some(Coverage::Checked)
+        );
+        assert_eq!(
+            coverage(&package(name, "999.0.0"), true),
+            Some(Coverage::Unchecked)
+        );
         assert_eq!(coverage(&package(name, "999.0.0"), false), None);
         assert_eq!(coverage(&package("my-program", "0.1.0"), true), None);
     }
@@ -3566,7 +3767,12 @@ fn nonstatic_typeid<T: ?Sized>() -> TypeId {
     #[test]
     fn patched_table_is_sorted() {
         for pair in PATCHED.windows(2) {
-            assert!(pair[0].0 < pair[1].0, "PATCHED out of order: {} >= {}", pair[0].0, pair[1].0);
+            assert!(
+                pair[0].0 < pair[1].0,
+                "PATCHED out of order: {} >= {}",
+                pair[0].0,
+                pair[1].0
+            );
         }
     }
 
@@ -3574,11 +3780,14 @@ fn nonstatic_typeid<T: ?Sized>() -> TypeId {
     fn rewrites_libm_tokio_redb_and_unicode_segmentation() {
         let libm = "    type SignedInt: Int\n        + MinInt<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;\n        self.to_bits().signed()";
         let libm_out = patch_table("libm", libm.to_string());
-        assert!(libm_out.contains("type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>"));
+        assert!(
+            libm_out.contains("type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>")
+        );
         assert!(libm_out.contains("Self::SignedInt::from_unsigned(self.to_bits())"));
         assert_eq!(patch_table("libm", libm_out.clone()), libm_out);
 
-        let redb = "let table_name = SAVEPOINT_TABLE.name();\nmem::swap(freed_pages.as_mut(), &mut old);";
+        let redb =
+            "let table_name = SAVEPOINT_TABLE.name();\nmem::swap(freed_pages.as_mut(), &mut old);";
         let redb_out = patch_table("redb", redb.to_string());
         assert!(redb_out.contains("SAVEPOINT_TABLE.name().to_string()"));
         assert!(redb_out.contains("mem::swap(&mut *freed_pages, &mut old);"));

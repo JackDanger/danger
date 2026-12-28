@@ -47,7 +47,10 @@ fn repeated_empty_transitions_and_concurrent_publishers() {
             });
         }
     });
-    assert_eq!(result.recv_timeout(Duration::from_secs(10)).unwrap(), [0, 10_000, 10_000]);
+    assert_eq!(
+        result.recv_timeout(Duration::from_secs(10)).unwrap(),
+        [0, 10_000, 10_000]
+    );
     worker.join().unwrap();
 }
 

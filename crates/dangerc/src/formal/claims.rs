@@ -29,7 +29,11 @@ pub struct Subject {
 
 /// The `proved` status that `proof` supports for the selected variants of `program`, or why it
 /// supports none.
-pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]) -> Result<Status, String> {
+pub(crate) fn status(
+    proof: &Certificate,
+    program: &Program,
+    variants: &[String],
+) -> Result<Status, String> {
     let set = |all: &[String]| all.iter().cloned().collect::<BTreeSet<_>>();
     if set(&proof.variants) != set(variants) {
         return Err("the proof is of other variants than this run selects".into());
@@ -48,7 +52,12 @@ pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]
         given.insert(Kind::Panic.slug().to_owned());
     }
     given.extend(proof.given.iter().cloned());
-    let free = |name: &str| proof.params.iter().any(|(n, scope)| n == name && *scope == ParamScope::Every);
+    let free = |name: &str| {
+        proof
+            .params
+            .iter()
+            .any(|(n, scope)| n == name && *scope == ParamScope::Every)
+    };
     let scope = if !proof.assumptions.is_empty() {
         Scope::Constrained
     } else if proof.bounds.is_empty() && program.params.iter().all(|p| free(&p.name)) {
@@ -77,7 +86,10 @@ pub(super) fn covers(proof: &Certificate, program: &Program) -> String {
         out.push_str(&format!(", only where {}", proof.assumptions.join(" and ")));
     }
     if !proof.bounds.is_empty() {
-        out.push_str(&format!(", for every value of the params where {}", proof.bounds.join(" and ")));
+        out.push_str(&format!(
+            ", for every value of the params where {}",
+            proof.bounds.join(" and ")
+        ));
     }
     if proof.order == MemoryOrder::Weaker {
         out.push_str(", whatever value a read weaker than `seqcst` returns");
@@ -89,11 +101,17 @@ pub(super) fn covers(proof: &Certificate, program: &Program) -> String {
 /// can be part of the step before it. No claim can read a lock's owner or a mailbox, so none is known
 /// to tell the two step sizes apart, but a proof for the larger steps is no evidence of that.
 pub(crate) fn coarse_only(claims: &mut [Claim], program: &Program) {
-    let locks = program.shared.iter().any(|s| matches!(s.kind, SharedKind::Mutex { .. }));
+    let locks = program
+        .shared
+        .iter()
+        .any(|s| matches!(s.kind, SharedKind::Mutex { .. }));
     if !locks && program.procs.iter().all(|p| p.mailbox.is_none()) {
         return;
     }
-    for claim in claims.iter_mut().filter(|c| matches!(c.status, Status::Proved { .. })) {
+    for claim in claims
+        .iter_mut()
+        .filter(|c| matches!(c.status, Status::Proved { .. }))
+    {
         claim.status = Status::Unchecked;
         claim.reason = "proved for the default steps, which join an unlock or a send to the step before it. --fine tests that joining, so a \
                         proof that takes it for granted does not count here"
@@ -108,40 +126,83 @@ pub(crate) fn coarse_only(claims: &mut [Claim], program: &Program) {
 pub(crate) fn confirm(findings: &mut [Finding], source: &crate::Source, inv: &crate::Invocation) {
     let mut known = BTreeMap::new();
     for finding in findings {
-        let Some(about) = finding.subject.as_mut() else { continue };
-        let Some(values) = about.run.clone() else { continue };
+        let Some(about) = finding.subject.as_mut() else {
+            continue;
+        };
+        let Some(values) = about.run.clone() else {
+            continue;
+        };
         let broken = known.entry(values.clone()).or_insert_with(|| {
-            if inv.command == "check" && !about.elsewhere { Ok(Vec::new()) } else { crate::search::broken_at(source, inv, &values, None) }
+            if inv.command == "check" && !about.elsewhere {
+                Ok(Vec::new())
+            } else {
+                crate::search::broken_at(source, inv, &values, None)
+            }
         });
         let why = match broken {
             Ok(broken) if broken.contains(&about.id) => {
                 if about.elsewhere {
-                    about.reason.push_str(", with other values of the params than the model's");
+                    about
+                        .reason
+                        .push_str(", with other values of the params than the model's");
                 }
                 continue;
             }
-            Ok(_) if inv.command == "check" && !about.elsewhere => "the search did not reach it".to_owned(),
+            Ok(_) if inv.command == "check" && !about.elsewhere => {
+                "the search did not reach it".to_owned()
+            }
             Ok(_) => unreached(),
             Err(why) => why.clone(),
         };
-        let with: Vec<String> = values.iter().map(|(name, v)| format!("{name} = {v}")).collect();
-        let with = if with.is_empty() { String::new() } else { format!(" with {}", with.join(", ")) };
-        let reason = format!("the prover names a run that breaks it{with}, but {why}, so it is not known to be one");
-        let next = if about.elsewhere { about.next.clone() } else { format!("check again with --max-states {}", 100 * crate::search::AGAIN) };
-        finding.message = finding.message.replacen(&about.reason, &reason, 1).replacen(&about.next, &next, 1);
+        let with: Vec<String> = values
+            .iter()
+            .map(|(name, v)| format!("{name} = {v}"))
+            .collect();
+        let with = if with.is_empty() {
+            String::new()
+        } else {
+            format!(" with {}", with.join(", "))
+        };
+        let reason = format!(
+            "the prover names a run that breaks it{with}, but {why}, so it is not known to be one"
+        );
+        let next = if about.elsewhere {
+            about.next.clone()
+        } else {
+            format!(
+                "check again with --max-states {}",
+                100 * crate::search::AGAIN
+            )
+        };
+        finding.message = finding
+            .message
+            .replacen(&about.reason, &reason, 1)
+            .replacen(&about.next, &next, 1);
         (about.reason, about.next, about.run) = (reason, next, None);
     }
 }
 
 fn unreached() -> String {
-    format!("a search of up to {} states there did not reach it", crate::search::AGAIN)
+    format!(
+        "a search of up to {} states there did not reach it",
+        crate::search::AGAIN
+    )
 }
 
 /// Whether the explorer finds a run with `values` that contradicts `fact`, or why it found none.
-pub(crate) fn contradicts(source: &crate::Source, inv: &crate::Invocation, values: &[(String, u64)], fact: Option<&crate::ast::Tokens>) -> Result<(), String> {
+pub(crate) fn contradicts(
+    source: &crate::Source,
+    inv: &crate::Invocation,
+    values: &[(String, u64)],
+    fact: Option<&crate::ast::Tokens>,
+) -> Result<(), String> {
     let fact = fact.ok_or("it names a fact that was not suggested")?;
     let broken = crate::search::broken_at(source, inv, values, Some(fact))?;
-    if broken.iter().any(|id| id == crate::search::SUGGESTED) { Ok(()) } else { Err(unreached()) }
+    if broken.iter().any(|id| id == crate::search::SUGGESTED) {
+        Ok(())
+    } else {
+        Err(unreached())
+    }
 }
 
 /// The prover's answers. Findings that name no claim say nothing about any.
@@ -162,11 +223,22 @@ pub(crate) fn answers(findings: &[Finding], program: &Program, variants: &[Strin
                 next: String::new(),
                 accepted: None,
             });
-        } else if let (Some(about), Severity::Error | Severity::Warning) = (&finding.subject, finding.severity) {
+        } else if let (Some(about), Severity::Error | Severity::Warning) =
+            (&finding.subject, finding.severity)
+        {
             let (status, reason) = if about.declined {
-                (Status::Unchecked, format!("the prover declined: {}", about.reason))
+                (
+                    Status::Unchecked,
+                    format!("the prover declined: {}", about.reason),
+                )
             } else {
-                (Status::Unproved { stuck: about.stuck.clone(), elsewhere: about.elsewhere }, about.reason.clone())
+                (
+                    Status::Unproved {
+                        stuck: about.stuck.clone(),
+                        elsewhere: about.elsewhere,
+                    },
+                    about.reason.clone(),
+                )
             };
             out.push(Claim {
                 kind: about.kind,
@@ -182,11 +254,19 @@ pub(crate) fn answers(findings: &[Finding], program: &Program, variants: &[Strin
     // A refusal of the whole program is an answer of a kind for each claim the prover is for.
     let refusals: Vec<&str> = findings
         .iter()
-        .filter(|f| f.severity == Severity::Error && f.analysis == "unbounded" && f.subject.is_none())
+        .filter(|f| {
+            f.severity == Severity::Error && f.analysis == "unbounded" && f.subject.is_none()
+        })
         .map(|f| f.message.as_str())
         .collect();
-    let declared = [(Kind::Invariant, &program.invariants), (Kind::Transition, &program.transitions)];
-    for (kind, claim) in declared.into_iter().flat_map(|(kind, list)| list.iter().map(move |c| (kind, c))) {
+    let declared = [
+        (Kind::Invariant, &program.invariants),
+        (Kind::Transition, &program.transitions),
+    ];
+    for (kind, claim) in declared
+        .into_iter()
+        .flat_map(|(kind, list)| list.iter().map(move |c| (kind, c)))
+    {
         if !refusals.is_empty() && !out.iter().any(|c| c.id == claim.name) {
             out.push(Claim {
                 kind,
@@ -237,31 +317,122 @@ mod tests {
     fn every_field_of_a_certificate_narrows_the_claim_or_turns_it_down() {
         let given = |c: &Certificate| proved(c).1;
         assert_eq!(proved(&whole()), (Scope::Every, Vec::new()));
-        assert_eq!(given(&Certificate { arithmetic: Arithmetic::UntilOverflow, ..whole() }), ["overflow"]);
-        assert_eq!(given(&Certificate { arithmetic: Arithmetic::Unbounded, ..whole() }), ["overflow"]);
-        assert_eq!(given(&Certificate { outlives_panics: false, ..whole() }), ["panic"]);
-        assert_eq!(given(&Certificate { given: vec!["other".into()], ..whole() }), ["other"]);
-        let held = Certificate { params: vec![("N".into(), ParamScope::Only("2".into()))], ..whole() };
+        assert_eq!(
+            given(&Certificate {
+                arithmetic: Arithmetic::UntilOverflow,
+                ..whole()
+            }),
+            ["overflow"]
+        );
+        assert_eq!(
+            given(&Certificate {
+                arithmetic: Arithmetic::Unbounded,
+                ..whole()
+            }),
+            ["overflow"]
+        );
+        assert_eq!(
+            given(&Certificate {
+                outlives_panics: false,
+                ..whole()
+            }),
+            ["panic"]
+        );
+        assert_eq!(
+            given(&Certificate {
+                given: vec!["other".into()],
+                ..whole()
+            }),
+            ["other"]
+        );
+        let held = Certificate {
+            params: vec![("N".into(), ParamScope::Only("2".into()))],
+            ..whole()
+        };
         assert_eq!(proved(&held).0, Scope::Model);
-        assert_eq!(proved(&Certificate { params: Vec::new(), ..whole() }).0, Scope::Model, "a param the proof does not mention");
-        assert_eq!(proved(&Certificate { assumptions: vec!["N <= 5".into()], ..whole() }).0, Scope::Constrained);
-        assert_eq!(proved(&Certificate { bounds: vec!["N <= 9".into()], ..whole() }).0, Scope::Model);
-        let other = Certificate { variants: vec!["bug".into()], ..whole() };
+        assert_eq!(
+            proved(&Certificate {
+                params: Vec::new(),
+                ..whole()
+            })
+            .0,
+            Scope::Model,
+            "a param the proof does not mention"
+        );
+        assert_eq!(
+            proved(&Certificate {
+                assumptions: vec!["N <= 5".into()],
+                ..whole()
+            })
+            .0,
+            Scope::Constrained
+        );
+        assert_eq!(
+            proved(&Certificate {
+                bounds: vec!["N <= 9".into()],
+                ..whole()
+            })
+            .0,
+            Scope::Model
+        );
+        let other = Certificate {
+            variants: vec!["bug".into()],
+            ..whole()
+        };
         assert!(status(&other, &program(""), &[]).is_err());
-        let weak = Certificate { order: MemoryOrder::Weaker, ..whole() };
+        let weak = Certificate {
+            order: MemoryOrder::Weaker,
+            ..whole()
+        };
         assert!(covers(&weak, &program("")).contains("weaker than `seqcst`"));
-        assert!(status(&Certificate { engine: Engine::Locations, ..weak }, &program(""), &[]).is_err());
+        assert!(status(
+            &Certificate {
+                engine: Engine::Locations,
+                ..weak
+            },
+            &program(""),
+            &[]
+        )
+        .is_err());
     }
 
     #[test]
     fn a_failed_proof_carries_its_stuck_step_and_an_unnamed_finding_answers_nothing() {
-        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, run: None, declined: false, next: "n".into() };
-        let declined = Finding::warn("m", "induction", None, "long").about(Subject { declined: true, ..subject.clone() });
+        let subject = Subject {
+            kind: Kind::Invariant,
+            id: "i".into(),
+            reason: "r".into(),
+            stuck: Some("s".into()),
+            elsewhere: false,
+            run: None,
+            declined: false,
+            next: "n".into(),
+        };
+        let declined = Finding::warn("m", "induction", None, "long").about(Subject {
+            declined: true,
+            ..subject.clone()
+        });
         let failed = Finding::error("m", "unbounded", Some(3), "long").about(subject);
-        let all = answers(&[failed, Finding::pass("m", "scope", None, "x")], &program(""), &[]);
+        let all = answers(
+            &[failed, Finding::pass("m", "scope", None, "x")],
+            &program(""),
+            &[],
+        );
         assert_eq!(all.len(), 1);
-        assert_eq!((all[0].line, all[0].status.clone()), (Some(3), Status::Unproved { stuck: Some("s".into()), elsewhere: false }));
+        assert_eq!(
+            (all[0].line, all[0].status.clone()),
+            (
+                Some(3),
+                Status::Unproved {
+                    stuck: Some("s".into()),
+                    elsewhere: false
+                }
+            )
+        );
         let all = answers(&[declined], &program(""), &[]);
-        assert_eq!((all[0].status.clone(), all[0].reason.as_str()), (Status::Unchecked, "the prover declined: r"));
+        assert_eq!(
+            (all[0].status.clone(), all[0].reason.as_str()),
+            (Status::Unchecked, "the prover declined: r")
+        );
     }
 }

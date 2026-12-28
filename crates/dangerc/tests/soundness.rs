@@ -1,12 +1,12 @@
 //! The checker agrees with the exhaustive runs that `formal/soundness.rs`
 //! holds the proofs against, and never breaks a claim that `--prove` accepts.
 
-#[path = "support/programs.rs"]
-mod programs;
 #[path = "support/faults.rs"]
 mod faults;
 #[path = "../src/formal/soundness/placing.rs"]
 mod placing;
+#[path = "support/programs.rs"]
+mod programs;
 
 #[path = "support/messages.rs"]
 mod messages;
@@ -27,18 +27,30 @@ fn check(path: &std::path::Path, prove: bool) -> (bool, String) {
         command.arg("--prove");
     }
     let out = command.output().unwrap();
-    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    (
+        out.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
 }
 
 /// `DANGER_SOUNDNESS_CHECKS` and `DANGER_SOUNDNESS_SEED` widen the search.
 fn setting(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().map_or(default, |v| v.parse().unwrap())
+    std::env::var(name)
+        .ok()
+        .map_or(default, |v| v.parse().unwrap())
 }
 
 #[test]
 fn proofs_hold_in_the_checker() {
     assert!(
-        Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()),
+        Command::new("z3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success()),
         "install z3 and put it on PATH: without it this test checks nothing"
     );
     let dir = std::env::temp_dir().join(format!("danger_soundness_{}", std::process::id()));
@@ -62,20 +74,30 @@ fn proofs_hold_in_the_checker() {
             if broken < wanted {
                 broken += 1;
                 let (passed, report) = check(&path, false);
-                assert!(!passed, "seed {seed}: the checker misses a broken claim\n{report}\n{source}");
+                assert!(
+                    !passed,
+                    "seed {seed}: the checker misses a broken claim\n{report}\n{source}"
+                );
             }
         } else if proved < wanted {
             let (accepted, report) = check(&path, true);
             if report.contains("error: --prove") {
                 continue;
             }
-            assert!(!report.contains("invariant `claim` violated"), "seed {seed}\n{report}\n{source}");
+            assert!(
+                !report.contains("invariant `claim` violated"),
+                "seed {seed}\n{report}\n{source}"
+            );
             if report.contains("RESULT: REFUSED") {
                 refused += 1;
                 continue;
             }
             proved += 1;
-            assert_eq!(accepted, outcome == Outcome::Holds { stopped: false }, "seed {seed}\n{report}\n{source}");
+            assert_eq!(
+                accepted,
+                outcome == Outcome::Holds { stopped: false },
+                "seed {seed}\n{report}\n{source}"
+            );
         }
     }
     println!("{proved} proofs and {broken} broken claims checked, {refused} not compared: the program was refused");
@@ -112,11 +134,20 @@ fn message_runs_agree_with_the_checker() {
         let source = program.source();
         std::fs::write(&path, &source).unwrap();
         let (passed, report) = check(&path, false);
-        assert!(report.contains("RESULT:"), "seed {seed}: the checker did not run\n{report}\n{source}");
+        assert!(
+            report.contains("RESULT:"),
+            "seed {seed}: the checker did not run\n{report}\n{source}"
+        );
         match outcome {
-            messages::Outcome::Broken => assert!(!passed, "seed {seed}: the checker misses a broken claim\n{report}\n{source}"),
+            messages::Outcome::Broken => assert!(
+                !passed,
+                "seed {seed}: the checker misses a broken claim\n{report}\n{source}"
+            ),
             messages::Outcome::Holds { stopped } => {
-                assert!(!report.contains("`claim` violated"), "seed {seed}: the checker breaks a claim that holds\n{report}\n{source}");
+                assert!(
+                    !report.contains("`claim` violated"),
+                    "seed {seed}: the checker breaks a claim that holds\n{report}\n{source}"
+                );
                 assert_eq!(passed, !stopped, "seed {seed}\n{report}\n{source}");
             }
             messages::Outcome::Unfinished => {}
@@ -143,7 +174,9 @@ fn claims_about_sets_and_messages_agree_with_the_checker() {
             break;
         }
         let telling = telling::Telling::random(&mut Rng::new(seed));
-        let Some(verdicts) = telling.broken(true, 5_000) else { continue };
+        let Some(verdicts) = telling.broken(true, 5_000) else {
+            continue;
+        };
         let breaks = verdicts.iter().any(|b| b.despite(true));
         let kind = if breaks { &mut broken } else { &mut holding };
         if *kind >= wanted {
@@ -153,10 +186,19 @@ fn claims_about_sets_and_messages_agree_with_the_checker() {
         let source = telling.source();
         std::fs::write(&path, &source).unwrap();
         let (passed, report) = check(&path, false);
-        assert!(report.contains("RESULT:"), "seed {seed}: the checker did not run\n{report}\n{source}");
-        assert!(!(breaks && passed), "seed {seed}: the checker misses a broken claim\n{report}\n{source}");
+        assert!(
+            report.contains("RESULT:"),
+            "seed {seed}: the checker did not run\n{report}\n{source}"
+        );
+        assert!(
+            !(breaks && passed),
+            "seed {seed}: the checker misses a broken claim\n{report}\n{source}"
+        );
         let late = verdicts.iter().any(|b| b.despite(false));
-        assert!(breaks || late || !report.contains("INVARIANT VIOLATED"), "seed {seed}: the checker breaks a claim that holds\n{report}\n{source}");
+        assert!(
+            breaks || late || !report.contains("INVARIANT VIOLATED"),
+            "seed {seed}: the checker breaks a claim that holds\n{report}\n{source}"
+        );
     }
     println!("{holding} programs whose claims hold and {broken} with a broken one checked");
     for name in ["random.dg", "Cargo.toml"] {
@@ -178,7 +220,10 @@ fn the_checker_sees_the_moment_after_a_release() {
             break;
         }
         let program = regions::Program::random(&mut Rng::new(seed));
-        let (Some(seen), Some(coarse)) = (program.run(true, 5_000), program.run(false, 5_000)) else { continue };
+        let (Some(seen), Some(coarse)) = (program.run(true, 5_000), program.run(false, 5_000))
+        else {
+            continue;
+        };
         let fails = |s: &regions::Seen| s.panic || s.deadlock || s.broken.contains(&true);
         let kind = usize::from(fails(&seen)) + usize::from(fails(&seen) && !fails(&coarse));
         if kinds[kind] >= wanted {
@@ -188,24 +233,57 @@ fn the_checker_sees_the_moment_after_a_release() {
         let source = program.source();
         std::fs::write(&path, &source).unwrap();
         for fine in [false, true] {
-            let out = Command::new(env!("CARGO_BIN_EXE_danger")).arg("check").arg(&path).args(fine.then_some("--fine")).output().unwrap();
-            let report = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            assert!(report.contains("RESULT:"), "seed {seed}: the checker did not run\n{report}\n{source}");
-            assert_eq!(out.status.success(), !fails(&seen), "seed {seed}, fine {fine}: {seen:?}\n{report}\n{source}");
+            let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+                .arg("check")
+                .arg(&path)
+                .args(fine.then_some("--fine"))
+                .output()
+                .unwrap();
+            let report = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                report.contains("RESULT:"),
+                "seed {seed}: the checker did not run\n{report}\n{source}"
+            );
+            assert_eq!(
+                out.status.success(),
+                !fails(&seen),
+                "seed {seed}, fine {fine}: {seen:?}\n{report}\n{source}"
+            );
         }
     }
-    println!("{} programs that pass, {} that fail, {} that fail only right after a release", kinds[0], kinds[1], kinds[2]);
+    println!(
+        "{} programs that pass, {} that fail, {} that fail only right after a release",
+        kinds[0], kinds[1], kinds[2]
+    );
 }
 
 /// What the report says of a claim, as `outcome`.
 fn outcome<'t>(report: &'t str, id: &str) -> &'t str {
-    let of = report.split(&format!("\"id\":\"{id}\"")).nth(1).unwrap_or_else(|| panic!("no `{id}` in {report}"));
-    of.split("\"outcome\":\"").nth(1).unwrap().split('"').next().unwrap()
+    let of = report
+        .split(&format!("\"id\":\"{id}\""))
+        .nth(1)
+        .unwrap_or_else(|| panic!("no `{id}` in {report}"));
+    of.split("\"outcome\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
 }
 
 #[test]
 fn the_checker_finds_the_faults_that_a_plain_run_finds() {
-    assert!(Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()), "install z3 and put it on PATH");
+    assert!(
+        Command::new("z3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "install z3 and put it on PATH"
+    );
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("faults");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -223,31 +301,67 @@ fn the_checker_finds_the_faults_that_a_plain_run_finds() {
         tried += 1;
         let source = program.source();
         std::fs::write(&path, &source).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["check", "--json"]).args(if tried % 2 == 0 { &["--prove"][..] } else { &[] }).arg(&path).output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+            .args(["check", "--json"])
+            .args(if tried % 2 == 0 {
+                &["--prove"][..]
+            } else {
+                &[]
+            })
+            .arg(&path)
+            .output()
+            .unwrap();
         let report = String::from_utf8_lossy(&out.stdout).into_owned();
         if report.contains("this operation will panic at runtime") {
             continue;
         }
         if report.contains("\"outcome\":\"error\"") {
-            assert!(seen.panic || seen.overflow, "seed {seed}: the checker did not run\n{report}\n{source}");
+            assert!(
+                seen.panic || seen.overflow,
+                "seed {seed}: the checker did not run\n{report}\n{source}"
+            );
             continue;
         }
-        let faults = [("panic", seen.panic), ("overflow", seen.overflow), ("deadlock", seen.deadlock), (faults::CLAIMS[0], seen.broken[0]), (faults::CLAIMS[1], seen.broken[1])];
+        let faults = [
+            ("panic", seen.panic),
+            ("overflow", seen.overflow),
+            ("deadlock", seen.deadlock),
+            (faults::CLAIMS[0], seen.broken[0]),
+            (faults::CLAIMS[1], seen.broken[1]),
+        ];
         for (id, reached) in faults {
             match outcome(&report, id) {
-                "broken" => assert!(reached, "seed {seed}: no run breaks `{id}`\n{report}\n{source}"),
-                "settled" => assert!(!reached, "seed {seed}: a run breaks `{id}`\n{report}\n{source}"),
+                "broken" => assert!(
+                    reached,
+                    "seed {seed}: no run breaks `{id}`\n{report}\n{source}"
+                ),
+                "settled" => assert!(
+                    !reached,
+                    "seed {seed}: a run breaks `{id}`\n{report}\n{source}"
+                ),
                 _ => {}
             }
         }
         let clean = faults.iter().all(|(_, reached)| !reached);
-        assert_eq!(clean, !faults.iter().any(|(id, _)| outcome(&report, id) == "broken"), "seed {seed}\n{report}\n{source}");
+        assert_eq!(
+            clean,
+            !faults
+                .iter()
+                .any(|(id, _)| outcome(&report, id) == "broken"),
+            "seed {seed}\n{report}\n{source}"
+        );
     }
 }
 
 #[test]
 fn the_checker_agrees_with_a_plain_run_wherever_an_expression_stands() {
-    assert!(Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()), "install z3 and put it on PATH");
+    assert!(
+        Command::new("z3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "install z3 and put it on PATH"
+    );
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("places");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -263,7 +377,11 @@ fn the_checker_agrees_with_a_plain_run_wherever_an_expression_stands() {
         }
         let source = placed.source();
         std::fs::write(&path, &source).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["check", "--json", "--prove"]).arg(&path).output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+            .args(["check", "--json", "--prove"])
+            .arg(&path)
+            .output()
+            .unwrap();
         let report = String::from_utf8_lossy(&out.stdout).into_owned();
         if report.contains("\"outcome\":\"error\"") {
             continue;
@@ -271,14 +389,33 @@ fn the_checker_agrees_with_a_plain_run_wherever_an_expression_stands() {
         tried += 1;
         let seen = placed.reached(true, true);
         for (k, broken) in placed.broken(true).iter().enumerate() {
-            assert!(!seen.broken[k] || broken.somehow(), "seed {seed}: `c{k}`\n{source}");
-            assert!(!broken.despite([true, true]) || seen.broken[k], "seed {seed}: `c{k}`\n{source}");
+            assert!(
+                !seen.broken[k] || broken.somehow(),
+                "seed {seed}: `c{k}`\n{source}"
+            );
+            assert!(
+                !broken.despite([true, true]) || seen.broken[k],
+                "seed {seed}: `c{k}`\n{source}"
+            );
         }
-        let claims = seen.broken.iter().enumerate().map(|(k, broken)| (format!("c{k}"), *broken));
-        for (id, reached) in claims.chain([("panic".to_owned(), seen.panic), ("overflow".to_owned(), seen.overflow)]) {
+        let claims = seen
+            .broken
+            .iter()
+            .enumerate()
+            .map(|(k, broken)| (format!("c{k}"), *broken));
+        for (id, reached) in claims.chain([
+            ("panic".to_owned(), seen.panic),
+            ("overflow".to_owned(), seen.overflow),
+        ]) {
             match outcome(&report, &id) {
-                "broken" => assert!(reached, "seed {seed}: no run breaks `{id}`\n{report}\n{source}"),
-                "settled" => assert!(!reached, "seed {seed}: a run breaks `{id}`\n{report}\n{source}"),
+                "broken" => assert!(
+                    reached,
+                    "seed {seed}: no run breaks `{id}`\n{report}\n{source}"
+                ),
+                "settled" => assert!(
+                    !reached,
+                    "seed {seed}: a run breaks `{id}`\n{report}\n{source}"
+                ),
                 _ => {}
             }
         }

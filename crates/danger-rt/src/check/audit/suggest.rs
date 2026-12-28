@@ -92,7 +92,11 @@ impl Rule {
     }
 
     fn cells(&self) -> Vec<usize> {
-        self.when.iter().map(|&(c, _)| c).chain(self.then.into_iter().flat_map(Atom::cells)).collect()
+        self.when
+            .iter()
+            .map(|&(c, _)| c)
+            .chain(self.then.into_iter().flat_map(Atom::cells))
+            .collect()
     }
 }
 
@@ -106,7 +110,13 @@ struct Table {
     params: Vec<(&'static str, &'static str, i64)>,
 }
 
-fn row_of<M: Audited>(s: &M::State, buffer: &mut Vec<i64>, all: usize, kept: &[usize], out: &mut Vec<i64>) {
+fn row_of<M: Audited>(
+    s: &M::State,
+    buffer: &mut Vec<i64>,
+    all: usize,
+    kept: &[usize],
+    out: &mut Vec<i64>,
+) {
     buffer.clear();
     M::values(s, buffer);
     let whole = buffer.len() == all;
@@ -120,18 +130,30 @@ fn finished_expr<M: Audited>(processes: usize) -> String {
     let mut sets: Vec<(String, bool)> = Vec::new();
     for pid in (0..processes).filter(|&p| !M::is_daemon(p)) {
         let name = M::process_name(pid);
-        let set = (name.split('[').next().unwrap_or_default().to_string(), name.contains('['));
+        let set = (
+            name.split('[').next().unwrap_or_default().to_string(),
+            name.contains('['),
+        );
         if !sets.contains(&set) {
             sets.push(set);
         }
     }
     sets.iter()
-        .map(|(set, indexed)| if *indexed { format!("forall p in {set} {{ p.done() }}") } else { format!("{set}[0].done()") })
+        .map(|(set, indexed)| {
+            if *indexed {
+                format!("forall p in {set} {{ p.done() }}")
+            } else {
+                format!("{set}[0].done()")
+            }
+        })
         .collect::<Vec<_>>()
         .join(" && ")
 }
 
-pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::State>)]) -> Vec<Claim> {
+pub(super) fn claims<M: Audited>(
+    original: &Original<M::State>,
+    gaps: &[(u32, Gap<M::State>)],
+) -> Vec<Claim> {
     let mut found = progress::<M>(original, gaps);
     let init = &original.states[0];
     let every = M::cells(init);
@@ -141,10 +163,21 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
         return found;
     }
     let all = every.len();
-    let kept: Vec<usize> = (0..all).filter(|&k| buffer[k] != OPAQUE && every[k].nameable).collect();
+    let kept: Vec<usize> = (0..all)
+        .filter(|&k| buffer[k] != OPAQUE && every[k].nameable)
+        .collect();
     let mut cells: Vec<Cell> = kept.iter().map(|&k| every[k].clone()).collect();
     let finished = cells.len();
-    cells.push(Cell { nameable: true, expr: finished_expr::<M>(original.processes), ty: "bool", of: String::new(), coded: false, member: None, element: None, what: What::Done });
+    cells.push(Cell {
+        nameable: true,
+        expr: finished_expr::<M>(original.processes),
+        ty: "bool",
+        of: String::new(),
+        coded: false,
+        member: None,
+        element: None,
+        what: What::Done,
+    });
     let stride = (original.states.len() * cells.len()).div_ceil(TABLE).max(1);
     let mut rows = Vec::new();
     for s in original.states.iter().step_by(stride) {
@@ -160,7 +193,14 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
             })
         })
         .collect();
-    let table = Table { count: rows.len() / width, cells, rows, finished, few, params: M::params() };
+    let table = Table {
+        count: rows.len() / width,
+        cells,
+        rows,
+        finished,
+        few,
+        params: M::params(),
+    };
 
     let broken: Vec<(u32, Vec<i64>)> = gaps
         .iter()
@@ -176,13 +216,27 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
     let named = |number: u32| {
         let gap = gaps.iter().find(|(n, _)| *n == number).map(|(_, gap)| gap);
         let odd = gap.map(|g| g.odd.as_slice()).unwrap_or_default();
-        (0..table.width()).filter(|&c| odd.contains(&table.cells[c].expr)).collect::<Vec<_>>()
+        (0..table.width())
+            .filter(|&c| odd.contains(&table.cells[c].expr))
+            .collect::<Vec<_>>()
     };
     let named: Vec<Vec<usize>> = broken.iter().map(|(number, _)| named(*number)).collect();
-    let rules = super::in_parallel(broken.len(), || (), |(), k| {
-        let rules = table.rules(&broken[k].1, &named[k]);
-        if rules.is_empty() { table.pinned(&broken[k].1[..width.min(broken[k].1.len())], &named[k]).map(|rule| (PINNED, rule)).into_iter().collect() } else { rules }
-    });
+    let rules = super::in_parallel(
+        broken.len(),
+        || (),
+        |(), k| {
+            let rules = table.rules(&broken[k].1, &named[k]);
+            if rules.is_empty() {
+                table
+                    .pinned(&broken[k].1[..width.min(broken[k].1.len())], &named[k])
+                    .map(|rule| (PINNED, rule))
+                    .into_iter()
+                    .collect()
+            } else {
+                rules
+            }
+        },
+    );
     let catches = |rule: &Rule, rows: &[i64]| rows.chunks(width).any(|row| !rule.holds(row));
     let mut covered: HashSet<u32> = HashSet::new();
     let mut picked: Vec<(Rule, Vec<u32>)> = Vec::new();
@@ -194,14 +248,29 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
         let best = rules
             .iter()
             .map(|(cost, rule)| {
-                let breaks: Vec<u32> = broken.iter().filter(|(n, rows)| !covered.contains(n) && catches(rule, rows)).map(|(n, _)| *n).collect();
+                let breaks: Vec<u32> = broken
+                    .iter()
+                    .filter(|(n, rows)| !covered.contains(n) && catches(rule, rows))
+                    .map(|(n, _)| *n)
+                    .collect();
                 (*cost - 2 * (breaks.len() as i64 - 1).min(4), rule, breaks)
             })
             .min_by_key(|(cost, _, _)| *cost);
-        let here = gaps.iter().find(|(n, _)| n == number).and_then(|(_, gap)| gap.here.clone());
-        if let (Some((line, holds)), true) = (here, best.as_ref().is_none_or(|(cost, _, _)| *cost > HERE)) {
+        let here = gaps
+            .iter()
+            .find(|(n, _)| n == number)
+            .and_then(|(_, gap)| gap.here.clone());
+        if let (Some((line, holds)), true) =
+            (here, best.as_ref().is_none_or(|(cost, _, _)| *cost > HERE))
+        {
             covered.insert(*number);
-            found.push(Claim { kind: "assert", name: line.to_string(), expr: holds, breaks: vec![*number], spare: false });
+            found.push(Claim {
+                kind: "assert",
+                name: line.to_string(),
+                expr: holds,
+                breaks: vec![*number],
+                spare: false,
+            });
             spares.extend(best.map(|(_, rule, _)| (rule.clone(), vec![*number])));
             continue;
         }
@@ -213,13 +282,22 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
     let first = picked.len();
     for (k, (rule, breaks)) in picked.into_iter().chain(spares).enumerate() {
         let expr = table.expr(&rule);
-        found.push(Claim { kind: "invariant", name: format!("suggested_{}", found.len() + 1), expr, breaks, spare: k >= first });
+        found.push(Claim {
+            kind: "invariant",
+            name: format!("suggested_{}", found.len() + 1),
+            expr,
+            breaks,
+            spare: k >= first,
+        });
     }
     found
 }
 
 /// One property for each goal that a break loses.
-fn progress<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::State>)]) -> Vec<Claim> {
+fn progress<M: Audited>(
+    original: &Original<M::State>,
+    gaps: &[(u32, Gap<M::State>)],
+) -> Vec<Claim> {
     let mut found: Vec<(Goal, Vec<u32>)> = Vec::new();
     for (number, gap) in gaps {
         let Some(goal) = gap.lost else { continue };
@@ -228,19 +306,39 @@ fn progress<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::Stat
             None => found.push((goal, vec![*number])),
         }
     }
-    let set = |pid: usize| M::process_name(pid).split('[').next().unwrap_or_default().to_string();
+    let set = |pid: usize| {
+        M::process_name(pid)
+            .split('[')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
     found
         .into_iter()
         .enumerate()
         .map(|(k, (goal, breaks))| {
-            let members: Vec<usize> = (0..original.processes).filter(|&p| set(p) == set(goal.pid)).collect();
-            let everyone = members.len() > 1 && members.iter().all(|&pid| original.seen.progress.contains(&Goal { pid, ..goal }));
+            let members: Vec<usize> = (0..original.processes)
+                .filter(|&p| set(p) == set(goal.pid))
+                .collect();
+            let everyone = members.len() > 1
+                && members
+                    .iter()
+                    .all(|&pid| original.seen.progress.contains(&Goal { pid, ..goal }));
             let expr = goal.expr::<M>();
             let (name, expr) = match (everyone, expr.split_once(']')) {
-                (true, Some((_, rest))) => (format!("suggested_{} for i in 0..{}", k + 1, members.len()), format!("{}[i]{rest}", set(goal.pid))),
+                (true, Some((_, rest))) => (
+                    format!("suggested_{} for i in 0..{}", k + 1, members.len()),
+                    format!("{}[i]{rest}", set(goal.pid)),
+                ),
                 _ => (format!("suggested_{}", k + 1), expr),
             };
-            Claim { kind: "property", name, expr: format!("always eventually {expr}"), breaks, spare: false }
+            Claim {
+                kind: "property",
+                name,
+                expr: format!("always eventually {expr}"),
+                breaks,
+                spare: false,
+            }
         })
         .collect()
 }
@@ -263,7 +361,10 @@ impl Table {
         let width = self.width();
         let count = broken.len() / width;
         let ends = (1..count).filter(|k| broken[k * width + self.finished] == 1);
-        let mut targets: Vec<usize> = (0..count.min(1)).chain(ends.take(TARGETS / 2)).chain(1..count.min(TARGETS)).collect();
+        let mut targets: Vec<usize> = (0..count.min(1))
+            .chain(ends.take(TARGETS / 2))
+            .chain(1..count.min(TARGETS))
+            .collect();
         let mut seen = HashSet::new();
         targets.retain(|t| seen.insert(*t));
         targets.truncate(TARGETS);
@@ -271,10 +372,23 @@ impl Table {
         for t in targets {
             let mut rules = self.against(&broken[t * width..(t + 1) * width]);
             for (cost, rule) in &mut rules {
-                *cost -= if rule.cells().iter().any(|c| named.contains(c)) { NAMED } else { 0 };
-                let owners: HashSet<_> = rule.cells().iter().filter(|c| named.contains(c)).filter_map(|&c| self.cells[c].member).collect();
+                *cost -= if rule.cells().iter().any(|c| named.contains(c)) {
+                    NAMED
+                } else {
+                    0
+                };
+                let owners: HashSet<_> = rule
+                    .cells()
+                    .iter()
+                    .filter(|c| named.contains(c))
+                    .filter_map(|&c| self.cells[c].member)
+                    .collect();
                 *cost -= if owners.len() > 1 { BETWEEN } else { 0 };
-                *cost -= if matches!(rule.then, Some(Atom::Is(c, _)) if named.contains(&c)) { EXACT } else { 0 };
+                *cost -= if matches!(rule.then, Some(Atom::Is(c, _)) if named.contains(&c)) {
+                    EXACT
+                } else {
+                    0
+                };
             }
             rules.sort_by_key(|(cost, _)| *cost);
             rules.truncate(KEPT);
@@ -291,16 +405,32 @@ impl Table {
     /// The fewest facts of one broken state that the original never has together, or what the last
     /// of them always is there when the others hold.
     fn pinned(&self, target: &[i64], named: &[usize]) -> Option<Rule> {
-        let holds = |c: usize| target.get(c).is_some_and(|&v| v != OPAQUE && !self.cells[c].coded && (v == 1 || matches!(self.cells[c].what, What::Shared | What::Aux | What::Local)));
-        let mut when: Vec<(usize, i64)> = (0..self.width()).filter(|&c| holds(c)).map(|c| (c, target[c])).collect();
-        if !self.everywhere(&Rule { when: when.clone(), then: None }) {
+        let holds = |c: usize| {
+            target.get(c).is_some_and(|&v| {
+                v != OPAQUE
+                    && !self.cells[c].coded
+                    && (v == 1
+                        || matches!(self.cells[c].what, What::Shared | What::Aux | What::Local))
+            })
+        };
+        let mut when: Vec<(usize, i64)> = (0..self.width())
+            .filter(|&c| holds(c))
+            .map(|c| (c, target[c]))
+            .collect();
+        if !self.everywhere(&Rule {
+            when: when.clone(),
+            then: None,
+        }) {
             return None;
         }
         when.sort_by_key(|&(c, _)| (named.contains(&c), -self.cost(c), c));
         let mut at = 0;
         while at < when.len() {
             let fact = when.remove(at);
-            if !self.everywhere(&Rule { when: when.clone(), then: None }) {
+            if !self.everywhere(&Rule {
+                when: when.clone(),
+                then: None,
+            }) {
                 when.insert(at, fact);
                 at += 1;
             }
@@ -308,8 +438,12 @@ impl Table {
         if when.len() > PINNED_FACTS {
             return None;
         }
-        let numeric = |&(c, _): &(usize, i64)| matches!(self.cells[c].what, What::Shared | What::Aux | What::Local);
-        let Some(last) = when.iter().rposition(numeric) else { return Some(Rule { when, then: None }) };
+        let numeric = |&(c, _): &(usize, i64)| {
+            matches!(self.cells[c].what, What::Shared | What::Aux | What::Local)
+        };
+        let Some(last) = when.iter().rposition(numeric) else {
+            return Some(Rule { when, then: None });
+        };
         let (c, v) = when.remove(last);
         let mut only: Option<i64> = None;
         for k in 0..self.count {
@@ -319,7 +453,10 @@ impl Table {
                 return Some(Rule { when, then: None });
             }
         }
-        only.map(|v| Rule { when, then: Some(Atom::Is(c, v)) })
+        only.map(|v| Rule {
+            when,
+            then: Some(Atom::Is(c, v)),
+        })
     }
 
     fn cost(&self, c: usize) -> i64 {
@@ -331,17 +468,39 @@ impl Table {
     }
 
     fn constant(value: i64) -> i64 {
-        if matches!(value, 0 | 1) { 0 } else { 2 }
+        if matches!(value, 0 | 1) {
+            0
+        } else {
+            2
+        }
     }
 
     fn against(&self, target: &[i64]) -> Vec<(i64, Rule)> {
         let mut found = Vec::new();
-        let numeric = |c: usize| matches!(self.cells[c].what, What::Shared | What::Aux | What::Local);
+        let numeric =
+            |c: usize| matches!(self.cells[c].what, What::Shared | What::Aux | What::Local);
         let mut facts: Vec<(usize, i64)> = (0..self.width())
-            .filter(|&c| target[c] != OPAQUE && !self.cells[c].coded && if numeric(c) { self.few[c] } else { target[c] == 1 })
+            .filter(|&c| {
+                target[c] != OPAQUE
+                    && !self.cells[c].coded
+                    && if numeric(c) {
+                        self.few[c]
+                    } else {
+                        target[c] == 1
+                    }
+            })
             .map(|c| (c, target[c]))
             .collect();
-        facts.sort_by_key(|&(c, v)| (if c == self.finished { -1 } else { self.cost(c) + Self::constant(v) }, c));
+        facts.sort_by_key(|&(c, v)| {
+            (
+                if c == self.finished {
+                    -1
+                } else {
+                    self.cost(c) + Self::constant(v)
+                },
+                c,
+            )
+        });
         facts.truncate(FACTS);
         let words = self.count.div_ceil(64);
         let sets: Vec<Vec<u64>> = facts
@@ -354,33 +513,55 @@ impl Table {
                 set
             })
             .collect();
-        let price = |(c, v): (usize, i64)| self.cost(c) + if numeric(c) { 1 + Self::constant(v) } else { 0 };
+        let price = |(c, v): (usize, i64)| {
+            self.cost(c) + if numeric(c) { 1 + Self::constant(v) } else { 0 }
+        };
         for (i, &fact) in facts.iter().enumerate() {
             if sets[i].iter().all(|w| *w == 0) {
-                found.push((2 + 2 * price(fact), Rule { when: vec![fact], then: None }));
+                found.push((
+                    2 + 2 * price(fact),
+                    Rule {
+                        when: vec![fact],
+                        then: None,
+                    },
+                ));
                 continue;
             }
             for (j, &other) in facts.iter().enumerate().skip(i + 1) {
-                if sets[j].iter().any(|w| *w != 0) && sets[i].iter().zip(&sets[j]).all(|(a, b)| a & b == 0) {
+                if sets[j].iter().any(|w| *w != 0)
+                    && sets[i].iter().zip(&sets[j]).all(|(a, b)| a & b == 0)
+                {
                     let values = i64::from(numeric(fact.0)) + i64::from(numeric(other.0));
-                    found.push((2 + 2 * values + price(fact) + price(other), Rule { when: vec![fact, other], then: None }));
+                    found.push((
+                        2 + 2 * values + price(fact) + price(other),
+                        Rule {
+                            when: vec![fact, other],
+                            then: None,
+                        },
+                    ));
                 }
             }
         }
 
-        let values: Vec<usize> = (0..self.width()).filter(|&c| numeric(c) && target[c] != OPAQUE).collect();
+        let values: Vec<usize> = (0..self.width())
+            .filter(|&c| numeric(c) && target[c] != OPAQUE)
+            .collect();
         let whole = |c: usize| self.cells[c].expr == self.cells[c].of;
         let mut pairs: Vec<Atom> = Vec::new();
         for &c in &values {
             for &d in &values {
-                let alike = c != d && self.cells[c].ty == self.cells[d].ty && self.cells[c].ty != "bool";
+                let alike =
+                    c != d && self.cells[c].ty == self.cells[d].ty && self.cells[c].ty != "bool";
                 if alike && target[c] != target[d] && c < d {
                     pairs.push(Atom::Same(c, d));
                 }
                 if alike && !self.cells[c].coded && target[c] > target[d] {
                     pairs.push(Atom::Below(c, d));
                 }
-                let others = self.cells[c].member.zip(self.cells[d].member).is_some_and(|(a, b)| a != b);
+                let others = self.cells[c]
+                    .member
+                    .zip(self.cells[d].member)
+                    .is_some_and(|(a, b)| a != b);
                 if alike && c < d && others && whole(c) && whole(d) && target[c] == target[d] {
                     pairs.push(Atom::Apart(c, d));
                 }
@@ -388,11 +569,19 @@ impl Table {
         }
         pairs.sort_by_key(|a| a.cells().iter().map(|&c| self.cost(c)).sum::<i64>());
         pairs.truncate(PAIRS);
-        let stands = |g: usize| self.cells[facts[g].0].member.filter(|_| !numeric(facts[g].0));
+        let stands = |g: usize| {
+            self.cells[facts[g].0]
+                .member
+                .filter(|_| !numeric(facts[g].0))
+        };
         let singles = facts.len().min(GUARDS);
         let two = (0..facts.len()).flat_map(|a| (a + 1..facts.len()).map(move |b| [a, b]));
-        let two = two.filter(|[a, b]| stands(*a).zip(stands(*b)).is_some_and(|(a, b)| a != b)).take(GUARDS);
-        let guards = std::iter::once(Vec::new()).chain((0..singles).map(|g| vec![g])).chain(two.map(|pair| pair.to_vec()));
+        let two = two
+            .filter(|[a, b]| stands(*a).zip(stands(*b)).is_some_and(|(a, b)| a != b))
+            .take(GUARDS);
+        let guards = std::iter::once(Vec::new())
+            .chain((0..singles).map(|g| vec![g]))
+            .chain(two.map(|pair| pair.to_vec()));
         for guard in guards {
             let when: Vec<(usize, i64)> = guard.iter().map(|&g| facts[g]).collect();
             let paid = when.iter().map(|&f| 1 + price(f)).sum::<i64>();
@@ -400,7 +589,10 @@ impl Table {
             let mut alive = pairs.clone();
             let mut any = false;
             for k in 0..self.count {
-                if guard.iter().any(|&g| sets[g][k / 64] & (1 << (k % 64)) == 0) {
+                if guard
+                    .iter()
+                    .any(|&g| sets[g][k / 64] & (1 << (k % 64)) == 0)
+                {
                     continue;
                 }
                 any = true;
@@ -413,7 +605,11 @@ impl Table {
             if !any {
                 continue;
             }
-            for (&(low, high), &c) in range.iter().zip(&values).filter(|(_, &c)| !self.cells[c].coded) {
+            for (&(low, high), &c) in range
+                .iter()
+                .zip(&values)
+                .filter(|(_, &c)| !self.cells[c].coded)
+            {
                 let v = target[c];
                 let (atom, constant) = if low == high && v != low {
                     (Atom::Is(c, low), 1 + Self::constant(low))
@@ -424,16 +620,45 @@ impl Table {
                 } else {
                     continue;
                 };
-                found.push((2 + paid + self.cost(c) + constant, Rule { when: when.clone(), then: Some(atom) }));
+                found.push((
+                    2 + paid + self.cost(c) + constant,
+                    Rule {
+                        when: when.clone(),
+                        then: Some(atom),
+                    },
+                ));
             }
             for atom in alive {
                 let cells = atom.cells();
-                let array = |c: usize| self.cells[c].element.and(self.cells[c].expr.split_once('[')).map(|(name, _)| name);
+                let array = |c: usize| {
+                    self.cells[c]
+                        .element
+                        .and(self.cells[c].expr.split_once('['))
+                        .map(|(name, _)| name)
+                };
                 let elements = array(cells[0]).is_some_and(|a| array(cells[1]) == Some(a));
-                let twins = self.cells[cells[0]].member.is_some_and(|(_, m)| self.sibling(cells[1], m) == Some(cells[0]));
-                let asked = self.cells[cells[0]].coded && self.cells.iter().any(|c| c.of == self.cells[cells[0]].of && !c.coded);
-                let cost = if asked { VAGUE } else { 0 } + cells.iter().map(|&c| self.cost(c)).sum::<i64>() + if elements || matches!(atom, Atom::Apart(..)) && !twins { 4 } else { 0 };
-                found.push((2 + paid + cost, Rule { when: when.clone(), then: Some(atom) }));
+                let twins = self.cells[cells[0]]
+                    .member
+                    .is_some_and(|(_, m)| self.sibling(cells[1], m) == Some(cells[0]));
+                let asked = self.cells[cells[0]].coded
+                    && self
+                        .cells
+                        .iter()
+                        .any(|c| c.of == self.cells[cells[0]].of && !c.coded);
+                let cost = if asked { VAGUE } else { 0 }
+                    + cells.iter().map(|&c| self.cost(c)).sum::<i64>()
+                    + if elements || matches!(atom, Atom::Apart(..)) && !twins {
+                        4
+                    } else {
+                        0
+                    };
+                found.push((
+                    2 + paid + cost,
+                    Rule {
+                        when: when.clone(),
+                        then: Some(atom),
+                    },
+                ));
             }
         }
         found
@@ -442,20 +667,34 @@ impl Table {
     /// The rule for every member of the one process set it speaks of, when it holds for each.
     fn for_all(&self, rule: &Rule) -> Option<(usize, usize)> {
         let cells = rule.cells();
-        let members: HashSet<(usize, usize)> = cells.iter().filter_map(|&c| self.cells[c].member).collect();
-        let [&(set, member)] = members.iter().collect::<Vec<_>>()[..] else { return None };
-        if cells.iter().any(|&c| self.cells[c].element.is_some_and(|e| e != member)) {
+        let members: HashSet<(usize, usize)> =
+            cells.iter().filter_map(|&c| self.cells[c].member).collect();
+        let [&(set, member)] = members.iter().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        if cells
+            .iter()
+            .any(|&c| self.cells[c].element.is_some_and(|e| e != member))
+        {
             return None;
         }
-        let count = self.cells.iter().filter_map(|c| c.member).filter(|m| m.0 == set).map(|m| m.1 + 1).max()?;
+        let count = self
+            .cells
+            .iter()
+            .filter_map(|c| c.member)
+            .filter(|m| m.0 == set)
+            .map(|m| m.1 + 1)
+            .max()?;
         let holds = (0..count).all(|k| {
             let to = |c: usize| self.sibling(c, k);
-            let when: Option<Vec<(usize, i64)>> = rule.when.iter().map(|&(c, v)| Some((to(c)?, v))).collect();
+            let when: Option<Vec<(usize, i64)>> =
+                rule.when.iter().map(|&(c, v)| Some((to(c)?, v))).collect();
             let then = match rule.then {
                 Some(atom) => atom.moved(&to).map(Some),
                 None => Some(None),
             };
-            when.zip(then).is_some_and(|(when, then)| self.everywhere(&Rule { when, then }))
+            when.zip(then)
+                .is_some_and(|(when, then)| self.everywhere(&Rule { when, then }))
         });
         (count > 1 && holds).then_some((member, count))
     }
@@ -464,26 +703,39 @@ impl Table {
     /// holds for each two of more than two.
     fn for_pairs(&self, rule: &Rule) -> Option<(usize, usize, usize)> {
         let cells = rule.cells();
-        let mut members: Vec<(usize, usize)> = cells.iter().filter_map(|&c| self.cells[c].member).collect();
+        let mut members: Vec<(usize, usize)> =
+            cells.iter().filter_map(|&c| self.cells[c].member).collect();
         members.sort_unstable();
         members.dedup();
-        let [(set, a), (other, b)] = members[..] else { return None };
+        let [(set, a), (other, b)] = members[..] else {
+            return None;
+        };
         if set != other || cells.iter().any(|&c| self.cells[c].element.is_some()) {
             return None;
         }
-        let count = self.cells.iter().filter_map(|c| c.member).filter(|m| m.0 == set).map(|m| m.1 + 1).max()?;
-        let holds = (0..count * count).filter(|k| k / count != k % count).all(|k| {
-            let to = |c: usize| match self.cells[c].member {
-                Some((_, m)) => self.sibling(c, if m == a { k / count } else { k % count }),
-                None => Some(c),
-            };
-            let when: Option<Vec<(usize, i64)>> = rule.when.iter().map(|&(c, v)| Some((to(c)?, v))).collect();
-            let then = match rule.then {
-                Some(atom) => atom.moved(&to).map(Some),
-                None => Some(None),
-            };
-            when.zip(then).is_some_and(|(when, then)| self.everywhere(&Rule { when, then }))
-        });
+        let count = self
+            .cells
+            .iter()
+            .filter_map(|c| c.member)
+            .filter(|m| m.0 == set)
+            .map(|m| m.1 + 1)
+            .max()?;
+        let holds = (0..count * count)
+            .filter(|k| k / count != k % count)
+            .all(|k| {
+                let to = |c: usize| match self.cells[c].member {
+                    Some((_, m)) => self.sibling(c, if m == a { k / count } else { k % count }),
+                    None => Some(c),
+                };
+                let when: Option<Vec<(usize, i64)>> =
+                    rule.when.iter().map(|&(c, v)| Some((to(c)?, v))).collect();
+                let then = match rule.then {
+                    Some(atom) => atom.moved(&to).map(Some),
+                    None => Some(None),
+                };
+                when.zip(then)
+                    .is_some_and(|(when, then)| self.everywhere(&Rule { when, then }))
+            });
         (count > 2 && holds).then_some((a, b, count))
     }
 
@@ -494,14 +746,23 @@ impl Table {
             (Some((_, m)), _) | (None, Some(m)) => m,
             (None, None) => return Some(c),
         };
-        let wanted = cell.expr.replacen(&format!("[{from}]"), &format!("[{k}]"), 1);
+        let wanted = cell
+            .expr
+            .replacen(&format!("[{from}]"), &format!("[{k}]"), 1);
         self.cells.iter().position(|other| other.expr == wanted)
     }
 
     fn expr(&self, rule: &Rule) -> String {
-        if let Rule { when, then: Some(Atom::Is(c, 0)) } = rule {
+        if let Rule {
+            when,
+            then: Some(Atom::Is(c, 0)),
+        } = rule
+        {
             if self.cells[*c].ty == "bool" && !when.is_empty() {
-                return self.expr(&Rule { when: when.iter().copied().chain([(*c, 1)]).collect(), then: None });
+                return self.expr(&Rule {
+                    when: when.iter().copied().chain([(*c, 1)]).collect(),
+                    then: None,
+                });
             }
         }
         let all = self.for_all(rule);
@@ -509,7 +770,11 @@ impl Table {
         let name = |c: usize| {
             let cell = &self.cells[c];
             if let (Some((a, _, _)), Some((_, m))) = (pairs, cell.member) {
-                return cell.expr.replacen(&format!("[{m}]"), if m == a { "[i]" } else { "[j]" }, 1);
+                return cell.expr.replacen(
+                    &format!("[{m}]"),
+                    if m == a { "[i]" } else { "[j]" },
+                    1,
+                );
             }
             match all {
                 Some((member, _)) if cell.member.is_some() || cell.element.is_some() => {
@@ -520,7 +785,10 @@ impl Table {
         };
         let value = |c: usize, v: i64| {
             let ty = self.cells[c].ty;
-            let param = self.params.iter().find(|(_, t, p)| *p == v && *t == ty && v > 2);
+            let param = self
+                .params
+                .iter()
+                .find(|(_, t, p)| *p == v && *t == ty && v > 2);
             match param {
                 Some((name, _, _)) => (*name).to_string(),
                 None if v == i64::MAX => format!("{ty}::MAX"),
@@ -532,7 +800,11 @@ impl Table {
             ("bool", _) => name(c),
             _ => format!("{} == {number}", name(c)),
         };
-        let when: Vec<String> = rule.when.iter().map(|&(c, v)| is(c, v, &v.to_string())).collect();
+        let when: Vec<String> = rule
+            .when
+            .iter()
+            .map(|&(c, v)| is(c, v, &v.to_string()))
+            .collect();
         let then = rule.then.map(|atom| match atom {
             Atom::Is(c, v) => is(c, v, &value(c, v)),
             Atom::AtMost(c, v) => format!("{} <= {}", name(c), value(c, v)),
@@ -550,7 +822,9 @@ impl Table {
             },
         };
         if let Some((_, _, count)) = pairs {
-            return format!("forall i in 0..{count} {{ forall j in 0..{count} {{ i == j || {text} }} }}");
+            return format!(
+                "forall i in 0..{count} {{ forall j in 0..{count} {{ i == j || {text} }} }}"
+            );
         }
         match all {
             Some((_, count)) => format!("forall i in 0..{count} {{ {text} }}"),

@@ -45,7 +45,12 @@ enum Cond {
     /// Turned into a number and compared with 0.
     Cast(Box<Cond>),
     /// Every, or some, member of `0..end`, written as a quantifier or as a method.
-    Each { all: bool, method: bool, end: Term, body: Box<Cond> },
+    Each {
+        all: bool,
+        method: bool,
+        end: Term,
+        body: Box<Cond>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -160,16 +165,28 @@ impl Term {
 }
 
 fn byte(n: u64) -> Result<u64, Ended> {
-    if n < 256 { Ok(n) } else { Err(Ended::Overflow) }
+    if n < 256 {
+        Ok(n)
+    } else {
+        Err(Ended::Overflow)
+    }
 }
 
 impl Env<'_> {
     fn byte(&self) -> Result<u64, Ended> {
-        self.state.bytes.get(self.j as usize).copied().ok_or(Ended::Panic)
+        self.state
+            .bytes
+            .get(self.j as usize)
+            .copied()
+            .ok_or(Ended::Panic)
     }
 
     fn held(&self) -> Result<u64, Ended> {
-        self.state.procs.get(self.j as usize).map(|p| p.2).ok_or(Ended::Panic)
+        self.state
+            .procs
+            .get(self.j as usize)
+            .map(|p| p.2)
+            .ok_or(Ended::Panic)
     }
 }
 
@@ -194,8 +211,18 @@ impl Cond {
         let inner = |rng: &mut Rng| Box::new(Cond::random(rng, place, deep - 1));
         match if deep == 0 { 0 } else { rng.below(18) } {
             0..=2 if place == Place::Claim && rng.chance(20) => Cond::Flag,
-            0..=2 => Cond::Compare(word(rng), rng.pick(&["==", "!=", "<", "<=", ">"]), small(rng)),
-            3 => Cond::Pick(inner(rng), rng.pick(&[0, 1, 2]), rng.pick(&[1, 3, 100]), rng.pick(&[0, 0, 1]), word(rng)),
+            0..=2 => Cond::Compare(
+                word(rng),
+                rng.pick(&["==", "!=", "<", "<=", ">"]),
+                small(rng),
+            ),
+            3 => Cond::Pick(
+                inner(rng),
+                rng.pick(&[0, 1, 2]),
+                rng.pick(&[1, 3, 100]),
+                rng.pick(&[0, 0, 1]),
+                word(rng),
+            ),
             4 | 5 => Cond::Not(inner(rng)),
             6 => Cond::Both(inner(rng), inner(rng)),
             7 | 8 => Cond::Either(inner(rng), inner(rng)),
@@ -209,7 +236,10 @@ impl Cond {
                     1..=4 => (Term::J, word(rng)),
                     5 | 6 => (rng.pick(&[Term::Elem, Term::Elem, Term::Next]), Term::N),
                     7 => (rng.pick(&[Term::Elem, Term::Next]), Term::Number(2)),
-                    _ => (rng.pick(&[Term::Held, Term::Held, Term::HeldNext]), Term::Procs),
+                    _ => (
+                        rng.pick(&[Term::Held, Term::Held, Term::HeldNext]),
+                        Term::Procs,
+                    ),
                 };
                 let to = match on {
                     Term::J if rng.chance(40) => word(rng),
@@ -218,10 +248,25 @@ impl Cond {
                 };
                 let mut body = Cond::Compare(on, rng.pick(&["==", "==", "!=", "<", "<="]), to);
                 if rng.chance(25) {
-                    let other = if on == Term::Moved { Cond::Compare(Term::J, "==", Term::Number(rng.pick(&[0, 1]))) } else if rng.chance(30) { *inner(rng) } else { Cond::Compare(word(rng), "==", small(rng)) };
-                    body = if rng.chance(50) { Cond::Either(Box::new(other), Box::new(body)) } else { Cond::Either(Box::new(body), Box::new(other)) };
+                    let other = if on == Term::Moved {
+                        Cond::Compare(Term::J, "==", Term::Number(rng.pick(&[0, 1])))
+                    } else if rng.chance(30) {
+                        *inner(rng)
+                    } else {
+                        Cond::Compare(word(rng), "==", small(rng))
+                    };
+                    body = if rng.chance(50) {
+                        Cond::Either(Box::new(other), Box::new(body))
+                    } else {
+                        Cond::Either(Box::new(body), Box::new(other))
+                    };
                 }
-                Cond::Each { all: rng.chance(50), method: place == Place::Step || rng.chance(50), end, body: Box::new(body) }
+                Cond::Each {
+                    all: rng.chance(50),
+                    method: place == Place::Step || rng.chance(50),
+                    end,
+                    body: Box::new(body),
+                }
             }
         }
     }
@@ -232,16 +277,30 @@ impl Cond {
             Cond::Compare(a, op, b) => format!("({}) {op} ({})", a.text(), b.text()),
             Cond::Pick(c, a, b, by, t) => {
                 let picked = format!("(if {} {{ {a} }} else {{ {b} }})", c.text());
-                let moved = if *by == 0 { picked } else { format!("({picked} << {by})") };
+                let moved = if *by == 0 {
+                    picked
+                } else {
+                    format!("({picked} << {by})")
+                };
                 format!("({moved} == ({}))", t.text())
             }
             Cond::Not(c) => format!("!({})", c.text()),
             Cond::Both(a, b) => format!("(({}) && ({}))", a.text(), b.text()),
             Cond::Either(a, b) => format!("(({}) || ({}))", a.text(), b.text()),
-            Cond::If(c, a, b) => format!("(if {} {{ {} }} else {{ {} }})", c.text(), a.text(), b.text()),
+            Cond::If(c, a, b) => format!(
+                "(if {} {{ {} }} else {{ {} }})",
+                c.text(),
+                a.text(),
+                b.text()
+            ),
             Cond::Named(c) => format!("{{ let ok: bool = {}; !ok }}", c.text()),
             Cond::Cast(c) => format!("((({}) as u8) == 0)", c.text()),
-            Cond::Each { all, method, end, body } => {
+            Cond::Each {
+                all,
+                method,
+                end,
+                body,
+            } => {
                 let end = match end {
                     Term::N if body.reads() => "N".to_owned(),
                     Term::Number(n) if body.moves() => format!("{n}u8"),
@@ -278,11 +337,19 @@ impl Cond {
         Ok(match self {
             Cond::Flag => env.state.flag,
             Cond::Compare(a, op, b) => compare(op, a.value(env)?, b.value(env)?),
-            Cond::Pick(c, a, b, by, t) => (if c.holds(env)? { *a } else { *b }) << by == t.value(env)?,
+            Cond::Pick(c, a, b, by, t) => {
+                (if c.holds(env)? { *a } else { *b }) << by == t.value(env)?
+            }
             Cond::Not(c) | Cond::Named(c) | Cond::Cast(c) => !c.holds(env)?,
             Cond::Both(a, b) => a.holds(env)? && b.holds(env)?,
             Cond::Either(a, b) => a.holds(env)? || b.holds(env)?,
-            Cond::If(c, a, b) => if c.holds(env)? { a.holds(env)? } else { b.holds(env)? },
+            Cond::If(c, a, b) => {
+                if c.holds(env)? {
+                    a.holds(env)?
+                } else {
+                    b.holds(env)?
+                }
+            }
             Cond::Each { all, end, body, .. } => {
                 for j in 0..end.value(env)? {
                     if body.holds(&Env { j, ..*env })? != *all {
@@ -333,7 +400,13 @@ impl Step {
 
     fn run(&self, state: &mut State, at: usize, m: u64) -> Result<(), Ended> {
         let before = state.clone();
-        let env = Env { state: &before, v: before.procs[at].1, h: before.procs[at].2, m, j: 0 };
+        let env = Env {
+            state: &before,
+            v: before.procs[at].1,
+            h: before.procs[at].2,
+            m,
+            j: 0,
+        };
         match self {
             Step::Hold => state.procs[at].2 = state.bytes[0],
             Step::Load(first) => state.procs[at].1 = state.words[usize::from(!first)],
@@ -344,8 +417,18 @@ impl Step {
             Step::When(..) | Step::Unless(..) => {}
             Step::Keep(c) => state.flag = c.holds(&env)?,
             Step::Count(c) => state.words[1] = u64::from(c.holds(&env)?),
-            Step::Assert(c) => return if c.holds(&env)? { Ok(()) } else { Err(Ended::Panic) },
-            Step::Write(k, n) => if let Some(byte) = state.bytes.get_mut(*k as usize) { *byte = *n },
+            Step::Assert(c) => {
+                return if c.holds(&env)? {
+                    Ok(())
+                } else {
+                    Err(Ended::Panic)
+                }
+            }
+            Step::Write(k, n) => {
+                if let Some(byte) = state.bytes.get_mut(*k as usize) {
+                    *byte = *n
+                }
+            }
         }
         Ok(())
     }
@@ -356,7 +439,13 @@ impl Placed {
     /// to shared state, or past the last. What it computes on the way belongs to the step before, so
     /// if that ends the run, no one sees what the step before did.
     fn next(&self, state: &State, at: usize, m: u64, mut k: usize) -> Result<usize, Ended> {
-        let env = Env { state, v: state.procs[at].1, h: state.procs[at].2, m, j: 0 };
+        let env = Env {
+            state,
+            v: state.procs[at].1,
+            h: state.procs[at].2,
+            m,
+            j: 0,
+        };
         while let Some(step) = self.steps.get(k) {
             let stops = match step {
                 Step::When(c, _) => c.holds(&env)?,
@@ -375,7 +464,11 @@ impl Placed {
     }
 
     pub fn random(rng: &mut Rng) -> Placed {
-        let constraint = if rng.chance(40) { Cond::random(rng, Place::Constraint, 2) } else { Cond::Compare(Term::N, "<", Term::Number(9)) };
+        let constraint = if rng.chance(40) {
+            Cond::random(rng, Place::Constraint, 2)
+        } else {
+            Cond::Compare(Term::N, "<", Term::Number(9))
+        };
         let steps = (0..1 + rng.below(4)).map(|_| Step::random(rng)).collect();
         let claims = (0..1 + rng.below(3))
             .map(|_| {
@@ -383,7 +476,14 @@ impl Placed {
                 Cond::random(rng, Place::Claim, deep)
             })
             .collect();
-        Placed { start: [rng.pick(&[0, 1, 2, 3]), rng.pick(&[0, 1])], byte: rng.pick(&[0, 1, 254]), constraint, steps, claims, many: rng.chance(50) }
+        Placed {
+            start: [rng.pick(&[0, 1, 2, 3]), rng.pick(&[0, 1])],
+            byte: rng.pick(&[0, 1, 254]),
+            constraint,
+            steps,
+            claims,
+            many: rng.chance(50),
+        }
     }
 
     pub fn source(&self) -> String {
@@ -407,8 +507,22 @@ impl Placed {
 
     /// Whether the params may have these values.
     fn allows(&self, n: usize, m: u64) -> bool {
-        let state = State { words: [0, 0], flag: false, bytes: vec![0; n], procs: Vec::new(), ended: [false; 2] };
-        self.constraint.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }).unwrap_or(false)
+        let state = State {
+            words: [0, 0],
+            flag: false,
+            bytes: vec![0; n],
+            procs: Vec::new(),
+            ended: [false; 2],
+        };
+        self.constraint
+            .holds(&Env {
+                state: &state,
+                v: 0,
+                h: 0,
+                m,
+                j: 0,
+            })
+            .unwrap_or(false)
     }
 
     pub fn starts(&self) -> bool {
@@ -424,12 +538,24 @@ impl Placed {
             if !self.allows(n, m) || pinned && (n, m) != (2, 1) {
                 continue;
             }
-            let start = State { words: self.start, flag: false, bytes: vec![self.byte; n], procs: vec![(0, 0, 0); if self.many { n } else { 2 }], ended: [false; 2] };
+            let start = State {
+                words: self.start,
+                flag: false,
+                bytes: vec![self.byte; n],
+                procs: vec![(0, 0, 0); if self.many { n } else { 2 }],
+                ended: [false; 2],
+            };
             let mut seen = HashSet::from([start.clone()]);
             let mut left = VecDeque::from([start]);
             while let Some(state) = left.pop_front() {
                 for (claim, broken) in self.claims.iter().zip(&mut broken) {
-                    match claim.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }) {
+                    match claim.holds(&Env {
+                        state: &state,
+                        v: 0,
+                        h: 0,
+                        m,
+                        j: 0,
+                    }) {
                         Ok(true) => {}
                         Ok(false) | Err(Ended::Panic) => broken.after(state.ended),
                         Err(Ended::Overflow) => broken.after([state.ended[0], true]),
@@ -463,18 +589,33 @@ impl Placed {
     /// where a step overflows or panics, and unless it `goes_on`, where a claim does. A claim that
     /// panics is broken.
     pub fn reached(&self, pinned: bool, goes_on: bool) -> Reached {
-        let mut reached = Reached { broken: vec![false; self.claims.len()], ..Reached::default() };
+        let mut reached = Reached {
+            broken: vec![false; self.claims.len()],
+            ..Reached::default()
+        };
         for (n, m) in (1..=3).flat_map(|n| (0..=4).map(move |m| (n, m))) {
             if !self.allows(n, m) || pinned && (n, m) != (2, 1) {
                 continue;
             }
-            let start = State { words: self.start, flag: false, bytes: vec![self.byte; n], procs: vec![(0, 0, 0); if self.many { n } else { 2 }], ended: [false; 2] };
+            let start = State {
+                words: self.start,
+                flag: false,
+                bytes: vec![self.byte; n],
+                procs: vec![(0, 0, 0); if self.many { n } else { 2 }],
+                ended: [false; 2],
+            };
             let mut seen = HashSet::from([start.clone()]);
             let mut left = VecDeque::from([start]);
             while let Some(state) = left.pop_front() {
                 let mut ends = false;
                 for (k, claim) in self.claims.iter().enumerate() {
-                    match claim.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }) {
+                    match claim.holds(&Env {
+                        state: &state,
+                        v: 0,
+                        h: 0,
+                        m,
+                        j: 0,
+                    }) {
                         Ok(holds) => reached.broken[k] |= !holds,
                         Err(why) => {
                             reached.broken[k] |= why == Ended::Panic;
@@ -527,6 +668,8 @@ impl Broken {
     /// Whether a run contradicts the claim that a proof does not except. `given` says whether the
     /// proof holds only up to the first panic, and only up to the first overflow.
     pub fn despite(&self, given: [bool; 2]) -> bool {
-        self.0.iter().any(|ended| !(ended[0] && given[0] || ended[1] && given[1]))
+        self.0
+            .iter()
+            .any(|ended| !(ended[0] && given[0] || ended[1] && given[1]))
     }
 }

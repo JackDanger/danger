@@ -30,14 +30,26 @@ mod streams {
 
     impl<M> Streams<M> {
         pub fn new(processes: usize) -> Self {
-            Self((0..processes).map(|_| {
-                let (tx, rx) = mpsc::channel();
-                Stream { tx, rx: Mutex::new(Some(rx)) }
-            }).collect())
+            Self(
+                (0..processes)
+                    .map(|_| {
+                        let (tx, rx) = mpsc::channel();
+                        Stream {
+                            tx,
+                            rx: Mutex::new(Some(rx)),
+                        }
+                    })
+                    .collect(),
+            )
         }
 
         pub fn reader(&self, me: usize) -> &'static mut Reader<M> {
-            let rx = self.0[me].rx.lock().unwrap().take().expect("one reader per PID");
+            let rx = self.0[me]
+                .rx
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one reader per PID");
             Box::leak(Box::new(rx))
         }
 
@@ -66,7 +78,11 @@ impl<M> Mailboxes<M> {
     }
 
     pub fn new(processes: usize) -> Self {
-        Mailboxes { boxes: (0..processes).map(|_| (Mutex::new(VecDeque::new()), Condvar::new())).collect() }
+        Mailboxes {
+            boxes: (0..processes)
+                .map(|_| (Mutex::new(VecDeque::new()), Condvar::new()))
+                .collect(),
+        }
     }
 
     pub fn send(&self, to: usize, from: usize, message: M) {
@@ -83,7 +99,8 @@ impl<M> Mailboxes<M> {
         let (queue, ready) = &self.boxes[to];
         let wake = {
             let mut shared = queue.lock().unwrap();
-            let notify = cfg!(all(target_os = "macos", target_arch = "aarch64")) || shared.is_empty();
+            let notify =
+                cfg!(all(target_os = "macos", target_arch = "aarch64")) || shared.is_empty();
             shared.push_back((from, message));
             notify
         };
@@ -99,17 +116,23 @@ impl<M> Mailboxes<M> {
         let mut batch = VecDeque::new();
         loop {
             for _ in 0..256 {
-                let Some(message) = messages.next() else { break };
+                let Some(message) = messages.next() else {
+                    break;
+                };
                 batch.push_back((from, message));
             }
-            if batch.is_empty() { break; }
+            if batch.is_empty() {
+                break;
+            }
             let mut shared = queue.lock().unwrap();
             if shared.is_empty() {
                 std::mem::swap(&mut *shared, &mut batch);
                 drop(shared);
                 ready.notify_one();
             } else {
-                while let Some(pair) = batch.pop_front() { shared.push_back(pair); }
+                while let Some(pair) = batch.pop_front() {
+                    shared.push_back(pair);
+                }
             }
         }
     }
@@ -136,7 +159,12 @@ impl<M> Mailboxes<M> {
 
     /// A selective receive: takes the oldest message that `wanted` accepts, and leaves the others
     /// queued. Without a timeout it waits for one; with a timeout it gives up with `None`.
-    pub fn receive(&self, me: usize, wanted: impl Fn(&M) -> bool, timeout: Option<Duration>) -> Option<(usize, M)> {
+    pub fn receive(
+        &self,
+        me: usize,
+        wanted: impl Fn(&M) -> bool,
+        timeout: Option<Duration>,
+    ) -> Option<(usize, M)> {
         let (queue, ready) = &self.boxes[me];
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let mut queue = queue.lock().unwrap();
@@ -163,9 +191,13 @@ thread_local! {
 }
 
 fn seed() -> u64 {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let thread = std::thread::current().id();
-    let mixed = nanos as u64 ^ (format!("{thread:?}").len() as u64).rotate_left(17) ^ (&RNG as *const _ as u64);
+    let mixed = nanos as u64
+        ^ (format!("{thread:?}").len() as u64).rotate_left(17)
+        ^ (&RNG as *const _ as u64);
     mixed | 1
 }
 
@@ -174,8 +206,16 @@ pub fn choose_range<T>(range: std::ops::Range<T>) -> T
 where
     T: TryFrom<u128> + TryInto<u128> + Copy,
 {
-    let lo: u128 = range.start.try_into().ok().expect("choose: range start out of bounds");
-    let hi: u128 = range.end.try_into().ok().expect("choose: range end out of bounds");
+    let lo: u128 = range
+        .start
+        .try_into()
+        .ok()
+        .expect("choose: range start out of bounds");
+    let hi: u128 = range
+        .end
+        .try_into()
+        .ok()
+        .expect("choose: range end out of bounds");
     assert!(hi > lo, "choose over an empty range");
     let random = RNG.with(|state| {
         let mut x = state.get();
@@ -185,7 +225,9 @@ where
         state.set(x);
         x
     });
-    T::try_from(lo + offset_below(random, hi - lo)).ok().expect("choose: value out of bounds")
+    T::try_from(lo + offset_below(random, hi - lo))
+        .ok()
+        .expect("choose: value out of bounds")
 }
 
 /// `random % span`, computed in 64 bits: a span past `u64::MAX` leaves every 64-bit value
@@ -214,12 +256,19 @@ pub struct Locked<'a, T> {
 }
 
 /// `lock g = m [until COND]`: waits until the lock is free and `COND` holds of its data.
-pub fn lock<'a, T>(mutex: &'a Mutex<T>, released: &'a Condvar, until: impl Fn(&T) -> bool) -> Locked<'a, T> {
+pub fn lock<'a, T>(
+    mutex: &'a Mutex<T>,
+    released: &'a Condvar,
+    until: impl Fn(&T) -> bool,
+) -> Locked<'a, T> {
     let mut guard = mutex.lock().unwrap();
     while !until(&guard) {
         guard = released.wait(guard).unwrap();
     }
-    Locked { guard: Some(guard), released }
+    Locked {
+        guard: Some(guard),
+        released,
+    }
 }
 
 impl<T> std::ops::Deref for Locked<'_, T> {
@@ -251,7 +300,10 @@ pub struct Gates {
 
 impl Gates {
     pub fn new(processes: usize) -> Self {
-        Gates { opened: Mutex::new(vec![false; processes]), changed: Condvar::new() }
+        Gates {
+            opened: Mutex::new(vec![false; processes]),
+            changed: Condvar::new(),
+        }
     }
 
     pub fn open(&self, pid: usize, name: &str) {

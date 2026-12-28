@@ -33,7 +33,17 @@ impl Default for Cfg {
 /// Whether the target or the build fixes this name, as the fork's `is_fixed_condition` says.
 pub fn is_fixed(name: &str) -> bool {
     name.starts_with("target_")
-        || matches!(name, "test" | "debug_assertions" | "true" | "false" | "unix" | "windows" | "feature" | "panic")
+        || matches!(
+            name,
+            "test"
+                | "debug_assertions"
+                | "true"
+                | "false"
+                | "unix"
+                | "windows"
+                | "feature"
+                | "panic"
+        )
 }
 
 impl Cfg {
@@ -60,8 +70,18 @@ impl Cfg {
     }
 
     /// The value of the predicate at `index`, and the index after it.
-    pub fn predicate(&self, tokens: &Tokens, index: usize, after: usize) -> Result<(bool, usize), String> {
-        let malformed = || format!("a malformed `cfg` condition at `{}`", tokens.spelling(index));
+    pub fn predicate(
+        &self,
+        tokens: &Tokens,
+        index: usize,
+        after: usize,
+    ) -> Result<(bool, usize), String> {
+        let malformed = || {
+            format!(
+                "a malformed `cfg` condition at `{}`",
+                tokens.spelling(index)
+            )
+        };
         if index >= after || tokens.kind(index) != Some(Kind::Ident) {
             return Err(malformed());
         }
@@ -93,7 +113,10 @@ impl Cfg {
                 return Err(malformed());
             }
             let quoted = tokens.spelling(index + 2);
-            let value = quoted.strip_prefix('"').and_then(|it| it.strip_suffix('"')).ok_or_else(malformed)?;
+            let value = quoted
+                .strip_prefix('"')
+                .and_then(|it| it.strip_suffix('"'))
+                .ok_or_else(malformed)?;
             return Ok((self.has_value(name, value), index + 3));
         }
         Ok((self.has(name), index + 1))
@@ -126,7 +149,10 @@ impl Cfg {
             "target_pointer_width" => value == "64",
             "target_vendor" => value == self.target_vendor,
             _ if is_fixed(name) => false,
-            _ => self.valued.iter().any(|(given, given_value)| given == name && given_value == value),
+            _ => self
+                .valued
+                .iter()
+                .any(|(given, given_value)| given == name && given_value == value),
         }
     }
 }
@@ -143,21 +169,62 @@ mod tests {
 
     #[test]
     fn evaluates_as_the_fork_does() {
-        let cfg = Cfg { features: vec!["std".into()], options: vec!["fast".into()], valued: vec![("level".into(), "3".into())], debug_assertions: true, ..Cfg::default() };
-        assert!(holds(&cfg, r#"all(feature = "std", fast, level = "3", unix, target_os = "linux", target_arch = "x86_64")"#));
-        assert!(!holds(&cfg, r#"any(feature = "alloc", windows, test, target_os = "macos", target_arch = "aarch64")"#));
+        let cfg = Cfg {
+            features: vec!["std".into()],
+            options: vec!["fast".into()],
+            valued: vec![("level".into(), "3".into())],
+            debug_assertions: true,
+            ..Cfg::default()
+        };
+        assert!(holds(
+            &cfg,
+            r#"all(feature = "std", fast, level = "3", unix, target_os = "linux", target_arch = "x86_64")"#
+        ));
+        assert!(!holds(
+            &cfg,
+            r#"any(feature = "alloc", windows, test, target_os = "macos", target_arch = "aarch64")"#
+        ));
         assert!(holds(&cfg, r#"not(any(slow, level = "2"),)"#));
         assert!(holds(&cfg, "debug_assertions"));
-        assert!(holds(&cfg, r#"all(target_env = "gnu", target_feature = "sse2", not(target_feature = "neon"))"#));
+        assert!(holds(
+            &cfg,
+            r#"all(target_env = "gnu", target_feature = "sse2", not(target_feature = "neon"))"#
+        ));
 
-        let arm_linux = Cfg { target_arch: "aarch64".into(), ..Cfg::default() };
-        assert!(holds(&arm_linux, r#"all(target_env = "gnu", target_feature = "neon", not(target_feature = "lse"))"#));
+        let arm_linux = Cfg {
+            target_arch: "aarch64".into(),
+            ..Cfg::default()
+        };
+        assert!(holds(
+            &arm_linux,
+            r#"all(target_env = "gnu", target_feature = "neon", not(target_feature = "lse"))"#
+        ));
         assert!(!holds(&arm_linux, r#"target_feature = "sse2""#));
-        let arm_macos = Cfg { target_arch: "aarch64".into(), target_os: "macos".into(), target_vendor: "apple".into(), ..Cfg::default() };
-        assert!(holds(&arm_macos, r#"all(target_arch = "aarch64", target_os = "macos", target_vendor = "apple")"#));
-        assert!(holds(&arm_macos, r#"all(target_env = "", target_feature = "neon", target_feature = "lse")"#));
-        assert!(!holds(&arm_macos, r#"any(target_arch = "x86_64", target_os = "linux")"#));
-        assert!(!holds(&cfg, r#"any(target_arch = "mips64", target_arch = "mips64r6"), any(target_env = "gnu", target_env = "uclibc")"#));
-        assert!(holds(&cfg, r#"target_os = "linux", target_arch = "x86_64""#));
+        let arm_macos = Cfg {
+            target_arch: "aarch64".into(),
+            target_os: "macos".into(),
+            target_vendor: "apple".into(),
+            ..Cfg::default()
+        };
+        assert!(holds(
+            &arm_macos,
+            r#"all(target_arch = "aarch64", target_os = "macos", target_vendor = "apple")"#
+        ));
+        assert!(holds(
+            &arm_macos,
+            r#"all(target_env = "", target_feature = "neon", target_feature = "lse")"#
+        ));
+        assert!(!holds(
+            &arm_macos,
+            r#"any(target_arch = "x86_64", target_os = "linux")"#
+        ));
+        assert!(!holds(
+            &cfg,
+            r#"any(target_arch = "mips64", target_arch = "mips64r6"), any(target_env = "gnu", target_env = "uclibc")"#
+        ));
+        assert!(holds(
+            &cfg,
+            r#"target_os = "linux", target_arch = "x86_64""#
+        ));
     }
 }

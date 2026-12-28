@@ -60,7 +60,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
                 "postgres_fastpath" => "PostgreSQL's fast-path locks",
                 "postgres_group" => "PostgreSQL's group locking",
                 "postgres_lmgr" => "PostgreSQL's lock manager",
-                "postgres_releaseprocess" => "PostgreSQL's release of every lock when a process exits",
+                "postgres_releaseprocess" => {
+                    "PostgreSQL's release of every lock when a process exits"
+                }
                 "quorum_ack" => "Late replies, replayed from a log with --trace",
                 "s3_cleanup" => "A sweep that goes on after a failure",
                 "stale_generation" => "A late release of a lock, replayed from a log",

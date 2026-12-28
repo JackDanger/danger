@@ -22,19 +22,40 @@ fn setting(name: &str, default: u64) -> u64 {
 }
 
 /// What the random programs are about.
-const KINDS: [&str; 4] = ["regions", "messages", "liveness and specs", "acquire and release"];
+const KINDS: [&str; 4] = [
+    "regions",
+    "messages",
+    "liveness and specs",
+    "acquire and release",
+];
 
 /// The exit code and the output of a check that explores a bounded number of states.
 fn checked(file: &Path, target: &Path, explorer: &str, mode: &[&str]) -> (Option<i32>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_danger"))
-        .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .env(
+            "DANGER_HOME",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        )
         .env("DANGER_TARGET_DIR", target)
-        .args(["check", "--explorer", explorer, "--max-states", &setting("DANGER_MIR_STATES", 60_000).to_string()])
+        .args([
+            "check",
+            "--explorer",
+            explorer,
+            "--max-states",
+            &setting("DANGER_MIR_STATES", 60_000).to_string(),
+        ])
         .args(mode)
         .arg(file)
         .output()
         .unwrap();
-    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    (
+        out.status.code(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
 }
 
 /// A program for this seed, whether some run of it fails, and what such a run needs. Nothing where the run is
@@ -43,13 +64,19 @@ fn checked(file: &Path, target: &Path, explorer: &str, mode: &[&str]) -> (Option
 fn chosen(kind: usize, seed: u64) -> Option<(String, bool, String)> {
     let mut rng = programs::Rng::new(seed);
     if kind > 1 {
-        let (program, fails) = (0..50).find_map(|_| orders::Program::random(&mut rng, 1_500).filter(|(p, _)| p.is_weak() == (kind == 3)))?;
+        let (program, fails) = (0..50).find_map(|_| {
+            orders::Program::random(&mut rng, 1_500).filter(|(p, _)| p.is_weak() == (kind == 3))
+        })?;
         return Some((program.source(), fails, program.kind().to_owned()));
     }
     let (source, fails, needs) = if kind == 0 {
         let program = regions::Program::random(&mut rng);
         let seen = program.run(true, 1_000)?;
-        (program.source(), seen.panic || seen.deadlock || seen.broken.contains(&true), "no message".to_owned())
+        (
+            program.source(),
+            seen.panic || seen.deadlock || seen.broken.contains(&true),
+            "no message".to_owned(),
+        )
     } else {
         let fails = |program: &messages::Program| match program.run(1_000) {
             messages::Outcome::Unfinished => None,
@@ -57,8 +84,12 @@ fn chosen(kind: usize, seed: u64) -> Option<(String, bool, String)> {
             messages::Outcome::Holds { stopped } => Some(stopped),
         };
         if seed.is_multiple_of(2) {
-            let only_by_network = |p: &messages::Program| !asks(&p.source()) && fails(p) == Some(true) && fails(&p.delivered()) == Some(false);
-            let program = (0..200).map(|_| messages::Program::random(&mut rng, true)).find(only_by_network)?;
+            let only_by_network = |p: &messages::Program| {
+                !asks(&p.source()) && fails(p) == Some(true) && fails(&p.delivered()) == Some(false)
+            };
+            let program = (0..200)
+                .map(|_| messages::Program::random(&mut rng, true))
+                .find(only_by_network)?;
             return Some((program.source(), true, program.needs()));
         }
         let program = messages::Program::random(&mut rng, false);
@@ -69,7 +100,11 @@ fn chosen(kind: usize, seed: u64) -> Option<(String, bool, String)> {
 
 /// Whether the claim asks about messages.
 fn asks(source: &str) -> bool {
-    ["sent", "received", "waiting"].iter().any(|word| source.lines().any(|l| l.starts_with("invariant") && l.contains(word)))
+    ["sent", "received", "waiting"].iter().any(|word| {
+        source
+            .lines()
+            .any(|l| l.starts_with("invariant") && l.contains(word))
+    })
 }
 
 /// The comparisons of one kind of program in one mode, by how they ended.
@@ -90,36 +125,68 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
     let first = setting("DANGER_SOUNDNESS_SEED", 1);
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_agrees");
     std::fs::create_dir_all(&folder).unwrap();
-    let named: Option<Vec<u64>> = std::env::var("DANGER_MIR_SEEDS").ok().map(|s| s.split(',').map(|s| s.trim().parse().unwrap()).collect());
+    let named: Option<Vec<u64>> = std::env::var("DANGER_MIR_SEEDS")
+        .ok()
+        .map(|s| s.split(',').map(|s| s.trim().parse().unwrap()).collect());
     let seeds = named.unwrap_or_else(|| (first..first + count).collect());
     let next = AtomicU64::new(0);
     let tallies: [[Tally; 2]; 4] = Default::default();
     let explorer = std::env::var("DANGER_COMPARED").unwrap_or_else(|_| "mir".to_owned());
-    let kinds: Vec<usize> = std::env::var("DANGER_MIR_KINDS").map_or_else(|_| (0..4).collect(), |s| s.split(',').map(|s| s.parse().unwrap()).collect());
-    let (wrong, refusals) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let kinds: Vec<usize> = std::env::var("DANGER_MIR_KINDS").map_or_else(
+        |_| (0..4).collect(),
+        |s| s.split(',').map(|s| s.parse().unwrap()).collect(),
+    );
+    let (wrong, refusals) = (
+        std::sync::Mutex::new(Vec::new()),
+        std::sync::Mutex::new(std::collections::BTreeMap::new()),
+    );
     std::thread::scope(|scope| {
         for _ in 0..3 {
-            scope.spawn(|| while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
-                let kind = kinds[seed as usize % kinds.len()];
-                let Some((source, fails, needs)) = chosen(kind, seed / kinds.len() as u64) else { continue };
-                let file = folder.join(format!("m{seed}.dg"));
-                std::fs::write(&file, &source).unwrap();
-                for (mode, tally) in [&[][..], &["--fine"]].iter().zip(&tallies[kind]) {
-                    let (code, text) = checked(&file, &folder.join("cache"), &explorer, mode);
-                    let ended = if text.contains("RESULT: FAIL") && code != Some(0) {
-                        if fails { &tally.found } else { &tally.invented }
-                    } else if text.contains("No failure was found, but") || text.contains("RESULT: PASS") && code == Some(0) {
-                        &tally.passed
-                    } else if text.contains("RESULT: INCOMPLETE") {
-                        &tally.cut_short
-                    } else {
-                        let why = text.lines().find(|l| l.contains("error:")).unwrap_or(&text).to_owned();
-                        *refusals.lock().unwrap().entry(why).or_insert(0) += 1;
-                        &tally.refused
+            scope.spawn(|| {
+                while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+                    let kind = kinds[seed as usize % kinds.len()];
+                    let Some((source, fails, needs)) = chosen(kind, seed / kinds.len() as u64)
+                    else {
+                        continue;
                     };
-                    ended.fetch_add(1, Ordering::Relaxed);
-                    if fails && std::ptr::eq(ended, &tally.passed) || std::ptr::eq(ended, &tally.invented) {
-                        wrong.lock().unwrap().push(format!("seed {seed} {mode:?}: {}\n{source}", if fails { format!("a run breaks it, by {needs}") } else { format!("no run breaks it, by {needs}") }));
+                    let file = folder.join(format!("m{seed}.dg"));
+                    std::fs::write(&file, &source).unwrap();
+                    for (mode, tally) in [&[][..], &["--fine"]].iter().zip(&tallies[kind]) {
+                        let (code, text) = checked(&file, &folder.join("cache"), &explorer, mode);
+                        let ended = if text.contains("RESULT: FAIL") && code != Some(0) {
+                            if fails {
+                                &tally.found
+                            } else {
+                                &tally.invented
+                            }
+                        } else if text.contains("No failure was found, but")
+                            || text.contains("RESULT: PASS") && code == Some(0)
+                        {
+                            &tally.passed
+                        } else if text.contains("RESULT: INCOMPLETE") {
+                            &tally.cut_short
+                        } else {
+                            let why = text
+                                .lines()
+                                .find(|l| l.contains("error:"))
+                                .unwrap_or(&text)
+                                .to_owned();
+                            *refusals.lock().unwrap().entry(why).or_insert(0) += 1;
+                            &tally.refused
+                        };
+                        ended.fetch_add(1, Ordering::Relaxed);
+                        if fails && std::ptr::eq(ended, &tally.passed)
+                            || std::ptr::eq(ended, &tally.invented)
+                        {
+                            wrong.lock().unwrap().push(format!(
+                                "seed {seed} {mode:?}: {}\n{source}",
+                                if fails {
+                                    format!("a run breaks it, by {needs}")
+                                } else {
+                                    format!("no run breaks it, by {needs}")
+                                }
+                            ));
+                        }
                     }
                 }
             });
@@ -130,7 +197,21 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
         println!("{explorer}, {kind}, coarse: {coarse:?}\n{explorer}, {kind}, fine: {fine:?}");
     }
     println!("refusals: {:#?}", refusals.into_inner().unwrap());
-    assert!(wrong.is_empty(), "{} disagree\n{}", wrong.len(), wrong.join("\n"));
-    let sum = |of: fn(&Tally) -> &AtomicU64| tallies.iter().flatten().map(|t| of(t).load(Ordering::Relaxed)).sum::<u64>();
-    assert!(sum(|t| &t.found) > 0 && sum(|t| &t.passed) > 0, "too few to mean anything");
+    assert!(
+        wrong.is_empty(),
+        "{} disagree\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let sum = |of: fn(&Tally) -> &AtomicU64| {
+        tallies
+            .iter()
+            .flatten()
+            .map(|t| of(t).load(Ordering::Relaxed))
+            .sum::<u64>()
+    };
+    assert!(
+        sum(|t| &t.found) > 0 && sum(|t| &t.passed) > 0,
+        "too few to mean anything"
+    );
 }

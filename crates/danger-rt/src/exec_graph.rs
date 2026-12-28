@@ -61,7 +61,10 @@ pub struct Event {
 
 impl Event {
     pub fn is_write(&self) -> bool {
-        matches!(self.kind, EventKind::Init | EventKind::Store | EventKind::Rmw)
+        matches!(
+            self.kind,
+            EventKind::Init | EventKind::Store | EventKind::Rmw
+        )
     }
 
     pub fn is_read(&self) -> bool {
@@ -80,7 +83,11 @@ pub struct ExecutionGraph {
 }
 
 impl ExecutionGraph {
-    pub fn new(events: Vec<Event>, rf: HashMap<usize, usize>, co: HashMap<usize, Vec<usize>>) -> Self {
+    pub fn new(
+        events: Vec<Event>,
+        rf: HashMap<usize, usize>,
+        co: HashMap<usize, Vec<usize>>,
+    ) -> Self {
         Self { events, rf, co }
     }
 
@@ -109,10 +116,18 @@ impl ExecutionGraph {
             if ev.kind != EventKind::Rmw {
                 continue;
             }
-            let Some(&src) = self.rf.get(&ev.id) else { return false };
-            let Some(order) = self.co.get(&ev.loc) else { return false };
-            let Some(si) = order.iter().position(|&id| id == src) else { return false };
-            let Some(ei) = order.iter().position(|&id| id == ev.id) else { return false };
+            let Some(&src) = self.rf.get(&ev.id) else {
+                return false;
+            };
+            let Some(order) = self.co.get(&ev.loc) else {
+                return false;
+            };
+            let Some(si) = order.iter().position(|&id| id == src) else {
+                return false;
+            };
+            let Some(ei) = order.iter().position(|&id| id == ev.id) else {
+                return false;
+            };
             // Immediate successor in co: no intervening write.
             if ei != si + 1 {
                 return false;
@@ -171,7 +186,11 @@ impl ExecutionGraph {
     fn init_edges(&self) -> Vec<(usize, usize)> {
         let mut edges = Vec::new();
         for init in self.events.iter().filter(|e| e.kind == EventKind::Init) {
-            for other in self.events.iter().filter(|e| e.kind != EventKind::Init && e.loc == init.loc) {
+            for other in self
+                .events
+                .iter()
+                .filter(|e| e.kind != EventKind::Init && e.loc == init.loc)
+            {
                 edges.push((init.id, other.id));
             }
         }
@@ -219,7 +238,11 @@ impl ExecutionGraph {
             let ea = &self.events[a];
             let eb = &self.events[b];
             // TSO preserves everything except Store -> Load on distinct locations without Fence/SeqCst.
-            let is_sb = ea.is_write() && !ea.is_read() && eb.is_read() && !eb.is_write() && ea.loc != eb.loc;
+            let is_sb = ea.is_write()
+                && !ea.is_read()
+                && eb.is_read()
+                && !eb.is_write()
+                && ea.loc != eb.loc;
             let ordered = !is_sb
                 || ea.kind == EventKind::Fence
                 || eb.kind == EventKind::Fence
@@ -242,7 +265,11 @@ impl ExecutionGraph {
 
 /// Enumerates all consistent `(rf, co)` execution graphs for `events` under `model`.
 pub fn enumerate_consistent_graphs(events: &[Event], model: MemoryModel) -> Vec<ExecutionGraph> {
-    let reads: Vec<usize> = events.iter().filter(|e| e.is_read()).map(|e| e.id).collect();
+    let reads: Vec<usize> = events
+        .iter()
+        .filter(|e| e.is_read())
+        .map(|e| e.id)
+        .collect();
     let mut writes_by_loc: HashMap<usize, Vec<usize>> = HashMap::new();
     for ev in events.iter().filter(|e| e.is_write()) {
         writes_by_loc.entry(ev.loc).or_default().push(ev.id);
@@ -253,8 +280,16 @@ pub fn enumerate_consistent_graphs(events: &[Event], model: MemoryModel) -> Vec<
     let mut co_choices: Vec<Vec<(usize, Vec<usize>)>> = Vec::new();
     for loc in &locs {
         let ws = &writes_by_loc[loc];
-        let inits: Vec<usize> = ws.iter().copied().filter(|&id| events[id].kind == EventKind::Init).collect();
-        let rest: Vec<usize> = ws.iter().copied().filter(|&id| events[id].kind != EventKind::Init).collect();
+        let inits: Vec<usize> = ws
+            .iter()
+            .copied()
+            .filter(|&id| events[id].kind == EventKind::Init)
+            .collect();
+        let rest: Vec<usize> = ws
+            .iter()
+            .copied()
+            .filter(|&id| events[id].kind != EventKind::Init)
+            .collect();
         let mut perms = Vec::new();
         permute(&rest, 0, &mut |p| {
             let mut full = inits.clone();
@@ -267,7 +302,17 @@ pub fn enumerate_consistent_graphs(events: &[Event], model: MemoryModel) -> Vec<
     let mut results = Vec::new();
     let mut rf = HashMap::new();
     let mut co = HashMap::new();
-    search_co(events, &reads, &writes_by_loc, &co_choices, 0, &mut co, &mut rf, model, &mut results);
+    search_co(
+        events,
+        &reads,
+        &writes_by_loc,
+        &co_choices,
+        0,
+        &mut co,
+        &mut rf,
+        model,
+        &mut results,
+    );
     results
 }
 
@@ -289,7 +334,17 @@ fn search_co(
     }
     for (loc, order) in &co_choices[idx] {
         co.insert(*loc, order.clone());
-        search_co(events, reads, writes_by_loc, co_choices, idx + 1, co, rf, model, out);
+        search_co(
+            events,
+            reads,
+            writes_by_loc,
+            co_choices,
+            idx + 1,
+            co,
+            rf,
+            model,
+            out,
+        );
     }
 }
 
@@ -381,12 +436,54 @@ mod tests {
         // T1: x = 1; r1 = y
         // T2: y = 1; r2 = x
         vec![
-            Event { id: 0, thread: 0, loc: 0, kind: EventKind::Init, order: MemOrder::Relaxed, val: 0 },
-            Event { id: 1, thread: 0, loc: 1, kind: EventKind::Init, order: MemOrder::Relaxed, val: 0 },
-            Event { id: 2, thread: 1, loc: 0, kind: EventKind::Store, order, val: 1 },
-            Event { id: 3, thread: 1, loc: 1, kind: EventKind::Load, order, val: 0 },
-            Event { id: 4, thread: 2, loc: 1, kind: EventKind::Store, order, val: 1 },
-            Event { id: 5, thread: 2, loc: 0, kind: EventKind::Load, order, val: 0 },
+            Event {
+                id: 0,
+                thread: 0,
+                loc: 0,
+                kind: EventKind::Init,
+                order: MemOrder::Relaxed,
+                val: 0,
+            },
+            Event {
+                id: 1,
+                thread: 0,
+                loc: 1,
+                kind: EventKind::Init,
+                order: MemOrder::Relaxed,
+                val: 0,
+            },
+            Event {
+                id: 2,
+                thread: 1,
+                loc: 0,
+                kind: EventKind::Store,
+                order,
+                val: 1,
+            },
+            Event {
+                id: 3,
+                thread: 1,
+                loc: 1,
+                kind: EventKind::Load,
+                order,
+                val: 0,
+            },
+            Event {
+                id: 4,
+                thread: 2,
+                loc: 1,
+                kind: EventKind::Store,
+                order,
+                val: 1,
+            },
+            Event {
+                id: 5,
+                thread: 2,
+                loc: 0,
+                kind: EventKind::Load,
+                order,
+                val: 0,
+            },
         ]
     }
 
@@ -395,12 +492,18 @@ mod tests {
         let relaxed = sb_events(MemOrder::Relaxed);
         let tso_graphs = enumerate_consistent_graphs(&relaxed, MemoryModel::X86Tso);
         let arm_graphs = enumerate_consistent_graphs(&relaxed, MemoryModel::Arm64);
-        assert!(tso_graphs.iter().any(|g| g.read_val(3) == Some(0) && g.read_val(5) == Some(0)));
-        assert!(arm_graphs.iter().any(|g| g.read_val(3) == Some(0) && g.read_val(5) == Some(0)));
+        assert!(tso_graphs
+            .iter()
+            .any(|g| g.read_val(3) == Some(0) && g.read_val(5) == Some(0)));
+        assert!(arm_graphs
+            .iter()
+            .any(|g| g.read_val(3) == Some(0) && g.read_val(5) == Some(0)));
 
         let seqcst = sb_events(MemOrder::SeqCst);
         let sc_graphs = enumerate_consistent_graphs(&seqcst, MemoryModel::Rc11);
-        assert!(!sc_graphs.iter().any(|g| g.read_val(3) == Some(0) && g.read_val(5) == Some(0)));
+        assert!(!sc_graphs
+            .iter()
+            .any(|g| g.read_val(3) == Some(0) && g.read_val(5) == Some(0)));
     }
 
     #[test]
@@ -410,19 +513,71 @@ mod tests {
         // T2: r_flag = flag; r_data = data
         let make = |flag_w: MemOrder, flag_r: MemOrder| {
             vec![
-                Event { id: 0, thread: 0, loc: 0, kind: EventKind::Init, order: MemOrder::Relaxed, val: 0 },
-                Event { id: 1, thread: 0, loc: 1, kind: EventKind::Init, order: MemOrder::Relaxed, val: 0 },
-                Event { id: 2, thread: 1, loc: 0, kind: EventKind::Store, order: MemOrder::Relaxed, val: 42 },
-                Event { id: 3, thread: 1, loc: 1, kind: EventKind::Store, order: flag_w, val: 1 },
-                Event { id: 4, thread: 2, loc: 1, kind: EventKind::Load, order: flag_r, val: 0 },
-                Event { id: 5, thread: 2, loc: 0, kind: EventKind::Load, order: MemOrder::Relaxed, val: 0 },
+                Event {
+                    id: 0,
+                    thread: 0,
+                    loc: 0,
+                    kind: EventKind::Init,
+                    order: MemOrder::Relaxed,
+                    val: 0,
+                },
+                Event {
+                    id: 1,
+                    thread: 0,
+                    loc: 1,
+                    kind: EventKind::Init,
+                    order: MemOrder::Relaxed,
+                    val: 0,
+                },
+                Event {
+                    id: 2,
+                    thread: 1,
+                    loc: 0,
+                    kind: EventKind::Store,
+                    order: MemOrder::Relaxed,
+                    val: 42,
+                },
+                Event {
+                    id: 3,
+                    thread: 1,
+                    loc: 1,
+                    kind: EventKind::Store,
+                    order: flag_w,
+                    val: 1,
+                },
+                Event {
+                    id: 4,
+                    thread: 2,
+                    loc: 1,
+                    kind: EventKind::Load,
+                    order: flag_r,
+                    val: 0,
+                },
+                Event {
+                    id: 5,
+                    thread: 2,
+                    loc: 0,
+                    kind: EventKind::Load,
+                    order: MemOrder::Relaxed,
+                    val: 0,
+                },
             ]
         };
 
-        let weak = enumerate_consistent_graphs(&make(MemOrder::Relaxed, MemOrder::Relaxed), MemoryModel::Arm64);
-        assert!(weak.iter().any(|g| g.read_val(4) == Some(1) && g.read_val(5) == Some(0)));
+        let weak = enumerate_consistent_graphs(
+            &make(MemOrder::Relaxed, MemOrder::Relaxed),
+            MemoryModel::Arm64,
+        );
+        assert!(weak
+            .iter()
+            .any(|g| g.read_val(4) == Some(1) && g.read_val(5) == Some(0)));
 
-        let strong = enumerate_consistent_graphs(&make(MemOrder::Release, MemOrder::Acquire), MemoryModel::Arm64);
-        assert!(!strong.iter().any(|g| g.read_val(4) == Some(1) && g.read_val(5) == Some(0)));
+        let strong = enumerate_consistent_graphs(
+            &make(MemOrder::Release, MemOrder::Acquire),
+            MemoryModel::Arm64,
+        );
+        assert!(!strong
+            .iter()
+            .any(|g| g.read_val(4) == Some(1) && g.read_val(5) == Some(0)));
     }
 }

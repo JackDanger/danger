@@ -53,8 +53,10 @@ fn ordinary_scope(body: &[Stmt]) -> bool {
 /// what `Vec`, `vec!` or an integer type means.
 fn unrelated(item: &RustItem, message: &str) -> bool {
     let named = item.name.as_deref().unwrap_or_default();
-    matches!(item.keyword.as_str(), "fn" | "struct" | "enum" | "const" | "impl")
-        && named != "Vec"
+    matches!(
+        item.keyword.as_str(),
+        "fn" | "struct" | "enum" | "const" | "impl"
+    ) && named != "Vec"
         && !crate::flow::integer(named)
         && !(item.keyword == "impl" && item.body.iter().any(|t| t.is(message)))
 }
@@ -118,8 +120,15 @@ pub fn forward(program: &Program, proc: &Proc, send: &Stmt, receive: &Stmt) -> O
     if len == 0 || len > isize::MAX as usize / 16 || program.unwinds || proc.may_panic {
         return None;
     }
-    let item = program.rust_items.iter().find(|i| i.name.as_deref() == Some(ty.text.as_str()))?;
-    if !program.rust_items.iter().all(|i| std::ptr::eq(i, item) || unrelated(i, &ty.text)) {
+    let item = program
+        .rust_items
+        .iter()
+        .find(|i| i.name.as_deref() == Some(ty.text.as_str()))?;
+    if !program
+        .rust_items
+        .iter()
+        .all(|i| std::ptr::eq(i, item) || unrelated(i, &ty.text))
+    {
         return None;
     }
     let [keyword, name, left, variants @ .., right] = item.body.as_slice() else {

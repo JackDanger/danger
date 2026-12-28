@@ -4,16 +4,20 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::diag::{Error, Result};
 use crate::fields::{cell_type, cell_value, flatten};
+use crate::inline::{mark_tail, Functions, TAIL};
 use crate::lexer::{pretty, render, Kind, Token};
 use crate::native::escape;
-use crate::inline::{mark_tail, Functions, TAIL};
 use crate::ops::{is_just_last_temp, starts_op, Hoister, Host};
 use crate::rename::{leaves, rename, unshadow, unused_name};
 use crate::sugar::{clause_expr, monitor_gotos, quantify, split_top, toks};
 
-const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod"];
+const RUST_ITEMS: &[&str] = &[
+    "use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod",
+];
 
-pub const ATOMIC_PRIMS: &[&str] = &["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool"];
+pub const ATOMIC_PRIMS: &[&str] = &[
+    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool",
+];
 
 const CLAUSE_WORDS: &[&str] = &["requires", "ensures", "total_if"];
 
@@ -51,9 +55,21 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     reject_reserved_and_v2(&tokens)?;
     let tokens = flatten(tokens)?;
     let functions = Rc::new(Functions::of(&tokens));
-    let names = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();
-    let mut p = Parser { tokens, functions, names, ..Parser::default() };
-    let mut program = Program { unwinds: p.panic_setting()?, ..Program::default() };
+    let names = tokens
+        .iter()
+        .filter(|t| t.is_ident())
+        .map(|t| t.text.clone())
+        .collect();
+    let mut p = Parser {
+        tokens,
+        functions,
+        names,
+        ..Parser::default()
+    };
+    let mut program = Program {
+        unwinds: p.panic_setting()?,
+        ..Program::default()
+    };
     while !p.done() {
         let attrs = p.attributes()?;
         let line = p.line();
@@ -68,7 +84,12 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 p.expect_attrs_empty(&attrs, "aux")?;
                 p.bump();
                 let (name, ty, init) = p.declaration()?;
-                program.auxes.push(AuxGlobal { name, ty, init, line });
+                program.auxes.push(AuxGlobal {
+                    name,
+                    ty,
+                    init,
+                    line,
+                });
             }
             "ghost" if next_is_ident => {
                 return Err(Error::at(line, "v2's `ghost NAME: T = ..;` is model state, which v3 writes `aux NAME: T = ..;`"));
@@ -77,7 +98,12 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 p.expect_attrs_empty(&attrs, "param")?;
                 p.bump();
                 let (name, ty, value) = p.declaration()?;
-                program.params.push(Param { name, ty, value, line });
+                program.params.push(Param {
+                    name,
+                    ty,
+                    value,
+                    line,
+                });
             }
             "variant" if next_is_ident => {
                 p.expect_attrs_empty(&attrs, "variant")?;
@@ -92,7 +118,11 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                     return Err(Error::at(line, format!("`#[may_panic]` needs `#![panic(unwind)]`: without it a panic aborts, so no `{word}` ends in `panicked`")));
                 }
                 p.bump();
-                let mut proc = if word == "proc" { p.proc_item(line)? } else { p.machine(line)? };
+                let mut proc = if word == "proc" {
+                    p.proc_item(line)?
+                } else {
+                    p.machine(line)?
+                };
                 proc.only = only;
                 proc.total = total;
                 proc.may_panic = may_panic;
@@ -107,7 +137,10 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
             "invariant" | "transition" if next_is_ident => {
                 let inductive = render(&attrs) == "# [ inductive ]";
                 if !attrs.is_empty() && !(inductive && word == "invariant") {
-                    return Err(Error::at(line, format!("a `{word}` takes no attribute but `#[inductive]` on an invariant")));
+                    return Err(Error::at(
+                        line,
+                        format!("a `{word}` takes no attribute but `#[inductive]` on an invariant"),
+                    ));
                 }
                 p.bump();
                 let invariant = p.named_predicate()?;
@@ -118,25 +151,44 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 }
             }
             "local" | "assumed" if p.peek_at_is(1, "invariant") => {
-                let scope = if word == "local" { InvariantScope::Local } else { InvariantScope::Assumed };
+                let scope = if word == "local" {
+                    InvariantScope::Local
+                } else {
+                    InvariantScope::Assumed
+                };
                 p.expect_attrs_empty(&attrs, &word)?;
                 p.bump();
                 p.bump();
                 let invariant = p.named_predicate()?;
-                program.invariant_scopes.push((invariant.name.clone(), scope));
+                program
+                    .invariant_scopes
+                    .push((invariant.name.clone(), scope));
                 program.invariants.push(invariant);
             }
             "requires" | "guarantees" if next_is_ident => {
-                let kind = if word == "requires" { ContractKind::Requires } else { ContractKind::Guarantees };
+                let kind = if word == "requires" {
+                    ContractKind::Requires
+                } else {
+                    ContractKind::Guarantees
+                };
                 p.expect_attrs_empty(&attrs, &word)?;
                 p.bump();
                 let name = p.ident()?;
                 p.expect(":")?;
                 let expr = p.until(&[";"])?;
                 p.expect(";")?;
-                program.contracts.push(Contract { kind, name, expr, line });
+                program.contracts.push(Contract {
+                    kind,
+                    name,
+                    expr,
+                    line,
+                });
             }
-            "binds" if p.tokens.get(p.at + 1).is_some_and(|t| t.kind == Kind::Literal) => {
+            "binds"
+                if p.tokens
+                    .get(p.at + 1)
+                    .is_some_and(|t| t.kind == Kind::Literal) =>
+            {
                 p.expect_attrs_empty(&attrs, "binds")?;
                 p.bump();
                 let raw = p.tokens[p.at].text.clone();
@@ -194,7 +246,9 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
         }
     }
     program.not_inlined = std::mem::take(&mut p.not_inlined);
-    program.not_inlined.extend(misplaced_calls(&program, &p.functions));
+    program
+        .not_inlined
+        .extend(misplaced_calls(&program, &p.functions));
     let monitors: Vec<String> = program.monitors.iter().map(|m| m.name.clone()).collect();
     for m in &program.monitors {
         program.auxes.push(AuxGlobal {
@@ -213,7 +267,11 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
             program.properties.push(hot_property(proc));
         }
     }
-    if program.expectations.iter().any(|e| e.local_verdict.is_some()) {
+    if program
+        .expectations
+        .iter()
+        .any(|e| e.local_verdict.is_some())
+    {
         check_local_expectations(&program)?;
     }
     crate::claims::distinct(&program)?;
@@ -226,7 +284,10 @@ fn check_local_expectations(program: &Program) -> Result<()> {
     for e in &program.expectations {
         let variants = e.variants.iter().collect::<std::collections::BTreeSet<_>>();
         if e.local_verdict.is_some() && variants.len() != e.variants.len() {
-            return Err(Error::at(e.line, "duplicate variant on an `expect` with `#[expect_local(...)]`"));
+            return Err(Error::at(
+                e.line,
+                "duplicate variant on an `expect` with `#[expect_local(...)]`",
+            ));
         }
         if let Some(previous) = cases.insert((&e.model, variants), e) {
             if previous.local_verdict.is_some() || e.local_verdict.is_some() {
@@ -237,12 +298,19 @@ fn check_local_expectations(program: &Program) -> Result<()> {
             }
         }
         if let Some(Verdict::Violates(name)) = &e.local_verdict {
-            let known = program.invariants.iter().chain(&program.transitions).any(|p| p.name == *name)
+            let known = program
+                .invariants
+                .iter()
+                .chain(&program.transitions)
+                .any(|p| p.name == *name)
                 || program.properties.iter().any(|p| p.name == *name)
                 || program.monitors.iter().any(|m| m.name == *name)
                 || program.refinements.iter().any(|r| r.spec == *name);
             if !known {
-                return Err(Error::at(e.line, format!("unknown rule `{name}` in `#[expect_local(violates({name}))]`")));
+                return Err(Error::at(
+                    e.line,
+                    format!("unknown rule `{name}` in `#[expect_local(violates({name}))]`"),
+                ));
             }
         }
     }
@@ -254,10 +322,18 @@ fn check_local_expectations(program: &Program) -> Result<()> {
 fn reject_reserved_and_v2(tokens: &[Token]) -> Result<()> {
     for (i, t) in tokens.iter().enumerate() {
         if t.is_ident() && t.text.starts_with("__") {
-            return Err(Error::at(t.line, format!("`{}`: names starting with `__` are reserved for the compiler", t.text)));
+            return Err(Error::at(
+                t.line,
+                format!(
+                    "`{}`: names starting with `__` are reserved for the compiler",
+                    t.text
+                ),
+            ));
         }
         let at = |k: usize, text: &str| tokens.get(i + k).is_some_and(|n| n.is(text));
-        if t.is("cfg") && ((at(1, "!") && at(2, "(") && at(3, "feature")) || (at(1, "(") && at(2, "feature"))) {
+        if t.is("cfg")
+            && ((at(1, "!") && at(2, "(") && at(3, "feature")) || (at(1, "(") && at(2, "feature")))
+        {
             return Err(Error::at(t.line, "v2's `cfg!(feature = ..)` is a variant in v3: declare `variant NAME;` and read `NAME` as a bool"));
         }
     }
@@ -285,13 +361,19 @@ fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Onl
             "# [ native ]" => only = Some(Only::Native),
             "# [ total ]" => total = true,
             "# [ may_panic ]" => may_panic = true,
-            _ => {
-                return Err(Error::at(line, format!("a `{what}` takes only `#[model]`, `#[native]`, `#[total]` or `#[may_panic]`")))
-            }
+            _ => return Err(Error::at(
+                line,
+                format!(
+                    "a `{what}` takes only `#[model]`, `#[native]`, `#[total]` or `#[may_panic]`"
+                ),
+            )),
         }
     }
     if total && may_panic {
-        return Err(Error::at(line, format!("a `#[total]` `{what}` cannot panic, so it takes no `#[may_panic]`")));
+        return Err(Error::at(
+            line,
+            format!("a `#[total]` `{what}` cannot panic, so it takes no `#[may_panic]`"),
+        ));
     }
     Ok((only, total, may_panic))
 }
@@ -299,24 +381,33 @@ fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Onl
 /// Rewrites `announce(E)` in `aux` code to hand `E` to every monitor; each keeps the events of the
 /// type it observes.
 fn announce_to(s: &mut Stmt, monitors: &[String]) -> Result<()> {
-    let StmtKind::Aux(tokens) = &mut s.kind else { return Ok(()) };
+    let StmtKind::Aux(tokens) = &mut s.kind else {
+        return Ok(());
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         let t = &tokens[i];
-        let call = t.is("announce") && tokens.get(i + 1).is_some_and(|n| n.is("(")) && !(i > 0 && tokens[i - 1].is("."));
+        let call = t.is("announce")
+            && tokens.get(i + 1).is_some_and(|n| n.is("("))
+            && !(i > 0 && tokens[i - 1].is("."));
         if !call {
             out.push(t.clone());
             i += 1;
             continue;
         }
         if monitors.is_empty() {
-            return Err(Error::at(t.line, "`announce(..)` needs a `monitor` to observe it"));
+            return Err(Error::at(
+                t.line,
+                "`announce(..)` needs a `monitor` to observe it",
+            ));
         }
         let mut depth = 0;
         let mut end = i + 1;
         loop {
-            let Some(x) = tokens.get(end) else { return Err(Error::at(t.line, "unclosed `announce(`")) };
+            let Some(x) = tokens.get(end) else {
+                return Err(Error::at(t.line, "unclosed `announce(`"));
+            };
             if x.is("(") {
                 depth += 1;
             } else if x.is(")") {
@@ -344,25 +435,44 @@ fn announce_to(s: &mut Stmt, monitors: &[String]) -> Result<()> {
 /// A `hot` state of a machine is an obligation to leave: every member is eventually outside its
 /// hot states, again and again.
 fn hot_property(proc: &Proc) -> Property {
-    let states: Vec<String> = proc.hot_states.iter().map(|k| format!("__m.__dg_state == {k}")).collect();
-    let p = toks(&format!("! {}.iter().any(|__m| {})", proc.name, states.join(" || ")), proc.line);
-    Property { name: format!("{}_leaves_hot_states", proc.name), forall: None, formula: Temporal::AlwaysEventually { p } }
+    let states: Vec<String> = proc
+        .hot_states
+        .iter()
+        .map(|k| format!("__m.__dg_state == {k}"))
+        .collect();
+    let p = toks(
+        &format!("! {}.iter().any(|__m| {})", proc.name, states.join(" || ")),
+        proc.line,
+    );
+    Property {
+        name: format!("{}_leaves_hot_states", proc.name),
+        forall: None,
+        formula: Temporal::AlwaysEventually { p },
+    }
 }
 
 fn shared_kind(ty: &[Token], line: u32) -> Result<SharedKind> {
     if ty.len() == 1 && ATOMIC_PRIMS.contains(&ty[0].text.as_str()) {
-        return Ok(SharedKind::Atomic { prim: ty[0].text.clone() });
+        return Ok(SharedKind::Atomic {
+            prim: ty[0].text.clone(),
+        });
     }
     if ty.len() >= 5 && ty[0].is("[") && ty[2].is(";") && ty.last().unwrap().is("]") {
         let prim = ty[1].text.clone();
         if ATOMIC_PRIMS.contains(&prim.as_str()) {
-            return Ok(SharedKind::AtomicArray { prim, len: ty[3..ty.len() - 1].to_vec() });
+            return Ok(SharedKind::AtomicArray {
+                prim,
+                len: ty[3..ty.len() - 1].to_vec(),
+            });
         }
     }
     if ty.len() >= 5 && ty[0].is("[") && ty[1].is("Mutex") {
         if let [element, len] = &split_top(&ty[1..ty.len() - 1], ";")[..] {
             if let SharedKind::Mutex { inner, len: None } = shared_kind(element, line)? {
-                return Ok(SharedKind::Mutex { inner, len: Some(len.clone()) });
+                return Ok(SharedKind::Mutex {
+                    inner,
+                    len: Some(len.clone()),
+                });
             }
         }
     }
@@ -398,7 +508,11 @@ fn literal_u32(token: Option<&Token>, line: u32, what: &str) -> Result<u32> {
 }
 
 fn stmt(line: u32, source: impl Into<String>, kind: StmtKind) -> Stmt {
-    Stmt { line, source: source.into(), kind }
+    Stmt {
+        line,
+        source: source.into(),
+        kind,
+    }
 }
 
 /// `aux { assert!(EXPR, "MESSAGE"); }`: how a clause is checked in the model.
@@ -415,7 +529,10 @@ impl Parser {
     }
 
     fn line(&self) -> u32 {
-        self.tokens.get(self.at).or(self.tokens.last()).map_or(0, |t| t.line)
+        self.tokens
+            .get(self.at)
+            .or(self.tokens.last())
+            .map_or(0, |t| t.line)
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -431,7 +548,9 @@ impl Parser {
     }
 
     fn peek_at_is(&self, offset: usize, text: &str) -> bool {
-        self.tokens.get(self.at + offset).is_some_and(|t| t.is(text))
+        self.tokens
+            .get(self.at + offset)
+            .is_some_and(|t| t.is(text))
     }
 
     fn bump(&mut self) -> Token {
@@ -453,14 +572,20 @@ impl Parser {
         if self.eat(text) {
             Ok(())
         } else {
-            Err(Error::at(self.line(), format!("expected `{text}`, found `{}`", self.peek_text())))
+            Err(Error::at(
+                self.line(),
+                format!("expected `{text}`, found `{}`", self.peek_text()),
+            ))
         }
     }
 
     fn ident(&mut self) -> Result<String> {
         match self.peek() {
             Some(t) if t.kind == Kind::Ident => Ok(self.bump().text),
-            _ => Err(Error::at(self.line(), format!("expected a name, found `{}`", self.peek_text()))),
+            _ => Err(Error::at(
+                self.line(),
+                format!("expected a name, found `{}`", self.peek_text()),
+            )),
         }
     }
 
@@ -472,13 +597,20 @@ impl Parser {
         if attrs.is_empty() {
             Ok(())
         } else {
-            Err(Error::at(self.line(), format!("attributes are not allowed on `{what}`")))
+            Err(Error::at(
+                self.line(),
+                format!("attributes are not allowed on `{what}`"),
+            ))
         }
     }
 
     /// `#![panic(unwind)]`, which may only open the file, as a crate's options do in Rattle.
     fn panic_setting(&mut self) -> Result<bool> {
-        if !(self.peek_is("#") && self.peek_at_is(1, "!") && self.peek_at_is(2, "[") && self.peek_at_is(3, "panic")) {
+        if !(self.peek_is("#")
+            && self.peek_at_is(1, "!")
+            && self.peek_at_is(2, "[")
+            && self.peek_at_is(3, "panic"))
+        {
             return Ok(false);
         }
         let line = self.line();
@@ -488,7 +620,12 @@ impl Parser {
         match render(&group).as_str() {
             "[ panic ( unwind ) ]" => Ok(true),
             "[ panic ( abort ) ]" => Ok(false),
-            other => Err(Error::at(line, format!("`#!{other}`: the panic setting is `#![panic(unwind)]` or `#![panic(abort)]`"))),
+            other => Err(Error::at(
+                line,
+                format!(
+                    "`#!{other}`: the panic setting is `#![panic(unwind)]` or `#![panic(abort)]`"
+                ),
+            )),
         }
     }
 
@@ -522,7 +659,10 @@ impl Parser {
 
     fn braced(&mut self) -> Result<Tokens> {
         if !self.peek_is("{") {
-            return Err(Error::at(self.line(), format!("expected `{{`, found `{}`", self.peek_text())));
+            return Err(Error::at(
+                self.line(),
+                format!("expected `{{`, found `{}`", self.peek_text()),
+            ));
         }
         let mut inner = self.balanced()?;
         inner.remove(0);
@@ -536,7 +676,10 @@ impl Parser {
         let mut depth = 0i32;
         loop {
             let Some(t) = self.peek() else {
-                return Err(Error::at(start_line, format!("expected one of {stops:?} before end of file")));
+                return Err(Error::at(
+                    start_line,
+                    format!("expected one of {stops:?} before end of file"),
+                ));
             };
             if depth == 0 && t.kind != Kind::Literal && stops.contains(&t.text.as_str()) {
                 return Ok(out);
@@ -564,12 +707,17 @@ impl Parser {
         let mut depth = 0i32;
         loop {
             let line = self.line();
-            let Some(t) = self.peek().cloned() else { return Err(Error::at(line, "unclosed `<`")) };
+            let Some(t) = self.peek().cloned() else {
+                return Err(Error::at(line, "unclosed `<`"));
+            };
             match t.text.as_str() {
                 "," | ">" if depth == 0 => return Ok(out),
                 ">>" if depth == 0 => return Err(Error::at(line, "unbalanced `>>`")),
                 ">>" if depth == 1 => {
-                    out.push(Token { text: ">".into(), ..t });
+                    out.push(Token {
+                        text: ">".into(),
+                        ..t
+                    });
                     self.tokens[self.at].text = ">".into();
                     return Ok(out);
                 }
@@ -597,15 +745,32 @@ impl Parser {
         let name = self.ident()?;
         self.expect(":")?;
         let ty = cell_type(&self.until(&["=", "level"])?);
-        let level = if self.eat("level") { Some(literal_u32(Some(&self.bump()), line, "`level`")?) } else { None };
+        let level = if self.eat("level") {
+            Some(literal_u32(Some(&self.bump()), line, "`level`")?)
+        } else {
+            None
+        };
         self.expect("=")?;
         let init = cell_value(&self.until(&[";"])?);
         self.expect(";")?;
         let kind = shared_kind(&ty, line)?;
         if level.is_some() && !matches!(kind, SharedKind::Mutex { .. }) {
-            return Err(Error::at(line, format!("`{name}`: only a `Mutex` has a level")));
+            return Err(Error::at(
+                line,
+                format!("`{name}`: only a `Mutex` has a level"),
+            ));
         }
-        let mut shared = Shared { name, ty, kind, init, level, align: None, havoc: false, durable: false, line };
+        let mut shared = Shared {
+            name,
+            ty,
+            kind,
+            init,
+            level,
+            align: None,
+            havoc: false,
+            durable: false,
+            line,
+        };
         for group in attribute_groups(attrs) {
             let text = render(&group);
             if text == "# [ model ( havoc ) ]" {
@@ -624,7 +789,10 @@ impl Parser {
             }
         }
         if shared.havoc && matches!(shared.kind, SharedKind::Mutex { .. }) {
-            return Err(Error::at(line, "`#[model(havoc)]` applies to atomics, not to a `Mutex`"));
+            return Err(Error::at(
+                line,
+                "`#[model(havoc)]` applies to atomics, not to a `Mutex`",
+            ));
         }
         Ok(shared)
     }
@@ -655,14 +823,24 @@ impl Parser {
             ));
         }
         let mut keyword_at = self.at;
-        while matches!(self.tokens[keyword_at].text.as_str(), "const" | "unsafe" | "async" | "extern")
-            && self.tokens.get(keyword_at + 1).is_some_and(|t| t.is("fn") || t.is("unsafe") || t.is("async"))
+        while matches!(
+            self.tokens[keyword_at].text.as_str(),
+            "const" | "unsafe" | "async" | "extern"
+        ) && self
+            .tokens
+            .get(keyword_at + 1)
+            .is_some_and(|t| t.is("fn") || t.is("unsafe") || t.is("async"))
         {
             keyword_at += 1;
         }
         let keyword = self.tokens[keyword_at].text.clone();
-        let name = self.tokens.get(keyword_at + 1).filter(|t| t.is_ident()).map(|t| t.text.clone());
-        let ends_at_semicolon_only = matches!(keyword.as_str(), "use" | "const" | "static" | "type");
+        let name = self
+            .tokens
+            .get(keyword_at + 1)
+            .filter(|t| t.is_ident())
+            .map(|t| t.text.clone());
+        let ends_at_semicolon_only =
+            matches!(keyword.as_str(), "use" | "const" | "static" | "type");
         loop {
             if self.done() {
                 return Err(Error::at(start_line, "unterminated item"));
@@ -681,8 +859,19 @@ impl Parser {
             }
             body.push(self.bump());
         }
-        let inlined = keyword == "fn" && name.as_ref().is_some_and(|n| self.functions.get(n).is_some());
-        Ok(RustItem { module_source: None, attrs: kept_attrs, body, only, keyword, name, inlined })
+        let inlined = keyword == "fn"
+            && name
+                .as_ref()
+                .is_some_and(|n| self.functions.get(n).is_some());
+        Ok(RustItem {
+            module_source: None,
+            attrs: kept_attrs,
+            body,
+            only,
+            keyword,
+            name,
+            inlined,
+        })
     }
 
     fn index_range(&mut self) -> Result<Option<(String, Tokens, Tokens)>> {
@@ -735,9 +924,15 @@ impl Parser {
 
     fn mailbox(&mut self, line: u32) -> Result<Mailbox> {
         if !self.eat("<") {
-            return Err(Error::at(line, "v3's mailbox names its message type: `mailbox<M>(disciplines)`"));
+            return Err(Error::at(
+                line,
+                "v3's mailbox names its message type: `mailbox<M>(disciplines)`",
+            ));
         }
-        let mut mailbox = Mailbox { message: self.angled_type()?, ..Mailbox::default() };
+        let mut mailbox = Mailbox {
+            message: self.angled_type()?,
+            ..Mailbox::default()
+        };
         if self.eat(",") {
             if !self.eat("reply") {
                 return Err(Error::at(line, "expected `reply R` after the message type"));
@@ -769,12 +964,23 @@ impl Parser {
 
     fn clauses(&mut self, words: &[&str]) -> Result<Vec<Clause>> {
         let mut clauses = Vec::new();
-        while words.contains(&self.peek_text().as_str()) && (self.peek_at_is(1, "{") || self.peek_at_is(2, "{")) {
+        while words.contains(&self.peek_text().as_str())
+            && (self.peek_at_is(1, "{") || self.peek_at_is(2, "{"))
+        {
             let line = self.line();
             let word = self.bump().text;
-            let name = if self.peek_is("{") { None } else { Some(self.ident()?) };
+            let name = if self.peek_is("{") {
+                None
+            } else {
+                Some(self.ident()?)
+            };
             let body = self.braced()?;
-            clauses.push(Clause { word, name, body, line });
+            clauses.push(Clause {
+                word,
+                name,
+                body,
+                line,
+            });
         }
         Ok(clauses)
     }
@@ -782,7 +988,13 @@ impl Parser {
     /// Desugars a `requires` to a check before `body` and an `ensures` to one after it, both in the
     /// model only. `total_if` is parsed and not checked. `vars` gives the type of each variable a
     /// clause may read as `x.old`.
-    fn apply_clauses(&self, clauses: &[Clause], body: &mut Vec<Stmt>, vars: &[(String, Tokens)], owner: &str) -> Result<()> {
+    fn apply_clauses(
+        &self,
+        clauses: &[Clause],
+        body: &mut Vec<Stmt>,
+        vars: &[(String, Tokens)],
+        owner: &str,
+    ) -> Result<()> {
         let mut before = Vec::new();
         let mut after = Vec::new();
         for clause in clauses {
@@ -793,7 +1005,12 @@ impl Parser {
             match clause.word.as_str() {
                 "total_if" => continue,
                 "requires" | "ensures" => {}
-                other => return Err(Error::at(clause.line, format!("`{other}` does not apply here"))),
+                other => {
+                    return Err(Error::at(
+                        clause.line,
+                        format!("`{other}` does not apply here"),
+                    ))
+                }
             }
             let mut olds = Vec::new();
             let expr = clause_expr(&clause.body, &mut olds)?;
@@ -803,7 +1020,10 @@ impl Parser {
             let mut forget = String::new();
             for old in olds {
                 let Some((_, ty)) = vars.iter().find(|(n, _)| *n == old) else {
-                    return Err(Error::at(clause.line, format!("`{old}.old`: `{old}` is not a variable this clause can see")));
+                    return Err(Error::at(
+                        clause.line,
+                        format!("`{old}.old`: `{old}` is not a variable this clause can see"),
+                    ));
                 };
                 before.push(stmt(
                     clause.line,
@@ -824,7 +1044,11 @@ impl Parser {
             } else {
                 after.push(check);
                 if !forget.is_empty() {
-                    after.push(stmt(clause.line, format!("{title} done"), StmtKind::Aux(toks(&forget, clause.line))));
+                    after.push(stmt(
+                        clause.line,
+                        format!("{title} done"),
+                        StmtKind::Aux(toks(&forget, clause.line)),
+                    ));
                 }
             }
         }
@@ -867,7 +1091,17 @@ impl Parser {
                 let init = self.until(&[";"])?;
                 self.expect(";")?;
                 vars.push((name.clone(), ty.clone()));
-                body.push(stmt(at, format!("var {name}"), StmtKind::Let { name, ty: Some(ty), mutable: true, aux: false, rhs: Rhs::Expr(init) }));
+                body.push(stmt(
+                    at,
+                    format!("var {name}"),
+                    StmtKind::Let {
+                        name,
+                        ty: Some(ty),
+                        mutable: true,
+                        aux: false,
+                        rhs: Rhs::Expr(init),
+                    },
+                ));
                 continue;
             }
             if self.eat("ghost") {
@@ -888,36 +1122,79 @@ impl Parser {
             self.expect("state")?;
             let name = self.ident()?;
             self.expect("{")?;
-            let entry = if self.eat("entry") { Some(self.block()?) } else { None };
+            let entry = if self.eat("entry") {
+                Some(self.block()?)
+            } else {
+                None
+            };
             let (mut arms, defers, timeout) = self.arms(true, &vars, &proc.name)?;
             for arm in &mut arms {
                 for (law_name, law, law_line) in &laws {
                     let expr = clause_expr(law, &mut Vec::new())?;
-                    arm.body.push(aux_assert(&expr, &format!("machine `{}`: law `{law_name}` fails after a handler", proc.name), *law_line));
+                    arm.body.push(aux_assert(
+                        &expr,
+                        &format!(
+                            "machine `{}`: law `{law_name}` fails after a handler",
+                            proc.name
+                        ),
+                        *law_line,
+                    ));
                 }
             }
             self.fresh += 1;
             if hot {
                 proc.hot_states.push(states.len() as u32);
             }
-            states.push(MachineState { name, line: at, id: self.fresh, entry, arms, defers, timeout });
+            states.push(MachineState {
+                name,
+                line: at,
+                id: self.fresh,
+                entry,
+                arms,
+                defers,
+                timeout,
+            });
         }
         self.machine_states = None;
-        let start = start.ok_or_else(|| Error::at(line, format!("machine `{}` needs a `start state`", proc.name)))?;
+        let start = start.ok_or_else(|| {
+            Error::at(
+                line,
+                format!("machine `{}` needs a `start state`", proc.name),
+            )
+        })?;
         for (law_name, law, law_line) in &laws {
             let expr = clause_expr(law, &mut Vec::new())?;
-            body.push(aux_assert(&expr, &format!("machine `{}`: law `{law_name}` fails at the start", proc.name), *law_line));
+            body.push(aux_assert(
+                &expr,
+                &format!(
+                    "machine `{}`: law `{law_name}` fails at the start",
+                    proc.name
+                ),
+                *law_line,
+            ));
         }
         let rust = |line: u32, text: &str| stmt(line, "", StmtKind::Rust(toks(text, line)));
         body.push(stmt(
             line,
             "",
-            StmtKind::Let { name: "__dg_state".into(), ty: Some(toks("u32", line)), mutable: true, aux: false, rhs: Rhs::Expr(toks(&start.to_string(), line)) },
+            StmtKind::Let {
+                name: "__dg_state".into(),
+                ty: Some(toks("u32", line)),
+                mutable: true,
+                aux: false,
+                rhs: Rhs::Expr(toks(&start.to_string(), line)),
+            },
         ));
         body.push(stmt(
             line,
             "",
-            StmtKind::Let { name: "__dg_entered".into(), ty: Some(toks("bool", line)), mutable: true, aux: false, rhs: Rhs::Expr(toks("false", line)) },
+            StmtKind::Let {
+                name: "__dg_entered".into(),
+                ty: Some(toks("bool", line)),
+                mutable: true,
+                aux: false,
+                rhs: Rhs::Expr(toks("false", line)),
+            },
         ));
         let mut entries: Vec<Stmt> = Vec::new();
         let mut dispatch: Vec<Stmt> = Vec::new();
@@ -925,26 +1202,56 @@ impl Parser {
             let cond = toks(&format!("__dg_state == {k}"), state.line);
             if let Some(entry) = state.entry {
                 let otherwise = (!entries.is_empty()).then(|| std::mem::take(&mut entries));
-                entries = vec![stmt(state.line, "", StmtKind::If { cond: cond.clone(), then: entry, otherwise })];
+                entries = vec![stmt(
+                    state.line,
+                    "",
+                    StmtKind::If {
+                        cond: cond.clone(),
+                        then: entry,
+                        otherwise,
+                    },
+                )];
             }
-            let run = if state.arms.is_empty() && state.defers.is_empty() && state.timeout.is_none() {
+            let run = if state.arms.is_empty() && state.defers.is_empty() && state.timeout.is_none()
+            {
                 vec![stmt(state.line, "", StmtKind::Return)]
             } else {
                 vec![stmt(
                     state.line,
                     format!("state {}", state.name),
-                    StmtKind::Receive { id: state.id, arms: state.arms, defers: state.defers, timeout: state.timeout },
+                    StmtKind::Receive {
+                        id: state.id,
+                        arms: state.arms,
+                        defers: state.defers,
+                        timeout: state.timeout,
+                    },
                 )]
             };
             dispatch = if dispatch.is_empty() {
                 run
             } else {
-                vec![stmt(state.line, "", StmtKind::If { cond, then: run, otherwise: Some(dispatch) })]
+                vec![stmt(
+                    state.line,
+                    "",
+                    StmtKind::If {
+                        cond,
+                        then: run,
+                        otherwise: Some(dispatch),
+                    },
+                )]
             };
         }
         let mut arrive = vec![rust(line, "__dg_entered = true;")];
         arrive.extend(entries);
-        let step = stmt(line, "", StmtKind::If { cond: toks("!__dg_entered", line), then: arrive, otherwise: Some(dispatch) });
+        let step = stmt(
+            line,
+            "",
+            StmtKind::If {
+                cond: toks("!__dg_entered", line),
+                then: arrive,
+                otherwise: Some(dispatch),
+            },
+        );
         body.push(stmt(line, "", StmtKind::Loop { body: vec![step] }));
         walk_mut(&mut body, &mut |s| resolve_goto(s, &names))?;
         proc.body = body;
@@ -979,7 +1286,12 @@ impl Parser {
     /// The arms of a `receive`, or a machine state's handlers (`on PATTERN ..`): each is
     /// `PATTERN [from NAME] [if GUARD] {CLAUSE} => { .. }`, plus `defer PATTERN;` and one optional
     /// `else [after DURATION] => { .. }` for the timeout. Consumes the closing brace.
-    fn arms(&mut self, machine: bool, vars: &[(String, Tokens)], owner: &str) -> Result<(Vec<ReceiveArm>, Vec<Tokens>, Option<Timeout>)> {
+    fn arms(
+        &mut self,
+        machine: bool,
+        vars: &[(String, Tokens)],
+        owner: &str,
+    ) -> Result<(Vec<ReceiveArm>, Vec<Tokens>, Option<Timeout>)> {
         let (mut arms, mut defers, mut timeout) = (Vec::new(), Vec::new(), None);
         while !self.eat("}") {
             let at = self.line();
@@ -999,16 +1311,32 @@ impl Parser {
             }
             if self.eat("else") {
                 if timeout.is_some() {
-                    return Err(Error::at(at, "a receive has at most one `else` (timeout) arm"));
+                    return Err(Error::at(
+                        at,
+                        "a receive has at most one `else` (timeout) arm",
+                    ));
                 }
-                let duration = if self.eat("after") { Some(self.until(&["=>"])?) } else { None };
+                let duration = if self.eat("after") {
+                    Some(self.until(&["=>"])?)
+                } else {
+                    None
+                };
                 self.expect("=>")?;
-                timeout = Some(Timeout { duration, body: self.block()? });
+                timeout = Some(Timeout {
+                    duration,
+                    body: self.block()?,
+                });
                 self.eat(",");
                 continue;
             }
             if machine && !self.eat("on") {
-                return Err(Error::at(at, format!("expected `on`, `defer`, `else` or `}}` in a state, found `{}`", self.peek_text())));
+                return Err(Error::at(
+                    at,
+                    format!(
+                        "expected `on`, `defer`, `else` or `}}` in a state, found `{}`",
+                        self.peek_text()
+                    ),
+                ));
             }
             let mut stops = vec!["from", "if", "=>"];
             stops.extend(CLAUSE_WORDS);
@@ -1016,7 +1344,11 @@ impl Parser {
             if pattern.iter().any(|t| t.is("mut")) {
                 return Err(Error::at(at, "a receive pattern's bindings are immutable in the prototype: copy into a `let mut`"));
             }
-            let from = if self.eat("from") { Some(self.ident()?) } else { None };
+            let from = if self.eat("from") {
+                Some(self.ident()?)
+            } else {
+                None
+            };
             let guard = if self.eat("if") {
                 let mut stops = vec!["=>"];
                 stops.extend(CLAUSE_WORDS);
@@ -1028,12 +1360,27 @@ impl Parser {
             let clauses = self.clauses(CLAUSE_WORDS)?;
             self.expect("=>")?;
             if !self.peek_is("{") {
-                return Err(Error::at(self.line(), "a receive arm's body is a block: `=> { .. }`"));
+                return Err(Error::at(
+                    self.line(),
+                    "a receive arm's body is a block: `=> { .. }`",
+                ));
             }
             let mut body = self.block()?;
-            self.apply_clauses(&clauses, &mut body, vars, &format!("a handler of `{owner}` (line {at})"))?;
+            self.apply_clauses(
+                &clauses,
+                &mut body,
+                vars,
+                &format!("a handler of `{owner}` (line {at})"),
+            )?;
             self.eat(",");
-            arms.push(ReceiveArm { pattern, from, guard, body, total, line: at });
+            arms.push(ReceiveArm {
+                pattern,
+                from,
+                guard,
+                body,
+                total,
+                line: at,
+            });
         }
         Ok((arms, defers, timeout))
     }
@@ -1059,13 +1406,21 @@ impl Parser {
         let line = self.line();
         let body = self.until(&[";"])?;
         self.expect(";")?;
-        let starts = |a: &str, b: &str| body.first().is_some_and(|t| t.is(a)) && body.get(1).is_some_and(|t| t.is(b));
+        let starts = |a: &str, b: &str| {
+            body.first().is_some_and(|t| t.is(a)) && body.get(1).is_some_and(|t| t.is(b))
+        };
         let formula = if starts("always", "eventually") {
-            Temporal::AlwaysEventually { p: quantify(&body[2..])? }
+            Temporal::AlwaysEventually {
+                p: quantify(&body[2..])?,
+            }
         } else if starts("eventually", "always") {
-            Temporal::EventuallyAlways { p: quantify(&body[2..])? }
+            Temporal::EventuallyAlways {
+                p: quantify(&body[2..])?,
+            }
         } else if body.first().is_some_and(|t| t.is("eventually")) {
-            Temporal::Eventually { p: quantify(&body[1..])? }
+            Temporal::Eventually {
+                p: quantify(&body[1..])?,
+            }
         } else {
             if body.iter().any(|t| t.is("~")) {
                 return Err(Error::at(line, "v2's `P ~> Q` is `P leads_to Q` in v3"));
@@ -1077,13 +1432,24 @@ impl Parser {
                     format!("property `{name}` must be `P leads_to Q`, `always eventually P`, `eventually always P` or `eventually P`"),
                 ));
             }
-            Temporal::LeadsTo { p: quantify(&sides[0])?, q: quantify(&sides[1])? }
+            Temporal::LeadsTo {
+                p: quantify(&sides[0])?,
+                q: quantify(&sides[1])?,
+            }
         };
-        Ok(Property { name, forall, formula })
+        Ok(Property {
+            name,
+            forall,
+            formula,
+        })
     }
 
     fn fair_item(&mut self, line: u32) -> Result<FairItem> {
-        let strength = if self.bump().is("strong") { Fairness::Strong } else { Fairness::Weak };
+        let strength = if self.bump().is("strong") {
+            Fairness::Strong
+        } else {
+            Fairness::Weak
+        };
         let proc = self.ident()?;
         let member = if self.peek_is("[") {
             let mut inner = self.balanced()?;
@@ -1100,7 +1466,12 @@ impl Parser {
             ));
         }
         self.expect(";")?;
-        Ok(FairItem { strength, proc, member, line })
+        Ok(FairItem {
+            strength,
+            proc,
+            member,
+            line,
+        })
     }
 
     fn var(&mut self) -> Result<Var> {
@@ -1111,7 +1482,13 @@ impl Parser {
     fn spec(&mut self, line: u32) -> Result<Spec> {
         let name = self.ident()?;
         self.expect("{")?;
-        let mut spec = Spec { name, vars: Vec::new(), actions: Vec::new(), invariants: Vec::new(), properties: Vec::new() };
+        let mut spec = Spec {
+            name,
+            vars: Vec::new(),
+            actions: Vec::new(),
+            invariants: Vec::new(),
+            properties: Vec::new(),
+        };
         while !self.eat("}") {
             let at = self.line();
             match self.peek_text().as_str() {
@@ -1153,7 +1530,10 @@ impl Parser {
             }
         }
         if spec.actions.is_empty() {
-            return Err(Error::at(line, format!("spec `{}` has no actions", spec.name)));
+            return Err(Error::at(
+                line,
+                format!("spec `{}` has no actions", spec.name),
+            ));
         }
         Ok(spec)
     }
@@ -1176,7 +1556,14 @@ impl Parser {
         self.expect("observes")?;
         let observes = self.until(&["{"])?;
         self.expect("{")?;
-        let mut monitor = Monitor { name, observes, vars: Vec::new(), start: 0, states: Vec::new(), line };
+        let mut monitor = Monitor {
+            name,
+            observes,
+            vars: Vec::new(),
+            start: 0,
+            states: Vec::new(),
+            line,
+        };
         let mut start = None;
         while !self.eat("}") {
             let at = self.line();
@@ -1198,16 +1585,31 @@ impl Parser {
             while !self.eat("}") {
                 self.expect("on")?;
                 let pattern = self.until(&["if", "=>"])?;
-                let guard = if self.eat("if") { Some(self.until(&["=>"])?) } else { None };
+                let guard = if self.eat("if") {
+                    Some(self.until(&["=>"])?)
+                } else {
+                    None
+                };
                 self.expect("=>")?;
                 let body = self.braced()?;
                 self.eat(",");
-                handlers.push(Handler { pattern, guard, body });
+                handlers.push(Handler {
+                    pattern,
+                    guard,
+                    body,
+                });
             }
-            monitor.states.push(MonitorState { name: state, hot, handlers });
+            monitor.states.push(MonitorState {
+                name: state,
+                hot,
+                handlers,
+            });
         }
         if monitor.states.is_empty() {
-            return Err(Error::at(line, format!("monitor `{}` has no states", monitor.name)));
+            return Err(Error::at(
+                line,
+                format!("monitor `{}` has no states", monitor.name),
+            ));
         }
         monitor.start = start.unwrap_or(0);
         let names: Vec<String> = monitor.states.iter().map(|s| s.name.clone()).collect();
@@ -1221,7 +1623,11 @@ impl Parser {
     }
 
     fn model_config(&mut self, line: u32) -> Result<ModelConfig> {
-        let name = if self.peek_is("{") { None } else { Some(self.ident()?) };
+        let name = if self.peek_is("{") {
+            None
+        } else {
+            Some(self.ident()?)
+        };
         self.expect("{")?;
         let mut values = Vec::new();
         let mut constraints = Vec::new();
@@ -1236,27 +1642,44 @@ impl Parser {
             values.push((param, self.until(&[";"])?));
             self.expect(";")?;
         }
-        Ok(ModelConfig { name, values, constraints, line })
+        Ok(ModelConfig {
+            name,
+            values,
+            constraints,
+            line,
+        })
     }
 
     fn acceptance(&mut self, line: u32) -> Result<Acceptance> {
         let claim = self.ident()?;
         self.expect(":")?;
         let at = self.line();
-        let text = self.tokens.get(self.at).filter(|t| t.kind == Kind::Literal).and_then(|t| crate::cargo::unquote(&t.text));
+        let text = self
+            .tokens
+            .get(self.at)
+            .filter(|t| t.kind == Kind::Literal)
+            .and_then(|t| crate::cargo::unquote(&t.text));
         let reason = text.filter(|r| !r.trim().is_empty()).ok_or_else(|| {
             Error::at(at, format!("say why the gap is acceptable, in quotes and without escapes: `accept {claim}: \"REASON\";`"))
         })?;
         self.bump();
         self.expect(";")?;
-        Ok(Acceptance { claim, reason, line })
+        Ok(Acceptance {
+            claim,
+            reason,
+            line,
+        })
     }
 
     fn expectation(&mut self, attrs: &[Token], line: u32) -> Result<Expectation> {
         let mut slow = false;
         let mut local_verdict = None;
         for tokens in attribute_groups(attrs) {
-            let mut attr = Parser { tokens, at: 2, ..Parser::default() };
+            let mut attr = Parser {
+                tokens,
+                at: 2,
+                ..Parser::default()
+            };
             let at = attr.line();
             match attr.ident()?.as_str() {
                 "slow" if slow => return Err(Error::at(at, "duplicate `#[slow]`")),
@@ -1286,7 +1709,10 @@ impl Parser {
             }
             attr.expect("]")?;
             if !attr.done() {
-                return Err(Error::at(at, "unexpected tokens after expectation attribute"));
+                return Err(Error::at(
+                    at,
+                    "unexpected tokens after expectation attribute",
+                ));
             }
         }
         self.expect("[")?;
@@ -1295,11 +1721,22 @@ impl Parser {
             variants.push(self.ident()?);
             self.eat(",");
         }
-        let model = if self.eat("model") { Some(self.ident()?) } else { None };
+        let model = if self.eat("model") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
         self.expect("=>")?;
         let verdict = self.verdict()?;
         self.expect(";")?;
-        Ok(Expectation { variants, model, verdict, local_verdict, slow, line })
+        Ok(Expectation {
+            variants,
+            model,
+            verdict,
+            local_verdict,
+            slow,
+            line,
+        })
     }
 
     fn verdict(&mut self) -> Result<Verdict> {
@@ -1360,7 +1797,9 @@ impl Parser {
         let mut out = Vec::new();
         let mut depth = 0i32;
         loop {
-            let Some(t) = self.peek() else { return Err(Error::at(line, "unterminated loop head")) };
+            let Some(t) = self.peek() else {
+                return Err(Error::at(line, "unterminated loop head"));
+            };
             let clause = (t.is("invariant") || t.is("measure")) && self.peek_at_is(1, "{");
             if depth == 0 && (t.is("{") || clause) {
                 return Ok(out);
@@ -1386,7 +1825,11 @@ impl Parser {
         for clause in clauses {
             let expr = clause_expr(&clause.body, &mut Vec::new())?;
             if clause.word == "invariant" {
-                checks.push(aux_assert(&expr, &format!("the loop invariant at line {} fails", clause.line), clause.line));
+                checks.push(aux_assert(
+                    &expr,
+                    &format!("the loop invariant at line {} fails", clause.line),
+                    clause.line,
+                ));
                 continue;
             }
             self.fresh += 1;
@@ -1394,7 +1837,13 @@ impl Parser {
             before.push(stmt(
                 clause.line,
                 "measure",
-                StmtKind::Let { name: last.clone(), ty: Some(toks("Option<i128>", clause.line)), mutable: true, aux: true, rhs: Rhs::Expr(toks("None", clause.line)) },
+                StmtKind::Let {
+                    name: last.clone(),
+                    ty: Some(toks("Option<i128>", clause.line)),
+                    mutable: true,
+                    aux: true,
+                    rhs: Rhs::Expr(toks("None", clause.line)),
+                },
             ));
             let mut code = toks("let __dg_now: i128 = (", clause.line);
             code.extend(expr);
@@ -1441,12 +1890,23 @@ impl Parser {
     /// A statement, and after a loop that an inlined function returns from, the `break` that
     /// carries the return outward.
     fn stmt_kinds(&mut self) -> Result<Vec<Stmt>> {
-        let (line, looped) = (self.line(), matches!(self.peek_text().as_str(), "loop" | "while" | "for"));
+        let (line, looped) = (
+            self.line(),
+            matches!(self.peek_text().as_str(), "loop" | "while" | "for"),
+        );
         let before = self.inline.as_ref().map_or(0, |i| i.early);
         let mut stmts = self.stmt_kind()?;
         if let Some(inline) = self.inline.as_ref().filter(|i| looped && i.early > before) {
             let cond = toks(&format!("{}.is_some()", inline.ret), line);
-            stmts.push(stmt(line, "return", StmtKind::If { cond, then: vec![stmt(line, "return", StmtKind::Break)], otherwise: None }));
+            stmts.push(stmt(
+                line,
+                "return",
+                StmtKind::If {
+                    cond,
+                    then: vec![stmt(line, "return", StmtKind::Break)],
+                    otherwise: None,
+                },
+            ));
         }
         Ok(stmts)
     }
@@ -1460,7 +1920,11 @@ impl Parser {
     fn stmt_kind(&mut self) -> Result<Vec<Stmt>> {
         let line = self.line();
         let word = self.peek_text();
-        let next = self.tokens.get(self.at + 1).map(|t| t.text.clone()).unwrap_or_default();
+        let next = self
+            .tokens
+            .get(self.at + 1)
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
         if self.peek_is("{") {
             let body = self.block()?;
             return self.one(StmtKind::Block(body));
@@ -1472,12 +1936,22 @@ impl Parser {
                 self.bump();
                 let mutable = self.eat("mut");
                 let name = self.ident()?;
-                let ty = if self.eat(":") { Some(self.until(&["="])?) } else { None };
+                let ty = if self.eat(":") {
+                    Some(self.until(&["="])?)
+                } else {
+                    None
+                };
                 self.expect("=")?;
                 let expr = self.until(&[";"])?;
                 self.expect(";")?;
                 let expr = self.hoister(line).forbid(&expr, "`aux` code")?;
-                self.one(StmtKind::Let { name, ty, mutable, aux: true, rhs: Rhs::Expr(expr) })
+                self.one(StmtKind::Let {
+                    name,
+                    ty,
+                    mutable,
+                    aux: true,
+                    rhs: Rhs::Expr(expr),
+                })
             }
             "aux" if next == "{" => {
                 self.bump();
@@ -1485,12 +1959,18 @@ impl Parser {
                 let code = self.hoister(line).forbid(&code, "`aux` code")?;
                 self.one(StmtKind::Aux(code))
             }
-            "ghost" if next == "{" || next == "let" => Err(Error::at(line, format!("v2's `ghost {next}` is `aux {next}` in v3"))),
+            "ghost" if next == "{" || next == "let" => Err(Error::at(
+                line,
+                format!("v2's `ghost {next}` is `aux {next}` in v3"),
+            )),
             "lock" if self.tokens.get(self.at + 1).is_some_and(Token::is_ident) => {
                 self.bump();
                 let guard = self.ident()?;
                 if !self.eat("=") {
-                    return Err(Error::at(line, format!("v3 names the guard: `lock g = {guard} {{ .. }}`")));
+                    return Err(Error::at(
+                        line,
+                        format!("v3 names the guard: `lock g = {guard} {{ .. }}`"),
+                    ));
                 }
                 let lock = self.ident()?;
                 let mut before = Vec::new();
@@ -1503,7 +1983,13 @@ impl Parser {
                     let mut cast = toks("(", line);
                     cast.extend(value);
                     cast.extend(toks(") as usize", line));
-                    let kind = StmtKind::Let { name: at.clone(), ty: Some(toks("usize", line)), mutable: false, aux: false, rhs: Rhs::Expr(cast) };
+                    let kind = StmtKind::Let {
+                        name: at.clone(),
+                        ty: Some(toks("usize", line)),
+                        mutable: false,
+                        aux: false,
+                        rhs: Rhs::Expr(cast),
+                    };
                     before.push(stmt(line, "", kind));
                     Some(toks(&at, line))
                 } else {
@@ -1511,12 +1997,25 @@ impl Parser {
                 };
                 let until = if self.eat("until") {
                     let cond = self.until(&["{"])?;
-                    Some(self.hoister(line).forbid(&cond, "a `lock .. until` condition")?)
+                    Some(
+                        self.hoister(line)
+                            .forbid(&cond, "a `lock .. until` condition")?,
+                    )
                 } else {
                     None
                 };
                 let body = self.block()?;
-                before.push(stmt(0, "", StmtKind::Lock { guard, lock, index, until, body }));
+                before.push(stmt(
+                    0,
+                    "",
+                    StmtKind::Lock {
+                        guard,
+                        lock,
+                        index,
+                        until,
+                        body,
+                    },
+                ));
                 Ok(before)
             }
             "send" if next == "to" => {
@@ -1533,28 +2032,57 @@ impl Parser {
                 let (mut temps, target) = hoister.hoist(&target)?;
                 let (more, message) = hoister.hoist(&message)?;
                 temps.extend(more);
-                temps.push(stmt(0, "", StmtKind::Send { target, message, apart: false }));
+                temps.push(stmt(
+                    0,
+                    "",
+                    StmtKind::Send {
+                        target,
+                        message,
+                        apart: false,
+                    },
+                ));
                 Ok(temps)
             }
-            "send" if self.tokens.get(self.at + 1).is_some_and(|t| t.kind != Kind::Punct || t.is("(")) => {
-                Err(Error::at(line, "v2's `send MESSAGE to TARGET;` is `send to TARGET: MESSAGE;` in v3"))
+            "send"
+                if self
+                    .tokens
+                    .get(self.at + 1)
+                    .is_some_and(|t| t.kind != Kind::Punct || t.is("(")) =>
+            {
+                Err(Error::at(
+                    line,
+                    "v2's `send MESSAGE to TARGET;` is `send to TARGET: MESSAGE;` in v3",
+                ))
             }
             "receive" if next == "{" => {
                 self.bump();
                 self.bump();
                 let (arms, defers, timeout) = self.arms(false, &[], "receive")?;
                 self.fresh += 1;
-                self.one(StmtKind::Receive { id: self.fresh, arms, defers, timeout })
+                self.one(StmtKind::Receive {
+                    id: self.fresh,
+                    arms,
+                    defers,
+                    timeout,
+                })
             }
             "choose" if next == "{" => self.choose_branches(line),
-            "announce" if next != "(" => Err(Error::at(line, "v2's `announce E;` is `announce(E)` in v3, called from `aux` code")),
-            "assert" if next != "!" => Err(Error::at(line, "v2's `assert e;` is `assert!(e);` in v3")),
+            "announce" if next != "(" => Err(Error::at(
+                line,
+                "v2's `announce E;` is `announce(E)` in v3, called from `aux` code",
+            )),
+            "assert" if next != "!" => {
+                Err(Error::at(line, "v2's `assert e;` is `assert!(e);` in v3"))
+            }
             "goto" if self.machine_states.is_some() => {
                 self.bump();
                 let target = self.ident()?;
                 self.expect(";")?;
                 if !self.peek_is("}") {
-                    return Err(Error::at(line, format!("`goto {target};` must be the last statement of its block")));
+                    return Err(Error::at(
+                        line,
+                        format!("`goto {target};` must be the last statement of its block"),
+                    ));
                 }
                 self.one(StmtKind::Goto(target))
             }
@@ -1571,7 +2099,10 @@ impl Parser {
                     let mut inner = self.balanced()?;
                     inner.remove(0);
                     inner.pop();
-                    Some(self.hoister(line).forbid(&inner, "the member of a `start`")?)
+                    Some(
+                        self.hoister(line)
+                            .forbid(&inner, "the member of a `start`")?,
+                    )
                 } else {
                     None
                 };
@@ -1597,12 +2128,25 @@ impl Parser {
                 } else {
                     None
                 };
-                let lowered = then.iter().chain(otherwise.iter().flatten()).any(Stmt::needs_lowering);
+                let lowered = then
+                    .iter()
+                    .chain(otherwise.iter().flatten())
+                    .any(Stmt::needs_lowering);
                 let kind = if cond.first().is_some_and(|t| t.is("let")) && lowered {
                     let (pattern, scrutinee) = let_condition(&cond, line)?;
-                    self.matched(scrutinee, vec![(pattern, then), (toks("_", line), otherwise.unwrap_or_default())])
+                    self.matched(
+                        scrutinee,
+                        vec![
+                            (pattern, then),
+                            (toks("_", line), otherwise.unwrap_or_default()),
+                        ],
+                    )
                 } else {
-                    StmtKind::If { cond, then, otherwise }
+                    StmtKind::If {
+                        cond,
+                        then,
+                        otherwise,
+                    }
                 };
                 temps.push(stmt(0, "", kind));
                 Ok(temps)
@@ -1618,21 +2162,40 @@ impl Parser {
                 checks_then_body.append(&mut body);
                 let mut out = before;
                 let binds = cond.first().is_some_and(|t| t.is("let"));
-                if binds && (!temps.is_empty() || checks_then_body.iter().any(Stmt::needs_lowering)) {
+                if binds && (!temps.is_empty() || checks_then_body.iter().any(Stmt::needs_lowering))
+                {
                     let (pattern, scrutinee) = let_condition(&cond, line)?;
                     let leave = vec![stmt(line, "", StmtKind::Break)];
-                    let kind = self.matched(scrutinee, vec![(pattern, checks_then_body), (toks("_", line), leave)]);
+                    let kind = self.matched(
+                        scrutinee,
+                        vec![(pattern, checks_then_body), (toks("_", line), leave)],
+                    );
                     let mut looped = temps;
                     looped.push(stmt(line, "", kind));
                     out.push(stmt(0, "", StmtKind::Loop { body: looped }));
                 } else if temps.is_empty() {
-                    out.push(stmt(0, "", StmtKind::While { cond, body: checks_then_body }));
+                    out.push(stmt(
+                        0,
+                        "",
+                        StmtKind::While {
+                            cond,
+                            body: checks_then_body,
+                        },
+                    ));
                 } else {
                     let mut negated = toks("!(", line);
                     negated.extend(cond);
                     negated.extend(toks(")", line));
                     let mut looped = temps;
-                    looped.push(stmt(line, "", StmtKind::If { cond: negated, then: vec![stmt(line, "", StmtKind::Break)], otherwise: None }));
+                    looped.push(stmt(
+                        line,
+                        "",
+                        StmtKind::If {
+                            cond: negated,
+                            then: vec![stmt(line, "", StmtKind::Break)],
+                            otherwise: None,
+                        },
+                    ));
                     looped.extend(checks_then_body);
                     out.push(stmt(0, "", StmtKind::Loop { body: looped }));
                 }
@@ -1660,7 +2223,15 @@ impl Parser {
                 temps.extend(self.loop_clauses(&mut pending)?);
                 let mut body = self.block()?;
                 pending.append(&mut body);
-                temps.push(stmt(0, "", StmtKind::For { var: render(&pattern), iter, body: pending }));
+                temps.push(stmt(
+                    0,
+                    "",
+                    StmtKind::For {
+                        var: render(&pattern),
+                        iter,
+                        body: pending,
+                    },
+                ));
                 Ok(temps)
             }
             "match" => {
@@ -1671,7 +2242,11 @@ impl Parser {
                 let mut arms = Vec::new();
                 while !self.eat("}") {
                     let pattern = self.until(&["=>"])?;
-                    if let Some(t) = pattern.iter().enumerate().find_map(|(i, t)| self.acts_at(&pattern, i).then_some(t)) {
+                    if let Some(t) = pattern
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, t)| self.acts_at(&pattern, i).then_some(t))
+                    {
                         return Err(Error::at(t.line, "a `match` guard may not contain an operation: bind its result with `let` before the `match`"));
                     }
                     self.expect("=>")?;
@@ -1703,7 +2278,10 @@ impl Parser {
                 self.expect(";")?;
                 let unit = self.inline.as_ref().is_some_and(|i| i.returns.is_none());
                 if unit != value.is_empty() {
-                    return Err(Error::at(line, "`return` must carry a value exactly when its function returns one"));
+                    return Err(Error::at(
+                        line,
+                        "`return` must carry a value exactly when its function returns one",
+                    ));
                 }
                 let (mut temps, value) = self.hoister(line).hoist(&value)?;
                 temps.extend(self.early_return(if unit { toks("()", line) } else { value }, line));
@@ -1724,19 +2302,33 @@ impl Parser {
 
     fn matched(&mut self, scrutinee: Tokens, arms: Vec<(Tokens, Vec<Stmt>)>) -> StmtKind {
         self.fresh += 1;
-        StmtKind::Match { id: self.fresh, scrutinee, arms }
+        StmtKind::Match {
+            id: self.fresh,
+            scrutinee,
+            arms,
+        }
     }
 
     /// A `match` arm without braces: `P => store x = 1,` means `P => { store x = 1; }`.
     fn arm_expression(&mut self, mut expr: Tokens, line: u32) -> Result<Vec<Stmt>> {
         let plain = !(0..expr.len()).any(|i| self.acts_at(&expr, i)) && leaves(&expr).is_none();
         if plain {
-            let mut expr = self.hoister(line).forbid(&expr, "a `match` arm without braces")?;
+            let mut expr = self
+                .hoister(line)
+                .forbid(&expr, "a `match` arm without braces")?;
             let source = render(&expr);
-            expr.push(Token { kind: Kind::Punct, text: ";".into(), line });
+            expr.push(Token {
+                kind: Kind::Punct,
+                text: ";".into(),
+                line,
+            });
             return Ok(vec![stmt(line, source, StmtKind::Rust(expr))]);
         }
-        expr.push(Token { kind: Kind::Punct, text: ";".into(), line });
+        expr.push(Token {
+            kind: Kind::Punct,
+            text: ";".into(),
+            line,
+        });
         self.nested(expr, |p| {
             let mut stmts = Vec::new();
             while !p.done() {
@@ -1749,30 +2341,56 @@ impl Parser {
     }
 
     /// Parses `tokens` in place of this parser's own, sharing its fresh names.
-    fn nested<T>(&mut self, tokens: Tokens, parse: impl FnOnce(&mut Parser) -> Result<T>) -> Result<T> {
-        let outer = (std::mem::replace(&mut self.tokens, tokens), std::mem::replace(&mut self.at, 0));
+    fn nested<T>(
+        &mut self,
+        tokens: Tokens,
+        parse: impl FnOnce(&mut Parser) -> Result<T>,
+    ) -> Result<T> {
+        let outer = (
+            std::mem::replace(&mut self.tokens, tokens),
+            std::mem::replace(&mut self.at, 0),
+        );
         let result = parse(self);
         (self.tokens, self.at) = outer;
         result
     }
 
     fn let_stmt(&mut self, line: u32) -> Result<Vec<Stmt>> {
-        let simple = self.tokens.get(self.at + 1).is_some_and(|t| t.is("mut") || t.is_ident())
-            && self.tokens.get(self.at + if self.peek_at_is(1, "mut") { 3 } else { 2 }).is_some_and(|t| t.is(":") || t.is("="));
+        let simple = self
+            .tokens
+            .get(self.at + 1)
+            .is_some_and(|t| t.is("mut") || t.is_ident())
+            && self
+                .tokens
+                .get(self.at + if self.peek_at_is(1, "mut") { 3 } else { 2 })
+                .is_some_and(|t| t.is(":") || t.is("="));
         if !simple {
             return self.expression_stmt(line);
         }
         self.bump();
         let mutable = self.eat("mut");
         let name = self.ident()?;
-        let ty = if self.eat(":") { Some(self.until(&["="])?) } else { None };
+        let ty = if self.eat(":") {
+            Some(self.until(&["="])?)
+        } else {
+            None
+        };
         self.expect("=")?;
         let expr = self.until(&[";"])?;
         self.expect(";")?;
         let (mut temps, expr) = self.hoister(line).hoist(&expr)?;
         if name == "_" {
             if is_just_last_temp(&temps, &expr) {
-                let Some(Stmt { kind: StmtKind::Let { rhs: Rhs::Op(op), .. }, .. }) = temps.pop() else { unreachable!() };
+                let Some(Stmt {
+                    kind:
+                        StmtKind::Let {
+                            rhs: Rhs::Op(op), ..
+                        },
+                    ..
+                }) = temps.pop()
+                else {
+                    unreachable!()
+                };
                 temps.push(stmt(0, "", StmtKind::OpStmt(op)));
             } else {
                 let mut code = toks("let _", line);
@@ -1788,10 +2406,36 @@ impl Parser {
             return Ok(temps);
         }
         if is_just_last_temp(&temps, &expr) {
-            let Some(Stmt { kind: StmtKind::Let { rhs, .. }, .. }) = temps.pop() else { unreachable!() };
-            temps.push(stmt(0, "", StmtKind::Let { name, ty, mutable, aux: false, rhs }));
+            let Some(Stmt {
+                kind: StmtKind::Let { rhs, .. },
+                ..
+            }) = temps.pop()
+            else {
+                unreachable!()
+            };
+            temps.push(stmt(
+                0,
+                "",
+                StmtKind::Let {
+                    name,
+                    ty,
+                    mutable,
+                    aux: false,
+                    rhs,
+                },
+            ));
         } else {
-            temps.push(stmt(0, "", StmtKind::Let { name, ty, mutable, aux: false, rhs: Rhs::Expr(expr) }));
+            temps.push(stmt(
+                0,
+                "",
+                StmtKind::Let {
+                    name,
+                    ty,
+                    mutable,
+                    aux: false,
+                    rhs: Rhs::Expr(expr),
+                },
+            ));
         }
         Ok(temps)
     }
@@ -1804,17 +2448,43 @@ impl Parser {
         let body = &tokens[..tokens.len() - 1];
         let (mut temps, rewritten) = self.hoister(line).hoist(body)?;
         if is_just_last_temp(&temps, &rewritten) {
-            let Some(Stmt { kind: StmtKind::Let { rhs: Rhs::Op(op), .. }, .. }) = temps.pop() else { unreachable!() };
+            let Some(Stmt {
+                kind: StmtKind::Let {
+                    rhs: Rhs::Op(op), ..
+                },
+                ..
+            }) = temps.pop()
+            else {
+                unreachable!()
+            };
             temps.push(stmt(0, "", StmtKind::OpStmt(op)));
             return Ok(temps);
         }
         if render(&rewritten) == "( )" && !temps.is_empty() {
             return Ok(temps);
         }
-        let assigns_temp = rewritten.len() == 3 && rewritten[0].is_ident() && rewritten[1].is("=") && is_just_last_temp(&temps, &rewritten[2..]);
+        let assigns_temp = rewritten.len() == 3
+            && rewritten[0].is_ident()
+            && rewritten[1].is("=")
+            && is_just_last_temp(&temps, &rewritten[2..]);
         if assigns_temp {
-            let Some(Stmt { kind: StmtKind::Let { rhs: Rhs::Op(op), .. }, .. }) = temps.pop() else { unreachable!() };
-            temps.push(stmt(0, "", StmtKind::Assign { name: rewritten[0].text.clone(), op }));
+            let Some(Stmt {
+                kind: StmtKind::Let {
+                    rhs: Rhs::Op(op), ..
+                },
+                ..
+            }) = temps.pop()
+            else {
+                unreachable!()
+            };
+            temps.push(stmt(
+                0,
+                "",
+                StmtKind::Assign {
+                    name: rewritten[0].text.clone(),
+                    op,
+                },
+            ));
             return Ok(temps);
         }
         let mut rust = rewritten;
@@ -1830,22 +2500,36 @@ impl Parser {
         while !self.eat("}") {
             let name = self.ident()?;
             if branches.iter().any(|(n, _)| *n == name) {
-                return Err(Error::at(self.line(), format!("`choose` has two branches named `{name}`")));
+                return Err(Error::at(
+                    self.line(),
+                    format!("`choose` has two branches named `{name}`"),
+                ));
             }
             self.expect("=>")?;
             branches.push((name, self.block()?));
             self.eat(",");
         }
         if branches.len() < 2 {
-            return Err(Error::at(line, "`choose { .. }` needs at least two named branches"));
+            return Err(Error::at(
+                line,
+                "`choose { .. }` needs at least two named branches",
+            ));
         }
         self.fresh += 1;
         let var = format!("__dg_choice_{}", self.fresh);
         let names: Vec<String> = branches.iter().map(|(n, _)| n.clone()).collect();
         let mut chain: Option<Vec<Stmt>> = None;
         for (k, (name, body)) in branches.into_iter().enumerate().rev() {
-            let cond = if chain.is_none() { "true".to_owned() } else { format!("{var} == {k}") };
-            let kind = StmtKind::If { cond: toks(&cond, line), then: body, otherwise: chain.take() };
+            let cond = if chain.is_none() {
+                "true".to_owned()
+            } else {
+                format!("{var} == {k}")
+            };
+            let kind = StmtKind::If {
+                cond: toks(&cond, line),
+                then: body,
+                otherwise: chain.take(),
+            };
             chain = Some(vec![stmt(line, format!("choose {name}"), kind)]);
         }
         let pick = stmt(
@@ -1867,24 +2551,49 @@ impl Parser {
 
 fn tail(value: Tokens, line: u32) -> Stmt {
     let source = pretty(&value);
-    stmt(line, source, StmtKind::Let { name: TAIL.into(), ty: None, mutable: false, aux: false, rhs: Rhs::Expr(value) })
+    stmt(
+        line,
+        source,
+        StmtKind::Let {
+            name: TAIL.into(),
+            ty: None,
+            mutable: false,
+            aux: false,
+            rhs: Rhs::Expr(value),
+        },
+    )
 }
 
 /// Calls to a function with operations in it from code that no process runs step by step.
 fn misplaced_calls(program: &Program, functions: &Functions) -> Vec<Error> {
-    let predicates = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas).map(|p| (&p.expr, "a predicate"));
-    let items = program.rust_items.iter().filter(|i| !i.inlined).map(|i| (&i.body, "an item other than a function or a process"));
+    let predicates = program
+        .invariants
+        .iter()
+        .chain(&program.transitions)
+        .chain(&program.lemmas)
+        .map(|p| (&p.expr, "a predicate"));
+    let items = program
+        .rust_items
+        .iter()
+        .filter(|i| !i.inlined)
+        .map(|i| (&i.body, "an item other than a function or a process"));
     let direct = program.rust_items.iter().filter(|i| i.keyword != "fn").filter_map(|item| {
         let acts = |i: &usize| starts_op(&item.body, *i) && item.body[i + 1..].iter().find(|t| t.is_ident()).is_some_and(|t| program.shared.iter().any(|s| s.name == t.text));
         let t = &item.body[(0..item.body.len()).find(acts)?];
         Some(Error::at(t.line, format!("`{}` is an operation inside a method or a nested item: write it in a function at the top of the file", t.text)))
     });
-    let called = predicates
-        .chain(items)
-        .filter_map(|(tokens, place)| {
-            let t = (0..tokens.len()).find(|i| functions.call_at(tokens, *i)).map(|i| &tokens[i])?;
-            Some(Error::at(t.line, format!("`{}` contains an operation, so {place} cannot call it", t.text)))
-        });
+    let called = predicates.chain(items).filter_map(|(tokens, place)| {
+        let t = (0..tokens.len())
+            .find(|i| functions.call_at(tokens, *i))
+            .map(|i| &tokens[i])?;
+        Some(Error::at(
+            t.line,
+            format!(
+                "`{}` contains an operation, so {place} cannot call it",
+                t.text
+            ),
+        ))
+    });
     direct.chain(called).collect()
 }
 
@@ -1902,12 +2611,25 @@ impl Host for Parser {
         self.inline.is_some()
     }
 
-    fn call(&mut self, name: &Token, arguments: Vec<Tokens>, line: u32, temps: &mut Vec<Stmt>) -> Result<Option<Tokens>> {
+    fn call(
+        &mut self,
+        name: &Token,
+        arguments: Vec<Tokens>,
+        line: u32,
+        temps: &mut Vec<Stmt>,
+    ) -> Result<Option<Tokens>> {
         let functions = Rc::clone(&self.functions);
-        let function = functions.get(&name.text).expect("the hoister found the call");
+        let function = functions
+            .get(&name.text)
+            .expect("the hoister found the call");
         let refusal = function.refusal.clone().or_else(|| {
-            (function.params.len() != arguments.len())
-                .then(|| format!("it takes {} arguments and this call passes {}", function.params.len(), arguments.len()))
+            (function.params.len() != arguments.len()).then(|| {
+                format!(
+                    "it takes {} arguments and this call passes {}",
+                    function.params.len(),
+                    arguments.len()
+                )
+            })
         });
         if let Some(why) = refusal {
             self.not_inlined.push(cannot_inline(&name.text, line, &why));
@@ -1916,7 +2638,11 @@ impl Host for Parser {
         let mut local = BTreeMap::new();
         for n in function.locals() {
             let base = format!("{}_{n}", name.text);
-            let new = if self.names.contains(&base) { unused_name(&base, &mut self.names.clone()) } else { base };
+            let new = if self.names.contains(&base) {
+                unused_name(&base, &mut self.names.clone())
+            } else {
+                base
+            };
             local.insert(n, new);
         }
         let mut before = Vec::new();
@@ -1927,7 +2653,17 @@ impl Host for Parser {
                 for (earlier, param) in values.iter_mut().zip(&function.params) {
                     let held = format!("__dg_op_{}", self.fresh());
                     let value = std::mem::replace(earlier, toks(&held, line));
-                    before.push(stmt(line, "", StmtKind::Let { name: held, ty: Some(param.ty.clone()), mutable: false, aux: false, rhs: Rhs::Expr(value) }));
+                    before.push(stmt(
+                        line,
+                        "",
+                        StmtKind::Let {
+                            name: held,
+                            ty: Some(param.ty.clone()),
+                            mutable: false,
+                            aux: false,
+                            rhs: Rhs::Expr(value),
+                        },
+                    ));
                 }
             }
             before.extend(more);
@@ -1937,24 +2673,38 @@ impl Host for Parser {
             before.push(stmt(
                 line,
                 format!("{}({}: ..)", name.text, param.name),
-                StmtKind::Let { name: local[&param.name].clone(), ty: Some(param.ty.clone()), mutable: param.mutable, aux: false, rhs: Rhs::Expr(value) },
+                StmtKind::Let {
+                    name: local[&param.name].clone(),
+                    ty: Some(param.ty.clone()),
+                    mutable: param.mutable,
+                    aux: false,
+                    rhs: Rhs::Expr(value),
+                },
             ));
         }
         let failed = self.not_inlined.len();
         let ret = format!("__dg_ret_{}", self.fresh());
-        let outer = self.inline.replace(Inline { ret: ret.clone(), returns: function.returns.clone(), early: 0 });
-        let parsed = mark_tail(&function.body, function.returns.is_some()).map_err(|why| cannot_inline(&name.text, line, &why)).and_then(|body| {
-            let body = local.iter().fold(body, |body, (from, to)| rename(&body, from, to));
-            self.nested(body, |p| {
-                let mut stmts = Vec::new();
-                while !p.done() {
-                    if !p.eat(";") {
-                        stmts.extend(p.stmt()?);
-                    }
-                }
-                Ok(stmts)
-            })
+        let outer = self.inline.replace(Inline {
+            ret: ret.clone(),
+            returns: function.returns.clone(),
+            early: 0,
         });
+        let parsed = mark_tail(&function.body, function.returns.is_some())
+            .map_err(|why| cannot_inline(&name.text, line, &why))
+            .and_then(|body| {
+                let body = local
+                    .iter()
+                    .fold(body, |body, (from, to)| rename(&body, from, to));
+                self.nested(body, |p| {
+                    let mut stmts = Vec::new();
+                    while !p.done() {
+                        if !p.eat(";") {
+                            stmts.extend(p.stmt()?);
+                        }
+                    }
+                    Ok(stmts)
+                })
+            });
         let inline = std::mem::replace(&mut self.inline, outer).expect("set above");
         let mut body = match parsed {
             Ok(body) => body,
@@ -1972,7 +2722,13 @@ impl Host for Parser {
             n
         };
         if inline.early == 0 && tails == 1 && body.last().is_some_and(is_tail) {
-            let Some(Stmt { kind: StmtKind::Let { name, ty, .. }, .. }) = body.last_mut() else { unreachable!() };
+            let Some(Stmt {
+                kind: StmtKind::Let { name, ty, .. },
+                ..
+            }) = body.last_mut()
+            else {
+                unreachable!()
+            };
             *name = result.clone();
             *ty = function.returns.clone();
             temps.extend(body);
@@ -1983,7 +2739,12 @@ impl Host for Parser {
             return Ok(Some(toks("()", line)));
         }
         walk_mut(&mut body, &mut |s| {
-            if let StmtKind::Let { name, rhs: Rhs::Expr(value), .. } = &s.kind {
+            if let StmtKind::Let {
+                name,
+                rhs: Rhs::Expr(value),
+                ..
+            } = &s.kind
+            {
                 if name == TAIL {
                     let mut code = toks(&format!("{ret} = Some("), s.line);
                     code.extend(value.iter().cloned());
@@ -1997,7 +2758,17 @@ impl Host for Parser {
         let mut held = toks("Option<", line);
         held.extend(returns.iter().cloned());
         held.extend(toks(">", line));
-        temps.push(stmt(line, "", StmtKind::Let { name: ret.clone(), ty: Some(held), mutable: true, aux: false, rhs: Rhs::Expr(toks("None", line)) }));
+        temps.push(stmt(
+            line,
+            "",
+            StmtKind::Let {
+                name: ret.clone(),
+                ty: Some(held),
+                mutable: true,
+                aux: false,
+                rhs: Rhs::Expr(toks("None", line)),
+            },
+        ));
         if inline.early > 0 {
             body.push(stmt(line, "", StmtKind::Break));
             temps.push(stmt(line, "", StmtKind::Loop { body }));
@@ -2005,28 +2776,83 @@ impl Host for Parser {
             temps.extend(body);
         }
         if function.returns.is_none() {
-            temps.push(stmt(line, "", StmtKind::Rust(toks(&format!("{ret} = None;"), line))));
+            temps.push(stmt(
+                line,
+                "",
+                StmtKind::Rust(toks(&format!("{ret} = None;"), line)),
+            ));
             return Ok(Some(toks("()", line)));
         }
         let taken = Rhs::Expr(toks(&format!("{ret}.take().unwrap()"), line));
-        temps.push(stmt(line, "", StmtKind::Let { name: result.clone(), ty: Some(returns), mutable: false, aux: false, rhs: taken }));
+        temps.push(stmt(
+            line,
+            "",
+            StmtKind::Let {
+                name: result.clone(),
+                ty: Some(returns),
+                mutable: false,
+                aux: false,
+                rhs: taken,
+            },
+        ));
         Ok(Some(toks(&result, line)))
     }
 
     fn question(&mut self, value: Tokens, line: u32, temps: &mut Vec<Stmt>) -> Result<Tokens> {
-        let shape = self.inline.as_ref().and_then(|i| i.returns.as_ref()).map(|t| t[0].text.clone());
+        let shape = self
+            .inline
+            .as_ref()
+            .and_then(|i| i.returns.as_ref())
+            .map(|t| t[0].text.clone());
         let tried = format!("__dg_try_{}", self.fresh());
         let result = format!("__dg_op_{}", self.fresh());
         let (failed, error, ok) = match shape.as_deref() {
-            Some("Result") => ("is_err", format!("Err(From::from({tried}.err().unwrap()))"), format!("{tried}.ok().unwrap()")),
+            Some("Result") => (
+                "is_err",
+                format!("Err(From::from({tried}.err().unwrap()))"),
+                format!("{tried}.ok().unwrap()"),
+            ),
             Some("Option") => ("is_none", "None".to_string(), format!("{tried}.unwrap()")),
-            _ => return Err(Error::at(line, "`?` needs its function to return a `Result` or an `Option`")),
+            _ => {
+                return Err(Error::at(
+                    line,
+                    "`?` needs its function to return a `Result` or an `Option`",
+                ))
+            }
         };
         let source = format!("{}?", pretty(&value));
-        temps.push(stmt(line, source.clone(), StmtKind::Let { name: tried.clone(), ty: None, mutable: false, aux: false, rhs: Rhs::Expr(value) }));
+        temps.push(stmt(
+            line,
+            source.clone(),
+            StmtKind::Let {
+                name: tried.clone(),
+                ty: None,
+                mutable: false,
+                aux: false,
+                rhs: Rhs::Expr(value),
+            },
+        ));
         let then = self.early_return(toks(&error, line), line);
-        temps.push(stmt(line, source.clone(), StmtKind::If { cond: toks(&format!("{tried}.{failed}()"), line), then, otherwise: None }));
-        temps.push(stmt(line, source, StmtKind::Let { name: result.clone(), ty: None, mutable: false, aux: false, rhs: Rhs::Expr(toks(&ok, line)) }));
+        temps.push(stmt(
+            line,
+            source.clone(),
+            StmtKind::If {
+                cond: toks(&format!("{tried}.{failed}()"), line),
+                then,
+                otherwise: None,
+            },
+        ));
+        temps.push(stmt(
+            line,
+            source,
+            StmtKind::Let {
+                name: result.clone(),
+                ty: None,
+                mutable: false,
+                aux: false,
+                rhs: Rhs::Expr(toks(&ok, line)),
+            },
+        ));
         Ok(toks(&result, line))
     }
 }
@@ -2059,13 +2885,26 @@ struct MachineState {
 
 /// Replaces a `goto STATE;` with the assignments that make the machine's loop enter `STATE`.
 fn resolve_goto(s: &mut Stmt, states: &[String]) -> Result<()> {
-    let StmtKind::Goto(target) = &s.kind else { return Ok(()) };
+    let StmtKind::Goto(target) = &s.kind else {
+        return Ok(());
+    };
     let Some(k) = states.iter().position(|n| n == target) else {
-        return Err(Error::at(s.line, format!("`goto {target}`: this machine has no state `{target}`")));
+        return Err(Error::at(
+            s.line,
+            format!("`goto {target}`: this machine has no state `{target}`"),
+        ));
     };
     s.kind = StmtKind::Block(vec![
-        stmt(s.line, s.source.clone(), StmtKind::Rust(toks(&format!("__dg_state = {k};"), s.line))),
-        stmt(s.line, s.source.clone(), StmtKind::Rust(toks("__dg_entered = false;", s.line))),
+        stmt(
+            s.line,
+            s.source.clone(),
+            StmtKind::Rust(toks(&format!("__dg_state = {k};"), s.line)),
+        ),
+        stmt(
+            s.line,
+            s.source.clone(),
+            StmtKind::Rust(toks("__dg_entered = false;", s.line)),
+        ),
     ]);
     Ok(())
 }

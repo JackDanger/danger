@@ -12,7 +12,9 @@ pub fn validate_bv_equiv(bits: u32, vars: &[&str], lhs: &str, rhs: &str) -> SmtR
     for v in vars {
         smt.push_str(&format!("(declare-const {v} (_ BitVec {bits}))\n"));
     }
-    smt.push_str(&format!("(assert (distinct {lhs} {rhs}))\n(check-sat)\n(get-model)\n"));
+    smt.push_str(&format!(
+        "(assert (distinct {lhs} {rhs}))\n(check-sat)\n(get-model)\n"
+    ));
     run_z3(&smt)
 }
 
@@ -23,23 +25,13 @@ mod tests {
     #[test]
     fn validates_strength_reduction_and_catches_bad_shift() {
         // x * 8 == x << 3 for all 64-bit bitvectors.
-        let ok = validate_bv_equiv(
-            64,
-            &["x"],
-            "(bvmul x (_ bv8 64))",
-            "(bvshl x (_ bv3 64))",
-        );
+        let ok = validate_bv_equiv(64, &["x"], "(bvmul x (_ bv8 64))", "(bvshl x (_ bv3 64))");
         if ok != SmtResult::Unavailable {
             assert_eq!(ok, SmtResult::Proved);
         }
 
         // x * 8 != x << 2.
-        let bad = validate_bv_equiv(
-            64,
-            &["x"],
-            "(bvmul x (_ bv8 64))",
-            "(bvshl x (_ bv2 64))",
-        );
+        let bad = validate_bv_equiv(64, &["x"], "(bvmul x (_ bv8 64))", "(bvshl x (_ bv2 64))");
         if bad != SmtResult::Unavailable {
             assert!(matches!(bad, SmtResult::Counterexample(_)));
         }

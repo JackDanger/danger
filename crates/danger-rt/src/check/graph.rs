@@ -4,7 +4,7 @@
 //! The reserved ROOT marker denotes the next discovery number in a row.
 //! This makes a long chain one run per page without constraining its length.
 
-use super::{Edge, History, NO_SENDER, ROOT, history};
+use super::{history, Edge, History, NO_SENDER, ROOT};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -38,9 +38,14 @@ impl Flags {
     fn without(&self, goal: &Self) -> io::Result<Self> {
         debug_assert_eq!(self.count, goal.count);
         let mut words = Vec::new();
-        words.try_reserve_exact(self.words.len()).map_err(io::Error::other)?;
+        words
+            .try_reserve_exact(self.words.len())
+            .map_err(io::Error::other)?;
         words.extend(self.words.iter().zip(&goal.words).map(|(p, q)| p & !q));
-        Ok(Self { words, count: self.count })
+        Ok(Self {
+            words,
+            count: self.count,
+        })
     }
 
     fn include(&mut self, i: usize) {
@@ -54,7 +59,11 @@ impl Flags {
 
     pub fn count_without(&self, goal: &Self) -> usize {
         debug_assert_eq!(self.count, goal.count);
-        self.words.iter().zip(&goal.words).map(|(p, q)| (p & !q).count_ones() as usize).sum()
+        self.words
+            .iter()
+            .zip(&goal.words)
+            .map(|(p, q)| (p & !q).count_ones() as usize)
+            .sum()
     }
 
     pub fn get(&self, i: usize) -> bool {
@@ -80,7 +89,10 @@ struct Cut {
 
 impl GoalCuts {
     pub fn new(count: usize) -> Self {
-        Self { furthest: 0, goals: vec![Cut::default(); count] }
+        Self {
+            furthest: 0,
+            goals: vec![Cut::default(); count],
+        }
     }
 
     pub fn begin_row(&mut self, id: usize, goals: &[Flags]) {
@@ -129,23 +141,34 @@ fn invalid() -> io::Error {
 
 impl Page {
     fn push(&mut self, state: usize, edges: &[Edge]) -> io::Result<()> {
-        if self.runs.last().is_some_and(|&(_, first)| self.edges[first..] == *edges) {
+        if self
+            .runs
+            .last()
+            .is_some_and(|&(_, first)| self.edges[first..] == *edges)
+        {
             return Ok(());
         }
         self.runs.try_reserve(1).map_err(io::Error::other)?;
-        self.edges.try_reserve(edges.len()).map_err(io::Error::other)?;
+        self.edges
+            .try_reserve(edges.len())
+            .map_err(io::Error::other)?;
         self.runs.push((state % PAGE, self.edges.len()));
         self.edges.extend_from_slice(edges);
         Ok(())
     }
 
     fn bytes(&self) -> usize {
-        self.runs.capacity() * size_of::<(usize, usize)>() + self.edges.capacity() * size_of::<Edge>()
+        self.runs.capacity() * size_of::<(usize, usize)>()
+            + self.edges.capacity() * size_of::<Edge>()
     }
 
     fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
-        let extra = self.edges.len().checked_mul(EDGE_BYTES)
-            .and_then(|n| n.checked_add(2 + self.runs.len() * 10)).ok_or_else(invalid)?;
+        let extra = self
+            .edges
+            .len()
+            .checked_mul(EDGE_BYTES)
+            .and_then(|n| n.checked_add(2 + self.runs.len() * 10))
+            .ok_or_else(invalid)?;
         out.try_reserve(extra).map_err(io::Error::other)?;
         out.extend_from_slice(&(self.runs.len() as u16).to_le_bytes());
         for &(row, start) in &self.runs {
@@ -173,14 +196,22 @@ impl Page {
             return Err(invalid());
         }
         let mut page = Self::default();
-        page.runs.try_reserve_exact(runs).map_err(io::Error::other)?;
-        page.edges.try_reserve_exact(records.len()).map_err(io::Error::other)?;
+        page.runs
+            .try_reserve_exact(runs)
+            .map_err(io::Error::other)?;
+        page.edges
+            .try_reserve_exact(records.len())
+            .map_err(io::Error::other)?;
         for entry in table.as_chunks::<10>().0 {
             let row = u16::from_le_bytes([entry[0], entry[1]]) as usize;
             let off = u64::from_le_bytes(entry[2..].try_into().unwrap());
             let start = usize::try_from(off).map_err(|_| invalid())?;
-            if row >= PAGE || start > records.len()
-                || page.runs.last().is_some_and(|&(last, prev)| last >= row || prev > start)
+            if row >= PAGE
+                || start > records.len()
+                || page
+                    .runs
+                    .last()
+                    .is_some_and(|&(last, prev)| last >= row || prev > start)
             {
                 return Err(invalid());
             }
@@ -197,7 +228,12 @@ impl Page {
             if (to != ROOT && to >= count) || pid >= 64 || e[12] > 1 {
                 return Err(invalid());
             }
-            page.edges.push(Edge { to, pid, sender, spurious: e[12] != 0 });
+            page.edges.push(Edge {
+                to,
+                pid,
+                sender,
+                spurious: e[12] != 0,
+            });
         }
         Ok(page)
     }
@@ -219,11 +255,15 @@ impl Row {
     }
 
     pub fn get(&self, i: usize) -> Option<Edge> {
-        self.page.edges[self.first..self.end].get(i).map(|&e| self.resolve(e))
+        self.page.edges[self.first..self.end]
+            .get(i)
+            .map(|&e| self.resolve(e))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Edge> + '_ {
-        self.page.edges[self.first..self.end].iter().map(|&e| self.resolve(e))
+        self.page.edges[self.first..self.end]
+            .iter()
+            .map(|&e| self.resolve(e))
     }
 
     pub fn enabled(&self) -> u64 {
@@ -231,7 +271,8 @@ impl Row {
     }
 
     pub fn permits_stutter(&self, fair: u64) -> bool {
-        self.iter().all(|e| fair & (1 << e.pid) == 0 && e.sender == NO_SENDER)
+        self.iter()
+            .all(|e| fair & (1 << e.pid) == 0 && e.sender == NO_SENDER)
     }
 }
 
@@ -261,10 +302,19 @@ impl Graph {
     /// the initial layer in discovery order rather than enqueuing it.
     /// Record predecessors only if a violation needs a witness.
     pub fn pending(
-        &self, p: &Flags, q: &Flags, parents: Option<&mut [usize]>,
+        &self,
+        p: &Flags,
+        q: &Flags,
+        parents: Option<&mut [usize]>,
     ) -> io::Result<Flags> {
         let mut pending = p.without(q)?;
-        if p.words.iter().zip(&q.words).map(|(p, q)| (p | q).count_ones() as usize).sum::<usize>() == self.count {
+        if p.words
+            .iter()
+            .zip(&q.words)
+            .map(|(p, q)| (p | q).count_ones() as usize)
+            .sum::<usize>()
+            == self.count
+        {
             return Ok(pending);
         }
         let mut parents = parents;
@@ -287,7 +337,9 @@ impl Graph {
     }
 
     pub fn cycle_goals_hold(&self, goal: &Flags) -> bool {
-        self.regions.iter().all(|range| range.clone().all(|id| goal.get(id)))
+        self.regions
+            .iter()
+            .all(|range| range.clone().all(|id| goal.get(id)))
     }
 
     pub fn push(&mut self, mut edge: Edge) -> io::Result<()> {
@@ -295,7 +347,11 @@ impl Graph {
             // Sources arrive in increasing order. The new interval can
             // only overlap a suffix. No more than one start per page.
             let mut start = edge.to;
-            while self.regions.last().is_some_and(|r| (r.end - 1) / PAGE >= start / PAGE) {
+            while self
+                .regions
+                .last()
+                .is_some_and(|r| (r.end - 1) / PAGE >= start / PAGE)
+            {
                 start = start.min(self.regions.pop().unwrap().start);
             }
             self.regions.try_reserve(1).map_err(io::Error::other)?;
@@ -364,7 +420,11 @@ impl Graph {
 
     fn page(&self, index: usize) -> io::Result<Rc<Page>> {
         if index >= self.index.len() {
-            return self.hot.get(index - self.index.len()).cloned().ok_or_else(invalid);
+            return self
+                .hot
+                .get(index - self.index.len())
+                .cloned()
+                .ok_or_else(invalid);
         }
         let mut cache = self.cache.borrow_mut();
         if let Some((_, page)) = cache.iter().find(|(i, _)| *i == index) {
@@ -399,7 +459,12 @@ impl Graph {
         let end = page.runs.partition_point(|&(first, _)| first <= id % PAGE);
         let first = page.runs[end - 1].1;
         let end = page.runs.get(end).map_or(page.edges.len(), |&(_, off)| off);
-        Ok(Row { page, id, first, end })
+        Ok(Row {
+            page,
+            id,
+            first,
+            end,
+        })
     }
 }
 
@@ -422,9 +487,16 @@ pub(super) struct Components<'a> {
 impl<'a> Components<'a> {
     pub fn new(graph: &'a Graph, inside: &'a dyn Fn(usize) -> bool) -> Self {
         Self {
-            graph, inside, regions: graph.regions.iter(), region: 0..0,
-            root: 0, counter: 0, index: Vec::new(), low: Vec::new(),
-            stack: Vec::new(), work: Vec::new(),
+            graph,
+            inside,
+            regions: graph.regions.iter(),
+            region: 0..0,
+            root: 0,
+            counter: 0,
+            index: Vec::new(),
+            low: Vec::new(),
+            stack: Vec::new(),
+            work: Vec::new(),
         }
     }
 
@@ -434,7 +506,9 @@ impl<'a> Components<'a> {
     fn start_region(&mut self, range: Range<usize>) -> io::Result<()> {
         for slots in [&mut self.index, &mut self.low] {
             slots.clear();
-            slots.try_reserve_exact(range.len()).map_err(io::Error::other)?;
+            slots
+                .try_reserve_exact(range.len())
+                .map_err(io::Error::other)?;
             slots.resize(range.len(), ROOT);
         }
         self.root = range.start;
@@ -459,12 +533,15 @@ impl<'a> Components<'a> {
         loop {
             if self.work.is_empty() {
                 while self.root < self.region.end
-                    && (!(self.inside)(self.root) || self.index[self.root - self.region.start] != ROOT)
+                    && (!(self.inside)(self.root)
+                        || self.index[self.root - self.region.start] != ROOT)
                 {
                     self.root += 1;
                 }
                 if self.root == self.region.end {
-                    let Some(range) = self.regions.next() else { return Ok(None) };
+                    let Some(range) = self.regions.next() else {
+                        return Ok(None);
+                    };
                     self.start_region(range.clone())?;
                     continue;
                 }
@@ -517,7 +594,12 @@ mod tests {
     use super::*;
 
     fn edge(to: usize, pid: u16) -> Edge {
-        Edge { to, pid, sender: NO_SENDER, spurious: false }
+        Edge {
+            to,
+            pid,
+            sender: NO_SENDER,
+            spurious: false,
+        }
     }
 
     fn graph_of(rows: &[Vec<Edge>]) -> Graph {
@@ -560,15 +642,23 @@ mod tests {
     #[test]
     fn spilled_rows_keep_order_labels_and_spurious_edges() {
         let n = PAGE * 10 + 9;
-        let rows: Vec<_> = (0..n).map(|i| {
-            if i % 3 == 0 {
-                vec![]
-            } else {
-                vec![edge((i + 1) % n, 5), Edge {
-                    to: i / 2, pid: (i % 64) as u16, sender: (i % 41) as u16, spurious: i % 2 == 0,
-                }]
-            }
-        }).collect();
+        let rows: Vec<_> = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    vec![]
+                } else {
+                    vec![
+                        edge((i + 1) % n, 5),
+                        Edge {
+                            to: i / 2,
+                            pid: (i % 64) as u16,
+                            sender: (i % 41) as u16,
+                            spurious: i % 2 == 0,
+                        },
+                    ]
+                }
+            })
+            .collect();
         let graph = graph_of(&rows);
         assert!(!graph.regions.is_empty());
         assert_eq!(graph.index.len(), 10);
@@ -617,7 +707,10 @@ mod tests {
             goals[2].push(i == 0);
             rows.push(vec![edge(if i == 6 { 1 } else { i + 1 }, 0)]);
         }
-        rows[1].push(Edge { spurious: true, ..edge(4, 0) });
+        rows[1].push(Edge {
+            spurious: true,
+            ..edge(4, 0)
+        });
         let cuts = goal_cuts(&rows, &goals);
         assert!(cuts.covers_returns(0));
         assert!(cuts.covers_returns(1));
@@ -628,7 +721,10 @@ mod tests {
         assert!(!cuts.covers_returns(0));
         assert!(cuts.covers_returns(1));
         let graph = graph_of(&rows);
-        let (_, members) = graph.fair_component(1, &|id| id != 3, None).unwrap().unwrap();
+        let (_, members) = graph
+            .fair_component(1, &|id| id != 3, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(members, [1, 4, 5, 6].into_iter().collect());
         let steps = super::super::fair_cycle(&graph, 1, &members, 1).unwrap();
         assert_eq!(steps, [(4, 0), (5, 0), (6, 0), (1, 0)]);
@@ -636,13 +732,15 @@ mod tests {
 
     #[test]
     fn goal_cuts_and_tarjan_on_all_three_vertex_graphs_and_subsets() {
-        let goals: Vec<_> = (0..8).map(|subset| {
-            let mut goal = Flags::default();
-            for i in 0..3 {
-                goal.push(subset & (1 << i) == 0);
-            }
-            goal
-        }).collect();
+        let goals: Vec<_> = (0..8)
+            .map(|subset| {
+                let mut goal = Flags::default();
+                for i in 0..3 {
+                    goal.push(subset & (1 << i) == 0);
+                }
+                goal
+            })
+            .collect();
         for bits in 0..512 {
             let mut rows = vec![Vec::new(); 3];
             for (i, row) in rows.iter_mut().enumerate() {
@@ -651,7 +749,10 @@ mod tests {
                         row.push(edge(j, 0));
                     }
                 }
-                row.push(Edge { spurious: true, ..edge(i, 1) });
+                row.push(Edge {
+                    spurious: true,
+                    ..edge(i, 1)
+                });
             }
             let graph = graph_of(&rows);
             let cuts = goal_cuts(&rows, &goals);
@@ -683,8 +784,11 @@ mod tests {
                         assert!(!reachable[i][i], "missed loop at {i} in {bits} {subset}");
                     }
                     for j in 0..3 {
-                        assert_eq!(labels[i].is_some() && labels[i] == labels[j],
-                                   reachable[i][j] && reachable[j][i], "{bits} {subset} {i} {j}");
+                        assert_eq!(
+                            labels[i].is_some() && labels[i] == labels[j],
+                            reachable[i][j] && reachable[j][i],
+                            "{bits} {subset} {i} {j}"
+                        );
                     }
                 }
             }
@@ -697,20 +801,32 @@ mod tests {
         let first = PAGE + 42;
         let second = 3 * PAGE + 1;
         let third = 5 * PAGE + 3;
-        let mut rows: Vec<_> = (0..n).map(|i| {
-            if i + 1 == n { vec![] } else { vec![edge(i + 1, 0)] }
-        }).collect();
+        let mut rows: Vec<_> = (0..n)
+            .map(|i| {
+                if i + 1 == n {
+                    vec![]
+                } else {
+                    vec![edge(i + 1, 0)]
+                }
+            })
+            .collect();
         rows[first].push(edge(first, 1));
         rows[second + 2].push(edge(second, 1));
         rows[third + 4].push(edge(third, 1));
-        rows[n - 1].push(Edge { spurious: true, ..edge(0, 0) });
+        rows[n - 1].push(Edge {
+            spurious: true,
+            ..edge(0, 0)
+        });
         let graph = graph_of(&rows);
-        assert_eq!(graph.regions, [first..first+1, second..second+3, third..third+5]);
+        assert_eq!(
+            graph.regions,
+            [first..first + 1, second..second + 3, third..third + 5]
+        );
         let mut goal = Flags::default();
         let mut wrong = Flags::default();
         for i in 0..n {
-            let on_cycle = i == first || (second..second + 3).contains(&i)
-                || (third..third + 5).contains(&i);
+            let on_cycle =
+                i == first || (second..second + 3).contains(&i) || (third..third + 5).contains(&i);
             goal.push(on_cycle);
             wrong.push(i != second + 1);
         }
@@ -737,7 +853,10 @@ mod tests {
     fn spurious_offer_does_not_hide_a_fair_subcycle() {
         // The action at 0 must be taken, so 0 cannot recur without
         // reaching the goal at 3. State 1 has no such obligation.
-        let offer = Edge { sender: 5, ..edge(3, 1) };
+        let offer = Edge {
+            sender: 5,
+            ..edge(3, 1)
+        };
         for spurious in [true, false] {
             let graph = graph_of(&[
                 vec![edge(1, 0), offer],
@@ -756,7 +875,10 @@ mod tests {
             }
             // A subcycle that never visits 0 cannot witness a
             // persistence failure confined to that state.
-            assert!(graph.fair_component(3, &|id| id != 3, Some(&|id| id == 0)).unwrap().is_none());
+            assert!(graph
+                .fair_component(3, &|id| id != 3, Some(&|id| id == 0))
+                .unwrap()
+                .is_none());
         }
     }
 
@@ -769,7 +891,10 @@ mod tests {
             for (id, row) in rows.iter_mut().enumerate() {
                 for to in 0..3 {
                     if bits & (1 << (3 * id + to)) != 0 {
-                        row.push(Edge { spurious: id == 1, ..edge(to, 0) });
+                        row.push(Edge {
+                            spurious: id == 1,
+                            ..edge(to, 0)
+                        });
                     }
                 }
             }
@@ -799,7 +924,9 @@ mod tests {
                         let mut at = id;
                         for _ in 0..3 {
                             assert!(!q.get(at));
-                            if p.get(at) { break; }
+                            if p.get(at) {
+                                break;
+                            }
                             assert!(rows[parents[at]].iter().any(|e| e.to == at));
                             at = parents[at];
                         }

@@ -13,7 +13,8 @@ struct Run {
 
 impl Project {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("danger-claims-{label}-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("danger-claims-{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -30,9 +31,20 @@ impl Project {
     /// Makes the folder a package whose modules are `files`.
     fn package(&self, files: &[(&str, &str)]) {
         fs::create_dir_all(self.0.join("src")).unwrap();
-        fs::write(self.0.join("Cargo.toml"), "[package]\nname = \"small\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n").unwrap();
-        let modules: String = files.iter().map(|(name, _)| format!("mod {name};\n")).collect();
-        fs::write(self.0.join("src/main.rs"), format!("{modules}fn main() {{}}\n")).unwrap();
+        fs::write(
+            self.0.join("Cargo.toml"),
+            "[package]\nname = \"small\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        let modules: String = files
+            .iter()
+            .map(|(name, _)| format!("mod {name};\n"))
+            .collect();
+        fs::write(
+            self.0.join("src/main.rs"),
+            format!("{modules}fn main() {{}}\n"),
+        )
+        .unwrap();
         for (name, text) in files {
             fs::write(self.0.join(format!("src/{name}.dg")), text).unwrap();
         }
@@ -41,7 +53,10 @@ impl Project {
     fn execute(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
         let out = Command::new(env!("CARGO_BIN_EXE_danger"))
             .current_dir(&self.0)
-            .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .env(
+                "DANGER_HOME",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            )
             .env("DANGER_TARGET_DIR", self.0.join("cache"))
             .env("CARGO_TARGET_DIR", self.0.join("target"))
             .env("CARGO_NET_OFFLINE", "true")
@@ -49,8 +64,15 @@ impl Project {
             .args(args)
             .output()
             .unwrap();
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        Run { code: out.status.code().unwrap(), text }
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Run {
+            code: out.status.code().unwrap(),
+            text,
+        }
     }
 }
 
@@ -63,7 +85,10 @@ impl Drop for Project {
 impl Run {
     /// `outcome status` of one claim in the JSON report.
     fn claim(&self, id: &str) -> String {
-        let from = self.text.find(&format!(r#"{{"id":"{id}","#)).unwrap_or_else(|| panic!("no claim {id}: {}", self.text));
+        let from = self
+            .text
+            .find(&format!(r#"{{"id":"{id}","#))
+            .unwrap_or_else(|| panic!("no claim {id}: {}", self.text));
         let field = |name: &str| {
             let rest = &self.text[from..];
             let at = rest.find(&format!(r#""{name}":""#)).unwrap() + name.len() + 4;
@@ -75,8 +100,14 @@ impl Run {
 
 /// CI installs Z3, so its absence there is a failure.
 fn live_z3() -> bool {
-    let live = Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success());
-    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
+    let live = Command::new("z3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    assert!(
+        live || std::env::var_os("CI").is_none(),
+        "CI runs the solver cases: put z3 on PATH"
+    );
     live
 }
 
@@ -85,7 +116,8 @@ proc w[i in 0..2] { fetch x += 1; }
 invariant small: x <= 2;
 ";
 
-const PLAIN: &str = "shared x: u8 = 0;\nproc w[i in 0..2] { store x = 1; }\ninvariant small: x <= 2;\n";
+const PLAIN: &str =
+    "shared x: u8 = 0;\nproc w[i in 0..2] { store x = 1; }\ninvariant small: x <= 2;\n";
 
 const TICKET: &str = "param N: usize = 8;
 model { N = 2; }
@@ -117,7 +149,12 @@ fn a_full_search_settles_each_claim_and_a_bound_settles_none() {
     for id in ["small", "panic", "overflow", "deadlock", "leak"] {
         assert_eq!(cut.claim(id), "undecided unchecked");
     }
-    assert!(cut.text.contains(r#""next":"check again with --max-states "#), "{}", cut.text);
+    assert!(
+        cut.text
+            .contains(r#""next":"check again with --max-states "#),
+        "{}",
+        cut.text
+    );
 }
 
 #[test]
@@ -129,9 +166,22 @@ invariant small: x <= 2;
 invariant sum: !(w[0].done() && w[1].done()) || x == 2;
 ";
     let run = p.run(source, &["check", "--json"]);
-    assert_eq!((run.code, run.claim("sum").as_str(), run.claim("small").as_str()), (1, "broken broken", "settled checked"));
-    let accepted = p.run(&format!("{source}accept sum: \"a lost update is fine\";"), &["check", "--json"]);
-    assert_eq!((accepted.code, accepted.claim("sum").as_str()), (1, "broken broken"));
+    assert_eq!(
+        (
+            run.code,
+            run.claim("sum").as_str(),
+            run.claim("small").as_str()
+        ),
+        (1, "broken broken", "settled checked")
+    );
+    let accepted = p.run(
+        &format!("{source}accept sum: \"a lost update is fine\";"),
+        &["check", "--json"],
+    );
+    assert_eq!(
+        (accepted.code, accepted.claim("sum").as_str()),
+        (1, "broken broken")
+    );
 }
 
 #[test]
@@ -140,14 +190,45 @@ fn one_run_finds_every_broken_claim_and_settles_the_rest() {
     let source = "shared x: u8 = 0;\nproc w[i in 0..2] { fetch x += 1; }\ninvariant bad: x <= 1;\ninvariant good: x <= 2;\ninvariant later: x != 2;\n";
     let run = p.run(source, &["check", "--json"]);
     let claims = ["bad", "good", "later", "panic"].map(|id| run.claim(id));
-    assert_eq!((run.code, claims.each_ref().map(String::as_str)), (1, ["broken broken", "settled checked", "broken broken", "settled checked"]), "{}", run.text);
+    assert_eq!(
+        (run.code, claims.each_ref().map(String::as_str)),
+        (
+            1,
+            [
+                "broken broken",
+                "settled checked",
+                "broken broken",
+                "settled checked"
+            ]
+        ),
+        "{}",
+        run.text
+    );
     let text = p.run(source, &["check"]);
-    assert_eq!(text.text.matches("Counterexample, 4 steps").count(), 2, "{}", text.text);
-    assert!(text.text.contains("trace: above, from the line \"INVARIANT VIOLATED: `later`\""), "{}", text.text);
+    assert_eq!(
+        text.text.matches("Counterexample, 4 steps").count(),
+        2,
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text
+            .contains("trace: above, from the line \"INVARIANT VIOLATED: `later`\""),
+        "{}",
+        text.text
+    );
 
     // The failure that an `expect` line names is the first one, as it always was.
-    assert_eq!(p.run(&format!("{source}expect [] => violates bad;"), &["test"]).code, 0);
-    assert_eq!(p.run(&format!("{source}expect [] => violates later;"), &["test"]).code, 1);
+    assert_eq!(
+        p.run(&format!("{source}expect [] => violates bad;"), &["test"])
+            .code,
+        0
+    );
+    assert_eq!(
+        p.run(&format!("{source}expect [] => violates later;"), &["test"])
+            .code,
+        1
+    );
 }
 
 #[test]
@@ -157,16 +238,38 @@ fn nothing_is_settled_past_a_step_that_panics() {
     let run = p.run(source, &["check", "--json"]);
     let claims = ["panic", "small", "none", "ends", "deadlock"].map(|id| run.claim(id));
     let open = "undecided unchecked";
-    assert_eq!((run.code, claims.each_ref().map(String::as_str)), (1, ["broken broken", open, open, open, open]), "{}", run.text);
-    assert!(run.text.contains("no run was followed past a step that breaks `panic`"), "{}", run.text);
+    assert_eq!(
+        (run.code, claims.each_ref().map(String::as_str)),
+        (1, ["broken broken", open, open, open, open]),
+        "{}",
+        run.text
+    );
+    assert!(
+        run.text
+            .contains("no run was followed past a step that breaks `panic`"),
+        "{}",
+        run.text
+    );
 }
 
 #[test]
 fn an_overflow_of_either_kind_breaks_the_overflow_claim() {
     let p = Project::new("overflow");
     for body in ["fetch x += 100;", "let t: u8 = load x; store x = t + 100;"] {
-        let run = p.run(&format!("shared x: u8 = 200;\nproc w {{ {body} }}\ninvariant some: x >= 0;"), &["check", "--json"]);
-        assert_eq!((run.code, run.claim("overflow").as_str(), run.claim("panic").as_str()), (1, "broken broken", "undecided unchecked"), "{}", run.text);
+        let run = p.run(
+            &format!("shared x: u8 = 200;\nproc w {{ {body} }}\ninvariant some: x >= 0;"),
+            &["check", "--json"],
+        );
+        assert_eq!(
+            (
+                run.code,
+                run.claim("overflow").as_str(),
+                run.claim("panic").as_str()
+            ),
+            (1, "broken broken", "undecided unchecked"),
+            "{}",
+            run.text
+        );
     }
 }
 
@@ -175,33 +278,80 @@ fn a_property_left_out_or_never_tested_stays_open() {
     let p = Project::new("liveness");
     let source = "shared x: u8 = 0;\nproc w { store x = 1; }\nproperty tried: x == 0 leads_to x == 1;\nproperty never: x == 5 leads_to x == 6;";
     let run = p.run(source, &["check", "--json"]);
-    assert_eq!((run.code, run.claim("tried").as_str(), run.claim("never").as_str()), (2, "settled checked", "undecided unchecked"));
+    assert_eq!(
+        (
+            run.code,
+            run.claim("tried").as_str(),
+            run.claim("never").as_str()
+        ),
+        (2, "settled checked", "undecided unchecked")
+    );
     let skipped = p.run(source, &["check", "--json", "--no-liveness"]);
-    assert_eq!((skipped.code, skipped.claim("tried").as_str()), (2, "undecided unchecked"));
+    assert_eq!(
+        (skipped.code, skipped.claim("tried").as_str()),
+        (2, "undecided unchecked")
+    );
 }
 
 #[test]
 fn a_constraint_narrows_what_is_settled() {
     let p = Project::new("constraint");
     let run = p.run("shared x: u32 = 0;\nmodel { constraint x < 5; }\nproc w { loop { fetch x += 1; } }\ninvariant small: x <= 5;", &["check", "--json"]);
-    assert_eq!((run.code, run.claim("small").as_str()), (0, "settled checked"));
-    assert!(run.text.contains(r#""scope":"constrained""#) && !run.text.contains(r#""scope":"model""#), "{}", run.text);
+    assert_eq!(
+        (run.code, run.claim("small").as_str()),
+        (0, "settled checked")
+    );
+    assert!(
+        run.text.contains(r#""scope":"constrained""#) && !run.text.contains(r#""scope":"model""#),
+        "{}",
+        run.text
+    );
 }
 
 #[test]
 fn an_acceptance_excuses_a_gap_and_goes_stale_with_it() {
     let p = Project::new("accept");
-    let accepts: String = ["small", "panic", "overflow", "deadlock", "leak"].map(|id| format!("accept {id}: \"why {id}\";\n")).concat();
-    let gap = p.run(&format!("{COUNTER}{accepts}"), &["check", "--json", "--max-states", "2"]);
-    assert_eq!((gap.code, gap.claim("small").as_str()), (0, "accepted unchecked"), "{}", gap.text);
-    assert!(gap.text.contains(r#""overall":"accepted""#) && gap.text.contains(r#""accepted":"why overflow""#));
-    let stale = p.run(&format!("{COUNTER}accept leak: \"why\";"), &["check", "--json"]);
+    let accepts: String = ["small", "panic", "overflow", "deadlock", "leak"]
+        .map(|id| format!("accept {id}: \"why {id}\";\n"))
+        .concat();
+    let gap = p.run(
+        &format!("{COUNTER}{accepts}"),
+        &["check", "--json", "--max-states", "2"],
+    );
+    assert_eq!(
+        (gap.code, gap.claim("small").as_str()),
+        (0, "accepted unchecked"),
+        "{}",
+        gap.text
+    );
+    assert!(
+        gap.text.contains(r#""overall":"accepted""#)
+            && gap.text.contains(r#""accepted":"why overflow""#)
+    );
+    let stale = p.run(
+        &format!("{COUNTER}accept leak: \"why\";"),
+        &["check", "--json"],
+    );
     assert_eq!(stale.code, 4, "{}", stale.text);
-    assert!(stale.text.contains(r#""outcome":"error","verdict":null"#) && stale.text.contains(r#""stale_acceptances":["leak"]"#), "{}", stale.text);
-    let tested = p.run(&format!("{COUNTER}accept leak: \"why\";\nexpect [] => pass;"), &["test"]);
+    assert!(
+        stale.text.contains(r#""outcome":"error","verdict":null"#)
+            && stale.text.contains(r#""stale_acceptances":["leak"]"#),
+        "{}",
+        stale.text
+    );
+    let tested = p.run(
+        &format!("{COUNTER}accept leak: \"why\";\nexpect [] => pass;"),
+        &["test"],
+    );
     assert_eq!(tested.code, 4, "{}", tested.text);
     let unknown = p.run(&format!("{COUNTER}accept lead: \"why\";"), &["check"]);
-    assert!(unknown.code == 4 && unknown.text.contains("m.dg:4") && unknown.text.contains("names no claim"), "{}", unknown.text);
+    assert!(
+        unknown.code == 4
+            && unknown.text.contains("m.dg:4")
+            && unknown.text.contains("names no claim"),
+        "{}",
+        unknown.text
+    );
 }
 
 #[test]
@@ -213,15 +363,35 @@ fn a_proof_past_an_endless_search_names_what_is_still_open() {
     let args = ["check", "--json", "--prove", "--max-states", "2000"];
     let run = p.run(TICKET, &args);
     assert_eq!(run.code, 2, "{}", run.text);
-    for (claim, status) in [("exclusion", "settled proved"), ("deadlock", "settled proved"), ("panic", "settled proved"), ("overflow", "undecided unproved")] {
+    for (claim, status) in [
+        ("exclusion", "settled proved"),
+        ("deadlock", "settled proved"),
+        ("panic", "settled proved"),
+        ("overflow", "undecided unproved"),
+    ] {
         assert_eq!(run.claim(claim), status, "{claim}: {}", run.text);
     }
-    assert!(run.text.contains("times overflows here. No run was taken that far"), "{}", run.text);
+    assert!(
+        run.text
+            .contains("times overflows here. No run was taken that far"),
+        "{}",
+        run.text
+    );
 
-    let accepted = p.run(&format!("{TICKET}accept overflow: \"2^32 tickets\";"), &args);
-    assert_eq!(accepted.code, 0, "no other claim rests on the overflow: {}", accepted.text);
+    let accepted = p.run(
+        &format!("{TICKET}accept overflow: \"2^32 tickets\";"),
+        &args,
+    );
+    assert_eq!(
+        accepted.code, 0,
+        "no other claim rests on the overflow: {}",
+        accepted.text
+    );
 
-    let test = p.run(&format!("{TICKET}expect [] => proved exclusion;"), &["test", "--max-states", "2000"]);
+    let test = p.run(
+        &format!("{TICKET}expect [] => proved exclusion;"),
+        &["test", "--max-states", "2000"],
+    );
     assert_eq!(test.code, 0, "{}", test.text);
 }
 
@@ -233,14 +403,36 @@ fn an_accepted_overflow_settles_nothing_that_rests_on_it() {
     let p = Project::new("resting");
     let source = "shared a: u8 = 0;\nshared b: u8 = 0;\nproc p { loop { fetch a += 1; fetch b += 1; } }\ninvariant lag: b <= a;\n";
     let accepted = format!("{source}accept overflow: \"it restarts\";\n");
-    let run = p.run(&accepted, &["check", "--json", "--prove", "--max-states", "100"]);
-    assert_eq!((run.code, run.claim("lag").as_str()), (2, "undecided proved"), "{}", run.text);
-    assert!(run.text.contains(r#""given":["overflow"]"#) && run.text.contains(r#""next":"settle `overflow`""#), "{}", run.text);
+    let run = p.run(
+        &accepted,
+        &["check", "--json", "--prove", "--max-states", "100"],
+    );
+    assert_eq!(
+        (run.code, run.claim("lag").as_str()),
+        (2, "undecided proved"),
+        "{}",
+        run.text
+    );
+    assert!(
+        run.text.contains(r#""given":["overflow"]"#)
+            && run.text.contains(r#""next":"settle `overflow`""#),
+        "{}",
+        run.text
+    );
 
-    let test = |line: &str| p.run(&format!("{source}expect [] => {line};"), &["test", "--max-states", "100"]);
+    let test = |line: &str| {
+        p.run(
+            &format!("{source}expect [] => {line};"),
+            &["test", "--max-states", "100"],
+        )
+    };
     let exact = test("proved lag given overflow");
     assert_eq!(exact.code, 0, "{}", exact.text);
-    for wrong in ["proved lag", "proved lag given overflow, panic", "proved overflow"] {
+    for wrong in [
+        "proved lag",
+        "proved lag given overflow, panic",
+        "proved overflow",
+    ] {
         let run = test(wrong);
         assert_eq!(run.code, 2, "{wrong}: {}", run.text);
     }
@@ -251,22 +443,63 @@ fn an_endless_search_names_the_word_that_grows_and_a_step_that_ends_it() {
     let p = Project::new("endless");
     let cut = p.run(TICKET, &["check", "--json", "--max-states", "2000"]);
     assert_eq!(cut.code, 2, "{}", cut.text);
-    assert!(cut.text.contains("`next` kept growing, to ") && cut.text.contains(r#""next":"check again with --prove, "#), "{}", cut.text);
-    assert!(!cut.text.contains(r#""next":"check again with --max-states"#), "{}", cut.text);
+    assert!(
+        cut.text.contains("`next` kept growing, to ")
+            && cut.text.contains(r#""next":"check again with --prove, "#),
+        "{}",
+        cut.text
+    );
+    assert!(
+        !cut.text
+            .contains(r#""next":"check again with --max-states"#),
+        "{}",
+        cut.text
+    );
     if !live_z3() {
         return;
     }
     // The prover cannot read `leading_zeros`, so the search is all there is.
     let unread = "shared n: u64 = 0;\nproc w {\n    loop {\n        let v = fetch n += 1;\n        if v.leading_zeros() == 0 { store n = 0; }\n    }\n}\ninvariant low: n < 1000000;\nmodel { }\n";
-    let refused = p.run(unread, &["check", "--json", "--prove", "--max-states", "2000"]);
-    let constraint = refused.text.split(r#""next":"add `"#).nth(1).unwrap_or_else(|| panic!("{}", refused.text)).split('`').next().unwrap();
-    let ended = p.run(&unread.replace("model { }", &format!("model {{ {constraint} }}")), &["check", "--json", "--prove"]);
-    assert_eq!((ended.code, ended.claim("low").as_str()), (0, "settled checked"), "{constraint}: {}", ended.text);
-    assert!(ended.text.contains(r#""scope":"constrained""#) && !ended.text.contains(r#""scope":"every""#), "{}", ended.text);
+    let refused = p.run(
+        unread,
+        &["check", "--json", "--prove", "--max-states", "2000"],
+    );
+    let constraint = refused
+        .text
+        .split(r#""next":"add `"#)
+        .nth(1)
+        .unwrap_or_else(|| panic!("{}", refused.text))
+        .split('`')
+        .next()
+        .unwrap();
+    let ended = p.run(
+        &unread.replace("model { }", &format!("model {{ {constraint} }}")),
+        &["check", "--json", "--prove"],
+    );
+    assert_eq!(
+        (ended.code, ended.claim("low").as_str()),
+        (0, "settled checked"),
+        "{constraint}: {}",
+        ended.text
+    );
+    assert!(
+        ended.text.contains(r#""scope":"constrained""#)
+            && !ended.text.contains(r#""scope":"every""#),
+        "{}",
+        ended.text
+    );
 
     // The prover's stuck step says more than the search that was cut short.
-    let false_claim = TICKET.replace("invariant exclusion", "invariant close: next <= serving + 1;\ninvariant exclusion").replace("N = 2;", "N = 1;");
-    let stuck = p.run(&false_claim, &["check", "--json", "--prove", "--max-states", "2000"]);
+    let false_claim = TICKET
+        .replace(
+            "invariant exclusion",
+            "invariant close: next <= serving + 1;\ninvariant exclusion",
+        )
+        .replace("N = 2;", "N = 1;");
+    let stuck = p.run(
+        &false_claim,
+        &["check", "--json", "--prove", "--max-states", "2000"],
+    );
     assert_eq!(stuck.claim("close"), "undecided unproved", "{}", stuck.text);
 }
 
@@ -279,10 +512,31 @@ fn a_run_at_other_params_keeps_a_searched_claim_open() {
     let source = "param N: usize = 8;\nmodel { N = 1; }\nshared x: u8 = 0;\nproc w[i in 0..N] { fetch x += 1; }\ninvariant one: x <= 1;\n";
     assert_eq!(p.run(source, &["check", "--json"]).code, 0);
     let run = p.run(source, &["check", "--json", "--prove"]);
-    assert_eq!((run.code, run.claim("one").as_str()), (2, "undecided unproved"), "{}", run.text);
-    let model = run.text.split("add `").nth(1).unwrap().split('`').next().unwrap().to_owned();
-    let found = p.run(&format!("{source}{model}\n"), &["check", "--json", "--model", "other"]);
-    assert_eq!((found.code, found.claim("one").as_str()), (1, "broken broken"), "{model}\n{}", found.text);
+    assert_eq!(
+        (run.code, run.claim("one").as_str()),
+        (2, "undecided unproved"),
+        "{}",
+        run.text
+    );
+    let model = run
+        .text
+        .split("add `")
+        .nth(1)
+        .unwrap()
+        .split('`')
+        .next()
+        .unwrap()
+        .to_owned();
+    let found = p.run(
+        &format!("{source}{model}\n"),
+        &["check", "--json", "--model", "other"],
+    );
+    assert_eq!(
+        (found.code, found.claim("one").as_str()),
+        (1, "broken broken"),
+        "{model}\n{}",
+        found.text
+    );
 }
 
 #[test]
@@ -293,11 +547,30 @@ fn a_run_that_the_explorer_does_not_reach_is_not_called_one() {
     let p = Project::new("unreached");
     let words = ["a", "b", "c", "d", "e"];
     let deep: String = words.iter().map(|w| format!("shared {w}: u8 = 0;\nproc p{w} {{ loop {{ let v: u8 = load {w}; store {w} = v + 1; }} }}\n")).collect();
-    let deep = p.run(&format!("{deep}invariant low: a < 40;\n"), &["check", "--json", "--prove", "--max-states", "30000"]);
-    assert_eq!((deep.code, deep.claim("low").as_str()), (2, "undecided unproved"), "{}", deep.text);
-    assert!(deep.text.contains("the prover names a run that breaks it, but the search did not reach it") && deep.text.contains("--max-states 10000000"), "{}", deep.text);
+    let deep = p.run(
+        &format!("{deep}invariant low: a < 40;\n"),
+        &["check", "--json", "--prove", "--max-states", "30000"],
+    );
+    assert_eq!(
+        (deep.code, deep.claim("low").as_str()),
+        (2, "undecided unproved"),
+        "{}",
+        deep.text
+    );
+    assert!(
+        deep.text
+            .contains("the prover names a run that breaks it, but the search did not reach it")
+            && deep.text.contains("--max-states 10000000"),
+        "{}",
+        deep.text
+    );
     let large = p.run("param N: u64 = 8;\nmodel { N = 2; }\nshared x: u64 = N;\nproc p { store x = 0; }\ninvariant low: x < 1000;\n", &["check", "--json", "--prove"]);
-    assert_eq!((large.code, large.claim("low").as_str()), (2, "undecided unproved"), "{}", large.text);
+    assert_eq!(
+        (large.code, large.claim("low").as_str()),
+        (2, "undecided unproved"),
+        "{}",
+        large.text
+    );
     assert!(large.text.contains("is too large to run"), "{}", large.text);
 }
 
@@ -308,11 +581,28 @@ fn a_proof_of_coarse_steps_does_not_count_for_fine_ones() {
     }
     let p = Project::new("fine");
     let source = "shared m: Mutex<u32> = 0;\nshared busy: u32 = 0;\nproc w[i in 0..2] { loop { lock g = m { store busy = 1; store busy = 0; } } }\ninvariant ok: busy <= 1;\n";
-    assert_eq!(p.run(source, &["check", "--json", "--prove"]).claim("ok"), "settled proved");
-    assert_eq!(p.run(source, &["check", "--json", "--prove", "--fine"]).claim("ok"), "settled checked");
-    let cut = p.run(source, &["check", "--json", "--prove", "--fine", "--max-states", "2"]);
+    assert_eq!(
+        p.run(source, &["check", "--json", "--prove"]).claim("ok"),
+        "settled proved"
+    );
+    assert_eq!(
+        p.run(source, &["check", "--json", "--prove", "--fine"])
+            .claim("ok"),
+        "settled checked"
+    );
+    let cut = p.run(
+        source,
+        &["check", "--json", "--prove", "--fine", "--max-states", "2"],
+    );
     assert_eq!(cut.claim("ok"), "undecided unchecked");
-    assert!(cut.text.contains("--fine tests that joining") && cut.text.contains(r#""next":"check again with --prove but without --fine, "#), "{}", cut.text);
+    assert!(
+        cut.text.contains("--fine tests that joining")
+            && cut
+                .text
+                .contains(r#""next":"check again with --prove but without --fine, "#),
+        "{}",
+        cut.text
+    );
 }
 
 #[test]
@@ -320,23 +610,70 @@ fn the_other_explorers_prose_settles_no_more_than_it_says() {
     let p = Project::new("mir");
     let answer = |said: &str, code: i32, args: &[&str]| {
         let host = format!("cat > /dev/null; echo \"{COMPARED}\"; printf '{said}\\n'; exit {code}");
-        let args: Vec<&str> = ["check", "--json", "--explorer", "mir"].iter().chain(args).copied().collect();
+        let args: Vec<&str> = ["check", "--json", "--explorer", "mir"]
+            .iter()
+            .chain(args)
+            .copied()
+            .collect();
         p.with(PLAIN, &args, &[("DANGER_BUILD_HOST", &host)])
     };
     let pass = answer("RESULT: PASS, 6 states", 0, &[]);
-    assert_eq!((pass.code, pass.claim("small").as_str()), (0, "settled checked"), "{}", pass.text);
-    let named = answer("INVARIANT VIOLATED: `small`\\nRESULT: FAIL, 6 states", 1, &[]);
-    assert_eq!((named.code, named.claim("small").as_str(), named.claim("leak").as_str()), (1, "broken broken", "undecided unchecked"));
+    assert_eq!(
+        (pass.code, pass.claim("small").as_str()),
+        (0, "settled checked"),
+        "{}",
+        pass.text
+    );
+    let named = answer(
+        "INVARIANT VIOLATED: `small`\\nRESULT: FAIL, 6 states",
+        1,
+        &[],
+    );
+    assert_eq!(
+        (
+            named.code,
+            named.claim("small").as_str(),
+            named.claim("leak").as_str()
+        ),
+        (1, "broken broken", "undecided unchecked")
+    );
     let unnamed = answer("DATA RACE\\nRESULT: FAIL, 6 states", 1, &[]);
-    assert_eq!((unnamed.code, unnamed.claim("small").as_str()), (1, "undecided unchecked"), "{}", unnamed.text);
-    let replay = answer("Replay:\\nRESULT: PASS, 0 states", 0, &["--", "--replay", "0"]);
-    assert!(replay.code == 0 && !replay.text.contains("settled"), "{}", replay.text);
-    for (said, code) in [("RESULT: PASS, 6 states", 1), ("RESULT: FAIL, 6 states", 0), ("no answer", 0), ("no answer", 1)] {
+    assert_eq!(
+        (unnamed.code, unnamed.claim("small").as_str()),
+        (1, "undecided unchecked"),
+        "{}",
+        unnamed.text
+    );
+    let replay = answer(
+        "Replay:\\nRESULT: PASS, 0 states",
+        0,
+        &["--", "--replay", "0"],
+    );
+    assert!(
+        replay.code == 0 && !replay.text.contains("settled"),
+        "{}",
+        replay.text
+    );
+    for (said, code) in [
+        ("RESULT: PASS, 6 states", 1),
+        ("RESULT: FAIL, 6 states", 0),
+        ("no answer", 0),
+        ("no answer", 1),
+    ] {
         let odd = answer(said, code, &[]);
-        assert!(odd.code == 4 && !odd.text.contains(r#""outcome":"settled""#), "{said} {code}: {}", odd.text);
+        assert!(
+            odd.code == 4 && !odd.text.contains(r#""outcome":"settled""#),
+            "{said} {code}: {}",
+            odd.text
+        );
     }
     let killed = answer("RESULT: PASS, 6 states", 137, &[]);
-    assert_eq!((killed.code, killed.claim("small").as_str()), (2, "undecided unchecked"), "{}", killed.text);
+    assert_eq!(
+        (killed.code, killed.claim("small").as_str()),
+        (2, "undecided unchecked"),
+        "{}",
+        killed.text
+    );
 }
 
 /// What a toolchain prints whose explorer passed the comparison.
@@ -344,29 +681,88 @@ const COMPARED: &str = "  - this explorer runs models by version 1 of Danger\u{2
 
 /// A build host that answers every check with these lines.
 fn host(lines: &[&str], code: i32) -> String {
-    format!("cat > /dev/null; printf '%s\\n' {}; exit {code}", lines.iter().map(|l| format!("'{}'", l.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" "))
+    format!(
+        "cat > /dev/null; printf '%s\\n' {}; exit {code}",
+        lines
+            .iter()
+            .map(|l| format!("'{}'", l.replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
 }
 
 #[test]
 fn a_pass_of_the_mir_explorer_stands_only_for_what_was_compared() {
     let p = Project::new("covered");
-    let (pass, fail) = (host(&["RESULT: PASS, 6 states"], 0), host(&["INVARIANT VIOLATED: `c`", "RESULT: FAIL, 6 states"], 1));
+    let (pass, fail) = (
+        host(&["RESULT: PASS, 6 states"], 0),
+        host(&["INVARIANT VIOLATED: `c`", "RESULT: FAIL, 6 states"], 1),
+    );
     let compared = host(&[COMPARED, "RESULT: PASS, 6 states"], 0);
     let plain = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant c: x < 2;\n";
     let pauses = "shared x: u8 = 0;\nproc p { pause; store x = 1; }\ninvariant c: x < 2;\n";
-    for (source, said, why) in [(plain, &pass, "has not passed the comparison"), (pauses, &pass, "has not passed the comparison"), (pauses, &compared, "`pause` at line 2 is not among")] {
-        for args in [&["check", "--explorer", "mir"][..], &["check", "--explorer", "mir", "--fine"]] {
+    for (source, said, why) in [
+        (plain, &pass, "has not passed the comparison"),
+        (pauses, &pass, "has not passed the comparison"),
+        (pauses, &compared, "`pause` at line 2 is not among"),
+    ] {
+        for args in [
+            &["check", "--explorer", "mir"][..],
+            &["check", "--explorer", "mir", "--fine"],
+        ] {
             let run = p.with(source, args, &[("DANGER_BUILD_HOST", said)]);
-            assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && !run.text.contains("RESULT: PASS") && run.text.contains(why), "{}", run.text);
-            let run = p.with(source, &[args, &["--json"]].concat(), &[("DANGER_BUILD_HOST", said)]);
-            assert_eq!((run.code, run.claim("c").as_str()), (3, "undecided unchecked"), "{}", run.text);
-            assert!(run.text.contains(r#""outcome":"refused""#) && run.text.contains(why) && run.text.contains(r#""next":"check again with --explorer local""#), "{}", run.text);
-            let broken = p.with(source, &[args, &["--json"]].concat(), &[("DANGER_BUILD_HOST", &fail)]);
-            assert_eq!((broken.code, broken.claim("c").as_str()), (1, "broken broken"), "{}", broken.text);
+            assert!(
+                run.code == 3
+                    && run.text.contains("RESULT: REFUSED")
+                    && !run.text.contains("RESULT: PASS")
+                    && run.text.contains(why),
+                "{}",
+                run.text
+            );
+            let run = p.with(
+                source,
+                &[args, &["--json"]].concat(),
+                &[("DANGER_BUILD_HOST", said)],
+            );
+            assert_eq!(
+                (run.code, run.claim("c").as_str()),
+                (3, "undecided unchecked"),
+                "{}",
+                run.text
+            );
+            assert!(
+                run.text.contains(r#""outcome":"refused""#)
+                    && run.text.contains(why)
+                    && run
+                        .text
+                        .contains(r#""next":"check again with --explorer local""#),
+                "{}",
+                run.text
+            );
+            let broken = p.with(
+                source,
+                &[args, &["--json"]].concat(),
+                &[("DANGER_BUILD_HOST", &fail)],
+            );
+            assert_eq!(
+                (broken.code, broken.claim("c").as_str()),
+                (1, "broken broken"),
+                "{}",
+                broken.text
+            );
         }
     }
-    let run = p.with(plain, &["check", "--explorer", "mir", "--json"], &[("DANGER_BUILD_HOST", &compared)]);
-    assert_eq!((run.code, run.claim("c").as_str()), (0, "settled checked"), "{}", run.text);
+    let run = p.with(
+        plain,
+        &["check", "--explorer", "mir", "--json"],
+        &[("DANGER_BUILD_HOST", &compared)],
+    );
+    assert_eq!(
+        (run.code, run.claim("c").as_str()),
+        (0, "settled checked"),
+        "{}",
+        run.text
+    );
 }
 
 /// Two stores to `M` run in one step here, so no engine but the MIR explorer may judge the claim.
@@ -374,114 +770,244 @@ fn a_pass_of_the_mir_explorer_stands_only_for_what_was_compared() {
 fn state_that_only_rust_code_knows_is_never_passed_over() {
     let source = "use std::sync::atomic::{AtomicU8, Ordering::SeqCst};\nstatic M: AtomicU8 = AtomicU8::new(0);\nshared x: u8 = 0;\nproc p { M.store(1, SeqCst); M.store(2, SeqCst); }\nproc q { let n: u8 = M.load(SeqCst); store x = n; }\ninvariant c: x != 1;\nexpect [] => pass;\n";
     let p = Project::new("hidden");
-    for args in [&["check"][..], &["check", "--fine"], &["check", "--prove"], &["test"], &["prove"]] {
+    for args in [
+        &["check"][..],
+        &["check", "--fine"],
+        &["check", "--prove"],
+        &["test"],
+        &["prove"],
+    ] {
         let run = p.run(source, args);
-        assert!(run.code != 0 && run.text.contains("m.dg:2") && run.text.contains("declare it `shared`") && !run.text.contains("PASS"), "{args:?}: {}", run.text);
+        assert!(
+            run.code != 0
+                && run.text.contains("m.dg:2")
+                && run.text.contains("declare it `shared`")
+                && !run.text.contains("PASS"),
+            "{args:?}: {}",
+            run.text
+        );
     }
 }
 
 /// Only a model that needs its package goes to a configured MIR explorer without being asked.
 #[test]
 fn a_package_checks_each_model_where_it_can_be_judged() {
-    const PLAIN: &str = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant c: x < 2;\nexpect [] => pass;\n";
+    const PLAIN: &str =
+        "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant c: x < 2;\nexpect [] => pass;\n";
     const LATE: &str = "shared x: u8 = 0;\nproc p { let a: u8 = 3; store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\nexpect [] => pass;\n";
     const GATE: &str = "shared m: Mutex<u8> = 0;\npub fn put(n: u8) { lock v = m { *v = n; } }\n";
     const CALLS: &str = "aux last: u8 = 0;\nproc p { crate::gate::put(1); aux { last = 1; } }\ninvariant c: true;\nexpect [] => pass;\n";
-    let framed = |line: &str| format!("cat > /dev/null; printf 'danger-mir-v1 0 0 5 23 0\\n%s\\n' '{line}'");
-    let (pass, fail) = (host(&["RESULT: PASS, 6 states"], 0), host(&["INVARIANT VIOLATED: `c`", "RESULT: FAIL, 6 states"], 1));
+    let framed =
+        |line: &str| format!("cat > /dev/null; printf 'danger-mir-v1 0 0 5 23 0\\n%s\\n' '{line}'");
+    let (pass, fail) = (
+        host(&["RESULT: PASS, 6 states"], 0),
+        host(&["INVARIANT VIOLATED: `c`", "RESULT: FAIL, 6 states"], 1),
+    );
 
     let p = Project::new("package-alone");
     p.package(&[("model", PLAIN)]);
     for said in [&pass, &fail] {
         let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", said)]);
-        assert!(run.code == 0 && run.text.contains("local checker, as this model calls nothing outside its file") && run.text.contains("RESULT: PASS, 3 states"), "{}", run.text);
+        assert!(
+            run.code == 0
+                && run
+                    .text
+                    .contains("local checker, as this model calls nothing outside its file")
+                && run.text.contains("RESULT: PASS, 3 states"),
+            "{}",
+            run.text
+        );
         let run = p.execute(&["check", "--json"], &[("DANGER_BUILD_HOST", said)]);
-        assert!(run.code == 0 && run.text.contains(r#""explorer":"local""#), "{}", run.text);
+        assert!(
+            run.code == 0 && run.text.contains(r#""explorer":"local""#),
+            "{}",
+            run.text
+        );
     }
-    assert_eq!(p.execute(&["check", "--explorer", "mir"], &[("DANGER_BUILD_HOST", &pass)]).code, 3);
+    assert_eq!(
+        p.execute(
+            &["check", "--explorer", "mir"],
+            &[("DANGER_BUILD_HOST", &pass)]
+        )
+        .code,
+        3
+    );
     assert_eq!(p.execute(&["check"], &[]).code, 0);
 
     let p = Project::new("package-far");
     p.package(&[("gate", GATE), ("model", CALLS)]);
     let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", &pass)]);
-    assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && run.text.contains("next: move what the claims are about into a model"), "{}", run.text);
-    let run = p.execute(&["test"], &[("DANGER_BUILD_HOST", &framed("RESULT: PASS, 6 states"))]);
-    assert!(run.code != 0 && run.text.contains("expected pass, got refused"), "{}", run.text);
-    assert_eq!(p.execute(&["check"], &[("DANGER_BUILD_HOST", &fail)]).code, 1);
+    assert!(
+        run.code == 3
+            && run.text.contains("RESULT: REFUSED")
+            && run
+                .text
+                .contains("next: move what the claims are about into a model"),
+        "{}",
+        run.text
+    );
+    let run = p.execute(
+        &["test"],
+        &[("DANGER_BUILD_HOST", &framed("RESULT: PASS, 6 states"))],
+    );
+    assert!(
+        run.code != 0 && run.text.contains("expected pass, got refused"),
+        "{}",
+        run.text
+    );
+    assert_eq!(
+        p.execute(&["check"], &[("DANGER_BUILD_HOST", &fail)]).code,
+        1
+    );
 
     let p = Project::new("package-many");
-    p.package(&[("gate", GATE), ("far", CALLS), ("late", LATE), ("plain", PLAIN)]);
+    p.package(&[
+        ("gate", GATE),
+        ("far", CALLS),
+        ("late", LATE),
+        ("plain", PLAIN),
+    ]);
     let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", &pass)]);
-    assert!(run.code == 1 && run.text.contains("the MIR explorer runs far"), "{}", run.text);
-    assert!(run.text.contains("PASS  plain") && run.text.contains("FAIL  late") && run.text.contains("REFUSED  far"), "{}", run.text);
+    assert!(
+        run.code == 1 && run.text.contains("the MIR explorer runs far"),
+        "{}",
+        run.text
+    );
+    assert!(
+        run.text.contains("PASS  plain")
+            && run.text.contains("FAIL  late")
+            && run.text.contains("REFUSED  far"),
+        "{}",
+        run.text
+    );
     let run = p.execute(&["check", "--json"], &[("DANGER_BUILD_HOST", &pass)]);
-    assert!(run.text.contains(r#""explorer":"mixed""#) && run.text.contains(r#""--explorer","mir","--module","far""#) && run.text.contains(r#""--explorer","local","--module","plain""#), "{}", run.text);
-    let run = p.execute(&["test"], &[("DANGER_BUILD_HOST", &framed("RESULT: PASS, 6 states"))]);
-    assert!(run.code != 0 && run.text.contains("2 matched, 3 failed"), "{}", run.text);
+    assert!(
+        run.text.contains(r#""explorer":"mixed""#)
+            && run.text.contains(r#""--explorer","mir","--module","far""#)
+            && run
+                .text
+                .contains(r#""--explorer","local","--module","plain""#),
+        "{}",
+        run.text
+    );
+    let run = p.execute(
+        &["test"],
+        &[("DANGER_BUILD_HOST", &framed("RESULT: PASS, 6 states"))],
+    );
+    assert!(
+        run.code != 0 && run.text.contains("2 matched, 3 failed"),
+        "{}",
+        run.text
+    );
 }
 
 /// Each program is in a state for one moment that its claim excludes: before a `send` that follows
 /// other work, or after one that the process does not survive.
 const MOMENTS: &[(&str, &str)] = &[
-    ("a store, then a send", "shared x: u64 = 0;
+    (
+        "a store, then a send",
+        "shared x: u64 = 0;
 proc w { store x = 1; send to s: M::A; }
 proc s mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: x == 0 || sent(M::A);"),
-    ("two sends", "proc w { send to s: M::A; send to s: M::B; }
+invariant c: x == 0 || sent(M::A);",
+    ),
+    (
+        "two sends",
+        "proc w { send to s: M::A; send to s: M::B; }
 proc s mailbox<M> { receive { M::A => { } M::B => { } } receive { M::A => { } M::B => { } } }
-invariant c: !sent(M::A) || sent(M::B);"),
-    ("two sends, by what waits", "proc w { send to s: M::A; send to s: M::B; }
+invariant c: !sent(M::A) || sent(M::B);",
+    ),
+    (
+        "two sends, by what waits",
+        "proc w { send to s: M::A; send to s: M::B; }
 proc s mailbox<M> { receive { M::B => { } defer M::A; } receive { M::A => { } M::B => { } } }
-invariant c: waiting(M::A) <= waiting(M::B);"),
-    ("a receive, then a send in its arm", "proc w { send to s: M::A; }
+invariant c: waiting(M::A) <= waiting(M::B);",
+    ),
+    (
+        "a receive, then a send in its arm",
+        "proc w { send to s: M::A; }
 proc s mailbox<M> { receive { M::A => { send to t: M::B; } M::B => { } } }
 proc t mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: !received(M::A) || sent(M::B);"),
-    ("sends in a loop", "proc w { for k in 0usize..2 { send to s[k]: M::A; } }
+invariant c: !received(M::A) || sent(M::B);",
+    ),
+    (
+        "sends in a loop",
+        "proc w { for k in 0usize..2 { send to s[k]: M::A; } }
 proc s[i in 0..2] mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: !sent(M::A to s[0]) || sent(M::A to s[1]);"),
-    ("a send under a lock", "shared x: Mutex<u64> = 0;
+invariant c: !sent(M::A to s[0]) || sent(M::A to s[1]);",
+    ),
+    (
+        "a send under a lock",
+        "shared x: Mutex<u64> = 0;
 proc w { lock g = x { *g = 1; send to s: M::A; } }
 proc s mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: *x == 0 || sent(M::A);"),
-    ("a send in one branch", "shared x: u64 = 0;
+invariant c: *x == 0 || sent(M::A);",
+    ),
+    (
+        "a send in one branch",
+        "shared x: u64 = 0;
 proc w { store x = 1; if true { send to s: M::A; } }
 proc s mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: x == 0 || sent(M::A);"),
-    ("a send in a function", "shared x: u64 = 0;
+invariant c: x == 0 || sent(M::A);",
+    ),
+    (
+        "a send in a function",
+        "shared x: u64 = 0;
 fn tell() { send to s: M::A; }
 proc w { store x = 1; tell(); }
 proc s mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: x == 0 || sent(M::A);"),
-    ("`aux` code between two sends", "aux flag: bool = false;
+invariant c: x == 0 || sent(M::A);",
+    ),
+    (
+        "`aux` code between two sends",
+        "aux flag: bool = false;
 proc w { send to s: M::A; aux { flag = true; } send to s: M::B; aux { flag = false; } }
 proc s daemon mailbox<M> { loop { receive { M::A => { } M::B => { } } } }
-invariant c: !flag;"),
-    ("a local between two sends", "proc w { let mut k: u8 = 0; send to s: M::A; k = 1; send to s: M::B; k = 2; label mid; }
+invariant c: !flag;",
+    ),
+    (
+        "a local between two sends",
+        "proc w { let mut k: u8 = 0; send to s: M::A; k = 1; send to s: M::B; k = 2; label mid; }
 proc s daemon mailbox<M> { loop { receive { M::A => { } M::B => { } } } }
-invariant c: w[0].k != 1;"),
-    ("a guard's data between two sends", "shared x: Mutex<u64> = 0;
+invariant c: w[0].k != 1;",
+    ),
+    (
+        "a guard's data between two sends",
+        "shared x: Mutex<u64> = 0;
 proc w { lock g = x { *g = 1; send to s: M::A; *g = 0; } }
 proc s daemon mailbox<M> { loop { receive { M::A => { } M::B => { } } } }
-invariant c: *x == 0;"),
-    ("a send in a machine", "proc w { send to s: M::A; }
+invariant c: *x == 0;",
+    ),
+    (
+        "a send in a machine",
+        "proc w { send to s: M::A; }
 machine s mailbox<M> { start state Idle { on M::A => { send to t: M::B; } on M::B => { } } }
 proc t mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: !received(M::A) || sent(M::B);"),
-    ("a send, then a failing assertion", "proc w { send to s: M::A; assert!(false); }
+invariant c: !received(M::A) || sent(M::B);",
+    ),
+    (
+        "a send, then a failing assertion",
+        "proc w { send to s: M::A; assert!(false); }
 proc s mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: !sent(M::A);"),
-    ("a send in a loop that then divides by zero", "proc w {
+invariant c: !sent(M::A);",
+    ),
+    (
+        "a send in a loop that then divides by zero",
+        "proc w {
     let mut n: u64 = 1;
     let mut told: bool = false;
     while n < 3 { if n == 2 && !told { send to s: M::A; told = true; } n = n * 2 / (2 - n); }
 }
 proc s mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: !sent(M::A);"),
-    ("a send in a branch, then a panic", "shared x: u64 = 0;
+invariant c: !sent(M::A);",
+    ),
+    (
+        "a send in a branch, then a panic",
+        "shared x: u64 = 0;
 proc w { let seen: u64 = load x; if seen == 0 { send to s: M::A; } panic!(\"stop\"); }
 proc s mailbox<M> { receive { M::A => { } M::B => { } } }
-invariant c: !sent(M::A);"),
+invariant c: !sent(M::A);",
+    ),
 ];
 
 #[test]
@@ -491,11 +1017,19 @@ fn a_claim_about_messages_is_judged_before_and_after_each_send() {
         let source = format!("enum M {{ A, B }}\n{body}\n");
         for args in [&["check", "--json"][..], &["check", "--fine", "--json"]] {
             let run = project.run(&source, args);
-            assert!(run.claim("c").starts_with("broken"), "{what}, {args:?}: {}", run.text);
+            assert!(
+                run.claim("c").starts_with("broken"),
+                "{what}, {args:?}: {}",
+                run.text
+            );
         }
         if live_z3() {
             let run = project.run(&source, &["prove", "--fresh"]);
-            assert!(run.code != 0 && !run.text.contains("invariant `c`: proved"), "{what}: {}", run.text);
+            assert!(
+                run.code != 0 && !run.text.contains("invariant `c`: proved"),
+                "{what}: {}",
+                run.text
+            );
         }
     }
 }
@@ -511,7 +1045,11 @@ invariant c: true;
 ";
     for args in [&["check", "--json"][..], &["check", "--fine", "--json"]] {
         let run = project.run(source, args);
-        assert!(run.claim("panic").starts_with("broken") && run.text.contains("seen early"), "{args:?}: {}", run.text);
+        assert!(
+            run.claim("panic").starts_with("broken") && run.text.contains("seen early"),
+            "{args:?}: {}",
+            run.text
+        );
     }
 }
 
@@ -524,8 +1062,16 @@ invariant small: x <= 1;
 
 /// How many states a run says it visited.
 fn states(run: &Run) -> u64 {
-    let end = run.text.rfind(" states").unwrap_or_else(|| panic!("{}", run.text));
-    let digits: String = run.text[..end].chars().rev().take_while(|c| c.is_ascii_digit() || *c == ',').filter(char::is_ascii_digit).collect();
+    let end = run
+        .text
+        .rfind(" states")
+        .unwrap_or_else(|| panic!("{}", run.text));
+    let digits: String = run.text[..end]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .filter(char::is_ascii_digit)
+        .collect();
     digits.chars().rev().collect::<String>().parse().unwrap()
 }
 
@@ -533,28 +1079,58 @@ fn states(run: &Run) -> u64 {
 fn a_send_is_a_step_only_where_a_claim_speaks_of_messages() {
     let project = Project::new("apart");
     let plain = states(&project.run(STORES_THEN_SENDS, &["check"]));
-    let quiet = STORES_THEN_SENDS.replace("send to s: M::B;", "let unread: u64 = 1; send to s: M::B; let other: u64 = unread;");
-    assert_eq!(states(&project.run(&quiet, &["check"])), plain, "code of its own does not make a step");
-    for claim in ["invariant c: waiting(M::A) <= 1;", "lemma c: waiting(M::A) <= 1;", "property c: always eventually waiting(M::A) <= 1;"] {
+    let quiet = STORES_THEN_SENDS.replace(
+        "send to s: M::B;",
+        "let unread: u64 = 1; send to s: M::B; let other: u64 = unread;",
+    );
+    assert_eq!(
+        states(&project.run(&quiet, &["check"])),
+        plain,
+        "code of its own does not make a step"
+    );
+    for claim in [
+        "invariant c: waiting(M::A) <= 1;",
+        "lemma c: waiting(M::A) <= 1;",
+        "property c: always eventually waiting(M::A) <= 1;",
+    ] {
         let run = project.run(&format!("{STORES_THEN_SENDS}{claim}"), &["check"]);
-        assert!(run.code == 0 && states(&run) > plain, "{claim}: {plain}: {}", run.text);
+        assert!(
+            run.code == 0 && states(&run) > plain,
+            "{claim}: {plain}: {}",
+            run.text
+        );
     }
     let property = "property c: eventually (sent(M::A) && !sent(M::B));";
     let run = project.run(&format!("{STORES_THEN_SENDS}{property}"), &["check"]);
     assert_eq!(run.code, 0, "{}", run.text);
     let step = "transition c: sent(M::A);";
     let run = project.run(&format!("{STORES_THEN_SENDS}{step}"), &["check"]);
-    assert!(run.code != 0 && run.text.contains("m.dg:6: `sent(..)` belongs in an invariant, a lemma or a property"), "{}", run.text);
+    assert!(
+        run.code != 0
+            && run
+                .text
+                .contains("m.dg:6: `sent(..)` belongs in an invariant, a lemma or a property"),
+        "{}",
+        run.text
+    );
 }
 
 #[test]
 fn an_audit_and_a_test_run_judge_a_claim_between_sends() {
     let project = Project::new("audited");
-    let held = format!("{STORES_THEN_SENDS}invariant c: !sent(M::B) || sent(M::A);\nexpect [] => pass;\n");
+    let held =
+        format!("{STORES_THEN_SENDS}invariant c: !sent(M::B) || sent(M::A);\nexpect [] => pass;\n");
     assert_eq!(project.run(&held, &["test"]).code, 0);
     let run = project.run(&held, &["audit"]);
-    assert!(run.code != 4 && !run.text.contains("internal error"), "{}", run.text);
-    let run = project.run(&held.replace("!sent(M::B) || sent(M::A)", "!sent(M::A) || sent(M::B)"), &["test"]);
+    assert!(
+        run.code != 4 && !run.text.contains("internal error"),
+        "{}",
+        run.text
+    );
+    let run = project.run(
+        &held.replace("!sent(M::B) || sent(M::A)", "!sent(M::A) || sent(M::B)"),
+        &["test"],
+    );
     assert!(run.code != 0 && run.text.contains("`c`"), "{}", run.text);
 }
 
@@ -562,17 +1138,42 @@ fn an_audit_and_a_test_run_judge_a_claim_between_sends() {
 fn a_trace_from_before_a_claim_about_messages_says_why_it_no_longer_fits() {
     let project = Project::new("traced");
     let steps = |all: &[(&str, &str)]| {
-        let all: Vec<String> = all.iter().map(|(p, f)| format!(r#"{{"proc":"{p}","from":"{f}"}}"#)).collect();
-        fs::write(project.0.join("t.json"), format!(r#"{{"mode":"coarse","steps":[{}]}}"#, all.join(","))).unwrap();
+        let all: Vec<String> = all
+            .iter()
+            .map(|(p, f)| format!(r#"{{"proc":"{p}","from":"{f}"}}"#))
+            .collect();
+        fs::write(
+            project.0.join("t.json"),
+            format!(r#"{{"mode":"coarse","steps":[{}]}}"#, all.join(",")),
+        )
+        .unwrap();
     };
     let told = format!("{STORES_THEN_SENDS}invariant c: waiting(M::A) <= 1;\n");
-    steps(&[("w", "line 3: start"), ("w", "line 3: store x = 1;"), ("s", "line 4: start"), ("s", "line 4: receive"), ("s", "line 4: receive")]);
+    steps(&[
+        ("w", "line 3: start"),
+        ("w", "line 3: store x = 1;"),
+        ("s", "line 4: start"),
+        ("s", "line 4: receive"),
+        ("s", "line 4: receive"),
+    ]);
     let run = project.run(&told, &["check", "--trace", "t.json"]);
-    assert!(run.code != 0 && run.text.contains("record it again"), "{}", run.text);
+    assert!(
+        run.code != 0 && run.text.contains("record it again"),
+        "{}",
+        run.text
+    );
     let locks = "use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\naux n: u8 = 0;\nproc p { lock v = m { } aux { n = 1; } lock v = m { } }\ninvariant c: n <= 1;\n";
-    steps(&[("p", "line 4: start"), ("p", "line 4: lock v = m { }"), ("p", "line 4: lock v = m { }")]);
+    steps(&[
+        ("p", "line 4: start"),
+        ("p", "line 4: lock v = m { }"),
+        ("p", "line 4: lock v = m { }"),
+    ]);
     let run = project.run(locks, &["check", "--trace", "t.json"]);
-    assert!(run.code != 0 && run.text.contains("record it again"), "{}", run.text);
+    assert!(
+        run.code != 0 && run.text.contains("record it again"),
+        "{}",
+        run.text
+    );
 }
 
 /// Each program releases `m` while `flag` is set and clears it right after, so another process can
@@ -609,15 +1210,31 @@ fn another_process_can_take_a_lock_as_soon_as_it_is_released() {
         let claimed = format!("{shared}{body}\nproc q {{ }}\ninvariant c: !flag;\n");
         for args in [&["check", "--json"][..], &["check", "--fine", "--json"]] {
             let run = project.run(&watched, args);
-            assert!(run.claim("panic").starts_with("broken") && run.text.contains("seen"), "{what}, {args:?}: {}", run.text);
+            assert!(
+                run.claim("panic").starts_with("broken") && run.text.contains("seen"),
+                "{what}, {args:?}: {}",
+                run.text
+            );
             let run = project.run(&claimed, args);
-            assert!(run.claim("c").starts_with("broken"), "{what}, {args:?}: {}", run.text);
+            assert!(
+                run.claim("c").starts_with("broken"),
+                "{what}, {args:?}: {}",
+                run.text
+            );
         }
         if live_z3() {
             let run = project.run(&claimed, &["prove", "--fresh"]);
-            assert!(run.code != 0 && !run.text.contains("invariant `c`: proved"), "{what}: {}", run.text);
+            assert!(
+                run.code != 0 && !run.text.contains("invariant `c`: proved"),
+                "{what}: {}",
+                run.text
+            );
             let run = project.run(&watched, &["check", "--prove", "--json"]);
-            assert!(run.claim("panic").starts_with("broken"), "{what}: {}", run.text);
+            assert!(
+                run.claim("panic").starts_with("broken"),
+                "{what}: {}",
+                run.text
+            );
         }
     }
 }
@@ -632,7 +1249,14 @@ fn a_release_ends_a_step_only_where_somebody_can_tell() {
         states(&run)
     };
     let plain = of("a = 1;", "*m <= 1");
-    assert_eq!(of("a = 0 + 1; let b: u8 = a;", "*m <= 1"), plain, "nobody reads `a` or `b`");
+    assert_eq!(
+        of("a = 0 + 1; let b: u8 = a;", "*m <= 1"),
+        plain,
+        "nobody reads `a` or `b`"
+    );
     assert!(of("a = 1;", "p[0].a <= 1") > plain, "a claim reads `a`");
-    assert!(of("a = 1; assert!(a == 1);", "*m <= 1") > plain, "the assertion can fail");
+    assert!(
+        of("a = 1; assert!(a == 1);", "*m <= 1") > plain,
+        "the assertion can fail"
+    );
 }

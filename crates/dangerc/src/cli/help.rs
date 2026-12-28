@@ -8,8 +8,14 @@ pub(crate) const LANGUAGE: &str = include_str!("language.dg");
 /// those who change Danger itself is left out.
 static AGENTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let page = include_str!("../../../../AGENTS.md").trim_end();
-    let kept: Vec<&str> = page.split("\n\n").filter(|p| !p.starts_with("**Changing Danger itself?**")).collect();
-    kept.join("\n\n").replace("](docs/", "](https://github.com/JackDanger/danger/blob/main/docs/")
+    let kept: Vec<&str> = page
+        .split("\n\n")
+        .filter(|p| !p.starts_with("**Changing Danger itself?**"))
+        .collect();
+    kept.join("\n\n").replace(
+        "](docs/",
+        "](https://github.com/JackDanger/danger/blob/main/docs/",
+    )
 });
 
 const OVERVIEW: &str = "Compile Rust, Go and Rattle programs and check concurrent Danger models.

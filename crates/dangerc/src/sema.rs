@@ -81,15 +81,31 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     }
     let mut infos = Vec::new();
     for proc in &program.procs {
-        let mut info = ProcInfo { hoisted: Vec::new(), aux_locals: BTreeSet::new(), real_locals: BTreeSet::new() };
+        let mut info = ProcInfo {
+            hoisted: Vec::new(),
+            aux_locals: BTreeSet::new(),
+            real_locals: BTreeSet::new(),
+        };
         let mut types = BTreeMap::new();
         if let Some((var, _, _)) = &proc.index {
-            info.hoisted.push(Hoisted { name: var.clone(), ty: "usize".into(), aux: false, line: proc.line });
+            info.hoisted.push(Hoisted {
+                name: var.clone(),
+                ty: "usize".into(),
+                aux: false,
+                line: proc.line,
+            });
             info.real_locals.insert(var.clone());
             types.insert(var.clone(), "usize".to_string());
         }
         collect_hoisted(&proc.body, &mut info, &symbols, &mut types, true)?;
-        let mut checker = Checker { program, symbols: &symbols, info: &info, proc, locks: Vec::new(), loops: 0 };
+        let mut checker = Checker {
+            program,
+            symbols: &symbols,
+            info: &info,
+            proc,
+            locks: Vec::new(),
+            loops: 0,
+        };
         checker.stmts(&proc.body)?;
         infos.push(info);
     }
@@ -142,7 +158,9 @@ fn symbols(program: &Program) -> Result<Symbols> {
         }
         match &s.kind {
             SharedKind::Atomic { prim } => {
-                symbols.atomics.insert(s.name.clone(), (prim.clone(), false));
+                symbols
+                    .atomics
+                    .insert(s.name.clone(), (prim.clone(), false));
             }
             SharedKind::AtomicArray { prim, .. } => {
                 symbols.atomics.insert(s.name.clone(), (prim.clone(), true));
@@ -151,7 +169,9 @@ fn symbols(program: &Program) -> Result<Symbols> {
                 if len.is_some() {
                     symbols.lock_arrays.insert(s.name.clone());
                 }
-                symbols.mutexes.insert(s.name.clone(), (render(inner), s.level));
+                symbols
+                    .mutexes
+                    .insert(s.name.clone(), (render(inner), s.level));
             }
         }
     }
@@ -174,7 +194,9 @@ fn symbols(program: &Program) -> Result<Symbols> {
             "const" | "static" => {
                 if let Some(eq) = body.iter().position(|t| t.is("=")) {
                     if body.get(start + 1).is_some_and(|t| t.is(":")) {
-                        symbols.consts.insert(name.clone(), render(&body[start + 2..eq]));
+                        symbols
+                            .consts
+                            .insert(name.clone(), render(&body[start + 2..eq]));
                     }
                 }
             }
@@ -183,7 +205,9 @@ fn symbols(program: &Program) -> Result<Symbols> {
                 let open = body.iter().position(|t| t.is("{") || t.is("where"));
                 if let (Some(arrow), Some(open)) = (arrow, open) {
                     if arrow < open {
-                        symbols.fn_returns.insert(name.clone(), render(&body[arrow + 1..open]));
+                        symbols
+                            .fn_returns
+                            .insert(name.clone(), render(&body[arrow + 1..open]));
                     }
                 }
             }
@@ -199,7 +223,9 @@ fn check_params(program: &Program, symbols: &Symbols) -> Result<()> {
     let variants: BTreeSet<&str> = program.variants.iter().map(|v| v.name.as_str()).collect();
     for item in &program.rust_items {
         if matches!(item.keyword.as_str(), "const" | "static") {
-            if let Some(t) = item.body.iter().find(|t| symbols.params.contains_key(&t.text) || variants.contains(t.text.as_str())) {
+            if let Some(t) = item.body.iter().find(|t| {
+                symbols.params.contains_key(&t.text) || variants.contains(t.text.as_str())
+            }) {
                 return Err(Error::at(
                     t.line,
                     format!("`{}` reads `{}`, which differs between builds: write a function instead of a `{}`", item.name.as_deref().unwrap_or("this item"), t.text, item.keyword),
@@ -207,7 +233,11 @@ fn check_params(program: &Program, symbols: &Symbols) -> Result<()> {
             }
         }
         let signature: &[Token] = if item.keyword == "fn" {
-            let open = item.body.iter().position(|t| t.is("{")).unwrap_or(item.body.len());
+            let open = item
+                .body
+                .iter()
+                .position(|t| t.is("{"))
+                .unwrap_or(item.body.len());
             &item.body[..open]
         } else if matches!(item.keyword.as_str(), "struct" | "enum" | "type" | "trait") {
             &item.body
@@ -215,7 +245,9 @@ fn check_params(program: &Program, symbols: &Symbols) -> Result<()> {
             &[]
         };
         for (i, t) in signature.iter().enumerate() {
-            let in_array_length = i >= 1 && signature[i - 1].is(";") && signature.get(i + 1).is_some_and(|n| n.is("]"));
+            let in_array_length = i >= 1
+                && signature[i - 1].is(";")
+                && signature.get(i + 1).is_some_and(|n| n.is("]"));
             if in_array_length && symbols.params.contains_key(&t.text) {
                 return Err(Error::at(
                     t.line,
@@ -225,8 +257,17 @@ fn check_params(program: &Program, symbols: &Symbols) -> Result<()> {
         }
     }
     for p in &program.params {
-        if p.value.iter().any(|t| symbols.params.contains_key(&t.text) && t.text != p.name) {
-            return Err(Error::at(p.line, format!("param `{}`'s value reads another param: give it a literal", p.name)));
+        if p.value
+            .iter()
+            .any(|t| symbols.params.contains_key(&t.text) && t.text != p.name)
+        {
+            return Err(Error::at(
+                p.line,
+                format!(
+                    "param `{}`'s value reads another param: give it a literal",
+                    p.name
+                ),
+            ));
         }
     }
     Ok(())
@@ -236,7 +277,10 @@ fn check_expectations(program: &Program) -> Result<()> {
     for e in &program.expectations {
         for v in &e.variants {
             if !program.variants.iter().any(|d| d.name == *v) {
-                return Err(Error::at(e.line, format!("`expect` names `{v}`, which is not a `variant`")));
+                return Err(Error::at(
+                    e.line,
+                    format!("`expect` names `{v}`, which is not a `variant`"),
+                ));
             }
         }
     }
@@ -245,14 +289,27 @@ fn check_expectations(program: &Program) -> Result<()> {
 
 /// Every predicate over the program's states.
 pub fn predicates(program: &Program) -> Vec<&Tokens> {
-    let mut all: Vec<&Tokens> = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas).map(|p| &p.expr).collect();
+    let mut all: Vec<&Tokens> = program
+        .invariants
+        .iter()
+        .chain(&program.transitions)
+        .chain(&program.lemmas)
+        .map(|p| &p.expr)
+        .collect();
     for p in &program.properties {
         match &p.formula {
             Temporal::LeadsTo { p, q } => all.extend([p, q]),
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => all.push(p),
+            Temporal::AlwaysEventually { p }
+            | Temporal::Eventually { p }
+            | Temporal::EventuallyAlways { p } => all.push(p),
         }
     }
-    all.extend(program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e)));
+    all.extend(
+        program
+            .refinements
+            .iter()
+            .flat_map(|r| r.fields.iter().map(|(_, e)| e)),
+    );
     all
 }
 
@@ -261,12 +318,22 @@ pub fn predicates(program: &Program) -> Vec<&Tokens> {
 fn check_process_methods(program: &Program) -> Result<()> {
     for tokens in predicates(program) {
         for (i, t) in tokens.iter().enumerate() {
-            let named = t.is_ident() && !(i > 0 && matches!(tokens[i - 1].text.as_str(), "." | "::"));
-            let Some(proc) = program.procs.iter().find(|p| named && t.is(&p.name)) else { continue };
+            let named =
+                t.is_ident() && !(i > 0 && matches!(tokens[i - 1].text.as_str(), "." | "::"));
+            let Some(proc) = program.procs.iter().find(|p| named && t.is(&p.name)) else {
+                continue;
+            };
             let member = tokens.get(i + 1).is_some_and(|n| n.is("["));
-            let end = if member { group_end(tokens, i + 1) } else { i + 1 };
-            let [dot, method, open, ..] = &tokens[end..] else { continue };
-            let known = matches!(method.text.as_str(), "started" | "done" | "panicked") || method.text.starts_with("at_");
+            let end = if member {
+                group_end(tokens, i + 1)
+            } else {
+                i + 1
+            };
+            let [dot, method, open, ..] = &tokens[end..] else {
+                continue;
+            };
+            let known = matches!(method.text.as_str(), "started" | "done" | "panicked")
+                || method.text.starts_with("at_");
             if dot.is(".") && open.is("(") && !known && (member || method.is("enabled")) {
                 return Err(Error::at(
                     method.line,
@@ -282,7 +349,10 @@ fn check_predicates(program: &Program) -> Result<()> {
     check_process_methods(program)?;
     let proc_names: BTreeSet<&str> = program.procs.iter().map(|p| p.name.as_str()).collect();
     for t in &program.transitions {
-        if let Some(bad) = free_identifiers(&t.expr).into_iter().find(|i| proc_names.contains(i.text.as_str())) {
+        if let Some(bad) = free_identifiers(&t.expr)
+            .into_iter()
+            .find(|i| proc_names.contains(i.text.as_str()))
+        {
             return Err(Error::at(
                 bad.line,
                 format!(
@@ -294,15 +364,24 @@ fn check_predicates(program: &Program) -> Result<()> {
     }
     for r in &program.refinements {
         let Some(spec) = program.specs.iter().find(|s| s.name == r.spec) else {
-            return Err(Error::at(r.line, format!("`refines {}`: no spec of that name", r.spec)));
+            return Err(Error::at(
+                r.line,
+                format!("`refines {}`: no spec of that name", r.spec),
+            ));
         };
         let mapped: Vec<&str> = r.fields.iter().map(|(f, _)| f.as_str()).collect();
         let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
         if let Some(missing) = vars.iter().find(|v| !mapped.contains(v)) {
-            return Err(Error::at(r.line, format!("`refines {}` must map `{missing}`", r.spec)));
+            return Err(Error::at(
+                r.line,
+                format!("`refines {}` must map `{missing}`", r.spec),
+            ));
         }
         if let Some(extra) = mapped.iter().find(|f| !vars.contains(f)) {
-            return Err(Error::at(r.line, format!("spec `{}` has no variable `{extra}`", r.spec)));
+            return Err(Error::at(
+                r.line,
+                format!("spec `{}` has no variable `{extra}`", r.spec),
+            ));
         }
     }
     Ok(())
@@ -311,13 +390,22 @@ fn check_predicates(program: &Program) -> Result<()> {
 fn check_fairness(program: &Program, symbols: &Symbols) -> Result<()> {
     for f in &program.fairness {
         let Some(proc) = program.procs.iter().find(|p| p.name == f.proc) else {
-            return Err(Error::at(f.line, format!("`fair`: no proc or machine named `{}`", f.proc)));
+            return Err(Error::at(
+                f.line,
+                format!("`fair`: no proc or machine named `{}`", f.proc),
+            ));
         };
         if proc.unfair {
-            return Err(Error::at(f.line, format!("`{}` is `unfair`, so it cannot also be fair", f.proc)));
+            return Err(Error::at(
+                f.line,
+                format!("`{}` is `unfair`, so it cannot also be fair", f.proc),
+            ));
         }
         if f.member.is_some() && !symbols.procs[&f.proc].indexed {
-            return Err(Error::at(f.line, format!("`{}` is a single process: name it without an index", f.proc)));
+            return Err(Error::at(
+                f.line,
+                format!("`{}` is a single process: name it without an index", f.proc),
+            ));
         }
     }
     Ok(())
@@ -326,18 +414,27 @@ fn check_fairness(program: &Program, symbols: &Symbols) -> Result<()> {
 /// A message type is linear unless it is `Copy` or has an `impl Drop`, as in Rattle. A type the
 /// file does not declare is taken to be droppable.
 pub fn is_droppable(program: &Program, ty: &str) -> bool {
-    let declared = program.rust_items.iter().find(|i| matches!(i.keyword.as_str(), "struct" | "enum") && i.name.as_deref() == Some(ty));
+    let declared = program
+        .rust_items
+        .iter()
+        .find(|i| matches!(i.keyword.as_str(), "struct" | "enum") && i.name.as_deref() == Some(ty));
     let Some(item) = declared else { return true };
-    let copy = item.attrs.windows(2).any(|w| w[0].is("derive")) && item.attrs.iter().any(|t| t.is("Copy"));
+    let copy =
+        item.attrs.windows(2).any(|w| w[0].is("derive")) && item.attrs.iter().any(|t| t.is("Copy"));
     let drop = program.rust_items.iter().any(|i| {
-        i.keyword == "impl" && i.body.windows(3).any(|w| w[0].is("Drop") && w[1].is("for") && w[2].text == ty)
+        i.keyword == "impl"
+            && i.body
+                .windows(3)
+                .any(|w| w[0].is("Drop") && w[1].is("for") && w[2].text == ty)
     });
     copy || drop
 }
 
 fn check_mailboxes(program: &Program, symbols: &Symbols) -> Result<()> {
     for proc in &program.procs {
-        let Some(mailbox) = &proc.mailbox else { continue };
+        let Some(mailbox) = &proc.mailbox else {
+            continue;
+        };
         let message = render(&mailbox.message);
         if mailbox.lossy && !is_droppable(program, &message) {
             return Err(Error::at(
@@ -345,7 +442,9 @@ fn check_mailboxes(program: &Program, symbols: &Symbols) -> Result<()> {
                 format!("`{}`'s mailbox is lossy, so the network drops `{message}` values, but `{message}` is linear: derive `Copy` or implement `Drop`", proc.name),
             ));
         }
-        let Some(reply) = &mailbox.reply else { continue };
+        let Some(reply) = &mailbox.reply else {
+            continue;
+        };
         let reply = render(reply);
         for sender in &program.procs {
             let mut sends_here = false;
@@ -354,7 +453,8 @@ fn check_mailboxes(program: &Program, symbols: &Symbols) -> Result<()> {
                     sends_here |= target.first().is_some_and(|t| t.text == proc.name);
                 }
             });
-            if sends_here && symbols.procs[&sender.name].message.as_deref() != Some(reply.as_str()) {
+            if sends_here && symbols.procs[&sender.name].message.as_deref() != Some(reply.as_str())
+            {
                 return Err(Error::at(
                     sender.line,
                     format!("`{}` sends to `{}`, whose senders must receive its replies, `{reply}`: declare `mailbox<{reply}>`", sender.name, proc.name),
@@ -367,7 +467,10 @@ fn check_mailboxes(program: &Program, symbols: &Symbols) -> Result<()> {
 
 /// The type of an operation's result, from the type of its place.
 pub fn op_type(op: &Op, symbols: &Symbols, types: &BTreeMap<String, String>) -> Option<String> {
-    let prim = op.place().and_then(|p| symbols.atomics.get(&p.name)).map(|(prim, _)| prim.clone());
+    let prim = op
+        .place()
+        .and_then(|p| symbols.atomics.get(&p.name))
+        .map(|(prim, _)| prim.clone());
     match op {
         Op::Load { .. } | Op::Swap { .. } | Op::Fetch { .. } => prim,
         Op::Cas { .. } => prim.map(|p| format!("Result<{p}, {p}>")),
@@ -376,20 +479,31 @@ pub fn op_type(op: &Op, symbols: &Symbols, types: &BTreeMap<String, String>) -> 
     }
 }
 
-const PRIMS: &[&str] = &["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool"];
+const PRIMS: &[&str] = &[
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool",
+];
 
 /// The type of an expression, when its first operand or its shape says it: a typed local, a param,
 /// a `const`, a function's declared return type, a suffixed literal, a trailing `as T`, a
 /// comparison, or one end of a range. `rustc` checks every guess, so a wrong one fails to compile
 /// rather than changing the program.
-pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, String>) -> Option<String> {
+pub fn infer(
+    tokens: &[Token],
+    symbols: &Symbols,
+    types: &BTreeMap<String, String>,
+) -> Option<String> {
     let range = split_top(tokens, "..");
     if range.len() == 2 {
-        return infer(&range[0], symbols, types).filter(|t| t != "i32").or_else(|| infer(&range[1], symbols, types));
+        return infer(&range[0], symbols, types)
+            .filter(|t| t != "i32")
+            .or_else(|| infer(&range[1], symbols, types));
     }
     let first = tokens.first()?;
     if first.is("(") && matching_close(tokens, 0) == Some(tokens.len() - 1) {
-        let parts: Vec<Tokens> = split_top(&tokens[1..tokens.len() - 1], ",").into_iter().filter(|p| !p.is_empty()).collect();
+        let parts: Vec<Tokens> = split_top(&tokens[1..tokens.len() - 1], ",")
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect();
         if let [one] = &parts[..] {
             return infer(one, symbols, types);
         }
@@ -401,7 +515,10 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
             return Some("bool".into());
         }
         if first.kind == Kind::Literal {
-            return PRIMS.iter().find(|p| first.text.ends_with(*p) && first.text.len() > p.len()).map(|p| p.to_string());
+            return PRIMS
+                .iter()
+                .find(|p| first.text.ends_with(*p) && first.text.len() > p.len())
+                .map(|p| p.to_string());
         }
     }
     let top_level: Vec<&Token> = {
@@ -419,8 +536,10 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
         out
     };
     let comparison = top_level.iter().enumerate().any(|(i, t)| {
-        matches!(t.text.as_str(), "==" | "!=" | "<=" | ">=" | "&&" | "||" | "<" | ">")
-            && t.kind == Kind::Punct
+        matches!(
+            t.text.as_str(),
+            "==" | "!=" | "<=" | ">=" | "&&" | "||" | "<" | ">"
+        ) && t.kind == Kind::Punct
             && !(i > 0 && top_level[i - 1].is("::"))
             && !top_level.get(i + 1).is_some_and(|n| n.is("::"))
     });
@@ -433,18 +552,32 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
             return Some(last.clone());
         }
     }
-    let arithmetic = |t: Option<&Token>| t.is_none_or(|t| matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^"));
+    let arithmetic = |t: Option<&Token>| {
+        t.is_none_or(|t| {
+            matches!(
+                t.text.as_str(),
+                "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^"
+            )
+        })
+    };
     let asks = top_level.len() >= 3
         && top_level[top_level.len() - 2].is(".")
-        && matches!(top_level[top_level.len() - 1].text.as_str(), "is_ok" | "is_err" | "is_some" | "is_none" | "is_empty")
-        && top_level.iter().all(|t| t.is_ident() || t.is(".") || t.is("::"));
+        && matches!(
+            top_level[top_level.len() - 1].text.as_str(),
+            "is_ok" | "is_err" | "is_some" | "is_none" | "is_empty"
+        )
+        && top_level
+            .iter()
+            .all(|t| t.is_ident() || t.is(".") || t.is("::"));
     if asks {
         return Some("bool".into());
     }
     if let Some(ty) = types.get(&first.text) {
         let unwrapped = match render(&tokens[1..]).as_str() {
             ". ok ( ) . unwrap ( )" => type_arguments(ty, "Result").map(|a| a[0].clone()),
-            ". unwrap ( )" => type_arguments(ty, "Option").or_else(|| type_arguments(ty, "Result")).map(|a| a[0].clone()),
+            ". unwrap ( )" => type_arguments(ty, "Option")
+                .or_else(|| type_arguments(ty, "Result"))
+                .map(|a| a[0].clone()),
             _ => None,
         };
         if unwrapped.is_some() {
@@ -452,7 +585,11 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
         }
     }
     if first.is_ident() {
-        let known = types.get(&first.text).or(symbols.params.get(&first.text)).or(symbols.consts.get(&first.text)).or(symbols.auxes.get(&first.text));
+        let known = types
+            .get(&first.text)
+            .or(symbols.params.get(&first.text))
+            .or(symbols.consts.get(&first.text))
+            .or(symbols.auxes.get(&first.text));
         if let Some(ty) = known {
             if arithmetic(tokens.get(1)) {
                 return Some(ty.clone());
@@ -485,7 +622,12 @@ fn matching_close(tokens: &[Token], open: usize) -> Option<usize> {
 
 /// The arguments of the generic type `ty` when it is a `name<..>`.
 fn type_arguments(ty: &str, name: &str) -> Option<Vec<String>> {
-    let inner = ty.replace(' ', "").strip_prefix(name)?.strip_prefix('<')?.strip_suffix('>')?.to_string();
+    let inner = ty
+        .replace(' ', "")
+        .strip_prefix(name)?
+        .strip_prefix('<')?
+        .strip_suffix('>')?
+        .to_string();
     let mut parts = vec![String::new()];
     let mut depth = 0;
     for c in inner.chars() {
@@ -509,7 +651,8 @@ fn type_pattern(pattern: &[Token], ty: &str, types: &mut BTreeMap<String, String
     for name in binders(pattern) {
         types.remove(&name);
     }
-    let plain = |t: &Token| t.is_ident() && !t.is("_") && t.text.starts_with(|c: char| c.is_lowercase());
+    let plain =
+        |t: &Token| t.is_ident() && !t.is("_") && t.text.starts_with(|c: char| c.is_lowercase());
     match pattern {
         [name] if plain(name) => drop(types.insert(name.text.clone(), ty.to_string())),
         [head, open, name, _] if open.is("(") && plain(name) => {
@@ -531,23 +674,35 @@ fn type_pattern(pattern: &[Token], ty: &str, types: &mut BTreeMap<String, String
 /// after the one that binds it.
 fn check_destructured(stmts: &[Stmt]) -> Result<()> {
     for (i, s) in stmts.iter().enumerate() {
-        let StmtKind::Rust(tokens) = &s.kind else { continue };
-        let Some(pattern) = let_pattern(tokens) else { continue };
+        let StmtKind::Rust(tokens) = &s.kind else {
+            continue;
+        };
+        let Some(pattern) = let_pattern(tokens) else {
+            continue;
+        };
         let names = binders(pattern);
         let mut interleaved = false;
         for later in &stmts[i + 1..] {
             let mut read: Tokens = Vec::new();
-            let same_step = matches!(later.kind, StmtKind::If { .. } | StmtKind::Match { .. } | StmtKind::For { .. });
+            let same_step = matches!(
+                later.kind,
+                StmtKind::If { .. } | StmtKind::Match { .. } | StmtKind::For { .. }
+            );
             if interleaved || (later.needs_lowering() && !same_step) {
                 read.extend(later.tokens().into_iter().flatten().cloned());
             }
             interleaved |= later.needs_lowering();
             if interleaved {
                 for child in later.children() {
-                    walk(child, &mut |inner| read.extend(inner.tokens().into_iter().flatten().cloned()));
+                    walk(child, &mut |inner| {
+                        read.extend(inner.tokens().into_iter().flatten().cloned())
+                    });
                 }
             }
-            if let Some(t) = free_identifiers(&read).into_iter().find(|t| names.contains(&t.text)) {
+            if let Some(t) = free_identifiers(&read)
+                .into_iter()
+                .find(|t| names.contains(&t.text))
+            {
                 return Err(Error::at(
                     s.line,
                     format!("`{0}` is bound by a pattern and read at line {1}, after an interleaving point: bind it with its own `let {0}: T = ..;`", t.text, t.line),
@@ -571,13 +726,28 @@ fn collect_hoisted(
     for s in stmts {
         if let (true, Some((leaves, t))) = (lowered_level, s.leaves()) {
             let instead = match leaves {
-                Leaves::Process if t.is("?") => "a process returns nothing, so `match` on the value".to_string(),
-                _ => format!("write `{0}` as its own statement, `{0};`, in an arm of an `if` or a `match`", t.text),
+                Leaves::Process if t.is("?") => {
+                    "a process returns nothing, so `match` on the value".to_string()
+                }
+                _ => format!(
+                    "write `{0}` as its own statement, `{0};`, in an arm of an `if` or a `match`",
+                    t.text
+                ),
             };
-            return Err(Error::at(t.line, format!("`{}` inside an expression would leave the statement around it: {instead}", t.text)));
+            return Err(Error::at(
+                t.line,
+                format!(
+                    "`{}` inside an expression would leave the statement around it: {instead}",
+                    t.text
+                ),
+            ));
         }
         match &s.kind {
-            StmtKind::Match { id, scrutinee, arms } if lowered_level && s.needs_lowering() => {
+            StmtKind::Match {
+                id,
+                scrutinee,
+                arms,
+            } if lowered_level && s.needs_lowering() => {
                 let Some(ty) = infer(scrutinee, symbols, types) else {
                     return Err(Error::at(
                         s.line,
@@ -597,14 +767,28 @@ fn collect_hoisted(
                     info.real_locals.extend(binders(&pattern));
                 }
                 hoist(info, &format!("__dg_match_{id}"), ty, false, s.line)?;
-                hoist(info, &format!("__dg_arm_{id}"), "usize".into(), false, s.line)?;
+                hoist(
+                    info,
+                    &format!("__dg_arm_{id}"),
+                    "usize".into(),
+                    false,
+                    s.line,
+                )?;
             }
-            StmtKind::Let { name, ty, aux, rhs, .. } => {
+            StmtKind::Let {
+                name, ty, aux, rhs, ..
+            } => {
                 if RESERVED.contains(&name.as_str()) {
                     return Err(Error::at(s.line, format!("`{name}` is a reserved name")));
                 }
-                if symbols.atomics.contains_key(name) || symbols.mutexes.contains_key(name) || symbols.auxes.contains_key(name) {
-                    return Err(Error::at(s.line, format!("local `{name}` shadows a shared or aux variable")));
+                if symbols.atomics.contains_key(name)
+                    || symbols.mutexes.contains_key(name)
+                    || symbols.auxes.contains_key(name)
+                {
+                    return Err(Error::at(
+                        s.line,
+                        format!("local `{name}` shadows a shared or aux variable"),
+                    ));
                 }
                 if *aux {
                     info.aux_locals.insert(name.clone());
@@ -621,7 +805,11 @@ fn collect_hoisted(
                 }
                 if lowered_level || *aux {
                     let Some(ty) = ty else {
-                        let what = if name.starts_with("__dg_") { format!("`{}`", s.source) } else { format!("`let {name}`") };
+                        let what = if name.starts_with("__dg_") {
+                            format!("`{}`", s.source)
+                        } else {
+                            format!("`let {name}`")
+                        };
                         return Err(Error::at(
                             s.line,
                             format!("{what} needs a type: it lives across an interleaving point, so it is part of the model state, and the prototype cannot infer it"),
@@ -656,11 +844,27 @@ fn collect_hoisted(
             _ => {}
         }
         let lower_children = lowered_level
-            && if matches!(s.kind, StmtKind::Receive { .. }) { s.receive_needs_arm_lowering() } else { s.needs_lowering() };
+            && if matches!(s.kind, StmtKind::Receive { .. }) {
+                s.receive_needs_arm_lowering()
+            } else {
+                s.needs_lowering()
+            };
         if let StmtKind::Receive { id, .. } = &s.kind {
             if lowered_level && s.receive_needs_arm_lowering() {
-                hoist(info, &format!("__dg_received_{id}"), "Option<(usize, __Message)>".into(), false, s.line)?;
-                hoist(info, &format!("__dg_arm_{id}"), "usize".into(), false, s.line)?;
+                hoist(
+                    info,
+                    &format!("__dg_received_{id}"),
+                    "Option<(usize, __Message)>".into(),
+                    false,
+                    s.line,
+                )?;
+                hoist(
+                    info,
+                    &format!("__dg_arm_{id}"),
+                    "usize".into(),
+                    false,
+                    s.line,
+                )?;
             }
         }
         for child in s.children() {
@@ -673,11 +877,19 @@ fn collect_hoisted(
 fn hoist(info: &mut ProcInfo, name: &str, ty: String, aux: bool, line: u32) -> Result<()> {
     if let Some(existing) = info.hoisted.iter().find(|h| h.name == name) {
         if existing.ty != ty || existing.aux != aux {
-            return Err(Error::at(line, format!("`{name}` is declared again with a different type")));
+            return Err(Error::at(
+                line,
+                format!("`{name}` is declared again with a different type"),
+            ));
         }
         return Ok(());
     }
-    info.hoisted.push(Hoisted { name: name.to_string(), ty, aux, line });
+    info.hoisted.push(Hoisted {
+        name: name.to_string(),
+        ty,
+        aux,
+        line,
+    });
     Ok(())
 }
 
@@ -697,7 +909,9 @@ struct Checker<'a> {
     loops: usize,
 }
 
-const ASSIGNMENT_OPS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="];
+const ASSIGNMENT_OPS: &[&str] = &[
+    "=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>=",
+];
 
 pub fn free_identifiers(tokens: &[Token]) -> Vec<&Token> {
     let mut out = Vec::new();
@@ -707,7 +921,9 @@ pub fn free_identifiers(tokens: &[Token]) -> Vec<&Token> {
         }
         let before = i.checked_sub(1).map(|j| tokens[j].text.as_str());
         let after = tokens.get(i + 1).map(|t| t.text.as_str());
-        if matches!(before, Some(".") | Some("::")) || matches!(after, Some("::") | Some("!") | Some(":")) {
+        if matches!(before, Some(".") | Some("::"))
+            || matches!(after, Some("::") | Some("!") | Some(":"))
+        {
             continue;
         }
         out.push(t);
@@ -717,10 +933,18 @@ pub fn free_identifiers(tokens: &[Token]) -> Vec<&Token> {
 
 /// The variants of the enum `ty`, when the file declares it.
 fn enum_variants(program: &Program, ty: &str) -> Option<Vec<String>> {
-    let item = program.rust_items.iter().find(|i| i.keyword == "enum" && i.name.as_deref() == Some(ty))?;
+    let item = program
+        .rust_items
+        .iter()
+        .find(|i| i.keyword == "enum" && i.name.as_deref() == Some(ty))?;
     let open = item.body.iter().position(|t| t.is("{"))?;
     let inner = &item.body[open + 1..item.body.len() - 1];
-    Some(split_top(inner, ",").iter().filter_map(|v| v.iter().find(|t| t.is_ident()).map(|t| t.text.clone())).collect())
+    Some(
+        split_top(inner, ",")
+            .iter()
+            .filter_map(|v| v.iter().find(|t| t.is_ident()).map(|t| t.text.clone()))
+            .collect(),
+    )
 }
 
 /// Whether an arm, taking any message, matches every message of the variants it names: what each
@@ -732,9 +956,18 @@ fn arm_covers(pattern: &[Token]) -> Vec<Option<String>> {
             if alt.len() == 1 && (alt[0].is("_") || alt[0].is_ident()) {
                 return Some(None);
             }
-            let variant = alt.iter().position(|t| t.is("::")).and_then(|i| alt.get(i + 1))?;
+            let variant = alt
+                .iter()
+                .position(|t| t.is("::"))
+                .and_then(|i| alt.get(i + 1))?;
             let rest = &alt[alt.iter().position(|t| t.is("::"))? + 2..];
-            let irrefutable = rest.iter().all(|t| t.is_ident() || matches!(t.text.as_str(), "_" | ".." | "," | ":" | "{" | "}" | "(" | ")"));
+            let irrefutable = rest.iter().all(|t| {
+                t.is_ident()
+                    || matches!(
+                        t.text.as_str(),
+                        "_" | ".." | "," | ":" | "{" | "}" | "(" | ")"
+                    )
+            });
             irrefutable.then(|| Some(variant.text.clone()))
         })
         .collect()
@@ -748,7 +981,10 @@ impl Checker<'_> {
     fn real(&self, tokens: &[Token]) -> Result<()> {
         for (i, t) in tokens.iter().enumerate() {
             if t.is("announce") && tokens.get(i + 1).is_some_and(|n| n.is("(")) {
-                return Err(Error::at(t.line, "`announce(..)` is callable only in `aux` code"));
+                return Err(Error::at(
+                    t.line,
+                    "`announce(..)` is callable only in `aux` code",
+                ));
             }
         }
         for t in free_identifiers(tokens) {
@@ -774,19 +1010,45 @@ impl Checker<'_> {
 
     fn aux(&self, tokens: &[Token]) -> Result<()> {
         if let Some((_, t)) = leaves(tokens) {
-            return Err(Error::at(t.line, format!("aux code may not `{}` out of its block: erasing it would change the program", t.text)));
+            return Err(Error::at(
+                t.line,
+                format!(
+                    "aux code may not `{}` out of its block: erasing it would change the program",
+                    t.text
+                ),
+            ));
         }
         for (i, t) in tokens.iter().enumerate() {
-            let assigned = tokens.get(i + 1).is_some_and(|n| ASSIGNMENT_OPS.contains(&n.text.as_str()));
+            let assigned = tokens
+                .get(i + 1)
+                .is_some_and(|n| ASSIGNMENT_OPS.contains(&n.text.as_str()));
             let free = i == 0 || !matches!(tokens[i - 1].text.as_str(), "." | "::" | "let" | "mut");
-            if assigned && free && t.is_ident() && self.info.real_locals.contains(&t.text) && !self.info.aux_locals.contains(&t.text) {
-                return Err(Error::at(t.line, format!("aux code assigns real variable `{}`", t.text)));
+            if assigned
+                && free
+                && t.is_ident()
+                && self.info.real_locals.contains(&t.text)
+                && !self.info.aux_locals.contains(&t.text)
+            {
+                return Err(Error::at(
+                    t.line,
+                    format!("aux code assigns real variable `{}`", t.text),
+                ));
             }
-            if assigned && free && (self.symbols.atomics.contains_key(&t.text) || self.symbols.mutexes.contains_key(&t.text)) {
-                return Err(Error::at(t.line, format!("aux code assigns shared variable `{}`", t.text)));
+            if assigned
+                && free
+                && (self.symbols.atomics.contains_key(&t.text)
+                    || self.symbols.mutexes.contains_key(&t.text))
+            {
+                return Err(Error::at(
+                    t.line,
+                    format!("aux code assigns shared variable `{}`", t.text),
+                ));
             }
             if assigned && free && self.held(&t.text).is_some() {
-                return Err(Error::at(t.line, format!("aux code assigns through the guard `{}`", t.text)));
+                return Err(Error::at(
+                    t.line,
+                    format!("aux code assigns through the guard `{}`", t.text),
+                ));
             }
         }
         Ok(())
@@ -794,13 +1056,19 @@ impl Checker<'_> {
 
     fn place(&self, place: &Place, line: u32) -> Result<()> {
         let Some((_, is_array)) = self.symbols.atomics.get(&place.name) else {
-            return Err(Error::at(line, format!("`{}` is not a shared atomic", place.name)));
+            return Err(Error::at(
+                line,
+                format!("`{}` is not a shared atomic", place.name),
+            ));
         };
         match (&place.index, is_array) {
             (Some(index), true) => self.real(index),
             (None, false) => Ok(()),
             (Some(_), false) => Err(Error::at(line, format!("`{}` is not an array", place.name))),
-            (None, true) => Err(Error::at(line, format!("`{}` is an array: index it", place.name))),
+            (None, true) => Err(Error::at(
+                line,
+                format!("`{}` is an array: index it", place.name),
+            )),
         }
     }
 
@@ -830,7 +1098,9 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
-            Op::Store { value, .. } | Op::Swap { value, .. } | Op::Fetch { value, .. } => self.real(value),
+            Op::Store { value, .. } | Op::Swap { value, .. } | Op::Fetch { value, .. } => {
+                self.real(value)
+            }
             Op::Cas { old, new, .. } => {
                 self.real(old)?;
                 self.real(new)
@@ -850,7 +1120,13 @@ impl Checker<'_> {
     fn message_type(&self, line: u32, what: &str) -> Result<String> {
         match &self.proc.mailbox {
             Some(mailbox) => Ok(render(&mailbox.message)),
-            None => Err(Error::at(line, format!("{what} needs a mailbox: declare `{} mailbox<M>`", self.proc.name))),
+            None => Err(Error::at(
+                line,
+                format!(
+                    "{what} needs a mailbox: declare `{} mailbox<M>`",
+                    self.proc.name
+                ),
+            )),
         }
     }
 
@@ -860,7 +1136,13 @@ impl Checker<'_> {
         let linear = !is_droppable(self.program, &message);
         for arm in arms {
             if arm.from.is_some() && self.proc.mailbox.as_ref().is_some_and(|m| m.unordered) {
-                return Err(Error::at(arm.line, format!("`from` needs the sender, which `{}`'s unordered mailbox does not keep", self.proc.name)));
+                return Err(Error::at(
+                    arm.line,
+                    format!(
+                        "`from` needs the sender, which `{}`'s unordered mailbox does not keep",
+                        self.proc.name
+                    ),
+                ));
             }
             if linear && arm.pattern.iter().any(|t| t.is("..") || t.is("_")) {
                 return Err(Error::at(
@@ -890,18 +1172,34 @@ impl Checker<'_> {
 
     /// `#[total]`: every receive handles every variant of its message type with an arm that has no
     /// guard, or has an unguarded catch-all.
-    fn exhaustive(&self, arms: &[ReceiveArm], timeout: &Option<Timeout>, message: &str, line: u32) -> Result<()> {
-        let covered: Vec<Option<String>> = arms.iter().filter(|a| a.guard.is_none()).flat_map(|a| arm_covers(&a.pattern)).collect();
+    fn exhaustive(
+        &self,
+        arms: &[ReceiveArm],
+        timeout: &Option<Timeout>,
+        message: &str,
+        line: u32,
+    ) -> Result<()> {
+        let covered: Vec<Option<String>> = arms
+            .iter()
+            .filter(|a| a.guard.is_none())
+            .flat_map(|a| arm_covers(&a.pattern))
+            .collect();
         if covered.contains(&None) || timeout.is_some() {
             return Ok(());
         }
         let Some(variants) = enum_variants(self.program, message) else {
             return Err(Error::at(line, format!("`#[total]` `{}`: this receive needs a catch-all arm, since `{message}` is not an enum in this file", self.proc.name)));
         };
-        if let Some(missing) = variants.iter().find(|v| !covered.contains(&Some((*v).clone()))) {
+        if let Some(missing) = variants
+            .iter()
+            .find(|v| !covered.contains(&Some((*v).clone())))
+        {
             return Err(Error::at(
                 line,
-                format!("`#[total]` `{}`: this receive has no unguarded arm for `{message}::{missing}`", self.proc.name),
+                format!(
+                    "`#[total]` `{}`: this receive has no unguarded arm for `{message}::{missing}`",
+                    self.proc.name
+                ),
             ));
         }
         Ok(())
@@ -912,42 +1210,83 @@ impl Checker<'_> {
         let mut unleveled = None;
         walk(body, &mut |s| {
             if let StmtKind::Lock { lock, .. } = &s.kind {
-                if self.symbols.mutexes.get(lock).is_some_and(|(_, level)| level.is_none()) {
+                if self
+                    .symbols
+                    .mutexes
+                    .get(lock)
+                    .is_some_and(|(_, level)| level.is_none())
+                {
                     unleveled.get_or_insert((lock.clone(), s.line));
                 }
             }
         });
         match unleveled {
-            Some((lock, at)) => Err(Error::at(at, format!("`#[total]` code (from line {line}) takes `{lock}`, which has no level"))),
+            Some((lock, at)) => Err(Error::at(
+                at,
+                format!("`#[total]` code (from line {line}) takes `{lock}`, which has no level"),
+            )),
             None => Ok(()),
         }
     }
 
     fn stmt(&mut self, s: &Stmt) -> Result<()> {
         match &s.kind {
-            StmtKind::Let { aux: true, rhs: Rhs::Expr(e), .. } => self.aux(e),
-            StmtKind::Let { rhs: Rhs::Expr(e), .. } => self.real(e),
-            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::OpStmt(op) => self.op(op, s.line),
+            StmtKind::Let {
+                aux: true,
+                rhs: Rhs::Expr(e),
+                ..
+            } => self.aux(e),
+            StmtKind::Let {
+                rhs: Rhs::Expr(e), ..
+            } => self.real(e),
+            StmtKind::Let {
+                rhs: Rhs::Op(op), ..
+            }
+            | StmtKind::OpStmt(op) => self.op(op, s.line),
             StmtKind::Assign { name, op } => {
                 if self.info.aux_locals.contains(name) {
-                    return Err(Error::at(s.line, format!("aux `{name}` cannot receive a real atomic result")));
+                    return Err(Error::at(
+                        s.line,
+                        format!("aux `{name}` cannot receive a real atomic result"),
+                    ));
                 }
                 self.op(op, s.line)
             }
-            StmtKind::Lock { guard, lock, index, until, body } => {
+            StmtKind::Lock {
+                guard,
+                lock,
+                index,
+                until,
+                body,
+            } => {
                 let Some((_, level)) = self.symbols.mutexes.get(lock) else {
                     return Err(Error::at(s.line, format!("`{lock}` is not a shared Mutex")));
                 };
                 match (index, self.symbols.lock_arrays.contains(lock)) {
-                    (Some(_), false) => return Err(Error::at(s.line, format!("`{lock}` is not an array"))),
-                    (None, true) => return Err(Error::at(s.line, format!("`{lock}` is an array of locks: index it"))),
+                    (Some(_), false) => {
+                        return Err(Error::at(s.line, format!("`{lock}` is not an array")))
+                    }
+                    (None, true) => {
+                        return Err(Error::at(
+                            s.line,
+                            format!("`{lock}` is an array of locks: index it"),
+                        ))
+                    }
                     (Some(index), true) => self.real(index)?,
                     (None, false) => {}
                 }
                 if index.is_none() && self.locks.iter().any(|h| h.lock == *lock) {
-                    return Err(Error::at(s.line, format!("`{lock}` is already locked here: it would deadlock")));
+                    return Err(Error::at(
+                        s.line,
+                        format!("`{lock}` is already locked here: it would deadlock"),
+                    ));
                 }
-                if let Some(outer) = self.locks.iter().filter_map(|h| h.level.map(|l| (l, &h.lock))).min() {
+                if let Some(outer) = self
+                    .locks
+                    .iter()
+                    .filter_map(|h| h.level.map(|l| (l, &h.lock)))
+                    .min()
+                {
                     match level {
                         None => {
                             return Err(Error::at(s.line, format!("`{lock}` has no level, and is taken while holding `{}`, which has one", outer.1)))
@@ -966,18 +1305,36 @@ impl Checker<'_> {
                     self.real(cond)?;
                 }
                 if self.proc.total && level.is_none() {
-                    return Err(Error::at(s.line, format!("`#[total]` `{}` takes `{lock}`, which has no level", self.proc.name)));
+                    return Err(Error::at(
+                        s.line,
+                        format!(
+                            "`#[total]` `{}` takes `{lock}`, which has no level",
+                            self.proc.name
+                        ),
+                    ));
                 }
-                self.locks.push(Held { guard: guard.clone(), lock: lock.clone(), level: *level });
+                self.locks.push(Held {
+                    guard: guard.clone(),
+                    lock: lock.clone(),
+                    level: *level,
+                });
                 let result = self.stmts(body);
                 self.locks.pop();
                 result
             }
-            StmtKind::Send { target, message, .. } => {
+            StmtKind::Send {
+                target, message, ..
+            } => {
                 if let Some(first) = target.first() {
                     if let Some(sym) = self.symbols.procs.get(&first.text) {
                         if sym.message.is_none() {
-                            return Err(Error::at(s.line, format!("`{}` has no mailbox, so nothing can be sent to it", first.text)));
+                            return Err(Error::at(
+                                s.line,
+                                format!(
+                                    "`{}` has no mailbox, so nothing can be sent to it",
+                                    first.text
+                                ),
+                            ));
                         }
                     }
                 }
@@ -991,17 +1348,33 @@ impl Checker<'_> {
             StmtKind::Label(_) | StmtKind::Pause => Ok(()),
             StmtKind::Start { proc, member } => {
                 let Some(sym) = self.symbols.procs.get(proc) else {
-                    return Err(Error::at(s.line, format!("`start {proc}`: no proc or machine of that name")));
+                    return Err(Error::at(
+                        s.line,
+                        format!("`start {proc}`: no proc or machine of that name"),
+                    ));
                 };
                 if !sym.dormant {
-                    return Err(Error::at(s.line, format!("`start {proc}`: only a `dormant` process is started")));
+                    return Err(Error::at(
+                        s.line,
+                        format!("`start {proc}`: only a `dormant` process is started"),
+                    ));
                 }
                 if member.is_some() != sym.indexed {
-                    return Err(Error::at(s.line, format!("`start {proc}` names {} member", if sym.indexed { "one" } else { "no" })));
+                    return Err(Error::at(
+                        s.line,
+                        format!(
+                            "`start {proc}` names {} member",
+                            if sym.indexed { "one" } else { "no" }
+                        ),
+                    ));
                 }
                 member.as_ref().map_or(Ok(()), |m| self.real(m))
             }
-            StmtKind::If { cond, then, otherwise } => {
+            StmtKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
                 if s.needs_lowering() && cond.first().is_some_and(|t| t.is("let")) {
                     return Err(Error::at(s.line, "`if let` may not contain an interleaving point here (prototype limit): use `match`"));
                 }
@@ -1021,7 +1394,9 @@ impl Checker<'_> {
                 self.real(iter)?;
                 self.looped(body)
             }
-            StmtKind::Match { scrutinee, arms, .. } => {
+            StmtKind::Match {
+                scrutinee, arms, ..
+            } => {
                 self.real(scrutinee)?;
                 for (head, body) in arms {
                     if let (_, Some(guard)) = arm_parts(head) {

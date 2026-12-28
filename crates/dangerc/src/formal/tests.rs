@@ -24,10 +24,9 @@ fn detects_relaxed_mp_hazard_on_arm64() {
     "#;
     let prog = parse_dg(src);
     let report = analyze_program("mp", Path::new("mp.dg"), &prog, MemoryModel::Arm64, true);
-    assert!(report
-        .findings
-        .iter()
-        .any(|f| f.analysis == "weak-mem" && f.severity == Severity::Error && f.message.contains("exec-graph MP violation")));
+    assert!(report.findings.iter().any(|f| f.analysis == "weak-mem"
+        && f.severity == Severity::Error
+        && f.message.contains("exec-graph MP violation")));
 }
 
 #[test]
@@ -45,8 +44,17 @@ fn never_synthesizes_orderings_from_flattened_loops_or_indexed_workers() {
         }
     "#;
     let prog = parse_dg(src);
-    let report = analyze_program("spin", Path::new("spin.dg"), &prog, MemoryModel::Arm64, true);
-    assert!(report.findings.iter().any(|f| f.analysis == "weak-mem" && f.severity == Severity::Info));
+    let report = analyze_program(
+        "spin",
+        Path::new("spin.dg"),
+        &prog,
+        MemoryModel::Arm64,
+        true,
+    );
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "weak-mem" && f.severity == Severity::Info));
     assert!(report.orderings.is_empty());
 }
 
@@ -66,74 +74,134 @@ fn checks_durability_and_recovery_coverage() {
     "#;
     let prog = parse_dg(src);
     let report = analyze_program("hdr", Path::new("hdr.dg"), &prog, MemoryModel::Rc11, false);
-    assert!(report
-        .findings
-        .iter()
-        .any(|f| f.analysis == "durability" && f.severity == Severity::Error && f.message.contains("crash-safety violation")));
+    assert!(report.findings.iter().any(|f| f.analysis == "durability"
+        && f.severity == Severity::Error
+        && f.message.contains("crash-safety violation")));
 }
 
 #[test]
 fn checks_stratified_invariants_and_rely_guarantee_composition() {
-    let a = parse_dg(r#"
+    let a = parse_dg(
+        r#"
         shared x: u64 = 0;
         guarantees pinned_txn: true;
         local invariant local_ok: true;
-    "#);
-    let b = parse_dg(r#"
+    "#,
+    );
+    let b = parse_dg(
+        r#"
         shared y: u64 = 0;
         requires pinned_txn: true;
         requires missing_obl: true;
         assumed invariant assumed_ok: true;
-    "#);
+    "#,
+    );
     let rep_a = analyze_program("a", Path::new("a.dg"), &a, MemoryModel::Rc11, false);
     let rep_b = analyze_program("b", Path::new("b.dg"), &b, MemoryModel::Rc11, false);
-    assert!(rep_a.findings.iter().any(|f| f.analysis == "stratify" && f.message.contains("1 local")));
-    assert!(rep_b.findings.iter().any(|f| f.analysis == "stratify" && f.message.contains("1 assumed")));
+    assert!(rep_a
+        .findings
+        .iter()
+        .any(|f| f.analysis == "stratify" && f.message.contains("1 local")));
+    assert!(rep_b
+        .findings
+        .iter()
+        .any(|f| f.analysis == "stratify" && f.message.contains("1 assumed")));
     let comp = contracts::analyze_composition(&[("a".into(), a), ("b".into(), b)]);
-    assert!(comp.iter().any(|f| f.severity == Severity::Info && f.message.contains("1 cross-module")));
-    assert!(comp.iter().any(|f| f.severity == Severity::Warning && f.message.contains("missing_obl")));
+    assert!(comp
+        .iter()
+        .any(|f| f.severity == Severity::Info && f.message.contains("1 cross-module")));
+    assert!(comp
+        .iter()
+        .any(|f| f.severity == Severity::Warning && f.message.contains("missing_obl")));
 }
 
 #[test]
 fn detects_drift_in_rust_binding() {
-    let prog = parse_dg(r#"
+    let prog = parse_dg(
+        r#"
         binds "nonexistent/file.rs::MissingFn";
         shared x: u64 = 0;
-    "#);
-    let report = analyze_program("bind", Path::new("bind.dg"), &prog, MemoryModel::Rc11, false);
-    assert!(report.findings.iter().any(|f| f.analysis == "binds" && f.severity == Severity::Error));
+    "#,
+    );
+    let report = analyze_program(
+        "bind",
+        Path::new("bind.dg"),
+        &prog,
+        MemoryModel::Rc11,
+        false,
+    );
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "binds" && f.severity == Severity::Error));
 }
 
 #[test]
 fn detects_state_packing_opportunity() {
-    let prog = parse_dg(r#"
+    let prog = parse_dg(
+        r#"
         shared flag_a: bool = false;
         shared flag_b: bool = false;
         shared lock_bit: bool = false;
-    "#);
-    let report = analyze_program("pack", Path::new("pack.dg"), &prog, MemoryModel::Rc11, false);
-    assert!(report.findings.iter().any(|f| f.analysis == "state-pack" && f.message.contains("AtomicU8")));
-
-    let mixed = parse_dg(r#"
-        shared flag_a: bool = false;
-        shared small_id: u8 = 0;
-    "#);
-    let report = analyze_program("pack_mixed", Path::new("pack_mixed.dg"), &mixed, MemoryModel::Rc11, false);
+    "#,
+    );
+    let report = analyze_program(
+        "pack",
+        Path::new("pack.dg"),
+        &prog,
+        MemoryModel::Rc11,
+        false,
+    );
     assert!(report
         .findings
         .iter()
-        .any(|f| f.analysis == "state-pack" && f.message.contains("AtomicU16") && f.message.contains("9 bits")));
+        .any(|f| f.analysis == "state-pack" && f.message.contains("AtomicU8")));
+
+    let mixed = parse_dg(
+        r#"
+        shared flag_a: bool = false;
+        shared small_id: u8 = 0;
+    "#,
+    );
+    let report = analyze_program(
+        "pack_mixed",
+        Path::new("pack_mixed.dg"),
+        &mixed,
+        MemoryModel::Rc11,
+        false,
+    );
+    assert!(report.findings.iter().any(|f| f.analysis == "state-pack"
+        && f.message.contains("AtomicU16")
+        && f.message.contains("9 bits")));
 }
 
 #[test]
 fn binding_check_respects_identifier_boundaries() {
-    assert!(super::bind::contains_item_decl("pub fn commit_inner() {}", "commit_inner"));
-    assert!(!super::bind::contains_item_decl("pub fn commit_inner() {}", "commit"));
-    assert!(!super::bind::contains_item_decl("fn not_commit() {}", "commit"));
+    assert!(super::bind::contains_item_decl(
+        "pub fn commit_inner() {}",
+        "commit_inner"
+    ));
+    assert!(!super::bind::contains_item_decl(
+        "pub fn commit_inner() {}",
+        "commit"
+    ));
+    assert!(!super::bind::contains_item_decl(
+        "fn not_commit() {}",
+        "commit"
+    ));
     assert!(super::bind::contains_item_decl("struct Foo {\n}", "Foo"));
-    assert!(!super::bind::contains_item_decl("// fn commented()", "commented"));
-    assert!(!super::bind::contains_item_decl(r#"const S: &str = "fn quoted()";"#, "quoted"));
-    assert!(super::bind::contains_item_decl("pub fn\n   multiline() {}", "multiline"));
+    assert!(!super::bind::contains_item_decl(
+        "// fn commented()",
+        "commented"
+    ));
+    assert!(!super::bind::contains_item_decl(
+        r#"const S: &str = "fn quoted()";"#,
+        "quoted"
+    ));
+    assert!(super::bind::contains_item_decl(
+        "pub fn\n   multiline() {}",
+        "multiline"
+    ));
 }
 
 #[test]
@@ -153,8 +221,14 @@ fn x86_tso_allows_relaxed_store_store_where_arm64_needs_release() {
     let prog = parse_dg(src);
     let tso = analyze_program("mp", Path::new("mp.dg"), &prog, MemoryModel::X86Tso, true);
     let arm = analyze_program("mp", Path::new("mp.dg"), &prog, MemoryModel::Arm64, true);
-    assert!(tso.findings.iter().any(|f| f.analysis == "weak-mem" && f.severity == Severity::Pass));
-    assert!(arm.findings.iter().any(|f| f.analysis == "weak-mem" && f.severity == Severity::Error));
+    assert!(tso
+        .findings
+        .iter()
+        .any(|f| f.analysis == "weak-mem" && f.severity == Severity::Pass));
+    assert!(arm
+        .findings
+        .iter()
+        .any(|f| f.analysis == "weak-mem" && f.severity == Severity::Error));
 }
 
 #[test]
@@ -173,9 +247,18 @@ fn checks_csl_dpor_and_secret_branching() {
     "#;
     let prog = parse_dg(src);
     let report = analyze_program("sec", Path::new("sec.dg"), &prog, MemoryModel::Arm64, false);
-    assert!(report.findings.iter().any(|f| f.analysis == "csl" && f.severity == Severity::Pass));
-    assert!(report.findings.iter().any(|f| f.analysis == "dpor-mover" && f.severity == Severity::Info));
-    assert!(report.findings.iter().any(|f| f.analysis == "const-time" && f.severity == Severity::Warning));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "csl" && f.severity == Severity::Pass));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "dpor-mover" && f.severity == Severity::Info));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "const-time" && f.severity == Severity::Warning));
 }
 
 #[test]
@@ -197,18 +280,32 @@ fn compares_both_endpoints_and_flags_the_extra_send() {
         }
     "#;
     let prog = parse_dg(src);
-    let report = analyze_program("mpst", Path::new("mpst.dg"), &prog, MemoryModel::Rc11, false);
-    assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.message.contains("Orphan")));
-    assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.severity == Severity::Warning));
+    let report = analyze_program(
+        "mpst",
+        Path::new("mpst.dg"),
+        &prog,
+        MemoryModel::Rc11,
+        false,
+    );
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "mpst" && f.message.contains("Orphan")));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "mpst" && f.severity == Severity::Warning));
 }
 
 #[test]
 fn induction_is_opt_in_and_must_prove_the_requested_predicate() {
-    let prog = parse_dg("
+    let prog = parse_dg(
+        "
         shared seq: u64 = 0;
         proc worker[i in 0..2] { fetch seq += 1; }
         invariant stays_zero: seq == 0;
-    ");
+    ",
+    );
     for prove in [false, true] {
         let checks = std::sync::Mutex::new(super::antt::Checks::default());
         let report = super::analyze_program_with_options_sync(
@@ -220,8 +317,19 @@ fn induction_is_opt_in_and_must_prove_the_requested_predicate() {
             prove.then_some(&checks),
             None,
         );
-        let found = report.findings.iter().find(|f| f.analysis == "unbounded").unwrap();
-        assert_eq!(found.severity, if prove { Severity::Error } else { Severity::Info });
+        let found = report
+            .findings
+            .iter()
+            .find(|f| f.analysis == "unbounded")
+            .unwrap();
+        assert_eq!(
+            found.severity,
+            if prove {
+                Severity::Error
+            } else {
+                Severity::Info
+            }
+        );
         assert!(found.message.contains("stays_zero"));
     }
 }
@@ -229,9 +337,11 @@ fn induction_is_opt_in_and_must_prove_the_requested_predicate() {
 #[test]
 fn network_analysis_reports_the_mailbox_instead_of_simulating_a_sample_node() {
     for name in ["value", "dedup_seen"] {
-        let program = parse_dg(&format!("enum Msg {{ Ping }}
+        let program = parse_dg(&format!(
+            "enum Msg {{ Ping }}
             proc a {{ let {name}: u64 = 0; send to b: Msg::Ping; }}
-            proc b mailbox<Msg>(lossy, duplicating) {{ receive {{ Msg::Ping => {{}} }} }}"));
+            proc b mailbox<Msg>(lossy, duplicating) {{ receive {{ Msg::Ping => {{}} }} }}"
+        ));
         let findings = super::distributed::analyze("mail", &program);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, Severity::Info);
@@ -246,7 +356,8 @@ fn weak_memory_uses_initial_values_and_exact_store_order() {
                   proc a { store @relaxed x = 8; let r = load @relaxed y; }
                   proc b { store @relaxed y = 7; let s = load @relaxed x; }";
     let check = |text: &str| {
-        let (findings, _) = super::weak_mem::analyze("sb", &parse_dg(text), MemoryModel::Arm64, true);
+        let (findings, _) =
+            super::weak_mem::analyze("sb", &parse_dg(text), MemoryModel::Arm64, true);
         findings.into_iter().next().unwrap()
     };
     let sb = check(source);
@@ -255,7 +366,10 @@ fn weak_memory_uses_initial_values_and_exact_store_order() {
     for unsupported in [
         source.replace("x = 8", "x = 2 + 6"),
         source.replace("x = 8", "x = 3"),
-        source.replace("store @relaxed x = 8; let r = load @relaxed y;", "let r = load @relaxed y; store @relaxed x = 8;"),
+        source.replace(
+            "store @relaxed x = 8; let r = load @relaxed y;",
+            "let r = load @relaxed y; store @relaxed x = 8;",
+        ),
     ] {
         assert_eq!(check(&unsupported).severity, Severity::Info);
     }
@@ -279,7 +393,8 @@ fn malformed_or_assumed_translation_contracts_are_never_discharged() {
 
 #[test]
 fn durability_checks_real_predicates_before_flush_and_beyond_eight_writes() {
-    let template = format!("
+    let template = format!(
+        "
         #[durable] shared payload: u64 = 0;
         #[durable] shared published: u64 = 0;
         proc writer {{ {}
@@ -287,27 +402,58 @@ fn durability_checks_real_predicates_before_flush_and_beyond_eight_writes() {
             persist_barrier();
         }}
         invariant ok: published == 0 || payload == 1;",
-        "store payload = 1;".repeat(8));
+        "store payload = 1;".repeat(8)
+    );
     let check = |src: &str| super::durability::analyze("dur", &parse_dg(src))[0].severity;
     assert_eq!(check(&template), Severity::Error);
-    assert_eq!(check(&template.replace("store published", "persist_barrier(); store published")), Severity::Pass);
-    assert_eq!(check(&format!("{template} recovery {{ store payload = 1; }}")), Severity::Pass);
-    assert_eq!(check(&format!("{template} recovery {{ repair(); }}")), Severity::Info);
-    assert_eq!(check(&template.replace("store published = 1", "store published = make_flag()")), Severity::Info);
-    assert_eq!(check(&template.replace("persist_barrier()", "do_not_persist()")), Severity::Info);
-    assert_eq!(check(template.split("invariant").next().unwrap()), Severity::Info);
+    assert_eq!(
+        check(&template.replace("store published", "persist_barrier(); store published")),
+        Severity::Pass
+    );
+    assert_eq!(
+        check(&format!("{template} recovery {{ store payload = 1; }}")),
+        Severity::Pass
+    );
+    assert_eq!(
+        check(&format!("{template} recovery {{ repair(); }}")),
+        Severity::Info
+    );
+    assert_eq!(
+        check(&template.replace("store published = 1", "store published = make_flag()")),
+        Severity::Info
+    );
+    assert_eq!(
+        check(&template.replace("persist_barrier()", "do_not_persist()")),
+        Severity::Info
+    );
+    assert_eq!(
+        check(template.split("invariant").next().unwrap()),
+        Severity::Info
+    );
 }
 
 #[test]
 fn timing_reports_neither_invented_probabilities_nor_leaks_from_constant_comparisons() {
     let looped = parse_dg("shared seq: u8 = 0; proc worker { loop { fetch seq += 1; } }");
     assert!(super::prob_timing::analyze("loop", &looped).is_empty());
-    for (cmp, sensitive) in [("> 0", true), ("> 255", false), ("== 19", true), (">= 0", false)] {
-        let program = parse_dg(&format!("shared secret: u8 = 0;
-            proc worker {{ let s = load secret; if s {cmp} {{ let a: u64 = 0; }} }}"));
+    for (cmp, sensitive) in [
+        ("> 0", true),
+        ("> 255", false),
+        ("== 19", true),
+        (">= 0", false),
+    ] {
+        let program = parse_dg(&format!(
+            "shared secret: u8 = 0;
+            proc worker {{ let s = load secret; if s {cmp} {{ let a: u64 = 0; }} }}"
+        ));
         let findings = super::prob_timing::analyze("branch", &program);
-        assert_eq!(findings.iter().any(|f| f.analysis == "const-time"), sensitive);
-        assert!(findings.iter().all(|f| f.analysis != "spectre-v1" && f.severity != Severity::Pass));
+        assert_eq!(
+            findings.iter().any(|f| f.analysis == "const-time"),
+            sensitive
+        );
+        assert!(findings
+            .iter()
+            .all(|f| f.analysis != "spectre-v1" && f.severity != Severity::Pass));
     }
 }
 
@@ -318,8 +464,14 @@ fn session_labels_require_a_matching_real_receive_in_the_same_position() {
         proc b { receive { Msg::Ping => {} } send to a: Msg::Pong; }";
     let checked = |text: &str| super::session::analyze("pair", &parse_dg(text))[0].severity;
     assert_eq!(checked(source), Severity::Pass);
-    assert_eq!(checked(&source.replace("Msg::Pong =>", "Msg::Ping =>")), Severity::Warning);
-    assert_eq!(checked(&source.replace("Msg::Pong =>", "_ =>")), Severity::Info);
+    assert_eq!(
+        checked(&source.replace("Msg::Pong =>", "Msg::Ping =>")),
+        Severity::Warning
+    );
+    assert_eq!(
+        checked(&source.replace("Msg::Pong =>", "_ =>")),
+        Severity::Info
+    );
 }
 
 #[test]
@@ -340,7 +492,6 @@ fn lemma_items_bind_names_the_induction_can_order() {
     );
     let names: Vec<&str> = prog.lemmas.iter().map(|l| l.name.as_str()).collect();
     assert_eq!(names, ["y_even", "y_small"]);
-
 
     // The target invariant stays in its own list: the chain assumes lemmas,
     // it does not swallow them into the target's obligations.

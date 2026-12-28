@@ -16,9 +16,18 @@ pub struct Block {
 
 #[derive(Clone, Debug)]
 pub enum Item {
-    Let { line: u32, name: String, ty: Option<Vec<Token>>, value: Option<Expr> },
+    Let {
+        line: u32,
+        name: String,
+        ty: Option<Vec<Token>>,
+        value: Option<Expr>,
+    },
     /// `let PATTERN = VALUE;`, where the pattern is not one name.
-    Unpack { line: u32, pattern: Pattern, value: Expr },
+    Unpack {
+        line: u32,
+        pattern: Pattern,
+        value: Expr,
+    },
     Expr(Expr),
 }
 
@@ -81,7 +90,10 @@ pub struct Refusal {
 pub type Result<X> = std::result::Result<X, Refusal>;
 
 pub fn refuse<X>(line: u32, what: impl Into<String>) -> Result<X> {
-    Err(Refusal { line, what: what.into() })
+    Err(Refusal {
+        line,
+        what: what.into(),
+    })
 }
 
 pub struct Parser<'a> {
@@ -129,10 +141,14 @@ pub fn quoted(text: &str) -> Option<String> {
 
 pub fn number(text: &str) -> Option<(i128, Option<String>)> {
     let clean = text.replace('_', "");
-    let (body, suffix) = ["usize", "isize", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128"]
-        .iter()
-        .find(|s| clean.ends_with(**s) && !(clean.starts_with("0x") && !s.starts_with(['u', 'i'])))
-        .map_or((clean.as_str(), None), |s| (&clean[..clean.len() - s.len()], Some((*s).to_owned())));
+    let (body, suffix) = [
+        "usize", "isize", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128",
+    ]
+    .iter()
+    .find(|s| clean.ends_with(**s) && !(clean.starts_with("0x") && !s.starts_with(['u', 'i'])))
+    .map_or((clean.as_str(), None), |s| {
+        (&clean[..clean.len() - s.len()], Some((*s).to_owned()))
+    });
     let value = if let Some(hex) = body.strip_prefix("0x") {
         i128::from_str_radix(hex, 16)
     } else if let Some(bits) = body.strip_prefix("0b") {
@@ -147,7 +163,11 @@ pub fn number(text: &str) -> Option<(i128, Option<String>)> {
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token], line: u32) -> Self {
-        Parser { tokens, at: 0, line }
+        Parser {
+            tokens,
+            at: 0,
+            line,
+        }
     }
 
     fn peek(&self) -> &str {
@@ -162,7 +182,10 @@ impl<'a> Parser<'a> {
     }
 
     fn here(&self) -> u32 {
-        self.tokens.get(self.at).or(self.tokens.last()).map_or(self.line, |t| t.line)
+        self.tokens
+            .get(self.at)
+            .or(self.tokens.last())
+            .map_or(self.line, |t| t.line)
     }
 
     fn eat(&mut self, text: &str) -> bool {
@@ -175,8 +198,14 @@ impl<'a> Parser<'a> {
         if self.eat(text) {
             return Ok(());
         }
-        let found = self.tokens.get(self.at).map_or("the end", |t| t.text.as_str());
-        refuse(self.here(), format!("unsupported syntax: expected `{text}`, found `{found}`"))
+        let found = self
+            .tokens
+            .get(self.at)
+            .map_or("the end", |t| t.text.as_str());
+        refuse(
+            self.here(),
+            format!("unsupported syntax: expected `{text}`, found `{found}`"),
+        )
     }
 
     fn finish(&self) -> Result<()> {
@@ -197,7 +226,10 @@ impl<'a> Parser<'a> {
     }
 
     fn make(&self, line: u32, kind: ExprKind) -> Expr {
-        Expr { line, kind: Box::new(kind) }
+        Expr {
+            line,
+            kind: Box::new(kind),
+        }
     }
 
     /// The tokens up to `stop` outside brackets, which stays unread.
@@ -205,7 +237,11 @@ impl<'a> Parser<'a> {
         let start = self.at;
         let mut depth = 0i32;
         while let Some(t) = self.tokens.get(self.at) {
-            let text = if t.kind == Kind::Literal { "" } else { t.text.as_str() };
+            let text = if t.kind == Kind::Literal {
+                ""
+            } else {
+                t.text.as_str()
+            };
             if depth == 0 && stops.contains(&text) {
                 break;
             }
@@ -240,24 +276,51 @@ impl<'a> Parser<'a> {
                     self.expect("=")?;
                     let value = self.expr(true)?;
                     self.expect(";")?;
-                    stmts.push(Item::Unpack { line, pattern, value });
+                    stmts.push(Item::Unpack {
+                        line,
+                        pattern,
+                        value,
+                    });
                     continue;
                 }
                 let name = self.ident()?;
-                let ty = if self.eat(":") { Some(self.until(&["=", ";"])) } else { None };
-                let value = if self.eat("=") { Some(self.expr(true)?) } else { None };
+                let ty = if self.eat(":") {
+                    Some(self.until(&["=", ";"]))
+                } else {
+                    None
+                };
+                let value = if self.eat("=") {
+                    Some(self.expr(true)?)
+                } else {
+                    None
+                };
                 self.expect(";")?;
-                stmts.push(Item::Let { line, name, ty, value });
+                stmts.push(Item::Let {
+                    line,
+                    name,
+                    ty,
+                    value,
+                });
                 continue;
             }
             let blockish = matches!(self.peek(), "if" | "match" | "for" | "while" | "loop" | "{");
-            let e = if blockish { self.primary(true)? } else { self.expr(true)? };
+            let e = if blockish {
+                self.primary(true)?
+            } else {
+                self.expr(true)?
+            };
             let ends = self.at >= self.tokens.len() || self.peek() == "}";
             if ends {
-                return Ok(Block { stmts, value: Some(e) });
+                return Ok(Block {
+                    stmts,
+                    value: Some(e),
+                });
             }
             if !self.eat(";") && !blockish {
-                return refuse(self.here(), format!("unsupported syntax at `{}`", self.peek()));
+                return refuse(
+                    self.here(),
+                    format!("unsupported syntax at `{}`", self.peek()),
+                );
             }
             stmts.push(Item::Expr(e));
         }
@@ -268,7 +331,12 @@ impl<'a> Parser<'a> {
         let line = self.here();
         if self.eat("|") {
             let by_ref = usize::from(self.peek() == "&");
-            if !(self.tokens.get(self.at + by_ref).is_some_and(Token::is_ident) && self.nth(by_ref + 1) == "|") {
+            if !(self
+                .tokens
+                .get(self.at + by_ref)
+                .is_some_and(Token::is_ident)
+                && self.nth(by_ref + 1) == "|")
+            {
                 let pattern = self.single_pattern()?;
                 self.expect("|")?;
                 let body = self.expr(true)?;
@@ -281,14 +349,23 @@ impl<'a> Parser<'a> {
             return Ok(self.make(line, ExprKind::Closure(name, body)));
         }
         if self.eat("return") {
-            let value = if matches!(self.peek(), ";" | "}") || self.at >= self.tokens.len() { None } else { Some(self.expr(structs)?) };
+            let value = if matches!(self.peek(), ";" | "}") || self.at >= self.tokens.len() {
+                None
+            } else {
+                Some(self.expr(structs)?)
+            };
             return Ok(self.make(line, ExprKind::Return(value)));
         }
         let left = self.binary(0, structs)?;
-        for op in ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="] {
+        for op in [
+            "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+        ] {
             if self.eat(op) {
                 let right = self.expr(structs)?;
-                return Ok(self.make(line, ExprKind::Assign(op.trim_end_matches('=').to_owned(), left, right)));
+                return Ok(self.make(
+                    line,
+                    ExprKind::Assign(op.trim_end_matches('=').to_owned(), left, right),
+                ));
             }
         }
         for (op, inclusive) in [("..", false), ("..=", true)] {
@@ -355,7 +432,11 @@ impl<'a> Parser<'a> {
                 self.at += 1;
                 if self.peek() == "::" {
                     let ty = match self.tokens.get(self.at..self.at + 4) {
-                        Some([_, open, ty, close]) if name == "sum" && open.is("<") && close.is(">") => ty.text.clone(),
+                        Some([_, open, ty, close])
+                            if name == "sum" && open.is("<") && close.is(">") =>
+                        {
+                            ty.text.clone()
+                        }
                         _ => return refuse(line, format!("the generic call `.{name}::<..>`")),
                     };
                     self.at += 4;
@@ -391,7 +472,9 @@ impl<'a> Parser<'a> {
 
     fn primary(&mut self, structs: bool) -> Result<Expr> {
         let line = self.here();
-        let Some(t) = self.tokens.get(self.at) else { return refuse(line, "an expression ends early") };
+        let Some(t) = self.tokens.get(self.at) else {
+            return refuse(line, "an expression ends early");
+        };
         if t.kind == Kind::Literal {
             self.at += 1;
             if let Some(text) = quoted(&t.text) {
@@ -451,7 +534,14 @@ impl<'a> Parser<'a> {
                 if !matches!(self.peek(), ";" | "}" | ",") && self.at < self.tokens.len() {
                     return refuse(line, format!("`{name}` with a label or value"));
                 }
-                return Ok(self.make(line, if name == "break" { ExprKind::Break } else { ExprKind::Continue }));
+                return Ok(self.make(
+                    line,
+                    if name == "break" {
+                        ExprKind::Break
+                    } else {
+                        ExprKind::Continue
+                    },
+                ));
             }
             "if" => {
                 if self.peek() == "let" {
@@ -478,7 +568,11 @@ impl<'a> Parser<'a> {
                 let mut arms = Vec::new();
                 while !self.eat("}") {
                     let pattern = self.pattern()?;
-                    let guard = if self.eat("if") { Some(self.expr(true)?) } else { None };
+                    let guard = if self.eat("if") {
+                        Some(self.expr(true)?)
+                    } else {
+                        None
+                    };
                     self.expect("=>")?;
                     let body = self.expr(true)?;
                     self.eat(",");
@@ -543,7 +637,11 @@ impl<'a> Parser<'a> {
             while !self.eat("}") {
                 let line = self.here();
                 let field = self.ident()?;
-                let value = if self.eat(":") { self.expr(true)? } else { self.make(line, ExprKind::Name(field.clone())) };
+                let value = if self.eat(":") {
+                    self.expr(true)?
+                } else {
+                    self.make(line, ExprKind::Name(field.clone()))
+                };
                 fields.push((field, value));
                 self.eat(",");
             }
@@ -590,7 +688,11 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 let field = self.ident()?;
-                let pattern = if self.eat(":") { self.pattern()? } else { Pattern::Bind(field.clone()) };
+                let pattern = if self.eat(":") {
+                    self.pattern()?
+                } else {
+                    Pattern::Bind(field.clone())
+                };
                 fields.push((field, pattern));
                 self.eat(",");
             }
@@ -600,7 +702,9 @@ impl<'a> Parser<'a> {
 
     fn single_pattern(&mut self) -> Result<Pattern> {
         let line = self.here();
-        let Some(t) = self.tokens.get(self.at) else { return refuse(line, "a pattern ends early") };
+        let Some(t) = self.tokens.get(self.at) else {
+            return refuse(line, "a pattern ends early");
+        };
         self.at += 1;
         if t.kind == Kind::Literal {
             return match number(&t.text) {
@@ -632,11 +736,23 @@ impl<'a> Parser<'a> {
         if t.is("None") {
             return Ok(Pattern::Variant("None".into(), None));
         }
-        if t.is_ident() && (self.peek() == "::" || (self.peek() == "{" && t.text.starts_with(char::is_uppercase))) {
+        if t.is_ident()
+            && (self.peek() == "::"
+                || (self.peek() == "{" && t.text.starts_with(char::is_uppercase)))
+        {
             return self.path_pattern(t.text.clone());
         }
-        let plain = t.is_ident() && t.text.chars().next().is_some_and(|c| c.is_lowercase() || c == '_');
-        if plain && matches!(self.peek(), "=>" | "if" | ")" | "," | "|" | "}" | "=" | "from" | "") {
+        let plain = t.is_ident()
+            && t.text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c == '_');
+        if plain
+            && matches!(
+                self.peek(),
+                "=>" | "if" | ")" | "," | "|" | "}" | "=" | "from" | ""
+            )
+        {
             return Ok(Pattern::Bind(t.text.clone()));
         }
         refuse(line, format!("the pattern at `{}`", t.text))

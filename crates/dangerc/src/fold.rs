@@ -83,7 +83,9 @@ fn parse(ts: &[Token], names: &[&str], program: &Program) -> Option<Expr> {
             if let Some(i) = names.iter().position(|n| v.is(n)) {
                 return Some(Expr::Var(i));
             }
-            Some(Expr::Constant(number(v).or_else(|| parameter(program, v, "u64"))?))
+            Some(Expr::Constant(
+                number(v).or_else(|| parameter(program, v, "u64"))?,
+            ))
         }
         [l, inside @ .., r] if l.is("(") && r.is(")") => parse(inside, names, program),
         [v, dot, method, l, arg @ .., r] if dot.is(".") && l.is("(") && r.is(")") => {
@@ -116,7 +118,10 @@ pub(crate) struct Kernel<'a> {
 
 /// The pure fold that `name` calls, whatever else the program declares.
 pub(crate) fn kernel<'a>(program: &'a Program, name: &str) -> Option<Kernel<'a>> {
-    let mut named = program.rust_items.iter().filter(|i| i.keyword == "fn" && i.name.as_deref() == Some(name));
+    let mut named = program
+        .rust_items
+        .iter()
+        .filter(|i| i.keyword == "fn" && i.name.as_deref() == Some(name));
     let (Some(item), None) = (named.next(), named.next()) else {
         return None;
     };
@@ -192,7 +197,12 @@ impl Default for Budget {
 
 /// A call to a closed fold whose argument depends only on constants and the
 /// process index. The result is the same wherever the call appears.
-pub fn specialize(program: &Program, proc: &Proc, call: &[Token], budget: &Budget) -> Option<String> {
+pub fn specialize(
+    program: &Program,
+    proc: &Proc,
+    call: &[Token],
+    budget: &Budget,
+) -> Option<String> {
     let [f, l, args @ .., r] = call else {
         return None;
     };
@@ -203,7 +213,10 @@ pub fn specialize(program: &Program, proc: &Proc, call: &[Token], budget: &Budge
     if flow::binds(proc, kernel.name) {
         return None;
     }
-    let indexed = proc.index.as_ref().filter(|(index, _, _)| args.iter().any(|t| t.is(index)));
+    let indexed = proc
+        .index
+        .as_ref()
+        .filter(|(index, _, _)| args.iter().any(|t| t.is(index)));
     let (index, lo, hi) = match indexed {
         None => ("", 0, 1),
         Some((index, lo, hi)) => {
@@ -220,7 +233,9 @@ pub fn specialize(program: &Program, proc: &Proc, call: &[Token], budget: &Budge
         return None;
     }
     let n = kernel.count;
-    let cost = n.checked_mul(kernel.update.len() as u64)?.checked_mul(workers)?;
+    let cost = n
+        .checked_mul(kernel.update.len() as u64)?
+        .checked_mul(workers)?;
     let left = budget.0.get().checked_sub(cost)?;
     // The argument is evaluated by Rust. Only use a precomputed value for
     // a matching argument, and retain the original call for type checking.

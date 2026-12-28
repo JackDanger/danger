@@ -43,11 +43,19 @@ impl Words {
     fn plus(self, a: u64, b: u64) -> Option<u64> {
         let (sum, over) = a.overflowing_add(b);
         let top = u64::MAX >> (64 - self.bits());
-        if matches!(self, Words::Wrapping(_)) { Some(sum & top) } else { (!over && sum <= top).then_some(sum) }
+        if matches!(self, Words::Wrapping(_)) {
+            Some(sum & top)
+        } else {
+            (!over && sum <= top).then_some(sum)
+        }
     }
 
     fn sum(self, a: &str, b: u64) -> String {
-        if matches!(self, Words::Wrapping(_)) { format!("{a}.wrapping_add({b})") } else { format!("{a} + {b}") }
+        if matches!(self, Words::Wrapping(_)) {
+            format!("{a}.wrapping_add({b})")
+        } else {
+            format!("{a} + {b}")
+        }
     }
 }
 
@@ -82,7 +90,11 @@ fn step(rng: &mut Rng) -> Step {
         0..=2 => Step::Take(0, 1),
         3 => Step::Take(word, rng.pick(&[1, 2])),
         4 => Step::Read(word),
-        5..=7 => Step::Wait(rng.pick(&[1, 1, 0]), rng.pick(&["==", ">=", ">"]), rng.pick(&[0, 0, 1])),
+        5..=7 => Step::Wait(
+            rng.pick(&[1, 1, 0]),
+            rng.pick(&["==", ">=", ">"]),
+            rng.pick(&[0, 0, 1]),
+        ),
         8 => Step::Give(1, rng.pick(&[0, 1, 1])),
         9 => Step::Add(rng.pick(&[1, 1, 0]), 1),
         10 => Step::Give(word, rng.pick(&[0, 1])),
@@ -99,10 +111,25 @@ impl Protocol {
         };
         for _ in 0..rng.below(3) {
             let (at, new) = (rng.below(steps.len() + 1), step(rng));
-            if at < steps.len() && rng.chance(50) { steps[at] = new } else { steps.insert(at, new) }
+            if at < steps.len() && rng.chance(50) {
+                steps[at] = new
+            } else {
+                steps.insert(at, new)
+            }
         }
-        let words = rng.pick(&[Words::Long, Words::Long, Words::Long, Words::Byte, Words::Wrapping(8), Words::Wrapping(64)]);
-        let start = if words == Words::Long { 0 } else { (u64::MAX >> (64 - words.bits())) - rng.below(3) as u64 };
+        let words = rng.pick(&[
+            Words::Long,
+            Words::Long,
+            Words::Long,
+            Words::Byte,
+            Words::Wrapping(8),
+            Words::Wrapping(64),
+        ]);
+        let start = if words == Words::Long {
+            0
+        } else {
+            (u64::MAX >> (64 - words.bits())) - rng.below(3) as u64
+        };
         if let Words::Wrapping(_) = words {
             steps = steps
                 .into_iter()
@@ -113,7 +140,11 @@ impl Protocol {
                 })
                 .collect();
         }
-        let other = if !matches!(words, Words::Wrapping(_)) && rng.chance(30) { vec![step(rng)] } else { Vec::new() };
+        let other = if !matches!(words, Words::Wrapping(_)) && rng.chance(30) {
+            vec![step(rng)]
+        } else {
+            Vec::new()
+        };
         let mut claims = Vec::new();
         for _ in 0..1 + rng.below(2) {
             claims.push(match rng.below(if words == Words::Long { 6 } else { 8 }) {
@@ -125,9 +156,19 @@ impl Protocol {
                 n => Claim::Apart(n as u64 - 6),
             });
         }
-        let claims = claims.into_iter().map(|c| (Self::text(words, c), Shown(c))).collect();
+        let claims = claims
+            .into_iter()
+            .map(|c| (Self::text(words, c), Shown(c)))
+            .collect();
         let first = words.plus(start, rng.pick(&[0, 0, 0, 1])).unwrap_or(start);
-        Protocol { words, start, first, steps, other, claims }
+        Protocol {
+            words,
+            start,
+            first,
+            steps,
+            other,
+            claims,
+        }
     }
 
     fn text(words: Words, claim: Claim) -> String {
@@ -140,7 +181,14 @@ impl Protocol {
         match claim {
             Claim::Few(Some(a)) => format!("{x} <= {}", end(a)),
             Claim::Few(None) => format!("({x}) < {}", end(0)),
-            Claim::Held(a) => format!("forall j in {}..x {{ exists w in 0..N {{ p[w].t == j }} }}", if a == 0 { "y".to_owned() } else { words.sum("y", a) }),
+            Claim::Held(a) => format!(
+                "forall j in {}..x {{ exists w in 0..N {{ p[w].t == j }} }}",
+                if a == 0 {
+                    "y".to_owned()
+                } else {
+                    words.sum("y", a)
+                }
+            ),
             Claim::Apart(a) => format!("x.wrapping_sub(y) as u64 <= N as u64 + {a}"),
         }
     }
@@ -152,7 +200,10 @@ impl Protocol {
 
     pub fn source(&self) -> String {
         let ty = format!("u{}", self.words.bits());
-        let mut out = format!("param N: usize = 2;\nshared x: {ty} = {};\nshared y: {ty} = {};\n", self.start, self.first);
+        let mut out = format!(
+            "param N: usize = 2;\nshared x: {ty} = {};\nshared y: {ty} = {};\n",
+            self.start, self.first
+        );
         for (head, steps) in [("p[w in 0..N]", &self.steps), ("q", &self.other)] {
             if steps.is_empty() {
                 continue;
@@ -162,11 +213,20 @@ impl Protocol {
                 let line = match *step {
                     Step::Take(w, n) => format!("t = fetch {} += {n};", WORDS[w]),
                     Step::Read(w) => format!("t = load {};", WORDS[w]),
-                    Step::Wait(w, op, n) => format!("loop {{ let d = load {}; if d {op} {} {{ break; }} }}", WORDS[w], self.words.sum("t", n)),
+                    Step::Wait(w, op, n) => format!(
+                        "loop {{ let d = load {}; if d {op} {} {{ break; }} }}",
+                        WORDS[w],
+                        self.words.sum("t", n)
+                    ),
                     Step::Give(w, n) => format!("store {} = {};", WORDS[w], self.words.sum("t", n)),
                     Step::Add(w, n) => format!("fetch {} += {n};", WORDS[w]),
                     Step::Stop(n) => format!("if t >= {n} {{ break; }}"),
-                    Step::Swap(w, n) => format!("loop {{ if (cas {}: t => {}).is_ok() {{ break; }} t = load {}; }}", WORDS[w], self.words.sum("t", n), WORDS[w]),
+                    Step::Swap(w, n) => format!(
+                        "loop {{ if (cas {}: t => {}).is_ok() {{ break; }} t = load {}; }}",
+                        WORDS[w],
+                        self.words.sum("t", n),
+                        WORDS[w]
+                    ),
                 };
                 writeln!(out, "        {line}").unwrap();
             }
@@ -181,7 +241,10 @@ impl Protocol {
     /// Whether `claim` holds in every state that `members` processes reach, among the first `limit`.
     pub fn holds(&self, claim: Shown, members: usize, limit: usize) -> bool {
         type State = ([u64; 2], Vec<(usize, u64)>);
-        let start: State = ([self.start, self.first], vec![(0, 0); members + usize::from(!self.other.is_empty())]);
+        let start: State = (
+            [self.start, self.first],
+            vec![(0, 0); members + usize::from(!self.other.is_empty())],
+        );
         let mut seen: HashSet<State> = HashSet::from([start.clone()]);
         let mut left = std::collections::VecDeque::from([start]);
         while let Some((words, procs)) = left.pop_front() {
@@ -189,20 +252,30 @@ impl Protocol {
             let fine = match claim.0 {
                 Claim::Few(Some(a)) => x <= y.wrapping_add(members as u64 + a),
                 Claim::Few(None) => x < y.wrapping_add(members as u64),
-                Claim::Held(a) => self.words.plus(y, a).is_none_or(|from| (from..x).all(|j| procs[..members].iter().any(|p| p.1 == j))),
-                Claim::Apart(a) => x.wrapping_sub(y) & (u64::MAX >> (64 - self.words.bits())) <= members as u64 + a,
+                Claim::Held(a) => self.words.plus(y, a).is_none_or(|from| {
+                    (from..x).all(|j| procs[..members].iter().any(|p| p.1 == j))
+                }),
+                Claim::Apart(a) => {
+                    x.wrapping_sub(y) & (u64::MAX >> (64 - self.words.bits())) <= members as u64 + a
+                }
             };
             if !fine {
                 return false;
             }
             for (k, (at, t)) in procs.iter().copied().enumerate() {
-                let steps = if k < members { &self.steps } else { &self.other };
+                let steps = if k < members {
+                    &self.steps
+                } else {
+                    &self.other
+                };
                 let Some(step) = steps.get(at) else { continue };
                 let (mut words, mut t, mut to) = (words, t, (at + 1) % steps.len());
                 let sum = |a, b| self.words.plus(a, b);
                 match *step {
                     Step::Take(w, n) => {
-                        let Some(next) = sum(words[w], n) else { continue };
+                        let Some(next) = sum(words[w], n) else {
+                            continue;
+                        };
                         t = words[w];
                         words[w] = next;
                     }
@@ -222,7 +295,9 @@ impl Protocol {
                         words[w] = next;
                     }
                     Step::Add(w, n) => {
-                        let Some(next) = sum(words[w], n) else { continue };
+                        let Some(next) = sum(words[w], n) else {
+                            continue;
+                        };
                         words[w] = next;
                     }
                     Step::Swap(w, n) if words[w] == t => words[w] = sum(t, n).unwrap_or(t),

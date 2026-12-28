@@ -96,10 +96,7 @@ pub(crate) fn dg_files(mod_dir: &Path) -> Result<Vec<(String, PathBuf)>, String>
                 walk(root, &path, out)?;
             } else if ft.is_file() && path.extension().is_some_and(|e| e == "dg") {
                 let rel = path.strip_prefix(root).unwrap_or(&path);
-                let label = rel
-                    .with_extension("")
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let label = rel.with_extension("").to_string_lossy().replace('\\', "/");
                 out.push((label, path));
             }
         }
@@ -235,8 +232,15 @@ pub(crate) fn compile_dg_to_go(
     let program = helpers::with_sources(&source.program, &source.file).map_err(located)?;
     let native_program = program.for_build(Only::Native);
     let (symbols, _) = sema::analyze(&native_program).map_err(located)?;
-    if let Some(s) = native_program.shared.iter().find(|s| matches!(s.kind, crate::ast::SharedKind::Mutex { len: Some(_), .. })) {
-        return Err(located(crate::diag::Error::at(s.line, "the Go back end does not yet emit an array of locks")));
+    if let Some(s) = native_program
+        .shared
+        .iter()
+        .find(|s| matches!(s.kind, crate::ast::SharedKind::Mutex { len: Some(_), .. }))
+    {
+        return Err(located(crate::diag::Error::at(
+            s.line,
+            "the Go back end does not yet emit an array of locks",
+        )));
     }
     for proc in &native_program.procs {
         let mut refused = None;
@@ -322,7 +326,10 @@ pub(crate) fn build_overlay(
         ));
     }
 
-    let overlay_json = format!("{{\n  \"Replace\": {{\n{}\n  }}\n}}\n", replace_entries.join(",\n"));
+    let overlay_json = format!(
+        "{{\n  \"Replace\": {{\n{}\n  }}\n}}\n",
+        replace_entries.join(",\n")
+    );
     let overlay_path = overlay_dir.join("overlay.json");
     crate::write_if_changed(&overlay_path, &overlay_json)?;
     if verbose {
@@ -363,10 +370,7 @@ fn dir_has_go_files(dir: &Path) -> bool {
     };
     entries.flatten().any(|entry| {
         entry.file_type().is_ok_and(|ft| ft.is_file())
-            && entry
-                .path()
-                .extension()
-                .is_some_and(|ext| ext == "go")
+            && entry.path().extension().is_some_and(|ext| ext == "go")
     })
 }
 
@@ -542,7 +546,8 @@ pub(crate) fn dispatch(args: &[OsString]) -> Result<Option<ExitCode>, String> {
                 || p.extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| matches!(e, "dg" | "rs" | "rt"))
-                || p.file_name().is_some_and(|n| n == "go.mod" || n == "Cargo.toml")
+                || p.file_name()
+                    .is_some_and(|n| n == "go.mod" || n == "Cargo.toml")
             {
                 positional = Some(p.to_path_buf());
             }
@@ -594,7 +599,10 @@ pub(crate) fn dispatch(args: &[OsString]) -> Result<Option<ExitCode>, String> {
             || crate::cargo::manifest_of(p).is_some()
             || crate::cli::rattle_entry(p).is_some()
         {
-            if force_go && p.extension().is_some_and(|e| e == "dg") && matches!(cmd.as_str(), "build" | "run") {
+            if force_go
+                && p.extension().is_some_and(|e| e == "dg")
+                && matches!(cmd.as_str(), "build" | "run")
+            {
                 return drive_dg_go_backend(&cmd, tail).map(Some);
             }
             return Ok(None);
@@ -674,19 +682,30 @@ fn drive_emit_go(args: &[OsString]) -> Result<ExitCode, String> {
         match s {
             "--go" | "--backend=go" => {}
             "--backend" => {
-                let next = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--backend needs a name")?;
+                let next = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--backend needs a name")?;
                 if next != "go" {
-                    return Err(format!("unexpected --backend {next} for `danger emit --go`"));
+                    return Err(format!(
+                        "unexpected --backend {next} for `danger emit --go`"
+                    ));
                 }
                 i += 1;
             }
             "--variant" => {
-                let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--variant takes a name")?;
+                let v = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--variant takes a name")?;
                 variants.push(v.to_string());
                 i += 1;
             }
             "-o" | "--output" => {
-                let p = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--output takes a path")?;
+                let p = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--output takes a path")?;
                 output = Some(PathBuf::from(p));
                 i += 1;
             }
@@ -712,16 +731,12 @@ fn drive_emit_go(args: &[OsString]) -> Result<ExitCode, String> {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
             }
-            std::fs::write(&p, &code)
-                .map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+            std::fs::write(&p, &code).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
             p
         }
         None => {
             let home = Home::find()?;
-            let stem = file
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("model");
+            let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
             let key = crate::home::source_key(&file);
             let dir = home.work.join("go-emit").join(format!("{stem}-{key}"));
             std::fs::create_dir_all(&dir)
@@ -758,7 +773,10 @@ fn drive_dg_go_backend(cmd: &str, args: &[OsString]) -> Result<ExitCode, String>
             }
             "--verbose" | "-v" => verbose = true,
             "--variant" => {
-                let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--variant takes a name")?;
+                let v = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--variant takes a name")?;
                 variants.push(v.to_string());
                 i += 1;
             }
@@ -792,10 +810,7 @@ fn drive_dg_go_backend(cmd: &str, args: &[OsString]) -> Result<ExitCode, String>
         return Err(format!("cannot find {}", file.display()));
     }
     let home = Home::find()?;
-    let stem = file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     let key = crate::home::source_key(&file);
     let build_dir = home.work.join("go-build").join(format!("{stem}-{key}"));
     std::fs::create_dir_all(&build_dir)
@@ -819,8 +834,7 @@ fn drive_dg_go_backend(cmd: &str, args: &[OsString]) -> Result<ExitCode, String>
         build_dir.join(format!("{stem}{var_suffix}-go{exe_suffix}"))
     });
     if let Some(p) = bin.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(p)
-            .map_err(|e| format!("cannot create {}: {e}", p.display()))?;
+        std::fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
     }
     let abs_bin = std::path::absolute(&bin).unwrap_or_else(|_| bin.clone());
 
@@ -893,7 +907,10 @@ fn drive_go_file(cmd: &str, file: &Path, args: &[OsString]) -> Result<ExitCode, 
                 } else if Path::new(s) == file {
                     // added at end
                 } else if s.starts_with('-') {
-                    return Err(format!("unknown option `{s}` for `danger check {}`", file.display()));
+                    return Err(format!(
+                        "unknown option `{s}` for `danger check {}`",
+                        file.display()
+                    ));
                 }
                 i += 1;
             }
@@ -1010,11 +1027,17 @@ fn drive_go_dir(cmd: &str, dir: &Path, args: &[OsString]) -> Result<ExitCode, St
                 } else if s.starts_with("--max-states=") || s.starts_with("--entry=") {
                     checker_args.push(args[i].clone());
                 } else if Path::new(s) == dir
-                    || Path::new(s).canonicalize().ok().is_some_and(|c| c == abs_dir)
+                    || Path::new(s)
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|c| c == abs_dir)
                 {
                     // passed at end
                 } else if s.starts_with('-') {
-                    return Err(format!("unknown option `{s}` for `danger check {}`", dir.display()));
+                    return Err(format!(
+                        "unknown option `{s}` for `danger check {}`",
+                        dir.display()
+                    ));
                 }
                 i += 1;
             }
@@ -1055,7 +1078,8 @@ fn drive_go_dir(cmd: &str, dir: &Path, args: &[OsString]) -> Result<ExitCode, St
                     go_args.push("-o".into());
                     if let Some(v) = args.get(i + 1) {
                         let out = Path::new(v);
-                        let resolved = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+                        let resolved =
+                            std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
                         go_args.push(resolved.into_os_string());
                         i += 1;
                     }
@@ -1064,7 +1088,10 @@ fn drive_go_dir(cmd: &str, dir: &Path, args: &[OsString]) -> Result<ExitCode, St
                     let resolved = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
                     go_args.push(format!("-o={}", resolved.display()).into());
                 } else if Path::new(s) == dir
-                    || Path::new(s).canonicalize().ok().is_some_and(|c| c == abs_dir)
+                    || Path::new(s)
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|c| c == abs_dir)
                 {
                     // replaced with "."
                 } else {
@@ -1100,7 +1127,9 @@ fn drive_go_dir(cmd: &str, dir: &Path, args: &[OsString]) -> Result<ExitCode, St
             go_args.extend(prog_args);
             run_go_command(&go_args, Some(&abs_dir))
         }
-        _ => Err(format!("unsupported command `danger {cmd}` for Go directory")),
+        _ => Err(format!(
+            "unsupported command `danger {cmd}` for Go directory"
+        )),
     }
 }
 
@@ -1112,7 +1141,9 @@ fn drive_go_module(
     force_go: bool,
 ) -> Result<ExitCode, String> {
     let mod_dir = go_mod.parent().unwrap_or(Path::new("."));
-    let mod_dir = mod_dir.canonicalize().unwrap_or_else(|_| mod_dir.to_path_buf());
+    let mod_dir = mod_dir
+        .canonicalize()
+        .unwrap_or_else(|_| mod_dir.to_path_buf());
 
     // Parse common Danger flags while keeping Go flags intact.
     let mut variants: Vec<String> = Vec::new();
@@ -1156,16 +1187,23 @@ fn drive_go_module(
                     i += 1;
                     args.get(i).and_then(|v| v.to_str())
                 });
-                let n = value.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0)
+                let n = value
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
                     .ok_or("--max-states needs a positive integer")?;
                 max_states = Some(n.to_string());
             }
             _ if forwarded => prog_args.push(args[i].clone()),
             "--go" | "--backend=go" | "--release" | "-r" => {}
             "--backend" => {
-                let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--backend needs a name")?;
+                let v = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--backend needs a name")?;
                 if v != "go" {
-                    return Err(format!("Go modules use the Go toolchain (`--backend go`), not `{v}`"));
+                    return Err(format!(
+                        "Go modules use the Go toolchain (`--backend go`), not `{v}`"
+                    ));
                 }
                 i += 1;
             }
@@ -1175,35 +1213,50 @@ fn drive_go_module(
             "--quick" => quick = true,
             "--fine" => fine = true,
             "--variant" => {
-                let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--variant takes a name")?;
+                let v = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--variant takes a name")?;
                 variants.push(v.to_string());
                 i += 1;
             }
             "--module" => {
-                let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--module takes a name")?;
+                let v = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--module takes a name")?;
                 module_filter = Some(v.to_string());
                 i += 1;
             }
             "--model" => {
-                let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--model takes a name")?;
+                let v = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--model takes a name")?;
                 model_name = Some(v.to_string());
                 i += 1;
             }
             "--spec" => {
-                let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--spec takes a name")?;
+                let v = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--spec takes a name")?;
                 spec_name = Some(v.to_string());
                 i += 1;
             }
             "--entry" => {
-                let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--entry takes a name")?;
+                let v = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--entry takes a name")?;
                 entry_filter = Some(v.to_string());
                 i += 1;
             }
             "--output" => {
                 go_flags.push("-o".into());
                 let v = args.get(i + 1).ok_or("--output takes a path")?;
-                let resolved = std::path::absolute(Path::new(v))
-                    .unwrap_or_else(|_| PathBuf::from(v));
+                let resolved =
+                    std::path::absolute(Path::new(v)).unwrap_or_else(|_| PathBuf::from(v));
                 go_flags.push(resolved.into_os_string());
                 i += 1;
             }
@@ -1212,7 +1265,10 @@ fn drive_go_module(
             }
             "-toolexec" | "--toolexec" => {
                 i += 1;
-                let tool = args.get(i).and_then(|v| v.to_str()).ok_or("-toolexec needs a command")?;
+                let tool = args
+                    .get(i)
+                    .and_then(|v| v.to_str())
+                    .ok_or("-toolexec needs a command")?;
                 toolexec = Some(tool);
                 go_flags.push(format!("-toolexec={tool}").into());
             }
@@ -1222,25 +1278,38 @@ fn drive_go_module(
             }
             other if other.starts_with("-o=") => {
                 let val = &other["-o=".len()..];
-                let resolved = std::path::absolute(Path::new(val))
-                    .unwrap_or_else(|_| PathBuf::from(val));
+                let resolved =
+                    std::path::absolute(Path::new(val)).unwrap_or_else(|_| PathBuf::from(val));
                 go_flags.push(format!("-o={}", resolved.display()).into());
             }
             other if other.starts_with('-') => {
-                if matches!(other, "-v" | "-run" | "-race" | "-count" | "-bench" | "-cover" | "-short") {
+                if matches!(
+                    other,
+                    "-v" | "-run" | "-race" | "-count" | "-bench" | "-cover" | "-short"
+                ) {
                     has_go_test_flag = true;
                 }
                 if other == "-o" {
                     go_flags.push("-o".into());
                     if let Some(v) = args.get(i + 1) {
-                        let resolved = std::path::absolute(Path::new(v))
-                            .unwrap_or_else(|_| PathBuf::from(v));
+                        let resolved =
+                            std::path::absolute(Path::new(v)).unwrap_or_else(|_| PathBuf::from(v));
                         go_flags.push(resolved.into_os_string());
                         i += 1;
                     }
                 } else {
                     go_flags.push(args[i].clone());
-                    if matches!(other, "-tags" | "-run" | "-count" | "-ldflags" | "-gcflags" | "-bench" | "-timeout" | "-coverprofile") {
+                    if matches!(
+                        other,
+                        "-tags"
+                            | "-run"
+                            | "-count"
+                            | "-ldflags"
+                            | "-gcflags"
+                            | "-bench"
+                            | "-timeout"
+                            | "-coverprofile"
+                    ) {
                         if let Some(v) = args.get(i + 1) {
                             go_flags.push(v.clone());
                             i += 1;
@@ -1250,7 +1319,9 @@ fn drive_go_module(
             }
             other => {
                 let p = Path::new(other);
-                let go_mod_canon = go_mod.canonicalize().unwrap_or_else(|_| go_mod.to_path_buf());
+                let go_mod_canon = go_mod
+                    .canonicalize()
+                    .unwrap_or_else(|_| go_mod.to_path_buf());
                 if let Ok(c) = p.canonicalize() {
                     if c == mod_dir || c == go_mod_canon {
                         // Omit duplicating the module root itself.
@@ -1383,7 +1454,8 @@ fn drive_go_module(
                     json,
                     verbose,
                     max_states.as_deref(),
-                ).map(|status| ExitCode::from(status.code()));
+                )
+                .map(|status| ExitCode::from(status.code()));
             }
 
             // Case B: `--go` only, or Go module with no `.dg` models -> run `danger-go-check`.
@@ -1458,7 +1530,10 @@ fn drive_go_module(
                 return Ok(ExitCode::from(go_code));
             }
             // A Go-only PASS on the last line must not describe the whole module.
-            println!("RESULT: {} (combined Go and .dg checks)", dg_status.name().to_uppercase());
+            println!(
+                "RESULT: {} (combined Go and .dg checks)",
+                dg_status.name().to_uppercase()
+            );
             Ok(ExitCode::from(dg_status.code()))
         }
         _ => Err(format!("unsupported command `danger {cmd}` for Go module")),
@@ -1476,8 +1551,7 @@ fn select_dg_models(
     let matched: Vec<(String, PathBuf)> = models
         .iter()
         .filter(|(label, _)| {
-            label == &clean
-                || label.rsplit('/').next().is_some_and(|short| short == clean)
+            label == &clean || label.rsplit('/').next().is_some_and(|short| short == clean)
         })
         .cloned()
         .collect();
@@ -1556,11 +1630,30 @@ fn run_dg_checks(
         let mut source = Source::load(path)?;
         source.show_timings = verbose;
         source.validate_case(variants, model_name, spec_name)?;
-        let inv = make_model_invocation("check", path, variants, model_name, spec_name, fine, false, false, json, verbose, &passthrough);
+        let inv = make_model_invocation(
+            "check",
+            path,
+            variants,
+            model_name,
+            spec_name,
+            fine,
+            false,
+            false,
+            json,
+            verbose,
+            &passthrough,
+        );
         let _lock = crate::home::lock(&source.crate_dir)?;
         source.generate(model_name)?;
         let bin = source.build_checker(variants)?;
-        let mut output = search::local(&bin, &source, &inv, &Case::selected(&inv), search::Show::Nothing, None)?;
+        let mut output = search::local(
+            &bin,
+            &source,
+            &inv,
+            &Case::selected(&inv),
+            search::Show::Nothing,
+            None,
+        )?;
         let outcome = Outcome::for_run(&inv, "local", &mut output);
         let status = CheckStatus::read(outcome.status);
         overall = overall.max(status);
@@ -1568,7 +1661,11 @@ fn run_dg_checks(
             let _ = crate::cli::report::check(&inv, "local", output);
         } else {
             let mark = status.name().to_uppercase();
-            let summary = output.report.as_ref().map(|r| outcome.summary(r)).unwrap_or_default();
+            let summary = output
+                .report
+                .as_ref()
+                .map(|r| outcome.summary(r))
+                .unwrap_or_default();
             println!("  {mark}  {label}.dg  {summary}");
             if status != CheckStatus::Pass {
                 for line in output.stdout.lines().filter(|l| !l.trim().is_empty()) {
@@ -1602,7 +1699,19 @@ fn run_dg_tests(
     for (_label, path) in models {
         let mut source = Source::load(path)?;
         source.show_timings = verbose;
-        let inv = make_model_invocation("test", path, &[], None, None, false, quick, list, json, verbose, &passthrough);
+        let inv = make_model_invocation(
+            "test",
+            path,
+            &[],
+            None,
+            None,
+            false,
+            quick,
+            list,
+            json,
+            verbose,
+            &passthrough,
+        );
         let code = suite::file(&inv, &source)?;
         if code != ExitCode::SUCCESS {
             overall = code;
@@ -1633,11 +1742,30 @@ fn run_mixed_go_check_json(
     for (label, path) in models {
         let mut source = Source::load(path)?;
         source.show_timings = false;
-        let inv = make_model_invocation("check", path, &[], None, None, fine, false, false, true, false, &passthrough);
+        let inv = make_model_invocation(
+            "check",
+            path,
+            &[],
+            None,
+            None,
+            fine,
+            false,
+            false,
+            true,
+            false,
+            &passthrough,
+        );
         let _lock = crate::home::lock(&source.crate_dir)?;
         source.generate(None)?;
         let bin = source.build_checker(&[])?;
-        let mut output = search::local(&bin, &source, &inv, &Case::selected(&inv), search::Show::Nothing, None)?;
+        let mut output = search::local(
+            &bin,
+            &source,
+            &inv,
+            &Case::selected(&inv),
+            search::Show::Nothing,
+            None,
+        )?;
         let result = Outcome::for_run(&inv, "local", &mut output);
         let status = CheckStatus::read(result.status);
         overall = overall.max(status);
@@ -1662,7 +1790,10 @@ fn run_mixed_go_check_json(
     let stdout = String::from_utf8_lossy(&go_out.stdout);
     let go_json = stdout.trim();
     let report = Json::parse(go_json).map_err(|e| {
-        format!("invalid Go checker report: {e}\n{}", String::from_utf8_lossy(&go_out.stderr))
+        format!(
+            "invalid Go checker report: {e}\n{}",
+            String::from_utf8_lossy(&go_out.stderr)
+        )
     })?;
     let go = CheckStatus::read(report.get("outcome").text());
     if go_out.status.code() != Some(go.code().into())
@@ -1672,7 +1803,11 @@ fn run_mixed_go_check_json(
     }
     overall = overall.max(go);
     let exit_code = overall.code();
-    let verdict = if overall == CheckStatus::Pass { "\"pass\"" } else { "null" };
+    let verdict = if overall == CheckStatus::Pass {
+        "\"pass\""
+    } else {
+        "null"
+    };
     println!(
         "{{\"version\":1,\"command\":\"check\",\"kind\":\"go_mixed_check\",\"input\":{},\"outcome\":{},\"verdict\":{verdict},\"exit_code\":{exit_code},\"dg_passed\":{dg_passed},\"dg_failed\":{dg_failed},\"dg_incomplete\":{dg_incomplete},\"dg_results\":[{}],\"go\":{go_json}}}",
         quoted(&mod_dir.to_string_lossy()),

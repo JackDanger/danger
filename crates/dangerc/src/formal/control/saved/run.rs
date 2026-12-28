@@ -28,11 +28,23 @@ impl Run {
     pub fn text(&self) -> String {
         let mut out = Vec::new();
         if !self.values.is_empty() {
-            let values: Vec<String> = self.values.iter().map(|(n, v)| format!("{n} = {v}")).collect();
+            let values: Vec<String> = self
+                .values
+                .iter()
+                .map(|(n, v)| format!("{n} = {v}"))
+                .collect();
             out.push(format!("    with {}", values.join(", ")));
         }
-        out.extend(self.steps.iter().enumerate().map(|(n, s)| format!("    {:>3}. {s}", n + 1)));
-        out.push(format!("    reaches\n        {}", self.ends.join("\n        ")));
+        out.extend(
+            self.steps
+                .iter()
+                .enumerate()
+                .map(|(n, s)| format!("    {:>3}. {s}", n + 1)),
+        );
+        out.push(format!(
+            "    reaches\n        {}",
+            self.ends.join("\n        ")
+        ));
         out.join("\n")
     }
 }
@@ -51,8 +63,16 @@ fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<Optio
     out.extend(like.maps.keys().map(|k| v.maps.get(k).copied()));
     for (k, slot) in like.slots.iter().enumerate() {
         out.push(Some(state.slots[k].pc));
-        out.extend(slot.locals.keys().map(|n| v.slots[k].locals.get(n).map(|l| l.0)));
-        out.extend(slot.arrays.keys().map(|n| v.slots[k].arrays.get(n).copied()));
+        out.extend(
+            slot.locals
+                .keys()
+                .map(|n| v.slots[k].locals.get(n).map(|l| l.0)),
+        );
+        out.extend(
+            slot.arrays
+                .keys()
+                .map(|n| v.slots[k].arrays.get(n).copied()),
+        );
     }
     out
 }
@@ -61,27 +81,46 @@ fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<Optio
 ///
 /// Nothing is reported where the model of a step admits more than the program does.
 pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option<Run> {
-    if !system.world.weak.is_empty() || !system.world.mail.families.is_empty() || system.state.globals.values().any(|v| matches!(v, Val::Opaque(_))) {
+    if !system.world.weak.is_empty()
+        || !system.world.mail.families.is_empty()
+        || system
+            .state
+            .globals
+            .values()
+            .any(|v| matches!(v, Val::Opaque(_)))
+    {
         return None;
     }
     let now = view(terms, &system.state);
     let every = || system.transitions.iter().chain(&system.mirrored);
-    let states: Vec<_> = std::iter::once(&system.init).chain(every().map(|s| &s.next)).collect();
+    let states: Vec<_> = std::iter::once(&system.init)
+        .chain(every().map(|s| &s.next))
+        .collect();
     let unknown = unknown(terms, &system.state, &states);
     if reads(terms, bad, &unknown) {
         return None;
     }
     let follows = |s: &Transition| {
         let ends = s.sites.iter().filter(|s| s.kind.ends()).map(|s| s.when);
-        !s.when.iter().copied().chain(ends).any(|t| reads(terms, t, &unknown))
+        !s.when
+            .iter()
+            .copied()
+            .chain(ends)
+            .any(|t| reads(terms, t, &unknown))
     };
     let vars = leaves(&now, &now, &system.state);
     let known = |after: Vec<Option<T>>| -> Vec<Option<T>> {
-        after.into_iter().zip(&vars).map(|(t, var)| t.filter(|_| var.is_none_or(|var| !unknown.contains(&var)))).collect()
+        after
+            .into_iter()
+            .zip(&vars)
+            .map(|(t, var)| t.filter(|_| var.is_none_or(|var| !unknown.contains(&var))))
+            .collect()
     };
     let first = known(leaves(&now, &view(terms, &system.init), &system.init));
-    let steps: Vec<(&Transition, Vec<Option<T>>)> =
-        every().filter(|s| follows(s)).map(|s| (s, known(leaves(&now, &view(terms, &s.next), &s.next)))).collect();
+    let steps: Vec<(&Transition, Vec<Option<T>>)> = every()
+        .filter(|s| follows(s))
+        .map(|s| (s, known(leaves(&now, &view(terms, &s.next), &s.next))))
+        .collect();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut roll = move || {
         seed ^= seed << 13;
@@ -109,21 +148,36 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         for slot in &system.state.slots {
             let shape = &system.world.procs[slot.set];
             if shape.symbolic {
-                let (lo, hi) = (terms.value(shape.lo, &mut fixed, &mut pick).word(), terms.value(shape.hi, &mut fixed, &mut pick).word());
+                let (lo, hi) = (
+                    terms.value(shape.lo, &mut fixed, &mut pick).word(),
+                    terms.value(shape.hi, &mut fixed, &mut pick).word(),
+                );
                 let k = counts.entry(slot.set).or_default();
                 fixed.insert(slot.index, Value::Word(lo.wrapping_add(*k)));
-                fixed.insert(slot.exists, Value::Word(u64::from(lo.wrapping_add(*k) < hi)));
+                fixed.insert(
+                    slot.exists,
+                    Value::Word(u64::from(lo.wrapping_add(*k) < hi)),
+                );
                 *k += 1;
             }
         }
-        for v in system.state.globals.values().chain(system.state.slots.iter().flat_map(|s| s.locals.values())) {
+        for v in system
+            .state
+            .globals
+            .values()
+            .chain(system.state.slots.iter().flat_map(|s| s.locals.values()))
+        {
             if let Val::Words { len, .. } = v {
                 large |= terms.value(*len, &mut fixed, &mut pick).word() > EXACT;
             }
         }
         let mut memo = fixed.clone();
         memo.extend(system.state.slots.iter().map(|s| (s.pc, Value::Word(0))));
-        large |= system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut pick).word() == 1);
+        large |= system.start_drawn
+            || system
+                .start_sites
+                .iter()
+                .any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut pick).word() == 1);
         if large {
             continue;
         }
@@ -132,17 +186,38 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
             drew = true;
             pick(s)
         };
-        let start: Vec<Option<Value>> = first.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut started))).collect();
-        if drew && first.iter().flatten().any(|t| terms.constants(&[*t]).iter().any(|c| !fixed.contains_key(c) && !absent(terms, *c))) {
+        let start: Vec<Option<Value>> = first
+            .iter()
+            .map(|t| t.map(|t| terms.value(t, &mut memo, &mut started)))
+            .collect();
+        if drew
+            && first.iter().flatten().any(|t| {
+                terms
+                    .constants(&[*t])
+                    .iter()
+                    .any(|c| !fixed.contains_key(c) && !absent(terms, *c))
+            })
+        {
             continue;
         }
         let mut here = fixed.clone();
-        here.extend(vars.iter().zip(&start).filter_map(|(var, v)| Some(((*var)?, v.clone()?))));
-        if system.shape.iter().any(|t| terms.value(*t, &mut here, &mut pick).word() == 0) {
+        here.extend(
+            vars.iter()
+                .zip(&start)
+                .filter_map(|(var, v)| Some(((*var)?, v.clone()?))),
+        );
+        if system
+            .shape
+            .iter()
+            .any(|t| terms.value(*t, &mut here, &mut pick).word() == 0)
+        {
             continue;
         }
         let mut seen: HashSet<String> = HashSet::from([format!("{start:?}")]);
-        let mut nodes = vec![Node { state: start, from: None }];
+        let mut nodes = vec![Node {
+            state: start,
+            from: None,
+        }];
         let mut queue = VecDeque::from([0]);
         while let Some(n) = queue.pop_front() {
             let mut env = fixed.clone();
@@ -167,13 +242,25 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
                         drew = true;
                         pick(s)
                     };
-                    let runs = step.when.iter().all(|t| terms.value(*t, &mut here, &mut choose).word() == 1)
-                        && !step.drawn && !step.sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut here, &mut choose).word() == 1);
+                    let runs = step
+                        .when
+                        .iter()
+                        .all(|t| terms.value(*t, &mut here, &mut choose).word() == 1)
+                        && !step.drawn
+                        && !step.sites.iter().any(|s| {
+                            s.kind.ends() && terms.value(s.when, &mut here, &mut choose).word() == 1
+                        });
                     if runs && nodes.len() < STATES {
-                        let state: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, &mut here, &mut choose))).collect();
+                        let state: Vec<Option<Value>> = after
+                            .iter()
+                            .map(|t| t.map(|t| terms.value(t, &mut here, &mut choose)))
+                            .collect();
                         if seen.insert(format!("{state:?}")) {
                             queue.push_back(nodes.len());
-                            nodes.push(Node { state, from: Some((n, k)) });
+                            nodes.push(Node {
+                                state,
+                                from: Some((n, k)),
+                            });
                         }
                     }
                     if !drew {
@@ -188,18 +275,35 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
 
 /// Whether the constant only fills an option that holds nothing.
 fn absent(terms: &Terms, t: T) -> bool {
-    terms.name_of(t).is_some_and(|n| n == "absent" || n.contains(".unwrap"))
+    terms
+        .name_of(t)
+        .is_some_and(|n| n == "absent" || n.contains(".unwrap"))
 }
 
-fn retrace(terms: &Terms, system: &System<'_>, names: &Names, nodes: &[Node], end: usize, steps: &[(&Transition, Vec<Option<T>>)], env: &Env) -> Run {
+fn retrace(
+    terms: &Terms,
+    system: &System<'_>,
+    names: &Names,
+    nodes: &[Node],
+    end: usize,
+    steps: &[(&Transition, Vec<Option<T>>)],
+    env: &Env,
+) -> Run {
     let mut taken = Vec::new();
     let mut at = end;
     while let Some((before, k)) = nodes[at].from {
         let step = steps[k].0;
         let slot = &system.state.slots[step.slot];
         let shape = &system.world.procs[slot.set];
-        let index = terms.as_bv(slot.index).or_else(|| env.get(&slot.index).map(Value::word)).unwrap_or(0);
-        let who = if shape.domain.is_some() { format!("{}[{index}]", shape.name) } else { shape.name.clone() };
+        let index = terms
+            .as_bv(slot.index)
+            .or_else(|| env.get(&slot.index).map(Value::word))
+            .unwrap_or(0);
+        let who = if shape.domain.is_some() {
+            format!("{}[{index}]", shape.name)
+        } else {
+            shape.name.clone()
+        };
         let l = &system.locations[slot.set][step.from];
         taken.push(format!("{who} at line {} (`{}`)", l.line, l.text));
         at = before;
@@ -211,6 +315,14 @@ fn retrace(terms: &Terms, system: &System<'_>, names: &Names, nodes: &[Node], en
         let lacks = terms.is_constant(t) && !env.contains_key(&t);
         (!lacks).then(|| terms.value(t, &mut known, &mut none).word())
     });
-    let values = system.params.iter().map(|(n, t, _)| (n.clone(), env.get(t).map_or(0, Value::word))).collect();
-    Run { values, steps: taken, ends }
+    let values = system
+        .params
+        .iter()
+        .map(|(n, t, _)| (n.clone(), env.get(t).map_or(0, Value::word)))
+        .collect();
+    Run {
+        values,
+        steps: taken,
+        ends,
+    }
 }

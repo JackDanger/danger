@@ -63,7 +63,10 @@ pub(crate) fn protect_program_args(args: &mut Vec<OsString>) -> Result<(), Strin
     ) {
         return Ok(());
     }
-    let in_go = matches!(crate::cli::detect_project()?, Some(crate::cli::Project::Go(_)));
+    let in_go = matches!(
+        crate::cli::detect_project()?,
+        Some(crate::cli::Project::Go(_))
+    );
     if in_go {
         // Go run handles its own flags and package/program arguments in `go::dispatch`.
         return Ok(());
@@ -241,7 +244,10 @@ fn danger_options(
     if seen.contains("--unproved") && seen.contains("--verdict") {
         return Err("choose either --verdict or --unproved".into());
     }
-    if (seen.contains("--max-states") || seen.contains("--no-liveness") || seen.contains("--allow-slow-storage") || seen.contains("--no-symmetry"))
+    if (seen.contains("--max-states")
+        || seen.contains("--no-liveness")
+        || seen.contains("--allow-slow-storage")
+        || seen.contains("--no-symmetry"))
         && !matches!(cmd.as_str(), "check" | "test")
     {
         return Err("--max-states, --no-liveness, --no-symmetry and --allow-slow-storage apply to model checking only".into());
@@ -304,7 +310,11 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
     // Reserve --prove before a Cargo option can swallow it as a value or
     // force a native check. danger_options validates the entire command.
     if proving {
-        if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--cargo") {
+        if args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--cargo")
+        {
             return Err("--cargo cannot be combined with --prove".into());
         }
         danger_options(args, crate::cli::project()?, None)?;
@@ -333,7 +343,14 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
                 && iter.peek().is_some_and(|s| {
                     !matches!(
                         s.to_str(),
-                        Some("--max-states" | "--no-liveness" | "--no-symmetry" | "--preemptions" | "--fine" | "--allow-slow-storage")
+                        Some(
+                            "--max-states"
+                                | "--no-liveness"
+                                | "--no-symmetry"
+                                | "--preemptions"
+                                | "--fine"
+                                | "--allow-slow-storage"
+                        )
                     )
                 })
             {
@@ -373,11 +390,35 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
                 force_cargo = true;
                 continue;
             }
-            "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
-            | "--model" | "-o" | "--output" | "-w" | "--watch" | "--module" | "--explorer" | "--spec" | "--fine"
-            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--no-symmetry" | "--allow-slow-storage" | "--edition" | "--json"
-            | "--on-host" | "--rattle-deps" | "--arch" | "--memory-model" | "--strict"
-            | "--optimize" | "--synthesize-orderings" => {
+            "--unproved"
+            | "--verdict"
+            | "--trust-deps"
+            | "--target-cpu"
+            | "--variant"
+            | "--model"
+            | "-o"
+            | "--output"
+            | "-w"
+            | "--watch"
+            | "--module"
+            | "--explorer"
+            | "--spec"
+            | "--fine"
+            | "--quick"
+            | "--list"
+            | "--max-states"
+            | "--no-liveness"
+            | "--no-symmetry"
+            | "--allow-slow-storage"
+            | "--edition"
+            | "--json"
+            | "--on-host"
+            | "--rattle-deps"
+            | "--arch"
+            | "--memory-model"
+            | "--strict"
+            | "--optimize"
+            | "--synthesize-orderings" => {
                 danger = true;
                 // Our parser will handle all remaining options and their values.
                 break;

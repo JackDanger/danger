@@ -17,7 +17,10 @@ impl Dir {
     fn new(name: &str) -> Self {
         static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("danger-audit-{name}-{}-{number}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "danger-audit-{name}-{}-{number}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -39,18 +42,28 @@ fn breaks_of(text: &str) -> Vec<String> {
 
 fn remarks_of(text: &str) -> Vec<(String, u32)> {
     let program = parser::parse(lexer::lex(text).unwrap()).unwrap();
-    remarks(&program).into_iter().map(|r| (r.id, r.line)).collect()
+    remarks(&program)
+        .into_iter()
+        .map(|r| (r.id, r.line))
+        .collect()
 }
 
 /// What the ordinary checker, exploring one broken program from its start, says about it.
 fn verdict_of(binary: &Path, number: usize) -> &'static str {
-    let output = Command::new(binary).args(["--no-symmetry", "--fine"]).env("DANGER_BREAK", number.to_string()).output().unwrap();
+    let output = Command::new(binary)
+        .args(["--no-symmetry", "--fine"])
+        .env("DANGER_BREAK", number.to_string())
+        .output()
+        .unwrap();
     match output.status.code() {
         Some(0) => "pass",
         Some(1) => "fail",
         Some(3) => "refused",
         Some(2) if String::from_utf8_lossy(&output.stdout).contains("RESULT: VACUOUS") => "refused",
-        code => panic!("break {number} ended with {code:?}: {}", String::from_utf8_lossy(&output.stdout)),
+        code => panic!(
+            "break {number} ended with {code:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        ),
     }
 }
 
@@ -58,11 +71,18 @@ fn verdict_of(binary: &Path, number: usize) -> &'static str {
 fn agrees(name: &str, text: &str) -> Vec<Finding> {
     let dir = Dir::new(name);
     let source = source(&dir.0, name, text);
-    let request = Request { file: source.file.clone(), ..Request::default() };
+    let request = Request {
+        file: source.file.clone(),
+        ..Request::default()
+    };
     let audit = audit(&source, &request).unwrap();
     assert!(audit.stopped.is_none(), "{name}: {:?}", audit.stopped);
 
-    let mut again = Audit { variants: audit.variants.clone(), model: audit.model.clone(), ..Audit::default() };
+    let mut again = Audit {
+        variants: audit.variants.clone(),
+        model: audit.model.clone(),
+        ..Audit::default()
+    };
     let text = lowered(&source, &mut again, &[]).unwrap();
     let text = text
         .replace(
@@ -72,30 +92,62 @@ fn agrees(name: &str, text: &str) -> Vec<Finding> {
         .replace("danger_rt::audit::run::<TheModel>();", &format!("danger_rt::check::<TheModel>(\"{name}\", danger_rt::Options::from_args())"));
     let dir = source.crate_dir.join("ordinary");
     std::fs::create_dir_all(&dir).unwrap();
-    let ordinary = Source::load(&source.file).map(|s| Source { crate_dir: dir, stem: format!("{name}_ordinary"), ..s }).unwrap();
+    let ordinary = Source::load(&source.file)
+        .map(|s| Source {
+            crate_dir: dir,
+            stem: format!("{name}_ordinary"),
+            ..s
+        })
+        .unwrap();
     let binary = compiled(&ordinary, &audit.variants, &text, Build::Quick).unwrap();
     assert_eq!(verdict_of(&binary, 0), "pass");
     for finding in &audit.findings {
-        let number = again.findings.iter().position(|f| f.made.id == finding.made.id).unwrap() + 1;
+        let number = again
+            .findings
+            .iter()
+            .position(|f| f.made.id == finding.made.id)
+            .unwrap()
+            + 1;
         let expected: &[&str] = match finding.status {
             Status::Noticed => &["fail", "refused"],
             Status::Refused => &["refused", "fail", "pass"],
-            Status::Same | Status::Fewer | Status::Unreceived | Status::Unread | Status::Unnoticed | Status::Unreached => &["pass"],
+            Status::Same
+            | Status::Fewer
+            | Status::Unreceived
+            | Status::Unread
+            | Status::Unnoticed
+            | Status::Unreached => &["pass"],
             Status::Undecided => continue,
         };
         let verdict = verdict_of(&binary, number);
-        assert!(expected.contains(&verdict), "{name}: {} is {:?} ({}), but a check says {verdict}", finding.made.id, finding.status, finding.detail);
+        assert!(
+            expected.contains(&verdict),
+            "{name}: {} is {:?} ({}), but a check says {verdict}",
+            finding.made.id,
+            finding.status,
+            finding.detail
+        );
     }
     audit.findings
 }
 
 fn example(name: &str) -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(name)).unwrap()
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(name),
+    )
+    .unwrap()
 }
 
 #[test]
 fn an_audit_agrees_with_a_check_of_every_broken_program() {
-    for name in ["peterson", "stale_generation", "s3_cleanup", "alternating_bit"] {
+    for name in [
+        "peterson",
+        "stale_generation",
+        "s3_cleanup",
+        "alternating_bit",
+    ] {
         agrees(name, &example(&format!("{name}.dg")));
     }
 }
@@ -117,8 +169,18 @@ expect [] => pass;
 
 #[test]
 fn an_audit_agrees_with_a_check_about_locks_waits_and_progress() {
-    let found = agrees("locked", &format!("{LOCKED}\nproperty ends: always eventually last[0].done();\n"));
-    let status = |id: &str| found.iter().find(|f| f.made.id == id).unwrap_or_else(|| panic!("{id}: {found:?}")).status.clone();
+    let found = agrees(
+        "locked",
+        &format!("{LOCKED}\nproperty ends: always eventually last[0].done();\n"),
+    );
+    let status = |id: &str| {
+        found
+            .iter()
+            .find(|f| f.made.id == id)
+            .unwrap_or_else(|| panic!("{id}: {found:?}"))
+            .status
+            .clone()
+    };
     assert_eq!(status("break_worker_split_ready"), Status::Noticed);
     assert_eq!(status("break_worker_held_m"), Status::Noticed);
     assert_eq!(status("break_last_nowait_ready"), Status::Noticed);
@@ -127,14 +189,24 @@ fn an_audit_agrees_with_a_check_about_locks_waits_and_progress() {
 #[test]
 fn every_kind_of_break_is_made_where_the_program_allows_it() {
     let made = breaks_of(LOCKED);
-    for id in ["break_worker_unlocked_m", "break_worker_held_m", "break_worker_split_ready", "break_worker_drop_ready", "break_last_nowait_ready", "break_last_nowait_m"] {
+    for id in [
+        "break_worker_unlocked_m",
+        "break_worker_held_m",
+        "break_worker_split_ready",
+        "break_worker_drop_ready",
+        "break_last_nowait_ready",
+        "break_last_nowait_m",
+    ] {
         assert!(made.iter().any(|m| m == id), "{id} is not in {made:?}");
     }
     let made = breaks_of(
         "shared a: u8 = 0; shared b: u8 = 0;\nproc p { store a = 1; store b = 1; cas a: 1 => 2; for i in 0..3u8 { fetch a += i; } }\nproc q { if load b == 1 { store b = 2; } }\nexpect [] => pass;",
     );
     for kind in ["_reorder_", "_drop_", "_unchecked_", "_split_", "_short_"] {
-        assert!(made.iter().any(|m| m.contains(kind)), "{kind} is not in {made:?}");
+        assert!(
+            made.iter().any(|m| m.contains(kind)),
+            "{kind} is not in {made:?}"
+        );
     }
 }
 
@@ -147,7 +219,14 @@ fn a_break_keeps_its_name_when_lines_move() {
 fn a_claim_that_no_process_can_change_is_reported_and_one_it_can_is_not() {
     let model = "param N: u8 = 3;\nshared x: u8 = 0;\nshared y: u8 = 0;\nproc p { store x = 1; let v = load y; aux { assert!(v == 0); } }\n";
     let text = format!("{model}invariant fixed: N == 3;\ninvariant unwritten: y == 0;\ninvariant unsigned: x >= 0;\ninvariant good: x <= 1;\ninvariant ends: p[0].done() || x <= 1;\nexpect [] => pass;");
-    assert_eq!(remarks_of(&text), [("fixed".to_string(), 5), ("unwritten".to_string(), 6), ("unsigned".to_string(), 7)]);
+    assert_eq!(
+        remarks_of(&text),
+        [
+            ("fixed".to_string(), 5),
+            ("unwritten".to_string(), 6),
+            ("unsigned".to_string(), 7)
+        ]
+    );
 }
 
 #[test]
@@ -160,9 +239,18 @@ fn a_variant_that_no_expectation_runs_is_reported() {
 #[test]
 #[ignore = "checks one program for each break of each file named in DANGER_AUDIT_FILES"]
 fn an_audit_agrees_with_a_check_of_each_named_file() {
-    for file in std::env::var("DANGER_AUDIT_FILES").unwrap_or_default().split_whitespace() {
+    for file in std::env::var("DANGER_AUDIT_FILES")
+        .unwrap_or_default()
+        .split_whitespace()
+    {
         let name = Path::new(file).file_stem().unwrap().to_str().unwrap();
         let found = agrees(name, &std::fs::read_to_string(file).unwrap());
-        println!("{name}: {} breaks agree", found.iter().filter(|f| f.status != Status::Undecided).count());
+        println!(
+            "{name}: {} breaks agree",
+            found
+                .iter()
+                .filter(|f| f.status != Status::Undecided)
+                .count()
+        );
     }
 }

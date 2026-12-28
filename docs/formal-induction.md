@@ -539,3 +539,11 @@ A `sat` answer needs a complete model. Z3's `-model` option requests it
 only when satisfiable. For `unsat`, the solver must exit successfully after
 a single answer and a completion marker. The result is `Unavailable` for
 unsupported syntax, missing evidence, solver diagnostics or `unknown`.
+
+## Facts the source already proves: a loop's own bound
+
+A `for` loop that the checker lowers hoists its end marker: `for round in 0u64..3 { .. }` carries
+`__end_round` with it, and the loop keeps its own `round < __end_round`. The bound is knowable from
+the source — `danger prove` now hands the fact search a loop-bound fact of its own before any
+suggestion, so the bookkeeping family (a process's rounds against its loop's end) opens with the
+source's own facts rather than racing a suggestion cap.

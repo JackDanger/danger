@@ -20,7 +20,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::graph::{Flags, Graph};
-use super::{successors, Edge, Invariant, LeadsTo, Model, Refinement, StateHash, Step, StepError, Status, PANIC_MESSAGE};
+use super::{
+    successors, Edge, Invariant, LeadsTo, Model, Refinement, StateHash, Status, Step, StepError,
+    PANIC_MESSAGE,
+};
 
 mod suggest;
 
@@ -44,20 +47,42 @@ struct Saw {
 const LONGEST_TEXT: usize = 80;
 
 fn short(text: &str) -> String {
-    if text.chars().count() <= LONGEST_TEXT { text.to_string() } else { text.chars().take(LONGEST_TEXT).chain(" ..".chars()).collect() }
+    if text.chars().count() <= LONGEST_TEXT {
+        text.to_string()
+    } else {
+        text.chars()
+            .take(LONGEST_TEXT)
+            .chain(" ..".chars())
+            .collect()
+    }
 }
 
 /// Tells the audit that the running step read `value` at the statement `site`.
 pub fn saw<T: Hash + std::fmt::Debug>(site: u64, what: &'static str, value: &T) {
     let hash = hash_of(value);
     TEXTS.with(|texts| {
-        texts.borrow_mut().entry((site, hash)).or_insert_with(|| short(&format!("{value:?}")));
+        texts
+            .borrow_mut()
+            .entry((site, hash))
+            .or_insert_with(|| short(&format!("{value:?}")));
     });
-    SAW.with(|saw| saw.borrow_mut().push(Saw { site, value: hash, what }));
+    SAW.with(|saw| {
+        saw.borrow_mut().push(Saw {
+            site,
+            value: hash,
+            what,
+        })
+    });
 }
 
 fn text_of(saw: Saw) -> String {
-    TEXTS.with(|texts| texts.borrow().get(&(saw.site, saw.value)).cloned().unwrap_or_default())
+    TEXTS.with(|texts| {
+        texts
+            .borrow()
+            .get(&(saw.site, saw.value))
+            .cloned()
+            .unwrap_or_default()
+    })
 }
 
 fn forget() {
@@ -69,7 +94,11 @@ fn forget() {
 fn taken<M: Audited>(before: &M::State, after: &M::State, pid: usize) -> Vec<Saw> {
     let saw = SAW.with(|saw| std::mem::take(&mut *saw.borrow_mut()));
     let round = M::retry(before, pid);
-    if round != 0 && round == M::retry(after, pid) { Vec::new() } else { saw }
+    if round != 0 && round == M::retry(after, pid) {
+        Vec::new()
+    } else {
+        saw
+    }
 }
 
 /// Whether the break `number` is on. Every break has a number above zero.
@@ -245,7 +274,10 @@ impl Seen {
 
     /// Processes that know what they never knew together where they stand.
     fn apart(&self, all: &[Standing]) -> Option<Vec<usize>> {
-        groups(all).into_iter().find(|g| self.places.contains(&g.places) && !self.joint.contains(&g.joint)).map(|g| g.pids)
+        groups(all)
+            .into_iter()
+            .find(|g| self.places.contains(&g.places) && !self.joint.contains(&g.joint))
+            .map(|g| g.pids)
     }
 }
 
@@ -269,7 +301,11 @@ impl Goal {
 
     fn expr<M: Audited>(self) -> String {
         let name = M::process_name(self.pid);
-        let name = if name.ends_with(']') { name } else { format!("{name}[0]") };
+        let name = if name.ends_with(']') {
+            name
+        } else {
+            format!("{name}[0]")
+        };
         match self.label {
             None => format!("{name}.done()"),
             Some(label) => format!("{name}.at({})", M::label_names(self.pid)[label as usize]),
@@ -297,12 +333,16 @@ impl<S> Claims<S> {
     }
 
     fn within(&self, s: &S) -> bool {
-        self.constraints.iter().all(|c| quietly(|| (c.holds)(s)).unwrap_or(false))
+        self.constraints
+            .iter()
+            .all(|c| quietly(|| (c.holds)(s)).unwrap_or(false))
     }
 }
 
 fn message() -> String {
-    PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default()
+    PANIC_MESSAGE
+        .with(|m| m.borrow_mut().take())
+        .unwrap_or_default()
 }
 
 /// The answer of code from the model, or its panic.
@@ -311,7 +351,11 @@ fn quietly<T>(ask: impl FnOnce() -> T) -> Result<T, String> {
 }
 
 fn panic_claim(message: &str) -> &'static str {
-    if super::is_overflow(message) || message.contains("overflowed") { "overflow" } else { "panic" }
+    if super::is_overflow(message) || message.contains("overflowed") {
+        "overflow"
+    } else {
+        "panic"
+    }
 }
 
 fn hash_with(kind: u64, fill: impl FnOnce(&mut StateHash)) -> u64 {
@@ -332,7 +376,9 @@ fn view_hash<M: Audited>(s: &M::State, pid: usize) -> Option<u64> {
 }
 
 fn labels_hash<M: Audited>(s: &M::State, processes: usize) -> u64 {
-    hash_with(2, |h| (0..processes).for_each(|pid| h.write_u64(M::labels(s, pid))))
+    hash_with(2, |h| {
+        (0..processes).for_each(|pid| h.write_u64(M::labels(s, pid)))
+    })
 }
 
 fn set_of(name: &str) -> &str {
@@ -351,7 +397,11 @@ fn together<M: Audited>(s: &M::State, names: &[Vec<&'static str>]) -> Vec<Togeth
     for a in 0..names.len() {
         for x in at(a) {
             for b in a + 1..names.len() {
-                all.extend(at(b).filter(|&y| names[a][x as usize] == names[b][y as usize]).map(|y| [(a as u8, x), (b as u8, y)]));
+                all.extend(
+                    at(b)
+                        .filter(|&y| names[a][x as usize] == names[b][y as usize])
+                        .map(|y| [(a as u8, x), (b as u8, y)]),
+                );
             }
         }
     }
@@ -384,7 +434,9 @@ fn mail_hash<M: Audited>(s: &M::State, processes: usize) -> u64 {
 
 /// What the processes know at an end, alone and with the shared state.
 fn last_hashes<M: Audited>(s: &M::State, processes: usize) -> (u64, u64) {
-    let last = hash_with(7, |h| (0..processes).for_each(|pid| view_hash::<M>(s, pid).hash(h)));
+    let last = hash_with(7, |h| {
+        (0..processes).for_each(|pid| view_hash::<M>(s, pid).hash(h))
+    });
     (last, hash_with(8, |h| (last, memory_hash::<M>(s)).hash(h)))
 }
 
@@ -397,7 +449,13 @@ struct Standing {
 }
 
 fn standing<M: Audited>(s: &M::State, processes: usize) -> Vec<Standing> {
-    let of = |pid| Some(Standing { pid, place: hash_with(9 + pid as u64, |h| M::place(s, pid, h)), view: view_hash::<M>(s, pid)? });
+    let of = |pid| {
+        Some(Standing {
+            pid,
+            place: hash_with(9 + pid as u64, |h| M::place(s, pid, h)),
+            view: view_hash::<M>(s, pid)?,
+        })
+    };
     (0..processes).filter_map(of).collect()
 }
 
@@ -413,8 +471,16 @@ struct Group {
 fn groups(all: &[Standing]) -> Vec<Group> {
     let mut found = Vec::new();
     let mut add = |group: &[Standing]| {
-        let hash = |part: fn(&Standing) -> u64| hash_with(group.len() as u64, |h| group.iter().for_each(|one| h.write_u64(part(one))));
-        found.push(Group { pids: group.iter().map(|one| one.pid).collect(), places: hash(|one| one.place), joint: hash(|one| one.view) });
+        let hash = |part: fn(&Standing) -> u64| {
+            hash_with(group.len() as u64, |h| {
+                group.iter().for_each(|one| h.write_u64(part(one)))
+            })
+        };
+        found.push(Group {
+            pids: group.iter().map(|one| one.pid).collect(),
+            places: hash(|one| one.place),
+            joint: hash(|one| one.view),
+        });
     };
     for a in 0..all.len() {
         for b in a + 1..all.len() {
@@ -428,7 +494,11 @@ fn groups(all: &[Standing]) -> Vec<Group> {
 }
 
 /// Each process that is at a label or finished, with a hash of what it sees and the shared state.
-fn beside<M: Audited>(s: &M::State, processes: usize, memory: u64) -> impl Iterator<Item = (usize, Option<u8>, u64)> + '_ {
+fn beside<M: Audited>(
+    s: &M::State,
+    processes: usize,
+    memory: u64,
+) -> impl Iterator<Item = (usize, Option<u8>, u64)> + '_ {
     (0..processes).filter_map(move |pid| {
         let bits = M::labels(s, pid);
         let label = (bits != 0).then(|| bits.trailing_zeros() as u8);
@@ -444,14 +514,20 @@ fn beside<M: Audited>(s: &M::State, processes: usize, memory: u64) -> impl Itera
 fn stopped<M: Model>(s: &M::State, processes: usize) -> Option<(&'static str, String)> {
     let stuck: Vec<String> = (0..processes)
         .filter(|&pid| {
-            let on_lock = || successors::<M>(s, pid).any(|step| matches!(step, Ok(Step::Stopped(Status::BlockedOnLock))));
+            let on_lock = || {
+                successors::<M>(s, pid)
+                    .any(|step| matches!(step, Ok(Step::Stopped(Status::BlockedOnLock))))
+            };
             (!M::is_daemon(pid) && !M::is_done(s, pid)) || on_lock()
         })
         .map(M::process_name)
         .collect();
     crate::hb::take();
     if !stuck.is_empty() {
-        return Some(("deadlock", format!("{} can never move again", stuck.join(" and "))));
+        return Some((
+            "deadlock",
+            format!("{} can never move again", stuck.join(" and ")),
+        ));
     }
     M::leaked(s).map(|why| ("leak", why))
 }
@@ -480,12 +556,17 @@ impl<S: Clone + Eq + Hash> Original<S> {
             processes,
         };
         let mut known: HashMap<Vec<u32>, u32> = HashMap::from([(Vec::new(), 0)]);
-        let fail = |claim: &str, why: String| Failure::Broken { claim: claim.to_string(), why };
+        let fail = |claim: &str, why: String| Failure::Broken {
+            claim: claim.to_string(),
+            why,
+        };
         let holds = |s: &S| {
             for i in &claims.invariants {
                 match quietly(|| (i.holds)(s)) {
                     Ok(true) => {}
-                    Ok(false) => return Err(fail(&i.name, "it is false in a reachable state".into())),
+                    Ok(false) => {
+                        return Err(fail(&i.name, "it is false in a reachable state".into()))
+                    }
                     Err(why) => return Err(fail(&i.name, why)),
                 }
             }
@@ -516,11 +597,20 @@ impl<S: Clone + Eq + Hash> Original<S> {
                                 forget();
                                 continue;
                             }
-                            Err(StepError::StepLimit) => return Err(Failure::Unfinished("one step runs too long".into())),
-                            Err(StepError::Panic { message, .. }) => return Err(fail(panic_claim(&message), message)),
+                            Err(StepError::StepLimit) => {
+                                return Err(Failure::Unfinished("one step runs too long".into()))
+                            }
+                            Err(StepError::Panic { message, .. }) => {
+                                return Err(fail(panic_claim(&message), message))
+                            }
                         };
                         for saw in taken::<M>(&state, &next.state, pid) {
-                            all.seen.reads.entry((pid, saw.site)).or_default().entry(saw.value).or_insert_with(|| text_of(saw));
+                            all.seen
+                                .reads
+                                .entry((pid, saw.site))
+                                .or_default()
+                                .entry(saw.value)
+                                .or_insert_with(|| text_of(saw));
                         }
                         let to = match all.find(&next.state) {
                             Some(id) => id,
@@ -533,11 +623,18 @@ impl<S: Clone + Eq + Hash> Original<S> {
                             }
                         };
                         for step in &claims.steps {
-                            if let Ok(Err(why)) | Err(why) = quietly(|| step.check_step(&state, &next.state)) {
+                            if let Ok(Err(why)) | Err(why) =
+                                quietly(|| step.check_step(&state, &next.state))
+                            {
                                 return Err(fail(step.name(), why));
                             }
                         }
-                        all.links.push(Link { to, pid: pid as u8, sender: next.sender, spurious: next.spurious });
+                        all.links.push(Link {
+                            to,
+                            pid: pid as u8,
+                            sender: next.sender,
+                            spurious: next.spurious,
+                        });
                     }
                 }
                 let mut set = ASKED.with(|a| a.borrow().clone());
@@ -568,14 +665,18 @@ impl<S: Clone + Eq + Hash> Original<S> {
         }
         let names = label_names::<M>(processes);
         for state in &all.states {
-            all.seen.views.extend((0..processes).filter_map(|pid| view_hash::<M>(state, pid)));
+            all.seen
+                .views
+                .extend((0..processes).filter_map(|pid| view_hash::<M>(state, pid)));
             if all.seen.labels.insert(labels_hash::<M>(state, processes)) {
                 all.seen.together.extend(together::<M>(state, &names));
             }
             all.seen.stood(&standing::<M>(state, processes));
             let memory = memory_hash::<M>(state);
             all.seen.memories.insert(memory);
-            all.seen.beside.extend(beside::<M>(state, processes, memory).map(|(_, _, hash)| hash));
+            all.seen
+                .beside
+                .extend(beside::<M>(state, processes, memory).map(|(_, _, hash)| hash));
         }
         Ok(all)
     }
@@ -585,7 +686,11 @@ impl<S: Clone + Eq + Hash> Original<S> {
     }
 
     fn find(&self, s: &S) -> Option<u32> {
-        self.index.get(&hash_of(s))?.iter().copied().find(|&id| self.states[id as usize] == *s)
+        self.index
+            .get(&hash_of(s))?
+            .iter()
+            .copied()
+            .find(|&id| self.states[id as usize] == *s)
     }
 
     fn cell(&self, id: u32, pid: usize) -> usize {
@@ -611,7 +716,10 @@ struct Shown {
 
 enum Answer<S> {
     /// A claim fails on a real run of the broken program.
-    Noticed { claim: String, run: Vec<Shown> },
+    Noticed {
+        claim: String,
+        run: Vec<Shown>,
+    },
     /// The checker gives no pass, though no claim fails.
     Refused(String),
     /// Nothing in the program can tell.
@@ -719,7 +827,11 @@ enum Shows {
 impl<'a, M: Audited> Search<'a, M> {
     fn state(&self, id: u32) -> &M::State {
         let base = self.original.states.len();
-        if (id as usize) < base { &self.original.states[id as usize] } else { &self.fresh[id as usize - base] }
+        if (id as usize) < base {
+            &self.original.states[id as usize]
+        } else {
+            &self.fresh[id as usize - base]
+        }
     }
 
     fn run(&self, at: usize) -> Vec<Shown> {
@@ -757,12 +869,15 @@ impl<'a, M: Audited> Search<'a, M> {
         let processes = self.original.processes;
         let asks = |id: u32| (0..processes).any(|pid| self.original.asks(id, pid, self.number));
         let broken = |id: u32| id >= base || (id as usize) < self.original.expanded && asks(id);
-        let starts: Vec<usize> = (0..self.order.len()).filter(|&at| broken(self.order[at].0)).collect();
+        let starts: Vec<usize> = (0..self.order.len())
+            .filter(|&at| broken(self.order[at].0))
+            .collect();
         let dives = dives.min(starts.len());
         let mut steps = DIVE_STEPS;
         for k in 0..dives {
             let start = starts[k * starts.len() / dives];
-            let mut random = (u64::from(self.number) << 32 | k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut random =
+                (u64::from(self.number) << 32 | k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             let mut below = |n: usize| {
                 random ^= random << 13;
                 random ^= random >> 7;
@@ -779,7 +894,10 @@ impl<'a, M: Audited> Search<'a, M> {
                     before = after;
                 }
                 run.extend(last);
-                Some(Answer::Noticed { claim: claim.to_string(), run })
+                Some(Answer::Noticed {
+                    claim: claim.to_string(),
+                    run,
+                })
             };
             while path.len() < DIVE_LENGTH && self.claims.within(&state) {
                 steps = steps.checked_sub(1)?;
@@ -815,10 +933,19 @@ impl<'a, M: Audited> Search<'a, M> {
                     break;
                 };
                 let mut steps_of = self.claims.steps.iter();
-                let step = steps_of.find(|s| !matches!(quietly(|| s.check_step(&state, &after)), Ok(Ok(())))).map(|s| s.name().to_string());
+                let step = steps_of
+                    .find(|s| !matches!(quietly(|| s.check_step(&state, &after)), Ok(Ok(()))))
+                    .map(|s| s.name().to_string());
                 path.push((after.clone(), pid));
-                let fails = |i: &&Invariant<M::State>| !matches!(quietly(|| (i.holds)(&after)), Ok(true));
-                if let Some(claim) = step.or_else(|| self.claims.invariants.iter().find(fails).map(|i| i.name.clone())) {
+                let fails =
+                    |i: &&Invariant<M::State>| !matches!(quietly(|| (i.holds)(&after)), Ok(true));
+                if let Some(claim) = step.or_else(|| {
+                    self.claims
+                        .invariants
+                        .iter()
+                        .find(fails)
+                        .map(|i| i.name.clone())
+                }) {
                     return noticed(&claim, &path, None);
                 }
                 state = after;
@@ -832,7 +959,9 @@ impl<'a, M: Audited> Search<'a, M> {
         let base = self.original.states.len() as u32;
         self.order.push((0, 0, 0));
         self.place.insert(0, 0);
-        let liveness = !self.claims.leads_to.is_empty() || !self.claims.persistence.is_empty() || !self.original.seen.progress.is_empty();
+        let liveness = !self.claims.leads_to.is_empty()
+            || !self.claims.persistence.is_empty()
+            || !self.original.seen.progress.is_empty();
         let mut rows: Vec<Vec<Edge>> = Vec::new();
         let mut outside = Vec::new();
         let mut difference: Option<Difference> = None;
@@ -854,7 +983,12 @@ impl<'a, M: Audited> Search<'a, M> {
                 at += 1;
                 continue;
             }
-            let cut = at != 0 && if own { self.original.outside[id as usize] } else { !self.claims.within(self.state(id)) };
+            let cut = at != 0
+                && if own {
+                    self.original.outside[id as usize]
+                } else {
+                    !self.claims.within(self.state(id))
+                };
             outside.push(cut);
             if cut {
                 rows.push(row);
@@ -867,7 +1001,12 @@ impl<'a, M: Audited> Search<'a, M> {
                     let original = self.original;
                     for link in original.links(id, pid) {
                         let to = self.visit(link.to, at, pid);
-                        row.push(Edge { to, pid: link.pid as u16, sender: link.sender, spurious: link.spurious });
+                        row.push(Edge {
+                            to,
+                            pid: link.pid as u16,
+                            sender: link.sender,
+                            spurious: link.spurious,
+                        });
                     }
                     continue;
                 }
@@ -883,52 +1022,100 @@ impl<'a, M: Audited> Search<'a, M> {
                             forget();
                             continue;
                         }
-                        Err(StepError::StepLimit) => return Answer::Undecided("one step runs too long".into()),
+                        Err(StepError::StepLimit) => {
+                            return Answer::Undecided("one step runs too long".into())
+                        }
                         Err(StepError::Panic { message, .. }) => {
                             let mut run = self.run(at);
-                            run.push(Shown { who: M::process_name(pid), from: M::location(&state, pid), changes: vec![format!("panics: {message}")] });
-                            return Answer::Noticed { claim: panic_claim(&message).to_string(), run };
+                            run.push(Shown {
+                                who: M::process_name(pid),
+                                from: M::location(&state, pid),
+                                changes: vec![format!("panics: {message}")],
+                            });
+                            return Answer::Noticed {
+                                claim: panic_claim(&message).to_string(),
+                                run,
+                            };
                         }
                     };
                     let read = taken::<M>(&state, &next.state, pid);
-                    let to = match self.original.find(&next.state).or_else(|| self.find_fresh(&next.state)) {
+                    let to = match self
+                        .original
+                        .find(&next.state)
+                        .or_else(|| self.find_fresh(&next.state))
+                    {
                         Some(id) => self.visit(id, at, pid),
                         None => {
                             if self.fresh.len() >= self.limit {
-                                return Answer::Undecided(format!("it reaches more than {} states that the original does not", self.limit));
+                                return Answer::Undecided(format!(
+                                    "it reaches more than {} states that the original does not",
+                                    self.limit
+                                ));
                             }
                             let id = base + self.fresh.len() as u32;
-                            self.fresh_index.entry(hash_of(&next.state)).or_default().push(id);
+                            self.fresh_index
+                                .entry(hash_of(&next.state))
+                                .or_default()
+                                .push(id);
                             self.fresh.push(next.state.clone());
                             let to = self.visit(id, at, pid);
                             for i in &self.claims.invariants {
                                 if !matches!(quietly(|| (i.holds)(&next.state)), Ok(true)) {
-                                    return Answer::Noticed { claim: i.name.clone(), run: self.run(to) };
+                                    return Answer::Noticed {
+                                        claim: i.name.clone(),
+                                        run: self.run(to),
+                                    };
                                 }
                             }
                             if unread.is_none() {
-                                unread = self.unread(&next.state).map(|shows| Difference { at: to, shows, last: None });
+                                unread = self.unread(&next.state).map(|shows| Difference {
+                                    at: to,
+                                    shows,
+                                    last: None,
+                                });
                             }
                             if difference.is_none() {
-                                difference = self.differs(&next.state).map(|shows| Difference { at: to, shows, last: None });
+                                difference = self.differs(&next.state).map(|shows| Difference {
+                                    at: to,
+                                    shows,
+                                    last: None,
+                                });
                             }
                             to
                         }
                     };
                     if difference.is_none() {
-                        let known = |saw: &Saw| self.original.seen.reads.get(&(pid, saw.site)).is_some_and(|all| all.contains_key(&saw.value));
+                        let known = |saw: &Saw| {
+                            self.original
+                                .seen
+                                .reads
+                                .get(&(pid, saw.site))
+                                .is_some_and(|all| all.contains_key(&saw.value))
+                        };
                         if let Some(&saw) = read.iter().find(|saw| !known(saw)) {
-                            difference = Some(Difference { at, shows: Shows::Read(pid, saw), last: Some(shown::<M>(&state, &next.state, pid)) });
+                            difference = Some(Difference {
+                                at,
+                                shows: Shows::Read(pid, saw),
+                                last: Some(shown::<M>(&state, &next.state, pid)),
+                            });
                         }
                     }
                     for step in &self.claims.steps {
                         if !matches!(quietly(|| step.check_step(&state, &next.state)), Ok(Ok(()))) {
                             let mut run = self.run(at);
                             run.push(shown::<M>(&state, &next.state, pid));
-                            return Answer::Noticed { claim: step.name().to_string(), run };
+                            return Answer::Noticed {
+                                claim: step.name().to_string(),
+                                run,
+                            };
                         }
                     }
-                    row.push(Edge { to, pid: pid as u16, sender: next.sender, spurious: next.spurious });
+                    row.push(Edge {
+                        to,
+                        pid: pid as u16,
+                        sender: next.sender,
+                        spurious: next.spurious,
+                    });
                 }
             }
             if row.is_empty() && !ran {
@@ -937,20 +1124,39 @@ impl<'a, M: Audited> Search<'a, M> {
             if ran && row.is_empty() {
                 let state = self.state(id);
                 if let Some((claim, _)) = stopped::<M>(state, processes) {
-                    return Answer::Noticed { claim: claim.to_string(), run: self.run(at) };
+                    return Answer::Noticed {
+                        claim: claim.to_string(),
+                        run: self.run(at),
+                    };
                 }
                 let end = end_hash::<M>(state, processes);
                 ends.insert(end);
-                unreceived |= !self.original.seen.mail.contains(&mail_hash::<M>(state, processes));
+                unreceived |= !self
+                    .original
+                    .seen
+                    .mail
+                    .contains(&mail_hash::<M>(state, processes));
                 if difference.is_none() && !self.original.seen.ends.contains(&end) {
-                    difference = Some(Difference { at, shows: Shows::End, last: None });
+                    difference = Some(Difference {
+                        at,
+                        shows: Shows::End,
+                        last: None,
+                    });
                 }
                 let (last, whole) = last_hashes::<M>(state, processes);
                 if difference.is_none() && !self.original.seen.last.contains(&last) {
-                    difference = Some(Difference { at, shows: Shows::Last, last: None });
+                    difference = Some(Difference {
+                        at,
+                        shows: Shows::Last,
+                        last: None,
+                    });
                 }
                 if unread.is_none() && !self.original.seen.whole.contains(&whole) {
-                    unread = Some(Difference { at, shows: Shows::Whole, last: None });
+                    unread = Some(Difference {
+                        at,
+                        shows: Shows::Whole,
+                        last: None,
+                    });
                 }
             }
             rows.push(if liveness { row } else { Vec::new() });
@@ -962,7 +1168,11 @@ impl<'a, M: Audited> Search<'a, M> {
         if !reached {
             return Answer::Unreached;
         }
-        let ran = Ran::<M> { search: self, rows, outside };
+        let ran = Ran::<M> {
+            search: self,
+            rows,
+            outside,
+        };
         let mut lost = None;
         if liveness {
             match ran.liveness() {
@@ -981,7 +1191,11 @@ impl<'a, M: Audited> Search<'a, M> {
                     Ok(None) => {}
                     Ok(Some(at)) => {
                         lost = Some(goal);
-                        difference = Some(Difference { at, shows: Shows::Lost(goal), last: None });
+                        difference = Some(Difference {
+                            at,
+                            shows: Shows::Lost(goal),
+                            last: None,
+                        });
                         break;
                     }
                 }
@@ -1003,7 +1217,9 @@ impl<'a, M: Audited> Search<'a, M> {
         let witness = self.order[at].0;
         let (what, odd) = self.words(self.state(witness), &shows);
         let here = match shows {
-            Shows::View(pid) => odd.first().and_then(|cell| self.held_here(self.state(witness), pid, cell)),
+            Shows::View(pid) => odd
+                .first()
+                .and_then(|cell| self.held_here(self.state(witness), pid, cell)),
             _ => None,
         };
         let mut states = Vec::new();
@@ -1021,12 +1237,28 @@ impl<'a, M: Audited> Search<'a, M> {
             },
             _ => String::new(),
         };
-        let gap = Gap { differs: what, run, states, lost, odd, here, hint };
-        if nobody { Answer::Unread(gap) } else { Answer::Unnoticed(gap) }
+        let gap = Gap {
+            differs: what,
+            run,
+            states,
+            lost,
+            odd,
+            here,
+            hint,
+        };
+        if nobody {
+            Answer::Unread(gap)
+        } else {
+            Answer::Unnoticed(gap)
+        }
     }
 
     fn find_fresh(&self, s: &M::State) -> Option<u32> {
-        self.fresh_index.get(&hash_of(s))?.iter().copied().find(|&id| self.state(id) == s)
+        self.fresh_index
+            .get(&hash_of(s))?
+            .iter()
+            .copied()
+            .find(|&id| self.state(id) == s)
     }
 
     fn visit(&mut self, id: u32, from: usize, pid: usize) -> usize {
@@ -1044,7 +1276,8 @@ impl<'a, M: Audited> Search<'a, M> {
         if !seen.memories.contains(&memory) {
             return Some(Shows::Memory);
         }
-        let mut new = beside::<M>(s, self.original.processes, memory).filter(|(_, _, hash)| !seen.beside.contains(hash));
+        let mut new = beside::<M>(s, self.original.processes, memory)
+            .filter(|(_, _, hash)| !seen.beside.contains(hash));
         new.next().map(|(pid, label, _)| Shows::Beside(pid, label))
     }
 
@@ -1058,7 +1291,9 @@ impl<'a, M: Audited> Search<'a, M> {
         }
         let seen = &self.original.seen;
         if !seen.labels.contains(&labels_hash::<M>(s, processes)) {
-            let new = together::<M>(s, &label_names::<M>(processes)).into_iter().find(|t| !seen.together.contains(t));
+            let new = together::<M>(s, &label_names::<M>(processes))
+                .into_iter()
+                .find(|t| !seen.together.contains(t));
             if new.is_some() {
                 return new.map(Shows::Labels);
             }
@@ -1068,58 +1303,138 @@ impl<'a, M: Audited> Search<'a, M> {
 
     /// What the original reads there, and one value too many when there are more than `KNOWN`.
     fn known(&self, pid: usize, saw: Saw) -> Vec<String> {
-        self.original.seen.reads.get(&(pid, saw.site)).into_iter().flat_map(|all| all.values()).take(KNOWN + 1).cloned().collect()
+        self.original
+            .seen
+            .reads
+            .get(&(pid, saw.site))
+            .into_iter()
+            .flat_map(|all| all.values())
+            .take(KNOWN + 1)
+            .cloned()
+            .collect()
     }
 
     fn words(&self, s: &M::State, shows: &Shows) -> Told {
         match shows {
-            Shows::Lost(goal) => (format!("`{}` can stay false forever, which it never did before", goal.expr::<M>()), Vec::new()),
+            Shows::Lost(goal) => (
+                format!(
+                    "`{}` can stay false forever, which it never did before",
+                    goal.expr::<M>()
+                ),
+                Vec::new(),
+            ),
             Shows::Labels(pair) => {
-                let goals = pair.map(|(pid, label)| Goal { pid: pid as usize, label: Some(u32::from(label)) }.expr::<M>());
-                let at = pair.map(|(pid, label)| format!("{} at {}", M::process_name(pid as usize), M::label_names(pid as usize)[label as usize]));
-                (format!("{} at once, which never happened before", at.join(" and ")), goals.to_vec())
+                let goals = pair.map(|(pid, label)| {
+                    Goal {
+                        pid: pid as usize,
+                        label: Some(u32::from(label)),
+                    }
+                    .expr::<M>()
+                });
+                let at = pair.map(|(pid, label)| {
+                    format!(
+                        "{} at {}",
+                        M::process_name(pid as usize),
+                        M::label_names(pid as usize)[label as usize]
+                    )
+                });
+                (
+                    format!("{} at once, which never happened before", at.join(" and ")),
+                    goals.to_vec(),
+                )
             }
             &Shows::Read(pid, saw) => {
                 let known = self.known(pid, saw);
                 let ever = match known.len() {
                     0 => "in a step it never took before".to_string(),
                     1..=KNOWN => format!("where it only ever was {}", known.join(", ")),
-                    _ => format!("where it only ever was {} or others", known[..KNOWN].join(", ")),
+                    _ => format!(
+                        "where it only ever was {} or others",
+                        known[..KNOWN].join(", ")
+                    ),
                 };
-                (format!("{} at {} as {}, {ever}", M::process_name(pid), saw.what, text_of(saw)), Vec::new())
+                (
+                    format!(
+                        "{} at {} as {}, {ever}",
+                        M::process_name(pid),
+                        saw.what,
+                        text_of(saw)
+                    ),
+                    Vec::new(),
+                )
             }
-            Shows::Memory => self.odd(s, self.original.states.iter(), "no process reads it, but the program goes on", |cell| matches!(cell.what, What::Shared | What::Aux)),
+            Shows::Memory => self.odd(
+                s,
+                self.original.states.iter(),
+                "no process reads it, but the program goes on",
+                |cell| matches!(cell.what, What::Shared | What::Aux),
+            ),
             &Shows::Beside(pid, label) => {
                 let view = view_hash::<M>(s, pid);
-                let there = self.original.states.iter().filter(|other| view_hash::<M>(other, pid) == view);
+                let there = self
+                    .original
+                    .states
+                    .iter()
+                    .filter(|other| view_hash::<M>(other, pid) == view);
                 let at = label.map_or("done", |label| M::label_names(pid)[label as usize]);
-                let place = format!("no process reads it, but {} with locals it also had before is at {at}", M::process_name(pid));
-                self.odd(s, there, &place, |cell| matches!(cell.what, What::Shared | What::Aux))
+                let place = format!(
+                    "no process reads it, but {} with locals it also had before is at {at}",
+                    M::process_name(pid)
+                );
+                self.odd(s, there, &place, |cell| {
+                    matches!(cell.what, What::Shared | What::Aux)
+                })
             }
             Shows::Joint(pids) => {
-                let place = |s: &M::State| -> Vec<u64> { pids.iter().map(|&pid| hash_with(0, |h| M::place(s, pid, h))).collect() };
+                let place = |s: &M::State| -> Vec<u64> {
+                    pids.iter()
+                        .map(|&pid| hash_with(0, |h| M::place(s, pid, h)))
+                        .collect()
+                };
                 let here = place(s);
-                let there = self.original.states.iter().filter(|other| place(other) == here);
+                let there = self
+                    .original
+                    .states
+                    .iter()
+                    .filter(|other| place(other) == here);
                 let own: Vec<String> = pids.iter().map(|&pid| owner::<M>(pid)).collect();
                 let stand = |pid: usize| {
                     let label = M::labels(s, pid);
-                    let at = if label == 0 { M::location(s, pid) } else { M::label_names(pid)[label.trailing_zeros() as usize].to_string() };
+                    let at = if label == 0 {
+                        M::location(s, pid)
+                    } else {
+                        M::label_names(pid)[label.trailing_zeros() as usize].to_string()
+                    };
                     format!("{} is at {at}", M::process_name(pid))
                 };
                 let stands: Vec<String> = pids.iter().map(|&pid| stand(pid)).collect();
-                self.odd(s, there, &stands.join(" and "), |cell| cell.what == What::Local && own.iter().any(|o| cell.of.starts_with(o)))
+                self.odd(s, there, &stands.join(" and "), |cell| {
+                    cell.what == What::Local && own.iter().any(|o| cell.of.starts_with(o))
+                })
             }
-            Shows::End => self.odd(s, self.ends(), "the program ends", |cell| matches!(cell.what, What::Shared | What::Aux)),
-            Shows::Last => self.odd(s, self.ends(), "the program ends", |cell| cell.what == What::Local),
+            Shows::End => self.odd(s, self.ends(), "the program ends", |cell| {
+                matches!(cell.what, What::Shared | What::Aux)
+            }),
+            Shows::Last => self.odd(s, self.ends(), "the program ends", |cell| {
+                cell.what == What::Local
+            }),
             Shows::Whole => {
                 let place = "no process reads it, but the program ends";
-                self.odd(s, self.ends(), place, |cell| matches!(cell.what, What::Shared | What::Aux | What::Local))
+                self.odd(s, self.ends(), place, |cell| {
+                    matches!(cell.what, What::Shared | What::Aux | What::Local)
+                })
             }
             &Shows::View(pid) => {
                 let (name, at) = (M::process_name(pid), M::location(s, pid));
                 let own = owner::<M>(pid);
-                let there = self.original.states.iter().filter(|other| M::location(other, pid) == at);
-                self.odd(s, there, &format!("{name} is at {at}"), |cell| cell.what == What::Local && cell.of.starts_with(&own))
+                let there = self
+                    .original
+                    .states
+                    .iter()
+                    .filter(|other| M::location(other, pid) == at);
+                self.odd(s, there, &format!("{name} is at {at}"), |cell| {
+                    cell.what == What::Local && cell.of.starts_with(&own)
+                })
             }
         }
     }
@@ -1127,20 +1442,32 @@ impl<'a, M: Audited> Search<'a, M> {
     /// The states in which the original ends.
     fn ends(&self) -> impl Iterator<Item = &M::State> {
         (0..self.original.expanded as u32)
-            .filter(|&id| !self.original.outside[id as usize] && (0..self.original.processes).all(|pid| self.original.links(id, pid).is_empty()))
+            .filter(|&id| {
+                !self.original.outside[id as usize]
+                    && (0..self.original.processes)
+                        .all(|pid| self.original.links(id, pid).is_empty())
+            })
             .map(|id| self.state(id))
     }
 
     /// Says which value a state has that none of the `others` has, or else which few values none of
     /// them has together.
-    fn odd<'s>(&self, s: &M::State, others: impl Iterator<Item = &'s M::State>, place: &str, about: impl Fn(&Cell) -> bool) -> Told
+    fn odd<'s>(
+        &self,
+        s: &M::State,
+        others: impl Iterator<Item = &'s M::State>,
+        place: &str,
+        about: impl Fn(&Cell) -> bool,
+    ) -> Told
     where
         M::State: 's,
     {
         let cells = M::cells(s);
         let mut row = Vec::new();
         M::values(s, &mut row);
-        let chosen = (0..cells.len().min(row.len())).filter(|&c| row[c] != OPAQUE && about(&cells[c])).collect();
+        let chosen = (0..cells.len().min(row.len()))
+            .filter(|&c| row[c] != OPAQUE && about(&cells[c]))
+            .collect();
         let mut odd = Odd::new(cells, row.clone(), chosen);
         for other in others {
             row.clear();
@@ -1165,12 +1492,18 @@ impl<'a, M: Audited> Search<'a, M> {
             .filter(|&p| kind(p) == kind(pid))
             .filter_map(|p| {
                 let wanted = format!("{}{local}", owner::<M>(p));
-                Some((p, cells.iter().position(|c| c.expr == wanted && c.nameable)?))
+                Some((
+                    p,
+                    cells.iter().position(|c| c.expr == wanted && c.nameable)?,
+                ))
             })
             .collect();
         let mut row = Vec::new();
         M::values(s, &mut row);
-        let (value, ty) = own.iter().find(|(p, _)| *p == pid).map(|&(_, c)| (row[c], cells[c].ty))?;
+        let (value, ty) = own
+            .iter()
+            .find(|(p, _)| *p == pid)
+            .map(|&(_, c)| (row[c], cells[c].ty))?;
         let (mut low, mut high, mut seen) = (i64::MAX, i64::MIN, false);
         for other in &self.original.states {
             if own.iter().all(|&(p, _)| M::location(other, p) != at) {
@@ -1188,14 +1521,26 @@ impl<'a, M: Audited> Search<'a, M> {
         if seen || low > high {
             return None;
         }
-        let param = |v: i64| M::params().into_iter().find(|(_, t, p)| *p == v && *t == ty && v > 2).map(|(name, _, _)| name.to_string());
+        let param = |v: i64| {
+            M::params()
+                .into_iter()
+                .find(|(_, t, p)| *p == v && *t == ty && v > 2)
+                .map(|(name, _, _)| name.to_string())
+        };
         let shown = |v: i64| param(v).unwrap_or_else(|| v.to_string());
         let holds = if ty == "bool" {
-            if value == 0 { local.to_string() } else { format!("!{local}") }
+            if value == 0 {
+                local.to_string()
+            } else {
+                format!("!{local}")
+            }
         } else if low == high {
             format!("{local} == {}", shown(low))
         } else if value > high {
-            param(high + 1).map_or_else(|| format!("{local} <= {}", shown(high)), |p| format!("{local} < {p}"))
+            param(high + 1).map_or_else(
+                || format!("{local} <= {}", shown(high)),
+                |p| format!("{local} < {p}"),
+            )
         } else if value < low {
             format!("{local} >= {}", shown(low))
         } else {
@@ -1208,7 +1553,11 @@ impl<'a, M: Audited> Search<'a, M> {
 /// How a claim starts the name of a local of this process.
 fn owner<M: Model>(pid: usize) -> String {
     let name = M::process_name(pid);
-    if name.ends_with(']') { format!("{name}.") } else { format!("{name}[0].") }
+    if name.ends_with(']') {
+        format!("{name}.")
+    } else {
+        format!("{name}[0].")
+    }
 }
 
 /// The search for what a state has that no other has: one value, or else a few together.
@@ -1226,14 +1575,30 @@ struct Odd {
 
 impl Odd {
     fn new(cells: Vec<Cell>, mine: Vec<i64>, chosen: Vec<usize>) -> Self {
-        let whole = chosen.iter().copied().filter(|&c| cells[c].expr == cells[c].of).collect();
+        let whole = chosen
+            .iter()
+            .copied()
+            .filter(|&c| cells[c].expr == cells[c].of)
+            .collect();
         let had = vec![Default::default(); chosen.len()];
-        Odd { cells, mine, chosen, whole, had, apart: HashSet::new() }
+        Odd {
+            cells,
+            mine,
+            chosen,
+            whole,
+            had,
+            apart: HashSet::new(),
+        }
     }
 
     fn compare(&mut self, row: &[i64]) {
         let mut set = vec![0u64; self.whole.len().div_ceil(64)];
-        for (k, _) in self.whole.iter().enumerate().filter(|(_, &c)| row.get(c) != Some(&self.mine[c])) {
+        for (k, _) in self
+            .whole
+            .iter()
+            .enumerate()
+            .filter(|(_, &c)| row.get(c) != Some(&self.mine[c]))
+        {
             set[k / 64] |= 1 << (k % 64);
         }
         if self.apart.len() < COMPARED {
@@ -1247,8 +1612,21 @@ impl Odd {
     }
 
     fn told(&self, place: &str, described: Vec<(String, String)>) -> Told {
-        let Odd { cells, mine, chosen, whole, had, apart } = self;
-        let say = |c: usize, v: i64| if cells[c].ty == "bool" { (v != 0).to_string() } else { v.to_string() };
+        let Odd {
+            cells,
+            mine,
+            chosen,
+            whole,
+            had,
+            apart,
+        } = self;
+        let say = |c: usize, v: i64| {
+            if cells[c].ty == "bool" {
+                (v != 0).to_string()
+            } else {
+                v.to_string()
+            }
+        };
         let (new, odd): (Vec<String>, Vec<String>) = chosen
             .iter()
             .zip(had)
@@ -1257,15 +1635,30 @@ impl Odd {
             .map(|(&c, set)| {
                 let before: Vec<String> = set.iter().take(4).map(|&v| say(c, v)).collect();
                 let more = if set.len() > 4 { " and others" } else { "" };
-                (format!("{} = {}, which was only ever {}{more}", cells[c].expr, say(c, mine[c]), before.join(", ")), cells[c].expr.clone())
+                (
+                    format!(
+                        "{} = {}, which was only ever {}{more}",
+                        cells[c].expr,
+                        say(c, mine[c]),
+                        before.join(", ")
+                    ),
+                    cells[c].expr.clone(),
+                )
             })
             .take(3)
             .unzip();
         if !new.is_empty() {
             return (format!("{place} with {}", new.join("; ")), odd);
         }
-        let texts: HashMap<String, String> = described.into_iter().map(|(key, text)| (key.trim_start_matches("aux ").to_string(), text)).collect();
-        let few = if apart.len() < COMPARED { telling(apart, whole.len()) } else { Vec::new() };
+        let texts: HashMap<String, String> = described
+            .into_iter()
+            .map(|(key, text)| (key.trim_start_matches("aux ").to_string(), text))
+            .collect();
+        let few = if apart.len() < COMPARED {
+            telling(apart, whole.len())
+        } else {
+            Vec::new()
+        };
         let of: Vec<&str> = few.iter().map(|&k| cells[whole[k]].of.as_str()).collect();
         let mut said: Vec<String> = few
             .iter()
@@ -1274,8 +1667,17 @@ impl Odd {
                 if !cell.coded {
                     return format!("{} = {}", cell.of, say(whole[k], mine[whole[k]]));
                 }
-                let root = cell.of.trim_start_matches('*').split(['.', '[']).next().unwrap_or_default();
-                let names = [cell.of.clone(), cell.of.replacen("[0]", "", 1), root.to_string()];
+                let root = cell
+                    .of
+                    .trim_start_matches('*')
+                    .split(['.', '['])
+                    .next()
+                    .unwrap_or_default();
+                let names = [
+                    cell.of.clone(),
+                    cell.of.replacen("[0]", "", 1),
+                    root.to_string(),
+                ];
                 match names.iter().find_map(|name| Some((name, texts.get(name)?))) {
                     Some((name, text)) if name == root => format!("{root} = {}", short(text)),
                     Some((_, text)) => format!("{} = {}", cell.of, short(text)),
@@ -1284,13 +1686,32 @@ impl Odd {
             })
             .collect();
         said.dedup();
-        let odd = cells.iter().filter(|cell| of.contains(&cell.of.as_str())).map(|cell| cell.expr.clone()).collect();
+        let odd = cells
+            .iter()
+            .filter(|cell| of.contains(&cell.of.as_str()))
+            .map(|cell| cell.expr.clone())
+            .collect();
         if said.is_empty() {
-            (format!("{place} with values never seen together there"), odd)
+            (
+                format!("{place} with values never seen together there"),
+                odd,
+            )
         } else if said.len() > TOLD {
-            (format!("{place} with {} and others, never seen together there", said[..TOLD].join(" and ")), odd)
+            (
+                format!(
+                    "{place} with {} and others, never seen together there",
+                    said[..TOLD].join(" and ")
+                ),
+                odd,
+            )
         } else {
-            (format!("{place} with {}, never seen together there", said.join(" and ")), odd)
+            (
+                format!(
+                    "{place} with {}, never seen together there",
+                    said.join(" and ")
+                ),
+                odd,
+            )
         }
     }
 }
@@ -1303,7 +1724,10 @@ fn telling(apart: &HashSet<Vec<u64>>, count: usize) -> Vec<usize> {
     }
     let mut kept: Vec<usize> = (0..count).collect();
     for k in (0..count).rev() {
-        let others = |set: &Vec<u64>| kept.iter().any(|&o| o != k && set[o / 64] & (1 << (o % 64)) != 0);
+        let others = |set: &Vec<u64>| {
+            kept.iter()
+                .any(|&o| o != k && set[o / 64] & (1 << (o % 64)) != 0)
+        };
         if apart.iter().all(others) {
             kept.retain(|&o| o != k);
         }
@@ -1319,7 +1743,9 @@ struct Ran<'a, M: Audited> {
 }
 
 fn fair_mask<M: Model>(processes: usize) -> u64 {
-    (0..processes).filter(|&p| M::is_fair(p)).fold(0, |mask, p| mask | 1 << p)
+    (0..processes)
+        .filter(|&p| M::is_fair(p))
+        .fold(0, |mask, p| mask | 1 << p)
 }
 
 fn graph_of(rows: &[Vec<Edge>]) -> Result<Graph, String> {
@@ -1335,7 +1761,13 @@ fn graph_of(rows: &[Vec<Edge>]) -> Result<Graph, String> {
 }
 
 /// A state from which a fair run never satisfies `q` again after `p`, if there is one.
-fn escapes(graph: &Graph, p: &Flags, q: &Flags, fair: u64, outside: &dyn Fn(usize) -> bool) -> Result<Option<usize>, String> {
+fn escapes(
+    graph: &Graph,
+    p: &Flags,
+    q: &Flags,
+    fair: u64,
+    outside: &dyn Fn(usize) -> bool,
+) -> Result<Option<usize>, String> {
     let text = |e: std::io::Error| e.to_string();
     if p.count_without(q) == 0 {
         return Ok(None);
@@ -1346,23 +1778,35 @@ fn escapes(graph: &Graph, p: &Flags, q: &Flags, fair: u64, outside: &dyn Fn(usiz
             return Ok(Some(id));
         }
     }
-    let component = graph.fair_component(fair, &|id| pending.get(id), None).map_err(text)?;
+    let component = graph
+        .fair_component(fair, &|id| pending.get(id), None)
+        .map_err(text)?;
     Ok(component.map(|(states, _)| states[0]))
 }
 
 /// A state outside `p` that a fair run comes back to forever, if there is one.
-fn leaves(graph: &Graph, p: &Flags, fair: u64, outside: &dyn Fn(usize) -> bool) -> Result<Option<usize>, String> {
+fn leaves(
+    graph: &Graph,
+    p: &Flags,
+    fair: u64,
+    outside: &dyn Fn(usize) -> bool,
+) -> Result<Option<usize>, String> {
     let text = |e: std::io::Error| e.to_string();
     for id in 0..graph.len() {
         if !p.get(id) && !outside(id) && graph.row(id).map_err(text)?.permits_stutter(fair) {
             return Ok(Some(id));
         }
     }
-    let component = graph.fair_component(fair, &|_| true, Some(&|id| !p.get(id))).map_err(text)?;
+    let component = graph
+        .fair_component(fair, &|_| true, Some(&|id| !p.get(id)))
+        .map_err(text)?;
     Ok(component.map(|(states, _)| states[0]))
 }
 
-fn flags<S>(states: impl Iterator<Item = S>, holds: impl Fn(S) -> Result<bool, String>) -> Result<Flags, String> {
+fn flags<S>(
+    states: impl Iterator<Item = S>,
+    holds: impl Fn(S) -> Result<bool, String>,
+) -> Result<Flags, String> {
     let mut all = Flags::default();
     for s in states {
         all.push(holds(s)?);
@@ -1372,7 +1816,10 @@ fn flags<S>(states: impl Iterator<Item = S>, holds: impl Fn(S) -> Result<bool, S
 
 impl<M: Audited> Ran<'_, M> {
     fn states(&self) -> impl Iterator<Item = &M::State> {
-        self.search.order.iter().map(|&(id, _, _)| self.search.state(id))
+        self.search
+            .order
+            .iter()
+            .map(|&(id, _, _)| self.search.state(id))
     }
 
     /// The claim about whole runs that fails, or the one that was never put to the test.
@@ -1386,7 +1833,10 @@ impl<M: Audited> Ran<'_, M> {
         let outside = |id: usize| self.outside[id];
         let noticed = |claim: &str, at: usize| {
             let claim = claim.split('[').next().unwrap_or_default().to_string();
-            Ok(Some(Answer::Noticed { claim, run: self.search.run(at) }))
+            Ok(Some(Answer::Noticed {
+                claim,
+                run: self.search.run(at),
+            }))
         };
         let mut triggered: HashMap<&str, bool> = HashMap::new();
         for property in &claims.leads_to {
@@ -1395,7 +1845,9 @@ impl<M: Audited> Ran<'_, M> {
             if let Some(at) = escapes(&graph, &p, &q, fair, &outside)? {
                 return noticed(&property.name, at);
             }
-            *triggered.entry(property.name.split('[').next().unwrap_or_default()).or_default() |= p.any();
+            *triggered
+                .entry(property.name.split('[').next().unwrap_or_default())
+                .or_default() |= p.any();
         }
         for property in &claims.persistence {
             let p = flags(self.states(), |s| quietly(|| (property.holds)(s)))?;
@@ -1411,7 +1863,13 @@ impl<M: Audited> Ran<'_, M> {
         let graph = graph_of(&self.rows)?;
         let always = flags(self.states(), |_| Ok(true))?;
         let q = flags(self.states(), |s| Ok(goal.holds::<M>(s)))?;
-        escapes(&graph, &always, &q, fair_mask::<M>(self.search.original.processes), &|id| self.outside[id])
+        escapes(
+            &graph,
+            &always,
+            &q,
+            fair_mask::<M>(self.search.original.processes),
+            &|id| self.outside[id],
+        )
     }
 }
 
@@ -1419,10 +1877,16 @@ fn shown<M: Model>(before: &M::State, after: &M::State, pid: usize) -> Shown {
     let changes = M::describe(before)
         .into_iter()
         .zip(M::describe(after))
-        .filter(|((key, old), (_, new))| old != new && !key.ends_with(".pc") && !key.contains("__danger"))
+        .filter(|((key, old), (_, new))| {
+            old != new && !key.ends_with(".pc") && !key.contains("__danger")
+        })
         .map(|((key, old), (_, new))| format!("{key}: {old} -> {new}"))
         .collect();
-    Shown { who: M::process_name(pid), from: M::location(before, pid), changes }
+    Shown {
+        who: M::process_name(pid),
+        from: M::location(before, pid),
+        changes,
+    }
 }
 
 struct Options {
@@ -1439,18 +1903,45 @@ struct Options {
 
 impl Options {
     fn from_args() -> Self {
-        let mut options = Options { states: 400_000, fresh: 100_000, wide: false, quick: false, only: None, suggest: true };
+        let mut options = Options {
+            states: 400_000,
+            fresh: 100_000,
+            wide: false,
+            quick: false,
+            only: None,
+            suggest: true,
+        };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             let mut number = || args.next().and_then(|v| v.parse().ok()).unwrap_or(1);
             match arg.as_str() {
                 "--max-states" => {
                     let states = number();
-                    options = Options { states, fresh: states, wide: true, ..options };
+                    options = Options {
+                        states,
+                        fresh: states,
+                        wide: true,
+                        ..options
+                    };
                 }
-                "--quick" => options = Options { states: QUICK_STATES, fresh: QUICK_STATES, quick: true, ..options },
+                "--quick" => {
+                    options = Options {
+                        states: QUICK_STATES,
+                        fresh: QUICK_STATES,
+                        quick: true,
+                        ..options
+                    }
+                }
                 "--no-suggest" => options.suggest = false,
-                "--only" => options.only = Some(args.next().unwrap_or_default().split(',').filter_map(|n| n.parse().ok()).collect()),
+                "--only" => {
+                    options.only = Some(
+                        args.next()
+                            .unwrap_or_default()
+                            .split(',')
+                            .filter_map(|n| n.parse().ok())
+                            .collect(),
+                    )
+                }
                 _ => {}
             }
         }
@@ -1464,7 +1955,12 @@ fn field(text: &str) -> String {
 
 fn print_run(number: u32, run: &[Shown]) {
     for step in run {
-        println!("step\t{number}\t{}\t{}\t{}", field(&step.who), field(&step.from), field(&step.changes.join("; ")));
+        println!(
+            "step\t{number}\t{}\t{}\t{}",
+            field(&step.who),
+            field(&step.from),
+            field(&step.changes.join("; "))
+        );
     }
 }
 
@@ -1485,7 +1981,9 @@ where
         Ok(original) => original,
         Err(failure) => {
             match failure {
-                Failure::Broken { claim, why } => println!("original\tbroken\t{}\t{}", field(&claim), field(&why)),
+                Failure::Broken { claim, why } => {
+                    println!("original\tbroken\t{}\t{}", field(&claim), field(&why))
+                }
                 Failure::Refused(why) => println!("original\trefused\t\t{}", field(&why)),
                 Failure::Unfinished(why) => println!("original\tundecided\t\t{}", field(&why)),
             }
@@ -1496,7 +1994,10 @@ where
         match progress::<M>(&original) {
             Ok(Ok(goals)) => original.seen.progress = goals,
             Ok(Err(Stop::Broken(claim))) => {
-                println!("original\tbroken\t{}\tit fails on a fair run", field(&claim));
+                println!(
+                    "original\tbroken\t{}\tit fails on a fair run",
+                    field(&claim)
+                );
                 return;
             }
             Ok(Err(Stop::Vacuous(why))) => {
@@ -1509,30 +2010,49 @@ where
             }
         }
     }
-    let bound = if options.states < asked { "memory" } else { "states" };
-    println!("original\tpass\t{}\t{}", original.states.len(), if original.complete() { "complete" } else { bound });
+    let bound = if options.states < asked {
+        "memory"
+    } else {
+        "states"
+    };
+    println!(
+        "original\tpass\t{}\t{}",
+        original.states.len(),
+        if original.complete() {
+            "complete"
+        } else {
+            bound
+        }
+    );
     if options.quick && !original.complete() {
         return;
     }
 
-    let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::BREAKS).collect());
-    let answers = in_parallel(numbers.len(), || Claims::of::<M>(), |claims, k| {
-        ON.with(|on| on.set(numbers[k]));
-        let search = Search::<M> {
-            original: &original,
-            claims,
-            number: numbers[k],
-            limit: options.fresh,
-            fresh: Vec::new(),
-            fresh_index: HashMap::new(),
-            order: Vec::new(),
-            place: HashMap::new(),
-        };
-        let answer = search.answer(if options.quick { 0 } else { DIVES });
-        crate::hb::take();
-        ON.with(|on| on.set(0));
-        answer
-    });
+    let numbers: Vec<u32> = options
+        .only
+        .clone()
+        .unwrap_or_else(|| (1..=M::BREAKS).collect());
+    let answers = in_parallel(
+        numbers.len(),
+        || Claims::of::<M>(),
+        |claims, k| {
+            ON.with(|on| on.set(numbers[k]));
+            let search = Search::<M> {
+                original: &original,
+                claims,
+                number: numbers[k],
+                limit: options.fresh,
+                fresh: Vec::new(),
+                fresh_index: HashMap::new(),
+                order: Vec::new(),
+                place: HashMap::new(),
+            };
+            let answer = search.answer(if options.quick { 0 } else { DIVES });
+            crate::hb::take();
+            ON.with(|on| on.set(0));
+            answer
+        },
+    );
     let mut gaps = Vec::new();
     for (&number, answer) in numbers.iter().zip(answers) {
         let say = |status: &str, detail: &str, run: &[Shown]| {
@@ -1543,8 +2063,16 @@ where
             Answer::Noticed { claim, run } => say("noticed", &claim, &run),
             Answer::Refused(why) => say("refused", &why, &[]),
             Answer::Same => say("same", "", &[]),
-            Answer::Fewer => say("fewer", "it shows nothing new, but some ends of the program are out of its reach", &[]),
-            Answer::Unreceived => say("unreceived", "it ends with other messages waiting, and nobody receives them", &[]),
+            Answer::Fewer => say(
+                "fewer",
+                "it shows nothing new, but some ends of the program are out of its reach",
+                &[],
+            ),
+            Answer::Unreceived => say(
+                "unreceived",
+                "it ends with other messages waiting, and nobody receives them",
+                &[],
+            ),
             Answer::Undecided(why) => say("undecided", &why, &[]),
             Answer::Unreached => say("unreached", "", &[]),
             Answer::Unnoticed(gap) => {
@@ -1563,7 +2091,14 @@ where
     if options.suggest && !gaps.is_empty() {
         for claim in suggest::claims::<M>(&original, &gaps) {
             let numbers: Vec<String> = claim.breaks.iter().map(u32::to_string).collect();
-            println!("{}\t{}\t{}\t{}\t{}", if claim.spare { "spare" } else { "claim" }, claim.kind, numbers.join(","), field(&claim.name), field(&claim.expr));
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                if claim.spare { "spare" } else { "claim" },
+                claim.kind,
+                numbers.join(","),
+                field(&claim.name),
+                field(&claim.expr)
+            );
         }
     }
 }
@@ -1576,8 +2111,14 @@ enum Stop {
 
 /// Why a claim whose left side is never true keeps the checker from giving a pass.
 fn idle(triggered: &HashMap<&str, bool>) -> Option<String> {
-    let name = triggered.iter().filter(|(_, any)| !**any).map(|(name, _)| *name).min()?;
-    Some(format!("`{name}` is never triggered, so the checker gives no pass"))
+    let name = triggered
+        .iter()
+        .filter(|(_, any)| !**any)
+        .map(|(name, _)| *name)
+        .min()?;
+    Some(format!(
+        "`{name}` is never triggered, so the checker gives no pass"
+    ))
 }
 
 /// The goals that every fair run of the original reaches again and again, or a claim about whole
@@ -1588,7 +2129,12 @@ fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Vec<Goal
         .map(|id| {
             (0..original.processes)
                 .flat_map(|pid| original.links(id, pid))
-                .map(|l| Edge { to: l.to as usize, pid: l.pid as u16, sender: l.sender, spurious: l.spurious })
+                .map(|l| Edge {
+                    to: l.to as usize,
+                    pid: l.pid as u16,
+                    sender: l.sender,
+                    spurious: l.spurious,
+                })
                 .collect()
         })
         .collect();
@@ -1603,7 +2149,9 @@ fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Vec<Goal
         if escapes(&graph, &p, &q, fair, &outside)?.is_some() {
             return Ok(Err(Stop::Broken(property.name.clone())));
         }
-        *triggered.entry(property.name.split('[').next().unwrap_or_default()).or_default() |= p.any();
+        *triggered
+            .entry(property.name.split('[').next().unwrap_or_default())
+            .or_default() |= p.any();
     }
     if let Some(why) = idle(&triggered) {
         return Ok(Err(Stop::Vacuous(why)));
@@ -1631,9 +2179,16 @@ fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Vec<Goal
 
 /// `work(k)` for each `k`, in order, computed on every core. The answers do not depend on which
 /// thread computes which.
-fn in_parallel<T: Send, C>(count: usize, each: impl Fn() -> C + Sync, work: impl Fn(&C, usize) -> T + Sync) -> Vec<T> {
+fn in_parallel<T: Send, C>(
+    count: usize,
+    each: impl Fn() -> C + Sync,
+    work: impl Fn(&C, usize) -> T + Sync,
+) -> Vec<T> {
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS).min(count.max(1));
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(THREADS)
+        .min(count.max(1));
     let mut all: Vec<(usize, T)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
@@ -1650,9 +2205,11 @@ fn in_parallel<T: Send, C>(count: usize, each: impl Fn() -> C + Sync, work: impl
                 })
             })
             .collect();
-        workers.into_iter().flat_map(|w| w.join().expect("an audit thread does not panic")).collect()
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("an audit thread does not panic"))
+            .collect()
     });
     all.sort_by_key(|(k, _)| *k);
     all.into_iter().map(|(_, t)| t).collect()
 }
-

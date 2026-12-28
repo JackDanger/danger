@@ -40,10 +40,14 @@ struct Project(PathBuf);
 
 impl Project {
     fn new(label: &str, model: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("danger-progress-{label}-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("danger-progress-{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         let p = Self(path);
-        p.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n");
+        p.write(
+            "Cargo.toml",
+            "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
+        );
         p.write("src/main.rs", "fn main() {}");
         p.write("sweep.dg", model);
         p.script("z3", SOLVED);
@@ -68,7 +72,10 @@ impl Project {
         let paths = std::iter::once(self.0.join("bin")).chain(std::env::split_paths(&path));
         c.current_dir(&self.0)
             .env("PATH", std::env::join_paths(paths).unwrap())
-            .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .env(
+                "DANGER_HOME",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            )
             .env("DANGER_TARGET_DIR", self.0.join("target"))
             .env("CARGO_TARGET_DIR", self.0.join("build"))
             .env("CARGO_NET_OFFLINE", "true");
@@ -100,7 +107,10 @@ fn result(output: Output, success: bool) -> String {
         assert!(text.contains(r#""outcome":"pass""#), "{text}");
         assert!(text.contains(r#""proof":{"#), "{text}");
     } else {
-        assert!(text.contains(r#""outcome":"error","verdict":null"#), "{text}");
+        assert!(
+            text.contains(r#""outcome":"error","verdict":null"#),
+            "{text}"
+        );
     }
     text
 }
@@ -109,8 +119,14 @@ fn result(output: Output, success: bool) -> String {
 fn the_proof_report_records_the_progress_argument() {
     let p = Project::new("record", SWEEP);
     let out = p.json(&["check", "sweep.dg", "--prove"], true);
-    assert!(out.contains(r#""analysis":"progress","severity":"pass""#), "{out}");
-    assert!(out.contains(r#""analysis":"unbounded","severity":"pass""#), "{out}");
+    assert!(
+        out.contains(r#""analysis":"progress","severity":"pass""#),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#""analysis":"unbounded","severity":"pass""#),
+        "{out}"
+    );
     // The explicit assumptions the argument rests on, named in the report:
     assert!(out.contains("weak fairness for recovery_pass"), "{out}");
     assert!(out.contains("no fairness assumed for sweep"), "{out}");
@@ -122,11 +138,28 @@ fn the_proof_report_records_the_progress_argument() {
 #[test]
 fn killing_liveness_kills_the_progress_argument() {
     let p = Project::new("no-live", SWEEP);
-    let output = p.cmd().args(["check", "sweep.dg", "--json", "--prove", "--", "--no-liveness"]).output().unwrap();
+    let output = p
+        .cmd()
+        .args([
+            "check",
+            "sweep.dg",
+            "--json",
+            "--prove",
+            "--",
+            "--no-liveness",
+        ])
+        .output()
+        .unwrap();
     let out = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_eq!(output.status.code(), Some(2), "{out}");
-    assert!(out.contains(r#""outcome":"incomplete","verdict":null"#), "{out}");
-    assert!(out.contains("property `the_failed_object_clears_after_recovery` has no progress argument"), "{out}");
+    assert!(
+        out.contains(r#""outcome":"incomplete","verdict":null"#),
+        "{out}"
+    );
+    assert!(
+        out.contains("property `the_failed_object_clears_after_recovery` has no progress argument"),
+        "{out}"
+    );
     assert!(out.contains("no progress argument"), "{out}");
     assert!(out.contains("safety only"), "{out}");
 }
@@ -135,9 +168,15 @@ fn killing_liveness_kills_the_progress_argument() {
 fn fine_mode_and_a_recovery_block_are_recorded() {
     let p = Project::new("fine", &format!("{SWEEP}\nrecovery {{}}\n"));
     let out = p.json(&["check", "sweep.dg", "--prove", "--fine"], true);
-    assert!(out.contains(r#""analysis":"progress","severity":"pass""#), "{out}");
+    assert!(
+        out.contains(r#""analysis":"progress","severity":"pass""#),
+        "{out}"
+    );
     assert!(out.contains("in the fine mode"), "{out}");
-    assert!(out.contains("recovery: the 1 block the model declares at line"), "{out}");
+    assert!(
+        out.contains("recovery: the 1 block the model declares at line"),
+        "{out}"
+    );
 }
 
 /// One permanently failing S3 cleanup must not starve the healthy siblings,
@@ -145,21 +184,37 @@ fn fine_mode_and_a_recovery_block_are_recorded() {
 /// the whole sweep is rejected.
 #[test]
 fn the_s3_cleanup_example_covers_failure_starvation_and_recovery() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("examples").join("s3_cleanup.dg");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("examples")
+        .join("s3_cleanup.dg");
     let p = Project::new("s3", &fs::read_to_string(path).unwrap());
-    let output = p.cmd().args(["test", "sweep.dg", "--json"]).output().unwrap();
+    let output = p
+        .cmd()
+        .args(["test", "sweep.dg", "--json"])
+        .output()
+        .unwrap();
     let out = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_eq!(output.status.code(), Some(0), "{out}");
     assert!(out.contains(r#""passed":4,"failed":0"#), "{out}");
 
     let output = p
         .cmd()
-        .args(["check", "sweep.dg", "--variant", "whole_sweep_abort", "--json"])
+        .args([
+            "check",
+            "sweep.dg",
+            "--variant",
+            "whole_sweep_abort",
+            "--json",
+        ])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(text.contains("LIVENESS VIOLATED: `healthy_siblings_are_not_starved`"), "{text}");
+    assert!(
+        text.contains("LIVENESS VIOLATED: `healthy_siblings_are_not_starved`"),
+        "{text}"
+    );
     assert!(
         text.contains("the system stops before the goal holds")
             || text.contains("a fair behavior cycles forever without reaching the goal"),
@@ -172,6 +227,9 @@ fn variants_no_longer_block_the_induction() {
     let even = "variant changed;\nshared seq: u8 = 0;\nproc worker[i in 0..2] { if changed { fetch seq |= 2; } else { fetch seq += 2; } }\ninvariant even: (seq & 1) == 0;\nexpect [] => pass;";
     let p = Project::new("variants", even);
     let out = p.json(&["check", "sweep.dg", "--prove"], true);
-    assert!(out.contains(r#""analysis":"unbounded","severity":"pass""#), "{out}");
+    assert!(
+        out.contains(r#""analysis":"unbounded","severity":"pass""#),
+        "{out}"
+    );
     assert!(!out.contains(r#""analysis":"progress""#), "{out}");
 }

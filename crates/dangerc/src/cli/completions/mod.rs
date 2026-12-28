@@ -60,7 +60,9 @@ fn flags(cmd: &str) -> String {
         "check" => format!("{CARGO} {CHECK} --rattle-deps --model --variant --spec"),
         "test" => format!("{CARGO} {CHECK} --quick --list --no-run --no-fail-fast"),
         "prove" => "--try --variant --model --check --fresh --json".into(),
-        "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
+        "new" | "init" => {
+            "--rattle --model --go --lib --bin --edition --name --vcs --offline".into()
+        }
         "audit" => "--variant --model --max-states --json --verbose".into(),
         "demo" => "--source --trace".into(),
         "emit" => "--go --model --variant --output".into(),

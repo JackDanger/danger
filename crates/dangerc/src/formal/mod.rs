@@ -16,26 +16,26 @@ pub mod abstract_interp;
 pub mod antt;
 pub mod bind;
 pub(crate) mod claims;
-pub(crate) mod control;
 pub mod contracts;
+pub(crate) mod control;
 pub mod csl;
 pub mod distributed;
 pub mod dpor;
 pub mod durability;
 pub mod loc_prove;
 pub mod pack;
-pub mod progress;
 pub mod prob_timing;
+pub mod progress;
 pub mod refinement;
 mod scalar;
 pub mod session;
-pub mod translation_val;
 #[cfg(test)]
 mod soundness;
-pub mod unbounded;
-pub mod weak_mem;
 #[cfg(test)]
 mod tests;
+pub mod translation_val;
+pub mod unbounded;
+pub mod weak_mem;
 
 use std::path::{Path, PathBuf};
 
@@ -154,8 +154,19 @@ pub struct Certificate {
 
 impl Certificate {
     /// The scope of an engine that reads each param at the model's value.
-    fn at_model_values(invariant: &str, engine: Engine, arithmetic: Arithmetic, program: &Program, variants: &[String]) -> Self {
-        let params = program.params.iter().map(|p| (p.name.clone(), ParamScope::Only(crate::lexer::render(&p.value))));
+    fn at_model_values(
+        invariant: &str,
+        engine: Engine,
+        arithmetic: Arithmetic,
+        program: &Program,
+        variants: &[String],
+    ) -> Self {
+        let params = program.params.iter().map(|p| {
+            (
+                p.name.clone(),
+                ParamScope::Only(crate::lexer::render(&p.value)),
+            )
+        });
         Certificate {
             kind: Kind::Invariant,
             invariant: invariant.to_owned(),
@@ -174,7 +185,9 @@ impl Certificate {
 
 fn memory_order(program: &Program) -> MemoryOrder {
     match crate::sema::analyze(program) {
-        Ok((symbols, _)) if symbols.weak.is_empty() && symbols.havoc.is_empty() => MemoryOrder::SequentiallyConsistent,
+        Ok((symbols, _)) if symbols.weak.is_empty() && symbols.havoc.is_empty() => {
+            MemoryOrder::SequentiallyConsistent
+        }
         _ => MemoryOrder::Weaker,
     }
 }
@@ -193,8 +206,21 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn pass(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Pass, line, message: message.into(), certificate: None, subject: None }
+    pub fn pass(
+        module: &str,
+        analysis: &'static str,
+        line: Option<u32>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            module: module.to_owned(),
+            analysis,
+            severity: Severity::Pass,
+            line,
+            message: message.into(),
+            certificate: None,
+            subject: None,
+        }
     }
 
     fn certified(mut self, certificate: Certificate) -> Self {
@@ -207,16 +233,55 @@ impl Finding {
         self
     }
 
-    pub fn info(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Info, line, message: message.into(), certificate: None, subject: None }
+    pub fn info(
+        module: &str,
+        analysis: &'static str,
+        line: Option<u32>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            module: module.to_owned(),
+            analysis,
+            severity: Severity::Info,
+            line,
+            message: message.into(),
+            certificate: None,
+            subject: None,
+        }
     }
 
-    pub fn warn(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Warning, line, message: message.into(), certificate: None, subject: None }
+    pub fn warn(
+        module: &str,
+        analysis: &'static str,
+        line: Option<u32>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            module: module.to_owned(),
+            analysis,
+            severity: Severity::Warning,
+            line,
+            message: message.into(),
+            certificate: None,
+            subject: None,
+        }
     }
 
-    pub fn error(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Error, line, message: message.into(), certificate: None, subject: None }
+    pub fn error(
+        module: &str,
+        analysis: &'static str,
+        line: Option<u32>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            module: module.to_owned(),
+            analysis,
+            severity: Severity::Error,
+            line,
+            message: message.into(),
+            certificate: None,
+            subject: None,
+        }
     }
 }
 
@@ -250,11 +315,15 @@ pub struct VerifyReport {
 
 impl VerifyReport {
     pub fn error_count(&self) -> usize {
-        self.all_findings().filter(|f| f.severity == Severity::Error).count()
+        self.all_findings()
+            .filter(|f| f.severity == Severity::Error)
+            .count()
     }
 
     pub fn warning_count(&self) -> usize {
-        self.all_findings().filter(|f| f.severity == Severity::Warning).count()
+        self.all_findings()
+            .filter(|f| f.severity == Severity::Warning)
+            .count()
     }
 
     pub fn all_findings(&self) -> impl Iterator<Item = &Finding> {
@@ -265,17 +334,34 @@ impl VerifyReport {
     }
 
     pub fn to_text(&self, synthesize: bool) -> String {
-        let mut out = format!("Danger formal analysis  [memory model: {}]\n", self.model.name());
+        let mut out = format!(
+            "Danger formal analysis  [memory model: {}]\n",
+            self.model.name()
+        );
         for module in &self.modules {
-            out.push_str(&format!("\nmodule {} ({})\n", module.name, module.path.display()));
+            out.push_str(&format!(
+                "\nmodule {} ({})\n",
+                module.name,
+                module.path.display()
+            ));
             for f in &module.findings {
                 let loc = f.line.map_or_else(String::new, |l| format!(":{l}"));
-                out.push_str(&format!("  [{:<7}] {:<12} {}{}\n", f.severity.label(), f.analysis, f.message, loc));
+                out.push_str(&format!(
+                    "  [{:<7}] {:<12} {}{}\n",
+                    f.severity.label(),
+                    f.analysis,
+                    f.message,
+                    loc
+                ));
             }
             if synthesize && !module.orderings.is_empty() {
                 out.push_str("  ordering synthesis:\n");
                 for s in &module.orderings {
-                    let marker = if s.current == s.weakest_sound { "=" } else { "->" };
+                    let marker = if s.current == s.weakest_sound {
+                        "="
+                    } else {
+                        "->"
+                    };
                     out.push_str(&format!(
                         "    line {:<4} {:<14} {} {:<8} @{} {} @{}  ({})\n",
                         s.line, s.proc, s.op, s.var, s.current, marker, s.weakest_sound, s.reason
@@ -286,7 +372,13 @@ impl VerifyReport {
         if !self.cross_module_findings.is_empty() {
             out.push_str("\ncross-module composition\n");
             for f in &self.cross_module_findings {
-                out.push_str(&format!("  [{:<7}] {:<12} [{}] {}\n", f.severity.label(), f.analysis, f.module, f.message));
+                out.push_str(&format!(
+                    "  [{:<7}] {:<12} [{}] {}\n",
+                    f.severity.label(),
+                    f.analysis,
+                    f.module,
+                    f.message
+                ));
             }
         }
         let errors = self.error_count();
@@ -395,7 +487,10 @@ impl Analysis {
             };
         }
         if inv.prove {
-            let found = std::process::Command::new("z3").arg("--version").stdin(std::process::Stdio::null()).output();
+            let found = std::process::Command::new("z3")
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .output();
             found.map_err(|e| format!("--prove needs z3 on PATH, and it does not start: {e}"))?;
         }
         let synthesize = inv.optimize || inv.verbose;
@@ -437,7 +532,10 @@ impl Analysis {
                         })
                     })
                     .collect();
-                handles.into_iter().map(|h| h.join().expect("formal analysis worker panicked")).collect()
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("formal analysis worker panicked"))
+                    .collect()
             })
         } else {
             prepared
@@ -458,7 +556,15 @@ impl Analysis {
                         };
                     }
                     let proof = inv.prove.then_some(&antt);
-                    analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof, progress.as_ref().map(|p| (p.0, p.1, &p.2)))
+                    analyze_program_with_options_sync(
+                        name,
+                        &source.file,
+                        program,
+                        model,
+                        synthesize,
+                        proof,
+                        progress.as_ref().map(|p| (p.0, p.1, &p.2)),
+                    )
                 })
                 .collect()
         };
@@ -486,7 +592,12 @@ impl Analysis {
             modules,
             cross_module_findings: contracts::analyze_composition(&parsed),
         };
-        let analysis = Self { report, inputs, antt, proves: inv.prove };
+        let analysis = Self {
+            report,
+            inputs,
+            antt,
+            proves: inv.prove,
+        };
         if inv.prove {
             analysis.ensure_current()?;
         }
@@ -500,30 +611,54 @@ impl Analysis {
 
     /// The prover's answers, by claim.
     pub(crate) fn answers(&self, module: Option<&str>) -> Vec<danger_rt::claims::Claim> {
-        let chosen = self.report.modules.iter().filter(|m| module.is_none_or(|name| name == m.name));
+        let chosen = self
+            .report
+            .modules
+            .iter()
+            .filter(|m| module.is_none_or(|name| name == m.name));
         chosen.flat_map(|m| m.claims.iter().cloned()).collect()
     }
 
     /// Why this analysis does not prove every invariant, for a build that relies on them all.
     pub(crate) fn shortfall(&self, invariants: usize, strict: bool) -> Option<String> {
-        let failed = self.listed(|f| f.severity == Severity::Error || (strict && f.severity == Severity::Warning));
-        let proved = self.report.all_findings().filter(|f| f.analysis == "unbounded" && f.severity == Severity::Pass).count();
-        failed.or_else(|| (proved == 0 || proved != invariants).then(|| "no inductive proof for every invariant".to_owned()))
+        let failed = self.listed(|f| {
+            f.severity == Severity::Error || (strict && f.severity == Severity::Warning)
+        });
+        let proved = self
+            .report
+            .all_findings()
+            .filter(|f| f.analysis == "unbounded" && f.severity == Severity::Pass)
+            .count();
+        failed.or_else(|| {
+            (proved == 0 || proved != invariants)
+                .then(|| "no inductive proof for every invariant".to_owned())
+        })
     }
 
     /// The faults that no claim speaks of. A proof that failed is not one: its claim says so.
     pub(crate) fn failure(&self, strict: bool, module: Option<&str>) -> Option<String> {
-        let by_word = self.report.all_findings().filter_map(|f| f.certificate.as_ref()).any(|c| c.engine == Engine::Word);
+        let by_word = self
+            .report
+            .all_findings()
+            .filter_map(|f| f.certificate.as_ref())
+            .any(|c| c.engine == Engine::Word);
         self.listed(|f| {
-            let told = matches!(f.analysis, "unbounded" | "lemma" | "transition" | "progress")
-                || (!by_word && f.analysis == "antt" && f.message.starts_with("AnTT lowering unsupported"));
-            let counts = (f.severity == Severity::Error && !told) || (strict && f.severity == Severity::Warning);
+            let told = matches!(
+                f.analysis,
+                "unbounded" | "lemma" | "transition" | "progress"
+            ) || (!by_word
+                && f.analysis == "antt"
+                && f.message.starts_with("AnTT lowering unsupported"));
+            let counts = (f.severity == Severity::Error && !told)
+                || (strict && f.severity == Severity::Warning);
             counts && module.is_none_or(|m| m == f.module)
         })
     }
 
     fn listed(&self, wanted: impl Fn(&Finding) -> bool) -> Option<String> {
-        let errors: Vec<_> = self.report.all_findings()
+        let errors: Vec<_> = self
+            .report
+            .all_findings()
             .filter(|f| wanted(f))
             .map(|f| format!("{} [{}] {}", f.module, f.analysis, f.message))
             .collect();
@@ -533,7 +668,10 @@ impl Analysis {
     pub(crate) fn ensure_current(&self) -> Result<(), String> {
         for (path, text) in &self.inputs {
             if !std::fs::read_to_string(path).is_ok_and(|current| &current == text) {
-                return Err(format!("--prove: {} changed during checking. Rerun the check.", path.display()));
+                return Err(format!(
+                    "--prove: {} changed during checking. Rerun the check.",
+                    path.display()
+                ));
             }
         }
         self.antt.ensure_current()
@@ -571,18 +709,29 @@ fn analyze_program_with_options_sync(
     // The prove lowering carries the run's --variant selection: a branch
     // that names a declared variant contributes only the selected side,
     // matching the branches this exploration can reach.
-    let selected: Vec<String> =
-        progress.as_ref().map(|(_, _, v)| (*v).clone()).unwrap_or_default();
-    let lowered =
-        proof.as_ref().map(|_| unbounded::lower_program_with_variants(&induction, &selected));
+    let selected: Vec<String> = progress
+        .as_ref()
+        .map(|(_, _, v)| (*v).clone())
+        .unwrap_or_default();
+    let lowered = proof
+        .as_ref()
+        .map(|_| unbounded::lower_program_with_variants(&induction, &selected));
     let mut inductive = unbounded::analyze_with_smt(name, &induction, lowered.as_ref(), &selected);
     let mut by_control = false;
     if let Some(lowered) = &lowered {
-        (inductive, by_control) = control::settle(name, path, &induction, &selected, inductive, lowered.is_ok());
+        (inductive, by_control) = control::settle(
+            name,
+            path,
+            &induction,
+            &selected,
+            inductive,
+            lowered.is_ok(),
+        );
     }
     findings.extend(inductive);
     if proof.is_some() {
-        if let Some((liveness_checked, mode, variants)) = progress.map(|p| (p.0, p.1, p.2.clone())) {
+        if let Some((liveness_checked, mode, variants)) = progress.map(|p| (p.0, p.1, p.2.clone()))
+        {
             findings.extend(progress::analyze(name, program, liveness_checked, mode));
             if !variants.is_empty() {
                 // The selection is recorded, not reused: this run derived
@@ -602,7 +751,10 @@ fn analyze_program_with_options_sync(
     if let (Some(checks), Some(lowered)) = (proof, lowered) {
         let mut guard = checks.lock().expect("antt checks mutex poisoned");
         let mut checked = guard.analyze(name, path, &induction, &lowered);
-        for f in checked.iter_mut().filter(|f| by_control && f.message.starts_with("AnTT lowering unsupported")) {
+        for f in checked
+            .iter_mut()
+            .filter(|f| by_control && f.message.starts_with("AnTT lowering unsupported"))
+        {
             f.severity = Severity::Info;
         }
         findings.extend(checked);
@@ -615,7 +767,11 @@ fn analyze_program_with_options_sync(
     ModuleReport {
         name: name.to_owned(),
         path: path.to_owned(),
-        claims: if prove { claims::answers(&findings, program, &selected) } else { Vec::new() },
+        claims: if prove {
+            claims::answers(&findings, program, &selected)
+        } else {
+            Vec::new()
+        },
         findings,
         orderings,
     }
@@ -625,7 +781,10 @@ fn analyze_program_with_options_sync(
 #[cfg(test)]
 pub(crate) fn live_z3() -> bool {
     let live = danger_rt::engines::smt_induction::z3_available();
-    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
+    assert!(
+        live || std::env::var_os("CI").is_none(),
+        "CI runs the solver cases: put z3 on PATH"
+    );
     if !live {
         eprintln!("skipped: z3 is not on PATH");
     }
@@ -636,7 +795,15 @@ pub(crate) fn live_z3() -> bool {
 pub(crate) fn inductive(name: &str, program: &Program, selected: &[String]) -> Vec<Finding> {
     let lowered = unbounded::lower_program_with_variants(program, selected);
     let scalar = unbounded::analyze_with_smt(name, program, Some(&lowered), selected);
-    control::settle(name, Path::new(""), program, selected, scalar, lowered.is_ok()).0
+    control::settle(
+        name,
+        Path::new(""),
+        program,
+        selected,
+        scalar,
+        lowered.is_ok(),
+    )
+    .0
 }
 
 #[cfg(test)]

@@ -8,7 +8,10 @@ pub struct Interval {
 }
 
 impl Interval {
-    pub const TOP: Self = Self { lo: i128::MIN / 4, hi: i128::MAX / 4 };
+    pub const TOP: Self = Self {
+        lo: i128::MIN / 4,
+        hi: i128::MAX / 4,
+    };
 
     pub fn new(lo: i128, hi: i128) -> Self {
         Self { lo, hi }
@@ -33,8 +36,16 @@ impl Interval {
 
     /// Standard Cousot widening operator `∇` ensuring termination on ascending chains.
     pub fn widen(self, next: Self) -> Self {
-        let lo = if next.lo < self.lo { Self::TOP.lo } else { self.lo };
-        let hi = if next.hi > self.hi { Self::TOP.hi } else { self.hi };
+        let lo = if next.lo < self.lo {
+            Self::TOP.lo
+        } else {
+            self.lo
+        };
+        let hi = if next.hi > self.hi {
+            Self::TOP.hi
+        } else {
+            self.hi
+        };
         Self { lo, hi }
     }
 
@@ -56,7 +67,11 @@ impl Interval {
 }
 
 /// Computes an inductive interval fixpoint starting from `init` under `step` using widening.
-pub fn fixpoint_with_widening(init: Interval, mut step: impl FnMut(Interval) -> Interval, max_iters: usize) -> Interval {
+pub fn fixpoint_with_widening(
+    init: Interval,
+    mut step: impl FnMut(Interval) -> Interval,
+    max_iters: usize,
+) -> Interval {
     let mut cur = init;
     for _ in 0..max_iters {
         let joined = cur.join(step(cur));

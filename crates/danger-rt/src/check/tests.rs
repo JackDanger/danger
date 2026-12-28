@@ -14,21 +14,43 @@ impl Hash for Collision {
 struct Cycle;
 impl Model for Cycle {
     type State = Collision;
-    fn init() -> Collision { Collision(0) }
-    fn processes(_: &Collision) -> usize { 1 }
-    fn process_name(_: usize) -> String { "worker".into() }
-    fn is_daemon(_: usize) -> bool { false }
-    fn is_fair(_: usize) -> bool { true }
-    fn is_done(_: &Collision, _: usize) -> bool { false }
+    fn init() -> Collision {
+        Collision(0)
+    }
+    fn processes(_: &Collision) -> usize {
+        1
+    }
+    fn process_name(_: usize) -> String {
+        "worker".into()
+    }
+    fn is_daemon(_: usize) -> bool {
+        false
+    }
+    fn is_fair(_: usize) -> bool {
+        true
+    }
+    fn is_done(_: &Collision, _: usize) -> bool {
+        false
+    }
     fn step(s: &mut Collision, _: usize, oracle: &mut Oracle) -> Status {
         s.0 = (s.0 + oracle.choose(2)) % 5;
         Status::Ran
     }
-    fn location(_: &Collision, _: usize) -> String { "tick".into() }
-    fn describe(s: &Collision) -> Vec<(String, String)> { vec![("counter".into(), s.0.to_string())] }
-    fn invariants() -> Vec<Invariant<Collision>> { Vec::new() }
-    fn properties() -> Vec<LeadsTo<Collision>> { Vec::new() }
-    fn refinements() -> Vec<Box<dyn Refinement<Collision>>> { Vec::new() }
+    fn location(_: &Collision, _: usize) -> String {
+        "tick".into()
+    }
+    fn describe(s: &Collision) -> Vec<(String, String)> {
+        vec![("counter".into(), s.0.to_string())]
+    }
+    fn invariants() -> Vec<Invariant<Collision>> {
+        Vec::new()
+    }
+    fn properties() -> Vec<LeadsTo<Collision>> {
+        Vec::new()
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<Collision>>> {
+        Vec::new()
+    }
 }
 
 // The first leaf stops and the second choice has its own subtree. Only
@@ -36,14 +58,28 @@ impl Model for Cycle {
 struct Siblings<const DAEMON: bool>;
 impl<const DAEMON: bool> Model for Siblings<DAEMON> {
     type State = Collision;
-    fn init() -> Collision { Collision(0) }
-    fn processes(_: &Collision) -> usize { 1 }
-    fn process_name(_: usize) -> String { "waiter".into() }
-    fn is_daemon(_: usize) -> bool { DAEMON }
-    fn is_fair(_: usize) -> bool { true }
-    fn is_done(s: &Collision, _: usize) -> bool { s.0 != 0 }
+    fn init() -> Collision {
+        Collision(0)
+    }
+    fn processes(_: &Collision) -> usize {
+        1
+    }
+    fn process_name(_: usize) -> String {
+        "waiter".into()
+    }
+    fn is_daemon(_: usize) -> bool {
+        DAEMON
+    }
+    fn is_fair(_: usize) -> bool {
+        true
+    }
+    fn is_done(s: &Collision, _: usize) -> bool {
+        s.0 != 0
+    }
     fn step(s: &mut Collision, _: usize, oracle: &mut Oracle) -> Status {
-        if s.0 != 0 { return Status::Done; }
+        if s.0 != 0 {
+            return Status::Done;
+        }
         s.0 = match oracle.choose(3) {
             0 => {
                 // A stopped attempt must not leak into the next attempt.
@@ -60,11 +96,21 @@ impl<const DAEMON: bool> Model for Siblings<DAEMON> {
         };
         Status::Ran
     }
-    fn location(_: &Collision, _: usize) -> String { "wait".into() }
-    fn describe(s: &Collision) -> Vec<(String, String)> { vec![("value".into(), s.0.to_string())] }
-    fn invariants() -> Vec<Invariant<Collision>> { Vec::new() }
-    fn properties() -> Vec<LeadsTo<Collision>> { Vec::new() }
-    fn refinements() -> Vec<Box<dyn Refinement<Collision>>> { Vec::new() }
+    fn location(_: &Collision, _: usize) -> String {
+        "wait".into()
+    }
+    fn describe(s: &Collision) -> Vec<(String, String)> {
+        vec![("value".into(), s.0.to_string())]
+    }
+    fn invariants() -> Vec<Invariant<Collision>> {
+        Vec::new()
+    }
+    fn properties() -> Vec<LeadsTo<Collision>> {
+        Vec::new()
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<Collision>>> {
+        Vec::new()
+    }
 }
 
 // The second fingerprint changes when a state's contents change, even where a first
@@ -96,7 +142,10 @@ fn stopped_siblings_keep_their_ordinals_during_replay() {
             Err(_) => panic!("unexpected step failure"),
         }
     }
-    assert_eq!(moves, [(3, Collision(1)), (4, Collision(2)), (5, Collision(3))]);
+    assert_eq!(
+        moves,
+        [(3, Collision(1)), (4, Collision(2)), (5, Collision(3))]
+    );
     for (choice, state) in moves {
         assert_eq!(replay_choice::<Siblings<false>>(&root, 0, choice), state);
     }
@@ -105,7 +154,11 @@ fn stopped_siblings_keep_their_ordinals_during_replay() {
 #[test]
 fn stopped_siblings_neither_hide_errors_nor_cause_deadlock() {
     let run = |limit| {
-        let options = Options { max_states: limit, check_liveness: false, ..Default::default() };
+        let options = Options {
+            max_states: limit,
+            check_liveness: false,
+            ..Default::default()
+        };
         let history = History::with_settings(8, std::path::PathBuf::new(), 0);
         let mut ex = Explorer::<Siblings<false>>::new("wait", &options, history);
         ex.keep = 1;
@@ -117,16 +170,27 @@ fn stopped_siblings_neither_hide_errors_nor_cause_deadlock() {
 
 #[test]
 fn a_blocked_daemon_choice_cannot_hide_a_later_violation() {
-    let options = Options { max_states: 4, check_liveness: false, ..Default::default() };
+    let options = Options {
+        max_states: 4,
+        check_liveness: false,
+        ..Default::default()
+    };
     let history = History::with_settings(8, std::path::PathBuf::new(), 0);
     let mut ex = Explorer::<Siblings<true>>::new("wait", &options, history);
     ex.keep = 1;
-    ex.invariants.push(Invariant { name: "under_three".into(), holds: Box::new(|s| s.0 < 3) });
+    ex.invariants.push(Invariant {
+        name: "under_three".into(),
+        holds: Box::new(|s| s.0 < 3),
+    });
     assert!(matches!(ex.run(&options), Ok(Verdict::Fail)));
 }
 
 fn cycle(limit: usize) -> (Explorer<Cycle>, Options) {
-    let options = Options { max_states: limit, check_liveness: true, ..Default::default() };
+    let options = Options {
+        max_states: limit,
+        check_liveness: true,
+        ..Default::default()
+    };
     let history = History::with_settings(4, std::path::PathBuf::new(), 0);
     let mut ex = Explorer::new("collisions", &options, history);
     // Evict the root and every preceding state before the back edge.
@@ -146,32 +210,61 @@ struct Ring<const FAIR: bool, const BYPASS: bool>;
 
 impl<const FAIR: bool, const BYPASS: bool> Model for Ring<FAIR, BYPASS> {
     type State = usize;
-    fn init() -> usize { 0 }
-    fn processes(_: &usize) -> usize { 1 }
-    fn process_name(_: usize) -> String { "worker".into() }
-    fn is_daemon(_: usize) -> bool { false }
-    fn is_fair(_: usize) -> bool { FAIR }
-    fn is_done(_: &usize, _: usize) -> bool { false }
+    fn init() -> usize {
+        0
+    }
+    fn processes(_: &usize) -> usize {
+        1
+    }
+    fn process_name(_: usize) -> String {
+        "worker".into()
+    }
+    fn is_daemon(_: usize) -> bool {
+        false
+    }
+    fn is_fair(_: usize) -> bool {
+        FAIR
+    }
+    fn is_done(_: &usize, _: usize) -> bool {
+        false
+    }
     fn step(s: &mut usize, _: usize, oracle: &mut Oracle) -> Status {
         let skip = BYPASS && *s == 1 && oracle.choose(2) == 1;
         *s = if skip { 3 } else { (*s + 1) % 5 };
         Status::Ran
     }
-    fn location(_: &usize, _: usize) -> String { "tick".into() }
-    fn describe(s: &usize) -> Vec<(String, String)> { vec![("counter".into(), s.to_string())] }
-    fn invariants() -> Vec<Invariant<usize>> { Vec::new() }
-    fn properties() -> Vec<LeadsTo<usize>> {
-        vec![LeadsTo { name: "midpoint".into(), p: Box::new(|_| true), q: Box::new(|&s| s == 2) }]
+    fn location(_: &usize, _: usize) -> String {
+        "tick".into()
     }
-    fn refinements() -> Vec<Box<dyn Refinement<usize>>> { Vec::new() }
+    fn describe(s: &usize) -> Vec<(String, String)> {
+        vec![("counter".into(), s.to_string())]
+    }
+    fn invariants() -> Vec<Invariant<usize>> {
+        Vec::new()
+    }
+    fn properties() -> Vec<LeadsTo<usize>> {
+        vec![LeadsTo {
+            name: "midpoint".into(),
+            p: Box::new(|_| true),
+            q: Box::new(|&s| s == 2),
+        }]
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<usize>>> {
+        Vec::new()
+    }
 }
 
 #[test]
 fn a_midpoint_goal_needs_both_fair_progress_and_an_unavoidable_visit() {
     fn run<const FAIR: bool, const BYPASS: bool>(limit: usize) -> Verdict {
-        let options = Options { max_states: limit, ..Default::default() };
+        let options = Options {
+            max_states: limit,
+            ..Default::default()
+        };
         let history = History::with_settings(8, std::path::PathBuf::new(), 0);
-        Explorer::<Ring<FAIR, BYPASS>>::new("ring", &options, history).run(&options).unwrap()
+        Explorer::<Ring<FAIR, BYPASS>>::new("ring", &options, history)
+            .run(&options)
+            .unwrap()
     }
     assert!(matches!(run::<true, false>(5), Verdict::Pass));
     assert!(matches!(run::<true, false>(4), Verdict::Incomplete));
@@ -182,7 +275,10 @@ fn a_midpoint_goal_needs_both_fair_progress_and_an_unavoidable_visit() {
 #[test]
 fn colliding_failure_replays_the_correct_choice_after_eviction() {
     let (mut ex, options) = cycle(5);
-    ex.invariants.push(Invariant { name: "under_four".into(), holds: Box::new(|s| s.0 < 4) });
+    ex.invariants.push(Invariant {
+        name: "under_four".into(),
+        holds: Box::new(|s| s.0 < 4),
+    });
     assert!(matches!(ex.run(&options), Ok(Verdict::Fail)));
 }
 
@@ -206,7 +302,10 @@ fn snapshot(id: usize) -> TestState {
     TestState {
         g: Collision(id % 2),
         workers: vec![Collision(0), Collision(id % 3)],
-        net: crate::Net { boxes: vec![vec![(id % 2, Collision(id % 5))], vec![]], history: None },
+        net: crate::Net {
+            boxes: vec![vec![(id % 2, Collision(id % 5))], vec![]],
+            history: None,
+        },
     }
 }
 
@@ -228,12 +327,15 @@ fn compact_rows_compare_all_values_even_when_their_hashes_collide() {
         assert_eq!(rows.matches(id, &different, &history), Some(false));
         let mut different = state.clone();
         different.workers.swap(0, 1);
-        assert_eq!(rows.matches(id, &different, &history), Some(different == state));
+        assert_eq!(
+            rows.matches(id, &different, &history),
+            Some(different == state)
+        );
         let mut different = state.clone();
         different.net.boxes[0][0].0 += 1;
         assert_eq!(rows.matches(id, &different, &history), Some(false));
         let mut different = state.clone();
-        different.net.boxes[0][0].1.0 += 1;
+        different.net.boxes[0][0].1 .0 += 1;
         assert_eq!(rows.matches(id, &different, &history), Some(false));
     }
 }
@@ -297,22 +399,46 @@ fn a_distant_back_edge_starts_archiving_without_a_full_frontier() {
 struct Line<const N: usize>;
 impl<const N: usize> Model for Line<N> {
     type State = usize;
-    fn init() -> usize { 0 }
-    fn processes(_: &usize) -> usize { 1 }
-    fn process_name(_: usize) -> String { "walker".into() }
-    fn is_daemon(_: usize) -> bool { false }
-    fn is_fair(_: usize) -> bool { false }
-    fn is_done(s: &usize, _: usize) -> bool { *s == N - 1 }
+    fn init() -> usize {
+        0
+    }
+    fn processes(_: &usize) -> usize {
+        1
+    }
+    fn process_name(_: usize) -> String {
+        "walker".into()
+    }
+    fn is_daemon(_: usize) -> bool {
+        false
+    }
+    fn is_fair(_: usize) -> bool {
+        false
+    }
+    fn is_done(s: &usize, _: usize) -> bool {
+        *s == N - 1
+    }
     fn step(s: &mut usize, _: usize, _: &mut Oracle) -> Status {
-        if *s == N - 1 { return Status::Done; }
+        if *s == N - 1 {
+            return Status::Done;
+        }
         *s += 1;
         Status::Ran
     }
-    fn location(_: &usize, _: usize) -> String { "walk".into() }
-    fn describe(s: &usize) -> Vec<(String, String)> { vec![("step".into(), s.to_string())] }
-    fn invariants() -> Vec<Invariant<usize>> { Vec::new() }
-    fn properties() -> Vec<LeadsTo<usize>> { Vec::new() }
-    fn refinements() -> Vec<Box<dyn Refinement<usize>>> { Vec::new() }
+    fn location(_: &usize, _: usize) -> String {
+        "walk".into()
+    }
+    fn describe(s: &usize) -> Vec<(String, String)> {
+        vec![("step".into(), s.to_string())]
+    }
+    fn invariants() -> Vec<Invariant<usize>> {
+        Vec::new()
+    }
+    fn properties() -> Vec<LeadsTo<usize>> {
+        Vec::new()
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<usize>>> {
+        Vec::new()
+    }
 }
 
 #[test]
@@ -336,9 +462,15 @@ fn spilled_read_budget_refuses_the_check_until_it_is_allowed() {
 
 #[test]
 fn in_memory_searches_stay_unbounded_without_the_allow_flag() {
-    let options = Options { max_states: 24, check_liveness: false, ..Default::default() };
+    let options = Options {
+        max_states: 24,
+        check_liveness: false,
+        ..Default::default()
+    };
     let history = History::with_settings(8, std::path::PathBuf::new(), 0);
-    let verdict = Explorer::<Line<12>>::new("line", &options, history).run(&options).unwrap();
+    let verdict = Explorer::<Line<12>>::new("line", &options, history)
+        .run(&options)
+        .unwrap();
     assert!(matches!(verdict, Verdict::Pass), "{verdict:?}");
 }
 
@@ -347,37 +479,77 @@ fn in_memory_searches_stay_unbounded_without_the_allow_flag() {
 struct Slots<const FLAWED: bool>;
 impl<const FLAWED: bool> Model for Slots<FLAWED> {
     type State = [u8; 3];
-    fn init() -> [u8; 3] { [0, 0, u8::from(FLAWED)] }
-    fn processes(_: &[u8; 3]) -> usize { 3 }
-    fn process_name(pid: usize) -> String { format!("w[{pid}]") }
-    fn is_daemon(_: usize) -> bool { false }
-    fn is_fair(_: usize) -> bool { true }
-    fn is_done(s: &[u8; 3], pid: usize) -> bool { s[pid] == 2 }
+    fn init() -> [u8; 3] {
+        [0, 0, u8::from(FLAWED)]
+    }
+    fn processes(_: &[u8; 3]) -> usize {
+        3
+    }
+    fn process_name(pid: usize) -> String {
+        format!("w[{pid}]")
+    }
+    fn is_daemon(_: usize) -> bool {
+        false
+    }
+    fn is_fair(_: usize) -> bool {
+        true
+    }
+    fn is_done(s: &[u8; 3], pid: usize) -> bool {
+        s[pid] == 2
+    }
     fn step(s: &mut [u8; 3], pid: usize, _: &mut Oracle) -> Status {
-        if s[pid] == 2 { return Status::Done; }
+        if s[pid] == 2 {
+            return Status::Done;
+        }
         s[pid] += 1;
         Status::Ran
     }
-    fn location(_: &[u8; 3], _: usize) -> String { "count".into() }
-    fn describe(s: &[u8; 3]) -> Vec<(String, String)> { vec![("slots".into(), format!("{s:?}"))] }
-    fn invariants() -> Vec<Invariant<[u8; 3]>> { Vec::new() }
-    fn properties() -> Vec<LeadsTo<[u8; 3]>> { Vec::new() }
-    fn refinements() -> Vec<Box<dyn Refinement<[u8; 3]>>> { Vec::new() }
-    fn interchangeable(_: &[u8; 3]) -> Vec<std::ops::Range<usize>> { std::iter::once(0..3).collect() }
+    fn location(_: &[u8; 3], _: usize) -> String {
+        "count".into()
+    }
+    fn describe(s: &[u8; 3]) -> Vec<(String, String)> {
+        vec![("slots".into(), format!("{s:?}"))]
+    }
+    fn invariants() -> Vec<Invariant<[u8; 3]>> {
+        Vec::new()
+    }
+    fn properties() -> Vec<LeadsTo<[u8; 3]>> {
+        Vec::new()
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<[u8; 3]>>> {
+        Vec::new()
+    }
+    fn interchangeable(_: &[u8; 3]) -> Vec<std::ops::Range<usize>> {
+        std::iter::once(0..3).collect()
+    }
     fn permute(s: &[u8; 3], to: &[usize]) -> [u8; 3] {
         let mut n = [0; 3];
-        for (pid, &slot) in to.iter().enumerate() { n[slot] = s[pid]; }
+        for (pid, &slot) in to.iter().enumerate() {
+            n[slot] = s[pid];
+        }
         n
     }
-    fn process_key(s: &[u8; 3], pid: usize) -> u64 { s[pid].into() }
+    fn process_key(s: &[u8; 3], pid: usize) -> u64 {
+        s[pid].into()
+    }
 }
 
 fn slots(limit: usize, bad: Option<[u8; 3]>) -> Verdict {
-    let options = Options { max_states: limit, ..Default::default() };
-    let mut ex = Explorer::<Slots<false>>::new("slots", &options, History::with_settings(16, std::path::PathBuf::new(), 0));
+    let options = Options {
+        max_states: limit,
+        ..Default::default()
+    };
+    let mut ex = Explorer::<Slots<false>>::new(
+        "slots",
+        &options,
+        History::with_settings(16, std::path::PathBuf::new(), 0),
+    );
     // Rebuild every state from the log, where each step must be made canonical again.
     ex.keep = 1;
-    ex.invariants.extend(bad.map(|bad| Invariant { name: "bad".into(), holds: Box::new(move |s: &[u8; 3]| *s != bad) }));
+    ex.invariants.extend(bad.map(|bad| Invariant {
+        name: "bad".into(),
+        holds: Box::new(move |s: &[u8; 3]| *s != bad),
+    }));
     ex.run(&options).unwrap()
 }
 
@@ -388,7 +560,10 @@ fn relabeled_states_count_once_and_every_relabeling_is_judged() {
     for a in 0..3 {
         for b in 0..3 {
             for c in 0..3 {
-                assert!(matches!(slots(10, Some([a, b, c])), Verdict::Fail), "{a}{b}{c}");
+                assert!(
+                    matches!(slots(10, Some([a, b, c])), Verdict::Fail),
+                    "{a}{b}{c}"
+                );
             }
         }
     }
@@ -461,7 +636,9 @@ impl Maze {
             maze.wrong[k] = (0..below(3)).map(|_| below(NODES)).collect();
             maze.raises[k] = (0..below(8) / 6).map(|_| below(NODES)).collect();
         }
-        maze.rejects = (0..below(4)).map(|_| (below(NODES), below(NODES))).collect();
+        maze.rejects = (0..below(4))
+            .map(|_| (below(NODES), below(NODES)))
+            .collect();
         maze.leaks = (0..below(3)).map(|_| below(NODES)).collect();
         maze
     }
@@ -520,12 +697,24 @@ impl Maze {
 struct Lost;
 impl Model for Lost {
     type State = usize;
-    fn init() -> usize { 0 }
-    fn processes(_: &usize) -> usize { 2 }
-    fn process_name(pid: usize) -> String { format!("p{pid}") }
-    fn is_daemon(_: usize) -> bool { false }
-    fn is_fair(_: usize) -> bool { true }
-    fn is_done(_: &usize, _: usize) -> bool { false }
+    fn init() -> usize {
+        0
+    }
+    fn processes(_: &usize) -> usize {
+        2
+    }
+    fn process_name(pid: usize) -> String {
+        format!("p{pid}")
+    }
+    fn is_daemon(_: usize) -> bool {
+        false
+    }
+    fn is_fair(_: usize) -> bool {
+        true
+    }
+    fn is_done(_: &usize, _: usize) -> bool {
+        false
+    }
     fn step(s: &mut usize, pid: usize, oracle: &mut Oracle) -> Status {
         let way = MAZE.with_borrow(|m| m.ways[*s][pid][oracle.choose(m.ways[*s][pid].len())]);
         match way {
@@ -536,18 +725,39 @@ impl Model for Lost {
         }
         Status::Ran
     }
-    fn location(_: &usize, _: usize) -> String { "line 3: go".into() }
-    fn describe(s: &usize) -> Vec<(String, String)> { vec![("at".into(), s.to_string())] }
+    fn location(_: &usize, _: usize) -> String {
+        "line 3: go".into()
+    }
+    fn describe(s: &usize) -> Vec<(String, String)> {
+        vec![("at".into(), s.to_string())]
+    }
     fn invariants() -> Vec<Invariant<usize>> {
         let ask = |k: usize| move |s: &usize| MAZE.with_borrow(|m| m.holds(k, *s));
-        vec![Invariant { name: "first".into(), holds: Box::new(ask(0)) }, Invariant { name: "second".into(), holds: Box::new(ask(1)) }]
+        vec![
+            Invariant {
+                name: "first".into(),
+                holds: Box::new(ask(0)),
+            },
+            Invariant {
+                name: "second".into(),
+                holds: Box::new(ask(1)),
+            },
+        ]
     }
-    fn properties() -> Vec<LeadsTo<usize>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<usize>> {
+        Vec::new()
+    }
     fn refinements() -> Vec<Box<dyn Refinement<usize>>> {
         let holds = |a: &usize, b: &usize| MAZE.with_borrow(|m| !m.rejects.contains(&(*a, *b)));
-        vec![Box::new(Transition { name: "moves".into(), holds: Box::new(holds) })]
+        vec![Box::new(Transition {
+            name: "moves".into(),
+            holds: Box::new(holds),
+        })]
     }
-    fn leaked(s: &usize) -> Option<String> { MAZE.with_borrow(|m| m.leaks.contains(s)).then(|| "a message".into()) }
+    fn leaked(s: &usize) -> Option<String> {
+        MAZE.with_borrow(|m| m.leaks.contains(s))
+            .then(|| "a message".into())
+    }
 }
 
 fn lost(options: &Options) -> (Verdict, Answers) {
@@ -574,24 +784,43 @@ fn one_search_finds_every_broken_claim_with_its_shortest_run_and_settles_no_othe
         for seed in 1..=3000 {
             let maze = Maze::random(seed);
             let breaks = maze.breaks();
-            let crashes = maze.ways.iter().flatten().flatten().any(|w| matches!(w, Way::Panics | Way::Overflows));
+            let crashes = maze
+                .ways
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|w| matches!(w, Way::Panics | Way::Overflows));
             let raises = maze.raises.iter().any(|r| !r.is_empty());
             MAZE.set(maze);
             let (verdict, all) = lost(&Options::default());
-            assert_eq!(matches!(verdict, Verdict::Fail), !breaks.is_empty(), "{seed}");
+            assert_eq!(
+                matches!(verdict, Verdict::Fail),
+                !breaks.is_empty(),
+                "{seed}"
+            );
             several += usize::from(breaks.len() > 1);
             for claim in &all.claims {
                 match (&claim.status, breaks.get(claim.id.as_str())) {
                     (Answer::Broken { trace: Some(trace) }, Some(steps)) => {
                         // The step that panics is told apart from the ones that lead to it.
                         let shown = steps - usize::from(trace.contains(" panics in its next step"));
-                        assert!(trace.contains(&format!("Counterexample, {shown} step")), "{seed} {} {steps}: {trace}", claim.id);
+                        assert!(
+                            trace.contains(&format!("Counterexample, {shown} step")),
+                            "{seed} {} {steps}: {trace}",
+                            claim.id
+                        );
                     }
                     (Answer::Checked { .. }, None) => checked += usize::from(!breaks.is_empty()),
                     // Nothing is known past a panic.
-                    (Answer::Unchecked, None) => assert!(crashes || raises, "{seed} {}: {}", claim.id, claim.reason),
+                    (Answer::Unchecked, None) => {
+                        assert!(crashes || raises, "{seed} {}: {}", claim.id, claim.reason)
+                    }
                     // An invariant that panicked is asked nothing more, so its other failures wait.
-                    (Answer::Unchecked, Some(_)) => assert!(raises && claim.reason.contains("not asked again"), "{seed} {}", claim.id),
+                    (Answer::Unchecked, Some(_)) => assert!(
+                        raises && claim.reason.contains("not asked again"),
+                        "{seed} {}",
+                        claim.id
+                    ),
                     (status, known) => panic!("{seed} {}: {status:?}, {known:?}", claim.id),
                 }
             }
@@ -607,10 +836,24 @@ fn a_search_for_the_first_failure_says_nothing_of_the_other_claims() {
             let maze = Maze::random(seed);
             let least = maze.breaks().into_values().min();
             MAZE.set(maze);
-            let (_, all) = lost(&Options { first_failure: true, ..Options::default() });
+            let (_, all) = lost(&Options {
+                first_failure: true,
+                ..Options::default()
+            });
             if least.is_some() {
-                let broken = all.claims.iter().filter(|c| matches!(c.status, Answer::Broken { .. })).count();
-                assert!(broken >= 1 && all.claims.iter().all(|c| !matches!(c.status, Answer::Checked { .. })), "{seed}");
+                let broken = all
+                    .claims
+                    .iter()
+                    .filter(|c| matches!(c.status, Answer::Broken { .. }))
+                    .count();
+                assert!(
+                    broken >= 1
+                        && all
+                            .claims
+                            .iter()
+                            .all(|c| !matches!(c.status, Answer::Checked { .. })),
+                    "{seed}"
+                );
             }
         }
     });
@@ -620,26 +863,56 @@ fn a_search_for_the_first_failure_says_nothing_of_the_other_claims() {
 struct Climb<const END: usize>;
 impl<const END: usize> Model for Climb<END> {
     type State = usize;
-    fn init() -> usize { 0 }
-    fn processes(_: &usize) -> usize { 1 }
-    fn process_name(_: usize) -> String { "p".into() }
-    fn is_daemon(_: usize) -> bool { false }
-    fn is_fair(_: usize) -> bool { true }
-    fn is_done(s: &usize, _: usize) -> bool { *s == END }
+    fn init() -> usize {
+        0
+    }
+    fn processes(_: &usize) -> usize {
+        1
+    }
+    fn process_name(_: usize) -> String {
+        "p".into()
+    }
+    fn is_daemon(_: usize) -> bool {
+        false
+    }
+    fn is_fair(_: usize) -> bool {
+        true
+    }
+    fn is_done(s: &usize, _: usize) -> bool {
+        *s == END
+    }
     fn step(s: &mut usize, _: usize, _: &mut Oracle) -> Status {
-        if *s == END { return Status::Done; }
+        if *s == END {
+            return Status::Done;
+        }
         *s += 1;
         Status::Ran
     }
-    fn location(_: &usize, _: usize) -> String { "line 1: go".into() }
-    fn describe(s: &usize) -> Vec<(String, String)> { vec![("p.k".into(), s.to_string()), ("n".into(), s.to_string())] }
-    fn invariants() -> Vec<Invariant<usize>> { vec![Invariant { name: "low".into(), holds: Box::new(|s| *s != 5) }] }
-    fn properties() -> Vec<LeadsTo<usize>> { Vec::new() }
-    fn refinements() -> Vec<Box<dyn Refinement<usize>>> { Vec::new() }
+    fn location(_: &usize, _: usize) -> String {
+        "line 1: go".into()
+    }
+    fn describe(s: &usize) -> Vec<(String, String)> {
+        vec![("p.k".into(), s.to_string()), ("n".into(), s.to_string())]
+    }
+    fn invariants() -> Vec<Invariant<usize>> {
+        vec![Invariant {
+            name: "low".into(),
+            holds: Box::new(|s| *s != 5),
+        }]
+    }
+    fn properties() -> Vec<LeadsTo<usize>> {
+        Vec::new()
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<usize>>> {
+        Vec::new()
+    }
 }
 
 fn climb<const END: usize>(max_states: usize, fails: bool) -> Answers {
-    let options = Options { max_states, ..Options::default() };
+    let options = Options {
+        max_states,
+        ..Options::default()
+    };
     let mut ex = Explorer::<Climb<END>>::new("climb", &options, History::new().unwrap());
     if !fails {
         ex.invariants.clear();
@@ -653,18 +926,28 @@ fn the_search_past_a_failure_is_bounded_and_then_settles_nothing_else() {
     let ended = climb::<{ usize::MAX }>(usize::MAX, true);
     assert_eq!(ended.states, Some(PAST_FAILURE as u64));
     assert!(matches!(ended.claims[0].status, Answer::Broken { .. }) && ended.growing.is_none());
-    assert!(ended.claims[1..].iter().all(|c| c.status == Answer::Unchecked && c.next == "fix `low`, then check again"));
+    assert!(ended.claims[1..]
+        .iter()
+        .all(|c| c.status == Answer::Unchecked && c.next == "fix `low`, then check again"));
     assert_eq!(climb::<{ usize::MAX }>(50, true).states, Some(50));
     let whole = climb::<100>(usize::MAX, true);
-    assert!(whole.claims[1..].iter().all(|c| matches!(c.status, Answer::Checked { .. })));
+    assert!(whole.claims[1..]
+        .iter()
+        .all(|c| matches!(c.status, Answer::Checked { .. })));
 }
 
 #[test]
 fn a_cut_search_names_the_word_that_kept_growing() {
     let endless = climb::<{ usize::MAX }>(2000, false);
-    let named = Growing { word: "n".into(), to: "1999".into(), constraint: Some("n < 100".into()) };
+    let named = Growing {
+        word: "n".into(),
+        to: "1999".into(),
+        constraint: Some("n < 100".into()),
+    };
     assert_eq!(endless.growing, Some(named));
-    assert!(endless.claims.iter().all(|c| c.status == Answer::Unchecked && c.next.is_empty() && c.reason.contains("`n` kept growing, to 1999")));
+    assert!(endless.claims.iter().all(|c| c.status == Answer::Unchecked
+        && c.next.is_empty()
+        && c.reason.contains("`n` kept growing, to 1999")));
     let short = climb::<{ usize::MAX }>(20, false);
     assert!(short.growing.is_none() && short.claims[0].next == "check again with --max-states 80");
 }
@@ -673,17 +956,45 @@ fn a_cut_search_names_the_word_that_kept_growing() {
 fn only_a_word_that_moves_one_way_at_every_point_counts() {
     let run = |words: &[[i64; 5]], steady: bool| {
         let names = ["a", "w[0].k", "aux c"];
-        let points: Vec<_> = (0..5).map(|at| words.iter().zip(names).map(|(w, n)| (n.to_owned(), w[at].to_string())).collect()).collect();
+        let points: Vec<_> = (0..5)
+            .map(|at| {
+                words
+                    .iter()
+                    .zip(names)
+                    .map(|(w, n)| (n.to_owned(), w[at].to_string()))
+                    .collect()
+            })
+            .collect();
         growing(&points, steady).map(|g| (g.word, g.constraint))
     };
     assert_eq!(run(&[[0, 9, 3, 12, 20]], true), None);
     assert_eq!(run(&[[0, 1, 2, 3, 3]], true), None);
-    assert_eq!(run(&[[0, 5, 10, 15, 20]], false), None, "a wide search and a short way");
-    for far in [[0, 500, 900, 1300, 2000], [0, 0, 0, 300, 700], [0, 400, 700, 700, 700]] {
-        assert_eq!(run(&[far], false), Some(("a".into(), Some("a < 100".into()))));
+    assert_eq!(
+        run(&[[0, 5, 10, 15, 20]], false),
+        None,
+        "a wide search and a short way"
+    );
+    for far in [
+        [0, 500, 900, 1300, 2000],
+        [0, 0, 0, 300, 700],
+        [0, 400, 700, 700, 700],
+    ] {
+        assert_eq!(
+            run(&[far], false),
+            Some(("a".into(), Some("a < 100".into())))
+        );
     }
     assert_eq!(run(&[[0, 400, 300, 700, 700]], false), None);
-    assert_eq!(run(&[[0, -5, -10, -15, -20]], true), Some(("a".into(), Some("a > -5".into()))));
-    assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20]], true), Some(("w[0].k".into(), None)));
-    assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20], [1, 2, 3, 4, 5]], true), Some(("c".into(), Some("c < 2".into()))));
+    assert_eq!(
+        run(&[[0, -5, -10, -15, -20]], true),
+        Some(("a".into(), Some("a > -5".into())))
+    );
+    assert_eq!(
+        run(&[[0; 5], [0, 5, 10, 15, 20]], true),
+        Some(("w[0].k".into(), None))
+    );
+    assert_eq!(
+        run(&[[0; 5], [0, 5, 10, 15, 20], [1, 2, 3, 4, 5]], true),
+        Some(("c".into(), Some("c < 2".into())))
+    );
 }

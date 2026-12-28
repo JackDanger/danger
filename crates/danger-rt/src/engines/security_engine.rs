@@ -14,7 +14,9 @@ where
     O: PartialEq + std::fmt::Debug,
 {
     for l in low_inputs {
-        let Some(first_h) = high_inputs.first() else { continue };
+        let Some(first_h) = high_inputs.first() else {
+            continue;
+        };
         let baseline = run(l, first_h);
         for h in high_inputs.iter().skip(1) {
             let observed = run(l, h);

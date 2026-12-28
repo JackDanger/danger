@@ -34,8 +34,8 @@ use std::time::Instant;
 
 use crate::backend::{self, Backend, LIBRARY_SCRIPT};
 use cfg::Cfg;
-use metadata::{Graph, Package, Target, TargetPlatform};
 pub use metadata::Selection;
+use metadata::{Graph, Package, Target, TargetPlatform};
 use rewrite::{Rewriter, Scope, OUT_COPY};
 
 const BUILD_SCRIPT: &str = include_str!("../../../../scripts/cargo-build.sh");
@@ -66,12 +66,16 @@ pub struct Request {
 
 mod check;
 pub(crate) mod checkers;
-pub(crate) mod panic;
 pub(crate) mod models;
+pub(crate) mod panic;
 pub(crate) use check::{check, prepare_check};
 
 pub(crate) fn module_name(name: &str) -> String {
-    let name = name.trim().trim_start_matches("crate::").trim_start_matches("src/").trim_end_matches(".dg");
+    let name = name
+        .trim()
+        .trim_start_matches("crate::")
+        .trim_start_matches("src/")
+        .trim_end_matches(".dg");
     match name {
         "<root>" | "crate" => String::new(),
         _ => name.replace('/', "::"),
@@ -88,11 +92,14 @@ pub fn dg_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> 
     }
     let mut found = Vec::new();
     fn walk(src: &Path, dir: &Path, found: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
-        let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let entries =
+            std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
             let path = entry.path();
-            let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
             if kind.is_dir() {
                 walk(src, &path, found)?;
             } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "dg") {
@@ -130,7 +137,8 @@ pub fn model_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, Strin
 fn discover_models(package_dir: &Path, first_only: bool) -> Result<Vec<(String, PathBuf)>, String> {
     let mut models = Vec::new();
     for (name, path) in dg_modules(package_dir)? {
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let tokens = tokens::Tokens::lex(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut i = 0;
         while i < tokens.len() {
@@ -138,12 +146,29 @@ fn discover_models(package_dir: &Path, first_only: bool) -> Result<Vec<(String, 
                 i = tokens.partner[i] + 1;
                 continue;
             }
-            if matches!(tokens.spelling(i), "proc" | "process" | "model" | "expect" | "invariant" | "property" | "spec" | "monitor")
-                && matches!(tokens.kind(i + 1), Some(tokens::Kind::Ident | tokens::Kind::Open(b'{') | tokens::Kind::Punct(b'+')))
-                && (i == 0 || !matches!(tokens.spelling(i - 1), "fn" | "mod" | "struct" | "enum" | "union" | "type" | "trait" | "impl" | "use"))
+            if matches!(
+                tokens.spelling(i),
+                "proc"
+                    | "process"
+                    | "model"
+                    | "expect"
+                    | "invariant"
+                    | "property"
+                    | "spec"
+                    | "monitor"
+            ) && matches!(
+                tokens.kind(i + 1),
+                Some(tokens::Kind::Ident | tokens::Kind::Open(b'{') | tokens::Kind::Punct(b'+'))
+            ) && (i == 0
+                || !matches!(
+                    tokens.spelling(i - 1),
+                    "fn" | "mod" | "struct" | "enum" | "union" | "type" | "trait" | "impl" | "use"
+                ))
             {
                 models.push((name, path));
-                if first_only { return Ok(models) }
+                if first_only {
+                    return Ok(models);
+                }
                 break;
             }
             i += 1;
@@ -182,26 +207,37 @@ fn rewrite_main_for_model(text: &str, module: &str) -> String {
             out.replace_range(start..end, "__dg_orig_main");
         }
     }
-    out.push_str(&format!("\n#[allow(dead_code)]\nfn main() {{\n    crate::{module}::__dg_model_main();\n}}\n"));
+    out.push_str(&format!(
+        "\n#[allow(dead_code)]\nfn main() {{\n    crate::{module}::__dg_model_main();\n}}\n"
+    ));
     out
 }
 
 /// Promotes private `mod <seg>;` declarations along a nested module path `a::b` to `pub(crate) mod`
 /// inside the prepared copy so `crate::a::b::__dg_model_main()` is reachable from the crate root.
-fn promote_module_visibility(unit_dir: &Path, root_folder: &Path, module: &str) -> Result<(), String> {
+fn promote_module_visibility(
+    unit_dir: &Path,
+    root_folder: &Path,
+    module: &str,
+) -> Result<(), String> {
     let segments: Vec<_> = module.split("::").filter(|s| !s.is_empty()).collect();
     let mut folder = unit_dir.join(root_folder);
     for window in segments.windows(2) {
         let parent = window[0];
         let child = window[1];
         for ext in ["rs", "rt", "dg"] {
-            for file in [folder.join(format!("{parent}.{ext}")), folder.join(parent).join(format!("mod.{ext}"))] {
+            for file in [
+                folder.join(format!("{parent}.{ext}")),
+                folder.join(parent).join(format!("mod.{ext}")),
+            ] {
                 if !file.is_file() {
                     continue;
                 }
-                let text = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+                let text = std::fs::read_to_string(&file)
+                    .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
                 if let Some(updated) = expose_model_child(&text, child) {
-                    std::fs::write(&file, updated).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+                    std::fs::write(&file, updated)
+                        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
                 }
             }
         }
@@ -223,7 +259,10 @@ fn expose_model_child(text: &str, child: &str) -> Option<String> {
             i = tokens.partner[i] + 1;
             continue;
         }
-        if tokens.is_ident(i, "mod") && tokens.is_ident(i + 1, child) && tokens.is_punct(i + 2, b';') {
+        if tokens.is_ident(i, "mod")
+            && tokens.is_ident(i + 1, child)
+            && tokens.is_punct(i + 2, b';')
+        {
             let start = tokens.list[i].start;
             if i > 0 && tokens.kind(i - 1) == Some(Kind::Close(b'(')) {
                 let open = tokens.partner[i - 1];
@@ -275,11 +314,21 @@ struct Unit {
 /// The packages the program's crates come from, each after its dependencies, and the procedural
 /// macro packages they use. A procedural macro's own dependencies are the host's, not the program's.
 fn target_packages(graph: &Graph, root: &str) -> (Vec<String>, Vec<String>) {
-    fn visit(graph: &Graph, id: &str, seen: &mut HashSet<String>, order: &mut Vec<String>, macros: &mut Vec<String>) {
+    fn visit(
+        graph: &Graph,
+        id: &str,
+        seen: &mut HashSet<String>,
+        order: &mut Vec<String>,
+        macros: &mut Vec<String>,
+    ) {
         if !seen.insert(id.to_string()) {
             return;
         }
-        let is_proc_macro = graph.packages.get(id).and_then(|package| package.lib.as_ref()).is_some_and(|lib| lib.is_proc_macro);
+        let is_proc_macro = graph
+            .packages
+            .get(id)
+            .and_then(|package| package.lib.as_ref())
+            .is_some_and(|lib| lib.is_proc_macro);
         if is_proc_macro {
             macros.push(id.to_string());
             return;
@@ -304,7 +353,11 @@ fn macro_reach(graph: &Graph, start: &str) -> Vec<(usize, String)> {
         if !seen.insert(id.clone()) {
             continue;
         }
-        let is_proc_macro = graph.packages.get(&id).and_then(|package| package.lib.as_ref()).is_some_and(|lib| lib.is_proc_macro);
+        let is_proc_macro = graph
+            .packages
+            .get(&id)
+            .and_then(|package| package.lib.as_ref())
+            .is_some_and(|lib| lib.is_proc_macro);
         if is_proc_macro {
             found.push((distance, id));
             continue;
@@ -317,7 +370,9 @@ fn macro_reach(graph: &Graph, start: &str) -> Vec<(usize, String)> {
 }
 
 fn identifier(text: &str) -> String {
-    text.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+    text.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 /// Gives each library a name of its own: its crate name, or with its version when two versions
@@ -334,7 +389,11 @@ fn unit_names(graph: &Graph, packages: &[String]) -> Result<HashMap<String, Stri
     for id in packages {
         let package = graph.package(id)?;
         if let Some(lib) = &package.lib {
-            let base = if count[&lib.crate_name] > 1 { format!("{}_{}", lib.crate_name, identifier(&package.version)) } else { lib.crate_name.clone() };
+            let base = if count[&lib.crate_name] > 1 {
+                format!("{}_{}", lib.crate_name, identifier(&package.version))
+            } else {
+                lib.crate_name.clone()
+            };
             // A local port and its transitive original may have the same
             // name and version. Keep their directories distinct.
             let mut name = base.clone();
@@ -357,7 +416,9 @@ fn units(graph: &Graph, request: &Request) -> Result<(Vec<Unit>, Vec<String>), S
     let mut units = Vec::new();
     for id in &packages {
         let package = graph.package(id)?;
-        let Some(lib) = package.lib.clone() else { continue };
+        let Some(lib) = package.lib.clone() else {
+            continue;
+        };
         let mut deps = Vec::new();
         let mut dep_packages = Vec::new();
         for dep in graph.normal_deps(id) {
@@ -366,14 +427,26 @@ fn units(graph: &Graph, request: &Request) -> Result<(Vec<Unit>, Vec<String>), S
                 deps.push((dep.extern_name, name.clone()));
             }
         }
-        units.push(Unit { name: names[id].clone(), package: id.clone(), target: lib, deps, dep_packages });
+        units.push(Unit {
+            name: names[id].clone(),
+            package: id.clone(),
+            target: lib,
+            deps,
+            dep_packages,
+        });
     }
     if request.lib {
         if root.lib.is_none() {
-            return Err(format!("{} has no library; build one of its binaries", root.name));
+            return Err(format!(
+                "{} has no library; build one of its binaries",
+                root.name
+            ));
         }
         if units.last().map(|unit| &unit.package) != Some(&graph.root) {
-            return Err(format!("{}'s library is a procedural macro, which runs on the host, not on Danger", root.name));
+            return Err(format!(
+                "{}'s library is a procedural macro, which runs on the host, not on Danger",
+                root.name
+            ));
         }
         return Ok((units, macros));
     }
@@ -385,12 +458,25 @@ fn units(graph: &Graph, request: &Request) -> Result<(Vec<Unit>, Vec<String>), S
             .ok_or_else(|| format!("{} has no benchmark {name}", root.name))?
     } else {
         match (&request.bin, root.bins.as_slice()) {
-            (Some(name), bins) => bins.iter().find(|bin| &bin.name == name).cloned().ok_or_else(|| format!("{} has no binary {name}", root.name))?,
+            (Some(name), bins) => bins
+                .iter()
+                .find(|bin| &bin.name == name)
+                .cloned()
+                .ok_or_else(|| format!("{} has no binary {name}", root.name))?,
             (None, [only]) => only.clone(),
-            (None, []) => return Err(format!("{} has no binary; `--lib` compiles its library", root.name)),
+            (None, []) => {
+                return Err(format!(
+                    "{} has no binary; `--lib` compiles its library",
+                    root.name
+                ))
+            }
             (None, bins) => {
                 let listed: Vec<&str> = bins.iter().map(|bin| bin.name.as_str()).collect();
-                return Err(format!("{} has several binaries; pick one with --bin: {}", root.name, listed.join(", ")));
+                return Err(format!(
+                    "{} has several binaries; pick one with --bin: {}",
+                    root.name,
+                    listed.join(", ")
+                ));
             }
         }
     };
@@ -407,25 +493,44 @@ fn units(graph: &Graph, request: &Request) -> Result<(Vec<Unit>, Vec<String>), S
         dep_packages.push((lib.crate_name.clone(), graph.root.clone()));
     }
     let taken: HashSet<&String> = names.values().collect();
-    let name = if taken.contains(&bin.crate_name) { format!("{}_bin", bin.crate_name) } else { bin.crate_name.clone() };
-    units.push(Unit { name, package: graph.root.clone(), target: bin, deps, dep_packages });
+    let name = if taken.contains(&bin.crate_name) {
+        format!("{}_bin", bin.crate_name)
+    } else {
+        bin.crate_name.clone()
+    };
+    units.push(Unit {
+        name,
+        package: graph.root.clone(),
+        target: bin,
+        deps,
+        dep_packages,
+    });
     Ok((units, macros))
 }
 
 /// The dependencies that a root's `#[macro_use] extern crate` lends to every module.
 fn macro_use_crates(text: &str) -> Vec<String> {
-    let Ok(tokens) = tokens::Tokens::lex(text) else { return Vec::new() };
+    let Ok(tokens) = tokens::Tokens::lex(text) else {
+        return Vec::new();
+    };
     let mut found = Vec::new();
     for index in 0..tokens.len() {
-        if tokens.is_punct(index, b'#') && tokens.kind(index + 1) == Some(tokens::Kind::Open(b'[')) && tokens.is_ident(index + 2, "macro_use") {
+        if tokens.is_punct(index, b'#')
+            && tokens.kind(index + 1) == Some(tokens::Kind::Open(b'['))
+            && tokens.is_ident(index + 2, "macro_use")
+        {
             let mut at = tokens.partner[index + 1] + 1;
-            while tokens.is_punct(at, b'#') && tokens.kind(at + 1) == Some(tokens::Kind::Open(b'[')) {
+            while tokens.is_punct(at, b'#') && tokens.kind(at + 1) == Some(tokens::Kind::Open(b'['))
+            {
                 at = tokens.partner[at + 1] + 1;
             }
             if tokens.is_ident(at, "pub") {
                 at += 1;
             }
-            if tokens.is_ident(at, "extern") && tokens.is_ident(at + 1, "crate") && tokens.kind(at + 2) == Some(tokens::Kind::Ident) {
+            if tokens.is_ident(at, "extern")
+                && tokens.is_ident(at + 1, "crate")
+                && tokens.kind(at + 2) == Some(tokens::Kind::Ident)
+            {
                 found.push(tokens.spelling(at + 2).to_string());
             }
         }
@@ -434,7 +539,12 @@ fn macro_use_crates(text: &str) -> Vec<String> {
 }
 
 /// What a package's build script and features make `cfg` see.
-fn cfg_of(graph: &Graph, output: Option<&scripts::Output>, id: &str, release: bool) -> Result<Cfg, String> {
+fn cfg_of(
+    graph: &Graph,
+    output: Option<&scripts::Output>,
+    id: &str,
+    release: bool,
+) -> Result<Cfg, String> {
     let platform = graph.platform;
     let mut cfg = Cfg {
         features: graph.node(id).features,
@@ -444,7 +554,10 @@ fn cfg_of(graph: &Graph, output: Option<&scripts::Output>, id: &str, release: bo
         target_vendor: platform.vendor.to_string(),
         ..Cfg::default()
     };
-    for line in output.map(|output| output.cfgs.as_slice()).unwrap_or_default() {
+    for line in output
+        .map(|output| output.cfgs.as_slice())
+        .unwrap_or_default()
+    {
         match scripts::split_cfg(line)? {
             (name, Some(value)) if name == "feature" => cfg.features.push(value),
             (name, _) if cfg::is_fixed(&name) => {
@@ -455,8 +568,12 @@ fn cfg_of(graph: &Graph, output: Option<&scripts::Output>, id: &str, release: bo
         }
     }
     match graph.package(id)?.name.as_str() {
-        "moxcms" => cfg.features.retain(|f| !matches!(f.as_str(), "avx" | "avx512" | "sse" | "neon")),
-        "zune-jpeg" => cfg.features.retain(|f| !matches!(f.as_str(), "x86" | "neon" | "portable_simd")),
+        "moxcms" => cfg
+            .features
+            .retain(|f| !matches!(f.as_str(), "avx" | "avx512" | "sse" | "neon")),
+        "zune-jpeg" => cfg
+            .features
+            .retain(|f| !matches!(f.as_str(), "x86" | "neon" | "portable_simd")),
         _ => {}
     }
     Ok(cfg)
@@ -538,11 +655,22 @@ fn order_by_mod_decls(root: &Path, files: &mut Vec<PathBuf>) {
 }
 
 fn source_files(dir: &Path, top: bool, found: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
-        let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if top && matches!(name, "tests" | "benches" | "examples" | "build.rs" | "target") {
+        let path = entry
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if top
+            && matches!(
+                name,
+                "tests" | "benches" | "examples" | "build.rs" | "target"
+            )
+        {
             continue;
         }
         if path.is_dir() {
@@ -558,7 +686,9 @@ fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::with_capacity(bytes.len() / 3 * 4 + 80);
     for (index, chunk) in bytes.chunks(3).enumerate() {
-        let value = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        let value = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
         for position in 0..4 {
             if position <= chunk.len() {
                 text.push(ALPHABET[((value >> (18 - 6 * position)) & 63) as usize] as char);
@@ -589,7 +719,9 @@ impl UnitHasher {
     fn update_raw(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.0 ^= u128::from(byte);
-            self.0 = self.0.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+            self.0 = self
+                .0
+                .wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
         }
     }
 
@@ -608,12 +740,18 @@ impl UnitHasher {
 }
 
 fn hash_file(hasher: &mut UnitHasher, path: &Path) -> Result<(), String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let len = file.metadata().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?.len();
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?
+        .len();
     hasher.update_raw(&len.to_le_bytes());
     let mut buf = [0u8; 16384];
     loop {
-        let read = file.read(&mut buf).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         if read == 0 {
             break;
         }
@@ -622,16 +760,29 @@ fn hash_file(hasher: &mut UnitHasher, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_dir_files(root: &Path, dir: &Path, skip_copy_excluded: bool, found: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+fn collect_dir_files(
+    root: &Path,
+    dir: &Path,
+    skip_copy_excluded: bool,
+    found: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
         if kind.is_symlink() {
             continue;
         }
         let name = entry.file_name();
-        if skip_copy_excluded && matches!(name.to_str(), Some("target" | ".git" | ".env" | "node_modules")) {
+        if skip_copy_excluded
+            && matches!(
+                name.to_str(),
+                Some("target" | ".git" | ".env" | "node_modules")
+            )
+        {
             continue;
         }
         let path = entry.path();
@@ -641,7 +792,11 @@ fn collect_dir_files(root: &Path, dir: &Path, skip_copy_excluded: bool, found: &
             }
             collect_dir_files(root, &path, skip_copy_excluded, found)?;
         } else if kind.is_file() {
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             found.push((rel, path));
         }
     }
@@ -655,7 +810,12 @@ fn is_binary_build_artifact(rel: &str) -> bool {
     )
 }
 
-fn hash_dir_tree(hasher: &mut UnitHasher, root: &Path, skip_copy_excluded: bool, fast_binary_stamps: bool) -> Result<(), String> {
+fn hash_dir_tree(
+    hasher: &mut UnitHasher,
+    root: &Path,
+    skip_copy_excluded: bool,
+    fast_binary_stamps: bool,
+) -> Result<(), String> {
     let mut files = Vec::new();
     collect_dir_files(root, root, skip_copy_excluded, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -685,10 +845,13 @@ fn is_immutable_package(package_id: &str) -> bool {
 
 fn link_or_copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
-    let entries = std::fs::read_dir(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?;
+    let entries =
+        std::fs::read_dir(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", from.display()))?;
-        let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
         let src = entry.path();
         let dst = to.join(entry.file_name());
         if kind.is_dir() {
@@ -711,8 +874,15 @@ fn read_unit_cache_meta(cache_entry: &Path) -> Option<(usize, bool)> {
     Some((expansions, rewritten))
 }
 
-fn save_unit_cache(cache_root: &Path, cache_entry: &Path, unit_dir: &Path, expansions: usize, rewritten: bool) -> Result<(), String> {
-    std::fs::create_dir_all(cache_root).map_err(|e| format!("cannot create {}: {e}", cache_root.display()))?;
+fn save_unit_cache(
+    cache_root: &Path,
+    cache_entry: &Path,
+    unit_dir: &Path,
+    expansions: usize,
+    rewritten: bool,
+) -> Result<(), String> {
+    std::fs::create_dir_all(cache_root)
+        .map_err(|e| format!("cannot create {}: {e}", cache_root.display()))?;
     let unique = CACHE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = cache_root.join(format!(".tmp-{}-{unique}", std::process::id()));
     if tmp.exists() {
@@ -720,8 +890,11 @@ fn save_unit_cache(cache_root: &Path, cache_entry: &Path, unit_dir: &Path, expan
     }
     let result = (|| -> Result<(), String> {
         link_or_copy_dir(unit_dir, &tmp.join("unit"))?;
-        std::fs::write(tmp.join(".meta"), format!("expansions={expansions}\nrewritten={rewritten}\n"))
-            .map_err(|e| format!("cannot write {}: {e}", tmp.join(".meta").display()))?;
+        std::fs::write(
+            tmp.join(".meta"),
+            format!("expansions={expansions}\nrewritten={rewritten}\n"),
+        )
+        .map_err(|e| format!("cannot write {}: {e}", tmp.join(".meta").display()))?;
         match std::fs::rename(&tmp, cache_entry) {
             Ok(()) => Ok(()),
             Err(_) if cache_entry.is_dir() => Ok(()),
@@ -755,7 +928,9 @@ fn is_safe_lib_name(name: &str) -> bool {
         && name != "."
         && name != ".."
         && !name.contains("..")
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 fn parse_native_lib(spec: &str) -> Result<NativeLibSpec, String> {
@@ -768,7 +943,11 @@ fn parse_native_lib(spec: &str) -> Result<NativeLibSpec, String> {
             "dylib" => NativeLibKind::Dylib,
             "framework" => NativeLibKind::Framework,
             "raw-dylib" => return Err(format!("unsupported Windows native link kind in `{spec}`")),
-            other => return Err(format!("unsupported native library kind `{other}` in `{spec}`")),
+            other => {
+                return Err(format!(
+                    "unsupported native library kind `{other}` in `{spec}`"
+                ))
+            }
         };
         let mut verbatim = false;
         for modifier in segments.flat_map(|seg| seg.split(',')) {
@@ -786,7 +965,11 @@ fn parse_native_lib(spec: &str) -> Result<NativeLibSpec, String> {
     if !is_safe_lib_name(name) {
         return Err(format!("unsafe native library name `{spec}`"));
     }
-    Ok(NativeLibSpec { kind, name: name.to_string(), verbatim })
+    Ok(NativeLibSpec {
+        kind,
+        name: name.to_string(),
+        verbatim,
+    })
 }
 
 fn parse_link_search_path(spec: &str) -> Option<PathBuf> {
@@ -862,7 +1045,11 @@ fn inspect_archive_format(bytes: &[u8]) -> ArchiveFormat {
             break;
         }
         let name_field = std::str::from_utf8(&header[0..16]).unwrap_or("").trim_end();
-        let Ok(size) = std::str::from_utf8(&header[48..58]).unwrap_or("").trim().parse::<usize>() else {
+        let Ok(size) = std::str::from_utf8(&header[48..58])
+            .unwrap_or("")
+            .trim()
+            .parse::<usize>()
+        else {
             break;
         };
         let data_start = offset + 60;
@@ -876,12 +1063,16 @@ fn inspect_archive_format(bytes: &[u8]) -> ArchiveFormat {
             if ext_len > member.len() {
                 continue;
             }
-            let real_name = std::str::from_utf8(&member[..ext_len]).unwrap_or("").trim_end_matches('\0');
+            let real_name = std::str::from_utf8(&member[..ext_len])
+                .unwrap_or("")
+                .trim_end_matches('\0');
             if real_name.starts_with("__.SYMDEF") {
                 continue;
             }
             &member[ext_len..]
-        } else if matches!(name_field, "/" | "//" | "/SYM64/") || name_field.starts_with("__.SYMDEF") {
+        } else if matches!(name_field, "/" | "//" | "/SYM64/")
+            || name_field.starts_with("__.SYMDEF")
+        {
             continue;
         } else {
             member
@@ -923,7 +1114,9 @@ fn validate_native_archive(
                     target.arch
                 ));
             }
-            ArchiveFormat::Unknown if host_os != target.os || (!is_local_host && host_arch != target.arch) => {
+            ArchiveFormat::Unknown
+                if host_os != target.os || (!is_local_host && host_arch != target.arch) =>
+            {
                 return Err(format!(
                     "{package_name}'s native archive {} was built on {host_os}/{host_arch} and cannot be linked on {}/{}. \
                      Build native C/asm dependencies natively on the target host (or use `danger build --cargo`).",
@@ -976,7 +1169,10 @@ fn stage_native_links(
     let mut seen_args: HashSet<String> = HashSet::new();
 
     for unit in units {
-        let Some(output) = outputs.get(&unit.package).filter(|o| !o.linked_libs.is_empty()) else {
+        let Some(output) = outputs
+            .get(&unit.package)
+            .filter(|o| !o.linked_libs.is_empty())
+        else {
             continue;
         };
         let package = graph.package(&unit.package)?;
@@ -1005,7 +1201,10 @@ fn stage_native_links(
                 ));
             }
             let mut found_archive = None;
-            if matches!(parsed.kind, NativeLibKind::Static | NativeLibKind::Unspecified) {
+            if matches!(
+                parsed.kind,
+                NativeLibKind::Static | NativeLibKind::Unspecified
+            ) {
                 let archive_file = if parsed.verbatim {
                     parsed.name.clone()
                 } else {
@@ -1020,10 +1219,19 @@ fn stage_native_links(
                 }
             }
             if let Some((archive_file, source_path)) = found_archive {
-                validate_native_archive(&package.name, &source_path, platform, host.os, host.arch, host.is_local)?;
+                validate_native_archive(
+                    &package.name,
+                    &source_path,
+                    platform,
+                    host.os,
+                    host.arch,
+                    host.is_local,
+                )?;
                 std::fs::create_dir_all(&native_dir)
                     .map_err(|e| format!("cannot create {}: {e}", native_dir.display()))?;
-                let canonical = source_path.canonicalize().unwrap_or_else(|_| source_path.clone());
+                let canonical = source_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| source_path.clone());
                 let staged_name = match staged_names.get(&archive_file) {
                     Some(existing) if existing == &canonical => archive_file.clone(),
                     None => {
@@ -1033,7 +1241,10 @@ fn stage_native_links(
                     Some(_) => {
                         let mut candidate = format!("{}-{archive_file}", unit.name);
                         let mut n = 2usize;
-                        while staged_names.get(&candidate).is_some_and(|existing| existing != &canonical) {
+                        while staged_names
+                            .get(&candidate)
+                            .is_some_and(|existing| existing != &canonical)
+                        {
                             candidate = format!("{}-{n}-{archive_file}", unit.name);
                             n += 1;
                         }
@@ -1064,8 +1275,11 @@ fn stage_native_links(
     }
 
     if !args.is_empty() {
-        std::fs::write(prepared_dir.join("native-links.txt"), args.join("\n") + "\n")
-            .map_err(|e| format!("cannot write native-links.txt: {e}"))?;
+        std::fs::write(
+            prepared_dir.join("native-links.txt"),
+            args.join("\n") + "\n",
+        )
+        .map_err(|e| format!("cannot write native-links.txt: {e}"))?;
     }
     Ok(args)
 }
@@ -1295,7 +1509,13 @@ fn prepare_units(
             .target
             .root
             .strip_prefix(&package.dir)
-            .map_err(|_| format!("{}'s root {} is outside its folder", package.name, unit.target.root.display()))?
+            .map_err(|_| {
+                format!(
+                    "{}'s root {} is outside its folder",
+                    package.name,
+                    unit.target.root.display()
+                )
+            })?
             .to_path_buf();
         let root_folder = relative.parent().map(Path::to_path_buf).unwrap_or_default();
         let output = outputs.get(&unit.package);
@@ -1331,7 +1551,9 @@ fn prepare_units(
         for reached in scope.reach.values() {
             for (_, macro_package) in reached {
                 if let Some(found) = macros.get(macro_package) {
-                    scope.definitions.insert(macro_package.clone(), found.definitions.clone());
+                    scope
+                        .definitions
+                        .insert(macro_package.clone(), found.definitions.clone());
                 }
             }
         }
@@ -1339,7 +1561,9 @@ fn prepare_units(
             .map_err(|e| format!("cannot read {}: {e}", unit.target.root.display()))?;
         scope.macro_use = macro_use_crates(&root_text);
 
-        let unit_model_check = (unit_index == last_index).then_some(prep.model_check).flatten();
+        let unit_model_check = (unit_index == last_index)
+            .then_some(prep.model_check)
+            .flatten();
         let mut unit_rewrote_any = false;
         if !cache_enabled {
             if copy.exists() {
@@ -1369,10 +1593,14 @@ fn prepare_units(
             (None, None)
         };
 
-        if let Some((cached_expansions, rewritten)) = cache_entry.as_deref().and_then(read_unit_cache_meta) {
+        if let Some((cached_expansions, rewritten)) =
+            cache_entry.as_deref().and_then(read_unit_cache_meta)
+        {
             let stamp = keys_dir.join(&unit.name);
             let already_staged = copy.exists()
-                && cache_key.as_deref().is_some_and(|k| std::fs::read_to_string(&stamp).ok().as_deref() == Some(k));
+                && cache_key
+                    .as_deref()
+                    .is_some_and(|k| std::fs::read_to_string(&stamp).ok().as_deref() == Some(k));
             if !already_staged {
                 if copy.exists() {
                     let _ = std::fs::remove_dir_all(&copy);
@@ -1410,22 +1638,36 @@ fn prepare_units(
                     scope.env.insert(k.clone(), v.clone());
                 }
             }
-            let mut rewriter = Rewriter { scope: &scope, macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
+            let mut rewriter = Rewriter {
+                scope: &scope,
+                macros,
+                expanders: &mut expanders,
+                expansions: 0,
+                emitted_macro_stubs: HashSet::new(),
+            };
             let mut files = Vec::new();
             source_files(&copy, true, &mut files)?;
             files.sort();
             order_by_mod_decls(&copy.join(&relative), &mut files);
             let mut clean = true;
             for file in files {
-                let Ok(text) = std::fs::read_to_string(&file) else { continue };
+                let Ok(text) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
                 let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
                 match rewriter.file(&text, &folder) {
                     Ok(rewritten) if rewritten != text => {
                         unit_rewrote_any = true;
-                        std::fs::write(&file, rewritten).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+                        std::fs::write(&file, rewritten)
+                            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
                     }
                     Ok(_) => {}
-                    Err(message) if message.starts_with("the expander") || message.starts_with("cannot start the expander") => return Err(message),
+                    Err(message)
+                        if message.starts_with("the expander")
+                            || message.starts_with("cannot start the expander") =>
+                    {
+                        return Err(message)
+                    }
                     Err(message) => {
                         clean = false;
                         eprintln!("danger: {} is left as it is: {message}", file.display());
@@ -1438,9 +1680,11 @@ fn prepare_units(
             if let Some(module) = unit_model_check {
                 unit_rewrote_any = true;
                 let copy_root = copy.join(&relative);
-                let current = std::fs::read_to_string(&copy_root).map_err(|e| format!("cannot read {}: {e}", copy_root.display()))?;
+                let current = std::fs::read_to_string(&copy_root)
+                    .map_err(|e| format!("cannot read {}: {e}", copy_root.display()))?;
                 let rewritten = rewrite_main_for_model(&current, module);
-                std::fs::write(&copy_root, rewritten).map_err(|e| format!("cannot write {}: {e}", copy_root.display()))?;
+                std::fs::write(&copy_root, rewritten)
+                    .map_err(|e| format!("cannot write {}: {e}", copy_root.display()))?;
                 promote_module_visibility(&copy, &root_folder, module)?;
             }
 
@@ -1466,7 +1710,15 @@ fn prepare_units(
         let name = &unit.name;
         let below: Vec<&str> = unit.deps.iter().map(|(_, dep)| dep.as_str()).collect();
         let root_path = Path::new("units").join(name).join(&relative);
-        crates.push_str(&format!("{name}\t{}\t{}\n", root_path.display(), if below.is_empty() { "-".to_string() } else { below.join(",") }));
+        crates.push_str(&format!(
+            "{name}\t{}\t{}\n",
+            root_path.display(),
+            if below.is_empty() {
+                "-".to_string()
+            } else {
+                below.join(",")
+            }
+        ));
 
         let mut add = |option: &str, value: String| {
             options.push(option.to_string());
@@ -1490,7 +1742,13 @@ fn prepare_units(
         let manifest_dir = format!("@DIR@/units/{name}");
         let mut env = host::package_env(package, &unit.target.crate_name, Path::new(&manifest_dir));
         if output.is_some_and(|output| output.out_dir.is_some()) {
-            env.push(("OUT_DIR".to_string(), format!("{manifest_dir}/{}", Path::new(&root_folder).join(OUT_COPY).display())));
+            env.push((
+                "OUT_DIR".to_string(),
+                format!(
+                    "{manifest_dir}/{}",
+                    Path::new(&root_folder).join(OUT_COPY).display()
+                ),
+            ));
         }
         env.extend(output.map(|output| output.env.clone()).unwrap_or_default());
         for (key, value) in env {
@@ -1530,13 +1788,28 @@ fn prepare_units(
             return Err(format!("an option holds a line break: {line}"));
         }
     }
-    std::fs::write(dir.join("crates.tsv"), crates).map_err(|e| format!("cannot write crates.tsv: {e}"))?;
-    std::fs::write(dir.join("options.txt"), options.join("\n") + "\n").map_err(|e| format!("cannot write options.txt: {e}"))?;
-    let program = units.last().map(|unit| unit.name.clone()).ok_or("the package has no crate to build")?;
+    std::fs::write(dir.join("crates.tsv"), crates)
+        .map_err(|e| format!("cannot write crates.tsv: {e}"))?;
+    std::fs::write(dir.join("options.txt"), options.join("\n") + "\n")
+        .map_err(|e| format!("cannot write options.txt: {e}"))?;
+    let program = units
+        .last()
+        .map(|unit| unit.name.clone())
+        .ok_or("the package has no crate to build")?;
     if let Some(notice) = patches::notice(&patched) {
         eprintln!("{notice}");
     }
-    Ok((Prepared { dir, origins, program, expansions, transformed: true, direct_units }, stats))
+    Ok((
+        Prepared {
+            dir,
+            origins,
+            program,
+            expansions,
+            transformed: true,
+            direct_units,
+        },
+        stats,
+    ))
 }
 
 /// Pack the staged sources once. Keeping the compressed stream in memory
@@ -1553,17 +1826,37 @@ fn archive(prepared: &Prepared) -> Result<String, String> {
     if prepared.dir.join("native").is_dir() {
         members.push("native");
     }
-    let output = tar.arg("-C").arg(&prepared.dir).args(["-czf", "-"]).args(&members)
-        .stdin(Stdio::null()).output().map_err(|e| format!("cannot run tar: {e}"))?;
+    let output = tar
+        .arg("-C")
+        .arg(&prepared.dir)
+        .args(["-czf", "-"])
+        .args(&members)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run tar: {e}"))?;
     if !output.status.success() {
-        return Err(format!("tar could not pack {}: {}", prepared.dir.display(), String::from_utf8_lossy(&output.stderr).trim()));
+        return Err(format!(
+            "tar could not pack {}: {}",
+            prepared.dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     Ok(base64(&output.stdout))
 }
 
 /// Send a topologically sorted crate graph to the chosen build host.
-fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request, panics: panic::Panics) -> Result<backend::RemoteBuild, String> {
-    let mut flags = format!(" --backend {} --target {}{}", request.backend.name(), request.target.name(), panics.flag());
+fn on_build_host(
+    host: backend::BuildHost,
+    prepared: &Prepared,
+    request: &Request,
+    panics: panic::Panics,
+) -> Result<backend::RemoteBuild, String> {
+    let mut flags = format!(
+        " --backend {} --target {}{}",
+        request.backend.name(),
+        request.target.name(),
+        panics.flag()
+    );
     if request.release {
         flags.push_str(" --release");
     }
@@ -1574,7 +1867,10 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
         flags.push_str(" --trust-deps");
     }
     if let Some(cpu) = &request.target_cpu {
-        if !cpu.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        if !cpu
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
             return Err(format!("no target CPU {cpu}"));
         }
         flags.push_str(&format!(" --target-cpu {cpu}"));
@@ -1585,7 +1881,8 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
     } else {
         ("cargo-build.sh", BUILD_SCRIPT)
     };
-    let direct_local = backend::BuildHost::is_local() && !request.verdict && panics != panic::Panics::UnwindAll;
+    let direct_local =
+        backend::BuildHost::is_local() && !request.verdict && panics != panic::Panics::UnwindAll;
     let stage_block = if direct_local {
         let src = backend::shell_quote(&prepared.dir.to_string_lossy());
         format!(
@@ -1612,7 +1909,11 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
          bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n"
     );
     Ok(backend::RemoteBuild {
-        host: host.with_packages(&format!("cargo-{program}"), prepared.transformed.then(|| prepared.dir.clone()), prepared.origins.clone()),
+        host: host.with_packages(
+            &format!("cargo-{program}"),
+            prepared.transformed.then(|| prepared.dir.clone()),
+            prepared.origins.clone(),
+        ),
         script,
         output: format!("{program}.out"),
         description: format!("{} build of {program}", request.backend.name()),
@@ -1628,8 +1929,16 @@ fn with_cargo(request: &Request) -> Result<Option<PathBuf>, String> {
         metadata::ensure_shared_roots(&request.manifest)?;
     }
     let mut command = Command::new("cargo");
-    command.arg(if request.target_cpu.is_some() { "rustc" } else { "build" })
-        .args(["--message-format=json-render-diagnostics", "--manifest-path"])
+    command
+        .arg(if request.target_cpu.is_some() {
+            "rustc"
+        } else {
+            "build"
+        })
+        .args([
+            "--message-format=json-render-diagnostics",
+            "--manifest-path",
+        ])
         .arg(&request.manifest)
         .args(request.selection.arguments())
         .stdout(Stdio::piped());
@@ -1645,13 +1954,22 @@ fn with_cargo(request: &Request) -> Result<Option<PathBuf>, String> {
     if let Some(cpu) = &request.target_cpu {
         command.args(["--", "-C"]).arg(format!("target-cpu={cpu}"));
     }
-    let mut child = command.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot run cargo: {e}"))?;
     let stdout = child.stdout.take().ok_or("cargo has no standard output")?;
     let mut binaries = Vec::new();
     for line in BufReader::new(stdout).lines() {
         let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
         if let Ok(message) = json::Json::parse(&line) {
-            if message.get("reason").str() == Some("compiler-artifact") && message.get("target").get("kind").strings().iter().any(|kind| kind == "bin") {
+            if message.get("reason").str() == Some("compiler-artifact")
+                && message
+                    .get("target")
+                    .get("kind")
+                    .strings()
+                    .iter()
+                    .any(|kind| kind == "bin")
+            {
                 if let Some(path) = message.get("executable").str() {
                     binaries.push(PathBuf::from(path));
                 }
@@ -1660,7 +1978,9 @@ fn with_cargo(request: &Request) -> Result<Option<PathBuf>, String> {
     }
     let status = child.wait().map_err(|e| format!("cargo failed: {e}"))?;
     if !status.success() {
-        return Err("Cargo could not compile the project. See the compiler diagnostics above.".into());
+        return Err(
+            "Cargo could not compile the project. See the compiler diagnostics above.".into(),
+        );
     }
     if request.lib {
         return Ok(None);
@@ -1669,9 +1989,12 @@ fn with_cargo(request: &Request) -> Result<Option<PathBuf>, String> {
         return Err("Cargo produced multiple executables. Select one with --bin NAME.".into());
     }
     let binary = binaries.pop().ok_or("Cargo produced no executable. Select a binary with --bin NAME or build the library with --lib.")?;
-    let Some(output) = &request.output else { return Ok(Some(binary)); };
+    let Some(output) = &request.output else {
+        return Ok(Some(binary));
+    };
     if let Some(dir) = output.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     if binary.canonicalize().ok() != output.canonicalize().ok() {
         backend::copy_executable(&binary, output)?;
@@ -1688,7 +2011,8 @@ pub enum Product {
 
 pub fn watch(request: &Request, verbose: bool) -> Result<(), String> {
     if crate::cli::CargoGuide::manifest(&request.manifest).is_virtual_root() {
-        let targets = metadata::workspace_targets(&request.manifest, request.bin.as_deref(), request.lib)?;
+        let targets =
+            metadata::workspace_targets(&request.manifest, request.bin.as_deref(), request.lib)?;
         if targets.len() == 1 {
             let mut single = request.clone();
             single.manifest = targets[0].manifest.clone();
@@ -1718,14 +2042,23 @@ pub fn watch(request: &Request, verbose: bool) -> Result<(), String> {
     fast::watch_local_rattle(request, &host, &work, verbose)
 }
 
-pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -> Result<Product, String> {
+pub fn build(
+    request: &Request,
+    run_on_host: Option<&[String]>,
+    verbose: bool,
+) -> Result<Product, String> {
     // Fail before resolving a workspace or running any build scripts.
     if request.backend == Backend::Rustc {
         return Ok(with_cargo(request)?.map_or(Product::Library, Product::Executable));
     }
     build_native(request, run_on_host, verbose).map_err(|err| {
         if request.backend == Backend::Llvm {
-            let mut cmd = vec!["danger".to_owned(), "build".to_owned(), "--backend".to_owned(), "rustc".to_owned()];
+            let mut cmd = vec![
+                "danger".to_owned(),
+                "build".to_owned(),
+                "--backend".to_owned(),
+                "rustc".to_owned(),
+            ];
             if request.release {
                 cmd.push("--release".to_owned());
             }
@@ -1739,11 +2072,20 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
     })
 }
 
-fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -> Result<Product, String> {
+fn build_native(
+    request: &Request,
+    run_on_host: Option<&[String]>,
+    verbose: bool,
+) -> Result<Product, String> {
     if crate::cli::CargoGuide::manifest(&request.manifest).is_virtual_root() {
-        let targets = metadata::workspace_targets(&request.manifest, request.bin.as_deref(), request.lib)?;
+        let targets =
+            metadata::workspace_targets(&request.manifest, request.bin.as_deref(), request.lib)?;
         if targets.len() > 1 && (run_on_host.is_some() || request.output.is_some()) {
-            let flag = if run_on_host.is_some() { "--on-host" } else { "--output" };
+            let flag = if run_on_host.is_some() {
+                "--on-host"
+            } else {
+                "--output"
+            };
             let choices = targets
                 .iter()
                 .map(|t| format!("  -p {}", t.name))
@@ -1759,7 +2101,11 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
         let mut executables = Vec::new();
         for (idx, target) in targets.into_iter().enumerate() {
             if total > 1 {
-                eprintln!("danger: building workspace member `{}` ({}/{total})", target.name, idx + 1);
+                eprintln!(
+                    "danger: building workspace member `{}` ({}/{total})",
+                    target.name,
+                    idx + 1
+                );
             }
             let mut member = request.clone();
             member.manifest = target.manifest;
@@ -1792,21 +2138,45 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
     }
     let mut graph = Graph::load(&request.manifest, &work, &request.selection, platform)?;
     let root_pkg = graph.package(&graph.root)?;
-    let effective_lib = request.lib || (request.bin.is_none() && root_pkg.bins.is_empty() && root_pkg.lib.is_some());
+    let effective_lib = request.lib
+        || (request.bin.is_none() && root_pkg.bins.is_empty() && root_pkg.lib.is_some());
     let mut effective_request = request.clone();
     effective_request.lib = effective_lib;
     let request = &effective_request;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
-    if verbose { eprintln!("danger: cargo metadata {:.2} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len()); }
+    if verbose {
+        eprintln!(
+            "danger: cargo metadata {:.2} s, {} packages",
+            started.elapsed().as_secs_f64(),
+            graph.packages.len()
+        );
+    }
     let (units_initial, _) = units(&graph, request)?;
     let panics = panic::resolve(&graph, &units_initial, request)?;
     let started = Instant::now();
-    let bin_name = if request.lib { None } else { units_initial.last().map(|unit| unit.target.name.clone()) };
-    let report = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release, has_dg)?;
+    let bin_name = if request.lib {
+        None
+    } else {
+        units_initial.last().map(|unit| unit.target.name.clone())
+    };
+    let report = scripts::run(
+        &graph,
+        &work,
+        &request.selection,
+        bin_name.as_deref(),
+        request.release,
+        has_dg,
+    )?;
     graph.narrow_to_artifacts(&report.artifacts);
     let outputs = report.outputs;
     let (units, macros) = units(&graph, request)?;
-    if verbose { eprintln!("danger: build scripts {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len()); }
+    if verbose {
+        eprintln!(
+            "danger: build scripts {:.1} s, {} ran",
+            started.elapsed().as_secs_f64(),
+            outputs.len()
+        );
+    }
     let started = Instant::now();
     let crates = host::build(&graph, &outputs, &work, &macros)?;
     let prep = PrepareOptions {
@@ -1840,15 +2210,26 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
     // dependency. It reports the proof scope for both downloads and --on-host.
     if !request.verdict || verbose {
         let proof = if request.verdict { "" } else { " (unproved)" };
-        eprintln!("danger: {}{proof} back end {:.1} s", request.backend.name(), started.elapsed().as_secs_f64());
+        eprintln!(
+            "danger: {}{proof} back end {:.1} s",
+            request.backend.name(),
+            started.elapsed().as_secs_f64()
+        );
     }
-    if request.lib { return Ok(Product::Library); }
+    if request.lib {
+        return Ok(Product::Library);
+    }
     let output = request.output.clone().unwrap_or_else(|| {
         let release = if request.release { "-release" } else { "" };
-        work.join(format!("{}-{}{release}", prepared.program, request.backend.name()))
+        work.join(format!(
+            "{}-{}{release}",
+            prepared.program,
+            request.backend.name()
+        ))
     });
     if let Some(dir) = output.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     backend::write_executable(&output, &built)?;
     Ok(Product::Executable(output))
@@ -1880,8 +2261,13 @@ macro_rules! example { () => { mod wake; } }
 #[cfg(test)] pub(super) mod wake;
 #[cfg(not(test))] mod /* model */ wake ;
 mod unrelated;"#;
-        let expected = text.replace("pub(super)", "pub(crate)").replace("] mod /*", "] pub(crate) mod /*");
-        assert_eq!(super::expose_model_child(text, "wake"), Some(expected.clone()));
+        let expected = text
+            .replace("pub(super)", "pub(crate)")
+            .replace("] mod /*", "] pub(crate) mod /*");
+        assert_eq!(
+            super::expose_model_child(text, "wake"),
+            Some(expected.clone())
+        );
         assert_eq!(super::expose_model_child(&expected, "wake"), None);
         assert_eq!(super::expose_model_child("pub mod wake;", "wake"), None);
     }
@@ -1901,9 +2287,17 @@ mod unrelated;"#;
         for (file, child) in &files {
             fs::write(file, format!("mod {child};")).unwrap();
         }
-        super::promote_module_visibility(&dir, std::path::Path::new("src"), "outer::inner::parallel::wake").unwrap();
+        super::promote_module_visibility(
+            &dir,
+            std::path::Path::new("src"),
+            "outer::inner::parallel::wake",
+        )
+        .unwrap();
         for (file, child) in &files {
-            assert_eq!(fs::read_to_string(file).unwrap(), format!("pub(crate) mod {child};"));
+            assert_eq!(
+                fs::read_to_string(file).unwrap(),
+                format!("pub(crate) mod {child};")
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1923,7 +2317,10 @@ mod unrelated;"#;
 
     fn make_ar_archive(member_name: &str, payload: &[u8]) -> Vec<u8> {
         let mut bytes = b"!<arch>\n".to_vec();
-        let header = format!("{member_name:<16}0           0     0     100644  {:<10}`\n", payload.len());
+        let header = format!(
+            "{member_name:<16}0           0     0     100644  {:<10}`\n",
+            payload.len()
+        );
         assert_eq!(header.len(), 60);
         bytes.extend_from_slice(header.as_bytes());
         bytes.extend_from_slice(payload);
@@ -1942,7 +2339,11 @@ mod unrelated;"#;
         elf
     }
 
-    fn make_test_graph(pkg_id: &str, pkg_dir: &std::path::Path, crate_name: &str) -> (super::Graph, Vec<super::Unit>) {
+    fn make_test_graph(
+        pkg_id: &str,
+        pkg_dir: &std::path::Path,
+        crate_name: &str,
+    ) -> (super::Graph, Vec<super::Unit>) {
         use std::collections::{BTreeMap, HashMap};
         let root_file = pkg_dir.join("src/lib.rs");
         let target = super::Target {
@@ -2027,10 +2428,14 @@ mod unrelated;"#;
         };
 
         // Run 1: miss, populates cache and splices include!
-        let (prepared1, stats1) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
+        let (prepared1, stats1) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
         assert_eq!(stats1.cached, 0);
         let expanded1 = fs::read_to_string(prepared1.dir.join("units/demo/src/lib.rs")).unwrap();
-        assert!(expanded1.contains("pub fn val() -> i32 { 7 }"), "got: {expanded1}");
+        assert!(
+            expanded1.contains("pub fn val() -> i32 { 7 }"),
+            "got: {expanded1}"
+        );
 
         // Mark cached unit file with a sentinel to prove Run 2 skips Rewriter.
         let cache_entries: Vec<_> = fs::read_dir(work.join("unit-cache"))
@@ -2042,29 +2447,37 @@ mod unrelated;"#;
         fs::write(&cached_lib, "// FROM_UNIT_CACHE\n").unwrap();
 
         // Run 2: hit, restores sentinel directly without re-expanding.
-        let (prepared2, stats2) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
+        let (prepared2, stats2) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
         assert_eq!(stats2.cached, 1);
-        assert_eq!(fs::read_to_string(prepared2.dir.join("units/demo/src/lib.rs")).unwrap(), "// FROM_UNIT_CACHE\n");
+        assert_eq!(
+            fs::read_to_string(prepared2.dir.join("units/demo/src/lib.rs")).unwrap(),
+            "// FROM_UNIT_CACHE\n"
+        );
 
         // Run 3: edit source -> invalidates cache and re-expands.
         fs::write(pkg_dir.join("src/part.in"), "pub fn val() -> i32 { 99 }\n").unwrap();
-        let (prepared3, stats3) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
+        let (prepared3, stats3) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
         assert_eq!(stats3.cached, 0);
         let expanded3 = fs::read_to_string(prepared3.dir.join("units/demo/src/lib.rs")).unwrap();
         assert!(expanded3.contains("99"), "got: {expanded3}");
 
         // Run 4: change cfg -> invalidates cache.
         outputs.get_mut(&pkg_id).unwrap().cfgs = vec!["mode=\"b\"".to_string()];
-        let (_, stats4) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
+        let (_, stats4) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
         assert_eq!(stats4.cached, 0);
 
         // Run 5: change OUT_DIR contents -> invalidates cache.
         fs::write(out_dir.join("gen.txt"), "two").unwrap();
-        let (_, stats5) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
+        let (_, stats5) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
         assert_eq!(stats5.cached, 0);
 
         // Run 6: identical inputs again -> hit.
-        let (_, stats6) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
+        let (_, stats6) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
         assert_eq!(stats6.cached, 1);
 
         let _ = fs::remove_dir_all(&root);
@@ -2085,7 +2498,8 @@ mod unrelated;"#;
         fs::write(pkg_dir.join("src/lib.rs"), "pub fn ser() -> u8 { 1 }\n").unwrap();
         fs::write(out_dir.join("cfg.rs"), "const X: u8 = 1;\n").unwrap();
 
-        let pkg_id = "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.215".to_string();
+        let pkg_id =
+            "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.215".to_string();
         assert!(super::is_immutable_package(&pkg_id));
         let (graph, units) = make_test_graph(&pkg_id, &pkg_dir, "serde");
         let mut outputs = HashMap::new();
@@ -2104,15 +2518,18 @@ mod unrelated;"#;
             is_local_host: true,
         };
 
-        let (_, s1) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
+        let (_, s1) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
         assert_eq!(s1.cached, 0);
 
-        let (_, s2) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
+        let (_, s2) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
         assert_eq!(s2.cached, 1);
 
         // Changing OUT_DIR invalidates even an immutable registry package.
         fs::write(out_dir.join("cfg.rs"), "const X: u8 = 2;\n").unwrap();
-        let (_, s3) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
+        let (_, s3) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &prep).unwrap();
         assert_eq!(s3.cached, 0);
 
         let _ = fs::remove_dir_all(&root);
@@ -2151,12 +2568,30 @@ mod unrelated;"#;
         assert!(parse_native_lib("static=../secret").is_err());
         assert!(parse_native_lib("raw-dylib=kernel32").is_err());
 
-        assert_eq!(parse_link_search_path("native=/opt/lib"), Some(PathBuf::from("/opt/lib")));
-        assert_eq!(parse_link_search_path("all=/usr/local/lib"), Some(PathBuf::from("/usr/local/lib")));
-        assert_eq!(parse_link_search_path("dependency=/tmp/deps"), Some(PathBuf::from("/tmp/deps")));
-        assert_eq!(parse_link_search_path("crate=/tmp/crate"), Some(PathBuf::from("/tmp/crate")));
-        assert_eq!(parse_link_search_path("framework=/System/Library/Frameworks"), None);
-        assert_eq!(parse_link_search_path("/plain/path"), Some(PathBuf::from("/plain/path")));
+        assert_eq!(
+            parse_link_search_path("native=/opt/lib"),
+            Some(PathBuf::from("/opt/lib"))
+        );
+        assert_eq!(
+            parse_link_search_path("all=/usr/local/lib"),
+            Some(PathBuf::from("/usr/local/lib"))
+        );
+        assert_eq!(
+            parse_link_search_path("dependency=/tmp/deps"),
+            Some(PathBuf::from("/tmp/deps"))
+        );
+        assert_eq!(
+            parse_link_search_path("crate=/tmp/crate"),
+            Some(PathBuf::from("/tmp/crate"))
+        );
+        assert_eq!(
+            parse_link_search_path("framework=/System/Library/Frameworks"),
+            None
+        );
+        assert_eq!(
+            parse_link_search_path("/plain/path"),
+            Some(PathBuf::from("/plain/path"))
+        );
     }
 
     #[test]
@@ -2182,10 +2617,7 @@ mod unrelated;"#;
         outputs.insert(
             pkg_id,
             super::scripts::Output {
-                linked_libs: vec![
-                    "static:+bundle=foo".to_string(),
-                    "dylib=z".to_string(),
-                ],
+                linked_libs: vec!["static:+bundle=foo".to_string(), "dylib=z".to_string()],
                 linked_paths: vec![format!("native={}", native_out.display())],
                 ..Default::default()
             },
@@ -2212,7 +2644,8 @@ mod unrelated;"#;
             allow_native_links: true,
             is_local_host: true,
         };
-        let (prepared, _) = super::prepare_units(&graph, &work, &units, &outputs, &macros, &allowed).unwrap();
+        let (prepared, _) =
+            super::prepare_units(&graph, &work, &units, &outputs, &macros, &allowed).unwrap();
         assert!(prepared.dir.join("native/libfoo.a").is_file());
         let links = fs::read_to_string(prepared.dir.join("native-links.txt")).unwrap();
         assert_eq!(links, "@DIR@/native/libfoo.a\n-lz\n");
@@ -2248,7 +2681,11 @@ mod unrelated;"#;
 
         // Wrong-architecture ELF archive (aarch64 for x86_64) must be refused.
         let arm_elf_a = root.join("libarm.a");
-        fs::write(&arm_elf_a, make_ar_archive("arm.o/", &make_elf_header(0x00b7))).unwrap();
+        fs::write(
+            &arm_elf_a,
+            make_ar_archive("arm.o/", &make_elf_header(0x00b7)),
+        )
+        .unwrap();
         let err = super::validate_native_archive(
             "demo",
             &arm_elf_a,
@@ -2258,7 +2695,10 @@ mod unrelated;"#;
             false,
         )
         .unwrap_err();
-        assert!(err.contains("aarch64") && err.contains("x86_64"), "got: {err}");
+        assert!(
+            err.contains("aarch64") && err.contains("x86_64"),
+            "got: {err}"
+        );
 
         // Unknown-format archive on remote cross-OS host must be refused.
         let unknown_a = root.join("libunknown.a");
@@ -2276,7 +2716,11 @@ mod unrelated;"#;
 
         // Matching x86_64 ELF archive is accepted.
         let x86_elf_a = root.join("libok.a");
-        fs::write(&x86_elf_a, make_ar_archive("ok.o/", &make_elf_header(0x003e))).unwrap();
+        fs::write(
+            &x86_elf_a,
+            make_ar_archive("ok.o/", &make_elf_header(0x003e)),
+        )
+        .unwrap();
         super::validate_native_archive(
             "demo",
             &x86_elf_a,

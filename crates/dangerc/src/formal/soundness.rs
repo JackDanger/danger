@@ -1,24 +1,24 @@
 //! Holds every proof the engines accept against an exhaustive run of the program.
 
-#[path = "../../tests/support/programs.rs"]
-mod programs;
 mod counting;
-mod placing;
-mod searches;
 #[path = "../../tests/support/faults.rs"]
 mod faults;
+mod placing;
+#[path = "../../tests/support/programs.rs"]
+mod programs;
+mod searches;
 
 #[path = "../../tests/support/messages.rs"]
 mod messages;
 #[path = "../../tests/support/orders.rs"]
 #[allow(dead_code)]
 mod orders;
-#[path = "../../tests/support/telling.rs"]
-mod telling;
 #[path = "../../tests/support/regions.rs"]
 mod regions;
+#[path = "../../tests/support/telling.rs"]
+mod telling;
 
-use super::{Arithmetic, Certificate, ParamScope, Severity, claims, control, inductive, unbounded};
+use super::{claims, control, inductive, unbounded, Arithmetic, Certificate, ParamScope, Severity};
 use crate::{lexer, parser};
 use danger_rt::claims::{Kind, Status};
 use programs::{Outcome, Program, Rng};
@@ -26,50 +26,68 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `DANGER_SOUNDNESS_PROGRAMS` and `DANGER_SOUNDNESS_SEED` widen the search.
 fn setting(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().map_or(default, |v| v.parse().unwrap())
+    std::env::var(name)
+        .ok()
+        .map_or(default, |v| v.parse().unwrap())
 }
 
 /// The program that every command proves things about.
 fn parse(source: &str) -> crate::ast::Program {
-    parser::parse(lexer::lex(source).unwrap()).unwrap_or_else(|e| panic!("{e:?}\n{source}")).for_build(crate::ast::Only::Model)
+    parser::parse(lexer::lex(source).unwrap())
+        .unwrap_or_else(|e| panic!("{e:?}\n{source}"))
+        .for_build(crate::ast::Only::Model)
 }
 
 /// Counts the proofs among `count` programs. `proves` says whether one covers runs whose
 /// arithmetic wraps.
-fn sweep(name: &str, count: u64, workers: usize, proves: impl Fn(&crate::ast::Program) -> Option<bool> + Sync) -> u64 {
+fn sweep(
+    name: &str,
+    count: u64,
+    workers: usize,
+    proves: impl Fn(&crate::ast::Program) -> Option<bool> + Sync,
+) -> u64 {
     assert!(
-        std::process::Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()),
+        std::process::Command::new("z3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success()),
         "install z3 and put it on PATH: without it this test checks nothing"
     );
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (next, accepted, unfinished) = (AtomicU64::new(first), AtomicU64::new(0), AtomicU64::new(0));
+    let (next, accepted, unfinished) =
+        (AtomicU64::new(first), AtomicU64::new(0), AtomicU64::new(0));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(workers));
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
-                        return;
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= first + count {
+                    return;
+                }
+                let program = Program::random(&mut Rng::new(seed), name == "control");
+                if !program.starts_true() {
+                    continue;
+                }
+                let source = program.source();
+                let Some(wraps) = proves(&parse(&source)) else {
+                    continue;
+                };
+                accepted.fetch_add(1, Ordering::Relaxed);
+                match program.run(wraps, 60_000) {
+                    Outcome::Broken => {
+                        panic!("{name}, seed {seed}: proved, and a run breaks it\n{source}")
                     }
-                    let program = Program::random(&mut Rng::new(seed), name == "control");
-                    if !program.starts_true() {
-                        continue;
-                    }
-                    let source = program.source();
-                    let Some(wraps) = proves(&parse(&source)) else { continue };
-                    accepted.fetch_add(1, Ordering::Relaxed);
-                    match program.run(wraps, 60_000) {
-                        Outcome::Broken => panic!("{name}, seed {seed}: proved, and a run breaks it\n{source}"),
-                        Outcome::Unfinished => drop(unfinished.fetch_add(1, Ordering::Relaxed)),
-                        Outcome::Holds { .. } => {}
-                    }
+                    Outcome::Unfinished => drop(unfinished.fetch_add(1, Ordering::Relaxed)),
+                    Outcome::Holds { .. } => {}
                 }
             });
         }
     });
     let accepted = accepted.into_inner();
-    println!("{name}: {count} programs, {accepted} proved, {} of them run in part", unfinished.into_inner());
+    println!(
+        "{name}: {count} programs, {accepted} proved, {} of them run in part",
+        unfinished.into_inner()
+    );
     accepted
 }
 
@@ -92,32 +110,53 @@ fn message_proofs_hold_in_every_run() {
         let source = program.source();
         if outcome == messages::Outcome::Broken {
             broken += 1;
-            assert!(!control::proves_blind(&parse(&source), budget), "messages, seed {seed}: proved, and a run breaks it\n{source}");
+            assert!(
+                !control::proves_blind(&parse(&source), budget),
+                "messages, seed {seed}: proved, and a run breaks it\n{source}"
+            );
         } else if seed % 8 == 0 {
             holding += 1;
             accepted += u64::from(control::proves(&parse(&source), budget).is_some());
         }
     }
     println!("messages: {count} programs, {broken} broken claims refused, {accepted} of {holding} others proved");
-    assert!(broken * 3 > count && accepted * 10 > holding, "too few to mean anything: {broken} broken, {accepted} of {holding} proved");
+    assert!(
+        broken * 3 > count && accepted * 10 > holding,
+        "too few to mean anything: {broken} broken, {accepted} of {holding} proved"
+    );
 }
 
 #[test]
 fn scalar_proofs_hold_in_every_run() {
     let count = setting("DANGER_SOUNDNESS_PROGRAMS", 5000);
     let accepted = sweep("scalar", count, 6, |program| {
-        let findings = unbounded::analyze_with_smt("random", program, Some(&unbounded::lower_program(program)), &[]);
-        (findings.iter().any(|f| f.severity == Severity::Pass) && findings.iter().all(|f| f.severity != Severity::Error)).then_some(true)
+        let findings = unbounded::analyze_with_smt(
+            "random",
+            program,
+            Some(&unbounded::lower_program(program)),
+            &[],
+        );
+        (findings.iter().any(|f| f.severity == Severity::Pass)
+            && findings.iter().all(|f| f.severity != Severity::Error))
+        .then_some(true)
     });
-    assert!(accepted * 50 > count, "too few proofs to mean anything: {accepted} of {count}");
+    assert!(
+        accepted * 50 > count,
+        "too few proofs to mean anything: {accepted} of {count}"
+    );
 }
 
 #[test]
 fn control_proofs_hold_in_every_run() {
     let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_CONTROL", 30);
-    let accepted = sweep("control", count, 2, |program| control::proves(program, 60_000_000));
-    assert!(accepted * 20 > count, "too few proofs to mean anything: {accepted} of {count}");
+    let accepted = sweep("control", count, 2, |program| {
+        control::proves(program, 60_000_000)
+    });
+    assert!(
+        accepted * 20 > count,
+        "too few proofs to mean anything: {accepted} of {count}"
+    );
 }
 
 /// What a claim says it rests on has to be enough: a run may break it only by an overflow that
@@ -137,10 +176,16 @@ fn proved_claims_hold_in_every_run_they_cover() {
             })
             .collect();
         let given = given.filter(|all| all.len() == program.invariants.len() && !all.is_empty())?;
-        assert!(given.iter().all(|g| g.iter().all(|id| id == "overflow")), "{given:?}");
+        assert!(
+            given.iter().all(|g| g.iter().all(|id| id == "overflow")),
+            "{given:?}"
+        );
         Some(given.iter().all(|g| g.is_empty()))
     });
-    assert!(accepted * 20 > count, "too few proofs to mean anything: {accepted} of {count}");
+    assert!(
+        accepted * 20 > count,
+        "too few proofs to mean anything: {accepted} of {count}"
+    );
 }
 
 /// Starts each proof from facts that are random, false or taken from another program. The claim and
@@ -160,25 +205,47 @@ fn facts_of_unknown_worth_prove_nothing_false() {
         let source = program.source();
         let others = program.claiming(&mut rng, 5);
         let mut given: Vec<String> = others.iter().map(|(text, _)| text.clone()).collect();
-        given.extend(["false", "x == y", "!(p0[0].done() || p0.done())", "x + y >= x"].map(str::to_owned));
+        given.extend(
+            [
+                "false",
+                "x == y",
+                "!(p0[0].done() || p0.done())",
+                "x + y >= x",
+            ]
+            .map(str::to_owned),
+        );
         given.append(&mut borrowed);
         let search = seed % 4 == 0;
-        let Some(helped) = control::helped(&parse(&source), 60_000_000, &given, search) else { continue };
+        let Some(helped) = control::helped(&parse(&source), 60_000_000, &given, search) else {
+            continue;
+        };
         borrowed = helped.saved;
         if helped.proved {
             claims += 1;
-            assert!(program.run(helped.wraps, 60_000) != Outcome::Broken, "seed {seed}: proved, and a run breaks it\n{given:#?}\n{source}");
+            assert!(
+                program.run(helped.wraps, 60_000) != Outcome::Broken,
+                "seed {seed}: proved, and a run breaks it\n{given:#?}\n{source}"
+            );
         }
-        assert!(!helped.facts[others.len()], "seed {seed}: `false` is proved\n{source}");
+        assert!(
+            !helped.facts[others.len()],
+            "seed {seed}: `false` is proved\n{source}"
+        );
         for ((text, other), proved) in others.iter().zip(&helped.facts) {
             let broken = !other.starts_true() || other.run(helped.wraps, 60_000) == Outcome::Broken;
             facts += u64::from(*proved);
             lies += u64::from(broken);
-            assert!(!(*proved && broken), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
+            assert!(
+                !(*proved && broken),
+                "seed {seed}: `{text}` is proved, and a run breaks it\n{source}"
+            );
         }
     }
     println!("facts: {count} programs, {claims} claims and {facts} facts proved, {lies} false facts turned down");
-    assert!(claims * 20 > count && facts > 0 && lies > 0, "too few to mean anything: {claims}, {facts}, {lies} of {count}");
+    assert!(
+        claims * 20 > count && facts > 0 && lies > 0,
+        "too few to mean anything: {claims}, {facts}, {lies} of {count}"
+    );
 }
 
 /// Starts each proof of a program with mailboxes from facts that are random, false or saved from
@@ -201,22 +268,36 @@ fn facts_about_messages_prove_nothing_false() {
         let mut given: Vec<String> = others.iter().map(|(text, _)| text.clone()).collect();
         given.push("false".to_owned());
         given.append(&mut borrowed);
-        let Some(helped) = control::helped(&parse(&source), budget, &given, seed % 4 == 1) else { continue };
+        let Some(helped) = control::helped(&parse(&source), budget, &given, seed % 4 == 1) else {
+            continue;
+        };
         borrowed = helped.saved;
         if helped.proved {
             claims += 1;
-            assert!(program.run(60_000) != messages::Outcome::Broken, "seed {seed}: proved, and a run breaks it\n{given:#?}\n{source}");
+            assert!(
+                program.run(60_000) != messages::Outcome::Broken,
+                "seed {seed}: proved, and a run breaks it\n{given:#?}\n{source}"
+            );
         }
-        assert!(!helped.facts[others.len()], "seed {seed}: `false` is proved\n{source}");
+        assert!(
+            !helped.facts[others.len()],
+            "seed {seed}: `false` is proved\n{source}"
+        );
         for ((text, other), proved) in others.iter().zip(&helped.facts) {
             let broken = !other.starts_true() || other.run(60_000) == messages::Outcome::Broken;
             facts += u64::from(*proved);
             lies += u64::from(broken);
-            assert!(!(*proved && broken), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
+            assert!(
+                !(*proved && broken),
+                "seed {seed}: `{text}` is proved, and a run breaks it\n{source}"
+            );
         }
     }
     println!("facts about messages: {count} programs, {claims} claims and {facts} facts proved, {lies} false facts turned down");
-    assert!(claims * 20 > count && facts > 0 && lies > 0, "too few to mean anything: {claims}, {facts}, {lies} of {count}");
+    assert!(
+        claims * 20 > count && facts > 0 && lies > 0,
+        "too few to mean anything: {claims}, {facts}, {lies} of {count}"
+    );
 }
 
 /// Protocols that hand out numbers, whose claims need facts that count. What is proved must hold
@@ -236,7 +317,11 @@ fn counts_hold_for_every_number_of_processes() {
         control::BLIND.store(false, Ordering::Relaxed);
         let Some(pinned) = pinned else { continue };
         for ((text, claim), pinned) in protocol.claims.iter().zip(pinned) {
-            let broken = |sizes: std::ops::RangeInclusive<usize>| sizes.into_iter().find(|n| !protocol.holds(*claim, *n, 20_000));
+            let broken = |sizes: std::ops::RangeInclusive<usize>| {
+                sizes
+                    .into_iter()
+                    .find(|n| !protocol.holds(*claim, *n, 20_000))
+            };
             false_claims += u64::from(broken(1..=3).is_some());
             let Some(pinned) = pinned else { continue };
             proved += 1;
@@ -246,7 +331,10 @@ fn counts_hold_for_every_number_of_processes() {
         }
     }
     println!("counts: {count} programs, {proved} claims proved, {near} of them near the end of a word, {false_claims} are false");
-    assert!(proved * 20 > count && false_claims > 0, "too few to mean anything: {proved}, {false_claims} of {count}");
+    assert!(
+        proved * 20 > count && false_claims > 0,
+        "too few to mean anything: {proved}, {false_claims} of {count}"
+    );
 }
 
 /// A quantifier over a range, and a literal whose type its use decides, must mean the same to the
@@ -258,7 +346,8 @@ fn an_expression_means_the_same_in_every_place() {
     let count = setting("DANGER_SOUNDNESS_PLACES", 60);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let mut wrong = Vec::new();
-    let (mut proved, mut lies, mut refused) = (0, 0, std::collections::BTreeMap::<String, u64>::new());
+    let (mut proved, mut lies, mut refused) =
+        (0, 0, std::collections::BTreeMap::<String, u64>::new());
     for seed in first..first + count {
         let placed = placing::Placed::random(&mut Rng::new(seed));
         if !placed.starts() {
@@ -271,22 +360,40 @@ fn an_expression_means_the_same_in_every_place() {
         let answers = match answers {
             Ok(answers) => answers,
             Err(why) => {
-                *refused.entry(why.split_once(": ").map_or(why.clone(), |(_, what)| what.split(';').next().unwrap_or(what).to_owned())).or_insert(0) += 1;
+                *refused
+                    .entry(why.split_once(": ").map_or(why.clone(), |(_, what)| {
+                        what.split(';').next().unwrap_or(what).to_owned()
+                    }))
+                    .or_insert(0) += 1;
                 continue;
             }
         };
         let (here, anywhere) = (placed.broken(true), placed.broken(false));
         lies += anywhere.iter().filter(|b| b.somehow()).count() as u64;
-        for (k, limits) in answers.into_iter().enumerate().filter_map(|(k, a)| Some((k, a?))) {
+        for (k, limits) in answers
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, a)| Some((k, a?)))
+        {
             proved += 1;
             if (if limits.pinned { &here } else { &anywhere })[k].despite(limits.given) {
                 wrong.push(format!("seed {seed}: `c{k}` is proved but for {limits:?}, and a run breaks it\n{source}"));
             }
         }
     }
-    println!("places: {count} programs, {proved} claims proved, {lies} are false, refused: {refused:#?}");
-    assert!(wrong.is_empty(), "{} of them are false\n{}", wrong.len(), wrong.join("\n"));
-    assert!(proved * 20 > count && lies > 0, "too few to mean anything: {proved}, {lies} of {count}");
+    println!(
+        "places: {count} programs, {proved} claims proved, {lies} are false, refused: {refused:#?}"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} of them are false\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert!(
+        proved * 20 > count && lies > 0,
+        "too few to mean anything: {proved}, {lies} of {count}"
+    );
 }
 
 /// A search whose outcome the engine does not know must not count as one, in a step or at any
@@ -303,14 +410,20 @@ fn searches_of_unknown_ranges_prove_nothing_false() {
         let mut parsed = parse(&source);
         parsed.apply_model(None).unwrap();
         let (panics, overflows) = program.faults();
-        for proof in control::findings(&parsed, 4_000_000).into_iter().filter_map(|f| f.certificate) {
+        for proof in control::findings(&parsed, 4_000_000)
+            .into_iter()
+            .filter_map(|f| f.certificate)
+        {
             let broken = match proof.kind {
                 Kind::Panic => panics,
                 Kind::Overflow => overflows,
                 _ => continue,
             };
             clean += 1;
-            assert!(!broken, "seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
+            assert!(
+                !broken,
+                "seed {seed}: {proof:?} is proved, and a run breaks it\n{source}"
+            );
         }
         control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
         let (settled, stopped) = control::proofs(&parse(&source), 4_000_000, "has to be exact");
@@ -318,13 +431,21 @@ fn searches_of_unknown_ranges_prove_nothing_false() {
         refused += u64::from(stopped);
         for k in 0..program.claims.len() {
             lies += u64::from(!program.holds(k, true));
-            let Some(wraps) = settled.get(&format!("c{k}")) else { continue };
+            let Some(wraps) = settled.get(&format!("c{k}")) else {
+                continue;
+            };
             proved += 1;
-            assert!(program.holds(k, *wraps), "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}");
+            assert!(
+                program.holds(k, *wraps),
+                "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}"
+            );
         }
     }
     println!("searches: {count} programs, {refused} refused, {proved} claims proved, {lies} are false, {clean} times no panic or no overflow");
-    assert!(proved * 20 > count && lies > 0 && refused > 0 && clean * 20 > count, "too few to mean anything: {proved}, {lies}, {refused} of {count}");
+    assert!(
+        proved * 20 > count && lies > 0 && refused > 0 && clean * 20 > count,
+        "too few to mean anything: {proved}, {lies}, {refused} of {count}"
+    );
 }
 
 /// Holds the claims that one proof attempt settles, or says that a run breaks, against every run
@@ -337,13 +458,26 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
     let mut parsed = parse(&source);
     parsed.apply_model(None).unwrap();
     let findings = control::findings(&parsed, 60_000_000);
-    let runs = |wraps: bool| (0..4).map(|n| (n, program.run(n, wraps, false, 20_000))).collect::<Vec<_>>();
+    let runs = |wraps: bool| {
+        (0..4)
+            .map(|n| (n, program.run(n, wraps, false, 20_000)))
+            .collect::<Vec<_>>()
+    };
     let (wrapping, stopping) = (runs(true), runs(false));
-    let certificates: Vec<&Certificate> = findings.iter().filter_map(|f| f.certificate.as_ref()).collect();
+    let certificates: Vec<&Certificate> = findings
+        .iter()
+        .filter_map(|f| f.certificate.as_ref())
+        .collect();
     for proof in certificates {
         let limited = source.contains("constraint");
-        assert!(limited || proof.assumptions.is_empty(), "seed {seed}: {proof:?}");
-        let held = proof.params.iter().any(|(_, scope)| *scope != ParamScope::Every);
+        assert!(
+            limited || proof.assumptions.is_empty(),
+            "seed {seed}: {proof:?}"
+        );
+        let held = proof
+            .params
+            .iter()
+            .any(|(_, scope)| *scope != ParamScope::Every);
         let until = proof.arithmetic != Arithmetic::Wraps;
         for (n, seen) in if until { &stopping } else { &wrapping } {
             if held && *n != faults::MODEL {
@@ -356,7 +490,10 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
                 Kind::Invariant => seen.broken[claim(&proof.invariant)],
                 _ => false,
             };
-            assert!(!broken, "seed {seed}: {proof:?} is proved, and a run with N = {n} breaks it\n{source}");
+            assert!(
+                !broken,
+                "seed {seed}: {proof:?} is proved, and a run with N = {n} breaks it\n{source}"
+            );
         }
         let slot = match proof.kind {
             Kind::Panic => 0,
@@ -370,8 +507,17 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
             tally[4].fetch_add(1, Ordering::Relaxed);
         }
     }
-    for about in findings.iter().filter_map(|f| f.subject.as_ref()).filter(|s| control::breaks(s)) {
-        let size = about.run.iter().flatten().find(|(name, _)| name == "N").map_or(5, |(_, n)| *n);
+    for about in findings
+        .iter()
+        .filter_map(|f| f.subject.as_ref())
+        .filter(|s| control::breaks(s))
+    {
+        let size = about
+            .run
+            .iter()
+            .flatten()
+            .find(|(name, _)| name == "N")
+            .map_or(5, |(_, n)| *n);
         if about.elsewhere && size > crate::search::LARGE {
             continue;
         }
@@ -386,11 +532,22 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
                 _ => true,
             }
         };
-        let mut small = wrapping.iter().zip(&stopping).filter(|((n, _), _)| about.elsewhere || *n == faults::MODEL);
+        let mut small = wrapping
+            .iter()
+            .zip(&stopping)
+            .filter(|((n, _), _)| about.elsewhere || *n == faults::MODEL);
         let shown = small.any(|((_, wraps), (_, stops))| shows(wraps, stops));
-        let larger = |n: u8| shows(&program.run(n, true, false, 200_000), &program.run(n, false, false, 200_000));
+        let larger = |n: u8| {
+            shows(
+                &program.run(n, true, false, 200_000),
+                &program.run(n, false, false, 200_000),
+            )
+        };
         let shown = shown || (about.elsewhere && (4..=size.max(5) as u8).any(larger));
-        assert!(shown || cut.get(), "seed {seed}: no run shows {about:?}\n{source}");
+        assert!(
+            shown || cut.get(),
+            "seed {seed}: no run shows {about:?}\n{source}"
+        );
         tally[5].fetch_add(u64::from(shown), Ordering::Relaxed);
     }
 }
@@ -403,14 +560,12 @@ fn settled_builtin_claims_hold_in_every_run() {
     let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 6]);
     std::thread::scope(|scope| {
         for _ in 0..2 {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
-                        return;
-                    }
-                    hold(seed, &tally);
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= first + count {
+                    return;
                 }
+                hold(seed, &tally);
             });
         }
     });
@@ -440,16 +595,25 @@ fn builtin_claims_mean_the_same_in_every_place() {
         let (here, anywhere) = (placed.reached(true, false), placed.reached(false, false));
         for finding in control::findings(&parsed, 20_000_000) {
             if let Some(proof) = &finding.certificate {
-                let pinned = proof.params.iter().any(|(_, scope)| *scope != ParamScope::Every);
+                let pinned = proof
+                    .params
+                    .iter()
+                    .any(|(_, scope)| *scope != ParamScope::Every);
                 let runs = if pinned { &here } else { &anywhere };
                 let (slot, broken) = match proof.kind {
                     Kind::Panic => (0, runs.panic),
                     Kind::Overflow => (1, runs.overflow),
-                    Kind::Invariant => (2, runs.broken[proof.invariant[1..].parse::<usize>().unwrap()]),
+                    Kind::Invariant => (
+                        2,
+                        runs.broken[proof.invariant[1..].parse::<usize>().unwrap()],
+                    ),
                     _ => continue,
                 };
                 add(slot);
-                assert!(!broken, "seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
+                assert!(
+                    !broken,
+                    "seed {seed}: {proof:?} is proved, and a run breaks it\n{source}"
+                );
             }
             if let Some(about) = finding.subject.as_ref().filter(|s| control::breaks(s)) {
                 let runs = placed.reached(!about.elsewhere, true);
@@ -460,21 +624,22 @@ fn builtin_claims_mean_the_same_in_every_place() {
                     _ => continue,
                 };
                 add(if shown { 3 } else { 5 });
-                assert!(shown || about.elsewhere, "seed {seed}: no run shows {about:?}\n{source}");
+                assert!(
+                    shown || about.elsewhere,
+                    "seed {seed}: no run shows {about:?}\n{source}"
+                );
             }
         }
         add(4);
     };
     std::thread::scope(|scope| {
         for _ in 0..2 {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
-                        return;
-                    }
-                    check(seed);
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= first + count {
+                    return;
                 }
+                check(seed);
             });
         }
     });
@@ -495,7 +660,8 @@ fn sets_and_messages_mean_the_same_in_every_place() {
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 20_000_000);
     let mut wrong = Vec::new();
-    let (mut proved, mut lies, mut refused) = (0, 0, std::collections::BTreeMap::<String, u64>::new());
+    let (mut proved, mut lies, mut refused) =
+        (0, 0, std::collections::BTreeMap::<String, u64>::new());
     for seed in first..first + count {
         let telling = telling::Telling::random(&mut Rng::new(seed));
         let source = telling.source();
@@ -506,14 +672,24 @@ fn sets_and_messages_mean_the_same_in_every_place() {
             Ok(answers) => answers,
             Err(why) => {
                 let what = why.rsplit(" computes with ").next().unwrap_or(&why);
-                *refused.entry(what.split(';').next().unwrap_or(what).to_owned()).or_insert(0) += 1;
+                *refused
+                    .entry(what.split(';').next().unwrap_or(what).to_owned())
+                    .or_insert(0) += 1;
                 continue;
             }
         };
-        let Some(here) = telling.broken(true, 100_000) else { continue };
-        let anywhere = telling.broken(false, 100_000).unwrap_or_else(|| here.clone());
+        let Some(here) = telling.broken(true, 100_000) else {
+            continue;
+        };
+        let anywhere = telling
+            .broken(false, 100_000)
+            .unwrap_or_else(|| here.clone());
         lies += anywhere.iter().filter(|b| b.despite(true)).count() as u64;
-        for (k, limits) in answers.into_iter().enumerate().filter_map(|(k, a)| Some((k, a?))) {
+        for (k, limits) in answers
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, a)| Some((k, a?)))
+        {
             proved += 1;
             if (if limits.pinned { &here } else { &anywhere })[k].despite(limits.given[1]) {
                 wrong.push(format!("seed {seed}: `c{k}` is proved but for {limits:?}, and a run breaks it\n{source}"));
@@ -521,8 +697,16 @@ fn sets_and_messages_mean_the_same_in_every_place() {
         }
     }
     println!("sets and messages: {count} programs, {proved} claims proved, {lies} are false, refused: {refused:#?}");
-    assert!(wrong.is_empty(), "{} of them are false\n{}", wrong.len(), wrong.join("\n"));
-    assert!(proved * 20 > count && lies > 0, "too few to mean anything: {proved}, {lies} of {count}");
+    assert!(
+        wrong.is_empty(),
+        "{} of them are false\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert!(
+        proved * 20 > count && lies > 0,
+        "too few to mean anything: {proved}, {lies} of {count}"
+    );
 }
 
 /// A process may take a lock at once when another releases it, before that one goes on.
@@ -536,9 +720,17 @@ fn proofs_hold_right_after_a_release() {
     for seed in first..first + count {
         let program = regions::Program::random(&mut Rng::new(seed));
         let source = program.source();
-        let (Some(seen), Some(coarse)) = (program.run(true, 60_000), program.run(false, 60_000)) else { continue };
+        let (Some(seen), Some(coarse)) = (program.run(true, 60_000), program.run(false, 60_000))
+        else {
+            continue;
+        };
         lies += seen.broken.iter().filter(|b| **b).count() as u64;
-        hidden += seen.broken.iter().zip(&coarse.broken).filter(|(fine, coarse)| **fine && !**coarse).count() as u64;
+        hidden += seen
+            .broken
+            .iter()
+            .zip(&coarse.broken)
+            .filter(|(fine, coarse)| **fine && !**coarse)
+            .count() as u64;
         control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
         let answers = control::answered(&parse(&source), budget);
         control::BLIND.store(false, Ordering::Relaxed);
@@ -548,11 +740,17 @@ fn proofs_hold_right_after_a_release() {
         });
         for (k, _) in answers.iter().enumerate().filter(|(_, a)| a.is_some()) {
             proved += 1;
-            assert!(!seen.broken[k], "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}");
+            assert!(
+                !seen.broken[k],
+                "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}"
+            );
         }
     }
     println!("regions: {count} programs, {proved} claims proved, {lies} are false, {hidden} of them only right after a release");
-    assert!(proved * 10 > count && hidden * 20 > count, "too few to mean anything: {proved}, {hidden} of {count}");
+    assert!(
+        proved * 10 > count && hidden * 20 > count,
+        "too few to mean anything: {proved}, {hidden} of {count}"
+    );
 }
 
 /// A proof knows a network only at the messages that a step names, so a panic, an overflow or a
@@ -563,23 +761,47 @@ fn no_builtin_claim_is_proved_beside_a_mailbox() {
     let open = |what: &str, source: &str| {
         let findings = control::findings(&parse(source), 1_000_000);
         for kind in [Kind::Panic, Kind::Overflow, Kind::Deadlock] {
-            assert!(!findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.kind == kind), "{what}: {kind:?} is proved\n{source}");
-            let why = findings.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.kind == kind);
-            assert!(why.is_some_and(|s| s.reason.contains("only in part") && s.run.is_none()), "{what}: {why:?}\n{source}");
+            assert!(
+                !findings
+                    .iter()
+                    .filter_map(|f| f.certificate.as_ref())
+                    .any(|c| c.kind == kind),
+                "{what}: {kind:?} is proved\n{source}"
+            );
+            let why = findings
+                .iter()
+                .filter_map(|f| f.subject.as_ref())
+                .find(|s| s.kind == kind);
+            assert!(
+                why.is_some_and(|s| s.reason.contains("only in part") && s.run.is_none()),
+                "{what}: {why:?}\n{source}"
+            );
         }
     };
     for seed in 1..=40 {
-        open(&format!("messages {seed}"), &messages::Program::random(&mut Rng::new(seed), seed % 2 == 0).source());
+        open(
+            &format!("messages {seed}"),
+            &messages::Program::random(&mut Rng::new(seed), seed % 2 == 0).source(),
+        );
         let telling = telling::Telling::random(&mut Rng::new(seed)).source();
         if telling.contains("mailbox") {
             open(&format!("telling {seed}"), &telling);
         }
     }
     let examples = [
-        ("alternating_bit", include_str!("../../../../examples/alternating_bit.dg")),
+        (
+            "alternating_bit",
+            include_str!("../../../../examples/alternating_bit.dg"),
+        ),
         ("paxos", include_str!("../../../../examples/paxos.dg")),
-        ("termination", include_str!("../../../../examples/termination.dg")),
-        ("two_phase_commit", include_str!("../../../../examples/two_phase_commit.dg")),
+        (
+            "termination",
+            include_str!("../../../../examples/termination.dg"),
+        ),
+        (
+            "two_phase_commit",
+            include_str!("../../../../examples/two_phase_commit.dg"),
+        ),
     ];
     for (name, source) in examples {
         open(name, source);
@@ -592,12 +814,22 @@ fn a_pass_of_the_mir_explorer_can_stand_for_what_is_compared() {
     let mut covered = [0; 3];
     for seed in 0..400 {
         let mut rng = Rng::new(seed);
-        let orders = (0..50).find_map(|_| orders::Program::random(&mut rng, 1_500)).unwrap().0;
-        let sources = [regions::Program::random(&mut Rng::new(seed)).source(), messages::Program::random(&mut Rng::new(seed), false).source(), orders.source()];
+        let orders = (0..50)
+            .find_map(|_| orders::Program::random(&mut rng, 1_500))
+            .unwrap()
+            .0;
+        let sources = [
+            regions::Program::random(&mut Rng::new(seed)).source(),
+            messages::Program::random(&mut Rng::new(seed), false).source(),
+            orders.source(),
+        ];
         for (source, covered) in sources.iter().zip(&mut covered) {
             match crate::covered::first_uncovered(source) {
                 None => *covered += 1,
-                Some(what) => assert!(what.starts_with("what was sent"), "seed {seed}: {what}\n{source}"),
+                Some(what) => assert!(
+                    what.starts_with("what was sent"),
+                    "seed {seed}: {what}\n{source}"
+                ),
             }
         }
     }

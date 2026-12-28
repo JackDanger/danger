@@ -6,11 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::super::eval::{Kind, Reading, Site, State, Val};
+use super::super::facts::{view, Atom, Fact, Keys, Order, Shape, Who, Word};
 use super::super::solver::{Halt, Solver, Verdict};
 use super::super::steps::witness::{count_name, ghostly, inside, size, INDEX};
 use super::super::steps::System;
 use super::super::term::{Env, Sort, Terms, Value, T};
-use super::super::facts::{view, Atom, Fact, Keys, Order, Shape, Who, Word};
 use super::{all_instances, claim, Case, Goal, Overflow, Search};
 
 /// Orders of two processes that a stuck state must show beside the one that waits.
@@ -73,17 +73,45 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
     let mut out = Vec::new();
     let global = |name: &str| Word::Global(name.to_owned());
     let mut put = |who: &[Who], at: &[u64], any: &[Atom]| {
-        let places = at.iter().enumerate().map(|(role, at)| Atom::Here(role, *at, false));
-        out.push(Fact::new(who.to_vec(), Vec::new(), places.chain(any.iter().cloned()).collect()));
+        let places = at
+            .iter()
+            .enumerate()
+            .map(|(role, at)| Atom::Here(role, *at, false));
+        out.push(Fact::new(
+            who.to_vec(),
+            Vec::new(),
+            places.chain(any.iter().cloned()).collect(),
+        ));
     };
     let sets = system.world.procs.len();
     let whos: Vec<(usize, Who)> = {
         let mut seen = BTreeSet::new();
-        let who = |(k, set): (usize, usize)| (set, if system.world.procs[set].symbolic { Who::Any(set) } else { Who::Slot(k) });
-        system.state.slots.iter().map(|s| s.set).enumerate().map(who).filter(|w| seen.insert(*w)).collect()
+        let who = |(k, set): (usize, usize)| {
+            (
+                set,
+                if system.world.procs[set].symbolic {
+                    Who::Any(set)
+                } else {
+                    Who::Slot(k)
+                },
+            )
+        };
+        system
+            .state
+            .slots
+            .iter()
+            .map(|s| s.set)
+            .enumerate()
+            .map(who)
+            .filter(|w| seen.insert(*w))
+            .collect()
     };
     let places = |set: usize| -> Vec<u64> {
-        let boundary = system.locations[set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
+        let boundary = system.locations[set]
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.boundary)
+            .map(|(k, _)| k as u64);
         boundary.chain([system.world.procs[set].done]).collect()
     };
     let word = |state: &State, name: &str| match state.globals.get(name) {
@@ -91,41 +119,103 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
         _ => None,
     };
     let absent = |pointer: &super::super::steps::witness::Pointer, set: usize| {
-        [Atom::Is(global(&pointer.of(set)), false), Atom::Compare(Order::Ne, global(&pointer.index()), Word::Local(0, INDEX.into()))]
+        [
+            Atom::Is(global(&pointer.of(set)), false),
+            Atom::Compare(
+                Order::Ne,
+                global(&pointer.index()),
+                Word::Local(0, INDEX.into()),
+            ),
+        ]
     };
     for (k, count) in system.witnesses.counts.iter().enumerate() {
-        let Some(first) = count.up.as_ref().or(count.down.as_ref()) else { continue };
-        let Some(width) = word(&system.state, first).map(|t| terms.width(t)) else { continue };
-        let starts = |name: &Option<String>| -> Vec<Word> {
-            name.iter().filter_map(|n| word(&system.init, n)).map(Word::Fixed).collect()
+        let Some(first) = count.up.as_ref().or(count.down.as_ref()) else {
+            continue;
         };
-        let named = |name: &Option<String>| -> Vec<Word> { name.iter().map(|n| global(n)).collect() };
-        let counted: Vec<Word> = count.within.keys().map(|set| global(&count_name(k, *set))).collect();
+        let Some(width) = word(&system.state, first).map(|t| terms.width(t)) else {
+            continue;
+        };
+        let starts = |name: &Option<String>| -> Vec<Word> {
+            name.iter()
+                .filter_map(|n| word(&system.init, n))
+                .map(Word::Fixed)
+                .collect()
+        };
+        let named =
+            |name: &Option<String>| -> Vec<Word> { name.iter().map(|n| global(n)).collect() };
+        let counted: Vec<Word> = count
+            .within
+            .keys()
+            .map(|set| global(&count_name(k, *set)))
+            .collect();
         let total = Word::Sum(counted.clone(), Vec::new());
-        let narrow: Vec<Word> = counted.iter().map(|c| Word::Sized(Box::new(c.clone()), width)).collect();
+        let narrow: Vec<Word> = counted
+            .iter()
+            .map(|c| Word::Sized(Box::new(c.clone()), width))
+            .collect();
         let mut more: Vec<Word> = (0..count.scale).flat_map(|_| narrow.clone()).collect();
         more.extend(named(&count.down));
         more.extend(starts(&count.up));
         let mut less = named(&count.up);
         less.extend(starts(&count.down));
         let zero = terms.bv(width, 0);
-        put(&[], &[], &[Atom::Compare(Order::Eq, Word::Sum(more, less), Word::Fixed(zero))]);
+        put(
+            &[],
+            &[],
+            &[Atom::Compare(
+                Order::Eq,
+                Word::Sum(more, less),
+                Word::Fixed(zero),
+            )],
+        );
         let wide = |r: Word| Word::Sized(Box::new(r), 64);
         if let Some(up) = &count.up {
-            put(&[], &[], &[Atom::Compare(Order::Le, total.clone(), wide(global(up)))]);
+            put(
+                &[],
+                &[],
+                &[Atom::Compare(Order::Le, total.clone(), wide(global(up)))],
+            );
         }
-        let (Some(up), Some(down), 1) = (&count.up, &count.down, count.scale) else { continue };
+        let (Some(up), Some(down), 1) = (&count.up, &count.down, count.scale) else {
+            continue;
+        };
         let ahead = |r: Word| wide(Word::Sum(vec![r], vec![global(down)]));
-        let mine: Vec<(usize, &String)> = system.witnesses.takes.iter().filter(|(_, w, _)| w == up).map(|(set, _, x)| (*set, x)).collect();
+        let mine: Vec<(usize, &String)> = system
+            .witnesses
+            .takes
+            .iter()
+            .filter(|(_, w, _)| w == up)
+            .map(|(set, _, x)| (*set, x))
+            .collect();
         for (set, who) in &whos {
-            let Some(within) = count.within.get(set) else { continue };
+            let Some(within) = count.within.get(set) else {
+                continue;
+            };
             for (_, x) in mine.iter().filter(|(s, _)| s == set) {
                 for at in within {
-                    put(std::slice::from_ref(who), &[*at], &[Atom::Compare(Order::Lt, ahead(Word::Local(0, (*x).clone())), total.clone())]);
+                    put(
+                        std::slice::from_ref(who),
+                        &[*at],
+                        &[Atom::Compare(
+                            Order::Lt,
+                            ahead(Word::Local(0, (*x).clone())),
+                            total.clone(),
+                        )],
+                    );
                     for (other, beside) in &whos {
                         for (_, y) in mine.iter().filter(|(s, _)| s == other) {
-                            for by in count.within.get(other).into_iter().flatten().filter(|by| other != set || at <= by) {
-                                let apart = Atom::Compare(Order::Ne, Word::Local(0, (*x).clone()), Word::Local(1, (*y).clone()));
+                            for by in count
+                                .within
+                                .get(other)
+                                .into_iter()
+                                .flatten()
+                                .filter(|by| other != set || at <= by)
+                            {
+                                let apart = Atom::Compare(
+                                    Order::Ne,
+                                    Word::Local(0, (*x).clone()),
+                                    Word::Local(1, (*y).clone()),
+                                );
                                 put(&[*who, *beside], &[*at, *by], &[apart]);
                             }
                         }
@@ -133,7 +223,14 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
                 }
             }
         }
-        let Some(pointer) = system.witnesses.pointers.iter().find(|p| p.took && p.word == *up) else { continue };
+        let Some(pointer) = system
+            .witnesses
+            .pointers
+            .iter()
+            .find(|p| p.took && p.word == *up)
+        else {
+            continue;
+        };
         let outside = Atom::Compare(Order::Ge, ahead(global(&pointer.pick())), total.clone());
         let mut known = vec![outside.clone()];
         known.extend((0..sets).map(|set| Atom::Is(global(&pointer.of(set)), true)));
@@ -145,16 +242,30 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
                 put(std::slice::from_ref(who), &[at], &unless);
                 for (_, x) in mine.iter().filter(|(s, _)| s == set) {
                     let mut held = unless.clone();
-                    held.push(Atom::Compare(Order::Eq, Word::Local(0, (*x).clone()), global(&pointer.pick())));
+                    held.push(Atom::Compare(
+                        Order::Eq,
+                        Word::Local(0, (*x).clone()),
+                        global(&pointer.pick()),
+                    ));
                     put(std::slice::from_ref(who), &[at], &held);
                 }
             }
         }
     }
     for (up, down) in &system.witnesses.lines {
-        let Some(pointer) = system.witnesses.pointers.iter().find(|p| p.took && p.word == *up) else { continue };
+        let Some(pointer) = system
+            .witnesses
+            .pointers
+            .iter()
+            .find(|p| p.took && p.word == *up)
+        else {
+            continue;
+        };
         let pick = global(&pointer.pick());
-        let outside = [Atom::Compare(Order::Lt, pick.clone(), global(down)), Atom::Compare(Order::Ge, pick.clone(), global(up))];
+        let outside = [
+            Atom::Compare(Order::Lt, pick.clone(), global(down)),
+            Atom::Compare(Order::Ge, pick.clone(), global(up)),
+        ];
         let mut known = outside.to_vec();
         known.extend((0..sets).map(|set| Atom::Is(global(&pointer.of(set)), true)));
         put(&[], &[], &known);
@@ -163,9 +274,18 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
             unless.extend(absent(pointer, *set));
             for at in places(*set) {
                 put(std::slice::from_ref(who), &[at], &unless);
-                for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
+                for (_, _, x) in system
+                    .witnesses
+                    .takes
+                    .iter()
+                    .filter(|(s, w, _)| s == set && w == up)
+                {
                     let mut held = unless.clone();
-                    held.push(Atom::Compare(Order::Eq, Word::Local(0, x.clone()), pick.clone()));
+                    held.push(Atom::Compare(
+                        Order::Eq,
+                        Word::Local(0, x.clone()),
+                        pick.clone(),
+                    ));
                     put(std::slice::from_ref(who), &[at], &held);
                 }
             }
@@ -178,9 +298,17 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
             Val::Bool(_) => guards.extend([Atom::Is(name.clone(), true), Atom::Is(name, false)]),
             Val::Int { t, .. } => {
                 let width = terms.width(*t);
-                for n in system.witnesses.literals.iter().filter(|n| width == 64 || **n < 1 << width).take(6) {
+                for n in system
+                    .witnesses
+                    .literals
+                    .iter()
+                    .filter(|n| width == 64 || **n < 1 << width)
+                    .take(6)
+                {
                     let n = Word::Number(*n);
-                    guards.extend([Order::Eq, Order::Ne].map(|op| Atom::Compare(op, name.clone(), n.clone())));
+                    guards.extend(
+                        [Order::Eq, Order::Ne].map(|op| Atom::Compare(op, name.clone(), n.clone())),
+                    );
                 }
             }
             _ => continue,
@@ -198,12 +326,24 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
             }
         }
     }
-    let free = system.params.iter().map(|(name, t, _)| (*t, Word::Param(name.clone())));
-    let held = system.pinned.iter().filter_map(|t| Some((*t, Word::Number(terms.as_bv(*t)?))));
+    let free = system
+        .params
+        .iter()
+        .map(|(name, t, _)| (*t, Word::Param(name.clone())));
+    let held = system
+        .pinned
+        .iter()
+        .filter_map(|t| Some((*t, Word::Number(terms.as_bv(*t)?))));
     let params: Vec<(T, Word)> = free.chain(held).collect();
     for (set, who) in &whos {
-        let Some(slot) = system.state.slots.iter().find(|s| s.set == *set) else { continue };
-        for (name, v) in slot.locals.iter().filter(|(n, _)| system.stepped[*set].contains(*n)) {
+        let Some(slot) = system.state.slots.iter().find(|s| s.set == *set) else {
+            continue;
+        };
+        for (name, v) in slot
+            .locals
+            .iter()
+            .filter(|(n, _)| system.stepped[*set].contains(*n))
+        {
             let Val::Int { t, .. } = v else { continue };
             let width = terms.width(*t);
             for (t, p) in &params {
@@ -212,9 +352,16 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
                 }
                 let (mine, most) = (Word::Local(0, name.clone()), p.clone());
                 let below = Atom::Compare(Order::Lt, mine.clone(), most.clone());
-                let started = vec![below.clone(), Atom::Compare(Order::Eq, mine.clone(), Word::Number(0))];
+                let started = vec![
+                    below.clone(),
+                    Atom::Compare(Order::Eq, mine.clone(), Word::Number(0)),
+                ];
                 for at in places(*set) {
-                    for any in [&vec![Atom::Compare(Order::Le, mine.clone(), most.clone())], &vec![below.clone()], &started] {
+                    for any in [
+                        &vec![Atom::Compare(Order::Le, mine.clone(), most.clone())],
+                        &vec![below.clone()],
+                        &started,
+                    ] {
                         put(std::slice::from_ref(who), &[at], any);
                     }
                 }
@@ -222,24 +369,40 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
         }
     }
     let bounds = |word: Word, width: u32| -> Vec<Atom> {
-        let numbers = system.witnesses.literals.iter().filter(|n| width == 64 || **n < 1 << width);
-        numbers.flat_map(|n| BOUNDS.map(|op| Atom::Compare(op, word.clone(), Word::Number(*n)))).collect()
+        let numbers = system
+            .witnesses
+            .literals
+            .iter()
+            .filter(|n| width == 64 || **n < 1 << width);
+        numbers
+            .flat_map(|n| BOUNDS.map(|op| Atom::Compare(op, word.clone(), Word::Number(*n))))
+            .collect()
     };
     let shown = view(terms, &system.state);
     for (name, (_, shape)) in shown.globals.iter().filter(|(n, _)| !ghostly(n)) {
-        let Shape::Int(width, _) = shape else { continue };
+        let Shape::Int(width, _) = shape else {
+            continue;
+        };
         for bound in bounds(global(name), *width) {
             put(&[], &[], &[bound]);
         }
     }
     for (set, who) in &whos {
-        let Some(slot) = system.state.slots.iter().position(|s| s.set == *set) else { continue };
+        let Some(slot) = system.state.slots.iter().position(|s| s.set == *set) else {
+            continue;
+        };
         for (name, (_, shape)) in shown.slots[slot].locals.iter().filter(|(n, _)| !ghostly(n)) {
-            let Shape::Int(width, _) = shape else { continue };
+            let Shape::Int(width, _) = shape else {
+                continue;
+            };
             for bound in bounds(Word::Local(0, name.clone()), *width) {
                 put(std::slice::from_ref(who), &[], std::slice::from_ref(&bound));
                 for at in places(*set) {
-                    put(std::slice::from_ref(who), &[at], std::slice::from_ref(&bound));
+                    put(
+                        std::slice::from_ref(who),
+                        &[at],
+                        std::slice::from_ref(&bound),
+                    );
                 }
             }
         }
@@ -252,7 +415,11 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
 pub(super) fn fits(system: &System<'_>, fact: &Fact) -> bool {
     let symbolic = |set: usize| system.world.procs.get(set).map(|p| p.symbolic);
     fact.who.iter().all(|who| match who {
-        Who::Slot(k) => system.state.slots.get(*k).is_some_and(|s| symbolic(s.set) == Some(false)),
+        Who::Slot(k) => system
+            .state
+            .slots
+            .get(*k)
+            .is_some_and(|s| symbolic(s.set) == Some(false)),
         Who::Any(set) => symbolic(*set).is_some(),
     })
 }
@@ -274,10 +441,20 @@ pub(super) fn telling(system: &System<'_>, guess: &Fact, overflow: Overflow) -> 
     if away {
         return guess.who.len() == 1 && guess.any.len() == 1;
     }
-    let paired = |name: &String| system.witnesses.counts.iter().any(|c| c.down.is_some() && c.up.as_ref() == Some(name));
+    let paired = |name: &String| {
+        system
+            .witnesses
+            .counts
+            .iter()
+            .any(|c| c.down.is_some() && c.up.as_ref() == Some(name))
+    };
     let counts = |w: &Word| match w {
         Word::Global(name) => paired(name),
-        Word::Local(_, name) => system.witnesses.takes.iter().any(|(_, w, x)| x == name && paired(w)),
+        Word::Local(_, name) => system
+            .witnesses
+            .takes
+            .iter()
+            .any(|(_, w, x)| x == name && paired(w)),
         _ => false,
     };
     let ordered = |a: &Atom| matches!(a, Atom::Compare(Order::Lt | Order::Le | Order::Gt | Order::Ge, a, b) if counts(a) || counts(b));
@@ -297,17 +474,42 @@ impl Search<'_, '_> {
         let system = self.system;
         let mut out = system.shape.clone();
         let now = view(&self.terms, state);
-        let mut at: Vec<T> = self.terms.indexes(roots).into_iter().filter(|t| self.terms.width(*t) == 64).collect();
+        let mut at: Vec<T> = self
+            .terms
+            .indexes(roots)
+            .into_iter()
+            .filter(|t| self.terms.width(*t) == 64)
+            .collect();
         at.extend(system.state.slots.iter().map(|s| s.index));
         at.sort_unstable();
         at.dedup();
         at.truncate(40);
-        for (guess, _) in known.pool.iter().zip(known.alive).filter(|(_, alive)| **alive) {
-            out.extend(all_instances(&mut self.terms, system, &now, guess, &at).into_iter().flatten());
+        for (guess, _) in known
+            .pool
+            .iter()
+            .zip(known.alive)
+            .filter(|(_, alive)| **alive)
+        {
+            out.extend(
+                all_instances(&mut self.terms, system, &now, guess, &at)
+                    .into_iter()
+                    .flatten(),
+            );
         }
         for (g, goal) in self.goals.iter().enumerate() {
             if known.proving[g] && !goal.step {
-                out.push(claim(system, &mut self.terms, (state, None), goal, Reading::Assume(at.clone()), Overflow::Wraps, (&Keys::new(), &[]))?.holds);
+                out.push(
+                    claim(
+                        system,
+                        &mut self.terms,
+                        (state, None),
+                        goal,
+                        Reading::Assume(at.clone()),
+                        Overflow::Wraps,
+                        (&Keys::new(), &[]),
+                    )?
+                    .holds,
+                );
             }
         }
         out.sort_unstable();
@@ -318,7 +520,14 @@ impl Search<'_, '_> {
 
     /// The sites that some state satisfying `given` can reach, each assuming that the earlier
     /// ones, which would have ended the run, were passed.
-    fn passes(&mut self, given: Vec<T>, sites: &[Site], shown: bool, overflow: Overflow, gaps: &mut Vec<Gap>) -> Result<(), Halt> {
+    fn passes(
+        &mut self,
+        given: Vec<T>,
+        sites: &[Site],
+        shown: bool,
+        overflow: Overflow,
+        gaps: &mut Vec<Gap>,
+    ) -> Result<(), Halt> {
         if sites.is_empty() {
             return Ok(());
         }
@@ -330,16 +539,28 @@ impl Search<'_, '_> {
             let safe = self.terms.not(site.when);
             let example = match self.refute(&mut z3, &[safe], &mut declared) {
                 Ok(Verdict::Unsat) => None,
-                Ok(Verdict::Sat) if shown => Some(self.example(&mut z3, &mut declared).ok().flatten()),
+                Ok(Verdict::Sat) if shown => {
+                    Some(self.example(&mut z3, &mut declared).ok().flatten())
+                }
                 Ok(_) | Err(Halt::Work) => Some(None),
                 Err(halt) => return Err(halt),
             };
             z3.send("(pop)\n")?;
             if let Some(example) = example {
                 let kind = Some(site.kind);
-                gaps.push(Gap { line: Some(site.line), kind, real: false, pumped: false, reason: what(site.kind).into(), example, values: Vec::new() });
+                gaps.push(Gap {
+                    line: Some(site.line),
+                    kind,
+                    real: false,
+                    pumped: false,
+                    reason: what(site.kind).into(),
+                    example,
+                    values: Vec::new(),
+                });
             }
-            if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
+            if site.kind == Kind::Panic
+                || (site.kind == Kind::Overflow && overflow == Overflow::Excluded)
+            {
                 self.assume(&mut z3, &[safe], &mut declared)?;
             }
         }
@@ -359,7 +580,11 @@ impl Search<'_, '_> {
     ) -> Result<Vec<Builtin>, Halt> {
         let system = self.system;
         let reached = self.walked();
-        let known = Known { pool, alive, proving };
+        let known = Known {
+            pool,
+            alive,
+            proving,
+        };
         let mut gaps: Vec<Gap> = Vec::new();
         let mut opening = system.shape.clone();
         opening.extend(&system.starts);
@@ -382,18 +607,38 @@ impl Search<'_, '_> {
         let mut out = Vec::new();
         for id in [Id::Panic, Id::Overflow] {
             let mut mine: Vec<Gap> = reached.get(&id).cloned().into_iter().collect();
-            mine.extend(gaps.iter().filter(|g| g.kind.is_none_or(|k| breaks(k, id))).cloned());
+            mine.extend(
+                gaps.iter()
+                    .filter(|g| g.kind.is_none_or(|k| breaks(k, id)))
+                    .cloned(),
+            );
             let mut seen = BTreeSet::new();
             mine.retain(|g| seen.insert((g.line, g.kind)));
-            let sites = system.start_sites.iter().chain(system.stops.iter().flat_map(|s| &s.sites));
-            let trivial = mine.is_empty() && !sites.into_iter().map(|s| &s.kind).chain(&evaluated).any(|k| breaks(*k, id));
-            out.push(Builtin { id, gaps: mine, trivial });
+            let sites = system
+                .start_sites
+                .iter()
+                .chain(system.stops.iter().flat_map(|s| &s.sites));
+            let trivial = mine.is_empty()
+                && !sites
+                    .into_iter()
+                    .map(|s| &s.kind)
+                    .chain(&evaluated)
+                    .any(|k| breaks(*k, id));
+            out.push(Builtin {
+                id,
+                gaps: mine,
+                trivial,
+            });
         }
         let stuck = match reached.get(&Id::Deadlock) {
             Some(gap) => vec![gap.clone()],
             None => self.stuck(&known)?,
         };
-        out.push(Builtin { id: Id::Deadlock, gaps: stuck, trivial: false });
+        out.push(Builtin {
+            id: Id::Deadlock,
+            gaps: stuck,
+            trivial: false,
+        });
         Ok(out)
     }
 
@@ -402,13 +647,36 @@ impl Search<'_, '_> {
     ///
     /// Up to the first overflow, all that is known of a state rests on the claims not overflowing
     /// there. So that is shown from the state before, or from what the program starts with.
-    fn predicates(&mut self, start: &Case, cases: &[Case], known: &Known<'_>, overflow: Overflow, gaps: &mut Vec<Gap>) -> Result<BTreeSet<Kind>, Halt> {
+    fn predicates(
+        &mut self,
+        start: &Case,
+        cases: &[Case],
+        known: &Known<'_>,
+        overflow: Overflow,
+        gaps: &mut Vec<Gap>,
+    ) -> Result<BTreeSet<Kind>, Halt> {
         let system = self.system;
         let state = system.state.clone();
         let mut sites = Vec::new();
-        let mut evaluated: BTreeSet<Kind> = cases.iter().flat_map(|c| c.risky.iter().map(|(_, s)| s.kind)).collect();
-        for (g, goal) in self.goals.iter().enumerate().filter(|(_, goal)| !goal.step && !goal.helper) {
-            let c = claim(system, &mut self.terms, (&state, None), goal, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[]))?;
+        let mut evaluated: BTreeSet<Kind> = cases
+            .iter()
+            .flat_map(|c| c.risky.iter().map(|(_, s)| s.kind))
+            .collect();
+        for (g, goal) in self
+            .goals
+            .iter()
+            .enumerate()
+            .filter(|(_, goal)| !goal.step && !goal.helper)
+        {
+            let c = claim(
+                system,
+                &mut self.terms,
+                (&state, None),
+                goal,
+                Reading::Claim(Vec::new()),
+                Overflow::Wraps,
+                (&Keys::new(), &[]),
+            )?;
             let shown = known.proving[g];
             evaluated.extend(c.panics.iter().chain(&c.overflows).map(|s| s.kind));
             if !shown {
@@ -417,17 +685,48 @@ impl Search<'_, '_> {
             }
         }
         for (name, expr) in &system.watched {
-            let goal = Goal { name, line: expr.first().map_or(1, |t| t.line), expr, step: false, helper: false, lemma: false };
-            match claim(system, &mut self.terms, (&state, None), &goal, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])) {
+            let goal = Goal {
+                name,
+                line: expr.first().map_or(1, |t| t.line),
+                expr,
+                step: false,
+                helper: false,
+                lemma: false,
+            };
+            match claim(
+                system,
+                &mut self.terms,
+                (&state, None),
+                &goal,
+                Reading::Claim(Vec::new()),
+                Overflow::Wraps,
+                (&Keys::new(), &[]),
+            ) {
                 Ok(c) => sites.extend(c.panics.into_iter().chain(c.overflows)),
                 Err(refusal) => {
                     let reason = format!("`{name}` is only explored: {}", refusal.what);
-                    gaps.push(Gap { line: Some(goal.line), kind: None, real: false, pumped: false, reason, example: None, values: Vec::new() });
+                    gaps.push(Gap {
+                        line: Some(goal.line),
+                        kind: None,
+                        real: false,
+                        pumped: false,
+                        reason,
+                        example: None,
+                        values: Vec::new(),
+                    });
                 }
             }
         }
         for name in &system.unread {
-            gaps.push(Gap { line: None, kind: None, real: false, pumped: false, reason: format!("{name} is only explored"), example: None, values: Vec::new() });
+            gaps.push(Gap {
+                line: None,
+                kind: None,
+                real: false,
+                pumped: false,
+                reason: format!("{name} is only explored"),
+                example: None,
+                values: Vec::new(),
+            });
         }
         evaluated.extend(sites.iter().map(|s| s.kind));
         if !sites.is_empty() {
@@ -438,7 +737,10 @@ impl Search<'_, '_> {
             }
         }
         let steps = system.transitions.iter().map(|s| s.when.as_slice());
-        for (case, when) in std::iter::once(start).chain(cases).zip(std::iter::once(system.starts.as_slice()).chain(steps)) {
+        for (case, when) in std::iter::once(start)
+            .chain(cases)
+            .zip(std::iter::once(system.starts.as_slice()).chain(steps))
+        {
             let risky: Vec<Site> = case
                 .risky
                 .iter()
@@ -448,7 +750,12 @@ impl Search<'_, '_> {
                 .cloned()
                 .collect();
             if !risky.is_empty() {
-                let given = self.hypotheses(case, when.iter().chain(&system.shape).copied().collect(), known.alive, known.proving);
+                let given = self.hypotheses(
+                    case,
+                    when.iter().chain(&system.shape).copied().collect(),
+                    known.alive,
+                    known.proving,
+                );
                 for site in risky {
                     self.passes(given.clone(), &[site], true, overflow, gaps)?;
                 }
@@ -507,14 +814,27 @@ impl Search<'_, '_> {
                         free = true;
                         break;
                     }
-                    Ok(Verdict::Sat) => example = self.example(&mut z3, &mut declared).ok().flatten(),
+                    Ok(Verdict::Sat) => {
+                        example = self.example(&mut z3, &mut declared).ok().flatten()
+                    }
                     Ok(Verdict::Unknown) | Err(Halt::Work) => {}
                     Err(halt) => return Err(halt),
                 }
             }
             if !free {
-                let reason = format!("nothing shows that some process can step while a `{}` waits", system.world.procs[set].name);
-                gaps.push(Gap { line: None, kind: None, real: false, pumped: false, reason, example, values: Vec::new() });
+                let reason = format!(
+                    "nothing shows that some process can step while a `{}` waits",
+                    system.world.procs[set].name
+                );
+                gaps.push(Gap {
+                    line: None,
+                    kind: None,
+                    real: false,
+                    pumped: false,
+                    reason,
+                    example,
+                    values: Vec::new(),
+                });
             }
         }
         self.solvers.lock().unwrap().push(z3);
@@ -525,14 +845,25 @@ impl Search<'_, '_> {
     /// the counted locations is in them as a whole.
     fn saturate(&mut self, z3: &mut Solver, given: &mut Vec<T>) -> Result<(), Halt> {
         let system = self.system;
-        let mut open: Vec<(usize, usize, bool)> =
-            system.witnesses.counts.iter().enumerate().flat_map(|(k, c)| c.within.keys().flat_map(move |s| [(k, *s, true), (k, *s, false)])).collect();
+        let mut open: Vec<(usize, usize, bool)> = system
+            .witnesses
+            .counts
+            .iter()
+            .enumerate()
+            .flat_map(|(k, c)| {
+                c.within
+                    .keys()
+                    .flat_map(move |s| [(k, *s, true), (k, *s, false)])
+            })
+            .collect();
         loop {
             let before = open.len();
             let mut left = Vec::new();
             for (k, set, whole) in open {
                 let within = &system.witnesses.counts[k].within[&set];
-                let Some(slot) = system.state.slots.iter().find(|s| s.set == set) else { continue };
+                let Some(slot) = system.state.slots.iter().find(|s| s.set == set) else {
+                    continue;
+                };
                 let here = inside(&mut self.terms, slot.pc, within);
                 let against = if whole { self.terms.not(here) } else { here };
                 z3.reset()?;
@@ -542,8 +873,14 @@ impl Search<'_, '_> {
                 let none = self.terms.not(none);
                 match self.refute(z3, &[none], &mut declared) {
                     Ok(Verdict::Unsat) => {
-                        let Val::Int { t, .. } = system.state.globals[&count_name(k, set)] else { continue };
-                        let n = if whole { size(&system.world, &mut self.terms, set) } else { self.terms.bv(64, 0) };
+                        let Val::Int { t, .. } = system.state.globals[&count_name(k, set)] else {
+                            continue;
+                        };
+                        let n = if whole {
+                            size(&system.world, &mut self.terms, set)
+                        } else {
+                            self.terms.bv(64, 0)
+                        };
                         given.push(self.terms.eq(t, n));
                     }
                     Ok(_) | Err(Halt::Work) => left.push((k, set, whole)),
@@ -573,15 +910,35 @@ impl Search<'_, '_> {
         }
         let mut asked: Vec<Vec<T>> = vec![Vec::new()];
         for pointer in pointers.iter().filter(|p| p.took) {
-            let Some(Val::Int { t: pick, .. }) = state.globals.get(&pointer.pick()) else { continue };
-            let mut downs: BTreeSet<&String> =
-                system.witnesses.counts.iter().filter(|c| c.up.as_ref() == Some(&pointer.word)).filter_map(|c| c.down.as_ref()).collect();
-            downs.extend(system.witnesses.lines.iter().filter(|(up, _)| *up == pointer.word).map(|(_, down)| down));
+            let Some(Val::Int { t: pick, .. }) = state.globals.get(&pointer.pick()) else {
+                continue;
+            };
+            let mut downs: BTreeSet<&String> = system
+                .witnesses
+                .counts
+                .iter()
+                .filter(|c| c.up.as_ref() == Some(&pointer.word))
+                .filter_map(|c| c.down.as_ref())
+                .collect();
+            downs.extend(
+                system
+                    .witnesses
+                    .lines
+                    .iter()
+                    .filter(|(up, _)| *up == pointer.word)
+                    .map(|(_, down)| down),
+            );
             let mut next = Vec::new();
             for down in downs {
-                let Some(Val::Int { t, .. }) = state.globals.get(down) else { continue };
+                let Some(Val::Int { t, .. }) = state.globals.get(down) else {
+                    continue;
+                };
                 let same = self.terms.eq(*pick, *t);
-                next.extend(asked.iter().map(|a| a.iter().copied().chain([same]).collect::<Vec<T>>()));
+                next.extend(
+                    asked
+                        .iter()
+                        .map(|a| a.iter().copied().chain([same]).collect::<Vec<T>>()),
+                );
             }
             next.truncate(PICKS);
             if !next.is_empty() {
@@ -592,9 +949,13 @@ impl Search<'_, '_> {
         for some in &chosen {
             let mut shown = Vec::new();
             for p in some.iter().map(|k| &pointers[*k]) {
-                let Some(Val::Int { t: index, .. }) = state.globals.get(&p.index()) else { continue };
+                let Some(Val::Int { t: index, .. }) = state.globals.get(&p.index()) else {
+                    continue;
+                };
                 for set in 0..system.world.procs.len() {
-                    let Some(Val::Bool(member)) = state.globals.get(&p.of(set)) else { continue };
+                    let Some(Val::Bool(member)) = state.globals.get(&p.of(set)) else {
+                        continue;
+                    };
                     let mut either = vec![self.terms.not(*member)];
                     for slot in state.slots.iter().filter(|s| s.set == set) {
                         let same = self.terms.eq(slot.index, *index);
@@ -603,7 +964,11 @@ impl Search<'_, '_> {
                     shown.push(self.terms.or(&either));
                 }
             }
-            out.extend(asked.iter().map(|a| a.iter().chain(&shown).copied().collect::<Vec<T>>()));
+            out.extend(
+                asked
+                    .iter()
+                    .map(|a| a.iter().chain(&shown).copied().collect::<Vec<T>>()),
+            );
         }
         out
     }
@@ -627,11 +992,17 @@ impl Search<'_, '_> {
         };
         for env in &self.reached {
             let mut now = env.clone();
-            let whole = system.world.procs.iter().enumerate().filter(|(_, p)| p.symbolic).all(|(set, shape)| {
-                let mut end = |t: T| self.terms.value(t, &mut now, &mut pick).word();
-                let shown = system.state.slots.iter().filter(|s| s.set == set).count() as u64;
-                end(shape.hi).saturating_sub(end(shape.lo)) <= shown
-            });
+            let whole = system
+                .world
+                .procs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.symbolic)
+                .all(|(set, shape)| {
+                    let mut end = |t: T| self.terms.value(t, &mut now, &mut pick).word();
+                    let shown = system.state.slots.iter().filter(|s| s.set == set).count() as u64;
+                    end(shape.hi).saturating_sub(end(shape.lo)) <= shown
+                });
             self.fails(env, whole, &mut reached, &mut pick);
         }
         reached
@@ -643,41 +1014,81 @@ impl Search<'_, '_> {
     }
 
     /// Records the claims that a reached state breaks. `whole` says that it shows every process.
-    fn fails(&self, env: &Env, whole: bool, reached: &mut BTreeMap<Id, Gap>, pick: &mut dyn FnMut(Sort) -> Value) {
+    fn fails(
+        &self,
+        env: &Env,
+        whole: bool,
+        reached: &mut BTreeMap<Id, Gap>,
+        pick: &mut dyn FnMut(Sort) -> Value,
+    ) {
         let system = self.system;
         let mut env = env.clone();
         let (mut moves, mut waits) = (false, false);
-        let values: Vec<(String, u64)> = system.params.iter().map(|(name, t, _)| (name.clone(), env.get(t).map_or(0, Value::word))).collect();
+        let values: Vec<(String, u64)> = system
+            .params
+            .iter()
+            .map(|(name, t, _)| (name.clone(), env.get(t).map_or(0, Value::word)))
+            .collect();
         let values = || values.clone();
         for stop in &system.stops {
-            if !stop.here.iter().all(|t| self.terms.value(*t, &mut env, pick).word() == 1) {
+            if !stop
+                .here
+                .iter()
+                .all(|t| self.terms.value(*t, &mut env, pick).word() == 1)
+            {
                 continue;
             }
             let set = system.state.slots[stop.slot].set;
-            moves |= self.guesses(stop.enabled) || self.terms.value(stop.enabled, &mut env, pick).word() == 1;
-            waits |= !system.daemons[set] || self.terms.value(stop.locked, &mut env, pick).word() == 1;
+            moves |= self.guesses(stop.enabled)
+                || self.terms.value(stop.enabled, &mut env, pick).word() == 1;
+            waits |=
+                !system.daemons[set] || self.terms.value(stop.locked, &mut env, pick).word() == 1;
             let mut drawn = env.clone();
-            if stop.drawn || stop.facts.iter().any(|t| self.guesses(*t)) || !stop.facts.iter().all(|t| self.terms.value(*t, &mut drawn, pick).word() == 1) {
+            if stop.drawn
+                || stop.facts.iter().any(|t| self.guesses(*t))
+                || !stop
+                    .facts
+                    .iter()
+                    .all(|t| self.terms.value(*t, &mut drawn, pick).word() == 1)
+            {
                 continue;
             }
-            let hit = stop.sites.iter().find(|s| s.kind.ends() && !self.guesses(s.when) && self.terms.value(s.when, &mut drawn, pick).word() == 1);
-            let Some(site) = hit else { continue };
-            reached.entry(if site.kind == Kind::Overflow { Id::Overflow } else { Id::Panic }).or_insert_with(|| Gap {
-                line: Some(site.line),
-                kind: Some(site.kind),
-                real: true,
-                pumped: false,
-                reason: match site.kind {
-                    Kind::Overflow => "a run reaches an overflow".into(),
-                    _ => "a run reaches a panic".into(),
-                },
-                example: Some(self.shown(&env)),
-                values: values(),
+            let hit = stop.sites.iter().find(|s| {
+                s.kind.ends()
+                    && !self.guesses(s.when)
+                    && self.terms.value(s.when, &mut drawn, pick).word() == 1
             });
+            let Some(site) = hit else { continue };
+            reached
+                .entry(if site.kind == Kind::Overflow {
+                    Id::Overflow
+                } else {
+                    Id::Panic
+                })
+                .or_insert_with(|| Gap {
+                    line: Some(site.line),
+                    kind: Some(site.kind),
+                    real: true,
+                    pumped: false,
+                    reason: match site.kind {
+                        Kind::Overflow => "a run reaches an overflow".into(),
+                        _ => "a run reaches a panic".into(),
+                    },
+                    example: Some(self.shown(&env)),
+                    values: values(),
+                });
         }
         if whole && waits && !moves {
             let reason = "a run reaches a state in which no process can step".to_owned();
-            reached.entry(Id::Deadlock).or_insert_with(|| Gap { line: None, kind: None, real: true, pumped: false, reason, example: Some(self.shown(&env)), values: values() });
+            reached.entry(Id::Deadlock).or_insert_with(|| Gap {
+                line: None,
+                kind: None,
+                real: true,
+                pumped: false,
+                reason,
+                example: Some(self.shown(&env)),
+                values: values(),
+            });
         }
     }
 }

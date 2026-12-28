@@ -52,7 +52,10 @@ fn check(
 ) -> Result<(), (u32, String)> {
     for stmt in stmts {
         let at = |err| (stmt.line, err);
-        if let StmtKind::Lock { lock, index, body, .. } = &stmt.kind {
+        if let StmtKind::Lock {
+            lock, index, body, ..
+        } = &stmt.kind
+        {
             if !mutexes.contains(lock.as_str()) {
                 return Err(at(format!("unknown mutex `{lock}`")));
             }
@@ -61,7 +64,9 @@ fn check(
                 None => lock.clone(),
             };
             if heap.check_read(&held).is_ok() {
-                return Err(at(format!("`{held}` is locked again while it is held, so it would wait for itself")));
+                return Err(at(format!(
+                    "`{held}` is locked again while it is held, so it would wait for itself"
+                )));
             }
             heap.acquire(&held, Frac::FULL).map_err(at)?;
             *regions += 1;

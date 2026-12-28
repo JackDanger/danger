@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use danger_rt::engines::smt_induction::{prove_inductive, SmtResult};
 
-use crate::ast::{FetchOp, Invariant, InvariantScope, Op, Program, Rhs, SharedKind, Stmt, StmtKind};
+use crate::ast::{
+    FetchOp, Invariant, InvariantScope, Op, Program, Rhs, SharedKind, Stmt, StmtKind,
+};
 use crate::formal::{Arithmetic, Certificate, Engine, Finding};
 use crate::lexer::{Kind, Token};
 
@@ -26,14 +28,17 @@ pub(super) fn supports(program: &Program) -> bool {
         || !program.monitors.is_empty()
         || !program.bindings.is_empty()
         || !program.recoveries.is_empty()
-        || program.invariant_scopes.iter().any(|(_, s)| *s == InvariantScope::Assumed)
+        || program
+            .invariant_scopes
+            .iter()
+            .any(|(_, s)| *s == InvariantScope::Assumed)
     {
         return false;
     }
     program.invariants.iter().any(|inv| {
-        inv.expr
-            .windows(3)
-            .any(|w| w[0].is(".") && (w[1].is("at") || w[1].text.starts_with("at_")) && w[2].is("("))
+        inv.expr.windows(3).any(|w| {
+            w[0].is(".") && (w[1].is("at") || w[1].text.starts_with("at_")) && w[2].is("(")
+        })
     })
 }
 
@@ -100,11 +105,18 @@ struct State {
 }
 
 enum Instr {
-    Op { target: Option<String>, op: Op },
+    Op {
+        target: Option<String>,
+        op: Op,
+    },
     Aux(Vec<Token>),
     Label(String),
     Jump(usize),
-    Branch { cond: Vec<Token>, then_pc: usize, else_pc: usize },
+    Branch {
+        cond: Vec<Token>,
+        then_pc: usize,
+        else_pc: usize,
+    },
     Done,
 }
 
@@ -112,31 +124,63 @@ struct CompiledProc {
     code: Vec<Instr>,
 }
 
-fn compile_proc_body(body: &[Stmt], code: &mut Vec<Instr>, break_targets: &mut Vec<Vec<usize>>, exit_pc: Option<usize>) -> Result<(), String> {
+fn compile_proc_body(
+    body: &[Stmt],
+    code: &mut Vec<Instr>,
+    break_targets: &mut Vec<Vec<usize>>,
+    exit_pc: Option<usize>,
+) -> Result<(), String> {
     for stmt in body {
         match &stmt.kind {
-            StmtKind::Let { name, rhs: Rhs::Op(op), .. } => {
+            StmtKind::Let {
+                name,
+                rhs: Rhs::Op(op),
+                ..
+            } => {
                 code.push(Instr::Op {
-                    target: if name == "_" { None } else { Some(name.clone()) },
+                    target: if name == "_" {
+                        None
+                    } else {
+                        Some(name.clone())
+                    },
                     op: op.clone(),
                 });
             }
-            StmtKind::Let { name, rhs: Rhs::Expr(tokens), .. } => {
+            StmtKind::Let {
+                name,
+                rhs: Rhs::Expr(tokens),
+                ..
+            } => {
                 let mut assign_tokens = vec![
-                    Token { text: name.clone(), kind: Kind::Ident, line: stmt.line },
-                    Token { text: "=".to_owned(), kind: Kind::Punct, line: stmt.line },
+                    Token {
+                        text: name.clone(),
+                        kind: Kind::Ident,
+                        line: stmt.line,
+                    },
+                    Token {
+                        text: "=".to_owned(),
+                        kind: Kind::Punct,
+                        line: stmt.line,
+                    },
                 ];
                 assign_tokens.extend(tokens.iter().cloned());
                 code.push(Instr::Aux(assign_tokens));
             }
             StmtKind::Assign { name, op } => {
                 code.push(Instr::Op {
-                    target: if name == "_" { None } else { Some(name.clone()) },
+                    target: if name == "_" {
+                        None
+                    } else {
+                        Some(name.clone())
+                    },
                     op: op.clone(),
                 });
             }
             StmtKind::OpStmt(op) => {
-                code.push(Instr::Op { target: None, op: op.clone() });
+                code.push(Instr::Op {
+                    target: None,
+                    op: op.clone(),
+                });
             }
             StmtKind::Aux(tokens) => {
                 code.push(Instr::Aux(tokens.clone()));
@@ -147,7 +191,11 @@ fn compile_proc_body(body: &[Stmt], code: &mut Vec<Instr>, break_targets: &mut V
             StmtKind::Block(stmts) => {
                 compile_proc_body(stmts, code, break_targets, exit_pc)?;
             }
-            StmtKind::If { cond, then, otherwise } => {
+            StmtKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
                 let br_idx = code.len();
                 code.push(Instr::Jump(0));
                 let then_pc = code.len();
@@ -158,11 +206,19 @@ fn compile_proc_body(body: &[Stmt], code: &mut Vec<Instr>, break_targets: &mut V
                     let else_pc = code.len();
                     compile_proc_body(else_body, code, break_targets, exit_pc)?;
                     let end_pc = code.len();
-                    code[br_idx] = Instr::Branch { cond: cond.clone(), then_pc, else_pc };
+                    code[br_idx] = Instr::Branch {
+                        cond: cond.clone(),
+                        then_pc,
+                        else_pc,
+                    };
                     code[jmp_end] = Instr::Jump(end_pc);
                 } else {
                     let end_pc = code.len();
-                    code[br_idx] = Instr::Branch { cond: cond.clone(), then_pc, else_pc: end_pc };
+                    code[br_idx] = Instr::Branch {
+                        cond: cond.clone(),
+                        then_pc,
+                        else_pc: end_pc,
+                    };
                 }
             }
             StmtKind::Loop { body } => {
@@ -197,7 +253,12 @@ fn compile_proc_body(body: &[Stmt], code: &mut Vec<Instr>, break_targets: &mut V
             {
                 code.push(Instr::Aux(tokens.clone()));
             }
-            other => return Err(format!("unsupported statement in loc_prove at line {}: {other:?}", stmt.line)),
+            other => {
+                return Err(format!(
+                    "unsupported statement in loc_prove at line {}: {other:?}",
+                    stmt.line
+                ))
+            }
         }
     }
     let _ = exit_pc;
@@ -239,7 +300,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn eval_or(&mut self, state: &State, locals: &BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<Val, String> {
+    fn eval_or(
+        &mut self,
+        state: &State,
+        locals: &BTreeMap<String, Val>,
+        variants: &BTreeSet<String>,
+    ) -> Result<Val, String> {
         let mut lhs = self.eval_and(state, locals, variants)?;
         while self.eat("||") {
             let rhs = self.eval_and(state, locals, variants)?;
@@ -248,7 +314,12 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn eval_and(&mut self, state: &State, locals: &BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<Val, String> {
+    fn eval_and(
+        &mut self,
+        state: &State,
+        locals: &BTreeMap<String, Val>,
+        variants: &BTreeSet<String>,
+    ) -> Result<Val, String> {
         let mut lhs = self.eval_cmp(state, locals, variants)?;
         while self.eat("&&") {
             let rhs = self.eval_cmp(state, locals, variants)?;
@@ -257,7 +328,12 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn eval_cmp(&mut self, state: &State, locals: &BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<Val, String> {
+    fn eval_cmp(
+        &mut self,
+        state: &State,
+        locals: &BTreeMap<String, Val>,
+        variants: &BTreeSet<String>,
+    ) -> Result<Val, String> {
         let lhs = self.eval_add(state, locals, variants)?;
         if let Some(op @ ("==" | "!=" | "<" | "<=" | ">" | ">=")) = self.peek_text() {
             self.bump();
@@ -276,7 +352,12 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn eval_add(&mut self, state: &State, locals: &BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<Val, String> {
+    fn eval_add(
+        &mut self,
+        state: &State,
+        locals: &BTreeMap<String, Val>,
+        variants: &BTreeSet<String>,
+    ) -> Result<Val, String> {
         let mut lhs = self.eval_mul(state, locals, variants)?;
         loop {
             if self.eat("+") {
@@ -292,7 +373,12 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn eval_mul(&mut self, state: &State, locals: &BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<Val, String> {
+    fn eval_mul(
+        &mut self,
+        state: &State,
+        locals: &BTreeMap<String, Val>,
+        variants: &BTreeSet<String>,
+    ) -> Result<Val, String> {
         let mut lhs = self.eval_unary(state, locals, variants)?;
         loop {
             if self.eat("%") {
@@ -312,7 +398,12 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn eval_unary(&mut self, state: &State, locals: &BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<Val, String> {
+    fn eval_unary(
+        &mut self,
+        state: &State,
+        locals: &BTreeMap<String, Val>,
+        variants: &BTreeSet<String>,
+    ) -> Result<Val, String> {
         if self.eat("!") {
             let v = self.eval_unary(state, locals, variants)?;
             return Ok(Val::Bool(!v.as_bool()?));
@@ -333,7 +424,12 @@ impl<'a> Parser<'a> {
         Ok(val)
     }
 
-    fn eval_primary(&mut self, state: &State, locals: &BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<Val, String> {
+    fn eval_primary(
+        &mut self,
+        state: &State,
+        locals: &BTreeMap<String, Val>,
+        variants: &BTreeSet<String>,
+    ) -> Result<Val, String> {
         let tok = self.bump().ok_or("unexpected end of expression")?;
         if tok.is("(") {
             let v = self.eval_or(state, locals, variants)?;
@@ -365,9 +461,10 @@ impl<'a> Parser<'a> {
             if brace >= self.tokens.len() {
                 return Err("expected '{' in if-expression".into());
             }
-            let cond = eval_expr(&self.tokens[self.pos..brace], state, locals, variants)?.as_bool()?;
-            let then_end = matching_brace(self.tokens, brace)
-                .ok_or("unclosed '{' in if-expression")?;
+            let cond =
+                eval_expr(&self.tokens[self.pos..brace], state, locals, variants)?.as_bool()?;
+            let then_end =
+                matching_brace(self.tokens, brace).ok_or("unclosed '{' in if-expression")?;
             let then_tokens = &self.tokens[brace + 1..then_end - 1];
             self.pos = then_end;
             if !self.eat("else") || !self.eat("{") {
@@ -433,7 +530,10 @@ impl<'a> Parser<'a> {
             } else if let Some(rest) = method.strip_prefix("at_") {
                 rest.to_owned()
             } else {
-                return Err(format!("unsupported method `.{method}` after `{}[{idx}]`", tok.text));
+                return Err(format!(
+                    "unsupported method `.{method}` after `{}[{idx}]`",
+                    tok.text
+                ));
             };
             if !self.eat(")") {
                 return Err("expected ')' after label name".into());
@@ -473,16 +573,29 @@ fn matching_brace(tokens: &[Token], open: usize) -> Option<usize> {
     (depth == 0).then_some(idx)
 }
 
-fn eval_expr(tokens: &[Token], state: &State, locals: &BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<Val, String> {
+fn eval_expr(
+    tokens: &[Token],
+    state: &State,
+    locals: &BTreeMap<String, Val>,
+    variants: &BTreeSet<String>,
+) -> Result<Val, String> {
     let mut p = Parser::new(tokens);
     let v = p.eval_or(state, locals, variants)?;
     if p.pos != tokens.len() {
-        return Err(format!("trailing tokens in expression at `{}`", tokens[p.pos].text));
+        return Err(format!(
+            "trailing tokens in expression at `{}`",
+            tokens[p.pos].text
+        ));
     }
     Ok(v)
 }
 
-fn exec_aux(tokens: &[Token], state: &mut State, locals: &mut BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<(), String> {
+fn exec_aux(
+    tokens: &[Token],
+    state: &mut State,
+    locals: &mut BTreeMap<String, Val>,
+    variants: &BTreeSet<String>,
+) -> Result<(), String> {
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i].is("if") {
@@ -515,7 +628,10 @@ fn exec_aux(tokens: &[Token], state: &mut State, locals: &mut BTreeMap<String, V
             i = if semi < tokens.len() { semi + 1 } else { semi };
             continue;
         }
-        return Err(format!("unsupported aux statement near `{}`", tokens[i].text));
+        return Err(format!(
+            "unsupported aux statement near `{}`",
+            tokens[i].text
+        ));
     }
     Ok(())
 }
@@ -662,7 +778,11 @@ pub(super) fn explore_and_prove(program: &Program) -> Result<Explored, String> {
                         next.procs[pidx].locals = locals;
                         next.procs[pidx].pc = pc + 1;
                     }
-                    Instr::Branch { cond, then_pc, else_pc } => {
+                    Instr::Branch {
+                        cond,
+                        then_pc,
+                        else_pc,
+                    } => {
                         let locals = next.procs[pidx].locals.clone();
                         let take = eval_expr(cond, &next, &locals, &variants)?.as_bool()?;
                         next.procs[pidx].pc = if take { *then_pc } else { *else_pc };
@@ -681,16 +801,17 @@ pub(super) fn explore_and_prove(program: &Program) -> Result<Explored, String> {
                                 v
                             }
                             Op::Swap { place, value, .. } => {
-                                let old = next
-                                    .globals
-                                    .get(&place.name)
-                                    .copied()
-                                    .ok_or_else(|| format!("unknown shared `{}`", place.name))?;
+                                let old =
+                                    next.globals.get(&place.name).copied().ok_or_else(|| {
+                                        format!("unknown shared `{}`", place.name)
+                                    })?;
                                 let v = eval_expr(value, &next, &locals, &variants)?;
                                 next.globals.insert(place.name.clone(), v);
                                 old
                             }
-                            Op::Fetch { place, kind, value, .. } => {
+                            Op::Fetch {
+                                place, kind, value, ..
+                            } => {
                                 let old = next
                                     .globals
                                     .get(&place.name)
@@ -708,14 +829,17 @@ pub(super) fn explore_and_prove(program: &Program) -> Result<Explored, String> {
                                 next.globals.insert(place.name.clone(), Val::Int(new));
                                 Val::Int(old)
                             }
-                            Op::Cas { place, old, new, .. } => {
+                            Op::Cas {
+                                place, old, new, ..
+                            } => {
                                 let cur_v = next
                                     .globals
                                     .get(&place.name)
                                     .copied()
                                     .ok_or_else(|| format!("unknown shared `{}`", place.name))?
                                     .as_cas_val()?;
-                                let exp = eval_expr(old, &next, &locals, &variants)?.as_cas_val()?;
+                                let exp =
+                                    eval_expr(old, &next, &locals, &variants)?.as_cas_val()?;
                                 let desired = eval_expr(new, &next, &locals, &variants)?;
                                 let _ = desired.as_cas_val()?;
                                 if cur_v == exp {
@@ -790,7 +914,11 @@ fn check_invariant(
     prove_over_graph(states.len(), edges, &holds)
 }
 
-pub(super) fn analyze_with_smt(module: &str, program: &Program, variants: &[String]) -> Vec<Finding> {
+pub(super) fn analyze_with_smt(
+    module: &str,
+    program: &Program,
+    variants: &[String],
+) -> Vec<Finding> {
     match explore_and_prove(program) {
         Ok(explored) => explored
             .inv_results
@@ -831,8 +959,13 @@ mod tests {
     #[test]
     fn proves_the_home_models() {
         for name in ["join_model", "latch_model", "scope_model", "sleep_model"] {
-            let path = format!("{}/www/rayon/rayon-core/src/{name}.dg", std::env::var("HOME").unwrap());
-            let Ok(src) = std::fs::read_to_string(&path) else { continue };
+            let path = format!(
+                "{}/www/rayon/rayon-core/src/{name}.dg",
+                std::env::var("HOME").unwrap()
+            );
+            let Ok(src) = std::fs::read_to_string(&path) else {
+                continue;
+            };
             let program = parser::parse(lexer::lex(&src).unwrap()).unwrap();
             assert!(
                 supports(&program),
@@ -881,7 +1014,11 @@ invariant done_implies_one: !worker[0].at(finished) || (done && count == 1);
         let findings = analyze_with_smt("bool_cas_if_let", &program, &[]);
         assert_eq!(findings.len(), 1);
         if crate::formal::live_z3() {
-            assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
+            assert_eq!(
+                findings[0].severity,
+                crate::formal::Severity::Pass,
+                "{findings:?}"
+            );
         } else {
             assert!(
                 findings[0].severity == crate::formal::Severity::Pass

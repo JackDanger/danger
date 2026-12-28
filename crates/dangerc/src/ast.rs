@@ -65,8 +65,12 @@ impl Program {
 
     fn only(&self, build: Only) -> Program {
         let mut program = self.clone();
-        program.rust_items.retain(|i| i.only.is_none_or(|only| only == build));
-        program.procs.retain(|p| p.only.is_none_or(|only| only == build));
+        program
+            .rust_items
+            .retain(|i| i.only.is_none_or(|only| only == build));
+        program
+            .procs
+            .retain(|p| p.only.is_none_or(|only| only == build));
         program
     }
 
@@ -82,7 +86,9 @@ impl Program {
             ),
             None => self.models.iter().find(|m| m.name.is_none()),
         };
-        let Some(config) = config.cloned() else { return Ok(Vec::new()) };
+        let Some(config) = config.cloned() else {
+            return Ok(Vec::new());
+        };
         for (name, value) in &config.values {
             let param = self.params.iter_mut().find(|p| p.name == *name).ok_or_else(|| {
                 Error::at(config.line, format!("`model` sets `{name}`, which is not a `param`: only a param may differ in a model"))
@@ -119,7 +125,10 @@ impl Program {
                     if body.get(j).is_some_and(|t| t.is("@")) {
                         j += 2;
                     }
-                    if body.get(j).is_some_and(|t| shared_names.contains(t.text.as_str())) {
+                    if body
+                        .get(j)
+                        .is_some_and(|t| shared_names.contains(t.text.as_str()))
+                    {
                         return Some(item.name.clone().unwrap_or_else(|| "<fn>".to_owned()));
                     }
                 }
@@ -143,10 +152,18 @@ pub struct RustItem {
 
 #[derive(Debug, Clone)]
 pub enum SharedKind {
-    Atomic { prim: String },
-    AtomicArray { prim: String, len: Tokens },
+    Atomic {
+        prim: String,
+    },
+    AtomicArray {
+        prim: String,
+        len: Tokens,
+    },
     /// A lock around a value, or with `len` an array of them.
-    Mutex { inner: Tokens, len: Option<Tokens> },
+    Mutex {
+        inner: Tokens,
+        len: Option<Tokens>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,7 +388,10 @@ pub enum Verdict {
     Leak,
     Barrier,
     /// A proof of one claim that rests on the claims `given` and no other.
-    Proved { claim: String, given: Vec<String> },
+    Proved {
+        claim: String,
+        given: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for Verdict {
@@ -385,7 +405,9 @@ impl std::fmt::Display for Verdict {
             Verdict::Leak => write!(f, "leak"),
             Verdict::Barrier => write!(f, "barrier"),
             Verdict::Proved { claim, given } if given.is_empty() => write!(f, "proved {claim}"),
-            Verdict::Proved { claim, given } => write!(f, "proved {claim} given {}", given.join(", ")),
+            Verdict::Proved { claim, given } => {
+                write!(f, "proved {claim} given {}", given.join(", "))
+            }
         }
     }
 }
@@ -413,7 +435,11 @@ impl Expectation {
     /// Choose one exact verdict before running the case. The plain verdict
     /// is also the one Rattle embeds in the MIR model's trace.
     pub fn expected(&self, local: bool) -> &Verdict {
-        if local { self.local_verdict.as_ref().unwrap_or(&self.verdict) } else { &self.verdict }
+        if local {
+            self.local_verdict.as_ref().unwrap_or(&self.verdict)
+        } else {
+            &self.verdict
+        }
     }
 }
 
@@ -471,11 +497,17 @@ impl Ordering {
     }
 
     pub fn acquires(self) -> bool {
-        matches!(self, Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst)
+        matches!(
+            self,
+            Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst
+        )
     }
 
     pub fn releases(self) -> bool {
-        matches!(self, Ordering::Release | Ordering::AcqRel | Ordering::SeqCst)
+        matches!(
+            self,
+            Ordering::Release | Ordering::AcqRel | Ordering::SeqCst
+        )
     }
 }
 
@@ -541,11 +573,35 @@ impl FetchOp {
 /// `Choose` is an interleaving point.
 #[derive(Debug, Clone)]
 pub enum Op {
-    Load { place: Place, order: Ordering, until: Option<(String, Tokens)> },
-    Store { place: Place, order: Ordering, value: Tokens },
-    Swap { place: Place, order: Ordering, value: Tokens },
-    Fetch { place: Place, order: Ordering, kind: FetchOp, value: Tokens },
-    Cas { place: Place, success: Ordering, failure: Ordering, weak: bool, old: Tokens, new: Tokens },
+    Load {
+        place: Place,
+        order: Ordering,
+        until: Option<(String, Tokens)>,
+    },
+    Store {
+        place: Place,
+        order: Ordering,
+        value: Tokens,
+    },
+    Swap {
+        place: Place,
+        order: Ordering,
+        value: Tokens,
+    },
+    Fetch {
+        place: Place,
+        order: Ordering,
+        kind: FetchOp,
+        value: Tokens,
+    },
+    Cas {
+        place: Place,
+        success: Ordering,
+        failure: Ordering,
+        weak: bool,
+        old: Tokens,
+        new: Tokens,
+    },
     Fence,
     Choose(Tokens),
 }
@@ -567,10 +623,16 @@ impl Op {
     }
 
     pub fn tokens(&self) -> Vec<&Tokens> {
-        let mut v: Vec<&Tokens> = self.place().and_then(|p| p.index.as_ref()).into_iter().collect();
+        let mut v: Vec<&Tokens> = self
+            .place()
+            .and_then(|p| p.index.as_ref())
+            .into_iter()
+            .collect();
         match self {
             Op::Load { until, .. } => v.extend(until.iter().map(|(_, cond)| cond)),
-            Op::Store { value, .. } | Op::Swap { value, .. } | Op::Fetch { value, .. } => v.push(value),
+            Op::Store { value, .. } | Op::Swap { value, .. } | Op::Fetch { value, .. } => {
+                v.push(value)
+            }
             Op::Cas { old, new, .. } => v.extend([old, new]),
             Op::Fence => {}
             Op::Choose(range) => v.push(range),
@@ -580,11 +642,17 @@ impl Op {
 
     pub fn tokens_mut(&mut self) -> Vec<&mut Tokens> {
         match self {
-            Op::Load { place, until, .. } => place.index.iter_mut().chain(until.iter_mut().map(|(_, cond)| cond)).collect(),
-            Op::Store { place, value, .. } | Op::Swap { place, value, .. } | Op::Fetch { place, value, .. } => {
-                place.index.iter_mut().chain([value]).collect()
-            }
-            Op::Cas { place, old, new, .. } => place.index.iter_mut().chain([old, new]).collect(),
+            Op::Load { place, until, .. } => place
+                .index
+                .iter_mut()
+                .chain(until.iter_mut().map(|(_, cond)| cond))
+                .collect(),
+            Op::Store { place, value, .. }
+            | Op::Swap { place, value, .. }
+            | Op::Fetch { place, value, .. } => place.index.iter_mut().chain([value]).collect(),
+            Op::Cas {
+                place, old, new, ..
+            } => place.index.iter_mut().chain([old, new]).collect(),
             Op::Fence => Vec::new(),
             Op::Choose(range) => vec![range],
         }
@@ -593,10 +661,15 @@ impl Op {
     /// The orderings the operation is written with, for the robustness test.
     pub fn orderings(&self) -> Vec<Ordering> {
         match self {
-            Op::Load { order, .. } | Op::Store { order, .. } | Op::Swap { order, .. } | Op::Fetch { order, .. } => {
+            Op::Load { order, .. }
+            | Op::Store { order, .. }
+            | Op::Swap { order, .. }
+            | Op::Fetch { order, .. } => {
                 vec![*order]
             }
-            Op::Cas { success, failure, .. } => vec![*success, *failure],
+            Op::Cas {
+                success, failure, ..
+            } => vec![*success, *failure],
             Op::Fence | Op::Choose(_) => Vec::new(),
         }
     }
@@ -638,24 +711,68 @@ pub struct Stmt {
 
 #[derive(Debug, Clone)]
 pub enum StmtKind {
-    Let { name: String, ty: Option<Tokens>, mutable: bool, aux: bool, rhs: Rhs },
-    Assign { name: String, op: Op },
+    Let {
+        name: String,
+        ty: Option<Tokens>,
+        mutable: bool,
+        aux: bool,
+        rhs: Rhs,
+    },
+    Assign {
+        name: String,
+        op: Op,
+    },
     OpStmt(Op),
-    Lock { guard: String, lock: String, index: Option<Tokens>, until: Option<Tokens>, body: Vec<Stmt> },
+    Lock {
+        guard: String,
+        lock: String,
+        index: Option<Tokens>,
+        until: Option<Tokens>,
+        body: Vec<Stmt>,
+    },
     /// `apart` says that it starts a step, instead of joining the one before it.
-    Send { target: Tokens, message: Tokens, apart: bool },
-    Receive { id: usize, arms: Vec<ReceiveArm>, defers: Vec<Tokens>, timeout: Option<Timeout> },
+    Send {
+        target: Tokens,
+        message: Tokens,
+        apart: bool,
+    },
+    Receive {
+        id: usize,
+        arms: Vec<ReceiveArm>,
+        defers: Vec<Tokens>,
+        timeout: Option<Timeout>,
+    },
     Goto(String),
     Aux(Tokens),
     Label(String),
     /// A step boundary that the compiler places, so that claims are judged there.
     Pause,
-    Start { proc: String, member: Option<Tokens> },
-    If { cond: Tokens, then: Vec<Stmt>, otherwise: Option<Vec<Stmt>> },
-    While { cond: Tokens, body: Vec<Stmt> },
-    Loop { body: Vec<Stmt> },
-    For { var: String, iter: Tokens, body: Vec<Stmt> },
-    Match { id: usize, scrutinee: Tokens, arms: Vec<(Tokens, Vec<Stmt>)> },
+    Start {
+        proc: String,
+        member: Option<Tokens>,
+    },
+    If {
+        cond: Tokens,
+        then: Vec<Stmt>,
+        otherwise: Option<Vec<Stmt>>,
+    },
+    While {
+        cond: Tokens,
+        body: Vec<Stmt>,
+    },
+    Loop {
+        body: Vec<Stmt>,
+    },
+    For {
+        var: String,
+        iter: Tokens,
+        body: Vec<Stmt>,
+    },
+    Match {
+        id: usize,
+        scrutinee: Tokens,
+        arms: Vec<(Tokens, Vec<Stmt>)>,
+    },
     Block(Vec<Stmt>),
     Break,
     Continue,
@@ -668,7 +785,10 @@ impl Stmt {
     /// loop around it. Otherwise the whole receive runs as one structured statement in its step.
     pub fn receive_needs_arm_lowering(&self) -> bool {
         matches!(self.kind, StmtKind::Receive { .. })
-            && self.children().iter().any(|b| b.iter().any(|s| s.contains_interleaving_point() || s.escapes(0)))
+            && self.children().iter().any(|b| {
+                b.iter()
+                    .any(|s| s.contains_interleaving_point() || s.escapes(0))
+            })
     }
 
     pub fn children(&self) -> Vec<&Vec<Stmt>> {
@@ -678,7 +798,9 @@ impl Stmt {
             | StmtKind::Loop { body }
             | StmtKind::For { body, .. }
             | StmtKind::Block(body) => vec![body],
-            StmtKind::If { then, otherwise, .. } => {
+            StmtKind::If {
+                then, otherwise, ..
+            } => {
                 let mut v = vec![then];
                 if let Some(o) = otherwise {
                     v.push(o);
@@ -704,7 +826,9 @@ impl Stmt {
             | StmtKind::Loop { body }
             | StmtKind::For { body, .. }
             | StmtKind::Block(body) => vec![body],
-            StmtKind::If { then, otherwise, .. } => {
+            StmtKind::If {
+                then, otherwise, ..
+            } => {
                 let mut v = vec![then];
                 if let Some(o) = otherwise {
                     v.push(o);
@@ -726,12 +850,30 @@ impl Stmt {
     /// The Rust code of this statement itself, without its children's.
     pub fn tokens(&self) -> Vec<&Tokens> {
         match &self.kind {
-            StmtKind::Let { rhs: Rhs::Expr(e), .. } | StmtKind::Aux(e) | StmtKind::Rust(e) => vec![e],
-            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => op.tokens(),
+            StmtKind::Let {
+                rhs: Rhs::Expr(e), ..
+            }
+            | StmtKind::Aux(e)
+            | StmtKind::Rust(e) => vec![e],
+            StmtKind::Let {
+                rhs: Rhs::Op(op), ..
+            }
+            | StmtKind::Assign { op, .. }
+            | StmtKind::OpStmt(op) => op.tokens(),
             StmtKind::Lock { index, until, .. } => index.iter().chain(until).collect(),
-            StmtKind::Send { target, message, .. } => vec![target, message],
-            StmtKind::Receive { arms, defers, timeout, .. } => {
-                let mut v: Vec<&Tokens> = arms.iter().flat_map(|a| std::iter::once(&a.pattern).chain(&a.guard)).collect();
+            StmtKind::Send {
+                target, message, ..
+            } => vec![target, message],
+            StmtKind::Receive {
+                arms,
+                defers,
+                timeout,
+                ..
+            } => {
+                let mut v: Vec<&Tokens> = arms
+                    .iter()
+                    .flat_map(|a| std::iter::once(&a.pattern).chain(&a.guard))
+                    .collect();
                 v.extend(defers);
                 v.extend(timeout.iter().filter_map(|t| t.duration.as_ref()));
                 v
@@ -739,19 +881,41 @@ impl Stmt {
             StmtKind::Start { member, .. } => member.iter().collect(),
             StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => vec![cond],
             StmtKind::For { iter, .. } => vec![iter],
-            StmtKind::Match { scrutinee, arms, .. } => std::iter::once(scrutinee).chain(arms.iter().map(|(p, _)| p)).collect(),
+            StmtKind::Match {
+                scrutinee, arms, ..
+            } => std::iter::once(scrutinee)
+                .chain(arms.iter().map(|(p, _)| p))
+                .collect(),
             _ => Vec::new(),
         }
     }
 
     pub fn tokens_mut(&mut self) -> Vec<&mut Tokens> {
         match &mut self.kind {
-            StmtKind::Let { rhs: Rhs::Expr(e), .. } | StmtKind::Aux(e) | StmtKind::Rust(e) => vec![e],
-            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => op.tokens_mut(),
+            StmtKind::Let {
+                rhs: Rhs::Expr(e), ..
+            }
+            | StmtKind::Aux(e)
+            | StmtKind::Rust(e) => vec![e],
+            StmtKind::Let {
+                rhs: Rhs::Op(op), ..
+            }
+            | StmtKind::Assign { op, .. }
+            | StmtKind::OpStmt(op) => op.tokens_mut(),
             StmtKind::Lock { index, until, .. } => index.iter_mut().chain(until).collect(),
-            StmtKind::Send { target, message, .. } => vec![target, message],
-            StmtKind::Receive { arms, defers, timeout, .. } => {
-                let mut v: Vec<&mut Tokens> = arms.iter_mut().flat_map(|a| std::iter::once(&mut a.pattern).chain(&mut a.guard)).collect();
+            StmtKind::Send {
+                target, message, ..
+            } => vec![target, message],
+            StmtKind::Receive {
+                arms,
+                defers,
+                timeout,
+                ..
+            } => {
+                let mut v: Vec<&mut Tokens> = arms
+                    .iter_mut()
+                    .flat_map(|a| std::iter::once(&mut a.pattern).chain(&mut a.guard))
+                    .collect();
                 v.extend(defers);
                 v.extend(timeout.iter_mut().filter_map(|t| t.duration.as_mut()));
                 v
@@ -759,14 +923,22 @@ impl Stmt {
             StmtKind::Start { member, .. } => member.iter_mut().collect(),
             StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => vec![cond],
             StmtKind::For { iter, .. } => vec![iter],
-            StmtKind::Match { scrutinee, arms, .. } => std::iter::once(scrutinee).chain(arms.iter_mut().map(|(p, _)| p)).collect(),
+            StmtKind::Match {
+                scrutinee, arms, ..
+            } => std::iter::once(scrutinee)
+                .chain(arms.iter_mut().map(|(p, _)| p))
+                .collect(),
             _ => Vec::new(),
         }
     }
 
     pub fn op_mut(&mut self) -> Option<&mut Op> {
         match &mut self.kind {
-            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => Some(op),
+            StmtKind::Let {
+                rhs: Rhs::Op(op), ..
+            }
+            | StmtKind::Assign { op, .. }
+            | StmtKind::OpStmt(op) => Some(op),
             _ => None,
         }
     }
@@ -781,24 +953,38 @@ impl Stmt {
 
     pub fn op(&self) -> Option<&Op> {
         match &self.kind {
-            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => Some(op),
+            StmtKind::Let {
+                rhs: Rhs::Op(op), ..
+            }
+            | StmtKind::Assign { op, .. }
+            | StmtKind::OpStmt(op) => Some(op),
             _ => None,
         }
     }
 
     pub fn is_loop(&self) -> bool {
-        matches!(self.kind, StmtKind::While { .. } | StmtKind::Loop { .. } | StmtKind::For { .. })
+        matches!(
+            self.kind,
+            StmtKind::While { .. } | StmtKind::Loop { .. } | StmtKind::For { .. }
+        )
     }
 
     pub fn is_interleaving_point(&self) -> bool {
         match &self.kind {
-            StmtKind::Lock { .. } | StmtKind::Label(_) | StmtKind::Pause | StmtKind::Receive { .. } => true,
+            StmtKind::Lock { .. }
+            | StmtKind::Label(_)
+            | StmtKind::Pause
+            | StmtKind::Receive { .. } => true,
             _ => self.op().is_some_and(Op::is_interleaving_point),
         }
     }
 
     pub fn contains_interleaving_point(&self) -> bool {
-        self.is_interleaving_point() || self.children().iter().any(|b| b.iter().any(|s| s.contains_interleaving_point()))
+        self.is_interleaving_point()
+            || self
+                .children()
+                .iter()
+                .any(|b| b.iter().any(|s| s.contains_interleaving_point()))
     }
 
     pub fn escapes(&self, loop_depth: usize) -> bool {
@@ -806,11 +992,20 @@ impl Stmt {
             StmtKind::Break | StmtKind::Continue => loop_depth == 0,
             StmtKind::Return => true,
             _ => {
-                if self.leaves().is_some_and(|(how, _)| how == Leaves::Process || loop_depth == 0) {
+                if self
+                    .leaves()
+                    .is_some_and(|(how, _)| how == Leaves::Process || loop_depth == 0)
+                {
                     return true;
                 }
-                let depth = if self.is_loop() { loop_depth + 1 } else { loop_depth };
-                self.children().iter().any(|b| b.iter().any(|s| s.escapes(depth)))
+                let depth = if self.is_loop() {
+                    loop_depth + 1
+                } else {
+                    loop_depth
+                };
+                self.children()
+                    .iter()
+                    .any(|b| b.iter().any(|s| s.escapes(depth)))
             }
         }
     }

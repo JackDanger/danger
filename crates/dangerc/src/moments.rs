@@ -17,7 +17,9 @@ use crate::ast::{Program, Rhs, Stmt, StmtKind, Temporal};
 use crate::lexer::{Kind, Token};
 
 /// Functions that code after a `send` may call without any risk of a panic.
-const TOTAL: &[&str] = &["Some", "Ok", "Err", "is_some", "is_none", "is_empty", "contains", "len"];
+const TOTAL: &[&str] = &[
+    "Some", "Ok", "Err", "is_some", "is_none", "is_empty", "contains", "len",
+];
 
 /// What code may do before the next step.
 #[derive(Clone, Copy, Default)]
@@ -30,7 +32,10 @@ struct Doing {
 
 impl Doing {
     fn or(self, other: Doing) -> Doing {
-        Doing { stops: self.stops || other.stops, shows: self.shows || other.shows }
+        Doing {
+            stops: self.stops || other.stops,
+            shows: self.shows || other.shows,
+        }
     }
 }
 
@@ -62,21 +67,52 @@ struct Placer {
 pub fn place(program: &mut Program) {
     program.placed = true;
     let mut names = BTreeSet::new();
-    let mut read = |tokens: &[Token]| names.extend(tokens.windows(2).filter(|w| w[0].is(".")).map(|w| w[1].text.clone()));
-    let claims = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas);
+    let mut read = |tokens: &[Token]| {
+        names.extend(
+            tokens
+                .windows(2)
+                .filter(|w| w[0].is("."))
+                .map(|w| w[1].text.clone()),
+        )
+    };
+    let claims = program
+        .invariants
+        .iter()
+        .chain(&program.transitions)
+        .chain(&program.lemmas);
     claims.for_each(|c| read(&c.expr));
-    program.models.iter().flat_map(|m| &m.constraints).for_each(|c| read(c));
-    program.refinements.iter().flat_map(|r| &r.fields).for_each(|(_, e)| read(e));
-    program.rust_items.iter().filter(|i| i.keyword == "fn").for_each(|i| read(&i.body));
+    program
+        .models
+        .iter()
+        .flat_map(|m| &m.constraints)
+        .for_each(|c| read(c));
+    program
+        .refinements
+        .iter()
+        .flat_map(|r| &r.fields)
+        .for_each(|(_, e)| read(e));
+    program
+        .rust_items
+        .iter()
+        .filter(|i| i.keyword == "fn")
+        .for_each(|i| read(&i.body));
     for p in &program.properties {
         match &p.formula {
             Temporal::LeadsTo { p, q } => [p, q].into_iter().for_each(|t| read(t)),
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => read(p),
+            Temporal::AlwaysEventually { p }
+            | Temporal::Eventually { p }
+            | Temporal::EventuallyAlways { p } => read(p),
         }
     }
     for p in &program.procs {
         crate::ast::walk(&p.body, &mut |s| {
-            if let StmtKind::Aux(tokens) | StmtKind::Let { aux: true, rhs: Rhs::Expr(tokens), .. } = &s.kind {
+            if let StmtKind::Aux(tokens)
+            | StmtKind::Let {
+                aux: true,
+                rhs: Rhs::Expr(tokens),
+                ..
+            } = &s.kind
+            {
                 read(tokens);
             }
         });
@@ -93,11 +129,23 @@ pub fn place(program: &mut Program) {
             }
         });
     }
-    let messages = crate::messages::claims(program).into_iter().any(|c| !crate::messages::asked(c).is_empty());
-    let placer = Placer { messages, started: names.contains("started"), names };
+    let messages = crate::messages::claims(program)
+        .into_iter()
+        .any(|c| !crate::messages::asked(c).is_empty());
+    let placer = Placer {
+        messages,
+        started: names.contains("started"),
+        names,
+    };
     for p in &mut program.procs {
         placer.block(&mut p.body, Rest::default());
-        if matches!(p.body.first(), Some(Stmt { kind: StmtKind::Pause, .. })) {
+        if matches!(
+            p.body.first(),
+            Some(Stmt {
+                kind: StmtKind::Pause,
+                ..
+            })
+        ) {
             p.body.remove(0);
         }
     }
@@ -106,7 +154,9 @@ pub fn place(program: &mut Program) {
 /// Whether `place` made some step.
 pub fn placed(program: &Program) -> bool {
     let mut found = false;
-    program.procs.iter().for_each(|p| crate::ast::walk(&p.body, &mut |s| found |= matches!(s.kind, StmtKind::Pause)));
+    program.procs.iter().for_each(|p| {
+        crate::ast::walk(&p.body, &mut |s| found |= matches!(s.kind, StmtKind::Pause))
+    });
     found
 }
 
@@ -119,10 +169,21 @@ impl Placer {
         let mut from: Vec<Doing> = Vec::with_capacity(body.len());
         let mut left = std::mem::take(body).into_iter().rev().peekable();
         while let Some(mut s) = left.next() {
-            let joined = placed.iter().rev().take_while(|s| self.joins_a_send(s)).count();
+            let joined = placed
+                .iter()
+                .rev()
+                .take_while(|s| self.joins_a_send(s))
+                .count();
             let (joins, later) = match (placed.len() - joined).checked_sub(1) {
                 Some(next) => (joined > 0, from[next].stops),
-                None => (joined > 0 || rest.joins, if rest.joins { rest.later } else { rest.does.stops }),
+                None => (
+                    joined > 0 || rest.joins,
+                    if rest.joins {
+                        rest.later
+                    } else {
+                        rest.does.stops
+                    },
+                ),
             };
             let releases = match s.kind {
                 StmtKind::Lock { .. } => Some(does),
@@ -131,11 +192,29 @@ impl Placer {
                 _ => None,
             };
             if releases.is_some_and(|next| next.shows || next.stops) {
-                let source = s.source.split(" {").next().unwrap_or_default().trim().trim_end_matches(';');
-                placed.push(Stmt { line: s.line, source: format!("after `{source}`"), kind: StmtKind::Pause });
+                let source = s
+                    .source
+                    .split(" {")
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_end_matches(';');
+                placed.push(Stmt {
+                    line: s.line,
+                    source: format!("after `{source}`"),
+                    kind: StmtKind::Pause,
+                });
                 from.push(Doing::default());
                 does = Doing::default();
-                self.statement(&mut s, Rest { does, joins: false, later: false, ..rest });
+                self.statement(
+                    &mut s,
+                    Rest {
+                        does,
+                        joins: false,
+                        later: false,
+                        ..rest
+                    },
+                );
                 placed.push(s);
                 from.push(does);
                 continue;
@@ -146,10 +225,25 @@ impl Placer {
                 _ => None,
             };
             let begins = every.is_some_and(|every| every || does.shows);
-            let (before, mut late) = self.statement(&mut s, Rest { does, joins, later, ..rest });
+            let (before, mut late) = self.statement(
+                &mut s,
+                Rest {
+                    does,
+                    joins,
+                    later,
+                    ..rest
+                },
+            );
             if begins && later && every == Some(true) {
-                let source = format!("after `{}`", s.source.trim().trim_end_matches(';').trim_end());
-                late = Some(Stmt { line: s.line, source, kind: StmtKind::Pause });
+                let source = format!(
+                    "after `{}`",
+                    s.source.trim().trim_end_matches(';').trim_end()
+                );
+                late = Some(Stmt {
+                    line: s.line,
+                    source,
+                    kind: StmtKind::Pause,
+                });
             }
             if let Some(pause) = late {
                 if joined == placed.len() && rest.joins {
@@ -161,7 +255,11 @@ impl Placer {
             }
             does = before;
             if begins {
-                let pause = Stmt { line: s.line, source: s.source.clone(), kind: StmtKind::Pause };
+                let pause = Stmt {
+                    line: s.line,
+                    source: s.source.clone(),
+                    kind: StmtKind::Pause,
+                };
                 if let StmtKind::Send { apart, .. } = &mut s.kind {
                     *apart = true;
                 }
@@ -192,13 +290,33 @@ impl Placer {
     /// Places the steps inside one statement, and returns what `block` does.
     fn statement(&self, s: &mut Stmt, rest: Rest) -> (Doing, Option<Stmt>) {
         let own = self.own(s);
-        let inner = Rest { joins: false, later: rest.does.stops, held: true, ..rest };
+        let inner = Rest {
+            joins: false,
+            later: rest.does.stops,
+            held: true,
+            ..rest
+        };
         match &mut s.kind {
             StmtKind::While { body, .. } | StmtKind::Loop { body } | StmtKind::For { body, .. } => {
                 let past = own.or(rest.does);
-                let once = Rest { does: past, out: (rest.does, past), joins: false, later: past.stops, held: false };
+                let once = Rest {
+                    does: past,
+                    out: (rest.does, past),
+                    joins: false,
+                    later: past.stops,
+                    held: false,
+                };
                 let again = past.or(self.block(&mut body.clone(), once).0);
-                self.block(body, Rest { does: again, out: (rest.does, again), joins: false, later: again.stops, held: false });
+                self.block(
+                    body,
+                    Rest {
+                        does: again,
+                        out: (rest.does, again),
+                        joins: false,
+                        later: again.stops,
+                        held: false,
+                    },
+                );
                 (again, None)
             }
             StmtKind::Break => (rest.out.0, None),
@@ -208,16 +326,34 @@ impl Placer {
                 self.block(body, inner);
                 (Doing::default(), None)
             }
-            StmtKind::If { then, otherwise, .. } => {
+            StmtKind::If {
+                then, otherwise, ..
+            } => {
                 let (then, owed) = self.block(then, rest);
-                let (otherwise, more) = otherwise.as_mut().map_or((rest.does, None), |o| self.block(o, rest));
+                let (otherwise, more) = otherwise
+                    .as_mut()
+                    .map_or((rest.does, None), |o| self.block(o, rest));
                 (own.or(then).or(otherwise), owed.or(more))
             }
             _ => {
                 let boundary = s.is_interleaving_point();
-                let inside: Vec<_> = s.children_mut().into_iter().map(|b| self.block(b, rest)).collect();
-                let next = if inside.is_empty() { rest.does } else { inside.iter().fold(Doing::default(), |all, (does, _)| all.or(*does)) };
-                let does = if boundary { Doing::default() } else { own.or(next) };
+                let inside: Vec<_> = s
+                    .children_mut()
+                    .into_iter()
+                    .map(|b| self.block(b, rest))
+                    .collect();
+                let next = if inside.is_empty() {
+                    rest.does
+                } else {
+                    inside
+                        .iter()
+                        .fold(Doing::default(), |all, (does, _)| all.or(*does))
+                };
+                let does = if boundary {
+                    Doing::default()
+                } else {
+                    own.or(next)
+                };
                 (does, inside.into_iter().find_map(|(_, owed)| owed))
             }
         }
@@ -227,14 +363,31 @@ impl Placer {
     fn own(&self, s: &Stmt) -> Doing {
         let read = |t: &Token| self.names.contains(&t.text);
         match &s.kind {
-            StmtKind::Aux(tokens) => Doing { stops: true, shows: tokens.iter().any(read) },
-            StmtKind::Let { aux: true, name, .. } => Doing { stops: true, shows: self.names.contains(name) || s.tokens().into_iter().flatten().any(read) },
-            StmtKind::Goto(_) | StmtKind::Start { .. } => Doing { stops: true, shows: true },
+            StmtKind::Aux(tokens) => Doing {
+                stops: true,
+                shows: tokens.iter().any(read),
+            },
+            StmtKind::Let {
+                aux: true, name, ..
+            } => Doing {
+                stops: true,
+                shows: self.names.contains(name) || s.tokens().into_iter().flatten().any(read),
+            },
+            StmtKind::Goto(_) | StmtKind::Start { .. } => Doing {
+                stops: true,
+                shows: true,
+            },
             StmtKind::Rust(tokens) if is_log(tokens) => Doing::default(),
-            StmtKind::Rust(tokens) => Doing { stops: !self.is_calm(tokens), shows: !tokens.first().is_some_and(Token::is_ident) || tokens.iter().any(read) },
+            StmtKind::Rust(tokens) => Doing {
+                stops: !self.is_calm(tokens),
+                shows: !tokens.first().is_some_and(Token::is_ident) || tokens.iter().any(read),
+            },
             kind => {
                 let shows = matches!(kind, StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } | StmtKind::For { var: name, .. } if self.names.contains(name));
-                Doing { stops: !s.tokens().into_iter().all(|t| self.is_calm(t)), shows }
+                Doing {
+                    stops: !s.tokens().into_iter().all(|t| self.is_calm(t)),
+                    shows,
+                }
             }
         }
     }
@@ -244,8 +397,17 @@ impl Placer {
         match &s.kind {
             StmtKind::Aux(_) | StmtKind::Let { aux: true, .. } => true,
             StmtKind::Rust(tokens) if is_log(tokens) => true,
-            StmtKind::Let { .. } | StmtKind::Rust(_) | StmtKind::Assign { .. } | StmtKind::If { .. } | StmtKind::Block(_) => {
-                !s.is_interleaving_point() && s.tokens().into_iter().all(|t| self.is_calm(t)) && s.children().into_iter().flatten().all(|s| self.joins_a_send(s))
+            StmtKind::Let { .. }
+            | StmtKind::Rust(_)
+            | StmtKind::Assign { .. }
+            | StmtKind::If { .. }
+            | StmtKind::Block(_) => {
+                !s.is_interleaving_point()
+                    && s.tokens().into_iter().all(|t| self.is_calm(t))
+                    && s.children()
+                        .into_iter()
+                        .flatten()
+                        .all(|s| self.joins_a_send(s))
             }
             _ => false,
         }
@@ -256,14 +418,22 @@ impl Placer {
     /// Without a claim about messages a sum does not count: a release build wraps it and goes on, and
     /// where it overflows it breaks `overflow`, on which every other verdict then rests.
     fn is_calm(&self, tokens: &[Token]) -> bool {
-        const PLAIN: &[&str] = &["=", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!", ".", "..", "::", ",", "(", ")", "{", "}", ":", ";"];
+        const PLAIN: &[&str] = &[
+            "=", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!", ".", "..", "::", ",", "(", ")",
+            "{", "}", ":", ";",
+        ];
         const SUMS: &[&str] = &["+", "-", "*", "+=", "-=", "*="];
         tokens.iter().enumerate().all(|(k, t)| {
             let next = tokens.get(k + 1);
             match t.kind {
-                Kind::Punct if t.is("%") || t.is("/") => next.is_some_and(|n| n.text.parse::<u64>().is_ok_and(|n| n > 0)),
-                Kind::Punct => PLAIN.iter().any(|p| t.is(p)) || !self.messages && SUMS.iter().any(|p| t.is(p)),
-                _ => !next.is_some_and(|n| n.is("!") || (n.is("(") && !TOTAL.iter().any(|f| t.is(f)))),
+                Kind::Punct if t.is("%") || t.is("/") => {
+                    next.is_some_and(|n| n.text.parse::<u64>().is_ok_and(|n| n > 0))
+                }
+                Kind::Punct => {
+                    PLAIN.iter().any(|p| t.is(p)) || !self.messages && SUMS.iter().any(|p| t.is(p))
+                }
+                _ => !next
+                    .is_some_and(|n| n.is("!") || (n.is("(") && !TOTAL.iter().any(|f| t.is(f)))),
             }
         })
     }
@@ -271,7 +441,8 @@ impl Placer {
 
 /// Whether the parser made `s` to compute the target or the message of the `send` after it.
 fn is_part_of_a_send(s: &Stmt) -> bool {
-    matches!(&s.kind, StmtKind::Let { name, .. } if name.starts_with("__dg_op_")) && !s.is_interleaving_point()
+    matches!(&s.kind, StmtKind::Let { name, .. } if name.starts_with("__dg_op_"))
+        && !s.is_interleaving_point()
 }
 
 /// The model erases `log!`.

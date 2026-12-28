@@ -209,85 +209,83 @@ pub fn analyze(
         .filter(|e| matches!(e.kind, RtKind::Load | RtKind::Store | RtKind::Rmw))
         .collect();
     use RtKind::{Load, Rmw, Store};
-    let (name, tag, reads, forbidden): (&str, &str, Vec<usize>, Vec<u64>) = match mem_events.as_slice() {
-        [a, b, c, d] if program.procs.len() == 2 => {
-            if a.loc == b.loc || a.loc != d.loc || b.loc != c.loc {
-                return unsupported();
+    let (name, tag, reads, forbidden): (&str, &str, Vec<usize>, Vec<u64>) =
+        match mem_events.as_slice() {
+            [a, b, c, d] if program.procs.len() == 2 => {
+                if a.loc == b.loc || a.loc != d.loc || b.loc != c.loc {
+                    return unsupported();
+                }
+                match (a.kind, b.kind, c.kind, d.kind) {
+                    (Store | Rmw, Store | Rmw, Load, Load) => (
+                        "MP publication",
+                        "MP",
+                        vec![c.id, d.id],
+                        vec![b.val, events[d.loc].val],
+                    ),
+                    (Load, Load, Store | Rmw, Store | Rmw) => (
+                        "MP publication",
+                        "MP",
+                        vec![a.id, b.id],
+                        vec![d.val, events[b.loc].val],
+                    ),
+                    (Store | Rmw, Load, Store | Rmw, Load) => (
+                        "SB exclusion",
+                        "SB",
+                        vec![b.id, d.id],
+                        vec![events[b.loc].val, events[d.loc].val],
+                    ),
+                    (Load, Store | Rmw, Load, Store | Rmw) => {
+                        ("LB exclusion", "LB", vec![a.id, c.id], vec![d.val, b.val])
+                    }
+                    _ => return unsupported(),
+                }
             }
-            match (a.kind, b.kind, c.kind, d.kind) {
-                (Store | Rmw, Store | Rmw, Load, Load) => (
-                    "MP publication",
-                    "MP",
-                    vec![c.id, d.id],
-                    vec![b.val, events[d.loc].val],
-                ),
-                (Load, Load, Store | Rmw, Store | Rmw) => (
-                    "MP publication",
-                    "MP",
-                    vec![a.id, b.id],
-                    vec![d.val, events[b.loc].val],
-                ),
-                (Store | Rmw, Load, Store | Rmw, Load) => (
-                    "SB exclusion",
-                    "SB",
-                    vec![b.id, d.id],
-                    vec![events[b.loc].val, events[d.loc].val],
-                ),
-                (Load, Store | Rmw, Load, Store | Rmw) => (
-                    "LB exclusion",
-                    "LB",
-                    vec![a.id, c.id],
-                    vec![d.val, b.val],
-                ),
-                _ => return unsupported(),
+            [w1, r1, w2, r2, r3] if program.procs.len() == 3 => {
+                // WRC: W(x) || R(x),W(y) || R(y),R(x)
+                if !matches!(w1.kind, Store | Rmw)
+                    || r1.kind != Load
+                    || !matches!(w2.kind, Store | Rmw)
+                    || r2.kind != Load
+                    || r3.kind != Load
+                    || w1.loc == w2.loc
+                    || r1.loc != w1.loc
+                    || r2.loc != w2.loc
+                    || r3.loc != w1.loc
+                {
+                    return unsupported();
+                }
+                (
+                    "WRC causality",
+                    "WRC",
+                    vec![r1.id, r2.id, r3.id],
+                    vec![w1.val, w2.val, events[w1.loc].val],
+                )
             }
-        }
-        [w1, r1, w2, r2, r3] if program.procs.len() == 3 => {
-            // WRC: W(x) || R(x),W(y) || R(y),R(x)
-            if !matches!(w1.kind, Store | Rmw)
-                || r1.kind != Load
-                || !matches!(w2.kind, Store | Rmw)
-                || r2.kind != Load
-                || r3.kind != Load
-                || w1.loc == w2.loc
-                || r1.loc != w1.loc
-                || r2.loc != w2.loc
-                || r3.loc != w1.loc
-            {
-                return unsupported();
+            [w1, w2, r1, r2, r3, r4] if program.procs.len() == 4 => {
+                // IRIW: W(x) || W(y) || R(x),R(y) || R(y),R(x)
+                if !matches!(w1.kind, Store | Rmw)
+                    || !matches!(w2.kind, Store | Rmw)
+                    || r1.kind != Load
+                    || r2.kind != Load
+                    || r3.kind != Load
+                    || r4.kind != Load
+                    || w1.loc == w2.loc
+                    || r1.loc != w1.loc
+                    || r2.loc != w2.loc
+                    || r3.loc != w2.loc
+                    || r4.loc != w1.loc
+                {
+                    return unsupported();
+                }
+                (
+                    "IRIW multi-copy atomicity",
+                    "IRIW",
+                    vec![r1.id, r2.id, r3.id, r4.id],
+                    vec![w1.val, events[w2.loc].val, w2.val, events[w1.loc].val],
+                )
             }
-            (
-                "WRC causality",
-                "WRC",
-                vec![r1.id, r2.id, r3.id],
-                vec![w1.val, w2.val, events[w1.loc].val],
-            )
-        }
-        [w1, w2, r1, r2, r3, r4] if program.procs.len() == 4 => {
-            // IRIW: W(x) || W(y) || R(x),R(y) || R(y),R(x)
-            if !matches!(w1.kind, Store | Rmw)
-                || !matches!(w2.kind, Store | Rmw)
-                || r1.kind != Load
-                || r2.kind != Load
-                || r3.kind != Load
-                || r4.kind != Load
-                || w1.loc == w2.loc
-                || r1.loc != w1.loc
-                || r2.loc != w2.loc
-                || r3.loc != w2.loc
-                || r4.loc != w1.loc
-            {
-                return unsupported();
-            }
-            (
-                "IRIW multi-copy atomicity",
-                "IRIW",
-                vec![r1.id, r2.id, r3.id, r4.id],
-                vec![w1.val, events[w2.loc].val, w2.val, events[w1.loc].val],
-            )
-        }
-        _ => return unsupported(),
-    };
+            _ => return unsupported(),
+        };
     let predicate = |g: &danger_rt::exec_graph::ExecutionGraph| {
         reads
             .iter()
@@ -336,7 +334,10 @@ pub fn analyze(
             format!(
                 "exec-graph {tag} violation under {}: {name} fails with reads {:?}",
                 model.name(),
-                reads.iter().map(|&id| graph.read_val(id)).collect::<Vec<_>>()
+                reads
+                    .iter()
+                    .map(|&id| graph.read_val(id))
+                    .collect::<Vec<_>>()
             ),
         ),
     };
@@ -370,7 +371,11 @@ proc sleeper {
         for model in [MemoryModel::Rc11, MemoryModel::X86Tso, MemoryModel::Arm64] {
             let (findings, _) = analyze("sleep_sb", &prog, model, false);
             assert_eq!(findings.len(), 1);
-            assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{model:?}: {findings:?}");
+            assert_eq!(
+                findings[0].severity,
+                crate::formal::Severity::Pass,
+                "{model:?}: {findings:?}"
+            );
         }
 
         let without_fence = with_fence.replace("fence;\n", "");
@@ -378,7 +383,11 @@ proc sleeper {
         for model in [MemoryModel::Rc11, MemoryModel::X86Tso, MemoryModel::Arm64] {
             let (findings, _) = analyze("sleep_sb_bad", &prog_bad, model, false);
             assert_eq!(findings.len(), 1);
-            assert_eq!(findings[0].severity, crate::formal::Severity::Error, "{model:?}: {findings:?}");
+            assert_eq!(
+                findings[0].severity,
+                crate::formal::Severity::Error,
+                "{model:?}: {findings:?}"
+            );
         }
     }
 
@@ -398,7 +407,11 @@ proc p2 {
 "#;
         let prog_lb = parser::parse(lexer::lex(lb_strong).unwrap()).unwrap();
         let (findings, _) = analyze("lb_strong", &prog_lb, MemoryModel::Arm64, false);
-        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
+        assert_eq!(
+            findings[0].severity,
+            crate::formal::Severity::Pass,
+            "{findings:?}"
+        );
 
         let rmw_sb = r#"
 shared latch: u8 = 0;
@@ -414,7 +427,11 @@ proc owner {
 "#;
         let prog_rmw = parser::parse(lexer::lex(rmw_sb).unwrap()).unwrap();
         let (findings, _) = analyze("rmw_sb", &prog_rmw, MemoryModel::Rc11, false);
-        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
+        assert_eq!(
+            findings[0].severity,
+            crate::formal::Severity::Pass,
+            "{findings:?}"
+        );
         assert!(findings[0].message.contains("SB exclusion"), "{findings:?}");
     }
 
@@ -437,8 +454,15 @@ proc r2 {
         let prog = parser::parse(lexer::lex(iriw).unwrap()).unwrap();
         for model in [MemoryModel::Rc11, MemoryModel::X86Tso, MemoryModel::Arm64] {
             let (findings, _) = analyze("iriw", &prog, model, false);
-            assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{model:?}: {findings:?}");
-            assert!(findings[0].message.contains("IRIW multi-copy atomicity"), "{findings:?}");
+            assert_eq!(
+                findings[0].severity,
+                crate::formal::Severity::Pass,
+                "{model:?}: {findings:?}"
+            );
+            assert!(
+                findings[0].message.contains("IRIW multi-copy atomicity"),
+                "{findings:?}"
+            );
         }
     }
 
@@ -459,8 +483,15 @@ proc p3 {
 "#;
         let prog_wrc = parser::parse(lexer::lex(wrc).unwrap()).unwrap();
         let (findings, _) = analyze("wrc", &prog_wrc, MemoryModel::Arm64, false);
-        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
-        assert!(findings[0].message.contains("WRC causality"), "{findings:?}");
+        assert_eq!(
+            findings[0].severity,
+            crate::formal::Severity::Pass,
+            "{findings:?}"
+        );
+        assert!(
+            findings[0].message.contains("WRC causality"),
+            "{findings:?}"
+        );
 
         let rmw_mp = r#"
 shared data: u8 = 0;
@@ -476,7 +507,14 @@ proc consumer {
 "#;
         let prog_mp = parser::parse(lexer::lex(rmw_mp).unwrap()).unwrap();
         let (findings, _) = analyze("rmw_mp", &prog_mp, MemoryModel::Rc11, false);
-        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
-        assert!(findings[0].message.contains("MP publication"), "{findings:?}");
+        assert_eq!(
+            findings[0].severity,
+            crate::formal::Severity::Pass,
+            "{findings:?}"
+        );
+        assert!(
+            findings[0].message.contains("MP publication"),
+            "{findings:?}"
+        );
     }
 }

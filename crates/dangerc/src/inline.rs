@@ -69,7 +69,12 @@ fn function(tokens: &[Token], at: usize) -> Option<(Function, usize)> {
     let mut refuse = |why: &str| {
         refusal.get_or_insert(why.to_string());
     };
-    if let Some(t) = before.iter().find(|t| matches!(t.text.as_str(), "model" | "native" | "async" | "unsafe" | "extern")) {
+    if let Some(t) = before.iter().find(|t| {
+        matches!(
+            t.text.as_str(),
+            "model" | "native" | "async" | "unsafe" | "extern"
+        )
+    }) {
         refuse(&format!("it is `{}`", t.text));
     }
     let mut open = at + 2;
@@ -91,14 +96,23 @@ fn function(tokens: &[Token], at: usize) -> Option<(Function, usize)> {
     if signature.iter().any(|t| t.is("where")) {
         refuse("it has a `where` clause");
     }
-    let returns = signature.first().is_some_and(|t| t.is("->")).then(|| signature[1..].to_vec());
+    let returns = signature
+        .first()
+        .is_some_and(|t| t.is("->"))
+        .then(|| signature[1..].to_vec());
     let returns = returns.filter(|t| t.iter().map(|t| t.text.as_str()).collect::<String>() != "()");
-    let borrows = |ty: &[Token]| ty.iter().any(|t| matches!(t.text.as_str(), "&" | "&&" | "impl" | "dyn" | "Self" | "!"));
+    let borrows = |ty: &[Token]| {
+        ty.iter()
+            .any(|t| matches!(t.text.as_str(), "&" | "&&" | "impl" | "dyn" | "Self" | "!"))
+    };
     if returns.as_ref().is_some_and(|t| borrows(t)) {
         refuse("it returns a reference or an unnamed type, which the model state cannot hold");
     }
     let mut params = Vec::new();
-    for param in split_top(&tokens[open + 1..close - 1], ",").into_iter().filter(|p| !p.is_empty()) {
+    for param in split_top(&tokens[open + 1..close - 1], ",")
+        .into_iter()
+        .filter(|p| !p.is_empty())
+    {
         let mutable = param[0].is("mut");
         let rest = &param[usize::from(mutable)..];
         if rest.len() < 3 || !rest[0].is_ident() || !rest[1].is(":") {
@@ -108,14 +122,26 @@ fn function(tokens: &[Token], at: usize) -> Option<(Function, usize)> {
         if borrows(&rest[2..]) {
             refuse(&format!("its parameter `{}` is a reference or an unnamed type, which the model state cannot hold", rest[0].text));
         }
-        params.push(Param { name: rest[0].text.clone(), mutable, ty: rest[2..].to_vec() });
+        params.push(Param {
+            name: rest[0].text.clone(),
+            mutable,
+            ty: rest[2..].to_vec(),
+        });
     }
     let end = group_end(tokens, body);
     let body = tokens[body + 1..end - 1].to_vec();
     if body.windows(2).any(|w| w[0].is("fn") && w[1].is_ident()) {
         refuse("it declares a function inside it");
     }
-    Some((Function { params, returns, body, refusal }, end))
+    Some((
+        Function {
+            params,
+            returns,
+            body,
+            refusal,
+        },
+        end,
+    ))
 }
 
 impl Functions {
@@ -136,18 +162,29 @@ impl Functions {
                     continue;
                 }
             }
-            let group = matches!(tokens[i].text.as_str(), "(" | "[" | "{") && tokens[i].kind == crate::lexer::Kind::Punct;
+            let group = matches!(tokens[i].text.as_str(), "(" | "[" | "{")
+                && tokens[i].kind == crate::lexer::Kind::Punct;
             i = if group { group_end(tokens, i) } else { i + 1 };
         }
         let called = |f: &Function| -> BTreeSet<String> {
-            (0..f.body.len()).filter_map(|i| calls(&f.body, i)).map(str::to_string).collect()
+            (0..f.body.len())
+                .filter_map(|i| calls(&f.body, i))
+                .map(str::to_string)
+                .collect()
         };
-        let edges: BTreeMap<String, BTreeSet<String>> = all.iter().map(|(n, f)| (n.clone(), called(f))).collect();
-        let mut effectful: BTreeSet<String> =
-            all.iter().filter(|(_, f)| (0..f.body.len()).any(|i| acts(&f.body, i))).map(|(n, _)| n.clone()).collect();
+        let edges: BTreeMap<String, BTreeSet<String>> =
+            all.iter().map(|(n, f)| (n.clone(), called(f))).collect();
+        let mut effectful: BTreeSet<String> = all
+            .iter()
+            .filter(|(_, f)| (0..f.body.len()).any(|i| acts(&f.body, i)))
+            .map(|(n, _)| n.clone())
+            .collect();
         loop {
-            let more: Vec<String> =
-                edges.iter().filter(|(n, to)| !effectful.contains(*n) && !to.is_disjoint(&effectful)).map(|(n, _)| n.clone()).collect();
+            let more: Vec<String> = edges
+                .iter()
+                .filter(|(n, to)| !effectful.contains(*n) && !to.is_disjoint(&effectful))
+                .map(|(n, _)| n.clone())
+                .collect();
             if more.is_empty() {
                 break;
             }
@@ -174,7 +211,8 @@ impl Functions {
     }
 
     pub fn call_at(&self, tokens: &[Token], i: usize) -> bool {
-        !self.effectful.is_empty() && calls(tokens, i).is_some_and(|name| self.effectful.contains_key(name))
+        !self.effectful.is_empty()
+            && calls(tokens, i).is_some_and(|name| self.effectful.contains_key(name))
     }
 }
 
@@ -185,7 +223,10 @@ impl Function {
         for (i, t) in self.body.iter().enumerate() {
             let rest = &self.body[i + 1..];
             let pattern = if t.is("let") {
-                let end = rest.iter().position(|t| matches!(t.text.as_str(), "=" | ":" | ";")).unwrap_or(rest.len());
+                let end = rest
+                    .iter()
+                    .position(|t| matches!(t.text.as_str(), "=" | ":" | ";"))
+                    .unwrap_or(rest.len());
                 &rest[..end]
             } else if t.is("for") {
                 &rest[..rest.iter().position(|t| t.is("in")).unwrap_or(0)]
@@ -225,7 +266,9 @@ fn statement_end(tokens: &[Token], at: usize) -> (usize, bool) {
         if tokens[i].is(";") {
             return (i + 1, false);
         }
-        i = if matches!(tokens[i].text.as_str(), "(" | "[" | "{") && tokens[i].kind == crate::lexer::Kind::Punct {
+        i = if matches!(tokens[i].text.as_str(), "(" | "[" | "{")
+            && tokens[i].kind == crate::lexer::Kind::Punct
+        {
             group_end(tokens, i)
         } else {
             i + 1
@@ -245,14 +288,27 @@ pub fn mark_tail(tokens: &[Token], value: bool) -> Result<Tokens, String> {
         (at, block) = statement_end(tokens, at);
     }
     let Some(first) = tokens.get(last) else {
-        return if value { Err("a branch of it ends without a value".into()) } else { Ok(Vec::new()) };
+        return if value {
+            Err("a branch of it ends without a value".into())
+        } else {
+            Ok(Vec::new())
+        };
     };
     let line = first.line;
     let mut out = tokens[..last].to_vec();
     let tail = &tokens[last..];
     if !block {
         if tail.last().is_some_and(|t| t.is(";")) {
-            let diverges = matches!(first.text.as_str(), "return" | "break" | "continue" | "panic" | "unreachable" | "todo" | "unimplemented");
+            let diverges = matches!(
+                first.text.as_str(),
+                "return"
+                    | "break"
+                    | "continue"
+                    | "panic"
+                    | "unreachable"
+                    | "todo"
+                    | "unimplemented"
+            );
             if value && !diverges {
                 return Err("a branch of it ends without a value".into());
             }
@@ -275,7 +331,11 @@ pub fn mark_tail(tokens: &[Token], value: bool) -> Result<Tokens, String> {
     };
     let body_open = |mut i: usize| {
         while !tail[i].is("{") {
-            i = if matches!(tail[i].text.as_str(), "(" | "[") { group_end(tail, i) } else { i + 1 };
+            i = if matches!(tail[i].text.as_str(), "(" | "[") {
+                group_end(tail, i)
+            } else {
+                i + 1
+            };
         }
         i
     };
@@ -306,7 +366,11 @@ pub fn mark_tail(tokens: &[Token], value: bool) -> Result<Tokens, String> {
             while i < arms.len() {
                 let start = i;
                 while i < arms.len() && !arms[i].is("=>") {
-                    i = if matches!(arms[i].text.as_str(), "(" | "[" | "{") { group_end(arms, i) } else { i + 1 };
+                    i = if matches!(arms[i].text.as_str(), "(" | "[" | "{") {
+                        group_end(arms, i)
+                    } else {
+                        i + 1
+                    };
                 }
                 let body = (i + 1).min(arms.len());
                 out.extend_from_slice(&arms[start..body]);
@@ -317,7 +381,11 @@ pub fn mark_tail(tokens: &[Token], value: bool) -> Result<Tokens, String> {
                     out.extend(mark_tail(&arms[body + 1..end - 1], value)?);
                 } else {
                     while end < arms.len() && !arms[end].is(",") {
-                        end = if matches!(arms[end].text.as_str(), "(" | "[" | "{") { group_end(arms, end) } else { end + 1 };
+                        end = if matches!(arms[end].text.as_str(), "(" | "[" | "{") {
+                            group_end(arms, end)
+                        } else {
+                            end + 1
+                        };
                     }
                     out.extend(toks("{", line));
                     out.extend(mark_tail(&arms[body..end], value)?);
@@ -328,12 +396,20 @@ pub fn mark_tail(tokens: &[Token], value: bool) -> Result<Tokens, String> {
             out.extend(toks("}", line));
         }
         "loop" => {
-            if leaves(&tail[2..tail.len() - 1]).is_some_and(|(how, _)| how == Leaves::Loop) && value {
-                return Err("it ends in a `loop` with a `break`: `return` the value instead".into());
+            if leaves(&tail[2..tail.len() - 1]).is_some_and(|(how, _)| how == Leaves::Loop) && value
+            {
+                return Err(
+                    "it ends in a `loop` with a `break`: `return` the value instead".into(),
+                );
             }
             out.extend_from_slice(tail);
         }
-        _ if value => return Err(format!("it ends in `{}`, which has no value here", first.text)),
+        _ if value => {
+            return Err(format!(
+                "it ends in `{}`, which has no value here",
+                first.text
+            ))
+        }
         _ => out.extend_from_slice(tail),
     }
     Ok(out)

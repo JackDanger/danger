@@ -8,13 +8,19 @@ pub(super) mod witness;
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::witness::{Graph, Witnesses};
-use super::eval::{parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, UNWRITTEN};
+use super::eval::{
+    parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty,
+    Val, Variant, World, UNWRITTEN,
+};
 use super::mail::{Arrival, Mail};
 use super::saved::written::standing;
 use super::sets::Sets;
 use super::syntax::{refuse, Refusal, Result};
 use super::term::{Env, Scalar, Sort, Terms, Value, T};
-use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind, Temporal, Timeout, Tokens};
+use crate::ast::{
+    FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind,
+    Temporal, Timeout, Tokens,
+};
 use crate::lexer::{render, Token};
 use crate::sugar::split_top;
 
@@ -27,12 +33,28 @@ const PATHS: usize = 4096;
 enum Code<'a> {
     Stmt(&'a Stmt),
     Unlock(String),
-    Start { var: String, from: Tokens, to: Tokens, line: u32 },
-    Next { var: String, line: u32 },
+    Start {
+        var: String,
+        from: Tokens,
+        to: Tokens,
+        line: u32,
+    },
+    Next {
+        var: String,
+        line: u32,
+    },
     /// Runs the arm that takes the message, in the same step.
-    Dispatch { arms: &'a [ReceiveArm], timeout: Option<&'a Timeout>, line: u32 },
+    Dispatch {
+        arms: &'a [ReceiveArm],
+        timeout: Option<&'a Timeout>,
+        line: u32,
+    },
     /// Keeps the message and the number of its arm, whose body has interleaving points.
-    Pick { id: usize, arms: &'a [ReceiveArm], line: u32 },
+    Pick {
+        id: usize,
+        arms: &'a [ReceiveArm],
+        line: u32,
+    },
     Forget(usize),
 }
 
@@ -46,8 +68,14 @@ enum Term {
 enum Head<'a> {
     None,
     Op(&'a Op, Option<String>),
-    Lock { lock: String, until: Option<&'a Tokens> },
-    Receive { defers: &'a [Tokens], timeout: bool },
+    Lock {
+        lock: String,
+        until: Option<&'a Tokens>,
+    },
+    Receive {
+        defers: &'a [Tokens],
+        timeout: bool,
+    },
 }
 
 pub struct Location<'a> {
@@ -124,7 +152,12 @@ impl<'a> Builder<'a> {
                 continue;
             }
             match &s.kind {
-                StmtKind::Let { name, rhs: Rhs::Op(op), .. } | StmtKind::Assign { name, op } => {
+                StmtKind::Let {
+                    name,
+                    rhs: Rhs::Op(op),
+                    ..
+                }
+                | StmtKind::Assign { name, op } => {
                     cur = self.step(cur, s, Head::Op(op, Some(name.clone())));
                 }
                 StmtKind::OpStmt(op) => cur = self.step(cur, s, Head::Op(op, None)),
@@ -133,9 +166,23 @@ impl<'a> Builder<'a> {
                     cur = self.step(cur, s, Head::None);
                     self.at[cur].label = Some(name.clone());
                 }
-                StmtKind::Lock { index: Some(_), .. } => return refuse(s.line, "an array of locks, for which it needs a name for each lock"),
-                StmtKind::Lock { guard, lock, until, body, .. } => {
-                    let head = Head::Lock { lock: lock.clone(), until: until.as_ref() };
+                StmtKind::Lock { index: Some(_), .. } => {
+                    return refuse(
+                        s.line,
+                        "an array of locks, for which it needs a name for each lock",
+                    )
+                }
+                StmtKind::Lock {
+                    guard,
+                    lock,
+                    until,
+                    body,
+                    ..
+                } => {
+                    let head = Head::Lock {
+                        lock: lock.clone(),
+                        until: until.as_ref(),
+                    };
                     self.guards.push((guard.clone(), lock.clone()));
                     let acquired = self.step(cur, s, head);
                     let last = self.lower(body, acquired)?;
@@ -143,7 +190,11 @@ impl<'a> Builder<'a> {
                     self.at[last].code.push(Code::Unlock(lock.clone()));
                     cur = last;
                 }
-                StmtKind::If { cond, then, otherwise } => {
+                StmtKind::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
                     if cond.first().is_some_and(|t| t.is("let")) {
                         return refuse(s.line, "`if let`");
                     }
@@ -156,10 +207,15 @@ impl<'a> Builder<'a> {
                     cur = join;
                 }
                 StmtKind::While { cond, body } => {
-                    let (head, inside, exit) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
+                    let (head, inside, exit) =
+                        (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
                     self.at[head].term = Term::Branch(cond.clone(), inside, exit);
-                    self.loops.push(Loop { exit, again: head, guards: self.guards.len() });
+                    self.loops.push(Loop {
+                        exit,
+                        again: head,
+                        guards: self.guards.len(),
+                    });
                     let end = self.lower(body, inside)?;
                     self.loops.pop();
                     self.goto(end, head);
@@ -168,7 +224,11 @@ impl<'a> Builder<'a> {
                 StmtKind::Loop { body } => {
                     let (head, exit) = (self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
-                    self.loops.push(Loop { exit, again: head, guards: self.guards.len() });
+                    self.loops.push(Loop {
+                        exit,
+                        again: head,
+                        guards: self.guards.len(),
+                    });
                     let end = self.lower(body, head)?;
                     self.loops.pop();
                     self.goto(end, head);
@@ -176,17 +236,31 @@ impl<'a> Builder<'a> {
                 }
                 StmtKind::For { var, iter, body } => {
                     let ends = split_top(iter, "..");
-                    let [from, to] = ends.as_slice() else { return refuse(s.line, "this `for` range") };
-                    let start = Code::Start { var: var.clone(), from: from.clone(), to: to.clone(), line: s.line };
+                    let [from, to] = ends.as_slice() else {
+                        return refuse(s.line, "this `for` range");
+                    };
+                    let start = Code::Start {
+                        var: var.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
+                        line: s.line,
+                    };
                     self.at[cur].code.push(start);
                     let (head, inside) = (self.plain(s.line), self.plain(s.line));
                     let (step, exit) = (self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
                     let cond = crate::sugar::toks(&format!("{var} < __end_{var}"), s.line);
                     self.at[head].term = Term::Branch(cond, inside, exit);
-                    self.at[step].code.push(Code::Next { var: var.clone(), line: s.line });
+                    self.at[step].code.push(Code::Next {
+                        var: var.clone(),
+                        line: s.line,
+                    });
                     self.at[step].term = Term::Goto(head);
-                    self.loops.push(Loop { exit, again: step, guards: self.guards.len() });
+                    self.loops.push(Loop {
+                        exit,
+                        again: step,
+                        guards: self.guards.len(),
+                    });
                     let end = self.lower(body, inside)?;
                     self.loops.pop();
                     self.goto(end, step);
@@ -194,8 +268,14 @@ impl<'a> Builder<'a> {
                 }
                 StmtKind::Block(body) => cur = self.lower(body, cur)?,
                 StmtKind::Break | StmtKind::Continue => {
-                    let Some(target) = self.loops.last() else { return refuse(s.line, "`break` outside a loop") };
-                    let to = if matches!(s.kind, StmtKind::Break) { target.exit } else { target.again };
+                    let Some(target) = self.loops.last() else {
+                        return refuse(s.line, "`break` outside a loop");
+                    };
+                    let to = if matches!(s.kind, StmtKind::Break) {
+                        target.exit
+                    } else {
+                        target.again
+                    };
                     let keep = target.guards;
                     if matches!(self.at[cur].term, Term::Open) {
                         self.unlock_beyond(cur, keep);
@@ -213,13 +293,33 @@ impl<'a> Builder<'a> {
                     }
                     cur = self.plain(s.line);
                 }
-                StmtKind::Receive { id, arms, defers, timeout } => {
-                    cur = self.step(cur, s, Head::Receive { defers, timeout: timeout.is_some() });
+                StmtKind::Receive {
+                    id,
+                    arms,
+                    defers,
+                    timeout,
+                } => {
+                    cur = self.step(
+                        cur,
+                        s,
+                        Head::Receive {
+                            defers,
+                            timeout: timeout.is_some(),
+                        },
+                    );
                     if !s.receive_needs_arm_lowering() {
-                        self.at[cur].code.push(Code::Dispatch { arms, timeout: timeout.as_ref(), line: s.line });
+                        self.at[cur].code.push(Code::Dispatch {
+                            arms,
+                            timeout: timeout.as_ref(),
+                            line: s.line,
+                        });
                         continue;
                     }
-                    self.at[cur].code.push(Code::Pick { id: *id, arms, line: s.line });
+                    self.at[cur].code.push(Code::Pick {
+                        id: *id,
+                        arms,
+                        line: s.line,
+                    });
                     let join = self.plain(s.line);
                     let mut test = cur;
                     for (k, a) in arms.iter().enumerate() {
@@ -228,7 +328,11 @@ impl<'a> Builder<'a> {
                         let end = self.lower(&a.body, body)?;
                         self.arms.pop();
                         let next = self.plain(s.line);
-                        self.at[test].term = Term::Branch(crate::sugar::toks(&format!("__dg_arm_{id} == {k}"), s.line), body, next);
+                        self.at[test].term = Term::Branch(
+                            crate::sugar::toks(&format!("__dg_arm_{id} == {k}"), s.line),
+                            body,
+                            next,
+                        );
                         self.at[end].code.push(Code::Forget(*id));
                         self.goto(end, join);
                         test = next;
@@ -239,7 +343,12 @@ impl<'a> Builder<'a> {
                     self.goto(test, join);
                     cur = join;
                 }
-                _ => return refuse(s.line, format!("an interleaving point inside `{}`", s.source)),
+                _ => {
+                    return refuse(
+                        s.line,
+                        format!("an interleaving point inside `{}`", s.source),
+                    )
+                }
             }
         }
         Ok(cur)
@@ -324,14 +433,25 @@ impl System<'_> {
             match v {
                 Val::Set { .. } => true,
                 Val::Struct(_, fields) => fields.values().any(listed),
-                Val::Array(parts) | Val::Tuple(parts) | Val::Enum { cases: parts, .. } => parts.iter().any(listed),
+                Val::Array(parts) | Val::Tuple(parts) | Val::Enum { cases: parts, .. } => {
+                    parts.iter().any(listed)
+                }
                 Val::Option { inner, .. } => listed(inner),
                 Val::Result { good, bad, .. } => listed(good) || listed(bad),
                 _ => false,
             }
         }
-        let set = |state: &State| state.globals.values().chain(state.slots.iter().flat_map(|s| s.locals.values())).any(listed);
-        !self.world.mail.families.is_empty() || !self.world.sets.derived.is_empty() || set(&self.state) || set(&self.init)
+        let set = |state: &State| {
+            state
+                .globals
+                .values()
+                .chain(state.slots.iter().flat_map(|s| s.locals.values()))
+                .any(listed)
+        };
+        !self.world.mail.families.is_empty()
+            || !self.world.sets.derived.is_empty()
+            || set(&self.state)
+            || set(&self.init)
     }
 }
 
@@ -364,20 +484,38 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     if program.unwinds {
         return refuse(1, "`#![panic(unwind)]`: a caught panic");
     }
-    if let Some(p) = program.procs.iter().find(|p| p.mailbox.is_some() && !program.placed) {
-        return refuse(p.line, "a mailbox in a program whose steps are not decided yet");
+    if let Some(p) = program
+        .procs
+        .iter()
+        .find(|p| p.mailbox.is_some() && !program.placed)
+    {
+        return refuse(
+            p.line,
+            "a mailbox in a program whose steps are not decided yet",
+        );
     }
-    if let Some((name, _)) = program.invariant_scopes.iter().find(|(_, s)| *s == InvariantScope::Assumed) {
+    if let Some((name, _)) = program
+        .invariant_scopes
+        .iter()
+        .find(|(_, s)| *s == InvariantScope::Assumed)
+    {
         return refuse(1, format!("the assumed invariant `{name}`"));
     }
-    if let Some(s) = program.shared.iter().find(|s| s.havoc && matches!(s.kind, SharedKind::Mutex { .. })) {
+    if let Some(s) = program
+        .shared
+        .iter()
+        .find(|s| s.havoc && matches!(s.kind, SharedKind::Mutex { .. }))
+    {
         return refuse(s.line, format!("the havoc mutex `{}`", s.name));
     }
     if let Some(c) = program.contracts.first() {
         return refuse(c.line, format!("the contract `{}`", c.name));
     }
     let (symbols, infos) = crate::sema::analyze(program).or_else(at(0))?;
-    let mut world = World { weak: symbols.weak.iter().chain(&symbols.havoc).cloned().collect(), ..World::default() };
+    let mut world = World {
+        weak: symbols.weak.iter().chain(&symbols.havoc).cloned().collect(),
+        ..World::default()
+    };
     world.auxes = program.auxes.iter().map(|a| a.name.clone()).collect();
     mark_weak(program, &mut world);
     items(program, &mut world);
@@ -417,14 +555,19 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
                 None => (e.terms.bv(64, 0), e.terms.bv(64, 1)),
             }
         };
-        let count = terms.as_bv(lo).zip(terms.as_bv(hi)).map(|(lo, hi)| hi.saturating_sub(lo));
+        let count = terms
+            .as_bv(lo)
+            .zip(terms.as_bv(hi))
+            .map(|(lo, hi)| hi.saturating_sub(lo));
         world.procs.push(ProcShape {
             name: proc.name.clone(),
             symbolic: count.is_none_or(|n| n > EXPLICIT),
             lo,
             hi,
             places: positions(&b.at, &labels),
-            domain: proc.index.as_ref().map(|(_, lo, hi)| format!("{}..{}", crate::lexer::pretty(lo), crate::lexer::pretty(hi))),
+            domain: proc.index.as_ref().map(|(_, lo, hi)| {
+                format!("{}..{}", crate::lexer::pretty(lo), crate::lexer::pretty(hi))
+            }),
             labels,
             done: b.at.len() as u64,
         });
@@ -432,28 +575,48 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     }
     let mut bounds = Vec::new();
     if let Some(most) = setup.most {
-        for (proc, set) in program.procs.iter().zip(&world.procs).filter(|(_, set)| set.symbolic) {
+        for (proc, set) in program
+            .procs
+            .iter()
+            .zip(&world.procs)
+            .filter(|(_, set)| set.symbolic)
+        {
             let (count, limit) = (terms.bin("bvsub", set.hi, set.lo), terms.bv(64, most));
             let few = terms.cmp("bvule", count, limit);
             let few = unless(terms, few, &opening);
-            let Some((_, lo, hi)) = &proc.index else { continue };
-            let count = if terms.as_bv(set.lo) == Some(0) { render(hi) } else { format!("({}) - ({})", render(hi), render(lo)) };
+            let Some((_, lo, hi)) = &proc.index else {
+                continue;
+            };
+            let count = if terms.as_bv(set.lo) == Some(0) {
+                render(hi)
+            } else {
+                format!("({}) - ({})", render(hi), render(lo))
+            };
             if terms.as_bool(few) != Some(true) {
                 shape.push(few);
-                let mut known: Env = params.iter().filter_map(|(_, t, v)| Some((*t, Value::Word((*v)?)))).collect();
+                let mut known: Env = params
+                    .iter()
+                    .filter_map(|(_, t, v)| Some((*t, Value::Word((*v)?))))
+                    .collect();
                 let mut unknown = false;
                 let met = terms.value(few, &mut known, &mut |_| {
                     unknown = true;
                     Value::Word(0)
                 });
-                let list = if met.word() == 1 && !unknown { &mut bounds } else { &mut assumed };
+                let list = if met.word() == 1 && !unknown {
+                    &mut bounds
+                } else {
+                    &mut assumed
+                };
                 list.push(format!("{count} <= {most}"));
             }
         }
     }
     let mut pinned = Vec::new();
     for p in &program.params {
-        if let (true, Some(Val::Int { t, .. })) = (setup.pinned.contains(&p.name), world.constants.get(&p.name)) {
+        if let (true, Some(Val::Int { t, .. })) =
+            (setup.pinned.contains(&p.name), world.constants.get(&p.name))
+        {
             pinned.push(*t);
         }
     }
@@ -464,13 +627,23 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         }
     }
     let typed = |(k, info): (usize, &crate::sema::ProcInfo)| {
-        let message = program.procs[k].mailbox.as_ref().map(|m| parse_ty(&render(&m.message)));
-        let received = |name: &str| name.starts_with(super::mail::KEPT).then(|| message.clone()).flatten();
+        let message = program.procs[k]
+            .mailbox
+            .as_ref()
+            .map(|m| parse_ty(&render(&m.message)));
+        let received = |name: &str| {
+            name.starts_with(super::mail::KEPT)
+                .then(|| message.clone())
+                .flatten()
+        };
         let ty = |h: &crate::sema::Hoisted| match received(&h.name) {
             Some(message) => Ty::Option(Box::new(Ty::Tuple(vec![Ty::Pid, message]))),
             None => parse_ty(&h.ty),
         };
-        info.hoisted.iter().map(|h| (h.name.clone(), ty(h))).collect()
+        info.hoisted
+            .iter()
+            .map(|h| (h.name.clone(), ty(h)))
+            .collect()
     };
     let types: Vec<BTreeMap<String, Ty>> = infos.iter().enumerate().map(typed).collect();
     world.mail = Mail::of(program, &world, &setup.facts)?;
@@ -482,7 +655,14 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
             if let Some(op) = s.op() {
                 let Some(place) = op.place() else { return };
                 let entry = writers.entry(place.name.clone()).or_insert((true, true));
-                if !matches!(op, Op::Load { .. } | Op::Fetch { kind: FetchOp::Add | FetchOp::Sub, .. }) {
+                if !matches!(
+                    op,
+                    Op::Load { .. }
+                        | Op::Fetch {
+                            kind: FetchOp::Add | FetchOp::Sub,
+                            ..
+                        }
+                ) {
                     entry.0 = false;
                 }
                 if world.procs[k].symbolic && !matches!(op, Op::Load { .. }) {
@@ -494,43 +674,95 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     let tallied: Vec<String> = program
         .shared
         .iter()
-        .filter(|s| matches!(&s.kind, SharedKind::Atomic { prim } if prim != "bool") && !world.weak.contains(&s.name))
+        .filter(|s| {
+            matches!(&s.kind, SharedKind::Atomic { prim } if prim != "bool")
+                && !world.weak.contains(&s.name)
+        })
         .filter(|s| writers.get(&s.name) == Some(&(true, true)))
         .map(|s| s.name.clone())
         .collect();
 
-    let (mut init, start_sites, start_drawn) = initial(program, &world, terms, &types, &tallied, &mut shape, setup.witnesses)?;
+    let (mut init, start_sites, start_drawn) = initial(
+        program,
+        &world,
+        terms,
+        &types,
+        &tallied,
+        &mut shape,
+        setup.witnesses,
+    )?;
     for name in &tallied {
         if let Val::Int { t, .. } = init.globals[name] {
             world.tallied.insert(name.clone(), t);
         }
     }
-    let graphs: Vec<Graph> = locations.iter().map(|all| witness::graph(&world, terms, all)).collect();
-    let mut witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms) } else { Witnesses::default() };
+    let graphs: Vec<Graph> = locations
+        .iter()
+        .map(|all| witness::graph(&world, terms, all))
+        .collect();
+    let mut witnesses = if setup.witnesses {
+        Witnesses::plan(program, &world, &locations, &graphs, &init, terms)
+    } else {
+        Witnesses::default()
+    };
     if setup.asked.iter().any(|t| t.iter().any(|t| t.is("count"))) {
         let any = arbitrary(program, &world, terms, &types, &tallied, &init)?;
         let places: Vec<Vec<u64>> = locations
             .iter()
-            .map(|all| all.iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64).chain([all.len() as u64]).collect())
+            .map(|all| {
+                all.iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.boundary)
+                    .map(|(k, _)| k as u64)
+                    .chain([all.len() as u64])
+                    .collect()
+            })
             .collect();
         let (kept, refused) = super::sets::placed(&world, terms, &any, &places, setup.asked);
         world.uncounted = refused;
         for (set, within, filter) in kept {
             let shape = &world.procs[set];
-            let away: BTreeSet<u64> = places[set].iter().copied().filter(|at| !within.contains(at)).collect();
-            let (few, not) = if away.len() < within.len() { (&away, "!") } else { (&within, "") };
-            let there: Vec<String> = few.iter().map(|at| standing(shape, &format!("{}[*i]", shape.name), *at)).collect();
-            let there = if there.len() == 1 { there.concat() } else { format!("({})", there.join(" || ")) };
-            let text = format!("(({}).filter(|i| {not}{there}).count() as u64)", shape.domain.as_deref().unwrap_or("0..1"));
+            let away: BTreeSet<u64> = places[set]
+                .iter()
+                .copied()
+                .filter(|at| !within.contains(at))
+                .collect();
+            let (few, not) = if away.len() < within.len() {
+                (&away, "!")
+            } else {
+                (&within, "")
+            };
+            let there: Vec<String> = few
+                .iter()
+                .map(|at| standing(shape, &format!("{}[*i]", shape.name), *at))
+                .collect();
+            let there = if there.len() == 1 {
+                there.concat()
+            } else {
+                format!("({})", there.join(" || "))
+            };
+            let text = format!(
+                "(({}).filter(|i| {not}{there}).count() as u64)",
+                shape.domain.as_deref().unwrap_or("0..1")
+            );
             let word = witnesses.keep(set, within);
-            world.counted.push(Kept { set, filter, word, text });
+            world.counted.push(Kept {
+                set,
+                filter,
+                word,
+                text,
+            });
         }
     }
     witnesses.begin(&world, terms, &mut init);
     let state = arbitrary(program, &world, terms, &types, &tallied, &init)?;
     shape.extend(witnesses.counted(&world, terms, &state));
     for slot in &state.slots {
-        let boundary = locations[slot.set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
+        let boundary = locations[slot.set]
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.boundary)
+            .map(|(k, _)| k as u64);
         let mut real = Vec::new();
         for at in boundary.chain([world.procs[slot.set].done]) {
             let at = terms.bv(16, at);
@@ -541,11 +773,19 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     shape.extend(genuine(&world, terms, &state));
     let (mut transitions, mut mirrored, mut stops) = (Vec::new(), Vec::new(), Vec::new());
     for (slot, mover) in state.slots.iter().enumerate() {
-        let first = !world.procs[mover.set].symbolic || state.slots.iter().position(|s| s.set == mover.set) == Some(slot);
-        let into = if first { &mut transitions } else { &mut mirrored };
+        let first = !world.procs[mover.set].symbolic
+            || state.slots.iter().position(|s| s.set == mover.set) == Some(slot);
+        let into = if first {
+            &mut transitions
+        } else {
+            &mut mirrored
+        };
         for (from, location) in locations[mover.set].iter().enumerate() {
             if location.boundary {
-                let index_var = program.procs[mover.set].index.as_ref().map(|(var, _, _)| var);
+                let index_var = program.procs[mover.set]
+                    .index
+                    .as_ref()
+                    .map(|(var, _, _)| var);
                 let run = Run {
                     world: &world,
                     locations: &locations[mover.set],
@@ -565,7 +805,12 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     for (a, b) in init.slots.iter().zip(&state.slots) {
         starts.extend([terms.eq(a.index, b.index), terms.eq(a.exists, b.exists)]);
     }
-    let indexes = program.procs.iter().filter_map(|p| p.index.as_ref()).map(|(var, _, _)| var.clone()).collect();
+    let indexes = program
+        .procs
+        .iter()
+        .filter_map(|p| p.index.as_ref())
+        .map(|(var, _, _)| var.clone())
+        .collect();
     let daemons = program.procs.iter().map(|p| p.daemon).collect();
     let linked = linked(program);
     Ok(System {
@@ -598,8 +843,18 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
 }
 
 fn unread(program: &Program) -> Vec<String> {
-    let refinements = program.refinements.iter().map(|r| format!("the refinement of `{}`", r.spec));
-    refinements.chain(program.monitors.iter().map(|m| format!("the monitor `{}`", m.name))).collect()
+    let refinements = program
+        .refinements
+        .iter()
+        .map(|r| format!("the refinement of `{}`", r.spec));
+    refinements
+        .chain(
+            program
+                .monitors
+                .iter()
+                .map(|m| format!("the monitor `{}`", m.name)),
+        )
+        .collect()
 }
 
 /// The names that `tokens` reads, without the types it converts to.
@@ -614,11 +869,16 @@ fn watched(program: &Program) -> Vec<(String, Tokens)> {
     for p in &program.properties {
         let parts = match &p.formula {
             Temporal::LeadsTo { p, q } => vec![p, q],
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => vec![p],
+            Temporal::AlwaysEventually { p }
+            | Temporal::Eventually { p }
+            | Temporal::EventuallyAlways { p } => vec![p],
         };
         out.extend(parts.into_iter().map(|expr| {
             let expr = match (&p.forall, expr.first()) {
-                (Some((var, range)), Some(t)) => crate::sugar::toks(&format!("({}).all(|{var}| {{ {} }})", render(range), render(expr)), t.line),
+                (Some((var, range)), Some(t)) => crate::sugar::toks(
+                    &format!("({}).all(|{var}| {{ {} }})", render(range), render(expr)),
+                    t.line,
+                ),
                 _ => expr.clone(),
             };
             (p.name.clone(), expr)
@@ -638,8 +898,15 @@ fn stepped(program: &Program) -> Vec<BTreeSet<String>> {
         let mut found = BTreeSet::new();
         crate::ast::walk(&proc.body, &mut |s| {
             let tokens = crate::lexer::lex(&s.source).unwrap_or_default();
-            found.extend(tokens.windows(2).filter(|w| w[0].is_ident() && w[1].is("+=")).map(|w| w[0].text.clone()));
-            let again = tokens.windows(4).filter(|w| w[0].is_ident() && w[1].is("=") && w[2].text == w[0].text && w[3].is("+"));
+            found.extend(
+                tokens
+                    .windows(2)
+                    .filter(|w| w[0].is_ident() && w[1].is("+="))
+                    .map(|w| w[0].text.clone()),
+            );
+            let again = tokens.windows(4).filter(|w| {
+                w[0].is_ident() && w[1].is("=") && w[2].text == w[0].text && w[3].is("+")
+            });
             found.extend(again.map(|w| w[0].text.clone()));
         });
         found
@@ -653,9 +920,17 @@ fn positions(all: &[Location<'_>], labels: &BTreeMap<String, Vec<u64>>) -> Vec<P
         .enumerate()
         .filter(|(_, l)| l.boundary)
         .map(|(k, l)| {
-            let text = if matches!(l.head, Head::Lock { .. }) { l.text.split(" {").next().unwrap_or(&l.text) } else { &l.text };
+            let text = if matches!(l.head, Head::Lock { .. }) {
+                l.text.split(" {").next().unwrap_or(&l.text)
+            } else {
+                &l.text
+            };
             let label = l.label.clone().filter(|name| labels[name].len() == 1);
-            (k as u64, text.trim_end_matches([';', ' ']).to_owned(), label)
+            (
+                k as u64,
+                text.trim_end_matches([';', ' ']).to_owned(),
+                label,
+            )
         })
         .collect();
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
@@ -665,14 +940,23 @@ fn positions(all: &[Location<'_>], labels: &BTreeMap<String, Vec<u64>>) -> Vec<P
             let nth = seen.entry(statement).or_default();
             *nth += 1;
             let several = names.iter().filter(|(_, s, _)| s == statement).count() > 1;
-            Position { at: *at, label: label.clone(), statement: statement.clone(), nth: several.then_some(*nth) }
+            Position {
+                at: *at,
+                label: label.clone(),
+                statement: statement.clone(),
+                nth: several.then_some(*nth),
+            }
         })
         .collect()
 }
 
 fn linked(program: &Program) -> Vec<BTreeSet<String>> {
-    let outside: BTreeSet<&str> =
-        program.shared.iter().map(|s| s.name.as_str()).chain(program.auxes.iter().map(|a| a.name.as_str())).collect();
+    let outside: BTreeSet<&str> = program
+        .shared
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(program.auxes.iter().map(|a| a.name.as_str()))
+        .collect();
     let of = |proc: &crate::ast::Proc| {
         let (mut guards, mut found) = (BTreeSet::new(), BTreeSet::new());
         crate::ast::walk(&proc.body, &mut |s| {
@@ -683,13 +967,26 @@ fn linked(program: &Program) -> Vec<BTreeSet<String>> {
         found.extend(proc.index.iter().map(|(var, _, _)| var.clone()));
         crate::ast::walk(&proc.body, &mut |s| {
             let tokens = crate::lexer::lex(&s.source).unwrap_or_default();
-            let names: Vec<&str> = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.as_str()).collect();
+            let names: Vec<&str> = tokens
+                .iter()
+                .filter(|t| t.is_ident())
+                .map(|t| t.text.as_str())
+                .collect();
             if let StmtKind::Receive { arms, .. } = &s.kind {
-                for t in arms.iter().flat_map(|a| a.guard.iter().flatten()).filter(|t| t.is_ident()) {
+                for t in arms
+                    .iter()
+                    .flat_map(|a| a.guard.iter().flatten())
+                    .filter(|t| t.is_ident())
+                {
                     found.insert(t.text.clone());
                 }
             }
-            if s.op().is_some() || matches!(s.kind, StmtKind::Send { .. }) || names.iter().any(|n| outside.contains(n) || guards.contains(*n)) {
+            if s.op().is_some()
+                || matches!(s.kind, StmtKind::Send { .. })
+                || names
+                    .iter()
+                    .any(|n| outside.contains(n) || guards.contains(*n))
+            {
                 found.extend(names.iter().map(|n| (*n).to_owned()));
                 match &s.kind {
                     StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => {
@@ -714,9 +1011,16 @@ fn items(program: &Program, world: &mut World) {
                 }
             }
             "struct" => {
-                let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
-                let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { continue };
-                world.structs.insert(name, typed(crate::messages::named_fields(&item.body[open + 1..close])));
+                let Some(open) = item.body.iter().position(|t| t.is("{")) else {
+                    continue;
+                };
+                let Some(close) = item.body.iter().rposition(|t| t.is("}")) else {
+                    continue;
+                };
+                world.structs.insert(
+                    name,
+                    typed(crate::messages::named_fields(&item.body[open + 1..close])),
+                );
             }
             "fn" => {
                 if let Some(f) = function(&item.body) {
@@ -735,14 +1039,21 @@ fn variants(body: &[Token]) -> Option<Vec<Variant>> {
 }
 
 fn typed(fields: Vec<(String, Tokens)>) -> Vec<(String, Ty)> {
-    fields.into_iter().map(|(name, ty)| (name, parse_ty(&render(&ty)))).collect()
+    fields
+        .into_iter()
+        .map(|(name, ty)| (name, parse_ty(&render(&ty))))
+        .collect()
 }
 
 /// Every enum in `state` holds one of its variants.
 fn genuine(world: &World, terms: &mut Terms, state: &State) -> Vec<T> {
     let mut out = Vec::new();
     let mut e = Eval::new(world, terms, State::default());
-    for v in state.globals.values().chain(state.slots.iter().flat_map(|s| s.locals.values())) {
+    for v in state
+        .globals
+        .values()
+        .chain(state.slots.iter().flat_map(|s| s.locals.values()))
+    {
         e.tags(v, &mut out);
     }
     out
@@ -761,7 +1072,10 @@ fn function(body: &[Token]) -> Option<Function> {
         })?;
     let brace = close + body[close..].iter().position(|t| t.is("{"))?;
     let mut params = Vec::new();
-    for p in split_top(&body[open + 1..close], ",").iter().filter(|p| !p.is_empty()) {
+    for p in split_top(&body[open + 1..close], ",")
+        .iter()
+        .filter(|p| !p.is_empty())
+    {
         let colon = p.iter().position(|t| t.is(":"))?;
         let mut ty = &p[colon + 1..];
         let by_ref = ty.len() > 1 && ty[0].is("&") && ty[1].is("mut");
@@ -774,10 +1088,20 @@ fn function(body: &[Token]) -> Option<Function> {
         Some((arrow, ty)) if arrow.is("->") => parse_ty(&render(ty)),
         _ => Ty::Unit,
     };
-    Some(Function { params, result, body: body[brace + 1..body.len() - 1].to_vec() })
+    Some(Function {
+        params,
+        result,
+        body: body[brace + 1..body.len() - 1].to_vec(),
+    })
 }
 
-fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &mut Vec<(T, String)>, opening: &mut Vec<Site>) -> Result<Vec<(String, T, Option<u64>)>> {
+fn constants(
+    setup: &Setup<'_>,
+    world: &mut World,
+    terms: &mut Terms,
+    stated: &mut Vec<(T, String)>,
+    opening: &mut Vec<Site>,
+) -> Result<Vec<(String, T, Option<u64>)>> {
     let program = setup.program;
     for v in &program.variants {
         let on = terms.bool(setup.selected.contains(&v.name));
@@ -785,13 +1109,28 @@ fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &m
     }
     for item in program.rust_items.iter().filter(|i| i.keyword == "const") {
         let line = item.body.first().map_or(0, |t| t.line);
-        let parts = (item.body.iter().position(|t| t.is(":")), item.body.iter().position(|t| t.is("=")));
-        let (Some(colon), Some(equals)) = parts else { continue };
+        let parts = (
+            item.body.iter().position(|t| t.is(":")),
+            item.body.iter().position(|t| t.is("=")),
+        );
+        let (Some(colon), Some(equals)) = parts else {
+            continue;
+        };
         let ty = parse_ty(&render(&item.body[colon + 1..equals]));
-        let end = item.body.iter().rposition(|t| t.is(";")).unwrap_or(item.body.len());
-        let v = Eval::new(world, terms, State::default()).typed_tokens(&item.body[equals + 1..end], &ty, line);
+        let end = item
+            .body
+            .iter()
+            .rposition(|t| t.is(";"))
+            .unwrap_or(item.body.len());
+        let v = Eval::new(world, terms, State::default()).typed_tokens(
+            &item.body[equals + 1..end],
+            &ty,
+            line,
+        );
         if let Ok(v) = v {
-            world.constants.insert(item.name.clone().unwrap_or_default(), v);
+            world
+                .constants
+                .insert(item.name.clone().unwrap_or_default(), v);
         }
     }
     let mut symbolic = Vec::new();
@@ -804,16 +1143,26 @@ fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &m
             Ok(Val::Int { t, .. }) => e.terms.as_bv(*t),
             _ => None,
         };
-        let v = if pinned { given? } else { e.fresh(&ty, &p.name) };
+        let v = if pinned {
+            given?
+        } else {
+            e.fresh(&ty, &p.name)
+        };
         if let (false, Val::Int { t, .. }) = (pinned, &v) {
             symbolic.push((p.name.clone(), *t, known));
         }
         world.constants.insert(p.name.clone(), v);
     }
     let params: Vec<&str> = program.params.iter().map(|p| p.name.as_str()).collect();
-    for c in program.models.iter().filter(|m| m.name.is_none()).flat_map(|m| &m.constraints) {
+    for c in program
+        .models
+        .iter()
+        .filter(|m| m.name.is_none())
+        .flat_map(|m| &m.constraints)
+    {
         let free = named(c);
-        let only_params = !free.is_empty() && free.iter().all(|t| params.contains(&t.text.as_str()));
+        let only_params =
+            !free.is_empty() && free.iter().all(|t| params.contains(&t.text.as_str()));
         if only_params {
             let line = c[0].line;
             let mut e = Eval::new(world, terms, State::default());
@@ -826,7 +1175,11 @@ fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &m
     }
     let known = |c: &Tokens| named(c).iter().all(|t| params.contains(&t.text.as_str()));
     for m in &program.models {
-        for c in m.constraints.iter().filter(|c| known(c) && (m.name.is_some() || named(c).is_empty())) {
+        for c in m
+            .constraints
+            .iter()
+            .filter(|c| known(c) && (m.name.is_some() || named(c).is_empty()))
+        {
             let line = c[0].line;
             let mut e = Eval::new(world, terms, State::default());
             if e.tokens(c, line).is_err() {
@@ -853,15 +1206,27 @@ fn slots(world: &World, terms: &mut Terms, shape: &mut Vec<T>) -> Vec<Slot> {
         if !p.symbolic {
             let (lo, hi) = (terms.as_bv(p.lo).unwrap(), terms.as_bv(p.hi).unwrap());
             for n in lo..hi {
-                out.push(Slot { set, index: terms.bv(64, n), exists: terms.bool(true), pc, locals: BTreeMap::new() });
+                out.push(Slot {
+                    set,
+                    index: terms.bv(64, n),
+                    exists: terms.bool(true),
+                    pc,
+                    locals: BTreeMap::new(),
+                });
             }
             continue;
         }
         let first = out.len();
         for k in 0..REPRESENTATIVES {
-            let index = terms.fresh(&format!("{} index {}", p.name, k), Sort::Scalar(Scalar::Bv(64)));
+            let index = terms.fresh(
+                &format!("{} index {}", p.name, k),
+                Sort::Scalar(Scalar::Bv(64)),
+            );
             let exists = terms.fresh(&format!("{} exists {}", p.name, k), super::term::BOOL);
-            let (above, below) = (terms.cmp("bvule", p.lo, index), terms.cmp("bvult", index, p.hi));
+            let (above, below) = (
+                terms.cmp("bvule", p.lo, index),
+                terms.cmp("bvult", index, p.hi),
+            );
             let mut facts = vec![above, below];
             for other in &out[first..] {
                 let same = terms.eq(other.index, index);
@@ -870,7 +1235,13 @@ fn slots(world: &World, terms: &mut Terms, shape: &mut Vec<T>) -> Vec<Slot> {
             }
             let facts = terms.and(&facts);
             shape.push(terms.implies(exists, facts));
-            out.push(Slot { set, index, exists, pc, locals: BTreeMap::new() });
+            out.push(Slot {
+                set,
+                index,
+                exists,
+                pc,
+                locals: BTreeMap::new(),
+            });
         }
     }
     out
@@ -888,13 +1259,27 @@ fn initial(
     witnesses: bool,
 ) -> Result<Opening> {
     let slots = slots(world, terms, shape);
-    let mut e = Eval::new(world, terms, State { globals: BTreeMap::new(), slots });
+    let mut e = Eval::new(
+        world,
+        terms,
+        State {
+            globals: BTreeMap::new(),
+            slots,
+        },
+    );
     for s in &program.shared {
         let ty = match &s.kind {
-            SharedKind::Mutex { len: Some(_), .. } => return refuse(s.line, "an array of locks, for which it needs a name for each lock"),
+            SharedKind::Mutex { len: Some(_), .. } => {
+                return refuse(
+                    s.line,
+                    "an array of locks, for which it needs a name for each lock",
+                )
+            }
             SharedKind::Mutex { inner, len: None } => parse_ty(&render(inner)),
             SharedKind::Atomic { prim } => parse_ty(prim),
-            SharedKind::AtomicArray { prim, len } => Ty::Array(Box::new(parse_ty(prim)), render(len)),
+            SharedKind::AtomicArray { prim, len } => {
+                Ty::Array(Box::new(parse_ty(prim)), render(len))
+            }
         };
         if world.weak.contains(&s.name) {
             if e.typed_tokens(&s.init, &ty, s.line).is_err() {
@@ -911,7 +1296,11 @@ fn initial(
         }
     }
     world.mail.open(world, e.terms, &mut e.state);
-    for a in program.auxes.iter().filter(|a| !world.sets.derived.contains_key(&a.name)) {
+    for a in program
+        .auxes
+        .iter()
+        .filter(|a| !world.sets.derived.contains_key(&a.name))
+    {
         let ty = parse_ty(&render(&a.ty));
         let mut v = e.typed_tokens(&a.init, &ty, a.line).unwrap_or_else(|r| {
             let yes = e.terms.bool(true);
@@ -923,9 +1312,19 @@ fn initial(
         }
         e.state.globals.insert(a.name.clone(), v);
     }
-    for a in program.auxes.iter().filter(|a| world.sets.derived.contains_key(&a.name)) {
+    for a in program
+        .auxes
+        .iter()
+        .filter(|a| world.sets.derived.contains_key(&a.name))
+    {
         if !e.starts_empty(&a.name, &a.init, a.line)? {
-            return refuse(a.line, format!("`{}`, which does not start as what the steps make it", a.name));
+            return refuse(
+                a.line,
+                format!(
+                    "`{}`, which does not start as what the steps make it",
+                    a.name
+                ),
+            );
         }
     }
     let (sites, drawn) = (std::mem::take(&mut e.sites), e.drawn);
@@ -937,16 +1336,32 @@ fn initial(
         }
         let index = e.state.slots[k].index;
         if let Some((var, _, _)) = &program.procs[set].index {
-            e.state.slots[k].locals.insert(var.clone(), Val::Int { signed: false, t: index });
+            e.state.slots[k].locals.insert(
+                var.clone(),
+                Val::Int {
+                    signed: false,
+                    t: index,
+                },
+            );
         }
         if witnesses {
-            e.state.slots[k].locals.insert(witness::INDEX.into(), Val::Int { signed: false, t: index });
+            e.state.slots[k].locals.insert(
+                witness::INDEX.into(),
+                Val::Int {
+                    signed: false,
+                    t: index,
+                },
+            );
         }
         for name in tallied {
-            let Val::Int { signed, t } = e.state.globals[name] else { continue };
+            let Val::Int { signed, t } = e.state.globals[name] else {
+                continue;
+            };
             let w = e.terms.width(t);
             let zero = e.terms.bv(w, 0);
-            e.state.slots[k].locals.insert(tally(name), Val::Int { signed, t: zero });
+            e.state.slots[k]
+                .locals
+                .insert(tally(name), Val::Int { signed, t: zero });
         }
     }
     Ok((e.state, sites, drawn))
@@ -977,9 +1392,18 @@ fn arbitrary(
         let who = match (&proc.index, e.terms.as_bv(slot.index)) {
             (None, _) => proc.name.clone(),
             (Some(_), Some(n)) => format!("{}[{n}]", proc.name),
-            (Some(_), None) => format!("{} #{}", proc.name, e.terms.name_of(slot.index).and_then(|n| n.chars().last()).unwrap_or('?')),
+            (Some(_), None) => format!(
+                "{} #{}",
+                proc.name,
+                e.terms
+                    .name_of(slot.index)
+                    .and_then(|n| n.chars().last())
+                    .unwrap_or('?')
+            ),
         };
-        slot.pc = e.terms.fresh(&format!("{who} is at"), Sort::Scalar(Scalar::Bv(16)));
+        slot.pc = e
+            .terms
+            .fresh(&format!("{who} is at"), Sort::Scalar(Scalar::Bv(16)));
         for (name, ty) in &types[slot.set] {
             if proc.index.as_ref().is_some_and(|(var, _, _)| var == name) {
                 continue;
@@ -988,7 +1412,11 @@ fn arbitrary(
             slot.locals.insert(name.clone(), v);
         }
         for name in tallied {
-            let v = like(&mut e, &init.globals[name], &format!("{who} added to {name}"));
+            let v = like(
+                &mut e,
+                &init.globals[name],
+                &format!("{who} added to {name}"),
+            );
             slot.locals.insert(tally(name), v);
         }
     }
@@ -1003,20 +1431,48 @@ fn blank(e: &mut Eval<'_>, v: &Val, name: &str) -> Val {
         }
         Val::Int { signed, t } => {
             let sort = e.terms.sort(*t);
-            Val::Int { signed: *signed, t: e.terms.fresh(name, sort) }
+            Val::Int {
+                signed: *signed,
+                t: e.terms.fresh(name, sort),
+            }
         }
-        Val::Struct(kind, fields) => {
-            Val::Struct(kind.clone(), fields.iter().map(|(f, v)| (f.clone(), blank(e, v, &format!("{name}.{f}")))).collect())
-        }
-        Val::Array(parts) => Val::Array(parts.iter().enumerate().map(|(k, v)| blank(e, v, &format!("{name}[{k}]"))).collect()),
-        Val::Tuple(parts) => Val::Tuple(parts.iter().enumerate().map(|(k, v)| blank(e, v, &format!("{name}.{k}"))).collect()),
+        Val::Struct(kind, fields) => Val::Struct(
+            kind.clone(),
+            fields
+                .iter()
+                .map(|(f, v)| (f.clone(), blank(e, v, &format!("{name}.{f}"))))
+                .collect(),
+        ),
+        Val::Array(parts) => Val::Array(
+            parts
+                .iter()
+                .enumerate()
+                .map(|(k, v)| blank(e, v, &format!("{name}[{k}]")))
+                .collect(),
+        ),
+        Val::Tuple(parts) => Val::Tuple(
+            parts
+                .iter()
+                .enumerate()
+                .map(|(k, v)| blank(e, v, &format!("{name}.{k}")))
+                .collect(),
+        ),
         Val::Words { elem, len, words } => {
             let sort = e.terms.sort(*words);
-            Val::Words { elem: elem.clone(), len: *len, words: e.terms.fresh(name, sort) }
+            Val::Words {
+                elem: elem.clone(),
+                len: *len,
+                words: e.terms.fresh(name, sort),
+            }
         }
         Val::Option { inner, .. } => {
-            let some = e.terms.fresh(&format!("{name}.is_some()"), super::term::BOOL);
-            Val::Option { some, inner: Box::new(blank(e, inner, &format!("{name}.unwrap()"))) }
+            let some = e
+                .terms
+                .fresh(&format!("{name}.is_some()"), super::term::BOOL);
+            Val::Option {
+                some,
+                inner: Box::new(blank(e, inner, &format!("{name}.unwrap()"))),
+            }
         }
         Val::Map(t) => {
             let sort = e.terms.sort(*t);
@@ -1049,7 +1505,12 @@ struct Path {
 }
 
 impl Run<'_, '_> {
-    fn transition(&self, terms: &mut Terms, state: &State, from: usize) -> Result<(Option<Transition>, Stop)> {
+    fn transition(
+        &self,
+        terms: &mut Terms,
+        state: &State,
+        from: usize,
+    ) -> Result<(Option<Transition>, Stop)> {
         let mut e = Eval::new(self.world, terms, state.clone());
         e.me = Some(self.slot);
         let here = e.terms.bv(16, from as u64);
@@ -1062,7 +1523,11 @@ impl Run<'_, '_> {
         let working = self.enter(&mut e, location)?;
         e.facts.extend(working);
         let arrival = self.head(&mut e, location, &mut when)?;
-        let enabled = if self.waits_unseen(location) { e.terms.bool(false) } else { e.terms.and(&when) };
+        let enabled = if self.waits_unseen(location) {
+            e.terms.bool(false)
+        } else {
+            e.terms.and(&when)
+        };
         let locked = match &location.head {
             Head::Lock { lock, .. } => match state.globals[&held(lock)] {
                 Val::Bool(taken) => taken,
@@ -1070,7 +1535,12 @@ impl Run<'_, '_> {
             },
             _ => e.terms.bool(false),
         };
-        let mut pending = vec![Path { at: from, when, state: std::mem::take(&mut e.state), visits: BTreeMap::new() }];
+        let mut pending = vec![Path {
+            at: from,
+            when,
+            state: std::mem::take(&mut e.state),
+            visits: BTreeMap::new(),
+        }];
         let mut ended: Vec<(Vec<T>, State)> = Vec::new();
         let mut seen = 0;
         while let Some(mut path) = pending.pop() {
@@ -1082,7 +1552,10 @@ impl Run<'_, '_> {
             let visits = path.visits.entry(path.at).or_default();
             *visits += 1;
             if *visits > 64 {
-                return refuse(l.line, "a loop that can repeat without an interleaving point");
+                return refuse(
+                    l.line,
+                    "a loop that can repeat without an interleaving point",
+                );
             }
             e.state = path.state;
             e.guards.clone_from(&l.guards);
@@ -1091,13 +1564,22 @@ impl Run<'_, '_> {
             for code in &l.code {
                 self.code(&mut e, code)?;
             }
-            let mut arrive = |e: &mut Eval<'_>, to: usize, when: Vec<T>, state: State, visits: BTreeMap<usize, usize>| {
+            let mut arrive = |e: &mut Eval<'_>,
+                              to: usize,
+                              when: Vec<T>,
+                              state: State,
+                              visits: BTreeMap<usize, usize>| {
                 if to == self.locations.len() || self.locations[to].boundary {
                     let mut state = state;
                     state.slots[self.slot].pc = e.terms.bv(16, to as u64);
                     ended.push((when, state));
                 } else {
-                    pending.push(Path { at: to, when, state, visits });
+                    pending.push(Path {
+                        at: to,
+                        when,
+                        state,
+                        visits,
+                    });
                 }
             };
             match &l.term {
@@ -1140,23 +1622,69 @@ impl Run<'_, '_> {
                 }
             });
         }
-        let stop = Stop { slot: self.slot, from, here: base.clone(), enabled, locked, facts: e.facts.clone(), sites: e.sites.clone(), drawn: e.drawn };
-        let Some((guard, mut next)) = merged else { return Ok((None, stop)) };
-        self.witnesses.step(self.world, e.terms, state, &mut next, self.slot, from, self.takes(from).as_deref());
-        let moved = next.slots.iter().zip(&state.slots).any(|(a, b)| self.fixed(a) != self.fixed(b));
+        let stop = Stop {
+            slot: self.slot,
+            from,
+            here: base.clone(),
+            enabled,
+            locked,
+            facts: e.facts.clone(),
+            sites: e.sites.clone(),
+            drawn: e.drawn,
+        };
+        let Some((guard, mut next)) = merged else {
+            return Ok((None, stop));
+        };
+        self.witnesses.step(
+            self.world,
+            e.terms,
+            state,
+            &mut next,
+            self.slot,
+            from,
+            self.takes(from).as_deref(),
+        );
+        let moved = next
+            .slots
+            .iter()
+            .zip(&state.slots)
+            .any(|(a, b)| self.fixed(a) != self.fixed(b));
         if moved {
             return refuse(location.line, "a write to the process index");
         }
-        let (was, is) = (&state.slots[self.slot].locals, &next.slots[self.slot].locals);
-        let lost = state.globals.iter().filter_map(|(name, v)| Some((name, v, next.globals.get(name)?)));
-        let mut lost = lost.chain(was.iter().filter_map(|(name, v)| Some((name, v, is.get(name)?))));
+        let (was, is) = (
+            &state.slots[self.slot].locals,
+            &next.slots[self.slot].locals,
+        );
+        let lost = state
+            .globals
+            .iter()
+            .filter_map(|(name, v)| Some((name, v, next.globals.get(name)?)));
+        let mut lost = lost.chain(
+            was.iter()
+                .filter_map(|(name, v)| Some((name, v, is.get(name)?))),
+        );
         if let Some((name, ..)) = lost.find(|(_, before, after)| untyped(before, after)) {
-            return refuse(location.line, format!("the value that this step gives to `{name}`, whose type is not known"));
+            return refuse(
+                location.line,
+                format!("the value that this step gives to `{name}`, whose type is not known"),
+            );
         }
         let mut when = base;
         when.push(guard);
         when.append(&mut e.facts);
-        Ok((Some(Transition { slot: self.slot, from, when, next, sites: e.sites, drawn: e.drawn, arrival }), stop))
+        Ok((
+            Some(Transition {
+                slot: self.slot,
+                from,
+                when,
+                next,
+                sites: e.sites,
+                drawn: e.drawn,
+                arrival,
+            }),
+            stop,
+        ))
     }
 
     /// A wait for a value that the engine does not track.
@@ -1167,7 +1695,9 @@ impl Run<'_, '_> {
     /// The word whose value the step from `from` takes for itself, as a ticket is taken.
     fn takes(&self, from: usize) -> Option<String> {
         match &self.locations[from].head {
-            Head::Op(Op::Fetch { place, .. }, _) if place.index.is_none() => Some(place.name.clone()),
+            Head::Op(Op::Fetch { place, .. }, _) if place.index.is_none() => {
+                Some(place.name.clone())
+            }
             _ => None,
         }
     }
@@ -1186,8 +1716,15 @@ impl Run<'_, '_> {
         let mut out = Vec::new();
         e.scopes = vec![BTreeMap::new()];
         for (id, arm) in &l.arms {
-            let Some((has, from, message)) = self.kept(e, *id) else { continue };
-            let (fits, bound) = e.takes((&arm.pattern, arm.from.as_deref(), None), &from, &message, arm.line)?;
+            let Some((has, from, message)) = self.kept(e, *id) else {
+                continue;
+            };
+            let (fits, bound) = e.takes(
+                (&arm.pattern, arm.from.as_deref(), None),
+                &from,
+                &message,
+                arm.line,
+            )?;
             e.scopes.push(bound);
             out.extend([has, fits]);
         }
@@ -1197,13 +1734,24 @@ impl Run<'_, '_> {
 
     /// The message that a `receive` with interleaving points in its arms holds.
     fn kept(&self, e: &Eval<'_>, id: usize) -> Option<(T, Val, Val)> {
-        let v = e.state.slots[self.slot].locals.get(&format!("{}{id}", super::mail::KEPT))?;
-        let Val::Option { some, inner } = v else { return None };
-        let Val::Tuple(parts) = &**inner else { return None };
+        let v = e.state.slots[self.slot]
+            .locals
+            .get(&format!("{}{id}", super::mail::KEPT))?;
+        let Val::Option { some, inner } = v else {
+            return None;
+        };
+        let Val::Tuple(parts) = &**inner else {
+            return None;
+        };
         Some((*some, parts[0].clone(), parts[1].clone()))
     }
 
-    fn head(&self, e: &mut Eval<'_>, l: &Location<'_>, when: &mut Vec<T>) -> Result<Option<Arrival>> {
+    fn head(
+        &self,
+        e: &mut Eval<'_>,
+        l: &Location<'_>,
+        when: &mut Vec<T>,
+    ) -> Result<Option<Arrival>> {
         if let Head::Receive { defers, timeout } = &l.head {
             return e.receive(defers, *timeout, l.line, when).map(Some);
         }
@@ -1215,7 +1763,9 @@ impl Run<'_, '_> {
         match &l.head {
             Head::None | Head::Receive { .. } => Ok(()),
             Head::Lock { lock, until } => {
-                let Val::Bool(taken) = e.state.globals[&held(lock)] else { unreachable!() };
+                let Val::Bool(taken) = e.state.globals[&held(lock)] else {
+                    unreachable!()
+                };
                 when.push(e.terms.not(taken));
                 e.path.clone_from(when);
                 if let Some(until) = until {
@@ -1238,7 +1788,9 @@ impl Run<'_, '_> {
     }
 
     fn op(&self, e: &mut Eval<'_>, op: &Op, line: u32, when: &mut Vec<T>) -> Result<Val> {
-        let Some(place) = op.place() else { return Ok(Val::Unit) };
+        let Some(place) = op.place() else {
+            return Ok(Val::Unit);
+        };
         let index = match &place.index {
             Some(index) => Some(e.tokens(index, line)?),
             None => None,
@@ -1268,7 +1820,10 @@ impl Run<'_, '_> {
         match op {
             Op::Load { until, .. } => {
                 if let Some((name, cond)) = until {
-                    let closure = crate::sugar::toks(&format!("(0..1).all(|{name}| {{ {} }})", render(cond)), line);
+                    let closure = crate::sugar::toks(
+                        &format!("(0..1).all(|{name}| {{ {} }})", render(cond)),
+                        line,
+                    );
                     let v = satisfied(e, &closure, name, current.clone(), line)?;
                     when.push(v);
                     e.path.clone_from(when);
@@ -1300,9 +1855,23 @@ impl Run<'_, '_> {
                 if self.tallied.contains(&place.name) {
                     let ledger = tally(&place.name);
                     let slot = &e.state.slots[self.slot];
-                    let (Val::Int { signed, t }, Val::Int { t: v, .. }) = (slot.locals[&ledger].clone(), v) else { unreachable!() };
-                    let t = e.terms.bin(if *kind == FetchOp::Add { "bvadd" } else { "bvsub" }, t, v);
-                    e.state.slots[self.slot].locals.insert(ledger, Val::Int { signed, t });
+                    let (Val::Int { signed, t }, Val::Int { t: v, .. }) =
+                        (slot.locals[&ledger].clone(), v)
+                    else {
+                        unreachable!()
+                    };
+                    let t = e.terms.bin(
+                        if *kind == FetchOp::Add {
+                            "bvadd"
+                        } else {
+                            "bvsub"
+                        },
+                        t,
+                        v,
+                    );
+                    e.state.slots[self.slot]
+                        .locals
+                        .insert(ledger, Val::Int { signed, t });
                 }
                 Ok(current)
             }
@@ -1311,13 +1880,19 @@ impl Run<'_, '_> {
                 let old = like(e, &current, old, line)?;
                 let mut hit = e.equal(current.clone(), old.clone(), line)?;
                 if *weak {
-                    let spared = e.terms.fresh("the weak cas does not fail spuriously", super::term::BOOL);
+                    let spared = e
+                        .terms
+                        .fresh("the weak cas does not fail spuriously", super::term::BOOL);
                     hit = e.terms.and(&[hit, spared]);
                 }
                 let new = like(e, &current, new, line)?;
                 let kept = e.merge(hit, new, current.clone(), line)?;
                 write(e, kept)?;
-                Ok(Val::Result { ok: hit, good: Box::new(old), bad: Box::new(current) })
+                Ok(Val::Result {
+                    ok: hit,
+                    good: Box::new(old),
+                    bad: Box::new(current),
+                })
             }
             Op::Fence | Op::Choose(_) => Ok(Val::Unit),
         }
@@ -1325,14 +1900,26 @@ impl Run<'_, '_> {
 
     /// An access to a location that some access reaches with a weaker ordering. Its loads may
     /// return anything, which covers every behavior of every memory model.
-    fn unordered(&self, e: &mut Eval<'_>, op: &Op, place: &Place, line: u32, when: &mut Vec<T>) -> Result<Val> {
-        let Some(ty) = self.weak_types(place) else { return refuse(line, format!("the type of `{}`", place.name)) };
+    fn unordered(
+        &self,
+        e: &mut Eval<'_>,
+        op: &Op,
+        place: &Place,
+        line: u32,
+        when: &mut Vec<T>,
+    ) -> Result<Val> {
+        let Some(ty) = self.weak_types(place) else {
+            return refuse(line, format!("the type of `{}`", place.name));
+        };
         let any = |e: &mut Eval<'_>| e.fresh(&ty, &format!("some value of {}", place.name));
         match op {
             Op::Load { until, .. } => {
                 let v = any(e);
                 if let Some((name, cond)) = until {
-                    let closure = crate::sugar::toks(&format!("(0..1).all(|{name}| {{ {} }})", render(cond)), line);
+                    let closure = crate::sugar::toks(
+                        &format!("(0..1).all(|{name}| {{ {} }})", render(cond)),
+                        line,
+                    );
                     let holds = satisfied(e, &closure, name, v.clone(), line)?;
                     when.push(holds);
                     e.path.clone_from(when);
@@ -1352,17 +1939,24 @@ impl Run<'_, '_> {
                 e.tokens(new, line)?;
                 let old = e.coerce(old, &ty, line)?;
                 let ok = e.terms.fresh("the cas succeeds", super::term::BOOL);
-                Ok(Val::Result { ok, good: Box::new(old), bad: Box::new(any(e)) })
+                Ok(Val::Result {
+                    ok,
+                    good: Box::new(old),
+                    bad: Box::new(any(e)),
+                })
             }
             Op::Fence | Op::Choose(_) => Ok(Val::Unit),
         }
     }
 
     fn weak_types(&self, place: &Place) -> Option<Ty> {
-        self.world.constants.get(&weak_marker(&place.name)).and_then(|v| match v {
-            Val::Opaque(ty) => Some(parse_ty(ty)),
-            _ => None,
-        })
+        self.world
+            .constants
+            .get(&weak_marker(&place.name))
+            .and_then(|v| match v {
+                Val::Opaque(ty) => Some(parse_ty(ty)),
+                _ => None,
+            })
     }
 
     fn code(&self, e: &mut Eval<'_>, code: &Code<'_>) -> Result<()> {
@@ -1373,14 +1967,25 @@ impl Run<'_, '_> {
                 e.state.globals.insert(held(lock), Val::Bool(no));
                 Ok(())
             }
-            Code::Dispatch { arms, timeout, line } => e.dispatch(arms, *timeout, *line, self.types),
+            Code::Dispatch {
+                arms,
+                timeout,
+                line,
+            } => e.dispatch(arms, *timeout, *line, self.types),
             Code::Pick { id, arms, line } => {
-                let Some(incoming) = e.incoming.clone() else { return refuse(*line, "a `receive` inside a step") };
+                let Some(incoming) = e.incoming.clone() else {
+                    return refuse(*line, "a `receive` inside a step");
+                };
                 let mut arm = e.terms.bv(64, arms.len() as u64);
                 let mut unmatched = incoming.took;
                 let mut chosen = Vec::new();
                 for (k, a) in arms.iter().enumerate() {
-                    let (fits, _) = e.takes((&a.pattern, a.from.as_deref(), a.guard.as_ref()), &incoming.from, &incoming.message, a.line)?;
+                    let (fits, _) = e.takes(
+                        (&a.pattern, a.from.as_deref(), a.guard.as_ref()),
+                        &incoming.from,
+                        &incoming.message,
+                        a.line,
+                    )?;
                     chosen.push((e.terms.and(&[unmatched, fits]), k as u64));
                     let not = e.terms.not(fits);
                     unmatched = e.terms.and(&[unmatched, not]);
@@ -1391,8 +1996,18 @@ impl Run<'_, '_> {
                 }
                 let handled = e.terms.not(unmatched);
                 e.require(handled, *line);
-                e.set_local(&format!("__dg_arm_{id}"), Val::Int { signed: false, t: arm }, *line)?;
-                let held = Val::Option { some: incoming.took, inner: Box::new(Val::Tuple(vec![incoming.from, incoming.message])) };
+                e.set_local(
+                    &format!("__dg_arm_{id}"),
+                    Val::Int {
+                        signed: false,
+                        t: arm,
+                    },
+                    *line,
+                )?;
+                let held = Val::Option {
+                    some: incoming.took,
+                    inner: Box::new(Val::Tuple(vec![incoming.from, incoming.message])),
+                };
                 e.set_local(&format!("{}{id}", super::mail::KEPT), held, *line)
             }
             Code::Forget(id) => {
@@ -1400,7 +2015,12 @@ impl Run<'_, '_> {
                 let empty = e.zero(&self.types[&name], &name);
                 e.set_local(&name, empty, 0)
             }
-            Code::Start { var, from, to, line } => {
+            Code::Start {
+                var,
+                from,
+                to,
+                line,
+            } => {
                 let (from, to) = (e.tokens(from, *line)?, e.tokens(to, *line)?);
                 e.set_local(var, from, *line)?;
                 e.set_local(&format!("__end_{var}"), to, *line)
@@ -1420,17 +2040,27 @@ fn weak_marker(name: &str) -> String {
 
 /// Records the type of each location whose values are not tracked.
 fn mark_weak(program: &Program, world: &mut World) {
-    for s in program.shared.iter().filter(|s| world.weak.contains(&s.name)) {
+    for s in program
+        .shared
+        .iter()
+        .filter(|s| world.weak.contains(&s.name))
+    {
         if let SharedKind::Atomic { prim } | SharedKind::AtomicArray { prim, .. } = &s.kind {
-            world.constants.insert(weak_marker(&s.name), Val::Opaque(prim.clone()));
+            world
+                .constants
+                .insert(weak_marker(&s.name), Val::Opaque(prim.clone()));
         }
     }
 }
 
 fn satisfied(e: &mut Eval<'_>, closure: &Tokens, name: &str, v: Val, line: u32) -> Result<T> {
     let parsed = super::syntax::expression(closure, line)?;
-    let super::syntax::ExprKind::Method(_, _, args) = *parsed.kind else { unreachable!() };
-    let super::syntax::ExprKind::Closure(_, body) = &*args[0].kind else { unreachable!() };
+    let super::syntax::ExprKind::Method(_, _, args) = *parsed.kind else {
+        unreachable!()
+    };
+    let super::syntax::ExprKind::Closure(_, body) = &*args[0].kind else {
+        unreachable!()
+    };
     let v = e.bind(name, v, body)?;
     e.truth(v, line)
 }
@@ -1440,15 +2070,38 @@ fn satisfied(e: &mut Eval<'_>, closure: &Tokens, name: &str, v: Val, line: u32) 
 fn untyped(before: &Val, after: &Val) -> bool {
     match (before, after) {
         (Val::Opaque(_), _) | (_, Val::Opaque(_)) => false,
-        (Val::Bool(_), Val::Bool(_)) | (Val::Int { .. }, Val::Int { .. }) | (Val::Words { .. }, Val::Words { .. }) | (Val::Unit, Val::Unit) => false,
-        (Val::Map(_), Val::Map(_)) | (Val::Set { .. }, Val::Set { .. }) | (Val::Pid { .. }, Val::Pid { .. }) => false,
-        (Val::Enum { cases: a, .. }, Val::Enum { cases: b, .. }) => a.len() != b.len() || a.iter().zip(b).any(|(a, b)| !matches!(b, Val::Never) && untyped(a, b)),
-        (Val::Struct(_, a), Val::Struct(_, b)) => a.iter().any(|(name, a)| b.get(name).is_none_or(|b| untyped(a, b))),
-        (Val::Array(a), Val::Array(b)) | (Val::Tuple(a), Val::Tuple(b)) => a.len() != b.len() || a.iter().zip(b).any(|(a, b)| untyped(a, b)),
-        (Val::Option { inner: a, .. }, Val::Option { inner: b, .. }) => !matches!(**b, Val::Never) && untyped(a, b),
-        (Val::Result { good: a, bad: c, .. }, Val::Result { good: b, bad: d, .. }) => {
-            [(a, b), (c, d)].into_iter().any(|(a, b)| !matches!(**b, Val::Never) && untyped(a, b))
+        (Val::Bool(_), Val::Bool(_))
+        | (Val::Int { .. }, Val::Int { .. })
+        | (Val::Words { .. }, Val::Words { .. })
+        | (Val::Unit, Val::Unit) => false,
+        (Val::Map(_), Val::Map(_))
+        | (Val::Set { .. }, Val::Set { .. })
+        | (Val::Pid { .. }, Val::Pid { .. }) => false,
+        (Val::Enum { cases: a, .. }, Val::Enum { cases: b, .. }) => {
+            a.len() != b.len()
+                || a.iter()
+                    .zip(b)
+                    .any(|(a, b)| !matches!(b, Val::Never) && untyped(a, b))
         }
+        (Val::Struct(_, a), Val::Struct(_, b)) => a
+            .iter()
+            .any(|(name, a)| b.get(name).is_none_or(|b| untyped(a, b))),
+        (Val::Array(a), Val::Array(b)) | (Val::Tuple(a), Val::Tuple(b)) => {
+            a.len() != b.len() || a.iter().zip(b).any(|(a, b)| untyped(a, b))
+        }
+        (Val::Option { inner: a, .. }, Val::Option { inner: b, .. }) => {
+            !matches!(**b, Val::Never) && untyped(a, b)
+        }
+        (
+            Val::Result {
+                good: a, bad: c, ..
+            },
+            Val::Result {
+                good: b, bad: d, ..
+            },
+        ) => [(a, b), (c, d)]
+            .into_iter()
+            .any(|(a, b)| !matches!(**b, Val::Never) && untyped(a, b)),
         _ => true,
     }
 }
@@ -1457,7 +2110,10 @@ fn like(e: &mut Eval<'_>, current: &Val, v: Val, line: u32) -> Result<Val> {
     match (current, v) {
         (Val::Int { signed, t }, Val::Lit(n)) => {
             let w = e.terms.width(*t);
-            Ok(Val::Int { signed: *signed, t: e.terms.bv(w, n as u64) })
+            Ok(Val::Int {
+                signed: *signed,
+                t: e.terms.bv(w, n as u64),
+            })
         }
         (Val::Int { signed, t }, v @ Val::Lits(_)) => {
             let ty = Ty::Int(e.terms.width(*t), *signed);
@@ -1483,8 +2139,14 @@ fn replaced(e: &mut Eval<'_>, base: Val, index: Val, v: Val, line: u32) -> Resul
         }
         Val::Words { elem, len, words } => {
             let index = e.int(index, 64, line)?;
-            let (Val::Bool(t) | Val::Int { t, .. }) = v else { return refuse(line, "a stored value that is not a word") };
-            Ok(Val::Words { elem, len, words: e.terms.store(words, index, t) })
+            let (Val::Bool(t) | Val::Int { t, .. }) = v else {
+                return refuse(line, "a stored value that is not a word");
+            };
+            Ok(Val::Words {
+                elem,
+                len,
+                words: e.terms.store(words, index, t),
+            })
         }
         _ => refuse(line, "a store to this array"),
     }
@@ -1492,6 +2154,10 @@ fn replaced(e: &mut Eval<'_>, base: Val, index: Val, v: Val, line: u32) -> Resul
 
 impl From<Refusal> for String {
     fn from(r: Refusal) -> String {
-        if r.line == 0 { r.what } else { format!("line {}: {}", r.line, r.what) }
+        if r.line == 0 {
+            r.what
+        } else {
+            format!("line {}: {}", r.line, r.what)
+        }
     }
 }

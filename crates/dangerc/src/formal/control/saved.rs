@@ -47,13 +47,25 @@ impl Fact {
         if tokens.len() > MOST_TOKENS || nesting(tokens) > MOST_NESTED {
             return Err("the fact is too large".into());
         }
-        if tokens.iter().filter(|t| ["forall", "exists", "all", "any"].iter().any(|q| t.is(q))).count() > MOST_QUANTIFIERS {
-            return Err(format!("the fact has more than {MOST_QUANTIFIERS} quantifiers"));
+        if tokens
+            .iter()
+            .filter(|t| ["forall", "exists", "all", "any"].iter().any(|q| t.is(q)))
+            .count()
+            > MOST_QUANTIFIERS
+        {
+            return Err(format!(
+                "the fact has more than {MOST_QUANTIFIERS} quantifiers"
+            ));
         }
         let expr = crate::sugar::quantify(tokens).map_err(|e| e.message)?;
         let parsed = expression(&expr, line).and_then(|e| plain(&e));
         parsed.map_err(|r| r.what)?;
-        Ok(Fact { text: tidy(tokens), expr, line, tried: false })
+        Ok(Fact {
+            text: tidy(tokens),
+            expr,
+            line,
+            tried: false,
+        })
     }
 }
 
@@ -64,9 +76,11 @@ fn tidy(tokens: &[Token]) -> String {
     for (k, t) in tokens.iter().enumerate() {
         let before = k.checked_sub(1).map(|k| &tokens[k]);
         let any = |all: &[&str]| all.iter().any(|s| t.is(s));
-        let after_value = before.is_some_and(|b| b.is_ident() || b.kind == Kind::Literal || b.is(")") || b.is("]"));
+        let after_value = before
+            .is_some_and(|b| b.is_ident() || b.kind == Kind::Literal || b.is(")") || b.is("]"));
         let rest = t.is("..") && tokens.get(k + 1).is_some_and(|n| n.is("}"));
-        let joins = !rest && any(&[",", ";", ":", ".", ")", "]", "..", "..=", "::"]) || (any(&["(", "["]) && after_value && !before.is_some_and(|b| b.is("in")));
+        let joins = !rest && any(&[",", ";", ":", ".", ")", "]", "..", "..=", "::"])
+            || (any(&["(", "["]) && after_value && !before.is_some_and(|b| b.is("in")));
         if !tight && !joins {
             out.push(' ');
         }
@@ -86,7 +100,11 @@ fn nesting(tokens: &[Token]) -> usize {
         } else if any(&[")", "]", "}"]) {
             depth = depth.saturating_sub(1);
         }
-        unary = if any(&["!", "-", "*", "&", "|"]) { unary + 1 } else { 0 };
+        unary = if any(&["!", "-", "*", "&", "|"]) {
+            unary + 1
+        } else {
+            0
+        };
         most = most.max(depth + unary);
     }
     most
@@ -112,11 +130,21 @@ fn plain(e: &Expr) -> Parsed<()> {
 
 /// What a predicate about messages compares or asks of them must be plain too.
 fn about_messages(asked: &Asked) -> Parsed<()> {
-    let ends = [&asked.from, &asked.to].into_iter().flatten().filter_map(|end| end.index.clone());
+    let ends = [&asked.from, &asked.to]
+        .into_iter()
+        .flatten()
+        .filter_map(|end| end.index.clone());
     let values = asked.fields().0.into_iter().map(|(_, value)| value);
     let body = [asked.body.clone()].into_iter();
-    let parts: Vec<Tokens> = if asked.how == How::Is { ends.chain(values.filter(|v| !matches!(v.as_slice(), [one] if one.is("_")))).collect() } else { body.collect() };
-    parts.iter().try_for_each(|part| expression(part, asked.line).and_then(|e| plain(&e)))
+    let parts: Vec<Tokens> = if asked.how == How::Is {
+        ends.chain(values.filter(|v| !matches!(v.as_slice(), [one] if one.is("_"))))
+            .collect()
+    } else {
+        body.collect()
+    };
+    parts
+        .iter()
+        .try_for_each(|part| expression(part, asked.line).and_then(|e| plain(&e)))
 }
 
 /// The facts for one claim under one selection of variants.
@@ -147,7 +175,12 @@ impl Book {
     /// The book beside `source`, or nothing if there is none.
     pub fn load(source: &Path) -> Option<Book> {
         let path = beside(source);
-        let unreadable = |why: String| Some(Book { blocks: Vec::new(), problems: vec![(1, why)] });
+        let unreadable = |why: String| {
+            Some(Book {
+                blocks: Vec::new(),
+                problems: vec![(1, why)],
+            })
+        };
         match std::fs::metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Ok(m) if m.is_file() && m.len() <= MOST_BYTES => {}
@@ -175,7 +208,13 @@ impl Book {
         while at < tokens.len() {
             let line = tokens[at].line;
             let Some((mut block, open)) = header(&tokens, at) else {
-                book.problems.push((line, format!("expected `proof CLAIM {{ .. }}`, found `{}`", tokens[at].text)));
+                book.problems.push((
+                    line,
+                    format!(
+                        "expected `proof CLAIM {{ .. }}`, found `{}`",
+                        tokens[at].text
+                    ),
+                ));
                 at += 1;
                 while at < tokens.len() && header(&tokens, at).is_none() {
                     at += 1;
@@ -185,7 +224,10 @@ impl Book {
             at = open + 1;
             loop {
                 let Some(first) = tokens.get(at) else {
-                    book.problems.push((line, format!("the block of `{}` is not closed", block.claim)));
+                    book.problems.push((
+                        line,
+                        format!("the block of `{}` is not closed", block.claim),
+                    ));
                     break;
                 };
                 if first.is("}") {
@@ -194,10 +236,17 @@ impl Book {
                 }
                 let end = statement(&tokens, at);
                 match &tokens[at..end] {
-                    [word, name] if word.is("hold") && name.is_ident() => block.held.push(name.text.clone()),
-                    [word, name] if word.is("given") && name.is_ident() => block.given.push(name.text.clone()),
+                    [word, name] if word.is("hold") && name.is_ident() => {
+                        block.held.push(name.text.clone())
+                    }
+                    [word, name] if word.is("given") && name.is_ident() => {
+                        block.given.push(name.text.clone())
+                    }
                     [word, ..] if word.is("fact") && count == MOST_FACTS => {
-                        book.problems.push((first.line, format!("only the first {MOST_FACTS} facts are read")));
+                        book.problems.push((
+                            first.line,
+                            format!("only the first {MOST_FACTS} facts are read"),
+                        ));
                     }
                     [word, fact @ ..] if word.is("fact") => match Fact::read(fact, first.line) {
                         Ok(fact) => {
@@ -206,9 +255,19 @@ impl Book {
                         }
                         Err(why) => book.problems.push((first.line, why)),
                     },
-                    _ => book.problems.push((first.line, format!("expected `fact EXPR;`, `hold PARAM;` or `given CLAIM;`, found `{}`", first.text))),
+                    _ => book.problems.push((
+                        first.line,
+                        format!(
+                            "expected `fact EXPR;`, `hold PARAM;` or `given CLAIM;`, found `{}`",
+                            first.text
+                        ),
+                    )),
                 }
-                at = if tokens.get(end).is_some_and(|t| t.is(";")) { end + 1 } else { end };
+                at = if tokens.get(end).is_some_and(|t| t.is(";")) {
+                    end + 1
+                } else {
+                    end
+                };
             }
             book.blocks.push(block);
         }
@@ -216,13 +275,19 @@ impl Book {
     }
 
     pub fn text(&self, source: &Path) -> String {
-        let name = source.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let name = source
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let mut out = format!(
             "// Helper facts for {name}, written by `danger prove {name}`. Every check proves them again\n\
              // from the program, so a wrong fact can fail or cost time but never prove a false claim.\n"
         );
         for block in &self.blocks {
-            let variants = if block.variants.is_empty() { String::new() } else { format!("[{}] ", block.variants.join(", ")) };
+            let variants = if block.variants.is_empty() {
+                String::new()
+            } else {
+                format!("[{}] ", block.variants.join(", "))
+            };
             out.push_str(&format!("\nproof {variants}{} {{\n", block.claim));
             for param in &block.held {
                 out.push_str(&format!("    hold {param};\n"));
@@ -245,7 +310,10 @@ impl Book {
         for block in self.blocks.iter().filter(|b| b.variants == wanted) {
             let all = seeds.get_or_insert_with(Seeds::default);
             all.held.extend(block.held.iter().cloned());
-            all.claims.entry(block.claim.clone()).or_default().extend(block.given.iter().cloned());
+            all.claims
+                .entry(block.claim.clone())
+                .or_default()
+                .extend(block.given.iter().cloned());
             all.add(&block.facts);
         }
         seeds
@@ -256,13 +324,19 @@ impl Book {
         let wanted = sorted(variants);
         self.blocks.retain(|b| b.variants != wanted);
         self.blocks.extend(blocks);
-        self.blocks.sort_by(|a, b| (a.variants.len(), &a.variants).cmp(&(b.variants.len(), &b.variants)));
+        self.blocks
+            .sort_by(|a, b| (a.variants.len(), &a.variants).cmp(&(b.variants.len(), &b.variants)));
         self.problems.clear();
     }
 }
 
 pub fn sorted(variants: &[String]) -> Vec<String> {
-    variants.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect()
+    variants
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// What a proof starts from.
@@ -277,11 +351,29 @@ pub struct Seeds {
 impl Seeds {
     /// The same facts with each merged one split, or nothing if none is merged.
     pub fn split(&self) -> Option<Seeds> {
-        let mut out = Seeds { facts: Vec::new(), ..self.clone() };
+        let mut out = Seeds {
+            facts: Vec::new(),
+            ..self.clone()
+        };
         for fact in &self.facts {
-            let parts = if fact.tried { Vec::new() } else { clause::parts(&fact.text) };
-            let parts: Vec<Fact> = parts.iter().filter_map(|p| Fact::parse(p).ok()).map(|p| Fact { line: fact.line, ..p }).collect();
-            out.add(if parts.is_empty() { std::slice::from_ref(fact) } else { &parts });
+            let parts = if fact.tried {
+                Vec::new()
+            } else {
+                clause::parts(&fact.text)
+            };
+            let parts: Vec<Fact> = parts
+                .iter()
+                .filter_map(|p| Fact::parse(p).ok())
+                .map(|p| Fact {
+                    line: fact.line,
+                    ..p
+                })
+                .collect();
+            out.add(if parts.is_empty() {
+                std::slice::from_ref(fact)
+            } else {
+                &parts
+            });
         }
         (out.facts.len() > self.facts.len()).then_some(out)
     }
@@ -297,17 +389,25 @@ impl Seeds {
         }
         let mut now: BTreeMap<(String, String), String> = BTreeMap::new();
         for (name, said) in named {
-            let Some(places) = places.get(&name) else { continue };
+            let Some(places) = places.get(&name) else {
+                continue;
+            };
             let mut free: Vec<&String> = places.iter().filter(|p| !said.contains(*p)).collect();
             for gone in said.iter().filter(|s| !places.contains(s)) {
-                let best = free.iter().enumerate().map(|(k, p)| (alike(gone, p), k)).max_by_key(|(same, k)| (*same, std::cmp::Reverse(*k)));
+                let best = free
+                    .iter()
+                    .enumerate()
+                    .map(|(k, p)| (alike(gone, p), k))
+                    .max_by_key(|(same, k)| (*same, std::cmp::Reverse(*k)));
                 if let Some((_, k)) = best.filter(|(same, _)| *same >= 50) {
                     now.insert((name.clone(), gone.clone()), free.remove(k).clone());
                 }
             }
         }
         for fact in out.facts.iter_mut().filter(|f| !f.tried) {
-            let changed: Vec<(usize, String)> = positions(&fact.expr).filter_map(|(k, name, said)| Some((k, now.get(&(name, said))?.clone()))).collect();
+            let changed: Vec<(usize, String)> = positions(&fact.expr)
+                .filter_map(|(k, name, said)| Some((k, now.get(&(name, said))?.clone())))
+                .collect();
             for (k, said) in &changed {
                 fact.expr[*k].text = written::text_of(said);
             }
@@ -332,22 +432,44 @@ impl Seeds {
 /// statement.
 fn positions(tokens: &[Token]) -> impl Iterator<Item = (usize, String, String)> + '_ {
     (3..tokens.len()).filter_map(|k| {
-        if !tokens[k].text.starts_with('"') || !tokens[k - 1].is("(") || !tokens[k - 2].is("at") || !tokens[k - 3].is(".") {
+        if !tokens[k].text.starts_with('"')
+            || !tokens[k - 1].is("(")
+            || !tokens[k - 2].is("at")
+            || !tokens[k - 3].is(".")
+        {
             return None;
         }
         let mut of = k.checked_sub(4)?;
         if tokens[of].is("]") {
-            of = tokens[..of].iter().rposition(|t| t.is("["))?.checked_sub(1)?;
+            of = tokens[..of]
+                .iter()
+                .rposition(|t| t.is("["))?
+                .checked_sub(1)?;
         }
-        Some((k, tokens[of].text.clone(), super::syntax::quoted(&tokens[k].text)?))
+        Some((
+            k,
+            tokens[of].text.clone(),
+            super::syntax::quoted(&tokens[k].text)?,
+        ))
     })
 }
 
 /// How much two statements have in common, in percent of their words.
 fn alike(a: &str, b: &str) -> usize {
-    let (a, mut b): (Vec<&str>, Vec<&str>) = (a.split_whitespace().collect(), b.split_whitespace().collect());
+    let (a, mut b): (Vec<&str>, Vec<&str>) = (
+        a.split_whitespace().collect(),
+        b.split_whitespace().collect(),
+    );
     let most = a.len().max(b.len()).max(1);
-    let same = a.iter().filter(|w| b.iter().position(|x| x == *w).map(|k| b.remove(k)).is_some()).count();
+    let same = a
+        .iter()
+        .filter(|w| {
+            b.iter()
+                .position(|x| x == *w)
+                .map(|k| b.remove(k))
+                .is_some()
+        })
+        .count();
     same * 100 / most
 }
 
@@ -370,7 +492,18 @@ fn header(tokens: &[Token], at: usize) -> Option<(Block, usize)> {
         at += 1;
     }
     let claim = tokens.get(at).filter(|t| t.is_ident())?.text.clone();
-    tokens.get(at + 1)?.is("{").then(|| (Block { variants: sorted(&variants), claim, held: Vec::new(), given: Vec::new(), facts: Vec::new() }, at + 1))
+    tokens.get(at + 1)?.is("{").then(|| {
+        (
+            Block {
+                variants: sorted(&variants),
+                claim,
+                held: Vec::new(),
+                given: Vec::new(),
+                facts: Vec::new(),
+            },
+            at + 1,
+        )
+    })
 }
 
 /// The end of the statement at `at`: its `;`, or the bracket that closes the block around it.

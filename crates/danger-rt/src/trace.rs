@@ -21,7 +21,11 @@ use std::path::Path;
 use crate::check::{fine, Model, Options, Status, Verdict};
 use crate::check::{Step, StepError, Successor};
 
-pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (Verdict, Option<String>) {
+pub(super) fn replay_trace<M: Model>(
+    name: &str,
+    path: &Path,
+    _: &Options,
+) -> (Verdict, Option<String>) {
     let recorded = match read_trace(path) {
         Ok(file) => file,
         Err(error) => refuse(format!("{}: {error}", path.display())),
@@ -51,8 +55,13 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
     }
     for invariant in M::invariants() {
         if !(invariant.holds)(&init) {
-            println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", invariant.name);
-            println!("  The observed run starts in a state this model refuses, so its first transition");
+            println!(
+                "\nINVARIANT VIOLATED: `{}` fails in the initial state",
+                invariant.name
+            );
+            println!(
+                "  The observed run starts in a state this model refuses, so its first transition"
+            );
             println!("  cannot be replayed: fix the initial values or the invariant.");
             return (Verdict::Fail, None);
         }
@@ -100,8 +109,16 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
                 }
                 Err(StepError::Panic { message, choices }) => {
                     let overflow = crate::check::is_overflow(&message);
-                    let kind = if overflow { "OVERFLOW" } else { "ASSERTION FAILED" };
-                    println!("\n{kind} in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
+                    let kind = if overflow {
+                        "OVERFLOW"
+                    } else {
+                        "ASSERTION FAILED"
+                    };
+                    println!(
+                        "\n{kind} in {} at {}:\n  {message}",
+                        M::process_name(pid),
+                        M::location(&state, pid)
+                    );
                     println!("  This is observed transition {reported} of {total}. The state it ran from:");
                     if overflow {
                         println!("  An integer went out of its type's range. A `danger build --release` binary would wrap it silently.");
@@ -131,9 +148,15 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
         }
         if let Some(why) = problem {
             println!("\nTRACE VIOLATED: `trace_{reported}`: the observed transition is impossible in the model");
-            println!("  {total} transition{plural} observed, {reported} in. Step {reported}: {why}");
+            println!(
+                "  {total} transition{plural} observed, {reported} in. Step {reported}: {why}"
+            );
             let own_step = [": send to ", ": after `"];
-            if (0..processes).any(|pid| own_step.iter().any(|s| M::location(&state, pid).contains(s))) {
+            if (0..processes).any(|pid| {
+                own_step
+                    .iter()
+                    .any(|s| M::location(&state, pid).contains(s))
+            }) {
                 println!("  In this model a `send`, or the code behind the release of a lock, is a step of its own. A trace from before the change that made it one lacks that step: record it again.");
             }
             let stand_in = ran.first().map(|first| M::describe(&first.state));
@@ -163,7 +186,10 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
             );
         }
         let next = unique.into_iter().next().unwrap();
-        if !M::constraints().iter().all(|check| (check.holds)(&next.state)) {
+        if !M::constraints()
+            .iter()
+            .all(|check| (check.holds)(&next.state))
+        {
             println!("\nINCONCLUSIVE: `trace_{reported}`: the observation leaves this model's declared bounds");
             println!("  A `model {{ ... }}` constraint is false after the recorded transition, so the model does not judge it.");
             print_around(&before, Some(&M::describe(&next.state)));
@@ -173,7 +199,14 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
             );
         }
         let after = M::describe(&next.state);
-        crate::check::words::moved(reported, &M::process_name(pid), &from_here, &M::location(&next.state, pid), &before, &after);
+        crate::check::words::moved(
+            reported,
+            &M::process_name(pid),
+            &from_here,
+            &M::location(&next.state, pid),
+            &before,
+            &after,
+        );
         for refinement in M::refinements() {
             if let Err(why) = refinement.check_step(&state, &next.state) {
                 println!(
@@ -181,7 +214,11 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
                     refinement.kind(),
                     refinement.name()
                 );
-                println!("  The observed transition {reported} of {total} breaks it: {} moves from {}.", M::process_name(pid), from_here);
+                println!(
+                    "  The observed transition {reported} of {total} breaks it: {} moves from {}.",
+                    M::process_name(pid),
+                    from_here
+                );
                 print_around(&before, Some(&M::describe(&next.state)));
                 return (Verdict::Fail, None);
             }
@@ -220,7 +257,9 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
 fn resolve_pid<M: Model>(observed: &ProcRef, processes: usize) -> Result<usize, String> {
     match observed {
         ProcRef::Index(index) if *index < processes => Ok(*index),
-        ProcRef::Index(index) => Err(format!("the trace names process {index}, and this model has {processes}")),
+        ProcRef::Index(index) => Err(format!(
+            "the trace names process {index}, and this model has {processes}"
+        )),
         ProcRef::Name(wanted) => {
             let names: Vec<String> = (0..processes).map(M::process_name).collect();
             let pid = (0..processes).find(|&pid| M::process_name(pid) == *wanted);
@@ -279,7 +318,8 @@ struct Trace {
 /// trace lines. The format is the constrained object documented above;
 /// anything else is an error rather than a guess.
 fn read_trace(path: &Path) -> Result<Trace, String> {
-    let text = std::fs::read_to_string(path).map_err(|error| format!("cannot read the trace: {error}"))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("cannot read the trace: {error}"))?;
     Scanner::new(text.as_bytes()).trace()
 }
 
@@ -310,14 +350,24 @@ impl<'a> Scanner<'a> {
     }
 
     fn line_of(&self, pos: usize) -> usize {
-        1 + self.src[..pos.min(self.src.len())].iter().filter(|&&b| b == b'\n').count()
+        1 + self.src[..pos.min(self.src.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
     }
 
     fn fail(&self, pos: usize, what: &str) -> String {
         let line = self.line_of(pos);
         let text = &self.src[..pos.min(self.src.len())];
-        let start = text.iter().rposition(|&b| b == b'\n').map(|at| at + 1).unwrap_or(0);
-        let around: String = String::from_utf8_lossy(&text[start..]).chars().take(48).collect();
+        let start = text
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|at| at + 1)
+            .unwrap_or(0);
+        let around: String = String::from_utf8_lossy(&text[start..])
+            .chars()
+            .take(48)
+            .collect();
         format!("line {line}, before `{around}...`: {what}")
     }
 
@@ -340,7 +390,11 @@ impl<'a> Scanner<'a> {
         let mut chunks: Vec<u8> = Vec::new();
         let mut escape = false;
         loop {
-            let byte = self.src.get(self.pos).copied().ok_or_else(|| self.fail(self.pos, "the string never closes"))?;
+            let byte = self
+                .src
+                .get(self.pos)
+                .copied()
+                .ok_or_else(|| self.fail(self.pos, "the string never closes"))?;
             self.pos += 1;
             if escape {
                 match byte {
@@ -357,7 +411,9 @@ impl<'a> Scanner<'a> {
                             self.expect(b'u', "expected the low surrogate of a paired escape")?;
                             let low = self.hex4()?;
                             if !(0xDC00..0xE000).contains(&low) {
-                                return Err(self.fail(self.pos, "the surrogate pair is out of order"));
+                                return Err(
+                                    self.fail(self.pos, "the surrogate pair is out of order")
+                                );
                             }
                             0x10000 + (value - 0xD800) * 0x400 + (low - 0xDC00)
                         } else if (0xDC00..0xE000).contains(&value) {
@@ -371,10 +427,17 @@ impl<'a> Scanner<'a> {
                                 chunks.clear();
                                 out.push(character);
                             }
-                            None => return Err(self.fail(self.pos, "the escape is not a character")),
+                            None => {
+                                return Err(self.fail(self.pos, "the escape is not a character"))
+                            }
                         }
                     }
-                    _ => return Err(self.fail(self.pos - 1, format!("unsupported escape `\\{}`", byte as char).as_str())),
+                    _ => {
+                        return Err(self.fail(
+                            self.pos - 1,
+                            format!("unsupported escape `\\{}`", byte as char).as_str(),
+                        ))
+                    }
                 }
                 escape = false;
             } else {
@@ -392,8 +455,14 @@ impl<'a> Scanner<'a> {
     fn hex4(&mut self) -> Result<u32, String> {
         let mut value = 0u32;
         for _ in 0..4 {
-            let byte = self.src.get(self.pos).copied().ok_or_else(|| self.fail(self.pos, "the escape never ends"))?;
-            let digit = (byte as char).to_digit(16).ok_or_else(|| self.fail(self.pos, "the escape wants four hex digits"))?;
+            let byte = self
+                .src
+                .get(self.pos)
+                .copied()
+                .ok_or_else(|| self.fail(self.pos, "the escape never ends"))?;
+            let digit = (byte as char)
+                .to_digit(16)
+                .ok_or_else(|| self.fail(self.pos, "the escape wants four hex digits"))?;
             self.pos += 1;
             value = value * 16 + digit;
         }
@@ -414,7 +483,9 @@ impl<'a> Scanner<'a> {
                     self.pos += 1;
                 }
                 let digits = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or_default();
-                let number = digits.parse::<usize>().map_err(|_| self.fail(start, "the number is out of range"))?;
+                let number = digits
+                    .parse::<usize>()
+                    .map_err(|_| self.fail(start, "the number is out of range"))?;
                 Ok(Value::Number(number))
             }
             _ => Err(self.fail(self.pos, format!("expected one of: {allowed}").as_str())),
@@ -495,7 +566,11 @@ impl<'a> Scanner<'a> {
         let Some(steps) = steps else {
             return Err(self.fail(self.src.len(), "the trace has no `steps` array"));
         };
-        Ok(Trace { description, mode, obsns: steps })
+        Ok(Trace {
+            description,
+            mode,
+            obsns: steps,
+        })
     }
 
     fn steps(&mut self) -> Result<Vec<Observed>, String> {
@@ -527,11 +602,17 @@ impl<'a> Scanner<'a> {
                             if proc.is_some() {
                                 return Err(self.fail(at, "`proc` appears twice in one step"));
                             }
-                            proc = Some(match self.value("a process name (a string or an index)")? {
-                                Value::Null => return Err(self.fail(at, "a step must name the process that made the transition")),
-                                Value::Text(name) => ProcRef::Name(name),
-                                Value::Number(index) => ProcRef::Index(index),
-                            });
+                            proc =
+                                Some(
+                                    match self.value("a process name (a string or an index)")? {
+                                        Value::Null => return Err(self.fail(
+                                            at,
+                                            "a step must name the process that made the transition",
+                                        )),
+                                        Value::Text(name) => ProcRef::Name(name),
+                                        Value::Number(index) => ProcRef::Index(index),
+                                    },
+                                );
                         }
                         "from" => {
                             if from.is_some() {
@@ -540,11 +621,19 @@ impl<'a> Scanner<'a> {
                             match self.value("a statement location or null")? {
                                 Value::Null => from = None,
                                 Value::Text(location) => from = Some(location),
-                                Value::Number(_) => return Err(self.fail(at, "`from` takes a statement location")),
+                                Value::Number(_) => {
+                                    return Err(self.fail(at, "`from` takes a statement location"))
+                                }
                             }
                         }
                         other => {
-                            return Err(self.fail(at, format!("unknown step key `{other}`: a step supports proc and from").as_str()))
+                            return Err(self.fail(
+                                at,
+                                format!(
+                                    "unknown step key `{other}`: a step supports proc and from"
+                                )
+                                .as_str(),
+                            ))
                         }
                     }
                     self.skip_ws();
@@ -559,7 +648,10 @@ impl<'a> Scanner<'a> {
                 }
             }
             let Some(proc) = proc else {
-                return Err(self.fail(self.pos, "a step must name the process that made the transition"));
+                return Err(self.fail(
+                    self.pos,
+                    "a step must name the process that made the transition",
+                ));
             };
             obsns.push(Observed { proc, from });
             self.skip_ws();

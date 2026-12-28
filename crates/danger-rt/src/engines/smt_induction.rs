@@ -47,23 +47,33 @@ pub fn prove_inductive(
     inv_next: &str,
 ) -> SmtResult {
     if logic.is_empty()
-        || !logic.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !logic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || !forms(declarations).is_some_and(|decls| decls.iter().all(|d| declaration(d)))
-        || ![init, trans, inv_cur, inv_next].into_iter().all(single_term)
+        || ![init, trans, inv_cur, inv_next]
+            .into_iter()
+            .all(single_term)
     {
         return SmtResult::Unavailable;
     }
     let header = format!("(set-logic {logic})\n{declarations}\n");
     let base = format!("{header}(assert {init})\n(assert (not {inv_cur}))\n(check-sat)");
     match run_z3(&base) {
-        SmtResult::Counterexample(m) => return SmtResult::Counterexample(format!("base case failed: {m}")),
+        SmtResult::Counterexample(m) => {
+            return SmtResult::Counterexample(format!("base case failed: {m}"))
+        }
         SmtResult::Unavailable => return SmtResult::Unavailable,
         SmtResult::Proved => {}
     }
 
-    let step = format!("{header}(assert {inv_cur})\n(assert {trans})\n(assert (not {inv_next}))\n(check-sat)");
+    let step = format!(
+        "{header}(assert {inv_cur})\n(assert {trans})\n(assert (not {inv_next}))\n(check-sat)"
+    );
     match run_z3(&step) {
-        SmtResult::Counterexample(m) => SmtResult::Counterexample(format!("inductive step CTI: {m}")),
+        SmtResult::Counterexample(m) => {
+            SmtResult::Counterexample(format!("inductive step CTI: {m}"))
+        }
         other => other,
     }
 }
@@ -89,11 +99,15 @@ pub fn prove_inductive_batch(
 ) -> Vec<SmtResult> {
     let valid = !obligations.is_empty()
         && !logic.is_empty()
-        && logic.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && logic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && forms(declarations).is_some_and(|decls| decls.iter().all(|d| declaration(d)))
-        && obligations
-            .iter()
-            .all(|o| [o.init, o.trans, o.inv_cur, o.inv_next].into_iter().all(single_term));
+        && obligations.iter().all(|o| {
+            [o.init, o.trans, o.inv_cur, o.inv_next]
+                .into_iter()
+                .all(single_term)
+        });
     if !valid {
         return obligations.iter().map(|_| SmtResult::Unavailable).collect();
     }
@@ -137,7 +151,11 @@ fn run_batch(obligations: usize, script: &str) -> Option<Vec<SmtResult>> {
         writer.join().ok()?.ok()?;
         result.ok()
     });
-    let Output { status, stderr, stdout } = output?;
+    let Output {
+        status,
+        stderr,
+        stdout,
+    } = output?;
     stream_verdicts(status.success(), &stderr, &stdout, obligations)
 }
 
@@ -146,7 +164,12 @@ fn run_batch(obligations: usize, script: &str) -> Option<Vec<SmtResult>> {
 /// the batch: the whole session reads `None`, and each obligation falls back
 /// to its own `prove_inductive` run. No verdict from one obligation is ever
 /// reused to answer another.
-fn stream_verdicts(success: bool, stderr: &[u8], stdout: &[u8], obligations: usize) -> Option<Vec<SmtResult>> {
+fn stream_verdicts(
+    success: bool,
+    stderr: &[u8],
+    stdout: &[u8],
+    obligations: usize,
+) -> Option<Vec<SmtResult>> {
     if !success || !stderr.is_empty() {
         return None;
     }
@@ -205,11 +228,17 @@ fn single_term(text: &str) -> bool {
     if text.starts_with('(') {
         return forms(text).is_some_and(|terms| terms.len() == 1);
     }
-    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.!?$".contains(&b))
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.!?$".contains(&b))
 }
 
 fn head(form: &str) -> &str {
-    form[1..form.len() - 1].split_ascii_whitespace().next().unwrap_or("")
+    form[1..form.len() - 1]
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or("")
 }
 
 fn declaration(form: &str) -> bool {
@@ -233,10 +262,16 @@ fn prepare(smt: &str) -> Option<String> {
     if commands.pop()? != "(check-sat)" {
         return None;
     }
-    if !commands.iter().all(|c| declaration(c) || matches!(head(c), "set-logic" | "assert")) {
+    if !commands
+        .iter()
+        .all(|c| declaration(c) || matches!(head(c), "set-logic" | "assert"))
+    {
         return None;
     }
-    Some(format!("{}\n(check-sat)\n(echo \"done\")\n", commands.join("\n")))
+    Some(format!(
+        "{}\n(check-sat)\n(echo \"done\")\n",
+        commands.join("\n")
+    ))
 }
 
 /// Run a single SMT-LIB query consisting of a logic selection, declarations
@@ -285,7 +320,9 @@ fn verdict(success: bool, stderr: &[u8], stdout: &[u8]) -> SmtResult {
         return SmtResult::Proved;
     }
     if let Some(model) = text.strip_prefix("sat\ndone\n") {
-        let Some(items) = forms(model) else { return SmtResult::Unavailable };
+        let Some(items) = forms(model) else {
+            return SmtResult::Unavailable;
+        };
         if let [outer] = items.as_slice() {
             let definitions = &outer[1..outer.len() - 1];
             if forms(definitions).is_some_and(|defs| defs.iter().all(|d| head(d) == "define-fun")) {
@@ -350,7 +387,11 @@ mod tests {
                       unsat\ndone\nsat\ndone\n";
         assert_eq!(
             stream_verdicts(true, b"", stream.as_bytes(), 3),
-            Some(vec![SmtResult::Proved, SmtResult::Unavailable, SmtResult::Unavailable])
+            Some(vec![
+                SmtResult::Proved,
+                SmtResult::Unavailable,
+                SmtResult::Unavailable
+            ])
         );
         // A model or any extra line defeats the batching; the whole session
         // then reads unanswered, and the caller reruns each obligation.
@@ -359,7 +400,11 @@ mod tests {
             "unsat\nsat\ndone\n",
             "\nunsat\ndone\n",
         ] {
-            assert_eq!(stream_verdicts(true, b"", reply.as_bytes(), 1), None, "{reply}");
+            assert_eq!(
+                stream_verdicts(true, b"", reply.as_bytes(), 1),
+                None,
+                "{reply}"
+            );
         }
         assert_eq!(
             stream_verdicts(
@@ -371,7 +416,10 @@ mod tests {
             None
         );
         assert_eq!(stream_verdicts(false, b"", batched_stream(), 1), None);
-        assert_eq!(stream_verdicts(true, b"diagnostic", batched_stream(), 1), None);
+        assert_eq!(
+            stream_verdicts(true, b"diagnostic", batched_stream(), 1),
+            None
+        );
     }
 
     fn batched_stream() -> &'static [u8] {
@@ -394,8 +442,18 @@ mod tests {
             inv_cur: "(and (>= a 0) (= a b))",
             inv_next: "(and (>= a2 0) (= a2 b2))",
         };
-        let broken_base = BatchObligation { init, trans, inv_cur: "(> a 0)", inv_next: "(> a2 0)" };
-        let broken_step = BatchObligation { init, trans, inv_cur: "(<= a 5)", inv_next: "(<= a2 5)" };
+        let broken_base = BatchObligation {
+            init,
+            trans,
+            inv_cur: "(> a 0)",
+            inv_next: "(> a2 0)",
+        };
+        let broken_step = BatchObligation {
+            init,
+            trans,
+            inv_cur: "(<= a 5)",
+            inv_next: "(<= a2 5)",
+        };
         for order in [
             vec![proved, broken_base, broken_step],
             vec![broken_base, broken_step, proved],
@@ -439,19 +497,33 @@ mod tests {
         let trans = "(and (= a2 (+ a 1)) (= b2 (+ b 1)))";
         let inv = "(and (>= a 0) (= a b))";
         let inv2 = "(and (>= a2 0) (= a2 b2))";
-        assert_eq!(prove_inductive("QF_LIA", decl, init, trans, inv, inv2), SmtResult::Proved);
+        assert_eq!(
+            prove_inductive("QF_LIA", decl, init, trans, inv, inv2),
+            SmtResult::Proved
+        );
 
         let base = prove_inductive("QF_LIA", decl, init, trans, "(> a 0)", "(> a2 0)");
         assert!(
             matches!(base, SmtResult::Counterexample(ref m) if m.contains("base case") && m.contains("define-fun"))
         );
         let step = prove_inductive("QF_LIA", decl, init, trans, "(<= a 5)", "(<= a2 5)");
-        assert!(matches!(step, SmtResult::Counterexample(ref m) if m.contains("CTI") && m.contains("define-fun")));
+        assert!(
+            matches!(step, SmtResult::Counterexample(ref m) if m.contains("CTI") && m.contains("define-fun"))
+        );
 
         // The bit-vector equivalence checker asks for a model on both paths.
-        assert_eq!(run_z3("(assert false)\n(check-sat)\n(get-model)"), SmtResult::Proved);
-        assert!(matches!(run_z3("(assert true)\n(check-sat)\n(get-model)"), SmtResult::Counterexample(_)));
-        assert_eq!(run_z3("(assert false)\n(assert undeclared)\n(check-sat)"), SmtResult::Unavailable);
+        assert_eq!(
+            run_z3("(assert false)\n(check-sat)\n(get-model)"),
+            SmtResult::Proved
+        );
+        assert!(matches!(
+            run_z3("(assert true)\n(check-sat)\n(get-model)"),
+            SmtResult::Counterexample(_)
+        ));
+        assert_eq!(
+            run_z3("(assert false)\n(assert undeclared)\n(check-sat)"),
+            SmtResult::Unavailable
+        );
     }
 
     #[test]

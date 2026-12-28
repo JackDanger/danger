@@ -2,8 +2,8 @@
 use super::quoted;
 use crate::backend::ExploreOutput;
 use crate::claims::{Overall, Report as ClaimReport};
-use danger_rt::claims::Status;
 use crate::{verdict_of, Invocation, Verdict};
+use danger_rt::claims::Status;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -180,7 +180,11 @@ fn worse(a: u8, b: u8) -> u8 {
         1 => 4,
         _ => 3,
     };
-    if rank(b) > rank(a) { b } else { a }
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
 }
 
 impl Outcome {
@@ -195,13 +199,17 @@ impl Outcome {
         // Change only the final summary, leaving program output inside the trace intact.
         if explorer == "mir" && outcome.status == "pass" && outcome.only_replayed(inv, output) {
             let start = output.stdout.rfind("\nRESULT: ").map_or(0, |i| i + 1);
-            output.stdout.replace_range(start..start + "RESULT: PASS".len(), "RESULT: REPLAYED");
+            output
+                .stdout
+                .replace_range(start..start + "RESULT: PASS".len(), "RESULT: REPLAYED");
             outcome.status = "replayed";
             outcome.verdict = None;
             outcome.code = 0;
             return outcome;
         }
-        let Some(report) = &output.report else { return outcome };
+        let Some(report) = &output.report else {
+            return outcome;
+        };
         let overall = report.overall();
         outcome.code = overall.code();
         outcome.states = report.states().or(outcome.states);
@@ -227,7 +235,9 @@ impl Outcome {
             "error" => "ERROR",
             _ => "INCOMPLETE",
         };
-        let states = self.states.map_or_else(String::new, |n| format!(", {n} states"));
+        let states = self
+            .states
+            .map_or_else(String::new, |n| format!(", {n} states"));
         format!("RESULT: {word}{states}, {}", report.tally())
     }
 
@@ -245,10 +255,9 @@ impl Outcome {
             (0, "PASS") => ("pass", Some(Verdict::Pass)),
             (0, "REPLAYED") => ("replayed", None),
             (1, "FAIL")
-                if output
-                    .stdout
-                    .lines()
-                    .any(|s| s.starts_with("the run faulted: ") || s.starts_with("  the run faulted: ")) =>
+                if output.stdout.lines().any(|s| {
+                    s.starts_with("the run faulted: ") || s.starts_with("  the run faulted: ")
+                }) =>
             {
                 // A fault in the interpreter can include a recorded panic
                 // in the trace. It cannot confirm an expected assertion.
@@ -289,7 +298,12 @@ impl Outcome {
         let cut_states = output
             .stdout
             .lines()
-            .find_map(|line| line.split_once(" of these states broke a `constraint`")?.0.parse().ok())
+            .find_map(|line| {
+                line.split_once(" of these states broke a `constraint`")?
+                    .0
+                    .parse()
+                    .ok()
+            })
             .unwrap_or(0);
         let vacuous = output
             .stdout
@@ -519,16 +533,26 @@ pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> 
 /// A static analysis that finds fault with a program refuses it: no search can overrule that, and
 /// a PASS after it would contradict it. A batch still checks each unaffected sibling.
 pub(crate) fn start_analysis(
-    inv: &Invocation, analysis: Option<&crate::formal::Analysis>, batch: bool,
+    inv: &Invocation,
+    analysis: Option<&crate::formal::Analysis>,
+    batch: bool,
 ) -> Option<ExitCode> {
     let analysis = analysis?;
     let failure = analysis.failure(inv.strict, None).filter(|_| !batch);
     // What an analysis merely observed says nothing that a reader has to act on.
-    let telling = !inv.prove && analysis.report.all_findings().any(|f| f.severity != crate::formal::Severity::Info);
+    let telling = !inv.prove
+        && analysis
+            .report
+            .all_findings()
+            .any(|f| f.severity != crate::formal::Severity::Info);
     if !inv.json && (telling || inv.verbose || inv.optimize || failure.is_some()) {
         print!("{}", analysis.report.to_text(inv.optimize || inv.verbose));
     } else if !inv.json {
-        for finding in analysis.report.all_findings().filter(|f| f.analysis == "saved-proof") {
+        for finding in analysis
+            .report
+            .all_findings()
+            .filter(|f| f.analysis == "saved-proof")
+        {
             println!("warning: {}", finding.message);
         }
     }
@@ -537,36 +561,75 @@ pub(crate) fn start_analysis(
         println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"outcome\":\"refused\",\"verdict\":null,\"exit_code\":{REFUSED},\"error\":{},\"formal\":{}}}",
             quoted(&inv.file.to_string_lossy()), quoted(&failure), analysis.report.to_json());
     } else {
-        println!("\nRESULT: REFUSED, a static analysis finds fault with the program\n  {}", failure.replace('\n', "\n  "));
+        println!(
+            "\nRESULT: REFUSED, a static analysis finds fault with the program\n  {}",
+            failure.replace('\n', "\n  ")
+        );
     }
     Some(ExitCode::from(REFUSED))
 }
 
 /// The commands that test a pass further: what its claims miss, and runs of every length.
-fn further(inv: &Invocation, explorer: &str, result: &Outcome, report: &ClaimReport) -> Vec<(String, &'static str)> {
-    let whole = inv.variants.is_empty() && inv.spec.is_none() && inv.module.is_none() && inv.trace.is_none();
-    if result.status != "pass" || explorer != "local" || !whole || inv.file.extension().is_none_or(|e| e != "dg") {
+fn further(
+    inv: &Invocation,
+    explorer: &str,
+    result: &Outcome,
+    report: &ClaimReport,
+) -> Vec<(String, &'static str)> {
+    let whole = inv.variants.is_empty()
+        && inv.spec.is_none()
+        && inv.module.is_none()
+        && inv.trace.is_none();
+    if result.status != "pass"
+        || explorer != "local"
+        || !whole
+        || inv.file.extension().is_none_or(|e| e != "dg")
+    {
         return Vec::new();
     }
     let command = |name: &str| {
-        let mut args = vec!["danger".into(), name.into(), inv.file.to_string_lossy().into_owned()];
-        args.extend(inv.model.iter().flat_map(|m| ["--model".to_owned(), m.clone()]));
+        let mut args = vec![
+            "danger".into(),
+            name.into(),
+            inv.file.to_string_lossy().into_owned(),
+        ];
+        args.extend(
+            inv.model
+                .iter()
+                .flat_map(|m| ["--model".to_owned(), m.clone()]),
+        );
         command_text(&args)
     };
     let mut out = vec![(command("audit"), "finds bugs that these claims would miss")];
-    if report.rows().iter().any(|r| matches!(r.claim.status, Status::Checked { .. })) {
-        out.push((command("prove"), "looks for a proof that covers runs of every length"));
+    if report
+        .rows()
+        .iter()
+        .any(|r| matches!(r.claim.status, Status::Checked { .. }))
+    {
+        out.push((
+            command("prove"),
+            "looks for a proof that covers runs of every length",
+        ));
     }
     out
 }
 
-fn analysis_json(inv: &Invocation, analysis: Option<&crate::formal::Analysis>) -> Result<String, String> {
-    let Some(analysis) = analysis else { return Ok(String::new()) };
+fn analysis_json(
+    inv: &Invocation,
+    analysis: Option<&crate::formal::Analysis>,
+) -> Result<String, String> {
+    let Some(analysis) = analysis else {
+        return Ok(String::new());
+    };
     if inv.prove {
         analysis.ensure_current()?;
     }
     let name = if inv.prove { "proof" } else { "formal" };
-    Ok(if inv.json { format!(",\"{name}\":{}", analysis.report.to_json()) } else { String::new() })
+    Ok(if inv.json {
+        format!(",\"{name}\":{}", analysis.report.to_json())
+    } else {
+        String::new()
+    })
 }
 
 pub(crate) fn checked_model(
@@ -589,7 +652,10 @@ pub(crate) fn checked_model(
             return ExitCode::from(INVALID);
         }
     };
-    let further = output.report.as_ref().map_or_else(Vec::new, |report| further(inv, explorer, &result, report));
+    let further = output
+        .report
+        .as_ref()
+        .map_or_else(Vec::new, |report| further(inv, explorer, &result, report));
     if inv.json {
         let commands: Vec<String> = further.into_iter().map(|(command, _)| command).collect();
         println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"trace\":{},\"fine\":{},\"options\":[{}],{}{details},\"next\":[{}] }}",
@@ -616,7 +682,10 @@ pub(crate) fn checked_model(
     if let Some(reason) = interrupted(output.exit_code) {
         eprintln!("danger: {reason}");
     } else if output.report.is_none() && result.status == "error" {
-        eprintln!("error: the explorer ended without an answer (exit code {})", output.exit_code);
+        eprintln!(
+            "error: the explorer ended without an answer (exit code {})",
+            output.exit_code
+        );
     }
     ExitCode::from(result.code)
 }
@@ -688,7 +757,10 @@ impl<'a> Report<'a> {
 
     /// Names the models that the MIR explorer runs, where a package has both kinds.
     pub fn in_package(&mut self, modules: &[(String, std::path::PathBuf)]) {
-        self.in_package = modules.iter().map(|(name, _)| crate::cargo::models::label(name).to_owned()).collect();
+        self.in_package = modules
+            .iter()
+            .map(|(name, _)| crate::cargo::models::label(name).to_owned())
+            .collect();
     }
 
     fn explorer_of(&self, module: Option<&str>) -> &'static str {
@@ -817,7 +889,11 @@ impl<'a> Report<'a> {
                 (outcome.status, outcome.code) = ("refused", REFUSED);
             }
             if worse(exit, outcome.code) != exit {
-                status = if outcome.status == "replayed" { "incomplete" } else { outcome.status };
+                status = if outcome.status == "replayed" {
+                    "incomplete"
+                } else {
+                    outcome.status
+                };
                 exit = outcome.code;
             }
             let mut replay = self.replay(Some(name), &case);
@@ -982,7 +1058,10 @@ impl<'a> Report<'a> {
         let mut outcome = outcome;
         if let (Verdict::Proved { claim, given }, Some(report)) = (&case.expected, &output.report) {
             // The search may still be open, but it must not have found a failure.
-            let exact = |g: &std::collections::BTreeSet<String>| g.iter().eq(given.iter().collect::<std::collections::BTreeSet<_>>());
+            let exact = |g: &std::collections::BTreeSet<String>| {
+                g.iter()
+                    .eq(given.iter().collect::<std::collections::BTreeSet<_>>())
+            };
             if report.overall() != Overall::Broken && report.proofs(claim).any(exact) {
                 outcome.verdict = Some(case.expected.clone());
             }
@@ -1037,7 +1116,8 @@ impl<'a> Report<'a> {
         println!("  {mark}  {name:<12}  {mode:<6}  {verdict}{states}{timing}");
         if !ok {
             if outcome.retry_limit.is_none() || self.inv.verbose {
-                let combined = format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end());
+                let combined =
+                    format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end());
                 for line in excerpt(&combined) {
                     println!("    | {line}");
                 }

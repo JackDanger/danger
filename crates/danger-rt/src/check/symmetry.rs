@@ -17,7 +17,10 @@ pub(super) struct Symmetry {
 
 impl Symmetry {
     pub fn none() -> Self {
-        Symmetry { groups: Vec::new(), processes: 0 }
+        Symmetry {
+            groups: Vec::new(),
+            processes: 0,
+        }
     }
 
     pub fn of<M: Model>() -> Self {
@@ -27,7 +30,8 @@ impl Symmetry {
             .into_iter()
             .filter(|group| group.len() > 1 && group.end <= processes)
             .filter(|group| {
-                (group.start + 1..group.end).all(|pid| M::permute(&init, &swap(processes, pid - 1, pid)) == init)
+                (group.start + 1..group.end)
+                    .all(|pid| M::permute(&init, &swap(processes, pid - 1, pid)) == init)
             })
             .collect();
         Symmetry { groups, processes }
@@ -43,7 +47,10 @@ impl Symmetry {
         let mut to: Vec<usize> = (0..self.processes).collect();
         let mut moved = false;
         for group in &self.groups {
-            let mut order: Vec<(u64, usize)> = group.clone().map(|pid| (M::process_key(&state, pid), pid)).collect();
+            let mut order: Vec<(u64, usize)> = group
+                .clone()
+                .map(|pid| (M::process_key(&state, pid), pid))
+                .collect();
             order.sort();
             for (slot, (_, pid)) in group.clone().zip(order) {
                 to[pid] = slot;
@@ -59,31 +66,51 @@ impl Symmetry {
 
     /// Calls `visit` with a relabeling for each distinct way to relabel all of `states` at once,
     /// the identity first, until it answers.
-    pub fn relabelings<M: Model, T>(&self, states: &[&M::State], mut visit: impl FnMut(&[usize]) -> Option<T>) -> Option<T> {
+    pub fn relabelings<M: Model, T>(
+        &self,
+        states: &[&M::State],
+        mut visit: impl FnMut(&[usize]) -> Option<T>,
+    ) -> Option<T> {
         let mut alike: Vec<usize> = (0..self.processes).collect();
         for group in &self.groups {
             for pid in group.clone() {
                 let same = |other: usize| {
-                    states.iter().all(|s| M::process_key(s, pid) == M::process_key(s, other))
-                        && states.iter().all(|s| M::permute(s, &swap(self.processes, pid, other)) == **s)
+                    states
+                        .iter()
+                        .all(|s| M::process_key(s, pid) == M::process_key(s, other))
+                        && states
+                            .iter()
+                            .all(|s| M::permute(s, &swap(self.processes, pid, other)) == **s)
                 };
-                if let Some(first) = (group.start..pid).find(|&other| alike[other] == other && same(other)) {
+                if let Some(first) =
+                    (group.start..pid).find(|&other| alike[other] == other && same(other))
+                {
                     alike[pid] = first;
                 }
             }
         }
-        let slots: Vec<(usize, usize)> =
-            self.groups.iter().enumerate().flat_map(|(g, group)| group.clone().map(move |slot| (g, slot))).collect();
+        let slots: Vec<(usize, usize)> = self
+            .groups
+            .iter()
+            .enumerate()
+            .flat_map(|(g, group)| group.clone().map(move |slot| (g, slot)))
+            .collect();
         let mut to: Vec<usize> = (0..self.processes).collect();
         let mut used = vec![false; self.processes];
         self.place(&slots, &alike, &mut to, &mut used, &mut visit)
     }
 
     fn place<T>(
-        &self, slots: &[(usize, usize)], alike: &[usize], to: &mut [usize], used: &mut [bool],
+        &self,
+        slots: &[(usize, usize)],
+        alike: &[usize],
+        to: &mut [usize],
+        used: &mut [bool],
         visit: &mut impl FnMut(&[usize]) -> Option<T>,
     ) -> Option<T> {
-        let Some((&(group, slot), rest)) = slots.split_first() else { return visit(to) };
+        let Some((&(group, slot), rest)) = slots.split_first() else {
+            return visit(to);
+        };
         let group = self.groups[group].clone();
         let mut tried = Vec::new();
         for pid in std::iter::once(slot).chain(group.filter(|&pid| pid != slot)) {

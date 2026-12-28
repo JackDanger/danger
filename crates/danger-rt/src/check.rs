@@ -17,10 +17,10 @@ pub mod packed;
 #[cfg(test)]
 mod tests;
 use history::History;
-use symmetry::Symmetry;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::Instant;
+use symmetry::Symmetry;
 
 use crate::claims::{Answers, Claim, Growing, Kind, Scope, Status as Answer, ANSWERS};
 use crate::oracle::{Oracle, StepLimit, STEP_FUEL};
@@ -98,7 +98,11 @@ pub(crate) mod words {
 
     #[inline(never)]
     pub fn panic(overflow: bool, who: &str, at: &str, message: &str, choices: &[usize]) {
-        let kind = if overflow { "OVERFLOW" } else { "ASSERTION FAILED" };
+        let kind = if overflow {
+            "OVERFLOW"
+        } else {
+            "ASSERTION FAILED"
+        };
         say!("\n{kind} in {who} at {at}:\n  {message}");
         if overflow {
             say!("  An integer went out of its type's range. A `danger build --release` binary would wrap it silently.");
@@ -163,7 +167,9 @@ pub(crate) mod words {
 
     #[inline(never)]
     pub fn slow_storage(states: usize, spilled: usize) {
-        let mibs = std::env::var_os("DANGER_STATE_MEMORY_MB").and_then(|v| v.to_str().and_then(|s| s.parse::<u64>().ok())).unwrap_or(256);
+        let mibs = std::env::var_os("DANGER_STATE_MEMORY_MB")
+            .and_then(|v| v.to_str().and_then(|s| s.parse::<u64>().ok()))
+            .unwrap_or(256);
         say!("stopped after {states} states, {spilled} of them spilled to the state file");
         say!(
             "  Re-reading older states from the state file now dominates the run: each\n  new state costs about 19\u{b5}s of disk reading, so finishing would take more than a\n  minute. Raise DANGER_STATE_MEMORY_MB (currently {mibs} MiB) so the visited set stays\n  in memory, shrink the model's bounds, or pass --allow-slow-storage to keep going."
@@ -182,7 +188,12 @@ pub(crate) mod words {
 
     /// What the search is of. `counts` holds processes, invariants, properties and refinements.
     #[inline(never)]
-    pub fn opening(name: &str, counts: [usize; 4], fair: Option<[Vec<String>; 2]>, groups: &[(String, String, usize)]) {
+    pub fn opening(
+        name: &str,
+        counts: [usize; 4],
+        fair: Option<[Vec<String>; 2]>,
+        groups: &[(String, String, usize)],
+    ) {
         let nouns = [
             ("process", "processes"),
             ("invariant", "invariants"),
@@ -222,13 +233,25 @@ pub(crate) mod words {
 
     #[inline(never)]
     pub fn cycle(from: usize, to: usize) {
-        say!("  ---- from here the behavior repeats forever: steps {from} to {to} form a cycle ----");
+        say!(
+            "  ---- from here the behavior repeats forever: steps {from} to {to} form a cycle ----"
+        );
     }
 
     /// One step of a trace, with what it changed.
     #[inline(never)]
-    pub fn moved(number: usize, who: &str, from: &str, to: &str, before: &[(String, String)], after: &[(String, String)]) {
-        say!("  {number:>3}. {who:<14} {from}\n         {:<14} -> {to}", "");
+    pub fn moved(
+        number: usize,
+        who: &str,
+        from: &str,
+        to: &str,
+        before: &[(String, String)],
+        after: &[(String, String)],
+    ) {
+        say!(
+            "  {number:>3}. {who:<14} {from}\n         {:<14} -> {to}",
+            ""
+        );
         for ((key, old), (_, new)) in before.iter().zip(after) {
             if old != new && !key.ends_with(".pc") {
                 say!("         {key}: {old} -> {new}");
@@ -262,7 +285,12 @@ fn family(name: &str) -> &str {
 
 /// The line that a process position names.
 fn line_of(location: &str) -> Option<u32> {
-    location.strip_prefix("line ")?.split(':').next()?.parse().ok()
+    location
+        .strip_prefix("line ")?
+        .split(':')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// What a search found out, beside its verdict.
@@ -326,30 +354,59 @@ impl Widths {
 /// Of the words that grew or shrank from each point of a run to the next, the one to name.
 /// `points` holds the words of the run's first state, three spaced evenly along it, and its last.
 fn growing(points: &[Vec<(String, String)>], steady: bool) -> Option<Growing> {
-    let measure = |text: &str| text.parse::<i128>().map_or((false, text.len() as i128), |n| (true, n));
+    let measure = |text: &str| {
+        text.parse::<i128>()
+            .map_or((false, text.len() as i128), |n| (true, n))
+    };
     let mut found: Option<Growing> = None;
     for (k, (name, _)) in points.first()?.iter().enumerate() {
-        let Some(at) = points.iter().map(|p| p.get(k).map(|(_, text)| measure(text))).collect::<Option<Vec<_>>>() else { continue };
+        let Some(at) = points
+            .iter()
+            .map(|p| p.get(k).map(|(_, text)| measure(text)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
         let (first, last) = (at[0].1, at[at.len() - 1].1);
         let up = first < last;
-        let along = |least: i128| at.windows(2).all(|w| if up { w[1].1 - w[0].1 >= least } else { w[0].1 - w[1].1 >= least });
+        let along = |least: i128| {
+            at.windows(2).all(|w| {
+                if up {
+                    w[1].1 - w[0].1 >= least
+                } else {
+                    w[0].1 - w[1].1 >= least
+                }
+            })
+        };
         let numeric = at.iter().all(|a| a.0);
         // In a wide search each word may move on only a part of the way, so there it has to go far.
         let far = last.abs_diff(first) >= 256 && along(0);
         if !(numeric || at.iter().all(|a| !a.0)) || !(steady && along(1) || far) {
             continue;
         }
-        let step = if far { 100 } else { at[1].1.abs_diff(first).min(100) as i128 };
+        let step = if far {
+            100
+        } else {
+            at[1].1.abs_diff(first).min(100) as i128
+        };
         let word = name.strip_prefix("aux ").unwrap_or(name);
         let plain = word.chars().all(|c| c.is_alphanumeric() || c == '_');
         let constraint = (plain && numeric).then(|| match up {
             true => format!("{word} < {}", first + step),
             false => format!("{word} > {}", first - step),
         });
-        let to = if numeric { last.to_string() } else { String::new() };
+        let to = if numeric {
+            last.to_string()
+        } else {
+            String::new()
+        };
         let better = constraint.is_some();
         if found.is_none() || better {
-            found = Some(Growing { word: word.to_owned(), to, constraint });
+            found = Some(Growing {
+                word: word.to_owned(),
+                to,
+                constraint,
+            });
         }
         if better {
             break;
@@ -379,7 +436,15 @@ impl Found {
     fn broke(&mut self, kind: Kind, id: &str, line: Option<u32>, reason: String) {
         let trace = Some(evidence().trim_matches('\n').to_owned());
         let status = Answer::Broken { trace };
-        self.broken.push(Claim { kind, id: id.to_owned(), line, status, reason, next: String::new(), accepted: None });
+        self.broken.push(Claim {
+            kind,
+            id: id.to_owned(),
+            line,
+            status,
+            reason,
+            next: String::new(),
+            accepted: None,
+        });
     }
 }
 
@@ -440,7 +505,9 @@ impl<S, A: PartialEq + Debug> Refinement<S> for RefinementOf<S, A> {
         if (self.init)(&a) {
             Ok(())
         } else {
-            Err(format!("the initial state maps to {a:?}, which the abstract Init rejects"))
+            Err(format!(
+                "the initial state maps to {a:?}, which the abstract Init rejects"
+            ))
         }
     }
 
@@ -501,8 +568,17 @@ struct Unanswered {
 
 impl Unanswered {
     fn print(&self) {
-        let what = if is_overflow(&self.message) { "OVERFLOW" } else { "ASSERTION FAILED" };
-        say!("\n{what} in {} `{}`:\n  {}", self.kind, self.name, self.message);
+        let what = if is_overflow(&self.message) {
+            "OVERFLOW"
+        } else {
+            "ASSERTION FAILED"
+        };
+        say!(
+            "\n{what} in {} `{}`:\n  {}",
+            self.kind,
+            self.name,
+            self.message
+        );
         say!("  It panicked instead of being true or false in the last state below: for example an index out of range or an unwrap of None.");
     }
 }
@@ -512,12 +588,18 @@ fn ask<T>(kind: &'static str, name: &str, predicate: impl FnOnce() -> T) -> Resu
     catch_unwind(AssertUnwindSafe(predicate)).map_err(|_| Unanswered {
         kind,
         name: name.to_string(),
-        message: PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default(),
+        message: PANIC_MESSAGE
+            .with(|m| m.borrow_mut().take())
+            .unwrap_or_default(),
     })
 }
 
 /// The first of these that is false in the state.
-fn first_broken<'a, S>(kind: &'static str, all: &'a [Invariant<S>], state: &S) -> Result<Option<&'a Invariant<S>>, Unanswered> {
+fn first_broken<'a, S>(
+    kind: &'static str,
+    all: &'a [Invariant<S>],
+    state: &S,
+) -> Result<Option<&'a Invariant<S>>, Unanswered> {
     for predicate in all {
         if !ask(kind, &predicate.name, || (predicate.holds)(state))? {
             return Ok(Some(predicate));
@@ -660,8 +742,14 @@ impl Options {
                     let value = args.next().unwrap_or_default();
                     options.max_states = value
                         .replace('_', "")
-                        .parse().ok().filter(|&n| n > 0)
-                        .unwrap_or_else(|| refuse_option(format!("--max-states needs a positive integer, got `{value}`")))
+                        .parse()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .unwrap_or_else(|| {
+                            refuse_option(format!(
+                                "--max-states needs a positive integer, got `{value}`"
+                            ))
+                        })
                 }
                 "--no-liveness" => options.check_liveness = false,
                 "--no-symmetry" => options.symmetry = false,
@@ -672,7 +760,9 @@ impl Options {
                     let value = args.next().unwrap_or_default();
                     let path = PathBuf::from(&value);
                     if value.is_empty() || !path.is_file() {
-                        refuse_option(format!("--trace needs the path of an observed trace file, got `{value}`"));
+                        refuse_option(format!(
+                            "--trace needs the path of an observed trace file, got `{value}`"
+                        ));
                     }
                     options.trace = Some(path);
                 }
@@ -689,7 +779,9 @@ impl Options {
 struct StateHash(u64);
 
 impl Default for StateHash {
-    fn default() -> Self { Self(1) }
+    fn default() -> Self {
+        Self(1)
+    }
 }
 
 impl Hasher for StateHash {
@@ -923,27 +1015,62 @@ fn conclude(verdict: &Verdict, why: Option<String>, started: Instant) -> ! {
 
 /// Hands the answers to the `danger` process that asked for them.
 fn leave(answers: &Answers) {
-    let Some(path) = std::env::var_os(ANSWERS) else { return };
+    let Some(path) = std::env::var_os(ANSWERS) else {
+        return;
+    };
     if let Err(error) = std::fs::write(&path, answers.encode()) {
-        eprintln!("error: cannot write the answers to {}: {error}", PathBuf::from(path).display());
+        eprintln!(
+            "error: cannot write the answers to {}: {error}",
+            PathBuf::from(path).display()
+        );
         std::process::exit(70);
     }
 }
 
 /// Every claim of the model with what the search says of it.
 fn answers<M: Model>(verdict: &Verdict, found: Found, states: usize, options: &Options) -> Answers {
-    let mut named: Vec<(Kind, String)> = M::invariants().into_iter().map(|i| (Kind::Invariant, i.name)).collect();
-    named.extend(M::refinements().iter().map(|r| (r.claim(), r.name().to_owned())));
+    let mut named: Vec<(Kind, String)> = M::invariants()
+        .into_iter()
+        .map(|i| (Kind::Invariant, i.name))
+        .collect();
+    named.extend(
+        M::refinements()
+            .iter()
+            .map(|r| (r.claim(), r.name().to_owned())),
+    );
     let mut properties: Vec<String> = M::properties().into_iter().map(|p| p.name).collect();
     properties.extend(M::persistence().into_iter().map(|p| p.name));
-    settle(named, &properties, M::mir_decides(), verdict, found, states, options)
+    settle(
+        named,
+        &properties,
+        M::mir_decides(),
+        verdict,
+        found,
+        states,
+        options,
+    )
 }
 
 fn settle(
-    mut named: Vec<(Kind, String)>, properties: &[String], mir_decides: bool, verdict: &Verdict, mut found: Found, states: usize,
+    mut named: Vec<(Kind, String)>,
+    properties: &[String],
+    mir_decides: bool,
+    verdict: &Verdict,
+    mut found: Found,
+    states: usize,
     options: &Options,
 ) -> Answers {
-    let fix = || format!("fix {}, then check again", found.broken.iter().map(|c| format!("`{}`", c.id)).collect::<Vec<_>>().join(", "));
+    let fix = || {
+        format!(
+            "fix {}, then check again",
+            found
+                .broken
+                .iter()
+                .map(|c| format!("`{}`", c.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
     let first = found.broken.first().map_or("a failure", |c| c.id.as_str());
     let (mut stopped, mut resume) = match found.end.as_ref().unwrap_or(verdict) {
         Verdict::Fail => (format!("the search stopped at the run that breaks `{first}`, before it saw every state"), String::new()),
@@ -974,21 +1101,50 @@ fn settle(
     };
     if !found.broken.is_empty() {
         resume = fix();
-    } else if let Some(Growing { word, to, constraint }) = &found.growing {
-        let moved = if constraint.as_ref().is_some_and(|c| c.contains('>')) { "falling" } else { "growing" };
-        let to = if to.is_empty() { String::new() } else { format!(", to {to}") };
+    } else if let Some(Growing {
+        word,
+        to,
+        constraint,
+    }) = &found.growing
+    {
+        let moved = if constraint.as_ref().is_some_and(|c| c.contains('>')) {
+            "falling"
+        } else {
+            "growing"
+        };
+        let to = if to.is_empty() {
+            String::new()
+        } else {
+            format!(", to {to}")
+        };
         stopped.push_str(&format!(". `{word}` kept {moved}{to}: unless something bounds it, no larger bound on the states is enough"));
         resume.clear();
     }
     let crashed: Vec<String> = found.crashed.iter().map(|id| format!("`{id}`")).collect();
-    let scope = if found.cut > 0 { Scope::Constrained } else { Scope::Model };
+    let scope = if found.cut > 0 {
+        Scope::Constrained
+    } else {
+        Scope::Model
+    };
     let race = found.race.take();
-    let refused = race.clone().filter(|_| matches!(verdict, Verdict::NotRobust));
+    let refused = race
+        .clone()
+        .filter(|_| matches!(verdict, Verdict::NotRobust));
     let (silent, growing) = (std::mem::take(&mut found.silent), found.growing.take());
-    let fix = if found.broken.is_empty() { String::new() } else { resume.clone() };
-    let families: BTreeSet<String> = properties.iter().map(|name| family(name).to_owned()).collect();
+    let fix = if found.broken.is_empty() {
+        String::new()
+    } else {
+        resume.clone()
+    };
+    let families: BTreeSet<String> = properties
+        .iter()
+        .map(|name| family(name).to_owned())
+        .collect();
     named.extend(families.into_iter().map(|name| (Kind::LeadsTo, name)));
-    named.extend([Kind::Panic, Kind::Overflow, Kind::Deadlock, Kind::Leak].map(|kind| (kind, kind.slug().to_owned())));
+    named.extend(
+        [Kind::Panic, Kind::Overflow, Kind::Deadlock, Kind::Leak]
+            .map(|kind| (kind, kind.slug().to_owned())),
+    );
     let undecided = |reason: String, next: String| (Answer::Unchecked, reason, next);
     let claims = named.into_iter().map(|(kind, id)| {
         if let Some(at) = found.broken.iter().position(|c| c.id == id) {
@@ -1027,7 +1183,14 @@ fn settle(
         };
         Claim { kind, id, line: None, status, reason, next, accepted: None }
     });
-    Answers { claims: claims.collect(), refused, states: Some(states as u64), cut: found.cut, stopped: matches!(verdict, Verdict::Incomplete), growing }
+    Answers {
+        claims: claims.collect(),
+        refused,
+        states: Some(states as u64),
+        cut: found.cut,
+        stopped: matches!(verdict, Verdict::Incomplete),
+        growing,
+    }
 }
 
 fn replay_diverged() -> ! {
@@ -1039,7 +1202,10 @@ fn replay_diverged() -> ! {
 }
 
 pub(crate) enum StepError {
-    Panic { message: String, choices: Vec<usize> },
+    Panic {
+        message: String,
+        choices: Vec<usize>,
+    },
     StepLimit,
 }
 
@@ -1061,38 +1227,56 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
         let mut oracle = Oracle::new(self.prefix.take()?);
         let mut successor = self.state.clone();
         let pid = self.pid;
-        Some(match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
-            Err(payload) if payload.is::<StepLimit>() => Err(StepError::StepLimit),
-            Err(_) => {
-                let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default();
-                self.prefix = oracle.next_prefix();
-                Err(StepError::Panic { message, choices: oracle.choices_made().to_vec() })
-            }
-            Ok(Status::Ran) => {
-                let sender = match oracle.received_from {
-                    Some(sender) => sender as u16,
-                    None if M::is_strong(pid) => STRONG_PROCESS,
-                    None => NO_SENDER,
-                };
-                self.prefix = oracle.next_prefix();
-                Ok(Step::Ran(Successor { state: successor, sender, spurious: oracle.spurious }))
-            }
-            Ok(other) => {
-                // This leaf consumed a choice too. Keep its replay ordinal
-                // and try the next prefix from the original state.
-                self.prefix = oracle.next_prefix();
-                Ok(Step::Stopped(other))
-            }
-        })
+        Some(
+            match catch_unwind(AssertUnwindSafe(|| {
+                M::step(&mut successor, pid, &mut oracle)
+            })) {
+                Err(payload) if payload.is::<StepLimit>() => Err(StepError::StepLimit),
+                Err(_) => {
+                    let message = PANIC_MESSAGE
+                        .with(|m| m.borrow_mut().take())
+                        .unwrap_or_default();
+                    self.prefix = oracle.next_prefix();
+                    Err(StepError::Panic {
+                        message,
+                        choices: oracle.choices_made().to_vec(),
+                    })
+                }
+                Ok(Status::Ran) => {
+                    let sender = match oracle.received_from {
+                        Some(sender) => sender as u16,
+                        None if M::is_strong(pid) => STRONG_PROCESS,
+                        None => NO_SENDER,
+                    };
+                    self.prefix = oracle.next_prefix();
+                    Ok(Step::Ran(Successor {
+                        state: successor,
+                        sender,
+                        spurious: oracle.spurious,
+                    }))
+                }
+                Ok(other) => {
+                    // This leaf consumed a choice too. Keep its replay ordinal
+                    // and try the next prefix from the original state.
+                    self.prefix = oracle.next_prefix();
+                    Ok(Step::Stopped(other))
+                }
+            },
+        )
     }
 }
 
 /// Produce a single successor at a time. Even the first step of a model
 /// may branch more ways than can be kept in memory at once.
 pub(crate) fn successors<'a, M: Model + 'a>(
-    state: &'a M::State, pid: usize,
+    state: &'a M::State,
+    pid: usize,
 ) -> impl Iterator<Item = Result<Step<M::State>, StepError>> + 'a {
-    Successors::<M> { state, pid, prefix: Some(Vec::new()) }
+    Successors::<M> {
+        state,
+        pid,
+        prefix: Some(Vec::new()),
+    }
 }
 
 // Approximate the space for a full snapshot, including heap-backed data.
@@ -1101,15 +1285,21 @@ pub(crate) fn successors<'a, M: Model + 'a>(
 struct StateSize(usize);
 
 impl Hasher for StateSize {
-    fn finish(&self) -> u64 { self.0 as u64 }
-    fn write(&mut self, bytes: &[u8]) { self.0 = self.0.saturating_add(bytes.len()); }
+    fn finish(&self) -> u64 {
+        self.0 as u64
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = self.0.saturating_add(bytes.len());
+    }
 }
 
 fn replay_choice<M: Model>(state: &M::State, pid: usize, choice: usize) -> M::State {
     let step = successors::<M>(state, pid).nth(choice);
     // Replay must not report a race on the next real edge.
     crate::hb::take();
-    let Some(Ok(Step::Ran(next))) = step else { replay_diverged() };
+    let Some(Ok(Step::Ran(next))) = step else {
+        replay_diverged()
+    };
     next.state
 }
 
@@ -1157,9 +1347,20 @@ type Shows<'a, S> = &'a dyn Fn(&S, &S) -> bool;
 impl<M: Model> Explorer<M> {
     fn new(name: &str, options: &Options, history: History) -> Self {
         let processes = M::processes(&M::init());
-        assert!(processes <= 64, "the prototype checker supports at most 64 processes");
-        let properties = if options.check_liveness { M::properties() } else { Vec::new() };
-        let persistence = if options.check_liveness { M::persistence() } else { Vec::new() };
+        assert!(
+            processes <= 64,
+            "the prototype checker supports at most 64 processes"
+        );
+        let properties = if options.check_liveness {
+            M::properties()
+        } else {
+            Vec::new()
+        };
+        let persistence = if options.check_liveness {
+            M::persistence()
+        } else {
+            Vec::new()
+        };
         let checks_liveness = !properties.is_empty() || !persistence.is_empty();
         SPLITS_LOCKS.store(checks_liveness, std::sync::atomic::Ordering::Relaxed);
         let liveness = checks_liveness.then(|| Liveness {
@@ -1170,7 +1371,9 @@ impl<M: Model> Explorer<M> {
             goals_at_rest: vec![true; properties.len()],
             cuts: GoalCuts::new(properties.len()),
             persistent_at_rest: vec![true; persistence.len()],
-            fair: (0..processes).filter(|&p| M::is_fair(p)).fold(0, |mask, p| mask | 1 << p),
+            fair: (0..processes)
+                .filter(|&p| M::is_fair(p))
+                .fold(0, |mask, p| mask | 1 << p),
         });
         Explorer {
             name: name.to_string(),
@@ -1193,7 +1396,11 @@ impl<M: Model> Explorer<M> {
             liveness,
             outside: HashSet::new(),
             race: None,
-            symmetry: if options.symmetry && !checks_liveness { Symmetry::of::<M>() } else { Symmetry::none() },
+            symmetry: if options.symmetry && !checks_liveness {
+                Symmetry::of::<M>()
+            } else {
+                Symmetry::none()
+            },
             found: RefCell::default(),
         }
     }
@@ -1202,7 +1409,9 @@ impl<M: Model> Explorer<M> {
     fn broke(&mut self, kind: Kind, id: &str, line: Option<u32>, reason: String) {
         let found = self.found.get_mut();
         if found.broken.is_empty() {
-            self.limit = self.limit.min(self.history.len().saturating_mul(2).max(PAST_FAILURE));
+            self.limit = self
+                .limit
+                .min(self.history.len().saturating_mul(2).max(PAST_FAILURE));
         }
         found.broke(kind, id, line, reason);
     }
@@ -1211,13 +1420,22 @@ impl<M: Model> Explorer<M> {
         self.found.borrow().has(id)
     }
 
-    fn admit(&mut self, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
+    fn admit(
+        &mut self,
+        hash: u64,
+        hash2: u64,
+        parent: usize,
+        pid: usize,
+        choice: usize,
+    ) -> io::Result<usize> {
         self.history.push(hash, hash2, parent, pid, choice)
     }
 
     /// Records what the liveness properties say about the state just admitted.
     fn record_properties(&mut self, state: &M::State) -> Result<(), Unanswered> {
-        let Some(live) = &mut self.liveness else { return Ok(()) };
+        let Some(live) = &mut self.liveness else {
+            return Ok(());
+        };
         for (k, property) in self.properties.iter().enumerate() {
             live.p[k].push(ask("property", &property.name, || (property.p)(state))?);
             live.q[k].push(ask("property", &property.name, || (property.q)(state))?);
@@ -1228,20 +1446,45 @@ impl<M: Model> Explorer<M> {
         Ok(())
     }
 
-    fn unanswered(&mut self, why: &Unanswered, at: usize, last: Option<LastStep>) -> io::Result<()> {
-        let kind = if is_overflow(&why.message) { Kind::Overflow } else { Kind::Panic };
+    fn unanswered(
+        &mut self,
+        why: &Unanswered,
+        at: usize,
+        last: Option<LastStep>,
+    ) -> io::Result<()> {
+        let kind = if is_overflow(&why.message) {
+            Kind::Overflow
+        } else {
+            Kind::Panic
+        };
         self.found.get_mut().panicked(&why.name, kind);
         if self.knows(kind.slug()) {
             return Ok(());
         }
         why.print();
         self.print_shown(at, last, &|a, b| {
-            let on_state = self.invariants.iter().filter(|i| i.name == why.name && why.kind == "invariant")
+            let on_state = self
+                .invariants
+                .iter()
+                .filter(|i| i.name == why.name && why.kind == "invariant")
                 .any(|i| ask("", "", || (i.holds)(b)).is_err());
-            on_state || !["invariant", "transition", "refinement"].contains(&why.kind)
-                || self.refinements.iter().filter(|r| r.name() == why.name).any(|r| ask("", "", || r.check_step(a, b)).is_err())
+            on_state
+                || !["invariant", "transition", "refinement"].contains(&why.kind)
+                || self
+                    .refinements
+                    .iter()
+                    .filter(|r| r.name() == why.name)
+                    .any(|r| ask("", "", || r.check_step(a, b)).is_err())
         })?;
-        self.broke(kind, kind.slug(), None, format!("{} `{}` panicked instead of being true or false: {}", why.kind, why.name, why.message));
+        self.broke(
+            kind,
+            kind.slug(),
+            None,
+            format!(
+                "{} `{}` panicked instead of being true or false: {}",
+                why.kind, why.name, why.message
+            ),
+        );
         Ok(())
     }
 
@@ -1263,7 +1506,9 @@ impl<M: Model> Explorer<M> {
                         } else {
                             words::invariant(&name, self.history.len(), transitions);
                         }
-                        self.print_shown(id, None, &|_, s| !matches!(ask("", "", || (broken.holds)(s)), Ok(true)))?;
+                        self.print_shown(id, None, &|_, s| {
+                            !matches!(ask("", "", || (broken.holds)(s)), Ok(true))
+                        })?;
                         let why = if id == 0 {
                             "it is false before any process moves"
                         } else {
@@ -1283,7 +1528,13 @@ impl<M: Model> Explorer<M> {
     }
 
     /// Asks every refinement and transition about a step.
-    fn ask_refinements(&mut self, state: &M::State, next: &M::State, current: usize, last: LastStep) -> io::Result<()> {
+    fn ask_refinements(
+        &mut self,
+        state: &M::State,
+        next: &M::State,
+        current: usize,
+        last: LastStep,
+    ) -> io::Result<()> {
         for k in 0..self.refinements.len() {
             while self.asked_refinements[k] != Asked::Nothing {
                 match self.refined(k, state, next) {
@@ -1295,9 +1546,17 @@ impl<M: Model> Explorer<M> {
                         if self.knows(&name) {
                             continue;
                         }
-                        let rejects = |a: &M::State, b: &M::State| !matches!(ask("", "", || refinement.check_step(a, b)), Ok(Ok(())));
+                        let rejects = |a: &M::State, b: &M::State| {
+                            !matches!(ask("", "", || refinement.check_step(a, b)), Ok(Ok(())))
+                        };
                         let from = M::location(state, last.0);
-                        words::step(refinement.kind(), &name, &why, &self.shown_name(current, Some(last), last.0, &rejects)?, &from);
+                        words::step(
+                            refinement.kind(),
+                            &name,
+                            &why,
+                            &self.shown_name(current, Some(last), last.0, &rejects)?,
+                            &from,
+                        );
                         self.print_shown(current, Some(last), &rejects)?;
                         words::step_end(&name);
                         self.broke(claim, &name, line_of(&from), why);
@@ -1334,10 +1593,21 @@ impl<M: Model> Explorer<M> {
         if self.recent.is_empty() || self.history.len().is_multiple_of(1024) {
             let mut size = StateSize::default();
             state.hash(&mut size);
-            let estimate = size.0.saturating_mul(2).saturating_add(size_of::<M::State>() + 64);
-            self.keep = self.keep.min((self.history.snapshot_bytes() / estimate).max(1));
+            let estimate = size
+                .0
+                .saturating_mul(2)
+                .saturating_add(size_of::<M::State>() + 64);
+            self.keep = self
+                .keep
+                .min((self.history.snapshot_bytes() / estimate).max(1));
         }
-        while self.recent.len() >= if self.packed.is_some() { (self.keep / 8).max(1) } else { self.keep } {
+        while self.recent.len()
+            >= if self.packed.is_some() {
+                (self.keep / 8).max(1)
+            } else {
+                self.keep
+            }
+        {
             let id = self.cached_end - self.recent.len();
             let evicted = self.recent.pop_front().unwrap();
             // No extra indexing on narrow searches. Start packing when
@@ -1365,30 +1635,47 @@ impl<M: Model> Explorer<M> {
     }
 
     fn canonical(&self, state: M::State) -> (M::State, Vec<usize>) {
-        if self.symmetry.is_none() { (state, Vec::new()) } else { self.symmetry.canonical::<M>(state) }
+        if self.symmetry.is_none() {
+            (state, Vec::new())
+        } else {
+            self.symmetry.canonical::<M>(state)
+        }
     }
 
     /// Whether the invariant is false, and was not before, in the state or in one that relabels it.
     fn breaks(&self, k: usize, state: &M::State) -> Result<bool, Unanswered> {
         let invariant = &self.invariants[k];
         let matters = self.asked_invariants[k] == Asked::All;
-        let fails = |s: &M::State| Ok(!ask("invariant", &invariant.name, || (invariant.holds)(s))? && matters);
+        let fails = |s: &M::State| {
+            Ok(!ask("invariant", &invariant.name, || (invariant.holds)(s))? && matters)
+        };
         if self.symmetry.is_none() || !M::tells_apart(&invariant.name) {
             return fails(state);
         }
         let answer = self.symmetry.relabelings::<M, _>(&[state], |to| {
-            let answer = if symmetry::is_identity(to) { fails(state) } else { fails(&M::permute(state, to)) };
+            let answer = if symmetry::is_identity(to) {
+                fails(state)
+            } else {
+                fails(&M::permute(state, to))
+            };
             (!matches!(answer, Ok(false))).then_some(answer)
         });
         answer.unwrap_or(Ok(false))
     }
 
     /// What a refinement or `transition` says about a step, in each way to relabel it.
-    fn refined(&self, k: usize, from: &M::State, to_state: &M::State) -> Result<Result<(), String>, Unanswered> {
+    fn refined(
+        &self,
+        k: usize,
+        from: &M::State,
+        to_state: &M::State,
+    ) -> Result<Result<(), String>, Unanswered> {
         let refinement = &*self.refinements[k];
         let matters = self.asked_refinements[k] == Asked::All;
         let check = |a: &M::State, b: &M::State| {
-            let answer = ask(refinement.noun(), refinement.name(), || refinement.check_step(a, b))?;
+            let answer = ask(refinement.noun(), refinement.name(), || {
+                refinement.check_step(a, b)
+            })?;
             Ok(if matters { answer } else { Ok(()) })
         };
         if self.symmetry.is_none() || !M::tells_apart(refinement.name()) {
@@ -1408,9 +1695,13 @@ impl<M: Model> Explorer<M> {
             if choice == 0 {
                 // No previous alternatives to enumerate. The intermediate
                 // state is private to this replay, so step it in place.
-                let ran = catch_unwind(AssertUnwindSafe(|| M::step(&mut state, pid, &mut Oracle::new(Vec::new()))));
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    M::step(&mut state, pid, &mut Oracle::new(Vec::new()))
+                }));
                 crate::hb::take();
-                if !matches!(ran, Ok(Status::Ran)) { replay_diverged() }
+                if !matches!(ran, Ok(Status::Ran)) {
+                    replay_diverged()
+                }
             } else {
                 state = replay_choice::<M>(&state, pid, choice);
             }
@@ -1425,14 +1716,20 @@ impl<M: Model> Explorer<M> {
         if (first..self.cached_end).contains(&id) {
             return Ok(Rc::clone(&self.recent[id - first]));
         }
-        if let Some(snapshot) = self.packed.as_ref().and_then(|cache| cache.get(id, &self.history)) {
+        if let Some(snapshot) = self
+            .packed
+            .as_ref()
+            .and_then(|cache| cache.get(id, &self.history))
+        {
             return Ok(Rc::new(snapshot));
         }
         // A hash hit on an evicted state is *not* evidence of equality.
         // Reconstruct the state without consulting the visited table, so
         // this still works when every single hash is identical.
         let state = self.replay(&self.history.moves(id)?, &mut |_, _| {});
-        if fingerprint(&state) != self.history.record(id)?.hash { replay_diverged() }
+        if fingerprint(&state) != self.history.record(id)?.hash {
+            replay_diverged()
+        }
         Ok(Rc::new(state))
     }
 
@@ -1459,11 +1756,34 @@ impl<M: Model> Explorer<M> {
     fn search(&mut self, options: &Options) -> io::Result<Verdict> {
         self.asked_invariants = vec![Asked::All; self.invariants.len()];
         self.asked_refinements = vec![Asked::All; self.refinements.len()];
-        let named = |all: fn(usize) -> bool| (0..self.processes).filter(|&p| all(p)).map(M::process_name).collect::<Vec<_>>();
-        let fair = self.liveness.is_some().then(|| [named(M::is_fair), named(M::is_strong)]);
-        let counts = [self.processes, self.invariants.len(), self.properties.len() + self.persistence.len(), self.refinements.len()];
-        let groups: Vec<_> =
-            self.symmetry.groups.iter().map(|g| (M::process_name(g.start), M::process_name(g.end - 1), g.len())).collect();
+        let named = |all: fn(usize) -> bool| {
+            (0..self.processes)
+                .filter(|&p| all(p))
+                .map(M::process_name)
+                .collect::<Vec<_>>()
+        };
+        let fair = self
+            .liveness
+            .is_some()
+            .then(|| [named(M::is_fair), named(M::is_strong)]);
+        let counts = [
+            self.processes,
+            self.invariants.len(),
+            self.properties.len() + self.persistence.len(),
+            self.refinements.len(),
+        ];
+        let groups: Vec<_> = self
+            .symmetry
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    M::process_name(g.start),
+                    M::process_name(g.end - 1),
+                    g.len(),
+                )
+            })
+            .collect();
         words::opening(&self.name, counts, fair, &groups);
         let init = M::init();
         let (init_fp, init_fp2) = fingerprint_pair(&init);
@@ -1531,22 +1851,36 @@ impl<M: Model> Explorer<M> {
                     if let Some(race) = crate::hb::take() {
                         self.race.get_or_insert((race, current, pid));
                     }
-                    let Successor { state: next, sender, spurious } = match stepped {
+                    let Successor {
+                        state: next,
+                        sender,
+                        spurious,
+                    } = match stepped {
                         Ok(Step::Ran(next)) => next,
                         Ok(Step::Stopped(status)) => {
-                            if status == Status::BlockedOnLock && waiting_on_lock.last() != Some(&pid) {
+                            if status == Status::BlockedOnLock
+                                && waiting_on_lock.last() != Some(&pid)
+                            {
                                 waiting_on_lock.push(pid);
                             }
                             continue;
                         }
                         Err(StepError::StepLimit) => {
-                            words::step_limit(self.history.len(), &M::process_name(pid), &M::location(state, pid));
+                            words::step_limit(
+                                self.history.len(),
+                                &M::process_name(pid),
+                                &M::location(state, pid),
+                            );
                             return Ok(Verdict::StepLimit);
                         }
                         Err(StepError::Panic { message, choices }) => {
                             crashed = true;
                             let overflow = is_overflow(&message);
-                            let claim = if overflow { Kind::Overflow } else { Kind::Panic };
+                            let claim = if overflow {
+                                Kind::Overflow
+                            } else {
+                                Kind::Panic
+                            };
                             self.found.get_mut().crash(claim);
                             if self.knows(claim.slug()) {
                                 continue;
@@ -1556,7 +1890,12 @@ impl<M: Model> Explorer<M> {
                             words::panic(overflow, &who, &at, &message, &choices);
                             self.print_trace(current, None)?;
                             words::panic_end(&who, &at);
-                            self.broke(claim, claim.slug(), line_of(&at), format!("{who}: {message}"));
+                            self.broke(
+                                claim,
+                                claim.slug(),
+                                line_of(&at),
+                                format!("{who}: {message}"),
+                            );
                             if options.first_failure {
                                 return Ok(Verdict::Fail);
                             }
@@ -1565,11 +1904,16 @@ impl<M: Model> Explorer<M> {
                     };
                     enabled |= 1 << pid;
                     transitions += 1;
-                    let raw = (!self.symmetry.is_none() && !self.refinements.is_empty()).then(|| next.clone());
+                    let raw = (!self.symmetry.is_none() && !self.refinements.is_empty())
+                        .then(|| next.clone());
                     let next = self.canonical(next).0;
                     let (fp, fp2) = fingerprint_pair(&next);
                     let known = self.history.find(fp, fp2, |id| {
-                        if let Some(same) = self.packed.as_ref().and_then(|cache| cache.matches(id, &next, &self.history)) {
+                        if let Some(same) = self
+                            .packed
+                            .as_ref()
+                            .and_then(|cache| cache.matches(id, &next, &self.history))
+                        {
                             return Ok(same);
                         }
                         Ok(*self.state(id)? == next)
@@ -1592,12 +1936,22 @@ impl<M: Model> Explorer<M> {
                                 return Ok(Verdict::Fail);
                             }
                             if self.history.len().is_multiple_of(1_000_000) {
-                                words::progress(&self.name, self.history.len(), self.history.len() - cursor, show_progress);
+                                words::progress(
+                                    &self.name,
+                                    self.history.len(),
+                                    self.history.len() - cursor,
+                                    show_progress,
+                                );
                             }
                             id
                         }
                     };
-                    self.ask_refinements(state, raw.as_ref().unwrap_or(&next), current, (pid, target, choice))?;
+                    self.ask_refinements(
+                        state,
+                        raw.as_ref().unwrap_or(&next),
+                        current,
+                        (pid, target, choice),
+                    )?;
                     if options.first_failure && self.failed() {
                         return Ok(Verdict::Fail);
                     }
@@ -1611,7 +1965,12 @@ impl<M: Model> Explorer<M> {
                         }
                     }
                     if let Some(live) = &mut self.liveness {
-                        let edge = Edge { to: target, pid: pid as u16, sender, spurious };
+                        let edge = Edge {
+                            to: target,
+                            pid: pid as u16,
+                            sender,
+                            spurious,
+                        };
                         live.cuts.observe(current, edge, &live.q);
                         live.edges.push(edge)?;
                     }
@@ -1630,18 +1989,34 @@ impl<M: Model> Explorer<M> {
             }
             // A process whose step panicked could move, though not to a state.
             if enabled == 0 && !crashed {
-                let unfinished: Vec<usize> =
-                    (0..self.processes).filter(|&pid| !M::is_daemon(pid) && !M::is_done(state, pid)).collect();
+                let unfinished: Vec<usize> = (0..self.processes)
+                    .filter(|&pid| !M::is_daemon(pid) && !M::is_done(state, pid))
+                    .collect();
                 let stuck = !waiting_on_lock.is_empty() || !unfinished.is_empty();
                 if stuck && !self.knows(Kind::Deadlock.slug()) {
                     let mut named = Vec::new();
-                    for &pid in waiting_on_lock.iter().chain(unfinished.iter().filter(|p| !waiting_on_lock.contains(p))) {
-                        named.push((self.shown_name(current, None, pid, &|_, _| true)?, M::location(state, pid)));
+                    for &pid in waiting_on_lock
+                        .iter()
+                        .chain(unfinished.iter().filter(|p| !waiting_on_lock.contains(p)))
+                    {
+                        named.push((
+                            self.shown_name(current, None, pid, &|_, _| true)?,
+                            M::location(state, pid),
+                        ));
                     }
                     words::deadlock(&named);
                     self.print_trace(current, None)?;
-                    let stuck = waiting_on_lock.iter().chain(&unfinished).next().and_then(|&pid| line_of(&M::location(state, pid)));
-                    self.broke(Kind::Deadlock, Kind::Deadlock.slug(), stuck, "a run reaches a state in which no process can move".into());
+                    let stuck = waiting_on_lock
+                        .iter()
+                        .chain(&unfinished)
+                        .next()
+                        .and_then(|&pid| line_of(&M::location(state, pid)));
+                    self.broke(
+                        Kind::Deadlock,
+                        Kind::Deadlock.slug(),
+                        stuck,
+                        "a run reaches a state in which no process can move".into(),
+                    );
                 }
                 if let Some(why) = M::leaked(state).filter(|_| !self.knows(Kind::Leak.slug())) {
                     words::leak(&why);
@@ -1668,7 +2043,10 @@ impl<M: Model> Explorer<M> {
         if let Some((race, at, pid)) = self.race.take() {
             words::not_robust(&race, M::mir_decides());
             self.print_trace(at, None)?;
-            say!("  then {} makes the racing access in its next step", M::process_name(pid));
+            say!(
+                "  then {} makes the racing access in its next step",
+                M::process_name(pid)
+            );
             return Ok(Verdict::NotRobust);
         }
         if M::weak_orderings() && self.liveness.is_some() {
@@ -1678,7 +2056,11 @@ impl<M: Model> Explorer<M> {
         if let Some(live) = &mut self.liveness {
             live.edges.seal();
         }
-        let mut verdict = if cut > 0 { Verdict::PassWithin } else { Verdict::Pass };
+        let mut verdict = if cut > 0 {
+            Verdict::PassWithin
+        } else {
+            Verdict::Pass
+        };
         let untested = self.untested();
         for what in &untested {
             say!("VACUOUS: {what}");
@@ -1690,12 +2072,23 @@ impl<M: Model> Explorer<M> {
             evidence();
             let (name, held) = match k.checked_sub(self.properties.len()) {
                 None => (self.properties[k].name.clone(), self.check_leads_to(k)?),
-                Some(k) => (self.persistence[k].name.clone(), self.check_eventually_always(k)?),
+                Some(k) => (
+                    self.persistence[k].name.clone(),
+                    self.check_eventually_always(k)?,
+                ),
             };
             if held {
-                self.found.borrow_mut().held.insert(family(&name).to_owned());
+                self.found
+                    .borrow_mut()
+                    .held
+                    .insert(family(&name).to_owned());
             } else {
-                self.broke(Kind::LeadsTo, family(&name), None, "a fair run never reaches what it promises".into());
+                self.broke(
+                    Kind::LeadsTo,
+                    family(&name),
+                    None,
+                    "a fair run never reaches what it promises".into(),
+                );
                 verdict = Verdict::Fail;
             }
         }
@@ -1707,21 +2100,36 @@ impl<M: Model> Explorer<M> {
     fn untested(&self) -> Vec<String> {
         let mut untested = Vec::new();
         if self.processes == 0 {
-            untested.push("the model has no processes, so only its initial state was checked".to_string());
+            untested.push(
+                "the model has no processes, so only its initial state was checked".to_string(),
+            );
         }
-        let Some(live) = &self.liveness else { return untested };
+        let Some(live) = &self.liveness else {
+            return untested;
+        };
         let family = |k: usize| family(&self.properties[k].name);
         for k in 0..self.properties.len() {
             let first = (0..k).all(|j| family(j) != family(k));
-            if first && (k..self.properties.len()).all(|j| family(j) != family(k) || !live.p[j].any()) {
+            if first
+                && (k..self.properties.len()).all(|j| family(j) != family(k) || !live.p[j].any())
+            {
                 self.found.borrow_mut().vacuous.insert(family(k).to_owned());
-                untested.push(format!("`{}` was never triggered: its left side is false in every explored state", family(k)));
+                untested.push(format!(
+                    "`{}` was never triggered: its left side is false in every explored state",
+                    family(k)
+                ));
             }
         }
         untested
     }
 
-    fn step_to(&self, state: &M::State, from: usize, pid: usize, target: usize) -> io::Result<M::State> {
+    fn step_to(
+        &self,
+        state: &M::State,
+        from: usize,
+        pid: usize,
+        target: usize,
+    ) -> io::Result<M::State> {
         let node = self.history.record(target)?;
         if node.parent == from && node.pid as usize == pid {
             return Ok(replay_choice::<M>(state, pid, node.choice));
@@ -1732,7 +2140,9 @@ impl<M: Model> Explorer<M> {
         for successor in successors::<M>(state, pid) {
             crate::hb::take();
             if let Ok(Step::Ran(next)) = successor {
-                if next.state == *wanted { return Ok(next.state); }
+                if next.state == *wanted {
+                    return Ok(next.state);
+                }
             }
         }
         replay_diverged()
@@ -1754,7 +2164,12 @@ impl<M: Model> Explorer<M> {
         self.print_shown(at, last, &|_, _| true)
     }
 
-    fn print_shown(&self, at: usize, last: Option<LastStep>, shows: Shows<M::State>) -> io::Result<()> {
+    fn print_shown(
+        &self,
+        at: usize,
+        last: Option<LastStep>,
+        shows: Shows<M::State>,
+    ) -> io::Result<()> {
         if self.symmetry.is_none() {
             let mut steps = self.path_from_root(at)?;
             steps.extend(last.map(|(pid, target, _)| (pid, target)));
@@ -1770,19 +2185,34 @@ impl<M: Model> Explorer<M> {
     }
 
     /// The name, in the trace `print_shown` prints, of a process of the last explored state.
-    fn shown_name(&self, at: usize, last: Option<LastStep>, pid: usize, shows: Shows<M::State>) -> io::Result<String> {
+    fn shown_name(
+        &self,
+        at: usize,
+        last: Option<LastStep>,
+        pid: usize,
+        shows: Shows<M::State>,
+    ) -> io::Result<String> {
         if self.symmetry.is_none() {
             return Ok(M::process_name(pid));
         }
         let (moves, labels) = self.relabeled(at, last, shows)?;
-        let who = if last.is_some() { moves.last().map_or(pid, |&(pid, _)| pid) } else { labels[pid] };
+        let who = if last.is_some() {
+            moves.last().map_or(pid, |&(pid, _)| pid)
+        } else {
+            labels[pid]
+        };
         Ok(M::process_name(who))
     }
 
     /// The path to a state as one real run: each step's process and choice, relabeled so that its
     /// last two states show the failure, and what each process of the kept state is called in it.
     /// Kept states are representatives, so a process changes its place in them from step to step.
-    fn relabeled(&self, at: usize, last: Option<LastStep>, shows: Shows<M::State>) -> io::Result<RealRun> {
+    fn relabeled(
+        &self,
+        at: usize,
+        last: Option<LastStep>,
+        shows: Shows<M::State>,
+    ) -> io::Result<RealRun> {
         let mut path = self.history.moves(at)?;
         path.extend(last.map(|(pid, _, choice)| (pid, choice)));
 
@@ -1830,7 +2260,9 @@ impl<M: Model> Explorer<M> {
     }
 
     fn print_steps(
-        &self, count: usize, loop_from: Option<usize>,
+        &self,
+        count: usize,
+        loop_from: Option<usize>,
         mut take: impl FnMut(&M::State, usize) -> io::Result<(usize, M::State)>,
     ) -> io::Result<()> {
         let mut state = M::init();
@@ -1842,7 +2274,14 @@ impl<M: Model> Explorer<M> {
             }
             let (pid, next) = take(&state, number)?;
             let current = M::describe(&next);
-            words::moved(number + 1, &M::process_name(pid), &M::location(&state, pid), &M::location(&next, pid), &previous, &current);
+            words::moved(
+                number + 1,
+                &M::process_name(pid),
+                &M::location(&state, pid),
+                &M::location(&next, pid),
+                &previous,
+                &current,
+            );
             previous = current;
             state = next;
         }
@@ -1850,7 +2289,10 @@ impl<M: Model> Explorer<M> {
     }
 
     fn check_leads_to(&self, k: usize) -> io::Result<bool> {
-        let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
+        let live = self
+            .liveness
+            .as_ref()
+            .expect("liveness data is kept when properties exist");
         let name = &self.properties[k].name;
         let (p, q) = (&live.p[k], &live.q[k]);
         let count = self.history.len();
@@ -1867,15 +2309,23 @@ impl<M: Model> Explorer<M> {
                 return self.path_from_root(entry);
             }
             let mut reached_from = Vec::new();
-            reached_from.try_reserve_exact(count).map_err(io::Error::other)?;
+            reached_from
+                .try_reserve_exact(count)
+                .map_err(io::Error::other)?;
             reached_from.resize(count, ROOT);
             live.edges.pending(p, q, Some(&mut reached_from))?;
             let mut tail = Vec::new();
             let mut at = entry;
             while reached_from[at] != ROOT {
                 let before = reached_from[at];
-                let edge = live.edges.row(before)?.iter().find(|e| e.to == at)
-                    .ok_or_else(|| io::Error::other("missing predecessor edge in liveness trace"))?;
+                let edge = live
+                    .edges
+                    .row(before)?
+                    .iter()
+                    .find(|e| e.to == at)
+                    .ok_or_else(|| {
+                        io::Error::other("missing predecessor edge in liveness trace")
+                    })?;
                 let pid = edge.pid as usize;
                 tail.push((pid, at));
                 at = before;
@@ -1905,8 +2355,15 @@ impl<M: Model> Explorer<M> {
                 }
             }
         }
-        if let Some((component, members)) = live.edges.fair_component(live.fair, &|id| pending.get(id), None)? {
-            words::liveness(name, "a fair behavior cycles forever without reaching the goal", "The cycle respects fairness, but the program never reaches the goal.");
+        if let Some((component, members)) =
+            live.edges
+                .fair_component(live.fair, &|id| pending.get(id), None)?
+        {
+            words::liveness(
+                name,
+                "a fair behavior cycles forever without reaching the goal",
+                "The cycle respects fairness, but the program never reaches the goal.",
+            );
             let entry = component[0];
             let mut steps = prefix_to(entry)?;
             let loop_from = steps.len();
@@ -1925,7 +2382,10 @@ impl<M: Model> Explorer<M> {
     /// `eventually always P` fails when some fair behavior leaves `P` infinitely often, or stops in
     /// a state outside `P`.
     fn check_eventually_always(&self, k: usize) -> io::Result<bool> {
-        let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
+        let live = self
+            .liveness
+            .as_ref()
+            .expect("liveness data is kept when properties exist");
         let name = &self.persistence[k].name;
         let goal = &live.persistent[k];
         if live.persistent_at_rest[k] && live.edges.cycle_goals_hold(goal) {
@@ -1945,9 +2405,15 @@ impl<M: Model> Explorer<M> {
                 }
             }
         }
-        if let Some((component, members)) = live.edges.fair_component(live.fair, &|_| true, Some(&outside_p))? {
+        if let Some((component, members)) =
+            live.edges
+                .fair_component(live.fair, &|_| true, Some(&outside_p))?
+        {
             words::liveness(name, "a fair behavior leaves it again and again", "The cycle respects fairness and passes through states where the property is false.");
-            let entry = *component.iter().find(|&&s| outside_p(s)).unwrap_or(&component[0]);
+            let entry = *component
+                .iter()
+                .find(|&&s| outside_p(s))
+                .unwrap_or(&component[0]);
             let mut steps = self.path_from_root(entry)?;
             let loop_from = steps.len();
             for (to, pid) in fair_cycle(&live.edges, entry, &members, live.fair)? {
@@ -1967,14 +2433,21 @@ impl Graph {
     /// Streett-style: a component that starves some receive action loses the states where that
     /// action is enabled, and what remains is searched again.
     fn fair_component(
-        &self, fair: u64, inside: &dyn Fn(usize) -> bool, required: Option<&dyn Fn(usize) -> bool>,
+        &self,
+        fair: u64,
+        inside: &dyn Fn(usize) -> bool,
+        required: Option<&dyn Fn(usize) -> bool>,
     ) -> io::Result<Option<Component>> {
         // Removing vertices cannot join two different components. Search
         // their remainders together in the next pass, freeing the previous
         // traversal and never recursing on the process stack.
         let mut remaining: Option<HashSet<usize>> = None;
         loop {
-            let keep = |id| remaining.as_ref().map_or_else(|| inside(id), |set| set.contains(&id));
+            let keep = |id| {
+                remaining
+                    .as_ref()
+                    .map_or_else(|| inside(id), |set| set.contains(&id))
+            };
             let mut rest = HashSet::new();
             let mut components = graph::Components::new(self, &keep);
             while let Some(component) = components.next_cycle()? {
@@ -2015,7 +2488,9 @@ impl Graph {
                     return Ok(Some((component, members)));
                 }
                 for &s in &component {
-                    let offers_starved = self.row(s)?.iter()
+                    let offers_starved = self
+                        .row(s)?
+                        .iter()
                         .filter_map(Edge::strong_action)
                         .any(|action| starved.contains(&action));
                     if !offers_starved {
@@ -2031,7 +2506,12 @@ impl Graph {
     }
 }
 
-fn fair_cycle(edges: &Graph, entry: usize, members: &HashSet<usize>, fair: u64) -> io::Result<Vec<(usize, u16)>> {
+fn fair_cycle(
+    edges: &Graph,
+    entry: usize,
+    members: &HashSet<usize>,
+    fair: u64,
+) -> io::Result<Vec<(usize, u16)>> {
     let shortest = |from: usize, goal: &dyn Fn(Edge) -> bool| -> io::Result<Vec<(usize, u16)>> {
         let mut parent: HashMap<usize, (usize, u16)> = HashMap::new();
         let mut queue = VecDeque::from([from]);
@@ -2058,7 +2538,9 @@ fn fair_cycle(edges: &Graph, entry: usize, members: &HashSet<usize>, fair: u64) 
                 }
             }
         }
-        Err(io::Error::other("no path between states of a liveness cycle"))
+        Err(io::Error::other(
+            "no path between states of a liveness cycle",
+        ))
     };
     let mut labels = HashSet::new();
     let mut missing = fair;
@@ -2098,7 +2580,9 @@ fn fair_cycle(edges: &Graph, entry: usize, members: &HashSet<usize>, fair: u64) 
         }
     }
     if missing != 0 {
-        return Err(io::Error::other("missing fairness witness for a liveness cycle"));
+        return Err(io::Error::other(
+            "missing fairness witness for a liveness cycle",
+        ));
     }
     if at != entry {
         cycle.extend(shortest(at, &|e: Edge| e.to == entry)?);

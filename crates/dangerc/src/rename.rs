@@ -33,7 +33,12 @@ pub fn group_end(tokens: &[Token], open: usize) -> usize {
 pub fn binders(pattern: &[Token]) -> Vec<String> {
     let mut names = Vec::new();
     for (i, t) in pattern.iter().enumerate() {
-        if !t.is_ident() || matches!(t.text.as_str(), "_" | "ref" | "mut" | "true" | "false" | "None" | "box") {
+        if !t.is_ident()
+            || matches!(
+                t.text.as_str(),
+                "_" | "ref" | "mut" | "true" | "false" | "None" | "box"
+            )
+        {
             continue;
         }
         let before = i.checked_sub(1).map(|j| pattern[j].text.as_str());
@@ -66,7 +71,11 @@ pub fn let_pattern(tokens: &[Token]) -> Option<&[Token]> {
     }
     let mut i = 1;
     while i < tokens.len() && !tokens[i].is("=") && !tokens[i].is(":") {
-        i = if opens(&tokens[i]) { group_end(tokens, i) } else { i + 1 };
+        i = if opens(&tokens[i]) {
+            group_end(tokens, i)
+        } else {
+            i + 1
+        };
     }
     Some(&tokens[1..i])
 }
@@ -117,10 +126,17 @@ pub fn leaves(tokens: &[Token]) -> Option<(Leaves, &Token)> {
         if t.is("loop") || t.is("while") || t.is("for") {
             frames.last_mut().unwrap().1 = true;
         } else if t.is("break") || t.is("continue") {
-            if !frames.iter().rev().take_while(|(f, _)| *f != Frame::Function).any(|(f, _)| *f == Frame::Loop) {
+            if !frames
+                .iter()
+                .rev()
+                .take_while(|(f, _)| *f != Frame::Function)
+                .any(|(f, _)| *f == Frame::Loop)
+            {
                 found = found.or(Some((Leaves::Loop, t)));
             }
-        } else if (t.is("return") || t.is("?")) && !frames.iter().any(|(f, _)| *f == Frame::Function) {
+        } else if (t.is("return") || t.is("?"))
+            && !frames.iter().any(|(f, _)| *f == Frame::Function)
+        {
             return Some((Leaves::Process, t));
         }
     }
@@ -130,7 +146,8 @@ pub fn leaves(tokens: &[Token]) -> Option<(Leaves, &Token)> {
 /// Which argument of a formatting macro is its format string.
 fn format_argument(name: &str) -> Option<usize> {
     Some(match name {
-        "println" | "eprintln" | "print" | "eprint" | "format" | "format_args" | "panic" | "log" | "unreachable" | "todo" | "unimplemented" => 0,
+        "println" | "eprintln" | "print" | "eprint" | "format" | "format_args" | "panic"
+        | "log" | "unreachable" | "todo" | "unimplemented" => 0,
         "assert" | "debug_assert" | "write" | "writeln" => 1,
         "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => 2,
         _ => return None,
@@ -141,7 +158,9 @@ fn format_argument(name: &str) -> Option<usize> {
 fn format_strings(tokens: &[Token]) -> BTreeSet<usize> {
     let mut found = BTreeSet::new();
     for (i, t) in tokens.iter().enumerate() {
-        let Some(position) = format_argument(&t.text).filter(|_| t.is_ident()) else { continue };
+        let Some(position) = format_argument(&t.text).filter(|_| t.is_ident()) else {
+            continue;
+        };
         if !(tokens.get(i + 1).is_some_and(|n| n.is("!")) && tokens.get(i + 2).is_some_and(opens)) {
             continue;
         }
@@ -158,7 +177,11 @@ fn format_strings(tokens: &[Token]) -> BTreeSet<usize> {
             if tokens[k].is(",") {
                 argument += 1;
             }
-            k = if opens(&tokens[k]) { group_end(tokens, k) } else { k + 1 };
+            k = if opens(&tokens[k]) {
+                group_end(tokens, k)
+            } else {
+                k + 1
+            };
         }
     }
     found
@@ -191,15 +214,23 @@ fn rename_captures(text: &str, from: &str, to: &str) -> String {
 
 /// Whether the brace at `open` opens a struct's fields rather than a block.
 fn opens_fields(tokens: &[Token], open: usize) -> bool {
-    let Some(first) = tokens.get(open + 1).filter(|t| t.is_ident()) else { return false };
-    let Some(second) = tokens.get(open + 2) else { return false };
+    let Some(first) = tokens.get(open + 1).filter(|t| t.is_ident()) else {
+        return false;
+    };
+    let Some(second) = tokens.get(open + 2) else {
+        return false;
+    };
     if second.is(":") || second.is(",") {
         return true;
     }
     if !second.is("}") || first.is("_") {
         return false;
     }
-    let named = open > 0 && tokens[open - 1].is_ident() && tokens[open - 1].text.starts_with(|c: char| c.is_uppercase());
+    let named = open > 0
+        && tokens[open - 1].is_ident()
+        && tokens[open - 1]
+            .text
+            .starts_with(|c: char| c.is_uppercase());
     let head = tokens[..open]
         .iter()
         .rev()
@@ -221,7 +252,10 @@ pub fn rename(tokens: &[Token], from: &str, to: &str) -> Tokens {
             fields.pop();
         }
         if formats.contains(&i) {
-            out.push(Token { text: rename_captures(&t.text, from, to), ..t.clone() });
+            out.push(Token {
+                text: rename_captures(&t.text, from, to),
+                ..t.clone()
+            });
             continue;
         }
         let before = i.checked_sub(1).map(|j| tokens[j].text.as_str());
@@ -235,13 +269,20 @@ pub fn rename(tokens: &[Token], from: &str, to: &str) -> Tokens {
             out.push(t.clone());
             continue;
         }
-        let renamed = Token { text: to.to_string(), ..t.clone() };
+        let renamed = Token {
+            text: to.to_string(),
+            ..t.clone()
+        };
         let field = fields.last() == Some(&true) && matches!(before, Some("{" | ","));
         match after {
             Some(":") if field => out.push(t.clone()),
             Some("," | "}") if field => {
                 out.push(t.clone());
-                out.push(Token { kind: Kind::Punct, text: ":".into(), line: t.line });
+                out.push(Token {
+                    kind: Kind::Punct,
+                    text: ":".into(),
+                    line: t.line,
+                });
                 out.push(renamed);
             }
             _ => out.push(renamed),
@@ -261,11 +302,17 @@ fn rename_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
         for tokens in s.tokens_mut() {
             *tokens = rename(tokens, from, to);
         }
-        if let Some(Op::Load { until: Some((name, _)), .. }) = s.op_mut() {
+        if let Some(Op::Load {
+            until: Some((name, _)),
+            ..
+        }) = s.op_mut()
+        {
             rename_name(name, from, to);
         }
         match &mut s.kind {
-            StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => rename_name(name, from, to),
+            StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => {
+                rename_name(name, from, to)
+            }
             StmtKind::Lock { guard, .. } => rename_name(guard, from, to),
             StmtKind::For { var, .. } => *var = render(&rename(&toks(var, s.line), from, to)),
             StmtKind::Receive { arms, .. } => {
@@ -285,10 +332,17 @@ fn names_in(stmts: &[Stmt]) -> BTreeSet<String> {
     let mut used = BTreeSet::new();
     walk(stmts, &mut |s| {
         for tokens in s.tokens() {
-            used.extend(tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()));
+            used.extend(
+                tokens
+                    .iter()
+                    .filter(|t| t.is_ident())
+                    .map(|t| t.text.clone()),
+            );
         }
         match &s.kind {
-            StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => drop(used.insert(name.clone())),
+            StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => {
+                drop(used.insert(name.clone()))
+            }
             StmtKind::Lock { guard, .. } => drop(used.insert(guard.clone())),
             StmtKind::For { var, .. } => used.extend(binders(&toks(var, s.line))),
             _ => {}
@@ -324,7 +378,13 @@ pub fn unshadow(proc: &mut Proc) {
     unshadow_block(&mut proc.body, &outer, &lets, &mut used, true);
 }
 
-fn unshadow_block(stmts: &mut [Stmt], outer: &BTreeSet<String>, lets: &BTreeSet<String>, used: &mut BTreeSet<String>, lowered: bool) {
+fn unshadow_block(
+    stmts: &mut [Stmt],
+    outer: &BTreeSet<String>,
+    lets: &BTreeSet<String>,
+    used: &mut BTreeSet<String>,
+    lowered: bool,
+) {
     let mut visible = outer.clone();
     for i in 0..stmts.len() {
         let (before, rest) = stmts.split_at_mut(i + 1);
@@ -351,23 +411,49 @@ fn unshadow_block(stmts: &mut [Stmt], outer: &BTreeSet<String>, lets: &BTreeSet<
             }
             _ => {}
         }
-        let inner = |names: Vec<String>| -> BTreeSet<String> { visible.iter().cloned().chain(names).collect() };
+        let inner = |names: Vec<String>| -> BTreeSet<String> {
+            visible.iter().cloned().chain(names).collect()
+        };
         match &mut s.kind {
-            StmtKind::For { var, body, .. } => unshadow_block(body, &inner(binders(&toks(var, s.line))), lets, used, children_lowered),
-            StmtKind::Lock { guard, body, .. } => unshadow_block(body, &inner(vec![guard.clone()]), lets, used, children_lowered),
+            StmtKind::For { var, body, .. } => unshadow_block(
+                body,
+                &inner(binders(&toks(var, s.line))),
+                lets,
+                used,
+                children_lowered,
+            ),
+            StmtKind::Lock { guard, body, .. } => unshadow_block(
+                body,
+                &inner(vec![guard.clone()]),
+                lets,
+                used,
+                children_lowered,
+            ),
             StmtKind::Match { arms, .. } => {
                 for (pattern, body) in arms {
-                    for name in binders(&arm_parts(pattern).0).into_iter().filter(|n| children_lowered && (visible.contains(n) || lets.contains(n))) {
+                    for name in binders(&arm_parts(pattern).0)
+                        .into_iter()
+                        .filter(|n| children_lowered && (visible.contains(n) || lets.contains(n)))
+                    {
                         let fresh = unused_name(&name, used);
                         *pattern = rename(pattern, &name, &fresh);
                         rename_stmts(body, &name, &fresh);
                     }
-                    unshadow_block(body, &inner(binders(&arm_parts(pattern).0)), lets, used, children_lowered);
+                    unshadow_block(
+                        body,
+                        &inner(binders(&arm_parts(pattern).0)),
+                        lets,
+                        used,
+                        children_lowered,
+                    );
                 }
             }
             StmtKind::Receive { arms, timeout, .. } => {
                 for arm in arms {
-                    let names = binders(&arm.pattern).into_iter().chain(arm.from.clone()).collect();
+                    let names = binders(&arm.pattern)
+                        .into_iter()
+                        .chain(arm.from.clone())
+                        .collect();
                     unshadow_block(&mut arm.body, &inner(names), lets, used, children_lowered);
                 }
                 if let Some(timeout) = timeout {

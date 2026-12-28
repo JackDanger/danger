@@ -8,10 +8,14 @@
 //! Forgetting control flow admits extra steps. It can prevent induction, but cannot
 //! remove an execution. See docs/formal-induction.md for the supported fragment.
 
-use danger_rt::engines::smt_induction::{prove_inductive, prove_inductive_batch, BatchObligation, SmtResult};
+use danger_rt::engines::smt_induction::{
+    prove_inductive, prove_inductive_batch, BatchObligation, SmtResult,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{FetchOp, InvariantScope, Op, Ordering, Place, Program, Rhs, SharedKind, Stmt, StmtKind, Tokens};
+use crate::ast::{
+    FetchOp, InvariantScope, Op, Ordering, Place, Program, Rhs, SharedKind, Stmt, StmtKind, Tokens,
+};
 use crate::formal::{Arithmetic, Certificate, Engine, Finding};
 use crate::lexer::{Kind, Token};
 
@@ -24,7 +28,8 @@ pub(super) type Lowered<'a> = Result<Lowering<'a>, String>;
 /// is one. Conjoining per-conjunct proofs is exact: the transition
 /// relation covers the words' writers, and a step that keeps every
 /// conjunct keeps the conjunction.
-type Grouped<'a> = BTreeMap<String, Vec<((usize, &'a crate::ast::Invariant), Vec<(usize, Tokens)>)>>;
+type Grouped<'a> =
+    BTreeMap<String, Vec<((usize, &'a crate::ast::Invariant), Vec<(usize, Tokens)>)>>;
 
 pub(super) fn analyze_with_smt(
     module: &str,
@@ -47,7 +52,12 @@ pub(super) fn analyze_with_smt(
             .collect();
     };
     if program.invariants.is_empty() {
-        return vec![Finding::error(module, "unbounded", None, "--prove requires a state invariant")];
+        return vec![Finding::error(
+            module,
+            "unbounded",
+            None,
+            "--prove requires a state invariant",
+        )];
     }
 
     let lowering = match lowered {
@@ -56,7 +66,12 @@ pub(super) fn analyze_with_smt(
             if super::loc_prove::supports(program) {
                 return super::loc_prove::analyze_with_smt(module, program, variants);
             }
-            return vec![Finding::error(module, "unbounded", None, format!("cannot prove: {reason}"))];
+            return vec![Finding::error(
+                module,
+                "unbounded",
+                None,
+                format!("cannot prove: {reason}"),
+            )];
         }
     };
 
@@ -78,26 +93,54 @@ pub(super) fn analyze_with_smt(
         let parts = conjoined(&lemma.expr);
         let group = parts
             .iter()
-            .map(|(_, tokens)| query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, tokens, &name))
+            .map(|(_, tokens)| {
+                query_named(
+                    &lowering.words,
+                    &lowering.pure_fns,
+                    &lowering.joints,
+                    tokens,
+                    &name,
+                )
+            })
             .collect::<Result<Vec<_>, String>>();
         let line = lemma.expr.first().map(|t| t.line);
         let group = match group {
             Ok(group) => group,
             Err(reason) => {
-                return vec![Finding::error(module, "unbounded", line, format!("cannot prove lemma `{}`: {reason}", lemma.name))];
+                return vec![Finding::error(
+                    module,
+                    "unbounded",
+                    line,
+                    format!("cannot prove lemma `{}`: {reason}", lemma.name),
+                )];
             }
         };
         let mut chain: Vec<Obligation> = Vec::new();
         for mut obligation in group {
             // Assume the lemmas proven earlier at both ends of every step.
             for (m, earlier) in program.lemmas.iter().take(n).enumerate() {
-                let earlier_key = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &conjoined(&earlier.expr)[0].1, &format!("lem{m}")).map(|ob| ob.key);
+                let earlier_key = query_named(
+                    &lowering.words,
+                    &lowering.pure_fns,
+                    &lowering.joints,
+                    &conjoined(&earlier.expr)[0].1,
+                    &format!("lem{m}"),
+                )
+                .map(|ob| ob.key);
                 match earlier_key {
                     Ok(earlier_key) if earlier_key == obligation.key => {
                         let earlier_name = format!("lem{m}");
-                        if let Ok(own) = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &conjoined(&earlier.expr)[0].1, &earlier_name) {
-                            obligation.declarations = format!("{}\n{}", obligation.declarations, own.definition);
-                            obligation.transition = format!("(and {} (lem{m} x) (lem{m} y))", obligation.transition);
+                        if let Ok(own) = query_named(
+                            &lowering.words,
+                            &lowering.pure_fns,
+                            &lowering.joints,
+                            &conjoined(&earlier.expr)[0].1,
+                            &earlier_name,
+                        ) {
+                            obligation.declarations =
+                                format!("{}\n{}", obligation.declarations, own.definition);
+                            obligation.transition =
+                                format!("(and {} (lem{m} x) (lem{m} y))", obligation.transition);
                         }
                     }
                     _ => {}
@@ -111,11 +154,22 @@ pub(super) fn analyze_with_smt(
     let mut grouped: Grouped = BTreeMap::new();
     for (k, inv) in program.invariants.iter().enumerate() {
         let parts = conjoined(&inv.expr);
-        let key = match query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &parts[0].1, "inv") {
+        let key = match query_named(
+            &lowering.words,
+            &lowering.pure_fns,
+            &lowering.joints,
+            &parts[0].1,
+            "inv",
+        ) {
             Ok(obligation) => obligation.key,
             Err(reason) => {
                 let line = inv.expr.first().map(|t| t.line);
-                return vec![Finding::error(module, "unbounded", line, format!("cannot prove: {reason}"))];
+                return vec![Finding::error(
+                    module,
+                    "unbounded",
+                    line,
+                    format!("cannot prove: {reason}"),
+                )];
             }
         };
         let entry = grouped.entry(key).or_default();
@@ -125,10 +179,23 @@ pub(super) fn analyze_with_smt(
     for (lemma_name, chain, line) in lemma_obligations.iter() {
         for obligation in chain {
             if let Err(fail) = obligation.clone().prove() {
-                return vec![Finding::error(module, "unbounded", None, format!("lemma `{lemma_name}`: {fail}"))];
+                return vec![Finding::error(
+                    module,
+                    "unbounded",
+                    None,
+                    format!("lemma `{lemma_name}`: {fail}"),
+                )];
             }
         }
-        findings.push(Finding::pass(module, "lemma", *line, format!("`{lemma_name}` proved inductive (z3), {} obligation(s)", chain.len())));
+        findings.push(Finding::pass(
+            module,
+            "lemma",
+            *line,
+            format!(
+                "`{lemma_name}` proved inductive (z3), {} obligation(s)",
+                chain.len()
+            ),
+        ));
     }
     for obligations in grouped.into_values() {
         // One solver session per word: every part's define-fun is declared
@@ -150,8 +217,14 @@ pub(super) fn analyze_with_smt(
                 } else {
                     part_name(*k, *j)
                 };
-                query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, part, &name)
-                    .map(|obligation| (*inv, obligation))
+                query_named(
+                    &lowering.words,
+                    &lowering.pure_fns,
+                    &lowering.joints,
+                    part,
+                    &name,
+                )
+                .map(|obligation| (*inv, obligation))
             })
             .collect::<Result<Vec<_>, String>>();
         let named = match named {
@@ -160,20 +233,39 @@ pub(super) fn analyze_with_smt(
                 let line = entries
                     .first()
                     .and_then(|(_, _, inv, _)| inv.expr.first().map(|t| t.line));
-                return vec![Finding::error(module, "unbounded", line, format!("cannot prove: {reason}"))];
+                return vec![Finding::error(
+                    module,
+                    "unbounded",
+                    line,
+                    format!("cannot prove: {reason}"),
+                )];
             }
         };
         // The chain for this group: every lemma that was settled before the
         // targets and reads the same session key stands as an assumption at
         // both ends of the target's transition.
-        let settled: BTreeMap<String, (String, Vec<Obligation>)> = lemma_obligations.iter()
+        let settled: BTreeMap<String, (String, Vec<Obligation>)> = lemma_obligations
+            .iter()
             .map(|(name, chain, _)| (chain[0].key.clone(), (name.clone(), chain.clone())))
             .collect();
         let mut named = named;
         for (_, q) in named.iter_mut() {
             if let Some((_, chain)) = settled.get(&q.key) {
-                q.declarations = format!("{}\n{}", chain.iter().map(|ob| ob.definition.clone()).collect::<Vec<_>>().join("\n"), q.declarations);
-                let pairs = chain.iter().enumerate().map(|(i, _)| format!("(lem{i} x) (lem{i} y)")).collect::<Vec<_>>().join(" ");
+                q.declarations = format!(
+                    "{}\n{}",
+                    chain
+                        .iter()
+                        .map(|ob| ob.definition.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    q.declarations
+                );
+                let pairs = chain
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| format!("(lem{i} x) (lem{i} y)"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 q.transition = format!("(and {} {})", q.transition, pairs);
             }
         }
@@ -216,9 +308,19 @@ pub(super) fn analyze_with_smt(
                 }
                 index += 1;
             }
-            let certificate =
-                Certificate::at_model_values(&inv.name, Engine::Word, Arithmetic::Wraps, program, variants);
-            findings.push(judge(module, inv, proved.then_some(certificate).ok_or(why), expected_parts.len() > 1));
+            let certificate = Certificate::at_model_values(
+                &inv.name,
+                Engine::Word,
+                Arithmetic::Wraps,
+                program,
+                variants,
+            );
+            findings.push(judge(
+                module,
+                inv,
+                proved.then_some(certificate).ok_or(why),
+                expected_parts.len() > 1,
+            ));
         }
         continue;
     }
@@ -239,11 +341,20 @@ fn part_name(k: usize, j: usize) -> String {
     format!("inv_{k}_{j}")
 }
 
-fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, String>, split: bool) -> Finding {
+fn judge(
+    module: &str,
+    inv: &crate::ast::Invariant,
+    result: Result<Certificate, String>,
+    split: bool,
+) -> Finding {
     let line = inv.expr.first().map(|t| t.line);
     match result {
         Ok(certificate) => {
-            let sessions = if split { ", one solver session per conjunct" } else { "" };
+            let sessions = if split {
+                ", one solver session per conjunct"
+            } else {
+                ""
+            };
             let message = format!(
                 "invariant `{}` proved inductive under arbitrary sequences of atomic updates{sessions} (z3)",
                 inv.name
@@ -252,7 +363,10 @@ fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, 
         }
         Err(reason) => {
             let (short, stuck) = match reason.split_once(": inductive step CTI: ") {
-                Some((short, model)) => (short, Some(model.split_whitespace().collect::<Vec<_>>().join(" "))),
+                Some((short, model)) => (
+                    short,
+                    Some(model.split_whitespace().collect::<Vec<_>>().join(" ")),
+                ),
                 None => (reason.as_str(), None),
             };
             let subject = super::claims::Subject {
@@ -265,7 +379,13 @@ fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, 
                 declined: false,
                 next: String::new(),
             };
-            Finding::error(module, "unbounded", line, format!("invariant `{}` not proved: {reason}", inv.name)).about(subject)
+            Finding::error(
+                module,
+                "unbounded",
+                line,
+                format!("invariant `{}` not proved: {reason}", inv.name),
+            )
+            .about(subject)
         }
     }
 }
@@ -338,8 +458,7 @@ pub(super) struct Word<'a> {
     pub writes: Vec<Update>,
 }
 
-#[derive(Clone)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Update {
     Set(u64),
     Fetch(FetchOp, u64),
@@ -351,7 +470,10 @@ pub(super) enum Update {
     /// Without it the operand is some earlier value: enough for a claim about
     /// this word alone, which every earlier value met, and wrong beside
     /// another word's present value.
-    Expr { term: PureTerm, current: bool },
+    Expr {
+        term: PureTerm,
+        current: bool,
+    },
 }
 
 pub(super) struct Predicate<'a> {
@@ -385,7 +507,12 @@ impl Word<'_> {
                 _ => Err("expected `true` or `false` for a `bool` word".into()),
             };
         }
-        let invalid = || format!("expected an in-range integer literal of type `{}`", self.prim);
+        let invalid = || {
+            format!(
+                "expected an in-range integer literal of type `{}`",
+                self.prim
+            )
+        };
         let signed = self.prim.starts_with('i');
         let (negative, token) = match tokens {
             [t] => (false, t),
@@ -406,7 +533,11 @@ impl Word<'_> {
         Ok(value as u64)
     }
 
-    fn record(&mut self, op: &Op, rhs: impl FnOnce(&[Token]) -> Result<Update, String>) -> Result<Option<Update>, String> {
+    fn record(
+        &mut self,
+        op: &Op,
+        rhs: impl FnOnce(&[Token]) -> Result<Update, String>,
+    ) -> Result<Option<Update>, String> {
         let update = match op {
             Op::Store { value, .. } | Op::Swap { value, .. } => match self.literal(value) {
                 Ok(constant) => Update::Set(constant),
@@ -441,14 +572,20 @@ pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
 /// relation covers the selected run — the base selection (`[]`) keeps
 /// every variant-false arm, and a broken variant's amputation stays out
 /// of the base program's proof.
-pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[String]) -> Lowered<'a> {
+pub(super) fn lower_program_with_variants<'a>(
+    program: &'a Program,
+    selected: &[String],
+) -> Lowered<'a> {
     let active: BTreeSet<String> = selected.iter().cloned().collect();
     let declared: BTreeSet<String> = program.variants.iter().map(|v| v.name.clone()).collect();
     let (_, infos) = crate::sema::analyze(program).map_err(|e| e.to_string())?;
     // Translation validation removes only the guarantees it has already proved.
     // A remaining contract can neither supply an assumption nor inherit a pass.
     if let Some(contract) = program.contracts.first() {
-        return Err(format!("unproved or unsupported contract `{}`", contract.name));
+        return Err(format!(
+            "unproved or unsupported contract `{}`",
+            contract.name
+        ));
     }
     // A `use` item only names a type the element code needs (the lock's
     // std::sync::Mutex is the one that appears); it cannot touch the
@@ -472,15 +609,26 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
         ));
     }
     if !program.rust_items.iter().all(|item| {
-        item.keyword == "use" || item.name.as_deref().is_some_and(|name| pure_fns.contains_key(name))
-    })
-        || !program.transitions.is_empty()
+        item.keyword == "use"
+            || item
+                .name
+                .as_deref()
+                .is_some_and(|name| pure_fns.contains_key(name))
+    }) || !program.transitions.is_empty()
         || !program.monitors.is_empty()
         || !program.bindings.is_empty()
-        || program.models.iter().any(|m| !m.values.is_empty() || !m.constraints.is_empty())
-        || program.invariant_scopes.iter().any(|(_, scope)| *scope == InvariantScope::Assumed)
+        || program
+            .models
+            .iter()
+            .any(|m| !m.values.is_empty() || !m.constraints.is_empty())
+        || program
+            .invariant_scopes
+            .iter()
+            .any(|(_, scope)| *scope == InvariantScope::Assumed)
     {
-        return Err("only unconditional state invariants in a scalar atomic model are supported".into());
+        return Err(
+            "only unconditional state invariants in a scalar atomic model are supported".into(),
+        );
     }
     let mut names = BTreeSet::new();
     for inv in &program.invariants {
@@ -511,7 +659,12 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
             "i64" | "u64" => 64,
             _ => return Err(format!("unsupported atomic type `{prim}`")),
         };
-        let mut word = Word { prim, bits, init: 0, writes: Vec::new() };
+        let mut word = Word {
+            prim,
+            bits,
+            init: 0,
+            writes: Vec::new(),
+        };
         word.init = word.literal(&shared.init)?;
         words.insert(&shared.name, word);
     }
@@ -534,7 +687,12 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
             "i64" | "u64" => 64,
             _ => return Err(format!("unsupported atomic type `{prim}`")),
         };
-        let mut word = Word { prim, bits, init: 0, writes: Vec::new() };
+        let mut word = Word {
+            prim,
+            bits,
+            init: 0,
+            writes: Vec::new(),
+        };
         word.init = word.literal(&aux.init)?;
         words.insert(&aux.name, word);
     }
@@ -546,8 +704,7 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
     let mut joints = Vec::new();
     for (proc, info) in program.procs.iter().zip(infos) {
         if let Some((name, lo, hi)) = &proc.index {
-            let bound =
-                |tokens: &[Token]| matches!(tokens, [t] if t.kind == Kind::Literal && t.text.parse::<usize>().is_ok());
+            let bound = |tokens: &[Token]| matches!(tokens, [t] if t.kind == Kind::Literal && t.text.parse::<usize>().is_ok());
             if words.contains_key(name.as_str()) || !bound(lo) || !bound(hi) {
                 return Err(format!("unsupported index for proc `{}`", proc.name));
             }
@@ -574,7 +731,11 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
         }
         lowerer.statements(&proc.body)?;
     }
-    Ok(Lowering { words, joints, pure_fns })
+    Ok(Lowering {
+        words,
+        joints,
+        pure_fns,
+    })
 }
 
 /// Collects the model's pure-scalar `fn` views. The accepted shape:
@@ -588,9 +749,15 @@ fn collect_pure_fns(items: &[crate::ast::RustItem]) -> PureFns {
         if item.keyword != "fn" {
             continue;
         }
-        let Some(name) = item.name.as_deref() else { continue };
-        let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
-        let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { continue };
+        let Some(name) = item.name.as_deref() else {
+            continue;
+        };
+        let Some(open) = item.body.iter().position(|t| t.is("{")) else {
+            continue;
+        };
+        let Some(close) = item.body.iter().rposition(|t| t.is("}")) else {
+            continue;
+        };
         if close <= open + 1 {
             continue;
         }
@@ -604,8 +771,12 @@ fn collect_pure_fns(items: &[crate::ast::RustItem]) -> PureFns {
             "u64" | "usize" => Some(64),
             _ => None,
         };
-        let Some(paren) = item.body.iter().position(|t| t.is("(")) else { continue };
-        let [param_tok, colon, ty, end, ..] = &item.body[paren + 1..] else { continue };
+        let Some(paren) = item.body.iter().position(|t| t.is("(")) else {
+            continue;
+        };
+        let [param_tok, colon, ty, end, ..] = &item.body[paren + 1..] else {
+            continue;
+        };
         let Some(width) = unsigned(ty) else { continue };
         if !param_tok.is_ident() || !colon.is(":") || !end.is(")") {
             continue;
@@ -622,7 +793,9 @@ fn collect_pure_fns(items: &[crate::ast::RustItem]) -> PureFns {
         }
         let param = param_tok.text.clone();
         let ok = toks.iter().all(|t| {
-            t.kind == crate::lexer::Kind::Literal || t.kind == crate::lexer::Kind::Punct || t.text == param
+            t.kind == crate::lexer::Kind::Literal
+                || t.kind == crate::lexer::Kind::Punct
+                || t.text == param
         });
         if !ok || toks.is_empty() {
             continue;
@@ -633,16 +806,25 @@ fn collect_pure_fns(items: &[crate::ast::RustItem]) -> PureFns {
 }
 
 /// The locks held at every write of a word, over the whole program.
-fn guarded(stmts: &[Stmt], held: &mut Vec<String>, guards: &mut BTreeMap<String, BTreeSet<String>>) {
+fn guarded(
+    stmts: &[Stmt],
+    held: &mut Vec<String>,
+    guards: &mut BTreeMap<String, BTreeSet<String>>,
+) {
     for stmt in stmts {
         if let Some(op) = stmt.op().filter(|op| !matches!(op, Op::Load { .. })) {
             if let Some(place) = op.place() {
                 let here: BTreeSet<String> = held.iter().cloned().collect();
-                guards.entry(place.name.clone()).and_modify(|all| all.retain(|l| here.contains(l))).or_insert(here);
+                guards
+                    .entry(place.name.clone())
+                    .and_modify(|all| all.retain(|l| here.contains(l)))
+                    .or_insert(here);
             }
         }
         let lock = match &stmt.kind {
-            StmtKind::Lock { lock, index: None, .. } => Some(lock.clone()),
+            StmtKind::Lock {
+                lock, index: None, ..
+            } => Some(lock.clone()),
             _ => None,
         };
         held.extend(lock.clone());
@@ -663,8 +845,15 @@ fn disturbed(tokens: &[Token]) -> Vec<String> {
             && (matches!(t.text.as_str(), "{" | "." | "|" | "||")
                 || (t.text.ends_with('=') && !matches!(t.text.as_str(), "==" | "!=" | "<=" | ">=")))
     };
-    if tokens.iter().any(|t| writes(t) || t.is("mut") || t.is("let")) {
-        tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect()
+    if tokens
+        .iter()
+        .any(|t| writes(t) || t.is("mut") || t.is("let"))
+    {
+        tokens
+            .iter()
+            .filter(|t| t.is_ident())
+            .map(|t| t.text.clone())
+            .collect()
     } else {
         Vec::new()
     }
@@ -701,7 +890,11 @@ impl Lowerer<'_, '_> {
         let (mut names, mut words) = (Vec::new(), BTreeSet::new());
         crate::ast::walk(body, &mut |s| {
             names.extend(binds(s));
-            if let Some(place) = s.op().filter(|op| !matches!(op, Op::Load { .. })).and_then(Op::place) {
+            if let Some(place) = s
+                .op()
+                .filter(|op| !matches!(op, Op::Load { .. }))
+                .and_then(Op::place)
+            {
                 words.insert(place.name.clone());
             }
         });
@@ -724,25 +917,43 @@ impl Lowerer<'_, '_> {
         for stmt in stmts {
             let unsupported = || format!("unsupported statement at line {}", stmt.line);
             match &stmt.kind {
-                StmtKind::Let { name, aux: false, rhs: Rhs::Expr(tokens), .. } => {
+                StmtKind::Let {
+                    name,
+                    aux: false,
+                    rhs: Rhs::Expr(tokens),
+                    ..
+                } => {
                     self.forget(disturbed(tokens));
                     let value = self.render(tokens, None, u64::BITS).ok();
                     self.locals.insert(name.clone(), value);
                 }
-                StmtKind::Let { name, aux: false, rhs: Rhs::Op(op), .. } => self.bind(stmt.line, name, op)?,
-                StmtKind::Assign { name, op } if self.assignable.contains(name) => self.bind(stmt.line, name, op)?,
+                StmtKind::Let {
+                    name,
+                    aux: false,
+                    rhs: Rhs::Op(op),
+                    ..
+                } => self.bind(stmt.line, name, op)?,
+                StmtKind::Assign { name, op } if self.assignable.contains(name) => {
+                    self.bind(stmt.line, name, op)?
+                }
                 StmtKind::OpStmt(op) => self.leaf_op(stmt.line, op)?,
                 // Control flow is forgotten: every branch's updates join the
                 // transition relation, so a pass covers the model and every
                 // variant it can gate. Statements that only observe (an `aux`
                 // assertion) and labels contribute nothing.
-                StmtKind::Loop { body } | StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                StmtKind::Loop { body }
+                | StmtKind::While { body, .. }
+                | StmtKind::For { body, .. } => {
                     self.forget(binds(stmt));
                     self.forget_writes(body);
                     self.nested(body)?;
                 }
                 StmtKind::Block(body) => self.nested(body)?,
-                StmtKind::If { cond, then, otherwise } => {
+                StmtKind::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
                     // A branch whose condition names a declared variant (or
                     // its negation) contributes only the side the selection
                     // takes: the folded relation then covers exactly the
@@ -759,7 +970,12 @@ impl Lowerer<'_, '_> {
                     if let (Some(otherwise), true) = (otherwise, side != Some(true)) {
                         self.nested(otherwise)?;
                     }
-                    self.forget(after.into_iter().filter(|(_, v)| v.is_none()).map(|(name, _)| name));
+                    self.forget(
+                        after
+                            .into_iter()
+                            .filter(|(_, v)| v.is_none())
+                            .map(|(name, _)| name),
+                    );
                     self.current.retain(|read| still.contains(read));
                 }
                 StmtKind::Match { arms, .. } => {
@@ -771,19 +987,45 @@ impl Lowerer<'_, '_> {
                         self.nested(body)?;
                     }
                 }
-                StmtKind::Lock { guard, lock, index, until, body, .. } => {
+                StmtKind::Lock {
+                    guard,
+                    lock,
+                    index,
+                    until,
+                    body,
+                    ..
+                } => {
                     // The region's ops join the same transition relation; the
                     // relation's forgetting admits extra interleavings inside
                     // the region, never fewer than the explorer's steps.
-                    self.forget(until.iter().flat_map(|u| disturbed(u)).chain([guard.clone()]));
-                    self.held.push(if index.is_none() { lock.clone() } else { String::new() });
+                    self.forget(
+                        until
+                            .iter()
+                            .flat_map(|u| disturbed(u))
+                            .chain([guard.clone()]),
+                    );
+                    self.held.push(if index.is_none() {
+                        lock.clone()
+                    } else {
+                        String::new()
+                    });
                     self.nested(body)?;
                     self.held.pop();
                     let (guards, held) = (self.guards, &self.held);
-                    self.current.retain(|(word, _)| guards.get(word).is_none_or(|g| g.iter().any(|l| held.contains(l))));
+                    self.current.retain(|(word, _)| {
+                        guards
+                            .get(word)
+                            .is_none_or(|g| g.iter().any(|l| held.contains(l)))
+                    });
                 }
-                StmtKind::Aux(tokens) => self.aux_block(tokens).map_err(|e| format!("line {}: {e}", stmt.line))?,
-                StmtKind::Label(_) | StmtKind::Pause | StmtKind::Break | StmtKind::Continue | StmtKind::Return => {}
+                StmtKind::Aux(tokens) => self
+                    .aux_block(tokens)
+                    .map_err(|e| format!("line {}: {e}", stmt.line))?,
+                StmtKind::Label(_)
+                | StmtKind::Pause
+                | StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Return => {}
                 _ => return Err(unsupported()),
             }
         }
@@ -794,15 +1036,23 @@ impl Lowerer<'_, '_> {
     /// what the word held then.
     fn bind(&mut self, line: u32, name: &str, op: &Op) -> Result<(), String> {
         self.leaf_op(line, op)?;
-        let place = op.place().ok_or_else(|| format!("unsupported statement at line {line}"))?;
+        let place = op
+            .place()
+            .ok_or_else(|| format!("unsupported statement at line {line}"))?;
         let value = matches!(op, Op::Load { .. } | Op::Swap { .. } | Op::Fetch { .. }).then(|| {
             self.reads += 1;
             let read = (place.name.clone(), self.reads);
-            let steady = self.guards.get(&place.name).is_none_or(|g| g.iter().any(|l| self.held.contains(l)));
+            let steady = self
+                .guards
+                .get(&place.name)
+                .is_none_or(|g| g.iter().any(|l| self.held.contains(l)));
             if steady && matches!(op, Op::Load { .. }) {
                 self.current.insert(read.clone());
             }
-            Snapshot { read: Some(read), term: PureTerm::Self_ }
+            Snapshot {
+                read: Some(read),
+                term: PureTerm::Self_,
+            }
         });
         self.locals.insert(name.to_owned(), value);
         Ok(())
@@ -810,9 +1060,18 @@ impl Lowerer<'_, '_> {
 
     fn render(&self, tokens: &[Token], own: Option<&str>, bits: u32) -> Result<Snapshot, String> {
         let read = std::cell::RefCell::new(None);
-        let resolve = Resolve { own, bits, locals: &self.locals, pure_fns: self.pure_fns, read: &read };
+        let resolve = Resolve {
+            own,
+            bits,
+            locals: &self.locals,
+            pure_fns: self.pure_fns,
+            read: &read,
+        };
         let term = pure_tokens(tokens, &resolve, 0)?;
-        Ok(Snapshot { read: read.into_inner(), term })
+        Ok(Snapshot {
+            read: read.into_inner(),
+            term,
+        })
     }
 
     /// One leaf statement's write: the scalar-place resolution, the word's
@@ -828,7 +1087,10 @@ impl Lowerer<'_, '_> {
             .place()
             .filter(|p| p.index.is_none())
             .ok_or_else(|| format!("expected a scalar atomic operation at line {line}"))?;
-        if let Some((name, update)) = self.record(op, place, false).map_err(|e| format!("line {line}: {e}"))? {
+        if let Some((name, update)) = self
+            .record(op, place, false)
+            .map_err(|e| format!("line {line}: {e}"))?
+        {
             self.joints.push([(name, update)].into_iter().collect());
         }
         Ok(())
@@ -836,9 +1098,18 @@ impl Lowerer<'_, '_> {
 }
 
 impl<'a> Lowerer<'_, 'a> {
-    fn record(&mut self, op: &Op, place: &Place, ghost: bool) -> Result<Option<(&'a str, Update)>, String> {
+    fn record(
+        &mut self,
+        op: &Op,
+        place: &Place,
+        ghost: bool,
+    ) -> Result<Option<(&'a str, Update)>, String> {
         let unknown = || format!("unknown word `{}`", place.name);
-        let (name, bits) = self.words.get_key_value(place.name.as_str()).map(|(k, w)| (*k, w.bits)).ok_or_else(unknown)?;
+        let (name, bits) = self
+            .words
+            .get_key_value(place.name.as_str())
+            .map(|(k, w)| (*k, w.bits))
+            .ok_or_else(unknown)?;
         let mut word = self.words.remove(name).ok_or_else(unknown)?;
         let update = word.record(op, |value| {
             let Snapshot { read, term } = self.render(value, ghost.then_some(name), bits)?;
@@ -884,33 +1155,55 @@ impl<'a> Lowerer<'_, 'a> {
             }
             let line = segment.first().map(|t| t.line).unwrap_or(0);
             let refused = || format!("line {line}: {unsupported}");
-            let [name, assign, value @ ..] = segment else { return Err(refused()) };
+            let [name, assign, value @ ..] = segment else {
+                return Err(refused());
+            };
             match value {
                 [_] => {}
                 [minus, _] if minus.is("-") => {}
                 _ => return Err(refused()),
             }
-            let place = Place { name: name.text.clone(), index: None };
-            let fetch = |kind| Op::Fetch { place: place.clone(), order: Ordering::SeqCst, kind, value: value.to_owned() };
+            let place = Place {
+                name: name.text.clone(),
+                index: None,
+            };
+            let fetch = |kind| Op::Fetch {
+                place: place.clone(),
+                order: Ordering::SeqCst,
+                kind,
+                value: value.to_owned(),
+            };
             let op = match assign.text.as_str() {
                 "+=" => fetch(FetchOp::Add),
                 "-=" => fetch(FetchOp::Sub),
                 "|=" => fetch(FetchOp::Or),
                 "&=" => fetch(FetchOp::And),
                 "^=" => fetch(FetchOp::Xor),
-                "=" => Op::Store { place: place.clone(), order: Ordering::SeqCst, value: value.to_owned() },
+                "=" => Op::Store {
+                    place: place.clone(),
+                    order: Ordering::SeqCst,
+                    value: value.to_owned(),
+                },
                 _ => return Err(refused()),
             };
             // The place must name a declared scalar ghost: aux code mutates
             // model-only state. A shared, unknown, or non-ghost name cannot lower.
             if !self.ghosts.contains(name.text.as_str()) {
-                return Err(format!("line {line}: `{}` is not a declared ghost word", name.text));
+                return Err(format!(
+                    "line {line}: `{}` is not a declared ghost word",
+                    name.text
+                ));
             }
-            if let Some((word, update)) = self.record(&op, &place, true).map_err(|e| format!("line {line}: {e}"))? {
+            if let Some((word, update)) = self
+                .record(&op, &place, true)
+                .map_err(|e| format!("line {line}: {e}"))?
+            {
                 // A joint holds one update of each word, so a second would
                 // hide the first.
                 if group.insert(word, update).is_some() {
-                    return Err(format!("line {line}: a second update of `{word}` in one aux block"));
+                    return Err(format!(
+                        "line {line}: a second update of `{word}` in one aux block"
+                    ));
                 }
             }
         }
@@ -923,7 +1216,13 @@ impl<'a> Lowerer<'_, 'a> {
 
 /// The names a statement writes or binds itself, apart from its nested bodies'.
 fn binds(stmt: &Stmt) -> Vec<String> {
-    let mentioned = |tokens: &[Token]| tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect::<Vec<_>>();
+    let mentioned = |tokens: &[Token]| {
+        tokens
+            .iter()
+            .filter(|t| t.is_ident())
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+    };
     match &stmt.kind {
         StmtKind::Let { name, rhs, .. } => {
             let mut names = vec![name.clone()];
@@ -934,13 +1233,20 @@ fn binds(stmt: &Stmt) -> Vec<String> {
         }
         StmtKind::Assign { name, .. } => vec![name.clone()],
         StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => disturbed(cond),
-        StmtKind::For { var, iter, .. } => disturbed(iter).into_iter().chain([var.clone()]).collect(),
-        StmtKind::Match { scrutinee, arms, .. } => {
-            disturbed(scrutinee).into_iter().chain(arms.iter().flat_map(|(pattern, _)| mentioned(pattern))).collect()
+        StmtKind::For { var, iter, .. } => {
+            disturbed(iter).into_iter().chain([var.clone()]).collect()
         }
-        StmtKind::Lock { guard, until, .. } => {
-            until.iter().flat_map(|u| disturbed(u)).chain([guard.clone()]).collect()
-        }
+        StmtKind::Match {
+            scrutinee, arms, ..
+        } => disturbed(scrutinee)
+            .into_iter()
+            .chain(arms.iter().flat_map(|(pattern, _)| mentioned(pattern)))
+            .collect(),
+        StmtKind::Lock { guard, until, .. } => until
+            .iter()
+            .flat_map(|u| disturbed(u))
+            .chain([guard.clone()])
+            .collect(),
         StmtKind::Rust(tokens) => mentioned(tokens),
         _ => Vec::new(),
     }
@@ -951,7 +1257,11 @@ fn binds(stmt: &Stmt) -> Vec<String> {
 /// carries whether the selected run takes the `then` branch. Only a
 /// declared variant gates — any other identifier folds both sides, exactly
 /// as before.
-fn variant_side(cond: &[Token], declared: &BTreeSet<String>, active: &BTreeSet<String>) -> Option<bool> {
+fn variant_side(
+    cond: &[Token],
+    declared: &BTreeSet<String>,
+    active: &BTreeSet<String>,
+) -> Option<bool> {
     let cond = unparen(cond);
     let (negative, ident) = match cond {
         [t] if t.is_ident() => (false, t.text.clone()),
@@ -1008,7 +1318,14 @@ struct Obligation {
 
 impl Obligation {
     fn prove(self) -> Result<(), String> {
-        match prove_inductive("QF_BV", &self.declarations, &self.initial, &self.transition, &self.inv_cur, &self.inv_next) {
+        match prove_inductive(
+            "QF_BV",
+            &self.declarations,
+            &self.initial,
+            &self.transition,
+            &self.inv_cur,
+            &self.inv_next,
+        ) {
             SmtResult::Proved => Ok(()),
             SmtResult::Counterexample(model) if model.starts_with("base case failed:") => {
                 Err("initial state violates the invariant (z3)".into())
@@ -1016,7 +1333,9 @@ impl Obligation {
             SmtResult::Counterexample(model) => Err(format!(
                 "an allowed update can break the invariant (z3 induction step): {model}"
             )),
-            SmtResult::Unavailable => Err("z3 unavailable, failed or returned incomplete or unknown evidence".into()),
+            SmtResult::Unavailable => {
+                Err("z3 unavailable, failed or returned incomplete or unknown evidence".into())
+            }
         }
     }
 }
@@ -1050,7 +1369,11 @@ pub(super) fn antt_compare(p: &Predicate<'_>) -> String {
 pub(super) fn antt_compare_group(group: &[Predicate<'_>]) -> String {
     match group {
         [one] => antt_compare(one),
-        many => many.iter().map(antt_compare).collect::<Vec<_>>().join(" || "),
+        many => many
+            .iter()
+            .map(antt_compare)
+            .collect::<Vec<_>>()
+            .join(" || "),
     }
 }
 
@@ -1065,7 +1388,9 @@ enum Side<'a> {
         mask: Option<u64>,
         view: Option<&'a (String, Vec<Token>)>,
     },
-    Literal { tokens: Tokens },
+    Literal {
+        tokens: Tokens,
+    },
 }
 
 fn parse_side<'a>(
@@ -1090,7 +1415,12 @@ fn parse_side<'a>(
                 [and, mask @ ..] if and.is("&") => Some(word.literal(mask)?),
                 _ => return Err(unsupported.to_owned()),
             };
-            return Ok(Side::Word { name, word, mask, view: None });
+            return Ok(Side::Word {
+                name,
+                word,
+                mask,
+                view: None,
+            });
         }
         if let Some(view_entry) = pure_fns.get(t.text.as_str()) {
             // A pure-scalar view's own body shape rides in the map entry:
@@ -1109,7 +1439,9 @@ fn parse_side<'a>(
             if arg.len() != 1 || !arg[0].is_ident() {
                 return Err(unsupported.to_owned());
             }
-            let word = words.get(arg[0].text.as_str()).ok_or_else(|| unsupported.to_owned())?;
+            let word = words
+                .get(arg[0].text.as_str())
+                .ok_or_else(|| unsupported.to_owned())?;
             let name = words
                 .keys()
                 .copied()
@@ -1126,11 +1458,18 @@ fn parse_side<'a>(
                 [and, mask @ ..] if and.is("&") => Some(word.literal(mask)?),
                 _ => return Err(unsupported.to_owned()),
             };
-            return Ok(Side::Word { name, word, mask, view: Some(view_entry) });
+            return Ok(Side::Word {
+                name,
+                word,
+                mask,
+                view: Some(view_entry),
+            });
         }
         return Err(unsupported.to_owned());
     }
-    Ok(Side::Literal { tokens: side.to_owned() })
+    Ok(Side::Literal {
+        tokens: side.to_owned(),
+    })
 }
 
 /// One invariant alternative: a one-word predicate (as before) or a
@@ -1191,24 +1530,30 @@ fn parse_alternative<'a>(
     let lhs = parse_side(words, pure_fns, &tokens[..i], unsupported)?;
     let rhs = parse_side(words, pure_fns, &tokens[i + 1..], unsupported)?;
     match (lhs, rhs) {
-        (Side::Word { word, mask, view, .. }, Side::Literal { tokens: constant }) => {
-            Ok(Atomic::OneWord(Predicate {
-                word,
-                mask,
-                view,
-                constant: word.literal(&constant)?,
-                comparison: compare(false),
-            }))
-        }
-        (Side::Literal { tokens: constant }, Side::Word { word, mask, view, .. }) => {
-            Ok(Atomic::OneWord(Predicate {
-                word,
-                mask,
-                view,
-                constant: word.literal(&constant)?,
-                comparison: compare(true),
-            }))
-        }
+        (
+            Side::Word {
+                word, mask, view, ..
+            },
+            Side::Literal { tokens: constant },
+        ) => Ok(Atomic::OneWord(Predicate {
+            word,
+            mask,
+            view,
+            constant: word.literal(&constant)?,
+            comparison: compare(false),
+        })),
+        (
+            Side::Literal { tokens: constant },
+            Side::Word {
+                word, mask, view, ..
+            },
+        ) => Ok(Atomic::OneWord(Predicate {
+            word,
+            mask,
+            view,
+            constant: word.literal(&constant)?,
+            comparison: compare(true),
+        })),
         (
             Side::Word {
                 name: n0,
@@ -1244,14 +1589,18 @@ fn parse_alternative<'a>(
             } else {
                 ([(n0, w0), (n1, w1)], [m0, m1])
             };
-            Ok(Atomic::Relation(Relation { words: pair, masks, comparison: written }))
+            Ok(Atomic::Relation(Relation {
+                words: pair,
+                masks,
+                comparison: written,
+            }))
         }
         // A residual word-vs-word comparison carries a helper view on one
         // side: the fragment's relations are the words' own states; the
         // view's cross-word refusal already stopped plain reads.
-        (Side::Word { .. }, Side::Word { .. }) => {
-            Err("a helper-call side must be accompanied by a literal side in this fragment".to_owned())
-        }
+        (Side::Word { .. }, Side::Word { .. }) => Err(
+            "a helper-call side must be accompanied by a literal side in this fragment".to_owned(),
+        ),
         (Side::Literal { .. }, Side::Literal { .. }) => Err(unsupported.to_owned()),
     }
 }
@@ -1270,12 +1619,16 @@ pub(super) fn parse_group<'a>(
     let disjoined = alternatives.len() > 1;
     let mut atoms = Vec::with_capacity(alternatives.len());
     for (j, alternative) in alternatives.iter().enumerate() {
-        let one =
-            parse_alternative(words, pure_fns, alternative, "expected a comparison between one atomic word (optionally masked) and a literal")
-                .map_err(|reason| match disjoined {
-                true => format!("disjunct {}: {reason}", j + 1),
-                false => reason,
-            })?;
+        let one = parse_alternative(
+            words,
+            pure_fns,
+            alternative,
+            "expected a comparison between one atomic word (optionally masked) and a literal",
+        )
+        .map_err(|reason| match disjoined {
+            true => format!("disjunct {}: {reason}", j + 1),
+            false => reason,
+        })?;
         atoms.push(one);
     }
     for atom in atoms.iter() {
@@ -1298,7 +1651,11 @@ pub(super) fn parse_group<'a>(
                     });
                 }
             }
-            _ => return Err("a disjunction must compare consistently: one word or one pair of words".into()),
+            _ => {
+                return Err(
+                    "a disjunction must compare consistently: one word or one pair of words".into(),
+                )
+            }
         }
     }
     Ok(atoms)
@@ -1337,7 +1694,11 @@ struct Mixed<'a> {
     negation: bool,
 }
 
-fn parse_mixed<'a>(words: &'a Words<'a>, pure_fns: &'a PureFns, tokens: &[Token]) -> Result<Mixed<'a>, String> {
+fn parse_mixed<'a>(
+    words: &'a Words<'a>,
+    pure_fns: &'a PureFns,
+    tokens: &[Token],
+) -> Result<Mixed<'a>, String> {
     let strip = unparen(tokens);
     // The shape is `!(inner)` or `!inner`, or an inner conjunction without
     // a negation (the invariant is then a plain conjunction shape).
@@ -1403,7 +1764,12 @@ fn parse_mixed<'a>(words: &'a Words<'a>, pure_fns: &'a PureFns, tokens: &[Token]
             return Err(MIXED.to_owned());
         }
         let (read_name, word, mask, view) = match parse_side(words, pure_fns, term, MIXED)? {
-            Side::Word { name, word, mask, view } => (name, word, mask, view),
+            Side::Word {
+                name,
+                word,
+                mask,
+                view,
+            } => (name, word, mask, view),
             Side::Literal { .. } => return Err(MIXED.to_owned()),
         };
         let _ = mask_rest;
@@ -1418,7 +1784,11 @@ fn parse_mixed<'a>(words: &'a Words<'a>, pure_fns: &'a PureFns, tokens: &[Token]
             (">=", false) | ("<=", true) => Comparison::Ge,
             _ => return Err(MIXED.to_owned()),
         };
-        let comparison = if negated { comparison.negate() } else { comparison };
+        let comparison = if negated {
+            comparison.negate()
+        } else {
+            comparison
+        };
         if !words_order.contains(&read_name) {
             words_order.push(read_name);
         }
@@ -1426,7 +1796,11 @@ fn parse_mixed<'a>(words: &'a Words<'a>, pure_fns: &'a PureFns, tokens: &[Token]
     }
     // The group's define-fun body: the conjunction un-negated, or the
     // disjunction of each atom's negation when the group carried a `!`.
-    Ok(Mixed { atoms, words_order, negation })
+    Ok(Mixed {
+        atoms,
+        words_order,
+        negation,
+    })
 }
 
 fn mixed_obligation<'a>(
@@ -1456,14 +1830,16 @@ fn mixed_obligation<'a>(
     let literal = |v: u64| format!("(_ bv{v} {bits})");
     let var = |i: usize| format!("x{i}");
     let yvar = |i: usize| format!("y{i}");
-    let atom_term = |a: &MixedAtom<'a>, v: &str|
-     -> Result<String, String> {
+    let atom_term = |a: &MixedAtom<'a>, v: &str| -> Result<String, String> {
         let name = a.0;
         let base = match a.5 {
             Some(view) => view_smt(view, v, bits)?,
             None => v.to_owned(),
         };
-        let masked = a.2.map_or_else(|| base.clone(), |m| format!("(bvand {base} {})", literal(m)));
+        let masked = a.2.map_or_else(
+            || base.clone(),
+            |m| format!("(bvand {base} {})", literal(m)),
+        );
         let cmp = match (a.3, by_name[name].prim.starts_with('i')) {
             (Comparison::Eq, _) => "=",
             (Comparison::Ne, _) => "distinct",
@@ -1569,8 +1945,26 @@ fn mixed_obligation<'a>(
         transition.push_str(o);
     }
     let transition = format!("(or {transition})");
-    let inv_cur = format!("({} {})", suffix, names.iter().enumerate().map(|(i, _)| var(i)).collect::<Vec<_>>().join(" "));
-    let inv_next = format!("({} {})", suffix, names.iter().enumerate().map(|(i, _)| yvar(i)).collect::<Vec<_>>().join(" "));
+    let inv_cur = format!(
+        "({} {})",
+        suffix,
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, _)| var(i))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let inv_next = format!(
+        "({} {})",
+        suffix,
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, _)| yvar(i))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     Ok(Obligation {
         key: format!("mixed\u{1}{}", names.join("\u{1}")),
         declarations: format!("{definition}\n{common}"),
@@ -1628,7 +2022,10 @@ fn query_named<'a>(
                     Some(view) => view_smt(view, "x", bits)?,
                     None => "x".to_owned(),
                 };
-                let a = p.mask.map_or_else(|| base.clone(), |mask| format!("(bvand {base} {})", literal(mask)));
+                let a = p.mask.map_or_else(
+                    || base.clone(),
+                    |mask| format!("(bvand {base} {})", literal(mask)),
+                );
                 let b = literal(p.constant);
                 let compare = match (p.comparison, word.prim.starts_with('i')) {
                     (Comparison::Eq, _) => "=",
@@ -1646,7 +2043,11 @@ fn query_named<'a>(
             };
             let compare = match parsed.as_slice() {
                 [one] => atom(one)?,
-                many => many.iter().map(atom).collect::<Result<Vec<_>, String>>()?.join(" "),
+                many => many
+                    .iter()
+                    .map(atom)
+                    .collect::<Result<Vec<_>, String>>()?
+                    .join(" "),
             };
             let mut writes = BTreeSet::new();
             for update in &word.writes {
@@ -1662,7 +2063,8 @@ fn query_named<'a>(
                 _ => format!("(or {compare})"),
             };
             let definition = format!("(define-fun {name} ((x (_ BitVec {bits}))) Bool {body})");
-            let common = format!("(declare-const x (_ BitVec {bits}))\n(declare-const y (_ BitVec {bits}))");
+            let common =
+                format!("(declare-const x (_ BitVec {bits}))\n(declare-const y (_ BitVec {bits}))");
             Ok(Obligation {
                 key,
                 declarations: format!("{definition}\n{common}"),
@@ -1687,7 +2089,12 @@ fn query_named<'a>(
             let yvar = |i: usize| format!("y{i}");
             let literal = |value: u64| format!("(_ bv{value} {bits})");
             let signed = w0.prim.starts_with('i');
-            let side = |i: usize, mask: Option<u64>| mask.map_or_else(|| var(i), |mask| format!("(bvand {} {})", var(i), literal(mask)));
+            let side = |i: usize, mask: Option<u64>| {
+                mask.map_or_else(
+                    || var(i),
+                    |mask| format!("(bvand {} {})", var(i), literal(mask)),
+                )
+            };
             let atom = |p: &Relation| {
                 let a = side(0, p.masks[0]);
                 let b = side(1, p.masks[1]);
@@ -1731,7 +2138,11 @@ fn query_named<'a>(
                 "(declare-const x0 (_ BitVec {bits}))\n(declare-const y0 (_ BitVec {bits}))\n\
                  (declare-const x1 (_ BitVec {bits}))\n(declare-const y1 (_ BitVec {bits}))"
             );
-            let initial = format!("(and (= x0 {}) (= x1 {}))", literal(w0.init), literal(w1.init));
+            let initial = format!(
+                "(and (= x0 {}) (= x1 {}))",
+                literal(w0.init),
+                literal(w1.init)
+            );
             // The transition lifts the model's joint statement writes. Each
             // recorded joint applies to the words it names exactly as
             // written, in one atomic step; every other joint word stutters.
@@ -1808,7 +2219,11 @@ fn update_term(
             };
             Ok(format!("({f} {from} {})", literal(*value)))
         }
-        Update::Cas(old, new) => Ok(format!("(ite (= {from} {}) {} {from})", literal(*old), literal(*new))),
+        Update::Cas(old, new) => Ok(format!(
+            "(ite (= {from} {}) {} {from})",
+            literal(*old),
+            literal(*new)
+        )),
         Update::Expr { term, .. } => pure_smt(term, from, literal),
     }
 }
@@ -1836,7 +2251,6 @@ fn pure_smt(t: &PureTerm, from: &str, literal: &dyn Fn(u64) -> String) -> Result
     }
 }
 
-
 /// A helper view rendered over one word's own pre-state: the view's
 /// skeleton names only the parameter (the collector validated the shape),
 /// so the parameter reads render as `Self_`, whose SMT is the compared
@@ -1851,7 +2265,17 @@ fn view_smt(view: &(String, Vec<Token>), from: &str, bits: u32) -> Result<String
 fn view_term((param, body): &(String, Vec<Token>), bits: u32) -> Result<PureTerm, String> {
     let read = std::cell::RefCell::new(None);
     let (locals, pure_fns) = (Locals::new(), PureFns::new());
-    pure_tokens(body, &Resolve { own: Some(param), bits, locals: &locals, pure_fns: &pure_fns, read: &read }, 0)
+    pure_tokens(
+        body,
+        &Resolve {
+            own: Some(param),
+            bits,
+            locals: &locals,
+            pure_fns: &pure_fns,
+            read: &read,
+        },
+        0,
+    )
 }
 
 /// What each token in a rendered operand names: a numeral, a tracked local,
@@ -1898,7 +2322,11 @@ fn pure_tokens(tokens: &[Token], resolve: &Resolve<'_>, depth: u8) -> Result<Pur
     for level in [&["+", "-"][..], &["*", "/", "%"][..]] {
         let mut open = 0i32;
         let mut split = None;
-        for (at, t) in tokens.iter().enumerate().filter(|(_, t)| t.kind == Kind::Punct) {
+        for (at, t) in tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.kind == Kind::Punct)
+        {
             open += i32::from(t.is("(")) - i32::from(t.is(")"));
             if open == 0 && level.contains(&t.text.as_str()) {
                 split = Some(at);
@@ -1919,7 +2347,11 @@ fn pure_tokens(tokens: &[Token], resolve: &Resolve<'_>, depth: u8) -> Result<Pur
         }
         return Ok(PureTerm::Rf(bop, Box::new(left), Box::new(right)));
     }
-    if tokens.len() >= 3 && tokens[0].is_ident() && tokens[1].is("(") && tokens[tokens.len() - 1].is(")") {
+    if tokens.len() >= 3
+        && tokens[0].is_ident()
+        && tokens[1].is("(")
+        && tokens[tokens.len() - 1].is(")")
+    {
         if let Some(view) = resolve.pure_fns.get(tokens[0].text.as_str()) {
             let arg = pure_tokens(unparen(&tokens[2..tokens.len() - 1]), resolve, depth + 1)?;
             return Ok(substitute(&view_term(view, resolve.bits)?, &arg));
@@ -1940,11 +2372,16 @@ fn pure_atom(token: &Token, resolve: &Resolve<'_>) -> Result<PureTerm, String> {
                 resolve.depend(&(text.to_owned(), 0))?;
                 Ok(PureTerm::Self_)
             }
-            _ => Err(format!("`{text}` names state the written word's pure function cannot read")),
+            _ => Err(format!(
+                "`{text}` names state the written word's pure function cannot read"
+            )),
         };
     }
     if token.kind == crate::lexer::Kind::Literal {
-        let magnitude = u128::from(super::scalar::magnitude("u64", token).ok_or_else(|| "unsupported numeral".to_owned())?);
+        let magnitude = u128::from(
+            super::scalar::magnitude("u64", token)
+                .ok_or_else(|| "unsupported numeral".to_owned())?,
+        );
         if magnitude >= 1u128 << resolve.bits {
             return Err("numeral out of the written word's range".to_owned());
         }
@@ -1969,7 +2406,11 @@ fn substitute(term: &PureTerm, arg: &PureTerm) -> PureTerm {
     match term {
         PureTerm::Self_ => arg.clone(),
         PureTerm::Num(v) => PureTerm::Num(*v),
-        PureTerm::Rf(op, a, b) => PureTerm::Rf(*op, Box::new(substitute(a, arg)), Box::new(substitute(b, arg))),
+        PureTerm::Rf(op, a, b) => PureTerm::Rf(
+            *op,
+            Box::new(substitute(a, arg)),
+            Box::new(substitute(b, arg)),
+        ),
     }
 }
 
@@ -2009,14 +2450,34 @@ mod tests {
         ] {
             assert!(!accepted(body, "y == 0", ""), "{body}");
         }
-        assert!(accepted("let mut v: u8 = load x; v = load y; store y = same(v);", "y == 0", ""));
-        assert!(accepted("let v: u8 = load y; let w: u8 = v; let v: u8 = load x; store y = same(w);", "y == 0", ""));
+        assert!(accepted(
+            "let mut v: u8 = load x; v = load y; store y = same(v);",
+            "y == 0",
+            ""
+        ));
+        assert!(accepted(
+            "let v: u8 = load y; let w: u8 = v; let v: u8 = load x; store y = same(w);",
+            "y == 0",
+            ""
+        ));
         let raise = "let v: u8 = load y; store y = same(v);";
         assert!(accepted(raise, "y <= x", ""));
-        assert!(!accepted(raise, "y != x", "proc b { store y = 3; store x = 0; }"));
-        assert!(!accepted("let v: u8 = load y; store y = 2; store x = 0; store y = same(v);", "y != x", ""));
+        assert!(!accepted(
+            raise,
+            "y != x",
+            "proc b { store y = 3; store x = 0; }"
+        ));
+        assert!(!accepted(
+            "let v: u8 = load y; store y = 2; store x = 0; store y = same(v);",
+            "y != x",
+            ""
+        ));
         assert!(!accepted("aux { n += 1; n += 1; }", "n != 2", ""));
-        assert!(!accepted("let v: u8 = load y; store y = 14 / 7 % 4;", "y != 2", ""));
+        assert!(!accepted(
+            "let v: u8 = load y; store y = 14 / 7 % 4;",
+            "y != 2",
+            ""
+        ));
     }
 
     #[test]
@@ -2044,7 +2505,11 @@ mod tests {
             assert!(!findings.is_empty());
             for finding in findings {
                 assert_eq!(finding.severity, Severity::Error, "{src}");
-                assert!(!finding.message.contains("z3"), "{src}: {}", finding.message);
+                assert!(
+                    !finding.message.contains("z3"),
+                    "{src}: {}",
+                    finding.message
+                );
             }
         }
     }
@@ -2071,8 +2536,17 @@ mod tests {
         let lowering = lower_program(&program).unwrap();
         let words = &lowering.words;
         let joints: &[Joint<'_>] = &lowering.joints;
-        let goal = query_named(words, &lowering.pure_fns, joints, &program.invariants[0].expr, "inv").unwrap();
-        assert!(goal.declarations.contains("(bvslt (bvand x (_ bv127 8)) (_ bv12 8))"));
+        let goal = query_named(
+            words,
+            &lowering.pure_fns,
+            joints,
+            &program.invariants[0].expr,
+            "inv",
+        )
+        .unwrap();
+        assert!(goal
+            .declarations
+            .contains("(bvslt (bvand x (_ bv127 8)) (_ bv12 8))"));
         assert_eq!(goal.initial, "(= x (_ bv128 8))");
         for expected in [
             "(= y x)",
@@ -2099,22 +2573,65 @@ mod tests {
             ("i8", "127", "fetch x += 1;", "x >= 0", "induction step"),
             ("u8", "255", "fetch x += 1;", "x != 0", "induction step"),
             ("u8", "0", "fetch x -= 1;", "x <= 1", "induction step"),
-            ("u8", "0", "fetch x += 2; store x = 1;", "x & 1 == 0", "induction step"),
+            (
+                "u8",
+                "0",
+                "fetch x += 2; store x = 1;",
+                "x & 1 == 0",
+                "induction step",
+            ),
             ("u8", "0", "swap x = 1;", "x == 0", "induction step"),
             ("u8", "0", "cas x: 0 => 1;", "x == 0", "induction step"),
-            ("u8", "0", "cas_weak x: 1 => 2;", "x == 0", "proved inductive"),
-            ("u64", "18446744073709551615", "", "0 < x", "proved inductive"),
-            ("i8", "-128i8", "store x = -1;", "-1 >= x", "proved inductive"),
-            ("u32", "0", "fetch x += 2; fetch x -= 4;", "(x & 1) == 0", "proved inductive"),
-            ("u16", "2", "fetch x |= 4; fetch x &= 0xff; fetch x ^= 6;", "x & 1 == 0", "proved inductive"),
+            (
+                "u8",
+                "0",
+                "cas_weak x: 1 => 2;",
+                "x == 0",
+                "proved inductive",
+            ),
+            (
+                "u64",
+                "18446744073709551615",
+                "",
+                "0 < x",
+                "proved inductive",
+            ),
+            (
+                "i8",
+                "-128i8",
+                "store x = -1;",
+                "-1 >= x",
+                "proved inductive",
+            ),
+            (
+                "u32",
+                "0",
+                "fetch x += 2; fetch x -= 4;",
+                "(x & 1) == 0",
+                "proved inductive",
+            ),
+            (
+                "u16",
+                "2",
+                "fetch x |= 4; fetch x &= 0xff; fetch x ^= 6;",
+                "x & 1 == 0",
+                "proved inductive",
+            ),
         ] {
             let src = format!("shared x: {ty} = {init}; proc p[i in 0..2] {{ {body} }} invariant test: {predicate};");
             let program = parse(&src);
             let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1);
-            let severity = if expected == "proved inductive" { Severity::Pass } else { Severity::Error };
+            let severity = if expected == "proved inductive" {
+                Severity::Pass
+            } else {
+                Severity::Error
+            };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
-            assert!(findings[0].message.contains(expected), "{src}: {findings:?}");
+            assert!(
+                findings[0].message.contains(expected),
+                "{src}: {findings:?}"
+            );
         }
     }
 
@@ -2125,23 +2642,40 @@ mod tests {
         let lowering = lower_program(&program).unwrap();
         let words = &lowering.words;
         let joints: &[Joint<'_>] = &lowering.joints;
-        let goal = query_named(words, &lowering.pure_fns, joints, &program.invariants[0].expr, "inv").unwrap();
+        let goal = query_named(
+            words,
+            &lowering.pure_fns,
+            joints,
+            &program.invariants[0].expr,
+            "inv",
+        )
+        .unwrap();
         assert!(
             goal.declarations
                 .contains("(define-fun inv ((x (_ BitVec 8))) Bool (or (= x (_ bv255 8)) (bvult x (_ bv255 8))))"),
             "{}",
             goal.declarations
         );
-        let refused = "shared x: u8 = 0; shared y: u8 = 0; proc p { } invariant bad: x == 0 || y == 0;";
+        let refused =
+            "shared x: u8 = 0; shared y: u8 = 0; proc p { } invariant bad: x == 0 || y == 0;";
         let program = parse(refused);
         let lowering = lower_program(&program).unwrap();
         let words = &lowering.words;
         let joints: &[Joint<'_>] = &lowering.joints;
-        let reason = match query_named(words, &lowering.pure_fns, joints, &program.invariants[0].expr, "inv") {
+        let reason = match query_named(
+            words,
+            &lowering.pure_fns,
+            joints,
+            &program.invariants[0].expr,
+            "inv",
+        ) {
             Err(reason) => reason,
             Ok(_) => panic!("a disjunction over two words must be refused"),
         };
-        assert!(reason.contains("a disjunction must compare one word"), "{reason}");
+        assert!(
+            reason.contains("a disjunction must compare one word"),
+            "{reason}"
+        );
     }
 
     #[test]
@@ -2178,9 +2712,21 @@ mod tests {
         let lowering = lower_program(&program).unwrap();
         let words = &lowering.words;
         let joints: &[Joint<'_>] = &lowering.joints;
-        let goal = query_named(words, &lowering.pure_fns, joints, &program.invariants[0].expr, "inv").unwrap();
+        let goal = query_named(
+            words,
+            &lowering.pure_fns,
+            joints,
+            &program.invariants[0].expr,
+            "inv",
+        )
+        .unwrap();
         assert_eq!(goal.initial, "(= x (_ bv0 64))");
-        assert!(goal.transition.contains("(or (= y x) (= y (bvadd x (_ bv1 64))))"), "{}", goal.transition);
+        assert!(
+            goal.transition
+                .contains("(or (= y x) (= y (bvadd x (_ bv1 64))))"),
+            "{}",
+            goal.transition
+        );
     }
 
     #[test]
@@ -2198,10 +2744,7 @@ mod tests {
             proc p { aux { requests += 1; } }
             invariant bounded: requests <= 3;
         ";
-        for (src, expected) in [
-            (&src, "proved inductive"),
-            (&refuted, "induction step"),
-        ] {
+        for (src, expected) in [(&src, "proved inductive"), (&refuted, "induction step")] {
             let program = parse(src);
             if !crate::formal::live_z3() {
                 eprintln!("z3 unavailable, skipping live solver cases");
@@ -2209,9 +2752,16 @@ mod tests {
             }
             let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1, "{findings:?}");
-            let severity = if expected == "proved inductive" { Severity::Pass } else { Severity::Error };
+            let severity = if expected == "proved inductive" {
+                Severity::Pass
+            } else {
+                Severity::Error
+            };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
-            assert!(findings[0].message.contains(expected), "{src}: {findings:?}");
+            assert!(
+                findings[0].message.contains(expected),
+                "{src}: {findings:?}"
+            );
         }
     }
 
@@ -2256,7 +2806,10 @@ mod tests {
         let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
-        assert!(findings[0].message.contains("proved inductive"), "{findings:?}");
+        assert!(
+            findings[0].message.contains("proved inductive"),
+            "{findings:?}"
+        );
     }
 
     #[test]
@@ -2264,8 +2817,18 @@ mod tests {
         let src = "shared a: bool = false; proc p { } invariant ok: !a;";
         let program = parse(src);
         let lowering = lower_program(&program).unwrap();
-        let cap = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
-        eprintln!("DBGDEF {} ||| {} ||| {} ||| {} ||| {}", cap.declarations, cap.initial, cap.transition, cap.inv_cur, cap.inv_next);
+        let cap = query_named(
+            &lowering.words,
+            &lowering.pure_fns,
+            &lowering.joints,
+            &program.invariants[0].expr,
+            "inv",
+        )
+        .unwrap();
+        eprintln!(
+            "DBGDEF {} ||| {} ||| {} ||| {} ||| {}",
+            cap.declarations, cap.initial, cap.transition, cap.inv_cur, cap.inv_next
+        );
     }
 
     #[test]
@@ -2305,10 +2868,29 @@ mod tests {
         let src = "shared a: u8 = 0; shared b: u8 = 0; proc p { fetch a += 1; } invariant ok: !(a > 0 && !(b < 1));";
         let program = parse(src);
         let lowering = lower_program(&program).unwrap();
-        let cap = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
-        assert!(cap.declarations.contains("(not (bvugt x0 (_ bv0 8)))"), "{}", cap.declarations);
-        assert!(cap.declarations.contains("(not (bvuge x1 (_ bv1 8)))"), "{}", cap.declarations);
-        assert!(!cap.declarations.contains("bvugt x1"), "{}", cap.declarations);
+        let cap = query_named(
+            &lowering.words,
+            &lowering.pure_fns,
+            &lowering.joints,
+            &program.invariants[0].expr,
+            "inv",
+        )
+        .unwrap();
+        assert!(
+            cap.declarations.contains("(not (bvugt x0 (_ bv0 8)))"),
+            "{}",
+            cap.declarations
+        );
+        assert!(
+            cap.declarations.contains("(not (bvuge x1 (_ bv1 8)))"),
+            "{}",
+            cap.declarations
+        );
+        assert!(
+            !cap.declarations.contains("bvugt x1"),
+            "{}",
+            cap.declarations
+        );
     }
 
     #[test]
@@ -2359,9 +2941,15 @@ mod tests {
         // `!(a == 1)`-families: a negated bare bool on the navy group.
         for (src, expect_pass) in [
             ("shared a: bool = false; proc p { } invariant ok: !a;", true),
-            ("shared a: bool = true; proc p { } invariant bad: !a;", false),
+            (
+                "shared a: bool = true; proc p { } invariant bad: !a;",
+                false,
+            ),
             ("shared a: bool = true; proc p { } invariant ok: a;", true),
-            ("shared a: bool = false; proc p { } invariant bad: a;", false),
+            (
+                "shared a: bool = false; proc p { } invariant bad: a;",
+                false,
+            ),
         ] {
             if !crate::formal::live_z3() {
                 eprintln!("z3 unavailable, skipping live solver cases");
@@ -2370,7 +2958,11 @@ mod tests {
             let program = parse(src);
             let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1, "{src}: {findings:?}");
-            let severity = if expect_pass { Severity::Pass } else { Severity::Error };
+            let severity = if expect_pass {
+                Severity::Pass
+            } else {
+                Severity::Error
+            };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
         }
     }
@@ -2391,18 +2983,30 @@ mod tests {
             return;
         }
         let program = parse(src);
-        let base = analyze_with_smt("test", &program, Some(&lower_program_with_variants(&program, &[])), &[]);
+        let base = analyze_with_smt(
+            "test",
+            &program,
+            Some(&lower_program_with_variants(&program, &[])),
+            &[],
+        );
         assert_eq!(base.len(), 1, "{base:?}");
         assert_eq!(base[0].severity, Severity::Pass, "{base:?}");
         assert!(base[0].message.contains("proved inductive"), "{base:?}");
         let amputated = analyze_with_smt(
             "test",
             &program,
-            Some(&lower_program_with_variants(&program, &["amputate".to_owned()])), &[],
+            Some(&lower_program_with_variants(
+                &program,
+                &["amputate".to_owned()],
+            )),
+            &[],
         );
         assert_eq!(amputated.len(), 1, "{amputated:?}");
         assert_eq!(amputated[0].severity, Severity::Error, "{amputated:?}");
-        assert!(amputated[0].message.contains("induction step"), "{amputated:?}");
+        assert!(
+            amputated[0].message.contains("induction step"),
+            "{amputated:?}"
+        );
     }
 
     #[test]
@@ -2415,7 +3019,14 @@ mod tests {
         ";
         let program = parse(src);
         let lowering = lower_program(&program).unwrap();
-        let goal = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
+        let goal = query_named(
+            &lowering.words,
+            &lowering.pure_fns,
+            &lowering.joints,
+            &program.invariants[0].expr,
+            "inv",
+        )
+        .unwrap();
         assert!(
             goal.declarations
                 .contains("(define-fun inv ((x0 (_ BitVec 8)) (x1 (_ BitVec 8))) Bool (= x0 x1))"),
@@ -2424,9 +3035,20 @@ mod tests {
         );
         // The aux block is one statement, so both counters move in one
         // joint step; every other step stutters the pair.
-        assert!(goal.transition.contains("(and (= y0 (bvadd x0 (_ bv1 8))) (= y1 (bvadd x1 (_ bv1 8))))"), "{}", goal.transition);
-        assert!(goal.transition.contains("(and (= y0 x0) (= y1 x1))"), "{}", goal.transition);
-        assert!(goal.initial.contains("(and (= x0 (_ bv0 8)) (= x1 (_ bv0 8)))"));
+        assert!(
+            goal.transition
+                .contains("(and (= y0 (bvadd x0 (_ bv1 8))) (= y1 (bvadd x1 (_ bv1 8))))"),
+            "{}",
+            goal.transition
+        );
+        assert!(
+            goal.transition.contains("(and (= y0 x0) (= y1 x1))"),
+            "{}",
+            goal.transition
+        );
+        assert!(goal
+            .initial
+            .contains("(and (= x0 (_ bv0 8)) (= x1 (_ bv0 8)))"));
         assert_eq!(goal.inv_cur, "(inv x0 x1)");
     }
 
@@ -2457,13 +3079,18 @@ mod tests {
                 eprintln!("z3 unavailable, skipping live solver cases");
                 return;
             }
-            let findings =
-                analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1, "{findings:?}");
-            let severity =
-                if expected == "proved inductive" { Severity::Pass } else { Severity::Error };
+            let severity = if expected == "proved inductive" {
+                Severity::Pass
+            } else {
+                Severity::Error
+            };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
-            assert!(findings[0].message.contains(expected), "{src}: {findings:?}");
+            assert!(
+                findings[0].message.contains(expected),
+                "{src}: {findings:?}"
+            );
         }
     }
 
@@ -2485,7 +3112,10 @@ mod tests {
         let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
-        assert!(findings[0].message.contains("proved inductive"), "{findings:?}");
+        assert!(
+            findings[0].message.contains("proved inductive"),
+            "{findings:?}"
+        );
     }
 
     #[test]
@@ -2514,7 +3144,11 @@ mod tests {
             assert!(!findings.is_empty(), "{src}");
             for finding in findings {
                 assert_eq!(finding.severity, Severity::Error, "{src}");
-                assert!(!finding.message.contains("z3"), "{src}: {}", finding.message);
+                assert!(
+                    !finding.message.contains("z3"),
+                    "{src}: {}",
+                    finding.message
+                );
             }
         }
     }
@@ -2549,7 +3183,12 @@ mod tests {
         let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
-        assert!(findings[0].message.contains("one solver session per conjunct"), "{findings:?}");
+        assert!(
+            findings[0]
+                .message
+                .contains("one solver session per conjunct"),
+            "{findings:?}"
+        );
     }
 
     #[test]
@@ -2571,5 +3210,3 @@ mod tests {
         assert!(findings[0].message.contains("conjunct 2"), "{findings:?}");
     }
 }
-
-

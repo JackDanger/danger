@@ -10,8 +10,35 @@ use crate::lexer::{lex, Token};
 
 /// Types that nobody can change through a shared reference, if that holds for their arguments.
 const FIXED: &[&str] = &[
-    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "Option", "Result",
-    "String", "Vec", "Box", "BTreeMap", "BTreeSet", "VecDeque", "Duration", "LazyLock", "PhantomData", "fn",
+    "bool",
+    "char",
+    "str",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "f32",
+    "f64",
+    "Option",
+    "Result",
+    "String",
+    "Vec",
+    "Box",
+    "BTreeMap",
+    "BTreeSet",
+    "VecDeque",
+    "Duration",
+    "LazyLock",
+    "PhantomData",
+    "fn",
 ];
 
 /// Fails at the first `static` of the model that can change.
@@ -20,7 +47,16 @@ pub fn refuse(program: &Program) -> Result<()> {
         scan(program, &item.body)?;
         if let Some(source) = &item.module_source {
             let line = item.body.first().map_or(0, |t| t.line);
-            let here = |e: Error| Error::at(line, format!("in `mod {}`: {}", item.name.as_deref().unwrap_or("_"), e.message));
+            let here = |e: Error| {
+                Error::at(
+                    line,
+                    format!(
+                        "in `mod {}`: {}",
+                        item.name.as_deref().unwrap_or("_"),
+                        e.message
+                    ),
+                )
+            };
             scan(program, &lex(source).map_err(here)?).map_err(here)?;
         }
     }
@@ -49,14 +85,18 @@ fn scan(program: &Program, tokens: &[Token]) -> Result<()> {
         } else if t.is("static") && next(2).is_some_and(|n| n.is(":")) {
             let ty = &tokens[k + 3..];
             let end = ty.iter().position(|t| t.is("=")).unwrap_or(ty.len());
-            (!is_fixed(program, &ty[..end], &mut BTreeSet::new())).then_some("a `static` that can change")
+            (!is_fixed(program, &ty[..end], &mut BTreeSet::new()))
+                .then_some("a `static` that can change")
         } else if t.is("static") {
             Some("a `static` that a macro writes")
         } else {
             None
         };
         if let Some(what) = changes {
-            return Err(Error::at(t.line, format!("{what} may be state that this check cannot see: declare it `shared`")));
+            return Err(Error::at(
+                t.line,
+                format!("{what} may be state that this check cannot see: declare it `shared`"),
+            ));
         }
     }
     Ok(())
@@ -69,7 +109,13 @@ fn is_fixed<'p>(program: &'p Program, ty: &'p [Token], seen: &mut BTreeSet<&'p s
         if !t.is_ident() || leads || t.is("const") || FIXED.iter().any(|f| t.is(f)) {
             return true;
         }
-        let Some(item) = program.rust_items.iter().find(|i| i.name.as_deref() == Some(&t.text)) else { return false };
+        let Some(item) = program
+            .rust_items
+            .iter()
+            .find(|i| i.name.as_deref() == Some(&t.text))
+        else {
+            return false;
+        };
         match item.keyword.as_str() {
             "const" => true,
             "struct" | "enum" | "type" => !seen.insert(&t.text) || holds_fixed(program, item, seen),
@@ -81,16 +127,43 @@ fn is_fixed<'p>(program: &'p Program, ty: &'p [Token], seen: &mut BTreeSet<&'p s
 /// The same for the fields of a type.
 fn holds_fixed<'p>(program: &'p Program, item: &'p RustItem, seen: &mut BTreeSet<&'p str>) -> bool {
     let body = &item.body;
-    let name = body.iter().position(|t| item.name.as_deref() == Some(&t.text)).map_or(0, |k| k + 1);
-    let open = body[name..].iter().position(|t| ["{", "(", "=", ";"].iter().any(|p| t.is(p))).map_or(body.len(), |k| name + k);
-    let own: BTreeSet<&str> = body[name..open].iter().filter(|t| t.is_ident()).map(|t| t.text.as_str()).collect();
+    let name = body
+        .iter()
+        .position(|t| item.name.as_deref() == Some(&t.text))
+        .map_or(0, |k| k + 1);
+    let open = body[name..]
+        .iter()
+        .position(|t| ["{", "(", "=", ";"].iter().any(|p| t.is(p)))
+        .map_or(body.len(), |k| name + k);
+    let own: BTreeSet<&str> = body[name..open]
+        .iter()
+        .filter(|t| t.is_ident())
+        .map(|t| t.text.as_str())
+        .collect();
     let mut depth = 0;
     (open..body.len()).all(|k| {
         let t = &body[k];
-        depth += i32::from(["{", "(", "["].iter().any(|p| t.is(p))) - i32::from(["}", ")", "]"].iter().any(|p| t.is(p)));
-        let names = body.get(k + 1).is_some_and(|n| n.is(":")) || item.keyword == "enum" && depth == 1;
-        let word = ["pub", "crate", "super", "self", "in"].iter().any(|w| t.is(w));
-        names || word || own.contains(t.text.as_str()) || is_fixed(program, &body[k..body.len().min(k + if body.get(k + 1).is_some_and(|n| n.is("::")) { 2 } else { 1 })], seen)
+        depth += i32::from(["{", "(", "["].iter().any(|p| t.is(p)))
+            - i32::from(["}", ")", "]"].iter().any(|p| t.is(p)));
+        let names =
+            body.get(k + 1).is_some_and(|n| n.is(":")) || item.keyword == "enum" && depth == 1;
+        let word = ["pub", "crate", "super", "self", "in"]
+            .iter()
+            .any(|w| t.is(w));
+        names
+            || word
+            || own.contains(t.text.as_str())
+            || is_fixed(
+                program,
+                &body[k..body.len().min(
+                    k + if body.get(k + 1).is_some_and(|n| n.is("::")) {
+                        2
+                    } else {
+                        1
+                    },
+                )],
+                seen,
+            )
     })
 }
 
@@ -99,8 +172,12 @@ mod tests {
     use super::*;
 
     fn refused(items: &str, body: &str) -> Option<String> {
-        let source = format!("{items}\nshared x: u8 = 0;\nproc p {{ {body} store x = 1; }}\ninvariant c: x < 2;\n");
-        refuse(&crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap()).err().map(|e| e.message)
+        let source = format!(
+            "{items}\nshared x: u8 = 0;\nproc p {{ {body} store x = 1; }}\ninvariant c: x < 2;\n"
+        );
+        refuse(&crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap())
+            .err()
+            .map(|e| e.message)
     }
 
     #[test]
@@ -137,7 +214,11 @@ mod tests {
     fn a_module_in_a_file_of_its_own_is_read_too() {
         let source = "mod gate;\nshared x: u8 = 0;\nproc p { store x = gate::get(); }\ninvariant c: x < 2;\n";
         let mut program = crate::parser::parse(lex(source).unwrap()).unwrap();
-        for (text, fine) in [("static A: AtomicU8 = AtomicU8::new(0);", false), ("static T: [u8; 2] = [1, 2];", true), ("pub fn get() -> u8 { 1 }", true)] {
+        for (text, fine) in [
+            ("static A: AtomicU8 = AtomicU8::new(0);", false),
+            ("static T: [u8; 2] = [1, 2];", true),
+            ("pub fn get() -> u8 { 1 }", true),
+        ] {
             program.rust_items[0].module_source = Some(text.to_owned());
             assert_eq!(refuse(&program).is_ok(), fine, "{text}");
         }

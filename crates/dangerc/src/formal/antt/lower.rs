@@ -24,7 +24,12 @@ pub(super) struct Generated {
 }
 
 impl Generated {
-    pub fn new(module: &str, program: &Program, lowered: &unbounded::Lowered<'_>, findings: &mut Vec<Finding>) -> Self {
+    pub fn new(
+        module: &str,
+        program: &Program,
+        lowered: &unbounded::Lowered<'_>,
+        findings: &mut Vec<Finding>,
+    ) -> Self {
         let mut out = Self {
             source: IMPORTS.to_owned(),
             lines: BTreeMap::new(),
@@ -39,7 +44,8 @@ impl Generated {
             Err(reason) => {
                 if crate::formal::loc_prove::supports(program) {
                     if let Ok(explored) = crate::formal::loc_prove::explore_and_prove(program) {
-                        for (idx, (name, line, res)) in explored.inv_results.into_iter().enumerate() {
+                        for (idx, (name, line, res)) in explored.inv_results.into_iter().enumerate()
+                        {
                             if let Err(e) = res {
                                 findings.push(Finding::error(
                                     module,
@@ -59,8 +65,14 @@ impl Generated {
                             };
                             emit(format!("abbrev {step} : ℕ → Bool"));
                             emit(format!("{step} _ = true"));
-                            emit(format!("pub {lemma} : (x : ℕ) → x < {} → {step} x ≡ true", explored.state_count));
-                            emit(format!("{lemma} = of_all_below {} {step} refl", explored.state_count));
+                            emit(format!(
+                                "pub {lemma} : (x : ℕ) → x < {} → {step} x ≡ true",
+                                explored.state_count
+                            ));
+                            emit(format!(
+                                "{lemma} = of_all_below {} {step} refl",
+                                explored.state_count
+                            ));
                             out.lemmas.push(lemma);
                             out.initial += 1;
                             out.steps += explored.transition_count;
@@ -120,7 +132,10 @@ impl Generated {
                     }
                     tokens => {
                         let empty_fns = unbounded::PureFns::new();
-                        let pure_fns = lowered.as_ref().map(|lw| &lw.pure_fns).unwrap_or(&empty_fns);
+                        let pure_fns = lowered
+                            .as_ref()
+                            .map(|lw| &lw.pure_fns)
+                            .unwrap_or(&empty_fns);
                         let atoms = match unbounded::parse_group(words, pure_fns, tokens) {
                             Ok(atoms) => atoms,
                             Err(reason) => {
@@ -137,7 +152,10 @@ impl Generated {
                             }
                         };
                         let empty_joints: Vec<unbounded::Joint<'_>> = Vec::new();
-                        let joints = lowered.as_ref().map(|lw| &lw.joints).unwrap_or(&empty_joints);
+                        let joints = lowered
+                            .as_ref()
+                            .map(|lw| &lw.joints)
+                            .unwrap_or(&empty_joints);
                         if let Some(unbounded::Atomic::Relation(_)) = atoms.first() {
                             // The relational machinery: the two-var
                             // definition over the canonical pair, the
@@ -177,7 +195,8 @@ impl Generated {
                             }
                             emit(format!("abbrev {stem} : ℕ → ℕ → Bool"));
                             let negative = rel.words[0].1.prim.starts_with('i');
-                            let pair_compare = |x0: &str, x1: &str| match (rel.comparison, negative) {
+                            let pair_compare = |x0: &str, x1: &str| match (rel.comparison, negative)
+                            {
                                 (unbounded::Comparison::Eq, _) => format!("eqb {x0} {x1}"),
                                 (unbounded::Comparison::Ne, _) => format!("not (eqb {x0} {x1})"),
                                 (unbounded::Comparison::Lt, false) => format!("ltb {x0} {x1}"),
@@ -204,7 +223,10 @@ impl Generated {
                             if w0.bits == 8 && !negative {
                                 if !out.pair_all_emitted {
                                     out.pair_all_emitted = true;
-                                    emit("abbrev pair_all : ℕ → ℕ → (ℕ → ℕ → Bool) → Bool".to_owned());
+                                    emit(
+                                        "abbrev pair_all : ℕ → ℕ → (ℕ → ℕ → Bool) → Bool"
+                                            .to_owned(),
+                                    );
                                     emit(
                                         "pair_all n m p = all_below n (λ a. all_below m (λ b. p a b))"
                                             .to_owned(),
@@ -217,13 +239,21 @@ impl Generated {
                                     }
                                     let step = format!("step_{i}{suffix}_{step_index}");
                                     let closure = format!("closure_{i}{suffix}_{step_index}");
-                                    let term = |u: Option<&Update>, var: &str| u.map_or_else(|| Some(var.to_owned()), |u| byte_update(u, var));
-                                    let (Some(ta), Some(tb)) = (term(u0, "a"), term(u1, "b")) else {
+                                    let term = |u: Option<&Update>, var: &str| {
+                                        u.map_or_else(
+                                            || Some(var.to_owned()),
+                                            |u| byte_update(u, var),
+                                        )
+                                    };
+                                    let (Some(ta), Some(tb)) = (term(u0, "a"), term(u1, "b"))
+                                    else {
                                         has_open = true;
                                         continue;
                                     };
                                     emit(format!("abbrev {step} : ℕ → ℕ → Bool"));
-                                    emit(format!("{step} a b = not ({stem} a b) || {stem} {ta} {tb}"));
+                                    emit(format!(
+                                        "{step} a b = not ({stem} a b) || {stem} {ta} {tb}"
+                                    ));
                                     emit(format!("pub {closure} : pair_all 256 256 {step} ≡ true"));
                                     emit(format!("{closure} = refl"));
                                     out.lemmas.push(closure);
@@ -244,8 +274,11 @@ impl Generated {
                                     }
                                     match (u0, u1) {
                                         (Some(Update::Set(va)), Some(Update::Set(vb))) => {
-                                            let closure = format!("closure_{i}{suffix}_set_{step_count}");
-                                            emit(format!("pub {closure} : {stem} {va} {vb} ≡ true"));
+                                            let closure =
+                                                format!("closure_{i}{suffix}_set_{step_count}");
+                                            emit(format!(
+                                                "pub {closure} : {stem} {va} {vb} ≡ true"
+                                            ));
                                             emit(format!("{closure} = refl"));
                                             out.lemmas.push(closure);
                                             out.steps += 1;
@@ -300,7 +333,10 @@ impl Generated {
                                 continue;
                             } else {
                                 emit(format!("abbrev {stem} : ℕ → Bool"));
-                                emit(format!("{stem} x = {}", unbounded::antt_compare_group(&group)));
+                                emit(format!(
+                                    "{stem} x = {}",
+                                    unbounded::antt_compare_group(&group)
+                                ));
                             }
                             if p.word.bits == 8 {
                                 match p.word.writes.iter().map(|w| byte_update(w, "x")).collect::<Option<Vec<_>>>() {
@@ -368,7 +404,9 @@ impl Generated {
                 // for every integer width.
                 for (j, (old, new)) in wide_cas.iter().enumerate() {
                     let lemma = format!("closure_{i}{suffix}_cas_{j}");
-                    emit(format!("pub {lemma} : (not ({stem} {old}) || {stem} {new}) ≡ true"));
+                    emit(format!(
+                        "pub {lemma} : (not ({stem} {old}) || {stem} {new}) ≡ true"
+                    ));
                     emit(format!("{lemma} = refl"));
                     out.lemmas.push(lemma);
                     out.steps += 1;

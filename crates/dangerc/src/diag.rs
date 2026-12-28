@@ -10,7 +10,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub fn at(line: u32, message: impl Into<String>) -> Self {
-        Error { line, message: message.into() }
+        Error {
+            line,
+            message: message.into(),
+        }
     }
 }
 

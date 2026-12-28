@@ -27,13 +27,17 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
             return Err("--watch does not yet support --rattle-deps".into());
         }
         if inv.file.extension().is_some_and(|e| e == "dg") {
-            return Err("--watch currently supports Cargo projects, .rs files, and .rt files".into());
+            return Err(
+                "--watch currently supports Cargo projects, .rs files, and .rt files".into(),
+            );
         }
         if matches!(inv.backend, Some(b) if b != Backend::Rattle) {
             return Err("--watch requires --backend rattle".into());
         }
         if inv.verdict == Some(true) {
-            return Err("--watch does not support --verdict (omit --verdict or pass --unproved)".into());
+            return Err(
+                "--watch does not support --verdict (omit --verdict or pass --unproved)".into(),
+            );
         }
     }
     if inv.on_host {
@@ -51,7 +55,9 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
         }
     }
     if inv.json && (!checking || (local_rust && cmd == "test")) {
-        return Err("--json is for checks and model tests. With Cargo use --message-format=json.".into());
+        return Err(
+            "--json is for checks and model tests. With Cargo use --message-format=json.".into(),
+        );
     }
     if inv.json && inv.verbose {
         return Err("choose either --json or --verbose".into());
@@ -136,8 +142,7 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     }
     if inv.verdict == Some(false)
         && (inv.backend == Some(Backend::Rustc)
-            || (inv.backend.is_none()
-                && (rust || inv.file.extension().is_some_and(|e| e == "dg"))))
+            || (inv.backend.is_none() && (rust || inv.file.extension().is_some_and(|e| e == "dg"))))
     {
         return Err(
             "rustc builds do not request proofs. Omit --unproved or choose a Rattle backend."

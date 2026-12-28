@@ -23,7 +23,10 @@ impl Facts {
     pub(crate) fn prove(invocation: &Invocation, source: &Source) -> Result<Facts, String> {
         let program = &source.program;
         let same_program = program.procs.iter().all(|p| p.only.is_none())
-            && program.rust_items.iter().all(|i| i.only.is_none() && i.module_source.is_none());
+            && program
+                .rust_items
+                .iter()
+                .all(|i| i.only.is_none() && i.module_source.is_none());
         if !same_program {
             return Err("--prove: this file gives the model and the native build different code, so a proof of one does not cover the other".into());
         }
@@ -38,8 +41,15 @@ impl Facts {
         if let Some(reason) = analysis.shortfall(program.invariants.len(), invocation.strict) {
             return Err(format!("--prove: {reason}"));
         }
-        let wraps = |c: &&Certificate| c.kind == claims::Kind::Invariant && c.arithmetic == Arithmetic::UntilOverflow;
-        if let Some(c) = analysis.report.all_findings().filter_map(|f| f.certificate.as_ref()).find(wraps) {
+        let wraps = |c: &&Certificate| {
+            c.kind == claims::Kind::Invariant && c.arithmetic == Arithmetic::UntilOverflow
+        };
+        if let Some(c) = analysis
+            .report
+            .all_findings()
+            .filter_map(|f| f.certificate.as_ref())
+            .find(wraps)
+        {
             return Err(format!(
                 "--prove: the proof of `{}` ends at the first integer overflow, and this build wraps there and goes on. Rule the overflow out, or state a claim that survives it",
                 c.invariant
@@ -49,7 +59,9 @@ impl Facts {
             .report
             .all_findings()
             .filter_map(|f| f.certificate.as_ref())
-            .filter(|c| c.kind == claims::Kind::Invariant && covers(c, program, &invocation.variants))
+            .filter(|c| {
+                c.kind == claims::Kind::Invariant && covers(c, program, &invocation.variants)
+            })
             .map(|c| c.invariant.as_str())
             .collect();
         analysis.ensure_current()?;
@@ -62,11 +74,21 @@ impl Facts {
         if !flow::Flow::of(program, &[]).interleaved || program.requires_mir_explorer().is_some() {
             return Facts::default();
         }
-        let conjuncts = program.invariants.iter().filter(|i| licensed.contains(&i.name.as_str())).flat_map(|i| {
-            let parts = sugar::split_top(&i.expr, "&&");
-            if parts.is_empty() { vec![i.expr.clone()] } else { parts }
-        });
-        Facts { conjuncts: conjuncts.collect() }
+        let conjuncts = program
+            .invariants
+            .iter()
+            .filter(|i| licensed.contains(&i.name.as_str()))
+            .flat_map(|i| {
+                let parts = sugar::split_top(&i.expr, "&&");
+                if parts.is_empty() {
+                    vec![i.expr.clone()]
+                } else {
+                    parts
+                }
+            });
+        Facts {
+            conjuncts: conjuncts.collect(),
+        }
     }
 
     #[cfg(test)]
@@ -109,7 +131,11 @@ impl Facts {
 /// Whether a proof holds of every execution of the release build of `native`.
 /// A false range is undefined behavior there, so each assumption must be met.
 fn covers(proof: &Certificate, native: &Program, variants: &[String]) -> bool {
-    let selected = |all: &[String]| all.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+    let selected = |all: &[String]| {
+        all.iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
     let param = |p: &Param| {
         proof.params.iter().any(|(name, scope)| {
             *name == p.name
@@ -139,8 +165,15 @@ mod tests {
         let mut model = native.for_build(Only::Model);
         model.apply_model(None).unwrap();
         let found = crate::formal::inductive("test", &model, variants);
-        assert!(found.iter().any(|f| f.severity == Severity::Pass), "{source}: {found:?}");
-        let proofs: Vec<&Certificate> = found.iter().filter_map(|f| f.certificate.as_ref()).filter(|c| c.kind == claims::Kind::Invariant).collect();
+        assert!(
+            found.iter().any(|f| f.severity == Severity::Pass),
+            "{source}: {found:?}"
+        );
+        let proofs: Vec<&Certificate> = found
+            .iter()
+            .filter_map(|f| f.certificate.as_ref())
+            .filter(|c| c.kind == claims::Kind::Invariant)
+            .collect();
         assert!(!proofs.is_empty());
         proofs.iter().all(|c| covers(c, &native, variants))
     }
@@ -155,17 +188,40 @@ mod tests {
             format!("{head} shared x: u8 = 0; proc p[i in 0..2] {{ loop {{ let v = load{order} x; if v < {cap} {{ cas{order} x: v => v + 1; }} }} }} invariant most: x <= {cap};")
         };
         assert!(licenses(&capped("", "", "9"), none));
-        assert!(licenses(&capped("param N: u8 = 200; model { N = 2; }", "", "N"), none));
-        assert!(licenses("shared x: u8 = 1; proc p { fetch x |= 1; } invariant low: x >= 1;", none));
-        assert!(!licenses(&capped("param N: u8 = 200; model { N = 2; constraint N <= 5; }", "", "N"), none), "a param bound");
+        assert!(licenses(
+            &capped("param N: u8 = 200; model { N = 2; }", "", "N"),
+            none
+        ));
+        assert!(licenses(
+            "shared x: u8 = 1; proc p { fetch x |= 1; } invariant low: x >= 1;",
+            none
+        ));
+        assert!(
+            !licenses(
+                &capped(
+                    "param N: u8 = 200; model { N = 2; constraint N <= 5; }",
+                    "",
+                    "N"
+                ),
+                none
+            ),
+            "a param bound"
+        );
         assert!(!licenses("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a;", none), "no overflow");
         assert!(!licenses("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a; accept overflow: \"it wraps too rarely to matter\";", none), "an accepted overflow");
-        assert!(!licenses("shared x: u8 = 1; proc p { fetch@relaxed x |= 1; } invariant low: x >= 1;", none), "a weak ordering");
+        assert!(
+            !licenses(
+                "shared x: u8 = 1; proc p { fetch@relaxed x |= 1; } invariant low: x >= 1;",
+                none
+            ),
+            "a weak ordering"
+        );
     }
 
     #[test]
     fn every_field_of_a_certificate_is_compared() {
-        let source = "param N: u8 = 4; shared x: u8 = 0; proc p { store x = N; } invariant i: x <= 4;";
+        let source =
+            "param N: u8 = 4; shared x: u8 = 0; proc p { store x = N; } invariant i: x <= 4;";
         let native = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
         let whole = Certificate {
             kind: claims::Kind::Invariant,
@@ -183,16 +239,46 @@ mod tests {
         assert!(covers(&whole, &native, &[]));
         assert!(!covers(&whole, &native, &["bug".into()]));
         for less in [
-            Certificate { variants: vec!["bug".into()], ..whole.clone() },
-            Certificate { params: vec![("N".into(), ParamScope::Only("2".into()))], ..whole.clone() },
-            Certificate { params: Vec::new(), ..whole.clone() },
-            Certificate { assumptions: vec!["N <= 5".into()], ..whole.clone() },
-            Certificate { bounds: vec!["N <= 5".into()], ..whole.clone() },
-            Certificate { order: MemoryOrder::Weaker, ..whole.clone() },
-            Certificate { arithmetic: Arithmetic::UntilOverflow, ..whole.clone() },
-            Certificate { arithmetic: Arithmetic::Unbounded, ..whole.clone() },
-            Certificate { outlives_panics: false, ..whole.clone() },
-            Certificate { given: vec!["j".into()], ..whole.clone() },
+            Certificate {
+                variants: vec!["bug".into()],
+                ..whole.clone()
+            },
+            Certificate {
+                params: vec![("N".into(), ParamScope::Only("2".into()))],
+                ..whole.clone()
+            },
+            Certificate {
+                params: Vec::new(),
+                ..whole.clone()
+            },
+            Certificate {
+                assumptions: vec!["N <= 5".into()],
+                ..whole.clone()
+            },
+            Certificate {
+                bounds: vec!["N <= 5".into()],
+                ..whole.clone()
+            },
+            Certificate {
+                order: MemoryOrder::Weaker,
+                ..whole.clone()
+            },
+            Certificate {
+                arithmetic: Arithmetic::UntilOverflow,
+                ..whole.clone()
+            },
+            Certificate {
+                arithmetic: Arithmetic::Unbounded,
+                ..whole.clone()
+            },
+            Certificate {
+                outlives_panics: false,
+                ..whole.clone()
+            },
+            Certificate {
+                given: vec!["j".into()],
+                ..whole.clone()
+            },
         ] {
             assert!(!covers(&less, &native, &[]), "{less:?}");
         }

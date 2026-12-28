@@ -208,9 +208,18 @@ unused = false
         )
         .unwrap();
         assert_eq!(graph.node(&graph.root).features, ["portable"]);
-        let built = graph.packages.keys().filter(|id| !is_port(id)).map(|id| (id.clone(), Vec::new())).collect();
+        let built = graph
+            .packages
+            .keys()
+            .filter(|id| !is_port(id))
+            .map(|id| (id.clone(), Vec::new()))
+            .collect();
         graph.narrow_to_artifacts(&built);
-        assert_eq!(graph.node(&graph.root).features, ["portable"], "Cargo does not report a port's features");
+        assert_eq!(
+            graph.node(&graph.root).features,
+            ["portable"],
+            "Cargo does not report a port's features"
+        );
         let deps = graph.normal_deps(&graph.root);
         assert_eq!(deps.len(), 2, "Cargo does not report a port's crates");
         let find = |name| &deps.iter().find(|d| d.extern_name == name).unwrap().package;

@@ -82,7 +82,10 @@ pub(super) fn inline_local_path_mods(text: String, folder: &Path) -> Result<Stri
         match tokens.kind(i) {
             Some(Kind::Open(b'{')) => {
                 let next_dir = pending_dir.take().unwrap_or_else(|| {
-                    dir_stack.last().cloned().unwrap_or_else(|| folder.to_path_buf())
+                    dir_stack
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| folder.to_path_buf())
                 });
                 dir_stack.push(next_dir);
                 i += 1;
@@ -147,7 +150,11 @@ pub(super) fn inline_local_path_mods(text: String, folder: &Path) -> Result<Stri
                                 cur_dir.join(rel)
                             };
                             if next.is_dir() {
-                                edits.push((tokens.list[i].start, tokens.list[attr_close].end, String::new()));
+                                edits.push((
+                                    tokens.list[i].start,
+                                    tokens.list[attr_close].end,
+                                    String::new(),
+                                ));
                                 pending_dir = Some(next);
                                 if in_path_mod_depth == 0 {
                                     in_path_mod_depth = dir_stack.len();
@@ -155,14 +162,17 @@ pub(super) fn inline_local_path_mods(text: String, folder: &Path) -> Result<Stri
                                 i = attr_close + 1;
                                 continue;
                             }
-                        } else if tokens.is_punct(j + 2, b';') && (depth > 0 || in_path_mod_depth > 0) {
+                        } else if tokens.is_punct(j + 2, b';')
+                            && (depth > 0 || in_path_mod_depth > 0)
+                        {
                             let target = cur_dir.join(rel);
                             if let Ok(mut contents) = std::fs::read_to_string(&target) {
                                 if let Some(target_dir) = target.parent() {
                                     contents = inline_sibling_mods(&contents, target_dir);
                                 }
                                 let name = tokens.spelling(j + 1);
-                                let between = &text[tokens.list[attr_close].end..tokens.list[vis_start].start];
+                                let between = &text
+                                    [tokens.list[attr_close].end..tokens.list[vis_start].start];
                                 let vis = &text[tokens.list[vis_start].start..tokens.list[j].start];
                                 edits.push((
                                     tokens.list[i].start,
@@ -238,10 +248,8 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
     let has_pin_box_dyn = text.contains("for Pin<") && text.contains("DerefMut");
     let has_box_dyn_trait = text.contains("Box<dyn ") && text.contains("trait ");
     let has_box_unsized_impl = has_sized && text.contains("for Box<");
-    let has_cow_unsized_from = has_sized
-        && text.contains("Cow<")
-        && text.contains("ToOwned")
-        && text.contains("From<");
+    let has_cow_unsized_from =
+        has_sized && text.contains("Cow<") && text.contains("ToOwned") && text.contains("From<");
     let has_unsized_trait = has_sized && text.contains("trait ");
     let has_fmt_args = text.contains("Arguments<");
     if !(has_range
@@ -394,11 +402,7 @@ fn scan_tail_dyn_arc_wrappers(
                                 continue;
                             }
                         }
-                        edits.push((
-                            start,
-                            end,
-                            format!("__DgTail_{wrapper_name}<{arg_text}>"),
-                        ));
+                        edits.push((start, end, format!("__DgTail_{wrapper_name}<{arg_text}>")));
                         i = after_inner + 1;
                         continue;
                     }
@@ -486,9 +490,11 @@ fn scan_tail_dyn_arc_wrappers(
                         }
                         if body_open < to && tokens.kind(body_open) == Some(Kind::Open(b'{')) {
                             let body_close = tokens.partner[body_open];
-                            let had_q_sized = strip_question_sized(tokens, idx + 2, gt, text, edits);
+                            let had_q_sized =
+                                strip_question_sized(tokens, idx + 2, gt, text, edits);
                             // Rewrite field accesses/constructors inside `impl Hook<T, S>`.
-                            let body_src = &text[tokens.list[body_open + 1].start..tokens.list[body_close].start];
+                            let body_src = &text
+                                [tokens.list[body_open + 1].start..tokens.list[body_close].start];
                             if body_src.contains("self.0.as_ref().map(")
                                 || body_src.contains("Arc::new(Self(")
                                 || body_src.contains("&self.1")
@@ -711,7 +717,8 @@ fn scan_nonnull_slice_new_unchecked(tokens: &Tokens, edits: &mut Vec<(usize, usi
         {
             let inner = i + 5;
             let close = tokens.partner[i + 4];
-            let slice_call = tokens.text[tokens.list[inner].start..tokens.list[close].start].trim_start();
+            let slice_call =
+                tokens.text[tokens.list[inner].start..tokens.list[close].start].trim_start();
             if slice_call.starts_with("core::ptr::slice_from_raw_parts_mut")
                 || slice_call.starts_with("std::ptr::slice_from_raw_parts_mut")
                 || slice_call.starts_with("ptr::slice_from_raw_parts_mut")
@@ -746,7 +753,11 @@ fn scan_ellipsis_ranges(tokens: &Tokens, edits: &mut Vec<(usize, usize, String)>
             && tokens.list[i + 1].start == tokens.list[i].end
             && tokens.list[i + 2].start == tokens.list[i + 1].end
         {
-            edits.push((tokens.list[i].start, tokens.list[i + 2].end, "..=".to_string()));
+            edits.push((
+                tokens.list[i].start,
+                tokens.list[i + 2].end,
+                "..=".to_string(),
+            ));
             i += 4;
             continue;
         }
@@ -776,7 +787,8 @@ fn scan_range(
         }
         // Skip inner/outer attributes, while recognizing `#[repr(transparent)]` before a struct.
         if tokens.is_punct(index, b'#') {
-            if tokens.is_punct(index + 1, b'!') && tokens.kind(index + 2) == Some(Kind::Open(b'[')) {
+            if tokens.is_punct(index + 1, b'!') && tokens.kind(index + 2) == Some(Kind::Open(b'['))
+            {
                 index = tokens.partner[index + 2] + 1;
                 continue;
             }
@@ -808,7 +820,11 @@ fn scan_range(
         }
         if let Some((wrapper, next)) = parse_wrapper(tokens, index, to) {
             rewritten.insert(wrapper.name.clone());
-            edits.push((wrapper.item_start, wrapper.item_end, render_wrapper(tokens.text, &wrapper)));
+            edits.push((
+                wrapper.item_start,
+                wrapper.item_end,
+                render_wrapper(tokens.text, &wrapper),
+            ));
             index = next;
             continue;
         }
@@ -933,14 +949,20 @@ fn parse_wrapper(tokens: &Tokens, start: usize, limit: usize) -> Option<(Wrapper
     for idx in (body_open + 1)..body_close {
         let tok_start = tokens.list[idx].start;
         let tok_end = tokens.list[idx].end;
-        if fields.iter().any(|f| tok_start >= f.start && tok_end <= f.end) {
+        if fields
+            .iter()
+            .any(|f| tok_start >= f.start && tok_end <= f.end)
+        {
             continue;
         }
         if tokens.kind(idx) == Some(Kind::Ident) && tokens.spelling(idx) == parsed.type_param {
             return None;
         }
         if tokens.kind(idx) == Some(Kind::Lifetime)
-            && parsed.lifetime_names.iter().any(|lt| lt == tokens.spelling(idx))
+            && parsed
+                .lifetime_names
+                .iter()
+                .any(|lt| lt == tokens.spelling(idx))
         {
             return None;
         }
@@ -987,7 +1009,9 @@ fn parse_generics(tokens: &Tokens, from: usize, to: usize) -> Option<ParsedGener
         if tokens.kind(seg_start) == Some(Kind::Lifetime) {
             lifetime_names.push(tokens.spelling(seg_start).to_string());
             lifetimes.push(tokens.slice(seg_start, seg_end - 1).trim().to_string());
-        } else if tokens.kind(seg_start) == Some(Kind::Ident) && !tokens.is_ident(seg_start, "const") {
+        } else if tokens.kind(seg_start) == Some(Kind::Ident)
+            && !tokens.is_ident(seg_start, "const")
+        {
             if type_param.is_some() {
                 return None;
             }
@@ -1034,7 +1058,13 @@ fn parse_where_clause(
             && tokens.spelling(seg_start) == type_param
             && tokens.is_punct(seg_start + 1, b':')
         {
-            parse_bounds(tokens, seg_start + 2, seg_end, type_lt_bounds, has_maybe_sized)?;
+            parse_bounds(
+                tokens,
+                seg_start + 2,
+                seg_end,
+                type_lt_bounds,
+                has_maybe_sized,
+            )?;
         } else if tokens.kind(seg_start) == Some(Kind::Lifetime) {
             // Lifetime outlives predicate like `'de: 'a`.
             other_where.push(tokens.slice(seg_start, seg_end - 1).trim().to_string());
@@ -1107,7 +1137,16 @@ fn collect_ref_fields(
             if at < v_end && matches!(tokens.kind(at), Some(Kind::Open(b'(' | b'{'))) {
                 let close = tokens.partner[at];
                 let braced = tokens.kind(at) == Some(Kind::Open(b'{'));
-                collect_field_list(tokens, at + 1, close, braced, type_param, lifetimes, out, ok);
+                collect_field_list(
+                    tokens,
+                    at + 1,
+                    close,
+                    braced,
+                    type_param,
+                    lifetimes,
+                    out,
+                    ok,
+                );
             }
         }
     } else {
@@ -1189,7 +1228,9 @@ fn render_wrapper(text: &str, wrapper: &Wrapper) -> String {
     let slice_alias = format!("__DgSlice_{}", wrapper.name);
     let sized_alias = format!("__DgSized_{}", wrapper.name);
 
-    let type_params: Vec<String> = (0..wrapper.fields.len()).map(|i| format!("__DgP{i}")).collect();
+    let type_params: Vec<String> = (0..wrapper.fields.len())
+        .map(|i| format!("__DgP{i}"))
+        .collect();
 
     // Rewrite the item itself: replace `<...>` with `<__DgP0, ...>`, drop `where ...`,
     // and replace each `&'lt [mut] T` field with `__DgP{i}`.
@@ -1231,12 +1272,24 @@ fn render_wrapper(text: &str, wrapper: &Wrapper) -> String {
     let str_args: Vec<String> = wrapper
         .fields
         .iter()
-        .map(|f| if f.is_mut { format!("&{} mut str", f.lifetime) } else { format!("&{} str", f.lifetime) })
+        .map(|f| {
+            if f.is_mut {
+                format!("&{} mut str", f.lifetime)
+            } else {
+                format!("&{} str", f.lifetime)
+            }
+        })
         .collect();
     let slice_args: Vec<String> = wrapper
         .fields
         .iter()
-        .map(|f| if f.is_mut { format!("&{} mut [__DgE]", f.lifetime) } else { format!("&{} [__DgE]", f.lifetime) })
+        .map(|f| {
+            if f.is_mut {
+                format!("&{} mut [__DgE]", f.lifetime)
+            } else {
+                format!("&{} [__DgE]", f.lifetime)
+            }
+        })
         .collect();
     let sized_args: Vec<String> = wrapper
         .fields
@@ -1314,7 +1367,9 @@ fn scan_deref_impls(
             continue;
         }
         if tokens.is_ident(index, "impl") {
-            if let Some((insert_at, extra, next)) = try_specialize_deref_impl(tokens, index, to, wrappers) {
+            if let Some((insert_at, extra, next)) =
+                try_specialize_deref_impl(tokens, index, to, wrappers)
+            {
                 edits.push((insert_at, insert_at, extra));
                 index = next;
                 continue;
@@ -1365,7 +1420,10 @@ fn try_specialize_deref_impl(
     // Verify the last generic arg on `Wrapper<..., T>` is `type_param`.
     let self_args = split_top_level(tokens, self_start + 2, self_close, b',');
     let &(last_s, last_e) = self_args.last()?;
-    if last_e != last_s + 1 || tokens.kind(last_s) != Some(Kind::Ident) || tokens.spelling(last_s) != type_param {
+    if last_e != last_s + 1
+        || tokens.kind(last_s) != Some(Kind::Ident)
+        || tokens.spelling(last_s) != type_param
+    {
         return None;
     }
     let self_prefix = if self_args.len() > 1 {
@@ -1506,7 +1564,12 @@ fn try_rewrite_transparent_str_dst(
             {
                 return None;
             }
-            (false, fvis, Some(tokens.spelling(fname_tok).to_string()), close)
+            (
+                false,
+                fvis,
+                Some(tokens.spelling(fname_tok).to_string()),
+                close,
+            )
         } else if tokens.kind(body_open) == Some(Kind::Open(b'(')) {
             let close = tokens.partner[body_open];
             if !tokens.is_punct(close + 1, b';') {
@@ -1666,7 +1729,9 @@ fn try_rewrite_transparent_str_dst(
     }
     if tokens.text.contains(&format!("AsRef<{name}>")) {
         let as_ref_name = format!("__DgAsRef_{name}");
-        extra_attrs.push_str(&format!("#[form_in(core::convert::AsRef, {as_ref_name})]\n"));
+        extra_attrs.push_str(&format!(
+            "#[form_in(core::convert::AsRef, {as_ref_name})]\n"
+        ));
         extra_defs.push_str(&format!(
             "\n#[allow(non_camel_case_types)]\n\
              {visibility}trait {as_ref_name} {{\n\
@@ -1676,7 +1741,9 @@ fn try_rewrite_transparent_str_dst(
     }
     if tokens.text.contains("Borrow<") || tokens.text.contains("owned;") {
         let borrow_name = format!("__DgBorrow_{name}");
-        extra_attrs.push_str(&format!("#[form_in(core::borrow::Borrow, {borrow_name})]\n"));
+        extra_attrs.push_str(&format!(
+            "#[form_in(core::borrow::Borrow, {borrow_name})]\n"
+        ));
         extra_defs.push_str(&format!(
             "\n#[allow(non_camel_case_types)]\n\
              {visibility}trait {borrow_name} {{\n\
@@ -1712,7 +1779,12 @@ fn try_rewrite_transparent_str_dst(
         "{kept_attrs}#[ref_form({ref_name})]\n{extra_attrs}#[allow(dead_code)]\n\
          {visibility}enum {name} {{}}\n{ref_def}{extra_defs}"
     );
-    Some((attr_start, tokens.list[item_end_tok].end, replacement, item_end_tok + 1))
+    Some((
+        attr_start,
+        tokens.list[item_end_tok].end,
+        replacement,
+        item_end_tok + 1,
+    ))
 }
 
 /// Recognizes `#[repr(transparent)]` structs wrapping `NonNull<T>` + `PhantomData<&'a [mut] T>`
@@ -2000,7 +2072,11 @@ fn try_clone_nonnull_dyn_impl(
     ));
     // Drop `where T: ?Sized` clause.
     if let Some(wk) = where_kw {
-        sub_edits.push((tokens.list[wk].start, tokens.list[body_open].start, String::new()));
+        sub_edits.push((
+            tokens.list[wk].start,
+            tokens.list[body_open].start,
+            String::new(),
+        ));
     }
 
     let mut idx = after_gen;
@@ -2018,7 +2094,10 @@ fn try_clone_nonnull_dyn_impl(
                 if let Some(wc) = find_angle_close(tokens, idx + 1, body_close) {
                     let args = split_top_level(tokens, idx + 2, wc, b',');
                     if let Some(&(ls, le)) = args.last() {
-                        if le == ls + 1 && tokens.kind(ls) == Some(Kind::Ident) && tokens.spelling(ls) == t_name {
+                        if le == ls + 1
+                            && tokens.kind(ls) == Some(Kind::Ident)
+                            && tokens.spelling(ls) == t_name
+                        {
                             let prefix = if args.len() > 1 {
                                 format!("{}, ", tokens.slice(idx + 2, args[args.len() - 2].1 - 1))
                             } else {
@@ -2168,7 +2247,12 @@ fn try_clone_nonnull_dyn_impl(
 /// `fn get<Q>(&self, key: &Q) -> ... where Key: Borrow<Q>, Q: ?Sized + Ord ... { self.map.get(key) }`
 /// to use Rattle's `std::lang::rust::collections::LooseComparable<Key>` query trait so callers can
 /// pass `&str`, `&[T]`, or `&Key` directly (matching `std::collections::BTreeMap::get`).
-fn scan_borrow_queries(tokens: &Tokens, from: usize, to: usize, edits: &mut Vec<(usize, usize, String)>) {
+fn scan_borrow_queries(
+    tokens: &Tokens,
+    from: usize,
+    to: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
     let mut index = from;
     while index < to {
         if tokens.is_ident(index, "macro_rules") && tokens.is_punct(index + 1, b'!') {
@@ -2438,11 +2522,7 @@ fn try_rewrite_borrow_method(
                 } else {
                     format!("{eq_trait}::equivalent(&{param_name}, {item_ident})")
                 };
-                borrow_eq_edits.push((
-                    tokens.list[idx - 2].start,
-                    tokens.list[idx + 5].end,
-                    expr,
-                ));
+                borrow_eq_edits.push((tokens.list[idx - 2].start, tokens.list[idx + 5].end, expr));
                 idx += 6;
                 continue;
             }
@@ -2464,11 +2544,7 @@ fn try_rewrite_borrow_method(
                 let expr = format!(
                     "std::lang::rust::collections::LooseComparable::compare(&{param_name}, {item_ident}).reverse()"
                 );
-                borrow_eq_edits.push((
-                    tokens.list[idx - 2].start,
-                    tokens.list[idx + 7].end,
-                    expr,
-                ));
+                borrow_eq_edits.push((tokens.list[idx - 2].start, tokens.list[idx + 7].end, expr));
                 idx += 8;
                 continue;
             }
@@ -2509,9 +2585,8 @@ fn try_rewrite_borrow_method(
     };
     if borrow_eq_edits.is_empty() {
         let end = tokens.list[body_open].start;
-        let rep = format!(
-            "{gen_part}\nwhere\n    {q_name}: {query_trait}<{key_ty}>{hash_bound},\n"
-        );
+        let rep =
+            format!("{gen_part}\nwhere\n    {q_name}: {query_trait}<{key_ty}>{hash_bound},\n");
         Some((start, end, rep, body_close + 1))
     } else {
         let end = tokens.list[body_close].end;
@@ -2549,18 +2624,17 @@ fn try_rewrite_index_borrow_impl(
     if !tokens.is_punct(after_trait + 1, b'&') {
         return None;
     }
-    let (ref_lt, q_idx) = if t_close == after_trait + 3
-        && tokens.kind(after_trait + 2) == Some(Kind::Ident)
-    {
-        (None, after_trait + 2)
-    } else if t_close == after_trait + 4
-        && tokens.kind(after_trait + 2) == Some(Kind::Lifetime)
-        && tokens.kind(after_trait + 3) == Some(Kind::Ident)
-    {
-        (Some(tokens.spelling(after_trait + 2)), after_trait + 3)
-    } else {
-        return None;
-    };
+    let (ref_lt, q_idx) =
+        if t_close == after_trait + 3 && tokens.kind(after_trait + 2) == Some(Kind::Ident) {
+            (None, after_trait + 2)
+        } else if t_close == after_trait + 4
+            && tokens.kind(after_trait + 2) == Some(Kind::Lifetime)
+            && tokens.kind(after_trait + 3) == Some(Kind::Ident)
+        {
+            (Some(tokens.spelling(after_trait + 2)), after_trait + 3)
+        } else {
+            return None;
+        };
     let q_name = tokens.spelling(q_idx);
     let trait_amp = (tokens.list[after_trait + 1].start, tokens.list[q_idx].start);
 
@@ -2573,7 +2647,8 @@ fn try_rewrite_index_borrow_impl(
             continue;
         }
         if let Some(lt) = ref_lt {
-            if gs + 1 == ge && tokens.kind(gs) == Some(Kind::Lifetime) && tokens.spelling(gs) == lt {
+            if gs + 1 == ge && tokens.kind(gs) == Some(Kind::Lifetime) && tokens.spelling(gs) == lt
+            {
                 continue;
             }
         }
@@ -2908,7 +2983,8 @@ fn scan_box_dyn_forwarding_impls(
             continue;
         }
         let trait_name = tokens.slice(trait_pos, trait_pos);
-        let bounds_text = tokens.text[tokens.list[i + 4].start..tokens.list[gen_close].start].trim();
+        let bounds_text =
+            tokens.text[tokens.list[i + 4].start..tokens.list[gen_close].start].trim();
         let matches_bounds = bounds_text == format!("?Sized + {trait_name}")
             || bounds_text == format!("{trait_name} + ?Sized");
         let body_open = trait_pos + 6;
@@ -3037,8 +3113,10 @@ fn scan_cow_unsized_from_impls(
             continue;
         };
         let body_close = tokens.partner[body_open];
-        let target_ty = tokens.text[tokens.list[target_start].start..tokens.list[where_kw].start].trim();
-        let where_text = tokens.text[tokens.list[where_kw + 1].start..tokens.list[body_open].start].trim();
+        let target_ty =
+            tokens.text[tokens.list[target_start].start..tokens.list[where_kw].start].trim();
+        let where_text =
+            tokens.text[tokens.list[where_kw + 1].start..tokens.list[body_open].start].trim();
         let b_clause_a = format!("{b_param}: ToOwned + ?Sized");
         let b_clause_b = format!("{b_param}: ?Sized + ToOwned");
         if (!where_text.contains(&b_clause_a) && !where_text.contains(&b_clause_b))
@@ -3084,11 +3162,12 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
     } else {
         "Box"
     };
-    let alloc_cfg = if text.contains("#[cfg(feature = \"alloc\")]") && box_path.starts_with("alloc::") {
-        "#[cfg(feature = \"alloc\")]\n"
-    } else {
-        ""
-    };
+    let alloc_cfg =
+        if text.contains("#[cfg(feature = \"alloc\")]") && box_path.starts_with("alloc::") {
+            "#[cfg(feature = \"alloc\")]\n"
+        } else {
+            ""
+        };
     let mut i = 0;
     while i + 8 < tokens.len() {
         if !tokens.is_ident(i, "impl") || !tokens.is_punct(i + 1, b'<') {
@@ -3105,8 +3184,8 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
         }
         let param = tokens.slice(i + 2, i + 2);
         let trait_start = gen_close + 1;
-        let Some(for_kw) = (trait_start..tokens.len().min(trait_start + 12))
-            .find(|&k| tokens.is_ident(k, "for"))
+        let Some(for_kw) =
+            (trait_start..tokens.len().min(trait_start + 12)).find(|&k| tokens.is_ident(k, "for"))
         else {
             i += 1;
             continue;
@@ -3247,7 +3326,10 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
                 }
                 continue;
             }
-            if tokens.kind(k) == Some(Kind::Ident) && k + 3 < gen_close && tokens.is_punct(k + 1, b':') {
+            if tokens.kind(k) == Some(Kind::Ident)
+                && k + 3 < gen_close
+                && tokens.is_punct(k + 1, b':')
+            {
                 param_name = Some(tokens.slice(k, k).to_string());
                 let mut m = k + 2;
                 let mut depth = 0usize;
@@ -3272,8 +3354,8 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
             i = gen_close + 1;
             continue;
         };
-        let Some(body_open) = (gen_close + 1..tokens.len())
-            .find(|&j| tokens.kind(j) == Some(Kind::Open(b'{')))
+        let Some(body_open) =
+            (gen_close + 1..tokens.len()).find(|&j| tokens.kind(j) == Some(Kind::Open(b'{')))
         else {
             i = gen_close + 1;
             continue;
@@ -3295,7 +3377,10 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
             vis_start = tokens.partner[vis_start - 1] - 1;
         }
         let vis = if vis_start < i {
-            format!("{} ", tokens.text[tokens.list[vis_start].start..tokens.list[i].start].trim())
+            format!(
+                "{} ",
+                tokens.text[tokens.list[vis_start].start..tokens.list[i].start].trim()
+            )
         } else {
             String::new()
         };
@@ -3378,7 +3463,11 @@ fn replace_param_for_dst(src: &str, ident: &str) -> String {
             };
             if j < toks.len() && toks.kind(j) == Some(Kind::Ident) && toks.slice(j, j) == ident {
                 out.push_str(&src[cursor..toks.list[i].start]);
-                let ty = if is_mut { "CustomDstMut" } else { "CustomDstRef" };
+                let ty = if is_mut {
+                    "CustomDstMut"
+                } else {
+                    "CustomDstRef"
+                };
                 out.push_str(&format!("core::slice::{ty}<{lt}, __DgDst, __DgElem>"));
                 cursor = toks.list[j].end;
                 i = j + 1;
@@ -3417,7 +3506,11 @@ fn replace_ident_token(src: &str, ident: &str, replacement: &str) -> String {
 /// and implements `Super` for a wrapper type in the same file, emit a companion
 /// `impl Super for Box<dyn Sub ...>` delegating through `BoxDyn::as_mut` / `as_ref` since
 /// Rattle represents `Box<dyn Sub ...>` as `BoxDyn<D>` rather than `Box<T>`.
-fn scan_box_dyn_subtrait_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, usize, String)>) {
+fn scan_box_dyn_subtrait_impls(
+    tokens: &Tokens,
+    text: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
     let mut subtraits: Vec<(String, Vec<String>)> = Vec::new();
     let mut i = 0;
     while i + 4 < tokens.len() {
@@ -3510,7 +3603,8 @@ fn scan_box_dyn_subtrait_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usi
                 .map(|(_, dyn_ty)| dyn_ty.clone())
                 .collect();
             if !matching_dyns.is_empty() {
-                if let Some(methods) = build_box_dyn_delegating_methods(tokens, body_open, body_close)
+                if let Some(methods) =
+                    build_box_dyn_delegating_methods(tokens, body_open, body_close)
                 {
                     let mut companion = String::new();
                     for dyn_ty in matching_dyns {
@@ -3548,8 +3642,8 @@ fn build_box_dyn_delegating_methods(
             return None;
         }
         let paren_close = tokens.partner[paren_open];
-        let fn_body_open = (paren_close + 1..body_close)
-            .find(|&j| tokens.kind(j) == Some(Kind::Open(b'{')))?;
+        let fn_body_open =
+            (paren_close + 1..body_close).find(|&j| tokens.kind(j) == Some(Kind::Open(b'{')))?;
         let fn_body_close = tokens.partner[fn_body_open];
         let sig = tokens.text[tokens.list[k].start..tokens.list[fn_body_open].start].trim();
 
@@ -3624,8 +3718,8 @@ fn scan_fmt_arguments_impls(tokens: &Tokens, edits: &mut Vec<(usize, usize, Stri
             continue;
         }
         let trait_start = i + 1;
-        let Some(for_kw) = (trait_start..tokens.len().min(trait_start + 16))
-            .find(|&k| tokens.is_ident(k, "for"))
+        let Some(for_kw) =
+            (trait_start..tokens.len().min(trait_start + 16)).find(|&k| tokens.is_ident(k, "for"))
         else {
             i += 1;
             continue;
@@ -3637,9 +3731,7 @@ fn scan_fmt_arguments_impls(tokens: &Tokens, edits: &mut Vec<(usize, usize, Stri
         };
         let is_fmt_args = matches!(
             segments.as_slice(),
-            ["fmt", "Arguments"]
-                | ["core", "fmt", "Arguments"]
-                | ["std", "fmt", "Arguments"]
+            ["fmt", "Arguments"] | ["core", "fmt", "Arguments"] | ["std", "fmt", "Arguments"]
         );
         if !is_fmt_args || !tokens.is_punct(after_path, b'<') {
             i += 1;
@@ -3776,7 +3868,10 @@ fn try_specialize_wrapper_helper(
             if let Some(wc) = find_angle_close(tokens, idx + 1, where_kw) {
                 let args = split_top_level(tokens, idx + 2, wc, b',');
                 if let Some(&(ls, le)) = args.last() {
-                    if le == ls + 1 && tokens.kind(ls) == Some(Kind::Ident) && tokens.spelling(ls) == t_name {
+                    if le == ls + 1
+                        && tokens.kind(ls) == Some(Kind::Ident)
+                        && tokens.spelling(ls) == t_name
+                    {
                         mentions_wrapper = true;
                         break;
                     }
@@ -3801,63 +3896,68 @@ fn try_specialize_wrapper_helper(
 
     let fn_start = tokens.list[fn_kw].start;
     let fn_end = tokens.list[body_close].end;
-    let render_variant = |suffix: &str, t_rep: &str, gen_rep: Option<&str>, where_rep: Option<String>| -> String {
-        let mut sub_edits: Vec<(usize, usize, String)> = Vec::new();
-        sub_edits.push((
-            tokens.list[fn_kw + 1].start,
-            tokens.list[fn_kw + 1].end,
-            format!("{fn_name}{suffix}"),
-        ));
-        // Generic param list edit.
-        let mut new_gens = Vec::new();
-        for (i, &(gs, ge)) in gen_parts.iter().enumerate() {
-            if i == t_gen_idx {
-                if let Some(rep) = gen_rep {
-                    new_gens.push(rep.to_string());
+    let render_variant =
+        |suffix: &str, t_rep: &str, gen_rep: Option<&str>, where_rep: Option<String>| -> String {
+            let mut sub_edits: Vec<(usize, usize, String)> = Vec::new();
+            sub_edits.push((
+                tokens.list[fn_kw + 1].start,
+                tokens.list[fn_kw + 1].end,
+                format!("{fn_name}{suffix}"),
+            ));
+            // Generic param list edit.
+            let mut new_gens = Vec::new();
+            for (i, &(gs, ge)) in gen_parts.iter().enumerate() {
+                if i == t_gen_idx {
+                    if let Some(rep) = gen_rep {
+                        new_gens.push(rep.to_string());
+                    }
+                } else {
+                    new_gens.push(tokens.slice(gs, ge - 1).trim().to_string());
                 }
+            }
+            sub_edits.push((
+                tokens.list[gen_open].start,
+                tokens.list[gen_close].end,
+                format!("<{}>", new_gens.join(", ")),
+            ));
+            // Where predicate edit.
+            let pred_end = if tokens.is_punct(where_pred_e, b',') {
+                tokens.list[where_pred_e].end
             } else {
-                new_gens.push(tokens.slice(gs, ge - 1).trim().to_string());
+                tokens.list[where_pred_e - 1].end
+            };
+            sub_edits.push((
+                tokens.list[where_pred_s].start,
+                pred_end,
+                where_rep.unwrap_or_default(),
+            ));
+            // Replace every remaining `T` ident in return type, rest of where clause, and body.
+            for idx in (gen_close + 1)..body_close {
+                if idx >= where_pred_s && idx < where_pred_e {
+                    continue;
+                }
+                if tokens.kind(idx) == Some(Kind::Ident) && tokens.spelling(idx) == t_name {
+                    sub_edits.push((
+                        tokens.list[idx].start,
+                        tokens.list[idx].end,
+                        t_rep.to_string(),
+                    ));
+                }
             }
-        }
-        sub_edits.push((
-            tokens.list[gen_open].start,
-            tokens.list[gen_close].end,
-            format!("<{}>", new_gens.join(", ")),
-        ));
-        // Where predicate edit.
-        let pred_end = if tokens.is_punct(where_pred_e, b',') {
-            tokens.list[where_pred_e].end
-        } else {
-            tokens.list[where_pred_e - 1].end
+            sub_edits.sort_by_key(|(s, _, _)| *s);
+            let mut out = String::new();
+            let mut cur = fn_start;
+            for (s, e, rep) in sub_edits {
+                if s < cur {
+                    continue;
+                }
+                out.push_str(&tokens.text[cur..s]);
+                out.push_str(&rep);
+                cur = e;
+            }
+            out.push_str(&tokens.text[cur..fn_end]);
+            out
         };
-        sub_edits.push((
-            tokens.list[where_pred_s].start,
-            pred_end,
-            where_rep.unwrap_or_default(),
-        ));
-        // Replace every remaining `T` ident in return type, rest of where clause, and body.
-        for idx in (gen_close + 1)..body_close {
-            if idx >= where_pred_s && idx < where_pred_e {
-                continue;
-            }
-            if tokens.kind(idx) == Some(Kind::Ident) && tokens.spelling(idx) == t_name {
-                sub_edits.push((tokens.list[idx].start, tokens.list[idx].end, t_rep.to_string()));
-            }
-        }
-        sub_edits.sort_by_key(|(s, _, _)| *s);
-        let mut out = String::new();
-        let mut cur = fn_start;
-        for (s, e, rep) in sub_edits {
-            if s < cur {
-                continue;
-            }
-            out.push_str(&tokens.text[cur..s]);
-            out.push_str(&rep);
-            cur = e;
-        }
-        out.push_str(&tokens.text[cur..fn_end]);
-        out
-    };
 
     let str_fn = render_variant("__str", "str", None, None);
     let slice_where = if t_lts.is_empty() {
@@ -3867,7 +3967,12 @@ fn try_specialize_wrapper_helper(
     };
     let slice_fn = render_variant("__slice", "[__DgE]", Some("__DgE"), slice_where);
 
-    Some((fn_name, fn_end, format!("\n{str_fn}\n{slice_fn}"), body_close + 1))
+    Some((
+        fn_name,
+        fn_end,
+        format!("\n{str_fn}\n{slice_fn}"),
+        body_close + 1,
+    ))
 }
 
 fn fn_returning_unsized_wrapper(
@@ -4041,21 +4146,45 @@ pub struct Untouched<T: ?Sized + Display>(pub Box<T>);
 "#;
         let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("#[str_form(__DgStr_Borrowed)]"), "{out}");
-        assert!(out.contains("pub struct Borrowed<__DgP0>(pub __DgP0);"), "{out}");
-        assert!(out.contains("pub type __DgStr_Borrowed<'de> = Borrowed<&'de str>;"), "{out}");
-        assert!(out.contains("pub type __DgSlice_Borrowed<'de, __DgE: 'de> = Borrowed<&'de [__DgE]>;"), "{out}");
-        assert!(out.contains("pub type __DgSized_Borrowed<'de, T: 'de> = Borrowed<&'de T>;"), "{out}");
+        assert!(
+            out.contains("pub struct Borrowed<__DgP0>(pub __DgP0);"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pub type __DgStr_Borrowed<'de> = Borrowed<&'de str>;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pub type __DgSlice_Borrowed<'de, __DgE: 'de> = Borrowed<&'de [__DgE]>;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pub type __DgSized_Borrowed<'de, T: 'de> = Borrowed<&'de T>;"),
+            "{out}"
+        );
 
         assert!(out.contains("#[str_form(__DgStr_Reference)]"), "{out}");
         assert!(out.contains("pub enum Reference<__DgP0, __DgP1>"), "{out}");
         assert!(out.contains("Borrowed(__DgP0),"), "{out}");
         assert!(out.contains("Copied(__DgP1),"), "{out}");
-        assert!(out.contains("pub type __DgStr_Reference<'b, 'c> = Reference<&'b str, &'c str>;"), "{out}");
-        assert!(out.contains("impl<'b, 'c> Deref for Reference<'b, 'c, str>"), "{out}");
+        assert!(
+            out.contains("pub type __DgStr_Reference<'b, 'c> = Reference<&'b str, &'c str>;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("impl<'b, 'c> Deref for Reference<'b, 'c, str>"),
+            "{out}"
+        );
         assert!(out.contains("type Target = str;"), "{out}");
-        assert!(out.contains("impl<'b, 'c, __DgE: 'static> Deref for Reference<'b, 'c, [__DgE]>"), "{out}");
+        assert!(
+            out.contains("impl<'b, 'c, __DgE: 'static> Deref for Reference<'b, 'c, [__DgE]>"),
+            "{out}"
+        );
         assert!(out.contains("type Target = [__DgE];"), "{out}");
-        assert!(out.contains("pub struct Untouched<T: ?Sized + Display>(pub Box<T>);"), "{out}");
+        assert!(
+            out.contains("pub struct Untouched<T: ?Sized + Display>(pub Box<T>);"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -4073,9 +4202,18 @@ pub struct RawValue {
         assert!(out.contains("#[ref_form(__DgRef_RawValue)]"), "{out}");
         assert!(out.contains("#[form_in(Box, __DgBox_RawValue)]"), "{out}");
         assert!(out.contains("pub enum RawValue {}"), "{out}");
-        assert!(out.contains("pub struct __DgRef_RawValue<'__dg> { json: &'__dg str }"), "{out}");
-        assert!(out.contains("pub struct __DgBox_RawValue(Box<str>);"), "{out}");
-        assert!(out.contains("impl core::ops::Deref for __DgBox_RawValue"), "{out}");
+        assert!(
+            out.contains("pub struct __DgRef_RawValue<'__dg> { json: &'__dg str }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pub struct __DgBox_RawValue(Box<str>);"),
+            "{out}"
+        );
+        assert!(
+            out.contains("impl core::ops::Deref for __DgBox_RawValue"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -4128,14 +4266,29 @@ impl<'a> SliceRead<'a> {
 }
 "#;
         let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
-        assert!(out.contains("pub fn get<Q>(&self, key: Q) -> Option<&Value>"), "{out}");
-        assert!(out.contains("Q: std::lang::rust::collections::LooseComparable<String>"), "{out}");
+        assert!(
+            out.contains("pub fn get<Q>(&self, key: Q) -> Option<&Value>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Q: std::lang::rust::collections::LooseComparable<String>"),
+            "{out}"
+        );
         assert!(out.contains("impl<Q> ops::Index<Q> for Map"), "{out}");
         assert!(out.contains("fn index(&self, index: Q) -> &Value"), "{out}");
         assert!(out.contains("fn parse_str_bytes__str<'s, F>"), "{out}");
-        assert!(out.contains("fn parse_str_bytes__slice<'s, __DgE, F>"), "{out}");
-        assert!(out.contains("self.parse_str_bytes__str(scratch, as_str)"), "{out}");
-        assert!(out.contains("self.parse_str_bytes__slice(scratch, |_, b| Ok(b))"), "{out}");
+        assert!(
+            out.contains("fn parse_str_bytes__slice<'s, __DgE, F>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("self.parse_str_bytes__str(scratch, as_str)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("self.parse_str_bytes__slice(scratch, |_, b| Ok(b))"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -4167,10 +4320,22 @@ where
         let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("#[dyn_form(__DgDyn_Ref)]"), "{out}");
         assert!(out.contains("pub struct __DgDyn_Ref<'a, __DgD>"), "{out}");
-        assert!(out.contains("pub ptr: core::ptr::NonNullDyn<__DgD>"), "{out}");
-        assert!(out.contains("impl<'a, __DgD> Copy for __DgDyn_Ref<'a, __DgD>"), "{out}");
-        assert!(out.contains("pub fn from_raw(ptr: core::ptr::NonNullDyn<__DgD>) -> Self"), "{out}");
-        assert!(out.contains("pub unsafe fn deref(self) -> core::object::RefDyn<'a, __DgD>"), "{out}");
+        assert!(
+            out.contains("pub ptr: core::ptr::NonNullDyn<__DgD>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("impl<'a, __DgD> Copy for __DgDyn_Ref<'a, __DgD>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pub fn from_raw(ptr: core::ptr::NonNullDyn<__DgD>) -> Self"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pub unsafe fn deref(self) -> core::object::RefDyn<'a, __DgD>"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -4195,10 +4360,16 @@ impl<T, S: ?Sized + Signal> Hook<T, S> {
 type SignalVec<T> = VecDeque<Arc<Hook<T, dyn signal::Signal>>>;
 "#;
         let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
-        assert!(out.contains("struct Hook<T, S>(Arc<Option<Mutex<Option<T>>>>, Arc<S>);"), "{out}");
+        assert!(
+            out.contains("struct Hook<T, S>(Arc<Option<Mutex<Option<T>>>>, Arc<S>);"),
+            "{out}"
+        );
         assert!(out.contains("__DgTail_Hook<T>"), "{out}");
         assert!(out.contains("pub(crate) struct __DgTail_Hook<T>"), "{out}");
-        assert!(out.contains("pub fn fire_recv(&self) -> (T, &dyn Signal)"), "{out}");
+        assert!(
+            out.contains("pub fn fire_recv(&self) -> (T, &dyn Signal)"),
+            "{out}"
+        );
         assert!(out.contains("pub fn signal(&self) -> &dyn Signal"), "{out}");
         assert!(out.contains("self.0.as_ref().as_ref().map("), "{out}");
     }
@@ -4233,9 +4404,18 @@ impl State for ExpectFinished {
 }
 "#;
         let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
-        assert!(out.contains("pub(crate) fn get<Q>(&self, k: Q) -> Option<&V>"), "{out}");
-        assert!(out.contains("Q: std::lang::rust::collections::LooseEquivalent<K>"), "{out}");
-        assert!(out.contains("std::lang::rust::collections::LooseEquivalent::equivalent(&k, item)"), "{out}");
+        assert!(
+            out.contains("pub(crate) fn get<Q>(&self, k: Q) -> Option<&V>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Q: std::lang::rust::collections::LooseEquivalent<K>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("std::lang::rust::collections::LooseEquivalent::equivalent(&k, item)"),
+            "{out}"
+        );
         assert!(out.contains("{ let __dg_self = &mut *self; emit_finished(&__dg_self.secrets, &mut __dg_self.transcript, cx.common) }"), "{out}");
     }
 
@@ -4262,7 +4442,10 @@ pub(super) trait Io: Read + Write + Unpin + 'static {}
 "#;
         let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("impl Read for Box<dyn Io + Send>"), "{out}");
-        assert!(out.contains("Pin::new((&mut *self).as_mut()).poll_read(cx, buf)"), "{out}");
+        assert!(
+            out.contains("Pin::new((&mut *self).as_mut()).poll_read(cx, buf)"),
+            "{out}"
+        );
         assert!(out.contains("impl Write for Box<dyn Io + Send>"), "{out}");
         assert!(out.contains("self.as_ref().is_write_vectored()"), "{out}");
     }
@@ -4274,7 +4457,10 @@ pub unsafe trait Cast<Src: ?Sized, Dst: ?Sized>: Project<Src, Dst> {}
 unsafe impl<T: ?Sized> Cast<T, [u8]> for AsBytesCast {}
 "#;
         let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
-        assert!(!out.contains("__DgSlice_Cast"), "multi-type-param trait should be skipped:\n{out}");
+        assert!(
+            !out.contains("__DgSlice_Cast"),
+            "multi-type-param trait should be skipped:\n{out}"
+        );
     }
 
     #[test]
@@ -4290,7 +4476,10 @@ impl<T: ?Sized + ImageDecoder> ImageDecoder for Box<T> {
 }
 "#;
         let box_out = rewrite_unsized_ref_wrappers(box_input.to_string()).unwrap();
-        assert!(box_out.contains("impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg>"), "{box_out}");
+        assert!(
+            box_out.contains("impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg>"),
+            "{box_out}"
+        );
         assert!(box_out.contains("self.read_image_boxed(buf)"), "{box_out}");
 
         let cow_input = r#"
@@ -4308,10 +4497,22 @@ where
 }
 "#;
         let cow_out = rewrite_unsized_ref_wrappers(cow_input.to_string()).unwrap();
-        assert!(cow_out.contains("impl<D> From<Cow<'static, str>> for Full<D>"), "{cow_out}");
-        assert!(cow_out.contains("D: Buf + From<&'static str> + From<String>"), "{cow_out}");
-        assert!(cow_out.contains("impl<D> From<Cow<'static, [u8]>> for Full<D>"), "{cow_out}");
-        assert!(cow_out.contains("D: Buf + From<&'static [u8]> + From<Vec<u8>>"), "{cow_out}");
+        assert!(
+            cow_out.contains("impl<D> From<Cow<'static, str>> for Full<D>"),
+            "{cow_out}"
+        );
+        assert!(
+            cow_out.contains("D: Buf + From<&'static str> + From<String>"),
+            "{cow_out}"
+        );
+        assert!(
+            cow_out.contains("impl<D> From<Cow<'static, [u8]>> for Full<D>"),
+            "{cow_out}"
+        );
+        assert!(
+            cow_out.contains("D: Buf + From<&'static [u8]> + From<Vec<u8>>"),
+            "{cow_out}"
+        );
 
         let pin_input = r#"
 impl<P> AsyncRead for Pin<P>
@@ -4326,7 +4527,9 @@ where
 "#;
         let pin_out = rewrite_unsized_ref_wrappers(pin_input.to_string()).unwrap();
         assert!(
-            pin_out.contains("impl<'__dg_ref, '__dg> AsyncRead for Pin<&'__dg_ref mut (dyn AsyncRead + '__dg)>"),
+            pin_out.contains(
+                "impl<'__dg_ref, '__dg> AsyncRead for Pin<&'__dg_ref mut (dyn AsyncRead + '__dg)>"
+            ),
             "{pin_out}"
         );
         assert!(
@@ -4355,11 +4558,27 @@ impl<'a, K, V, S> RawEntryBuilder<'a, K, V, S> {
 }
 "#;
         let hl_out = rewrite_unsized_ref_wrappers(hashlink_input.to_string()).unwrap();
-        assert!(hl_out.contains("pub fn from_key<Q>(self, k: Q)"), "{hl_out}");
-        assert!(hl_out.contains("Q: std::lang::rust::collections::LooseEquivalent<K> + core::hash::Hash"), "{hl_out}");
-        assert!(hl_out.contains("hash_key(&self.map.hash_builder, &k)"), "{hl_out}");
-        assert!(hl_out.contains("pub fn from_key_hashed_nocheck<Q>(self, hash: u64, k: Q)"), "{hl_out}");
-        assert!(hl_out.contains("std::lang::rust::collections::LooseEquivalent::equivalent(&k, o)"), "{hl_out}");
+        assert!(
+            hl_out.contains("pub fn from_key<Q>(self, k: Q)"),
+            "{hl_out}"
+        );
+        assert!(
+            hl_out
+                .contains("Q: std::lang::rust::collections::LooseEquivalent<K> + core::hash::Hash"),
+            "{hl_out}"
+        );
+        assert!(
+            hl_out.contains("hash_key(&self.map.hash_builder, &k)"),
+            "{hl_out}"
+        );
+        assert!(
+            hl_out.contains("pub fn from_key_hashed_nocheck<Q>(self, hash: u64, k: Q)"),
+            "{hl_out}"
+        );
+        assert!(
+            hl_out.contains("std::lang::rust::collections::LooseEquivalent::equivalent(&k, o)"),
+            "{hl_out}"
+        );
 
         let phf_input = r#"
 impl<'a, K, V, T: ?Sized> Index<&'a T> for Map<K, V>
@@ -4395,10 +4614,28 @@ impl<K, V> Map<K, V> {
 }
 "#;
         let phf_out = rewrite_unsized_ref_wrappers(phf_input.to_string()).unwrap();
-        assert!(phf_out.contains("impl<K, V, T> Index<T> for Map<K, V>"), "{phf_out}");
-        assert!(phf_out.contains("T: std::lang::rust::collections::LooseEqKey<K> + phf_shared::PhfHash"), "{phf_out}");
-        assert!(phf_out.contains("pub fn get<T>(&self, key: T)"), "{phf_out}");
-        assert!(phf_out.contains("phf_shared::hash(&key, &self.key)"), "{phf_out}");
-        assert!(phf_out.contains("if std::lang::rust::collections::LooseEqKey::equivalent(&key, &entry.0)"), "{phf_out}");
+        assert!(
+            phf_out.contains("impl<K, V, T> Index<T> for Map<K, V>"),
+            "{phf_out}"
+        );
+        assert!(
+            phf_out
+                .contains("T: std::lang::rust::collections::LooseEqKey<K> + phf_shared::PhfHash"),
+            "{phf_out}"
+        );
+        assert!(
+            phf_out.contains("pub fn get<T>(&self, key: T)"),
+            "{phf_out}"
+        );
+        assert!(
+            phf_out.contains("phf_shared::hash(&key, &self.key)"),
+            "{phf_out}"
+        );
+        assert!(
+            phf_out.contains(
+                "if std::lang::rust::collections::LooseEqKey::equivalent(&key, &entry.0)"
+            ),
+            "{phf_out}"
+        );
     }
 }

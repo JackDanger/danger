@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::super::eval::{Kind, State};
+use super::super::facts::view;
 use super::super::solver::{Halt, Verdict};
 use super::super::term::{Env, Sort, Value, T};
-use super::super::facts::view;
 use super::{Gap, Search};
 
 const STEPS: usize = 60;
@@ -40,12 +40,22 @@ impl Search<'_, '_> {
 
     pub(super) fn pumped(&mut self) -> Result<Option<Gap>, Halt> {
         let system = self.system;
-        if !system.world.weak.is_empty() || system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends()) || system.transitions.iter().any(|t| t.drawn) || !system.transitions.iter().any(|t| t.sites.iter().any(|s| s.kind == Kind::Overflow)) {
+        if !system.world.weak.is_empty()
+            || system.start_drawn
+            || system.start_sites.iter().any(|s| s.kind.ends())
+            || system.transitions.iter().any(|t| t.drawn)
+            || !system
+                .transitions
+                .iter()
+                .any(|t| t.sites.iter().any(|s| s.kind == Kind::Overflow))
+        {
             return Ok(None);
         }
         let mut movers: BTreeMap<usize, usize> = BTreeMap::new();
         for t in &system.transitions {
-            movers.entry(system.state.slots[t.slot].set).or_insert(t.slot);
+            movers
+                .entry(system.state.slots[t.slot].set)
+                .or_insert(t.slot);
         }
         for slot in movers.into_values() {
             if let Some(gap) = self.pump(slot)? {
@@ -57,9 +67,17 @@ impl Search<'_, '_> {
 
     fn pump(&mut self, slot: usize) -> Result<Option<Gap>, Halt> {
         let system = self.system;
-        let (Some(vars), Some(first)) = (self.scalars(&system.state), self.scalars(&system.init)) else { return Ok(None) };
+        let (Some(vars), Some(first)) = (self.scalars(&system.state), self.scalars(&system.init))
+        else {
+            return Ok(None);
+        };
         let mut nexts: BTreeMap<usize, Vec<T>> = BTreeMap::new();
-        for (k, t) in system.transitions.iter().enumerate().filter(|(_, t)| t.slot == slot) {
+        for (k, t) in system
+            .transitions
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.slot == slot)
+        {
             match self.scalars(&t.next) {
                 Some(next) if next.len() == vars.len() => drop(nexts.insert(k, next)),
                 _ => return Ok(None),
@@ -75,7 +93,10 @@ impl Search<'_, '_> {
         for s in &system.state.slots {
             let shape = &system.world.procs[s.set];
             if shape.symbolic {
-                let (lo, hi) = (self.terms.value(shape.lo, &mut fixed, &mut zero).word(), self.terms.value(shape.hi, &mut fixed, &mut zero).word());
+                let (lo, hi) = (
+                    self.terms.value(shape.lo, &mut fixed, &mut zero).word(),
+                    self.terms.value(shape.hi, &mut fixed, &mut zero).word(),
+                );
                 let k = counts.entry(s.set).or_default();
                 fixed.insert(s.index, Value::Word(lo.wrapping_add(*k)));
                 fixed.insert(s.exists, Value::Word(u64::from(lo.wrapping_add(*k) < hi)));
@@ -83,7 +104,10 @@ impl Search<'_, '_> {
             }
         }
         let mut memo = fixed.clone();
-        let mut now: Vec<u64> = first.iter().map(|t| self.terms.value(*t, &mut memo, &mut zero).word()).collect();
+        let mut now: Vec<u64> = first
+            .iter()
+            .map(|t| self.terms.value(*t, &mut memo, &mut zero).word())
+            .collect();
         let mut run: Vec<Taken> = Vec::new();
         while run.len() < STEPS {
             let mut env = fixed.clone();
@@ -94,27 +118,57 @@ impl Search<'_, '_> {
                     let t = &system.transitions[*k];
                     let mut here = env.clone();
                     let mut pick = |_: Sort| Value::Word(draw);
-                    let runs = t.when.iter().all(|w| self.terms.value(*w, &mut here, &mut pick).word() == 1)
-                        && !t.sites.iter().any(|s| s.kind.ends() && self.terms.value(s.when, &mut here, &mut pick).word() == 1);
+                    let runs = t
+                        .when
+                        .iter()
+                        .all(|w| self.terms.value(*w, &mut here, &mut pick).word() == 1)
+                        && !t.sites.iter().any(|s| {
+                            s.kind.ends()
+                                && self.terms.value(s.when, &mut here, &mut pick).word() == 1
+                        });
                     if runs {
-                        let after: Vec<u64> = next.iter().map(|t| self.terms.value(*t, &mut here, &mut pick).word()).collect();
-                        let drew = here.iter().filter(|(t, _)| self.terms.is_constant(**t) && !env.contains_key(t));
+                        let after: Vec<u64> = next
+                            .iter()
+                            .map(|t| self.terms.value(*t, &mut here, &mut pick).word())
+                            .collect();
+                        let drew = here
+                            .iter()
+                            .filter(|(t, _)| self.terms.is_constant(**t) && !env.contains_key(t));
                         let mut drew: Vec<(T, u64)> = drew.map(|(t, v)| (*t, v.word())).collect();
                         drew.sort_unstable();
-                        found = Some((Taken { step: *k, from: now.clone(), drew }, after));
+                        found = Some((
+                            Taken {
+                                step: *k,
+                                from: now.clone(),
+                                drew,
+                            },
+                            after,
+                        ));
                         break 'draws;
                     }
                 }
             }
-            let Some((taken, after)) = found else { return Ok(None) };
+            let Some((taken, after)) = found else {
+                return Ok(None);
+            };
             run.push(taken);
             now = after;
             for start in (0..run.len()).rev() {
                 let length = run.len() - start;
                 let same = start >= length
-                    && (0..length).all(|k| run[start + k].step == run[start - length + k].step && run[start + k].drew == run[start - length + k].drew);
+                    && (0..length).all(|k| {
+                        run[start + k].step == run[start - length + k].step
+                            && run[start + k].drew == run[start - length + k].drew
+                    });
                 if same && self.steady(&run[start - length..], length, &now, &vars) {
-                    return self.confirm(start, &run[start..], &run[start - length..start], &vars, &nexts, &fixed);
+                    return self.confirm(
+                        start,
+                        &run[start..],
+                        &run[start - length..start],
+                        &vars,
+                        &nexts,
+                        &fixed,
+                    );
                 }
             }
         }
@@ -124,8 +178,10 @@ impl Search<'_, '_> {
     /// Whether the last two rounds changed every scalar by the same amount.
     fn steady(&self, rounds: &[Taken], length: usize, now: &[u64], vars: &[T]) -> bool {
         let at = |k: usize| rounds.get(k).map_or(now, |t| t.from.as_slice());
-        let gap = |v: usize, a: usize, b: usize| at(b)[v].wrapping_sub(at(a)[v]) & self.mask(vars[v]);
-        (0..vars.len()).all(|v| gap(v, 0, length) == gap(v, length, 2 * length)) && (0..vars.len()).any(|v| gap(v, 0, length) != 0)
+        let gap =
+            |v: usize, a: usize, b: usize| at(b)[v].wrapping_sub(at(a)[v]) & self.mask(vars[v]);
+        (0..vars.len()).all(|v| gap(v, 0, length) == gap(v, length, 2 * length))
+            && (0..vars.len()).any(|v| gap(v, 0, length) != 0)
     }
 
     fn mask(&self, t: T) -> u64 {
@@ -138,12 +194,28 @@ impl Search<'_, '_> {
 
     /// The number of whole rounds before the first overflow and its line. The first round, the last
     /// whole one and the one that overflows are worked out with exact values, step by step.
-    fn ends(&self, round: &[Taken], grows: &[Vec<u64>], vars: &[T], nexts: &BTreeMap<usize, Vec<T>>, fixed: &Env) -> Option<(u64, u32)> {
-        let at = |n: usize, v: usize, k: u64| round[n].from[v].wrapping_add(grows[n][v].wrapping_mul(k)) & self.mask(vars[v]);
+    fn ends(
+        &self,
+        round: &[Taken],
+        grows: &[Vec<u64>],
+        vars: &[T],
+        nexts: &BTreeMap<usize, Vec<T>>,
+        fixed: &Env,
+    ) -> Option<(u64, u32)> {
+        let at = |n: usize, v: usize, k: u64| {
+            round[n].from[v].wrapping_add(grows[n][v].wrapping_mul(k)) & self.mask(vars[v])
+        };
         let mut rounds = BTreeSet::from([0]);
-        for (n, v) in (0..round.len()).flat_map(|n| (0..vars.len()).map(move |v| (n, v))).filter(|(n, v)| grows[*n][*v] != 0) {
+        for (n, v) in (0..round.len())
+            .flat_map(|n| (0..vars.len()).map(move |v| (n, v)))
+            .filter(|(n, v)| grows[*n][*v] != 0)
+        {
             let (from, by, most) = (round[n].from[v], grows[n][v], self.mask(vars[v]));
-            for last in [(most - from) / by, (most / 2).saturating_sub(from) / by, from / (most - by + 1)] {
+            for last in [
+                (most - from) / by,
+                (most / 2).saturating_sub(from) / by,
+                from / (most - by + 1),
+            ] {
                 rounds.extend([last.saturating_sub(1), last, last.saturating_add(1)]);
             }
         }
@@ -158,11 +230,28 @@ impl Search<'_, '_> {
                     Value::Word(0)
                 };
                 let step = &self.system.transitions[taken.step];
-                let runs = step.when.iter().all(|t| self.terms.value(*t, &mut env, &mut pick).word() == 1);
-                let hit = step.sites.iter().find(|s| s.kind.ends() && self.terms.value(s.when, &mut env, &mut pick).word() == 1);
+                let runs = step
+                    .when
+                    .iter()
+                    .all(|t| self.terms.value(*t, &mut env, &mut pick).word() == 1);
+                let hit = step.sites.iter().find(|s| {
+                    s.kind.ends() && self.terms.value(s.when, &mut env, &mut pick).word() == 1
+                });
                 let hit = hit.map(|s| (s.kind, s.line));
-                let next = |v: usize| if n + 1 == round.len() { at(0, v, k.wrapping_add(1)) } else { at(n + 1, v, k) };
-                let leads = hit.is_some() || (0..vars.len()).all(|v| self.terms.value(nexts[&taken.step][v], &mut env, &mut pick).word() == next(v));
+                let next = |v: usize| {
+                    if n + 1 == round.len() {
+                        at(0, v, k.wrapping_add(1))
+                    } else {
+                        at(n + 1, v, k)
+                    }
+                };
+                let leads = hit.is_some()
+                    || (0..vars.len()).all(|v| {
+                        self.terms
+                            .value(nexts[&taken.step][v], &mut env, &mut pick)
+                            .word()
+                            == next(v)
+                    });
                 if !runs || !leads || unknown {
                     return None;
                 }
@@ -186,9 +275,13 @@ impl Search<'_, '_> {
         fixed: &Env,
     ) -> Result<Option<Gap>, Halt> {
         let system = self.system;
-        let k = self.terms.fresh("the round", Sort::Scalar(super::Scalar::Bv(64)));
+        let k = self
+            .terms
+            .fresh("the round", Sort::Scalar(super::Scalar::Bv(64)));
         let grows = |(at, was): (&Taken, &Taken)| {
-            (0..vars.len()).map(|v| at.from[v].wrapping_sub(was.from[v]) & self.mask(vars[v])).collect()
+            (0..vars.len())
+                .map(|v| at.from[v].wrapping_sub(was.from[v]) & self.mask(vars[v]))
+                .collect()
         };
         let grows: Vec<Vec<u64>> = round.iter().zip(before).map(grows).collect();
         let mut constants: Vec<(T, u64)> = fixed.iter().map(|(t, v)| (*t, v.word())).collect();
@@ -244,10 +337,16 @@ impl Search<'_, '_> {
         if hit.is_none() {
             return Ok(None);
         }
-        let Some((times, line)) = self.ends(round, &grows, vars, nexts, fixed) else { return Ok(None) };
+        let Some((times, line)) = self.ends(round, &grows, vars, nexts, fixed) else {
+            return Ok(None);
+        };
         let slot = system.transitions[round[0].step].slot;
         let set = system.state.slots[slot].set;
-        let mut lines: Vec<u32> = round.iter().map(|t| system.locations[set][system.transitions[t.step].from].line).filter(|l| *l > 0).collect();
+        let mut lines: Vec<u32> = round
+            .iter()
+            .map(|t| system.locations[set][system.transitions[t.step].from].line)
+            .filter(|l| *l > 0)
+            .collect();
         lines.dedup();
         let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
         Ok(Some(Gap {

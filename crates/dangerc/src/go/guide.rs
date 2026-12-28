@@ -44,14 +44,27 @@ impl GoGuide {
         println!("{}  ·  {name}", self.title());
         let go_noun = if self.go_files == 1 { "file" } else { "files" };
         if self.models.is_empty() {
-            println!("{} Go source {go_noun}, no .dg models yet.\n", self.go_files);
-            hint("danger check", "Model-check Go goroutines, channels & mutexes");
+            println!(
+                "{} Go source {go_noun}, no .dg models yet.\n",
+                self.go_files
+            );
+            hint(
+                "danger check",
+                "Model-check Go goroutines, channels & mutexes",
+            );
             hint("danger test", "Run `go test ./...`");
             hint("danger build", "Compile with `go build`");
             hint("danger run", "Run with `go run .`");
-            hint("danger init --model --go", "Add a verified .dg model to this module");
+            hint(
+                "danger init --model --go",
+                "Add a verified .dg model to this module",
+            );
         } else {
-            let m_noun = if self.models.len() == 1 { "model" } else { "models" };
+            let m_noun = if self.models.len() == 1 {
+                "model"
+            } else {
+                "models"
+            };
             println!(
                 "{} Go source {go_noun}, {} concurrency {m_noun}\n",
                 self.go_files,
@@ -93,7 +106,10 @@ impl GoGuide {
             hint("danger check", "Check .dg models and Go concurrency");
             hint("danger check --go", "Model-check Go source files only");
             hint("danger test", "Check .dg expectations and run `go test`");
-            hint("danger test --go", "Run `go test` with generated .dg overlay");
+            hint(
+                "danger test --go",
+                "Run `go test` with generated .dg overlay",
+            );
             hint("danger build", "Compile Go + .dg via clean `-overlay`");
             hint("danger run", "Run Go + .dg via clean `-overlay`");
             if let Some((_label, variant)) = fault {

@@ -51,7 +51,11 @@ pub(super) fn setting(manifest: &Json) -> Result<Option<Setting>, String> {
 
 /// Whether the workspace's profile already asks Cargo itself to abort on a panic.
 fn profile_aborts(manifest: &str, release: bool) -> bool {
-    let table = if release { "[profile.release]" } else { "[profile.dev]" };
+    let table = if release {
+        "[profile.release]"
+    } else {
+        "[profile.dev]"
+    };
     let mut inside = false;
     for line in manifest.lines() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -69,14 +73,19 @@ fn profile_aborts(manifest: &str, release: bool) -> bool {
 }
 
 pub(crate) fn has_attribute(text: &str) -> bool {
-    let Ok(tokens) = Tokens::lex(text) else { return false };
+    let Ok(tokens) = Tokens::lex(text) else {
+        return false;
+    };
     let mut at = 0;
     while at < tokens.len() {
         if tokens.kind(at) == Some(Kind::InnerDoc) {
             at += 1;
             continue;
         }
-        if !(tokens.is_punct(at, b'#') && tokens.is_punct(at + 1, b'!') && tokens.kind(at + 2) == Some(Kind::Open(b'['))) {
+        if !(tokens.is_punct(at, b'#')
+            && tokens.is_punct(at + 1, b'!')
+            && tokens.kind(at + 2) == Some(Kind::Open(b'[')))
+        {
             return false;
         }
         let end = tokens.partner[at + 2];
@@ -101,7 +110,9 @@ fn test_item_end(tokens: &Tokens, index: usize) -> Option<usize> {
     }
     let close = tokens.partner[index + 1];
     let is_test = (tokens.is_ident(index + 2, "test") && close == index + 3)
-        || (tokens.is_ident(index + 2, "cfg") && tokens.is_ident(index + 4, "test") && close == index + 6);
+        || (tokens.is_ident(index + 2, "cfg")
+            && tokens.is_ident(index + 4, "test")
+            && close == index + 6);
     if !is_test {
         return None;
     }
@@ -120,8 +131,15 @@ fn test_item_end(tokens: &Tokens, index: usize) -> Option<usize> {
 /// Calls that only mean something when a panic unwinds: `catch_unwind(..)`, and a thread's
 /// `join()` whose result is not passed on at once by `unwrap` or `expect`.
 fn uses(text: &str) -> Vec<Use> {
-    let Ok(tokens) = Tokens::lex(text) else { return Vec::new() };
-    let threads = (0..tokens.len()).any(|i| matches!(tokens.spelling(i), "thread" | "JoinHandle" | "ScopedJoinHandle"));
+    let Ok(tokens) = Tokens::lex(text) else {
+        return Vec::new();
+    };
+    let threads = (0..tokens.len()).any(|i| {
+        matches!(
+            tokens.spelling(i),
+            "thread" | "JoinHandle" | "ScopedJoinHandle"
+        )
+    });
     let mut found = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
@@ -139,7 +157,8 @@ fn uses(text: &str) -> Vec<Use> {
             && at > 0
             && tokens.is_punct(at - 1, b'.')
             && tokens.partner[at + 1] == at + 2
-            && !(tokens.is_punct(at + 3, b'.') && matches!(tokens.spelling(at + 4), "unwrap" | "expect"))
+            && !(tokens.is_punct(at + 3, b'.')
+                && matches!(tokens.spelling(at + 4), "unwrap" | "expect"))
         {
             Some("the result of a thread's join")
         } else {
@@ -155,16 +174,23 @@ fn uses(text: &str) -> Vec<Use> {
 }
 
 fn sources(folder: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
         if matches!(stem, "test" | "tests" | "benches" | "examples" | "target") {
             continue;
         }
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => sources(&path, files),
-            Ok(kind) if kind.is_file() && path.extension().is_some_and(|e| e == "rs") => files.push(path),
+            Ok(kind) if kind.is_file() && path.extension().is_some_and(|e| e == "rs") => {
+                files.push(path)
+            }
             _ => {}
         }
     }
@@ -174,7 +200,10 @@ fn sources(folder: &Path, files: &mut Vec<PathBuf>) {
 /// workspace's own crates: a dependency that mentions `catch_unwind` says nothing about this program.
 fn warning(graph: &Graph, units: &[Unit]) -> Option<String> {
     let mut files = Vec::new();
-    for unit in units.iter().filter(|unit| !is_immutable_package(&unit.package)) {
+    for unit in units
+        .iter()
+        .filter(|unit| !is_immutable_package(&unit.package))
+    {
         if let Some(folder) = unit.target.root.parent() {
             sources(folder, &mut files);
         }
@@ -184,9 +213,15 @@ fn warning(graph: &Graph, units: &[Unit]) -> Option<String> {
     let base = graph.manifest.parent().unwrap_or(Path::new(""));
     let mut places = Vec::new();
     for file in &files {
-        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
         let shown = file.strip_prefix(base).unwrap_or(file);
-        places.extend(uses(&text).into_iter().map(|found| format!("  {}:{}: {}", shown.display(), found.line, found.what)));
+        places.extend(
+            uses(&text)
+                .into_iter()
+                .map(|found| format!("  {}:{}: {}", shown.display(), found.line, found.what)),
+        );
     }
     if places.is_empty() {
         return None;
@@ -208,16 +243,28 @@ pub(super) fn resolve(graph: &Graph, units: &[Unit], request: &Request) -> Resul
     let marked = units
         .iter()
         .filter(|unit| !is_immutable_package(&unit.package))
-        .find(|unit| std::fs::read_to_string(&unit.target.root).is_ok_and(|text| has_attribute(&text)));
+        .find(|unit| {
+            std::fs::read_to_string(&unit.target.root).is_ok_and(|text| has_attribute(&text))
+        });
     let (panics, source) = match (graph.panic, marked) {
         (Some(Setting::Abort), Some(unit)) => {
-            return Err(format!("{} says {ATTRIBUTE}, and package.metadata.danger.panic says \"abort\". Keep one.", unit.target.root.display()));
+            return Err(format!(
+                "{} says {ATTRIBUTE}, and package.metadata.danger.panic says \"abort\". Keep one.",
+                unit.target.root.display()
+            ));
         }
-        (Some(Setting::Unwind), _) => (Panics::UnwindAll, "package.metadata.danger.panic = \"unwind\"".to_string()),
-        (None, Some(unit)) => (Panics::UnwindMarked, format!("{ATTRIBUTE} in {}", unit.target.root.display())),
+        (Some(Setting::Unwind), _) => (
+            Panics::UnwindAll,
+            "package.metadata.danger.panic = \"unwind\"".to_string(),
+        ),
+        (None, Some(unit)) => (
+            Panics::UnwindMarked,
+            format!("{ATTRIBUTE} in {}", unit.target.root.display()),
+        ),
         (Some(Setting::Abort), None) => return Ok(Panics::Abort),
         (None, None) => {
-            let manifest = std::fs::read_to_string(graph.workspace_root.join("Cargo.toml")).unwrap_or_default();
+            let manifest = std::fs::read_to_string(graph.workspace_root.join("Cargo.toml"))
+                .unwrap_or_default();
             if !request.lib && !profile_aborts(&manifest, request.release) {
                 if let Some(warning) = warning(graph, units) {
                     eprintln!("{warning}");
@@ -233,7 +280,12 @@ pub(super) fn resolve(graph: &Graph, units: &[Unit], request: &Request) -> Resul
     Ok(panics)
 }
 
-pub(crate) fn refuse(backend: Backend, verdict: bool, library: bool, source: &str) -> Result<(), String> {
+pub(crate) fn refuse(
+    backend: Backend,
+    verdict: bool,
+    library: bool,
+    source: &str,
+) -> Result<(), String> {
     if backend != Backend::Llvm {
         return Err(format!(
             "this program asks for unwinding ({source}), and the {} back end always aborts on a panic. Use --backend llvm.",
@@ -260,25 +312,44 @@ mod tests {
     #[test]
     fn reads_the_manifest_setting() {
         let read = |text: &str| setting(&Json::parse(text).unwrap());
-        assert_eq!(read(r#"{"metadata":{"danger":{"panic":"unwind"}}}"#), Ok(Some(Setting::Unwind)));
-        assert_eq!(read(r#"{"metadata":{"danger":{"panic":"abort"}}}"#), Ok(Some(Setting::Abort)));
+        assert_eq!(
+            read(r#"{"metadata":{"danger":{"panic":"unwind"}}}"#),
+            Ok(Some(Setting::Unwind))
+        );
+        assert_eq!(
+            read(r#"{"metadata":{"danger":{"panic":"abort"}}}"#),
+            Ok(Some(Setting::Abort))
+        );
         assert_eq!(read(r#"{"metadata":null}"#), Ok(None));
         assert!(read(r#"{"metadata":{"danger":{"panic":true}}}"#).is_err());
     }
 
     #[test]
     fn finds_the_attribute_only_where_it_applies() {
-        assert!(has_attribute("//! A server.\n#![allow(dead_code)]\n#![panic(unwind)]\nfn main() {}"));
-        assert!(!has_attribute("fn main() { println!(\"#![panic(unwind)]\"); }"));
+        assert!(has_attribute(
+            "//! A server.\n#![allow(dead_code)]\n#![panic(unwind)]\nfn main() {}"
+        ));
+        assert!(!has_attribute(
+            "fn main() { println!(\"#![panic(unwind)]\"); }"
+        ));
         assert!(!has_attribute("// #![panic(unwind)]\nfn main() {}"));
         assert!(!has_attribute("#![panic(abort)]\nfn main() {}"));
     }
 
     #[test]
     fn warns_about_code_that_survives_a_panic() {
-        assert_eq!(found("fn f() {\n    let r = std::panic::catch_unwind(|| 1);\n}"), [(2, "catch_unwind")]);
-        assert_eq!(found("use std::thread;\nfn f(h: thread::JoinHandle<()>) { if h.join().is_err() {} }"), [(2, "the result of a thread's join")]);
-        assert_eq!(found("use std::thread;\nfn f(h: thread::JoinHandle<()>) { let _ = h.join(); }").len(), 1);
+        assert_eq!(
+            found("fn f() {\n    let r = std::panic::catch_unwind(|| 1);\n}"),
+            [(2, "catch_unwind")]
+        );
+        assert_eq!(
+            found("use std::thread;\nfn f(h: thread::JoinHandle<()>) { if h.join().is_err() {} }"),
+            [(2, "the result of a thread's join")]
+        );
+        assert_eq!(
+            found("use std::thread;\nfn f(h: thread::JoinHandle<()>) { let _ = h.join(); }").len(),
+            1
+        );
     }
 
     #[test]
@@ -300,7 +371,8 @@ mod tests {
 
     #[test]
     fn a_profile_that_aborts_needs_no_warning() {
-        let manifest = "[profile.release]\npanic = \"abort\" # small\n[profile.dev]\npanic = 'unwind'\n";
+        let manifest =
+            "[profile.release]\npanic = \"abort\" # small\n[profile.dev]\npanic = 'unwind'\n";
         assert!(profile_aborts(manifest, true));
         assert!(!profile_aborts(manifest, false));
         assert!(!profile_aborts("[dependencies]\npanic = \"abort\"\n", true));

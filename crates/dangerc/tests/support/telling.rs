@@ -64,13 +64,23 @@ enum Cond {
     /// The first of an array.
     Listed(Box<Cond>),
     /// Every, or some, member of the set that `keep` keeps, less `by`.
-    Each { all: bool, keep: Option<Box<Cond>>, by: u64, body: Box<Cond> },
+    Each {
+        all: bool,
+        keep: Option<Box<Cond>>,
+        by: u64,
+        body: Box<Cond>,
+    },
     /// How many members of the set `keep` keeps.
     Count(Option<Box<Cond>>, &'static str, u64),
     Empty,
     Contains(Term),
     /// Every, or some, message `A`, with its number and perhaps its sender bound.
-    Told { all: bool, seen: Seen, from: bool, body: Box<Cond> },
+    Told {
+        all: bool,
+        seen: Seen,
+        from: bool,
+        body: Box<Cond>,
+    },
     Was(Seen, Which),
     Waits(Which, &'static str, u64),
 }
@@ -255,7 +265,10 @@ struct Around {
 
 impl Cond {
     fn body(rng: &mut Rng, around: Around, left: usize) -> Cond {
-        let around = Around { deep: around.deep + 1, ..around };
+        let around = Around {
+            deep: around.deep + 1,
+            ..around
+        };
         let on = match rng.below(9) {
             0 => Term::Less(0, rng.pick(&[1, 2])),
             1 => Term::Over(0, rng.pick(&[1, 3])),
@@ -271,7 +284,11 @@ impl Cond {
         if rng.chance(70) {
             return body;
         }
-        let other = if left > 0 && rng.chance(50) { Cond::random(rng, around, left - 1) } else { Cond::Compare(Term::Bound(0), "==", Term::Number(rng.pick(&[0, 1]))) };
+        let other = if left > 0 && rng.chance(50) {
+            Cond::random(rng, around, left - 1)
+        } else {
+            Cond::Compare(Term::Bound(0), "==", Term::Number(rng.pick(&[0, 1])))
+        };
         match rng.below(3) {
             0 => Cond::Both(Box::new(other), Box::new(body)),
             1 => Cond::Either(Box::new(other), Box::new(body)),
@@ -289,11 +306,18 @@ impl Cond {
         let inner = |rng: &mut Rng| Box::new(Cond::random(rng, around, left - 1));
         let which = |rng: &mut Rng| Which {
             variant: usize::from(rng.chance(25)),
-            number: rng.chance(75).then(|| if around.deep > 0 && rng.chance(50) { Term::Bound(0) } else { Term::Number(rng.pick(&[0, 1, 2, 3])) }),
+            number: rng.chance(75).then(|| {
+                if around.deep > 0 && rng.chance(50) {
+                    Term::Bound(0)
+                } else {
+                    Term::Number(rng.pick(&[0, 1, 2, 3]))
+                }
+            }),
             from: None,
         };
         let sender = |rng: &mut Rng, seen: Seen, which: Which| {
-            let from = ((around.ordered || seen == Seen::Sent) && rng.chance(30)).then(|| rng.below(2) as u64);
+            let from = ((around.ordered || seen == Seen::Sent) && rng.chance(30))
+                .then(|| rng.below(2) as u64);
             Which { from, ..which }
         };
         let base = match around.place {
@@ -302,24 +326,50 @@ impl Cond {
             Place::Claim => 20,
         };
         let pick = rng.below(base + if left == 0 { 0 } else { 11 });
-        match if pick >= base { 100 + pick - base } else { pick } {
+        match if pick >= base {
+            100 + pick - base
+        } else {
+            pick
+        } {
             0 | 1 if around.place == Place::Claim => Cond::Flag,
-            0..=2 => Cond::Compare(word(rng), rng.pick(&["==", "!=", "<", "<=", ">"]), Term::Number(small(rng))),
+            0..=2 => Cond::Compare(
+                word(rng),
+                rng.pick(&["==", "!=", "<", "<=", ">"]),
+                Term::Number(small(rng)),
+            ),
             3..=8 => {
                 let keep = rng.chance(35).then(|| Box::new(Cond::body(rng, around, 0)));
                 let by = if rng.chance(20) { rng.pick(&[1, 2]) } else { 0 };
-                Cond::Each { all: rng.chance(50), keep, by, body: Box::new(Cond::body(rng, around, left)) }
+                Cond::Each {
+                    all: rng.chance(50),
+                    keep,
+                    by,
+                    body: Box::new(Cond::body(rng, around, left)),
+                }
             }
             9..=11 => {
                 let keep = rng.chance(60).then(|| Box::new(Cond::body(rng, around, 0)));
-                Cond::Count(keep, rng.pick(&["==", "!=", "<=", ">"]), rng.pick(&[0, 0, 1]))
+                Cond::Count(
+                    keep,
+                    rng.pick(&["==", "!=", "<=", ">"]),
+                    rng.pick(&[0, 0, 1]),
+                )
             }
             12 => Cond::Empty,
-            13 => Cond::Contains(if around.place == Place::Ghost && rng.chance(50) { Term::V } else { Term::Number(small(rng)) }),
+            13 => Cond::Contains(if around.place == Place::Ghost && rng.chance(50) {
+                Term::V
+            } else {
+                Term::Number(small(rng))
+            }),
             14..=16 => {
                 let seen = rng.pick(&[Seen::Sent, Seen::Sent, Seen::Received, Seen::Waiting]);
                 let from = (around.ordered || seen == Seen::Sent) && rng.chance(35);
-                Cond::Told { all: rng.chance(50), seen, from, body: Box::new(Cond::body(rng, around, left)) }
+                Cond::Told {
+                    all: rng.chance(50),
+                    seen,
+                    from,
+                    body: Box::new(Cond::body(rng, around, left)),
+                }
             }
             17 | 18 => {
                 let seen = rng.pick(&[Seen::Sent, Seen::Received]);
@@ -328,7 +378,11 @@ impl Cond {
             }
             19 => {
                 let which = which(rng);
-                Cond::Waits(sender(rng, Seen::Waiting, which), rng.pick(&["==", "<=", ">"]), rng.pick(&[0, 1, 2]))
+                Cond::Waits(
+                    sender(rng, Seen::Waiting, which),
+                    rng.pick(&["==", "<=", ">"]),
+                    rng.pick(&[0, 1, 2]),
+                )
             }
             100 | 101 => Cond::Not(inner(rng)),
             102 => Cond::Both(inner(rng), inner(rng)),
@@ -344,7 +398,10 @@ impl Cond {
 
     fn text(&self, deep: usize) -> String {
         let chain = |keep: &Option<Box<Cond>>| match keep {
-            Some(keep) => format!("seen.iter().copied().filter(|j{deep}| {{ let j{deep} = *j{deep}; {} }})", keep.text(deep + 1)),
+            Some(keep) => format!(
+                "seen.iter().copied().filter(|j{deep}| {{ let j{deep} = *j{deep}; {} }})",
+                keep.text(deep + 1)
+            ),
             None => "seen.iter().copied()".into(),
         };
         match self {
@@ -354,25 +411,59 @@ impl Cond {
             Cond::Both(a, b) => format!("(({}) && ({}))", a.text(deep), b.text(deep)),
             Cond::Either(a, b) => format!("(({}) || ({}))", a.text(deep), b.text(deep)),
             Cond::Same(a, b) => format!("(({}) == ({}))", a.text(deep), b.text(deep)),
-            Cond::If(c, a, b) => format!("(if {} {{ {} }} else {{ {} }})", c.text(deep), a.text(deep), b.text(deep)),
+            Cond::If(c, a, b) => format!(
+                "(if {} {{ {} }} else {{ {} }})",
+                c.text(deep),
+                a.text(deep),
+                b.text(deep)
+            ),
             Cond::Named(c) => format!("{{ let ok: bool = {}; !ok }}", c.text(deep)),
-            Cond::Written(c) => format!("{{ let mut ok: bool = true; ok = {}; !ok }}", c.text(deep)),
+            Cond::Written(c) => {
+                format!("{{ let mut ok: bool = true; ok = {}; !ok }}", c.text(deep))
+            }
             Cond::Cast(c) => format!("((({}) as u8) == 0)", c.text(deep)),
             Cond::Listed(c) => format!("[{}, true][0]", c.text(deep)),
-            Cond::Each { all, keep, by, body } => {
-                let minus = if *by == 0 { String::new() } else { format!(".map(|j{deep}| j{deep} - {by})") };
-                format!("{}{minus}.{}(|j{deep}| {})", chain(keep), if *all { "all" } else { "any" }, body.text(deep + 1))
+            Cond::Each {
+                all,
+                keep,
+                by,
+                body,
+            } => {
+                let minus = if *by == 0 {
+                    String::new()
+                } else {
+                    format!(".map(|j{deep}| j{deep} - {by})")
+                };
+                format!(
+                    "{}{minus}.{}(|j{deep}| {})",
+                    chain(keep),
+                    if *all { "all" } else { "any" },
+                    body.text(deep + 1)
+                )
             }
             Cond::Count(None, op, n) => format!("(seen.len() {op} {n})"),
             Cond::Count(keep, op, n) => format!("({}.count() {op} {n})", chain(keep)),
             Cond::Empty => "seen.is_empty()".into(),
             Cond::Contains(t) => format!("seen.contains(&({}))", t.text(deep)),
-            Cond::Told { all, seen, from, body } => format!(
+            Cond::Told {
+                all,
+                seen,
+                from,
+                body,
+            } => format!(
                 "({} M::A {{ v: j{deep} }}{} to s in {} {{ {} }})",
                 if *all { "forall" } else { "exists" },
-                if *from { format!(" from w[k{deep}]") } else { String::new() },
+                if *from {
+                    format!(" from w[k{deep}]")
+                } else {
+                    String::new()
+                },
                 seen.word(),
-                if *from { format!("k{deep} == 0 || ({})", body.text(deep + 1)) } else { body.text(deep + 1) },
+                if *from {
+                    format!("k{deep} == 0 || ({})", body.text(deep + 1))
+                } else {
+                    body.text(deep + 1)
+                },
             ),
             Cond::Was(seen, which) => format!("{}({})", seen.word(), which.text(deep)),
             Cond::Waits(which, op, n) => format!("(waiting({}) {op} {n})", which.text(deep)),
@@ -388,8 +479,19 @@ impl Cond {
             Cond::Both(a, b) => a.holds(env)? && b.holds(env)?,
             Cond::Either(a, b) => a.holds(env)? || b.holds(env)?,
             Cond::Same(a, b) => a.holds(env)? == b.holds(env)?,
-            Cond::If(c, a, b) => if c.holds(env)? { a.holds(env)? } else { b.holds(env)? },
-            Cond::Each { all, keep, by, body } => {
+            Cond::If(c, a, b) => {
+                if c.holds(env)? {
+                    a.holds(env)?
+                } else {
+                    b.holds(env)?
+                }
+            }
+            Cond::Each {
+                all,
+                keep,
+                by,
+                body,
+            } => {
                 for j in env.state.set.clone() {
                     if !keep.as_ref().map_or(Ok(true), |k| k.at(j, env))? {
                         continue;
@@ -409,8 +511,14 @@ impl Cond {
             }
             Cond::Empty => env.state.set.is_empty(),
             Cond::Contains(t) => env.state.set.contains(&t.value(env)?),
-            Cond::Told { all, seen, from, body } => {
-                for (sender, (_, v)) in env.state.seen(*seen).into_iter().filter(|(_, m)| m.0 == 0) {
+            Cond::Told {
+                all,
+                seen,
+                from,
+                body,
+            } => {
+                for (sender, (_, v)) in env.state.seen(*seen).into_iter().filter(|(_, m)| m.0 == 0)
+                {
                     if (*from && sender == 0 || body.at(v, env)?) != *all {
                         return Ok(!all);
                     }
@@ -451,7 +559,11 @@ impl Ghost {
         };
         let small = |rng: &mut Rng| rng.pick(&[0, 1, 2, 3]);
         match rng.below(10) {
-            0..=3 => Ghost::Insert(if rng.chance(50) { Term::V } else { Term::Number(small(rng)) }),
+            0..=3 => Ghost::Insert(if rng.chance(50) {
+                Term::V
+            } else {
+                Term::Number(small(rng))
+            }),
             4 | 5 => Ghost::Keep(cond(rng)),
             6 => Ghost::Pick(cond(rng), small(rng), small(rng)),
             7 | 8 => Ghost::When(cond(rng), small(rng)),
@@ -465,19 +577,33 @@ impl Ghost {
             Ghost::Keep(c) => format!("flag = {};", c.text(0)),
             Ghost::Pick(c, a, b) => format!("most = if {} {{ {a} }} else {{ {b} }};", c.text(0)),
             Ghost::When(c, n) => format!("if {} {{ most = {n}; }}", c.text(0)),
-            Ghost::Unless(c, n) => format!("let ok: bool = {}; if !ok {{ most = {n}; }}", c.text(0)),
+            Ghost::Unless(c, n) => {
+                format!("let ok: bool = {}; if !ok {{ most = {n}; }}", c.text(0))
+            }
         }
     }
 
     fn run(&self, state: &mut State, v: u64) -> Result<(), Ended> {
         let before = state.clone();
-        let mut env = Env { state: &before, v, bound: Vec::new() };
+        let mut env = Env {
+            state: &before,
+            v,
+            bound: Vec::new(),
+        };
         match self {
             Ghost::Insert(t) => drop(state.set.insert(t.value(&env)?)),
             Ghost::Keep(c) => state.flag = c.holds(&mut env)?,
             Ghost::Pick(c, a, b) => state.most = if c.holds(&mut env)? { *a } else { *b },
-            Ghost::When(c, n) => if c.holds(&mut env)? { state.most = *n },
-            Ghost::Unless(c, n) => if !c.holds(&mut env)? { state.most = *n },
+            Ghost::When(c, n) => {
+                if c.holds(&mut env)? {
+                    state.most = *n
+                }
+            }
+            Ghost::Unless(c, n) => {
+                if !c.holds(&mut env)? {
+                    state.most = *n
+                }
+            }
         }
         Ok(())
     }
@@ -487,20 +613,34 @@ fn ghosts(all: &[Ghost]) -> String {
     if all.is_empty() {
         return String::new();
     }
-    format!(" aux {{ {} }}", all.iter().map(Ghost::text).collect::<Vec<_>>().join(" "))
+    format!(
+        " aux {{ {} }}",
+        all.iter().map(Ghost::text).collect::<Vec<_>>().join(" ")
+    )
 }
 
 impl Telling {
     pub fn random(rng: &mut Rng) -> Telling {
         let ordered = rng.chance(60);
-        let around = |place| Around { place, ordered, deep: 0 };
-        let some = |rng: &mut Rng| (0..rng.below(3)).map(|_| Ghost::random(rng, around(Place::Ghost))).collect::<Vec<_>>();
+        let around = |place| Around {
+            place,
+            ordered,
+            deep: 0,
+        };
+        let some = |rng: &mut Rng| {
+            (0..rng.below(3))
+                .map(|_| Ghost::random(rng, around(Place::Ghost)))
+                .collect::<Vec<_>>()
+        };
         let steps = (0..1 + rng.below(2))
             .map(|_| {
                 let step = match rng.below(6) {
                     0 => Step::Load,
                     1 => Step::Add,
-                    _ => Step::Send(usize::from(rng.chance(25)), rng.chance(60).then(|| rng.pick(&[0, 1, 2]))),
+                    _ => Step::Send(
+                        usize::from(rng.chance(25)),
+                        rng.chance(60).then(|| rng.pick(&[0, 1, 2])),
+                    ),
                 };
                 (step, some(rng))
             })
@@ -511,22 +651,44 @@ impl Telling {
                 for variant in 0..2 {
                     if rng.chance(60) {
                         let left = rng.below(2);
-                        let guard = (variant == 0 && rng.chance(30)).then(|| Cond::random(rng, around(Place::Guard), left));
-                        arms.push(Arm { takes: Some((variant, guard)), ghost: some(rng) });
+                        let guard = (variant == 0 && rng.chance(30))
+                            .then(|| Cond::random(rng, around(Place::Guard), left));
+                        arms.push(Arm {
+                            takes: Some((variant, guard)),
+                            ghost: some(rng),
+                        });
                     }
                 }
-                arms.push(Arm { takes: None, ghost: Vec::new() });
+                arms.push(Arm {
+                    takes: None,
+                    ghost: Vec::new(),
+                });
                 arms
             })
             .collect();
-        let told = [Cond::Not(Box::new(Cond::Flag)), Cond::Compare(Term::Most, "==", Term::Number(0)), Cond::Compare(Term::Most, "<=", Term::Number(1))];
-        let mut claims: Vec<Cond> = if rng.chance(50) { told.into() } else { Vec::new() };
-        claims.extend((0..CANDIDATES)
-            .map(|_| {
-                let left = rng.pick(&[0, 1, 1, 2, 3]);
-                Cond::random(rng, around(Place::Claim), left)
-            }));
-        let mut out = Telling { ordered, lossy: rng.chance(30), duplicating: rng.chance(30), steps, rounds, claims, many: rng.chance(50) };
+        let told = [
+            Cond::Not(Box::new(Cond::Flag)),
+            Cond::Compare(Term::Most, "==", Term::Number(0)),
+            Cond::Compare(Term::Most, "<=", Term::Number(1)),
+        ];
+        let mut claims: Vec<Cond> = if rng.chance(50) {
+            told.into()
+        } else {
+            Vec::new()
+        };
+        claims.extend((0..CANDIDATES).map(|_| {
+            let left = rng.pick(&[0, 1, 1, 2, 3]);
+            Cond::random(rng, around(Place::Claim), left)
+        }));
+        let mut out = Telling {
+            ordered,
+            lossy: rng.chance(30),
+            duplicating: rng.chance(30),
+            steps,
+            rounds,
+            claims,
+            many: rng.chance(50),
+        };
         out.choose(rng);
         out
     }
@@ -535,11 +697,32 @@ impl Telling {
     /// those can show a proof to be wrong.
     fn choose(&mut self, rng: &mut Rng) {
         let start = self.start(2);
-        let begins: Vec<bool> = self.claims.iter().map(|c| c.holds(&mut Env { state: &start, v: 0, bound: Vec::new() }) == Ok(true)).collect();
+        let begins: Vec<bool> = self
+            .claims
+            .iter()
+            .map(|c| {
+                c.holds(&mut Env {
+                    state: &start,
+                    v: 0,
+                    bound: Vec::new(),
+                }) == Ok(true)
+            })
+            .collect();
         let (wanted, most) = (rng.chance(75), 1 + usize::from(rng.chance(30)));
-        let broken = self.broken(true, 2_000).unwrap_or_else(|| vec![Broken { early: wanted, late: false }; self.claims.len()]);
+        let broken = self.broken(true, 2_000).unwrap_or_else(|| {
+            vec![
+                Broken {
+                    early: wanted,
+                    late: false
+                };
+                self.claims.len()
+            ]
+        });
         let mut at = 0..;
-        self.claims.retain(|_| at.next().is_some_and(|k| begins[k] && broken[k].early == wanted));
+        self.claims.retain(|_| {
+            at.next()
+                .is_some_and(|k| begins[k] && broken[k].early == wanted)
+        });
         self.claims.truncate(most);
         if self.claims.is_empty() {
             self.claims.push(Cond::Flag);
@@ -562,8 +745,20 @@ impl Telling {
     }
 
     pub fn source(&self) -> String {
-        let kinds: Vec<&str> = [(!self.ordered, "unordered"), (self.lossy, "lossy"), (self.duplicating, "duplicating")].iter().filter(|(is, _)| *is).map(|(_, w)| *w).collect();
-        let kinds = if kinds.is_empty() { String::new() } else { format!("({})", kinds.join(", ")) };
+        let kinds: Vec<&str> = [
+            (!self.ordered, "unordered"),
+            (self.lossy, "lossy"),
+            (self.duplicating, "duplicating"),
+        ]
+        .iter()
+        .filter(|(is, _)| *is)
+        .map(|(_, w)| *w)
+        .collect();
+        let kinds = if kinds.is_empty() {
+            String::new()
+        } else {
+            format!("({})", kinds.join(", "))
+        };
         let size = if self.many { "N" } else { "2" };
         let mut out = format!(
             "use std::collections::BTreeSet;\nparam N: usize = 2;\n\
@@ -575,7 +770,10 @@ impl Telling {
             let step = match step {
                 Step::Load => "v = load x;".into(),
                 Step::Add => "fetch x += 1;".into(),
-                Step::Send(0, n) => format!("send to s: M::A {{ v: {} }};", n.map_or("v".into(), |n| n.to_string())),
+                Step::Send(0, n) => format!(
+                    "send to s: M::A {{ v: {} }};",
+                    n.map_or("v".into(), |n| n.to_string())
+                ),
                 Step::Send(..) => "send to s: M::B;".into(),
             };
             writeln!(out, "    {step}{}", ghosts(ghost)).unwrap();
@@ -590,8 +788,17 @@ impl Telling {
                     Some(_) => "M::B".into(),
                     None => "_".to_owned(),
                 };
-                let number = if pattern == "M::B" && !arm.ghost.is_empty() { " let v: u64 = 0;" } else { "" };
-                writeln!(out, "        {pattern} => {{{number}{} }},", ghosts(&arm.ghost)).unwrap();
+                let number = if pattern == "M::B" && !arm.ghost.is_empty() {
+                    " let v: u64 = 0;"
+                } else {
+                    ""
+                };
+                writeln!(
+                    out,
+                    "        {pattern} => {{{number}{} }},",
+                    ghosts(&arm.ghost)
+                )
+                .unwrap();
             }
             out.push_str("    }\n");
         }
@@ -613,7 +820,17 @@ impl Telling {
             let mut seen = HashSet::from([start.clone()]);
             let mut left = VecDeque::from([start]);
             while let Some(mut state) = left.pop_front() {
-                let said: Vec<Result<bool, Ended>> = self.claims.iter().map(|c| c.holds(&mut Env { state: &state, v: 0, bound: Vec::new() })).collect();
+                let said: Vec<Result<bool, Ended>> = self
+                    .claims
+                    .iter()
+                    .map(|c| {
+                        c.holds(&mut Env {
+                            state: &state,
+                            v: 0,
+                            bound: Vec::new(),
+                        })
+                    })
+                    .collect();
                 state.over |= said.contains(&Err(Ended::Overflow));
                 for (said, broken) in said.iter().zip(&mut broken) {
                     if *said != Ok(true) {
@@ -637,7 +854,9 @@ impl Telling {
     fn next(&self, state: &State) -> Vec<State> {
         let mut out = Vec::new();
         for (at, (pc, v)) in state.senders.iter().enumerate() {
-            let Some((step, ghost)) = self.steps.get(*pc) else { continue };
+            let Some((step, ghost)) = self.steps.get(*pc) else {
+                continue;
+            };
             let mut next = state.clone();
             next.senders[at].0 += 1;
             let mut every = Vec::new();
@@ -657,7 +876,11 @@ impl Telling {
                         let mut next = next.clone();
                         for _ in 0..copies {
                             let entry = (if self.ordered { at } else { usize::MAX }, message);
-                            let place = if self.ordered { next.waiting.partition_point(|(s, _)| *s <= at) } else { next.waiting.partition_point(|m| *m <= entry) };
+                            let place = if self.ordered {
+                                next.waiting.partition_point(|(s, _)| *s <= at)
+                            } else {
+                                next.waiting.partition_point(|m| *m <= entry)
+                            };
                             next.waiting.insert(place, entry);
                         }
                         if next.waiting.len() <= WAITING * state.senders.len() {
@@ -673,7 +896,9 @@ impl Telling {
                 }
             }
         }
-        let Some(arms) = self.rounds.get(state.round) else { return out };
+        let Some(arms) = self.rounds.get(state.round) else {
+            return out;
+        };
         for (k, (from, message)) in state.waiting.iter().enumerate() {
             if self.ordered && state.waiting[..k].iter().any(|(other, _)| other == from) {
                 continue;
@@ -687,11 +912,22 @@ impl Telling {
                     None => Ok(true),
                     Some((variant, _)) if *variant != message.0 => Ok(false),
                     Some((_, None)) => Ok(true),
-                    Some((_, Some(guard))) => guard.holds(&mut Env { state, v: message.1, bound: Vec::new() }),
+                    Some((_, Some(guard))) => guard.holds(&mut Env {
+                        state,
+                        v: message.1,
+                        bound: Vec::new(),
+                    }),
                 };
                 match takes {
                     Ok(false) => continue,
-                    Ok(true) if arm.ghost.iter().all(|g| g.run(&mut next, message.1).is_ok()) => out.push(next.clone()),
+                    Ok(true)
+                        if arm
+                            .ghost
+                            .iter()
+                            .all(|g| g.run(&mut next, message.1).is_ok()) =>
+                    {
+                        out.push(next.clone())
+                    }
                     _ => {}
                 }
                 break;

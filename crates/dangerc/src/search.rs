@@ -43,8 +43,13 @@ impl Slip {
     fn new(source: &Source) -> Result<Self, String> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = source.home.work.join("danger");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let path = dir.join(format!("answers-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let path = dir.join(format!(
+            "answers-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let slip = Slip(path);
         slip.clear();
         Ok(slip)
@@ -113,11 +118,19 @@ pub(crate) fn open(source: &Source, case: &Case) -> Report {
 
 /// Explores one case with the checker built for it.
 pub(crate) fn local(
-    binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>,
+    binary: &Path,
+    source: &Source,
+    inv: &Invocation,
+    case: &Case,
+    show: Show,
+    limit: Option<usize>,
 ) -> Result<ExploreOutput, String> {
     let slip = Slip::new(source)?;
     let mut cmd = Command::new(binary);
-    cmd.args(options(inv, limit)).env(ANSWERS, &slip.0).env_remove("DANGER_CHECK_PROGRESS").env_remove("DANGER_SPEC");
+    cmd.args(options(inv, limit))
+        .env(ANSWERS, &slip.0)
+        .env_remove("DANGER_CHECK_PROGRESS")
+        .env_remove("DANGER_SPEC");
     if case.mode == "fine" || (case.spec.is_some() && inv.fine) {
         cmd.arg("--fine");
     }
@@ -134,12 +147,26 @@ pub(crate) fn local(
     let failed = |e| format!("cannot run the checker built for {}: {e}", source.display);
     let mut output: ExploreOutput = match show {
         Show::Nothing => cmd.output().map_err(failed)?.into(),
-        Show::Progress => cmd.env("DANGER_CHECK_PROGRESS", "1").stderr(Stdio::inherit()).output().map_err(failed)?.into(),
+        Show::Progress => cmd
+            .env("DANGER_CHECK_PROGRESS", "1")
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(failed)?
+            .into(),
         Show::Everything => {
-            let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(failed)?;
+            let mut child = cmd
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(failed)?;
             let stdout = relay(child.stdout.take().expect("the output is piped"));
             let status = child.wait().map_err(failed)?;
-            ExploreOutput { exit_code: code_of(status), stdout, stderr: String::new(), report: None }
+            ExploreOutput {
+                exit_code: code_of(status),
+                stdout,
+                stderr: String::new(),
+                report: None,
+            }
         }
     };
     if inv.trace.is_some() {
@@ -150,7 +177,11 @@ pub(crate) fn local(
         report.searched(&answers);
         output.report = Some(Box::new(report));
     } else if let Some(why) = crate::cli::report::interrupted(output.exit_code) {
-        report.searched(&unanswered(&report, why, "give the params smaller values in the `model { .. }` block, and check again"));
+        report.searched(&unanswered(
+            &report,
+            why,
+            "give the params smaller values in the `model { .. }` block, and check again",
+        ));
         output.report = Some(Box::new(report));
     }
     Ok(output)
@@ -158,33 +189,68 @@ pub(crate) fn local(
 
 /// The claims that a run breaks with `values` for the params, or why nothing could be run. A `fact`
 /// is one more claim, [`SUGGESTED`]. The checker of the model's own values is used again.
-pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u64)], fact: Option<&Tokens>) -> Result<Vec<String>, String> {
+pub(crate) fn broken_at(
+    source: &Source,
+    inv: &Invocation,
+    values: &[(String, u64)],
+    fact: Option<&Tokens>,
+) -> Result<Vec<String>, String> {
     if let Some((name, v)) = values.iter().find(|(_, v)| *v > LARGE) {
         return Err(format!("{name} = {v} is too large to run. To claim nothing of such values, write `constraint {name} < 100;` in the `model {{ .. }}` block"));
     }
-    let failed = |why: String| format!("the program does not run there: {}", why.lines().next().unwrap_or_default());
+    let failed = |why: String| {
+        format!(
+            "the program does not run there: {}",
+            why.lines().next().unwrap_or_default()
+        )
+    };
     let explore = |there: &Source, model: Option<String>| -> Result<Vec<String>, String> {
         let _lock = crate::home::lock(&there.crate_dir).map_err(failed)?;
         there.generate(model.as_deref()).map_err(failed)?;
         let binary = there.build_checker(&inv.variants).map_err(failed)?;
-        let case = Case { mode: if inv.fine { "fine" } else { "coarse" }, variants: inv.variants.clone(), model, spec: None, expected: Verdict::Pass };
-        let output = local(&binary, there, inv, &case, Show::Nothing, Some(AGAIN)).map_err(failed)?;
-        Ok(output.report.map_or_else(Vec::new, |report| report.broken()))
+        let case = Case {
+            mode: if inv.fine { "fine" } else { "coarse" },
+            variants: inv.variants.clone(),
+            model,
+            spec: None,
+            expected: Verdict::Pass,
+        };
+        let output =
+            local(&binary, there, inv, &case, Show::Nothing, Some(AGAIN)).map_err(failed)?;
+        Ok(output
+            .report
+            .map_or_else(Vec::new, |report| report.broken()))
     };
     let mut own = source.program.clone();
-    own.apply_model(inv.model.as_deref()).map_err(|e| failed(e.message))?;
-    let same = |(name, v): &(String, u64)| own.params.iter().any(|p| p.name == *name && crate::lexer::render(&p.value) == v.to_string());
+    own.apply_model(inv.model.as_deref())
+        .map_err(|e| failed(e.message))?;
+    let same = |(name, v): &(String, u64)| {
+        own.params
+            .iter()
+            .any(|p| p.name == *name && crate::lexer::render(&p.value) == v.to_string())
+    };
     if fact.is_none() && values.iter().all(same) {
         return explore(source, inv.model.clone());
     }
     let model = "the prover's run".to_owned();
     let mut program = source.program.clone();
-    program.invariants.extend(fact.map(|fact| Invariant { name: SUGGESTED.into(), expr: fact.clone() }));
+    program.invariants.extend(fact.map(|fact| Invariant {
+        name: SUGGESTED.into(),
+        expr: fact.clone(),
+    }));
     let chosen = program.models.iter().find(|m| m.name == inv.model).cloned();
-    let mut chosen = chosen.unwrap_or(ModelConfig { name: None, values: Vec::new(), constraints: Vec::new(), line: 0 });
+    let mut chosen = chosen.unwrap_or(ModelConfig {
+        name: None,
+        values: Vec::new(),
+        constraints: Vec::new(),
+        line: 0,
+    });
     for (name, v) in values {
         chosen.values.retain(|(n, _)| n != name);
-        chosen.values.push((name.clone(), crate::sugar::toks(&v.to_string(), chosen.line)));
+        chosen.values.push((
+            name.clone(),
+            crate::sugar::toks(&v.to_string(), chosen.line),
+        ));
     }
     chosen.name = Some(model.clone());
     program.models.push(chosen);
@@ -196,7 +262,11 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
         stem: source.stem.clone(),
         program,
         variants: source.variants.clone(),
-        crate_dir: source.home.work.join("danger").join(format!("{}-{key}", source.stem)),
+        crate_dir: source
+            .home
+            .work
+            .join("danger")
+            .join(format!("{}-{key}", source.stem)),
         key,
         home: source.home.clone(),
         show_timings: false,
@@ -206,21 +276,44 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
 }
 
 fn unanswered(report: &Report, reason: &str, next: &str) -> Answers {
-    let claims = report.ids().map(|(kind, id)| answer(kind, id, Status::Unchecked, reason, next)).collect();
-    Answers { claims, ..Answers::default() }
+    let claims = report
+        .ids()
+        .map(|(kind, id)| answer(kind, id, Status::Unchecked, reason, next))
+        .collect();
+    Answers {
+        claims,
+        ..Answers::default()
+    }
 }
 
 fn answer(kind: Kind, id: &str, status: Status, reason: &str, next: &str) -> Claim {
-    Claim { kind, id: id.to_owned(), line: None, status, reason: reason.to_owned(), next: next.to_owned(), accepted: None }
+    Claim {
+        kind,
+        id: id.to_owned(),
+        line: None,
+        status,
+        reason: reason.to_owned(),
+        next: next.to_owned(),
+        accepted: None,
+    }
 }
 
 /// A short search, then the proof, then with `on` the rest of the search if it could still settle
 /// something.
 pub(crate) fn with_proof(
-    binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, on: bool,
+    binary: &Path,
+    source: &Source,
+    inv: &Invocation,
+    case: &Case,
+    show: Show,
+    on: bool,
     prove: impl FnOnce() -> Result<Vec<Claim>, String>,
 ) -> Result<ExploreOutput, String> {
-    let quiet = if show == Show::Everything { Show::Nothing } else { show };
+    let quiet = if show == Show::Everything {
+        Show::Nothing
+    } else {
+        show
+    };
     let most = bound(inv);
     let first = most.map_or(FIRST, |most| most.min(FIRST));
     let mut early = local(binary, source, inv, case, quiet, Some(first))?;
@@ -230,7 +323,10 @@ pub(crate) fn with_proof(
             relay_text(&output.stdout);
         }
     };
-    let searched = early.report.as_ref().map(|r| (r.overall(), r.stopped_at_bound()));
+    let searched = early
+        .report
+        .as_ref()
+        .map(|r| (r.overall(), r.stopped_at_bound()));
     let Some((overall, cut)) = searched else {
         say(&early);
         return Ok(early);
@@ -271,11 +367,22 @@ pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(
         return;
     }
     let file = inv.file.display().to_string();
-    let mut report = source.map_or_else(|| Report::built_in(&file), |(source, case)| open(source, case));
+    let mut report = source.map_or_else(
+        || Report::built_in(&file),
+        |(source, case)| open(source, case),
+    );
     let constrained = source.is_some_and(|(source, case)| {
-        source.program.models.iter().any(|m| m.name == case.model && !m.constraints.is_empty())
+        source
+            .program
+            .models
+            .iter()
+            .any(|m| m.name == case.model && !m.constraints.is_empty())
     });
-    let scope = if constrained { Scope::Constrained } else { Scope::Model };
+    let scope = if constrained {
+        Scope::Constrained
+    } else {
+        Scope::Model
+    };
     let safety_only = inv.passthrough.iter().any(|a| a == "--no-liveness");
     let mut answers = match read.status {
         "pass" => {
@@ -286,20 +393,33 @@ pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(
                 Kind::LeadsTo => answer(kind, id, Status::Checked { scope }, "no fair run the MIR explorer found breaks it, and it does not say whether the left side was ever reached", ""),
                 _ => answer(kind, id, Status::Checked { scope }, "it holds in every state the MIR explorer reached", ""),
             });
-            Answers { claims: claims.collect(), ..Answers::default() }
+            Answers {
+                claims: claims.collect(),
+                ..Answers::default()
+            }
         }
         "fail" => {
             let kind = match &read.verdict {
-                Some(Verdict::Violates(name)) => report.ids().find(|(_, id)| *id == name).map(|(kind, id)| (kind, id.to_owned())),
+                Some(Verdict::Violates(name)) => report
+                    .ids()
+                    .find(|(_, id)| *id == name)
+                    .map(|(kind, id)| (kind, id.to_owned())),
                 Some(Verdict::Assertion) => Some((Kind::Panic, Kind::Panic.slug().to_owned())),
                 Some(Verdict::Overflow) => Some((Kind::Overflow, Kind::Overflow.slug().to_owned())),
                 Some(Verdict::Deadlock) => Some((Kind::Deadlock, Kind::Deadlock.slug().to_owned())),
-                Some(Verdict::Leak | Verdict::Barrier) => Some((Kind::Leak, Kind::Leak.slug().to_owned())),
+                Some(Verdict::Leak | Verdict::Barrier) => {
+                    Some((Kind::Leak, Kind::Leak.slug().to_owned()))
+                }
                 _ => None,
             };
-            let broken = kind.as_ref().map_or("a claim it does not name", |(_, id)| id.as_str());
-            let why = format!("the search stopped at the run that breaks `{broken}`, before it saw every state");
-            let mut answers = unanswered(&report, &why, &format!("fix `{broken}`, then check again"));
+            let broken = kind
+                .as_ref()
+                .map_or("a claim it does not name", |(_, id)| id.as_str());
+            let why = format!(
+                "the search stopped at the run that breaks `{broken}`, before it saw every state"
+            );
+            let mut answers =
+                unanswered(&report, &why, &format!("fix `{broken}`, then check again"));
             match &kind {
                 Some((kind, id)) => {
                     answers.claims.retain(|c| c.id != *id);
@@ -311,12 +431,27 @@ pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(
             answers
         }
         "refused" => {
-            let why = output.stdout.lines().skip_while(|l| !l.starts_with("RESULT: ")).nth(1).map_or("", str::trim).to_owned();
-            let next = output.stdout.lines().rev().find_map(|l| l.trim().strip_prefix(crate::relaxed::NEXT)).unwrap_or_default();
-            Answers { refused: Some(why.clone()), ..unanswered(&report, &why, next.trim_end_matches('.')) }
+            let why = output
+                .stdout
+                .lines()
+                .skip_while(|l| !l.starts_with("RESULT: "))
+                .nth(1)
+                .map_or("", str::trim)
+                .to_owned();
+            let next = output
+                .stdout
+                .lines()
+                .rev()
+                .find_map(|l| l.trim().strip_prefix(crate::relaxed::NEXT))
+                .unwrap_or_default();
+            Answers {
+                refused: Some(why.clone()),
+                ..unanswered(&report, &why, next.trim_end_matches('.'))
+            }
         }
         _ => {
-            let why = crate::cli::report::interrupted(output.exit_code).unwrap_or("the MIR explorer stopped before it saw every state");
+            let why = crate::cli::report::interrupted(output.exit_code)
+                .unwrap_or("the MIR explorer stopped before it saw every state");
             let next = match read.retry_limit {
                 Some(limit) => format!("check again with --max-states {limit}"),
                 None => "check again without the option that bounds the search".to_owned(),

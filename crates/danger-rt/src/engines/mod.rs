@@ -33,7 +33,10 @@ impl<T: fmt::Display> fmt::Display for SearchError<T> {
         match self {
             Self::Violation(why) => why.fmt(f),
             Self::StateLimit { visited } => {
-                write!(f, "incomplete search: state limit reached after {visited} distinct states")
+                write!(
+                    f,
+                    "incomplete search: state limit reached after {visited} distinct states"
+                )
             }
         }
     }
@@ -52,7 +55,9 @@ fn admit<S: Clone + Eq + Hash, T>(
         if visited.contains(state) {
             return Ok(false);
         }
-        return Err(SearchError::StateLimit { visited: visited.len() });
+        return Err(SearchError::StateLimit {
+            visited: visited.len(),
+        });
     }
     Ok(visited.insert(state.clone()))
 }

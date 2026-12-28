@@ -29,7 +29,11 @@ impl Record {
     fn encode(self) -> [u8; RECORD_BYTES] {
         let mut bytes = [0u8; RECORD_BYTES];
         for (slot, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
-            self.hash, self.hash2, self.link as u64, self.parent as u64, self.choice as u64,
+            self.hash,
+            self.hash2,
+            self.link as u64,
+            self.parent as u64,
+            self.choice as u64,
         ]) {
             slot.copy_from_slice(&word.to_le_bytes());
         }
@@ -40,8 +44,12 @@ impl Record {
     fn decode(bytes: &[u8; RECORD_BYTES]) -> Self {
         let word = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         Self {
-            hash: word(0), hash2: word(8), link: word(16) as usize, parent: word(24) as usize,
-            choice: word(32) as usize, pid: bytes[40],
+            hash: word(0),
+            hash2: word(8),
+            link: word(16) as usize,
+            parent: word(24) as usize,
+            choice: word(32) as usize,
+            pid: bytes[40],
         }
     }
 }
@@ -56,7 +64,10 @@ struct Bucket {
 }
 
 impl Bucket {
-    const EMPTY: Self = Self { head: ROOT, bits: 0 };
+    const EMPTY: Self = Self {
+        head: ROOT,
+        bits: 0,
+    };
 
     #[inline]
     fn mask(hash: u64) -> u64 {
@@ -94,7 +105,14 @@ impl SnapshotFile {
         read_at(&self.file, &mut bytes, offset).ok()?;
         let mut words = Vec::new();
         words.try_reserve_exact(self.width).ok()?;
-        words.extend(bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes));
+        words.extend(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes),
+        );
         Some(words)
     }
 }
@@ -133,7 +151,9 @@ pub(super) struct History {
 fn mib(name: &str, default: u64) -> io::Result<u64> {
     match std::env::var_os(name) {
         None => Ok(default),
-        Some(s) => s.to_str().and_then(|s| s.parse::<u64>().ok())
+        Some(s) => s
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
             .and_then(|n| n.checked_mul(MIB as u64))
             .ok_or_else(|| io::Error::other(format!("{name} needs a whole number of MiB"))),
     }
@@ -164,14 +184,19 @@ fn split_budget(bytes: usize) -> (usize, usize, usize, usize) {
 impl History {
     pub fn new() -> io::Result<Self> {
         let bytes = mib("DANGER_STATE_MEMORY_MB", 256 * MIB as u64)?;
-        let bytes = usize::try_from(bytes).ok().filter(|n| *n >= MIB)
-            .ok_or_else(|| io::Error::other("DANGER_STATE_MEMORY_MB must fit in memory and be at least 1"))?;
+        let bytes = usize::try_from(bytes)
+            .ok()
+            .filter(|n| *n >= MIB)
+            .ok_or_else(|| {
+                io::Error::other("DANGER_STATE_MEMORY_MB must fit in memory and be at least 1")
+            })?;
         // Small budgets need a larger share of snapshots to keep a whole
         // breadth-first layer hot. Once the cache has 32 MiB, prefer longer
         // in-memory log blocks; the block rounds down to a power of two and
         // leaves space for more snapshots.
         let (buckets, _, block, snapshot) = split_budget(bytes);
-        let directory = std::env::var_os("DANGER_STATE_DIR").map(PathBuf::from)
+        let directory = std::env::var_os("DANGER_STATE_DIR")
+            .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let limit = mib("DANGER_STATE_DISK_MB", u64::MAX)?;
         let mut history = Self::with_settings(block, directory, limit);
@@ -183,8 +208,19 @@ impl History {
     pub(super) fn with_settings(block: usize, directory: PathBuf, limit: u64) -> Self {
         Self {
             heads: vec![Bucket::EMPTY; block.min(1024)],
-            previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32,
-            disk: None, graph_bytes: 0, rows: None, rows_disabled: limit == 0, directory, limit, reserve: 4096 * MIB as u64,
+            previous: Vec::new(),
+            current: Vec::new(),
+            spilled: 0,
+            block,
+            buckets: block * 8,
+            snapshot_bytes: block * 32,
+            disk: None,
+            graph_bytes: 0,
+            rows: None,
+            rows_disabled: limit == 0,
+            directory,
+            limit,
+            reserve: 4096 * MIB as u64,
         }
     }
 
@@ -222,7 +258,10 @@ impl History {
 
     #[inline(never)]
     fn read_cold(&self, id: usize) -> io::Result<Record> {
-        let file = self.disk.as_ref().expect("spilled states have a backing file");
+        let file = self
+            .disk
+            .as_ref()
+            .expect("spilled states have a backing file");
         let mut bytes = [0u8; RECORD_BYTES];
         let offset = id as u64 * RECORD_BYTES as u64;
         read_at(file, &mut bytes, offset)?;
@@ -238,7 +277,12 @@ impl History {
     }
 
     #[inline]
-    pub fn find(&self, hash: u64, hash2: u64, mut equal: impl FnMut(usize) -> io::Result<bool>) -> io::Result<Option<usize>> {
+    pub fn find(
+        &self,
+        hash: u64,
+        hash2: u64,
+        mut equal: impl FnMut(usize) -> io::Result<bool>,
+    ) -> io::Result<Option<usize>> {
         let bucket = self.heads[hash as usize & (self.heads.len() - 1)];
         let required = Bucket::mask(hash);
         if bucket.bits & required != required {
@@ -257,10 +301,17 @@ impl History {
 
     fn rehash(&mut self, n: usize) -> io::Result<()> {
         debug_assert_eq!(self.spilled, 0);
-        self.heads.try_reserve_exact(n - self.heads.len()).map_err(io::Error::other)?;
+        self.heads
+            .try_reserve_exact(n - self.heads.len())
+            .map_err(io::Error::other)?;
         self.heads.fill(Bucket::EMPTY);
         self.heads.resize(n, Bucket::EMPTY);
-        for (id, record) in self.previous.iter_mut().chain(&mut self.current).enumerate() {
+        for (id, record) in self
+            .previous
+            .iter_mut()
+            .chain(&mut self.current)
+            .enumerate()
+        {
             let head = &mut self.heads[record.hash as usize & (n - 1)];
             record.link = head.prepend(record.hash, id);
         }
@@ -281,10 +332,19 @@ impl History {
         Ok(path)
     }
 
-    pub fn push(&mut self, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
+    pub fn push(
+        &mut self,
+        hash: u64,
+        hash2: u64,
+        parent: usize,
+        pid: usize,
+        choice: usize,
+    ) -> io::Result<usize> {
         let id = self.len();
         if id == ROOT {
-            return Err(io::Error::other("state IDs no longer fit the host address width"));
+            return Err(io::Error::other(
+                "state IDs no longer fit the host address width",
+            ));
         }
         if self.current.len() == self.block {
             if !self.previous.is_empty() {
@@ -298,7 +358,14 @@ impl History {
         self.current.try_reserve(1).map_err(io::Error::other)?;
         let bucket = hash as usize & (self.heads.len() - 1);
         let link = self.heads[bucket].prepend(hash, id);
-        self.current.push(Record { hash, hash2, link, parent, pid: pid as u8, choice });
+        self.current.push(Record {
+            hash,
+            hash2,
+            link,
+            parent,
+            pid: pid as u8,
+            choice,
+        });
         Ok(id)
     }
 
@@ -324,13 +391,22 @@ impl History {
         let prior = self.rows.as_ref().map_or(0, |r| r.bytes);
         let through = prior.checked_add(bytes as u64)?;
         let log_bytes = (self.spilled as u64).checked_mul(RECORD_BYTES as u64)?;
-        if count == 0 || through.checked_add(log_bytes)?.checked_add(self.graph_bytes)? > self.limit {
+        if count == 0
+            || through
+                .checked_add(log_bytes)?
+                .checked_add(self.graph_bytes)?
+                > self.limit
+        {
             return None;
         }
         check_space(&self.directory, bytes as u64, self.reserve).ok()?;
         if self.rows.is_none() {
             self.rows = Some(SnapshotFile {
-                file: scratch(&self.directory).ok()?, start, end: start, width, bytes: 0,
+                file: scratch(&self.directory).ok()?,
+                start,
+                end: start,
+                width,
+                bytes: 0,
             });
         }
         let rows = self.rows.as_mut()?;
@@ -362,12 +438,17 @@ impl History {
     // Discovery records and liveness edges are necessary for a verdict.
     // Archived snapshots can be dropped in favor of deterministic replay.
     fn require_space(&mut self, bytes: u64) -> io::Result<()> {
-        let through = (self.spilled as u64).checked_mul(RECORD_BYTES as u64)
+        let through = (self.spilled as u64)
+            .checked_mul(RECORD_BYTES as u64)
             .and_then(|n| n.checked_add(self.graph_bytes))
             .and_then(|n| n.checked_add(bytes))
             .filter(|&n| n <= self.limit)
             .ok_or_else(|| io::Error::other("the state index reached DANGER_STATE_DISK_MB"))?;
-        if self.rows.as_ref().is_some_and(|r| through > self.limit.saturating_sub(r.bytes)) {
+        if self
+            .rows
+            .as_ref()
+            .is_some_and(|r| through > self.limit.saturating_sub(r.bytes))
+        {
             self.discard_rows();
         }
         if let Err(err) = check_space(&self.directory, bytes, self.reserve) {
@@ -384,7 +465,10 @@ impl History {
         self.require_space(data.len() as u64)?;
         if disk.is_none() {
             *disk = Some(scratch(&self.directory)?);
-            eprintln!("danger: storing liveness edges in a temporary file in {}", self.directory.display());
+            eprintln!(
+                "danger: storing liveness edges in a temporary file in {}",
+                self.directory.display()
+            );
         }
         let file = disk.as_mut().unwrap();
         let start = self.graph_bytes;
@@ -394,14 +478,18 @@ impl History {
     }
 
     fn spill(&mut self) -> io::Result<()> {
-        let bytes = (self.previous.len() as u64).checked_mul(RECORD_BYTES as u64)
+        let bytes = (self.previous.len() as u64)
+            .checked_mul(RECORD_BYTES as u64)
             .ok_or_else(|| io::Error::other("state file block too large"))?;
         self.require_space(bytes)?;
         if self.disk.is_none() {
             // One last rehash before the links in old records become immutable.
             self.rehash(self.buckets)?;
             self.disk = Some(scratch(&self.directory)?);
-            eprintln!("danger: storing older states in a temporary file in {}", self.directory.display());
+            eprintln!(
+                "danger: storing older states in a temporary file in {}",
+                self.directory.display()
+            );
         }
         let file = self.disk.as_mut().unwrap();
         file.seek(SeekFrom::End(0))?;
@@ -437,16 +525,22 @@ fn scratch(dir: &Path) -> io::Result<File> {
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::other("cannot create a unique temporary state file"))
+    Err(io::Error::other(
+        "cannot create a unique temporary state file",
+    ))
 }
 
 fn check_space(dir: &Path, next: u64, reserve: u64) -> io::Result<()> {
-    let free = available(dir).map_err(|e| io::Error::other(format!(
-        "cannot check free space in {} ({e})", dir.display()
-    )))?;
+    let free = available(dir).map_err(|e| {
+        io::Error::other(format!(
+            "cannot check free space in {} ({e})",
+            dir.display()
+        ))
+    })?;
     if free.saturating_sub(reserve) < next {
         return Err(io::Error::other(format!(
-            "insufficient free space in {} to keep 4 GiB in reserve", dir.display()
+            "insufficient free space in {} to keep 4 GiB in reserve",
+            dir.display()
         )));
     }
     Ok(())
@@ -456,8 +550,11 @@ fn check_space(dir: &Path, next: u64, reserve: u64) -> io::Result<()> {
 fn available(dir: &Path) -> io::Result<u64> {
     // POSIX format puts available 1K blocks immediately before capacity.
     // Either the filesystem name or the mount point can contain spaces.
-    let out = std::process::Command::new("df").env("LC_ALL", "C")
-        .args(["-Pk"]).arg(dir.canonicalize()?).output()?;
+    let out = std::process::Command::new("df")
+        .env("LC_ALL", "C")
+        .args(["-Pk"])
+        .arg(dir.canonicalize()?)
+        .output()?;
     if out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout);
         if let Some(row) = text.lines().nth(1) {
@@ -465,7 +562,11 @@ fn available(dir: &Path) -> io::Result<u64> {
             let mut previous = "";
             for field in fields.by_ref() {
                 if field.ends_with('%') && field.trim_end_matches('%').parse::<u64>().is_ok() {
-                    if let Some(bytes) = previous.parse::<u64>().ok().and_then(|k| k.checked_mul(1024)) {
+                    if let Some(bytes) = previous
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|k| k.checked_mul(1024))
+                    {
                         return Ok(bytes);
                     }
                     break;
@@ -482,13 +583,31 @@ fn available(dir: &Path) -> io::Result<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(path: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
     }
-    let path: Vec<_> = dir.canonicalize()?.as_os_str().encode_wide().chain([0]).collect();
+    let path: Vec<_> = dir
+        .canonicalize()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
     let mut bytes = 0;
     // SAFETY: path is NUL-terminated, bytes is writable and the two
     // unused optional output pointers may be null.
-    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut bytes, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(bytes)
@@ -501,8 +620,12 @@ mod tests {
     #[test]
     fn full_width_records_round_trip() {
         let r = Record {
-            hash: u64::MAX, hash2: u64::MAX - 1, link: usize::MAX - 2, parent: usize::MAX - 3,
-            choice: usize::MAX - 4, pid: 63,
+            hash: u64::MAX,
+            hash2: u64::MAX - 1,
+            link: usize::MAX - 2,
+            parent: usize::MAX - 3,
+            choice: usize::MAX - 4,
+            pid: 63,
         };
         assert_eq!(Record::decode(&r.encode()), r);
     }
@@ -518,13 +641,24 @@ mod tests {
         assert_eq!(cache, 32 * MIB);
         assert_eq!(block, 1 << 20);
         assert_eq!(snapshot, 256 * MIB - buckets * head - block * 2 * record);
-        assert!(snapshot >= 32 * MIB, "the snapshot tier still keeps its cache share");
+        assert!(
+            snapshot >= 32 * MIB,
+            "the snapshot tier still keeps its cache share"
+        );
 
         // A big budget stops buying heads at 2^24 and lets the record log grow.
         let (buckets, cache, block, _) = split_budget(2048 * MIB);
-        assert_eq!(buckets, 1 << 24, "the head cap frees the budget for records");
+        assert_eq!(
+            buckets,
+            1 << 24,
+            "the head cap frees the budget for records"
+        );
         assert_eq!(cache, 32 * MIB);
-        assert_eq!(block, 1 << 23, "two record blocks keep a 13M+-state visited set hot");
+        assert_eq!(
+            block,
+            1 << 23,
+            "two record blocks keep a 13M+-state visited set hot"
+        );
 
         // Every budget splits without overrun; the cache share lives inside the snapshot
         // tier, and heads + blocks + snapshot re-add to the whole.
@@ -532,7 +666,11 @@ mod tests {
             let (buckets, cache, block, snapshot) = split_budget(bytes);
             assert!(buckets <= bytes && cache <= bytes && block >= 1);
             assert!(snapshot >= cache, "{bytes}");
-            assert_eq!(buckets * head + block * 2 * record + snapshot, bytes, "{bytes}");
+            assert_eq!(
+                buckets * head + block * 2 * record + snapshot,
+                bytes,
+                "{bytes}"
+            );
         }
     }
 
@@ -545,7 +683,10 @@ mod tests {
         }
         for id in 0usize..15_000 {
             let hash = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            assert_eq!(log.find(hash, hash ^ 0x2545_f491_4f6c_dd1d, |_| Ok(true))?, Some(id));
+            assert_eq!(
+                log.find(hash, hash ^ 0x2545_f491_4f6c_dd1d, |_| Ok(true))?,
+                Some(id)
+            );
         }
         Ok(())
     }
@@ -574,11 +715,20 @@ mod tests {
         }
         assert!(log.spilled >= 96);
         for id in 0usize..135 {
-            assert_eq!(log.find((id % 9) as u64, 0x517c + id as u64, |found| Ok(found == id))?, Some(id));
+            assert_eq!(
+                log.find((id % 9) as u64, 0x517c + id as u64, |found| Ok(found == id))?,
+                Some(id)
+            );
             // a candidate whose second fingerprint differs is rejected without materializing
-            assert_eq!(log.find((id % 9) as u64, 0x517c + (id + 1) as u64, |_| Ok(true))?, None);
+            assert_eq!(
+                log.find((id % 9) as u64, 0x517c + (id + 1) as u64, |_| Ok(true))?,
+                None
+            );
             let node = log.record(id)?;
-            assert_eq!((node.parent, node.choice, node.pid as usize), (id.wrapping_sub(1), id, id % 64));
+            assert_eq!(
+                (node.parent, node.choice, node.pid as usize),
+                (id.wrapping_sub(1), id, id % 64)
+            );
         }
         log.disk.as_mut().unwrap().set_len(0)?;
         assert!(log.find(0, 0, |id| Ok(id == 0)).is_err());
@@ -598,7 +748,11 @@ mod tests {
         assert_eq!(log.archived_row(6), Some(vec![2, 3]));
         assert_eq!(log.archived_row(8), Some(vec![u16::MAX, 17]));
         log.rows.as_ref().unwrap().file.set_len(15)?;
-        assert_eq!(log.archived_row(8), None, "a short read must fall back to replay");
+        assert_eq!(
+            log.archived_row(8),
+            None,
+            "a short read must fall back to replay"
+        );
         Ok(())
     }
 

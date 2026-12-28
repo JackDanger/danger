@@ -69,7 +69,11 @@ where
             }
         }
     }
-    Ok(SimulationReport { concrete_states: visited.len(), concrete_steps: steps, stuttering_steps: stutters })
+    Ok(SimulationReport {
+        concrete_states: visited.len(),
+        concrete_steps: steps,
+        stuttering_steps: stutters,
+    })
 }
 
 #[cfg(test)]
@@ -114,11 +118,26 @@ mod tests {
 
     #[test]
     fn exact_budget_still_checks_every_edge() {
-        let run =
-            |max_states| check_forward_simulation(0, 0, |&n| vec![1 - n, n], |&n| vec![1 - n], |&n| n, max_states);
+        let run = |max_states| {
+            check_forward_simulation(
+                0,
+                0,
+                |&n| vec![1 - n, n],
+                |&n| vec![1 - n],
+                |&n| n,
+                max_states,
+            )
+        };
         assert_eq!(run(0), Err(SearchError::StateLimit { visited: 0 }));
         assert_eq!(run(1), Err(SearchError::StateLimit { visited: 1 }));
-        assert_eq!(run(2), Ok(SimulationReport { concrete_states: 2, concrete_steps: 4, stuttering_steps: 2 }));
+        assert_eq!(
+            run(2),
+            Ok(SimulationReport {
+                concrete_states: 2,
+                concrete_steps: 4,
+                stuttering_steps: 2
+            })
+        );
     }
 
     #[test]

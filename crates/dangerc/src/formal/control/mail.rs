@@ -104,13 +104,21 @@ fn raw(world: &World, v: &Val, ty: &Ty, at: &mut usize, out: &mut Vec<(usize, T)
             word(*some);
             raw(world, inner, ty, at, out);
         }
-        (Val::Tuple(parts), Ty::Tuple(types)) => parts.iter().zip(types).for_each(|(p, ty)| raw(world, p, ty, at, out)),
-        (Val::Struct(_, values), Ty::Struct(name)) => world.structs[name].iter().for_each(|(f, ty)| raw(world, &values[f], ty, at, out)),
+        (Val::Tuple(parts), Ty::Tuple(types)) => parts
+            .iter()
+            .zip(types)
+            .for_each(|(p, ty)| raw(world, p, ty, at, out)),
+        (Val::Struct(_, values), Ty::Struct(name)) => world.structs[name]
+            .iter()
+            .for_each(|(f, ty)| raw(world, &values[f], ty, at, out)),
         (Val::Enum { tag, cases, .. }, Ty::Struct(name)) => {
             word(*tag);
             for ((_, fields), case) in world.enums[name].iter().zip(cases) {
                 if let Val::Tuple(parts) = case {
-                    parts.iter().zip(fields).for_each(|(p, (_, ty))| raw(world, p, ty, at, out));
+                    parts
+                        .iter()
+                        .zip(fields)
+                        .for_each(|(p, (_, ty))| raw(world, p, ty, at, out));
                 }
             }
         }
@@ -131,7 +139,9 @@ impl Mail {
     pub fn of(program: &Program, world: &World, facts: &[&Tokens]) -> Result<Self> {
         let mut out = Self::default();
         for (to, proc) in program.procs.iter().enumerate() {
-            let Some(mailbox) = &proc.mailbox else { continue };
+            let Some(mailbox) = &proc.mailbox else {
+                continue;
+            };
             out.reorders |= !mailbox.unordered;
             let copies = match (mailbox.lossy, mailbox.duplicating) {
                 (false, false) => vec![1],
@@ -142,8 +152,18 @@ impl Mail {
             let name = render(&mailbox.message);
             let ty = super::eval::parse_ty(&name);
             let mut add = |path: String, variant: Option<usize>, fields: Vec<(String, Ty)>| {
-                let senders = (0..program.procs.len()).filter(|k| sends(program, *k, to, variant.map(|_| path.as_str()))).collect();
-                out.families.push(Family { to, path, signed: !mailbox.unordered, variant, fields, copies: copies.clone(), senders });
+                let senders = (0..program.procs.len())
+                    .filter(|k| sends(program, *k, to, variant.map(|_| path.as_str())))
+                    .collect();
+                out.families.push(Family {
+                    to,
+                    path,
+                    signed: !mailbox.unordered,
+                    variant,
+                    fields,
+                    copies: copies.clone(),
+                    senders,
+                });
             };
             match (&ty, world.enums.get(&name), world.structs.get(&name)) {
                 (_, Some(variants), _) => {
@@ -159,18 +179,41 @@ impl Mail {
             for (field, ty) in &f.fields {
                 if scalars(world, ty).is_none() {
                     let line = program.procs[f.to].line;
-                    return refuse(line, format!("the messages of `{}`: `{field}` of `{}` has a type with no fixed size", program.procs[f.to].name, f.path));
+                    return refuse(
+                        line,
+                        format!(
+                            "the messages of `{}`: `{field}` of `{}` has a type with no fixed size",
+                            program.procs[f.to].name, f.path
+                        ),
+                    );
                 }
             }
         }
         for k in (0..out.families.len()).filter(|k| !out.families[*k].senders.is_empty()) {
             for keep in [&[][..], &[0], &[1, 2]] {
-                out.tracked.push(Tracked { family: k, seen: Seen::Waiting, keep: keep.to_vec() });
+                out.tracked.push(Tracked {
+                    family: k,
+                    seen: Seen::Waiting,
+                    keep: keep.to_vec(),
+                });
             }
-            out.tracked.push(Tracked { family: k, seen: Seen::Sent, keep: vec![1, 2] });
-            out.tracked.push(Tracked { family: k, seen: Seen::Received, keep: vec![0] });
+            out.tracked.push(Tracked {
+                family: k,
+                seen: Seen::Sent,
+                keep: vec![1, 2],
+            });
+            out.tracked.push(Tracked {
+                family: k,
+                seen: Seen::Received,
+                keep: vec![0],
+            });
         }
-        for inv in program.invariants.iter().chain(&program.lemmas).chain(&program.transitions) {
+        for inv in program
+            .invariants
+            .iter()
+            .chain(&program.lemmas)
+            .chain(&program.transitions)
+        {
             out.track(world, &inv.expr)?;
         }
         for fact in facts {
@@ -180,12 +223,19 @@ impl Mail {
     }
 
     fn track(&mut self, world: &World, tokens: &[Token]) -> Result<()> {
-        for asked in crate::messages::asked(tokens).iter().filter(|a| a.how == How::Is) {
+        for asked in crate::messages::asked(tokens)
+            .iter()
+            .filter(|a| a.how == How::Is)
+        {
             for (k, f) in self.families.iter().enumerate() {
                 if !names(world, asked, f) {
                     continue;
                 }
-                let found = Tracked { family: k, seen: asked.seen, keep: kept(world, asked, f) };
+                let found = Tracked {
+                    family: k,
+                    seen: asked.seen,
+                    keep: kept(world, asked, f),
+                };
                 if found.keep.len() < sorts(world, f).len() && !self.tracked.contains(&found) {
                     self.tracked.push(found);
                 }
@@ -199,8 +249,17 @@ impl Mail {
         let t = &self.tracked[k];
         let f = &self.families[t.family];
         let parts: Vec<String> = t.keep.iter().map(|p| part_name(world, f, *p)).collect();
-        let parts = if parts.is_empty() { String::new() } else { format!(" by {}", parts.join(", ")) };
-        format!("{}({} to {}){parts}", t.seen.word(), f.path, world.procs.get(f.to).map_or("", |p| &p.name))
+        let parts = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" by {}", parts.join(", "))
+        };
+        format!(
+            "{}({} to {}){parts}",
+            t.seen.word(),
+            f.path,
+            world.procs.get(f.to).map_or("", |p| &p.name)
+        )
     }
 
     /// Adds an empty network to `state`.
@@ -215,7 +274,10 @@ impl Mail {
         }
         for (k, t) in self.tracked.iter().enumerate() {
             let v = match (t.keep.is_empty(), t.seen) {
-                (true, Seen::Waiting) => Val::Int { signed: false, t: zero },
+                (true, Seen::Waiting) => Val::Int {
+                    signed: false,
+                    t: zero,
+                },
                 (true, _) => Val::Bool(no),
                 _ => Val::Map(terms.constant_map(blank(t.seen))),
             };
@@ -241,7 +303,15 @@ impl Mail {
         }
     }
 
-    fn write(&self, world: &World, terms: &mut Terms, state: &mut State, k: usize, key: &[T], (when, value): (T, T)) {
+    fn write(
+        &self,
+        world: &World,
+        terms: &mut Terms,
+        state: &mut State,
+        k: usize,
+        key: &[T],
+        (when, value): (T, T),
+    ) {
         let name = self.name(world, k);
         let new = match state.globals[&name] {
             Val::Map(map) => {
@@ -249,7 +319,10 @@ impl Mail {
                 let put = terms.put(map, &key, value);
                 Val::Map(terms.ite(when, put, map))
             }
-            Val::Int { signed, t } => Val::Int { signed, t: terms.ite(when, value, t) },
+            Val::Int { signed, t } => Val::Int {
+                signed,
+                t: terms.ite(when, value, t),
+            },
             Val::Bool(t) => Val::Bool(terms.ite(when, value, t)),
             _ => unreachable!("the network is a map"),
         };
@@ -258,7 +331,13 @@ impl Mail {
 
     /// What every reachable network satisfies at the messages in `known`: the state's parts are
     /// updated together, so this needs no proof by the solver.
-    pub fn consistent(&self, world: &World, terms: &mut Terms, state: &State, known: &BTreeMap<String, Vec<Vec<T>>>) -> Vec<T> {
+    pub fn consistent(
+        &self,
+        world: &World,
+        terms: &mut Terms,
+        state: &State,
+        known: &BTreeMap<String, Vec<Vec<T>>>,
+    ) -> Vec<T> {
         let mut out = Vec::new();
         let zero = terms.bv(64, 0);
         for f in 0..self.families.len() {
@@ -273,7 +352,12 @@ impl Mail {
                 out.extend([terms.implies(received, sent), terms.implies(some, sent)]);
                 waits.push(waiting);
             }
-            for (k, t) in self.tracked.iter().enumerate().filter(|(_, t)| t.family == f) {
+            for (k, t) in self
+                .tracked
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.family == f)
+            {
                 let map = self.map(state, t.seen, f);
                 for (n, key) in keys.iter().enumerate() {
                     let all = self.read(world, terms, state, k, key);
@@ -284,8 +368,10 @@ impl Mail {
                     }
                     out.push(terms.cmp("bvule", one, all));
                     for (m, other) in keys.iter().enumerate().take(n) {
-                        let part = |key: &[T]| -> Vec<T> { t.keep.iter().map(|p| key[*p]).collect() };
-                        let (alike, same) = (terms.same(&part(key), &part(other)), terms.same(key, other));
+                        let part =
+                            |key: &[T]| -> Vec<T> { t.keep.iter().map(|p| key[*p]).collect() };
+                        let (alike, same) =
+                            (terms.same(&part(key), &part(other)), terms.same(key, other));
                         let apart = terms.not(same);
                         let both = terms.and(&[alike, apart]);
                         let rest = terms.bin("bvsub", all, waits[m]);
@@ -305,7 +391,13 @@ impl Mail {
     }
 
     /// What the network holds of and for one process, which facts read as if they were its locals.
-    pub fn about(&self, world: &World, terms: &mut Terms, state: &State, slot: usize) -> Vec<(String, T)> {
+    pub fn about(
+        &self,
+        world: &World,
+        terms: &mut Terms,
+        state: &State,
+        slot: usize,
+    ) -> Vec<(String, T)> {
         let me = &state.slots[slot];
         let (set, index) = (me.set, me.index);
         let mine = terms.bv(8, set as u64);
@@ -339,7 +431,10 @@ impl Mail {
             if t.seen != Seen::Waiting {
                 continue;
             }
-            let all = self.tracked.iter().position(|o| o.family == t.family && o.seen == t.seen && o.keep.is_empty());
+            let all = self
+                .tracked
+                .iter()
+                .position(|o| o.family == t.family && o.seen == t.seen && o.keep.is_empty());
             let Some(all) = all else { continue };
             let all = self.read(world, terms, state, all, &[]);
             let mut sum = terms.bv(64, 0);
@@ -362,22 +457,46 @@ impl Mail {
 
     /// One arbitrary message of each kind.
     pub fn any_messages(&self, world: &World, terms: &mut Terms) -> Keys {
-        let any = |terms: &mut Terms, f| words(world, f).into_iter().map(|(s, _)| terms.fresh("message", Sort::Scalar(s))).collect();
-        self.families.iter().enumerate().map(|(k, f)| (group(k), vec![any(terms, f)])).collect()
+        let any = |terms: &mut Terms, f| {
+            words(world, f)
+                .into_iter()
+                .map(|(s, _)| terms.fresh("message", Sort::Scalar(s)))
+                .collect()
+        };
+        self.families
+            .iter()
+            .enumerate()
+            .map(|(k, f)| (group(k), vec![any(terms, f)]))
+            .collect()
     }
 
     /// Every total over some messages that `roots` reads is above zero only if one of them is. That
     /// message, unknown until now, joins `known`. `told` holds the totals already seen.
-    pub fn witnesses(&self, world: &World, terms: &mut Terms, state: &State, roots: &[T], known: &mut Keys, told: &mut BTreeSet<(usize, Vec<T>)>) -> Vec<T> {
+    pub fn witnesses(
+        &self,
+        world: &World,
+        terms: &mut Terms,
+        state: &State,
+        roots: &[T],
+        known: &mut Keys,
+        told: &mut BTreeSet<(usize, Vec<T>)>,
+    ) -> Vec<T> {
         let read = terms.keys(roots);
         let mut out = Vec::new();
         for (k, t) in self.tracked.iter().enumerate() {
-            let common = matches!((t.seen, t.keep.as_slice()), (Seen::Waiting, [] | [0] | [1, 2]) | (Seen::Sent, [1, 2]) | (Seen::Received, [0]));
+            let common = matches!(
+                (t.seen, t.keep.as_slice()),
+                (Seen::Waiting, [] | [0] | [1, 2]) | (Seen::Sent, [1, 2]) | (Seen::Received, [0])
+            );
             if common {
                 continue;
             }
             let parts: Vec<Vec<T>> = match state.globals[&self.name(world, k)] {
-                Val::Map(map) => read.iter().filter(|(m, _)| *m == map).map(|(_, key)| key.clone()).collect(),
+                Val::Map(map) => read
+                    .iter()
+                    .filter(|(m, _)| *m == map)
+                    .map(|(_, key)| key.clone())
+                    .collect(),
                 _ => vec![Vec::new()],
             };
             for part in parts {
@@ -385,7 +504,10 @@ impl Mail {
                 if keys.len() >= MOST_KNOWN || !told.insert((k, part.clone())) {
                     continue;
                 }
-                let mut key: Vec<T> = sorts(world, &self.families[t.family]).into_iter().map(|s| terms.fresh("some message", Sort::Scalar(s))).collect();
+                let mut key: Vec<T> = sorts(world, &self.families[t.family])
+                    .into_iter()
+                    .map(|s| terms.fresh("some message", Sort::Scalar(s)))
+                    .collect();
                 for (at, value) in t.keep.iter().zip(&part) {
                     key[*at] = *value;
                 }
@@ -417,7 +539,11 @@ impl Mail {
                 out.insert(self.map(state, seen, k), group(k));
             }
         }
-        for v in state.globals.values().chain(state.slots.iter().flat_map(|s| s.locals.values())) {
+        for v in state
+            .globals
+            .values()
+            .chain(state.slots.iter().flat_map(|s| s.locals.values()))
+        {
             if let Val::Set { name, map, .. } = v {
                 out.insert(*map, name.clone());
             }
@@ -433,11 +559,25 @@ impl Mail {
         for (name, ty) in &f.fields {
             let n = scalars(world, ty).map_or(0, |s| s.len());
             let value = key[at..at + n].join(", ");
-            fields.push(format!("{name}: {}", if n == 1 { value } else { format!("({value})") }));
+            fields.push(format!(
+                "{name}: {}",
+                if n == 1 { value } else { format!("({value})") }
+            ));
             at += n;
         }
-        let from = key[1].parse::<usize>().ok().and_then(|s| world.procs.get(s)).map_or("nobody", |p| &p.name);
-        format!("{} {{ {} }} from {from}[{}] to {}[{}]", f.path, fields.join(", "), key[2], world.procs[f.to].name, key[0])
+        let from = key[1]
+            .parse::<usize>()
+            .ok()
+            .and_then(|s| world.procs.get(s))
+            .map_or("nobody", |p| &p.name);
+        format!(
+            "{} {{ {} }} from {from}[{}] to {}[{}]",
+            f.path,
+            fields.join(", "),
+            key[2],
+            world.procs[f.to].name,
+            key[0]
+        )
     }
 }
 
@@ -449,7 +589,11 @@ fn part_name(world: &World, f: &Family, part: usize) -> String {
     for (name, ty) in &f.fields {
         let n = scalars(world, ty).map_or(0, |s| s.len());
         if part < at + n {
-            return if n == 1 { name.clone() } else { format!("{name}.{}", part - at) };
+            return if n == 1 {
+                name.clone()
+            } else {
+                format!("{name}.{}", part - at)
+            };
         }
         at += n;
     }
@@ -461,9 +605,20 @@ fn part_name(world: &World, f: &Family, part: usize) -> String {
 pub fn readings(world: &World, name: &str, ty: &Ty) -> Vec<Option<String>> {
     match ty {
         Ty::Bool | Ty::Int(..) => vec![Some(name.to_owned())],
-        Ty::Tuple(all) => all.iter().enumerate().flat_map(|(k, ty)| readings(world, &format!("{name}.{k}"), ty)).collect(),
-        Ty::Struct(of) if world.structs.contains_key(of) => world.structs[of].iter().flat_map(|(f, ty)| readings(world, &format!("{name}.{f}"), ty)).collect(),
-        Ty::Option(inner) => [vec![Some(format!("{name}.is_some()"))], vec![None; scalars(world, inner).map_or(0, |s| s.len())]].concat(),
+        Ty::Tuple(all) => all
+            .iter()
+            .enumerate()
+            .flat_map(|(k, ty)| readings(world, &format!("{name}.{k}"), ty))
+            .collect(),
+        Ty::Struct(of) if world.structs.contains_key(of) => world.structs[of]
+            .iter()
+            .flat_map(|(f, ty)| readings(world, &format!("{name}.{f}"), ty))
+            .collect(),
+        Ty::Option(inner) => [
+            vec![Some(format!("{name}.is_some()"))],
+            vec![None; scalars(world, inner).map_or(0, |s| s.len())],
+        ]
+        .concat(),
         _ => vec![None; scalars(world, ty).map_or(0, |s| s.len())],
     }
 }
@@ -475,13 +630,28 @@ pub fn scalars(world: &World, ty: &Ty) -> Option<Vec<Scalar>> {
         Ty::Bool => vec![Scalar::Bool],
         Ty::Int(w, _) => vec![Scalar::Bv(*w)],
         Ty::Pid => vec![Scalar::Bv(8), Scalar::Bv(64)],
-        Ty::Tuple(all) => all.iter().map(|t| scalars(world, t)).collect::<Option<Vec<_>>>()?.concat(),
+        Ty::Tuple(all) => all
+            .iter()
+            .map(|t| scalars(world, t))
+            .collect::<Option<Vec<_>>>()?
+            .concat(),
         Ty::Option(inner) => [vec![Scalar::Bool], scalars(world, inner)?].concat(),
         Ty::Struct(name) => match (world.structs.get(name), world.enums.get(name)) {
-            (Some(fields), _) => fields.iter().map(|(_, t)| scalars(world, t)).collect::<Option<Vec<_>>>()?.concat(),
+            (Some(fields), _) => fields
+                .iter()
+                .map(|(_, t)| scalars(world, t))
+                .collect::<Option<Vec<_>>>()?
+                .concat(),
             (_, Some(variants)) => {
-                let all = variants.iter().flat_map(|(_, fields)| fields).map(|(_, t)| scalars(world, t));
-                [vec![Scalar::Bv(8)], all.collect::<Option<Vec<_>>>()?.concat()].concat()
+                let all = variants
+                    .iter()
+                    .flat_map(|(_, fields)| fields)
+                    .map(|(_, t)| scalars(world, t));
+                [
+                    vec![Scalar::Bv(8)],
+                    all.collect::<Option<Vec<_>>>()?.concat(),
+                ]
+                .concat()
             }
             _ => return None,
         },
@@ -503,7 +673,10 @@ fn signs(world: &World, ty: &Ty, out: &mut Vec<bool>) {
                 fields.iter().for_each(|(_, t)| signs(world, t, out));
             } else if let Some(variants) = world.enums.get(name) {
                 out.push(false);
-                variants.iter().flat_map(|(_, f)| f).for_each(|(_, t)| signs(world, t, out));
+                variants
+                    .iter()
+                    .flat_map(|(_, f)| f)
+                    .for_each(|(_, t)| signs(world, t, out));
             }
         }
         _ => out.extend(scalars(world, ty).unwrap_or_default().iter().map(|_| false)),
@@ -513,14 +686,20 @@ fn signs(world: &World, ty: &Ty, out: &mut Vec<bool>) {
 /// The words of a family's keys, each with whether it is a signed integer.
 pub fn words(world: &World, f: &Family) -> Vec<(Scalar, bool)> {
     let mut signed = vec![false; HEADER];
-    f.fields.iter().for_each(|(_, ty)| signs(world, ty, &mut signed));
+    f.fields
+        .iter()
+        .for_each(|(_, ty)| signs(world, ty, &mut signed));
     sorts(world, f).into_iter().zip(signed).collect()
 }
 
 /// The words of a family's keys.
 pub fn sorts(world: &World, f: &Family) -> Vec<Scalar> {
     let mut out = vec![Scalar::Bv(64), Scalar::Bv(8), Scalar::Bv(64)];
-    out.extend(f.fields.iter().flat_map(|(_, ty)| scalars(world, ty).unwrap_or_default()));
+    out.extend(
+        f.fields
+            .iter()
+            .flat_map(|(_, ty)| scalars(world, ty).unwrap_or_default()),
+    );
     out
 }
 
@@ -529,13 +708,22 @@ type Placed = (Vec<T>, Vec<T>, BTreeMap<String, Val>);
 
 /// Whether a predicate may speak of the messages of `f`.
 fn names(world: &World, asked: &Asked, f: &Family) -> bool {
-    f.path == asked.path && asked.to.as_ref().is_none_or(|t| t.name == world.procs[f.to].name)
+    f.path == asked.path
+        && asked
+            .to
+            .as_ref()
+            .is_none_or(|t| t.name == world.procs[f.to].name)
 }
 
 /// Each field with the expression for it, where one is written.
 fn written(asked: &Asked, f: &Family) -> Vec<Option<Tokens>> {
     let fields = asked.fields().0;
-    let value = |name: &str| fields.iter().find(|(n, v)| n == name && !(v.len() == 1 && v[0].is("_"))).map(|(_, v)| v.clone());
+    let value = |name: &str| {
+        fields
+            .iter()
+            .find(|(n, v)| n == name && !(v.len() == 1 && v[0].is("_")))
+            .map(|(_, v)| v.clone())
+    };
     f.fields.iter().map(|(name, _)| value(name)).collect()
 }
 
@@ -568,7 +756,9 @@ impl Eval<'_> {
         let world = self.world;
         match (v, ty) {
             (Val::Never, _) => {
-                let Some(all) = scalars(world, ty) else { return refuse(line, "a message of no fixed size") };
+                let Some(all) = scalars(world, ty) else {
+                    return refuse(line, "a message of no fixed size");
+                };
                 for s in all {
                     out.push(self.blank(s));
                 }
@@ -591,9 +781,10 @@ impl Eval<'_> {
                 out.extend([*set, *index]);
                 Ok(())
             }
-            (Val::Tuple(parts), Ty::Tuple(types)) if parts.len() == types.len() => {
-                parts.iter().zip(types).try_for_each(|(p, ty)| self.flatten(p, ty, out, line))
-            }
+            (Val::Tuple(parts), Ty::Tuple(types)) if parts.len() == types.len() => parts
+                .iter()
+                .zip(types)
+                .try_for_each(|(p, ty)| self.flatten(p, ty, out, line)),
             (Val::Option { some, inner }, Ty::Option(ty)) => {
                 out.push(*some);
                 let from = out.len();
@@ -601,9 +792,10 @@ impl Eval<'_> {
                 self.blank_unless(*some, &mut out[from..]);
                 Ok(())
             }
-            (Val::Struct(_, values), Ty::Struct(name)) if world.structs.contains_key(name) => {
-                world.structs[name].iter().try_for_each(|(f, ty)| self.flatten(&values[f], ty, out, line))
-            }
+            (Val::Struct(_, values), Ty::Struct(name)) if world.structs.contains_key(name) => world
+                .structs[name]
+                .iter()
+                .try_for_each(|(f, ty)| self.flatten(&values[f], ty, out, line)),
             (Val::Enum { tag, cases, .. }, Ty::Struct(name)) => {
                 out.push(*tag);
                 for (k, ((_, fields), case)) in world.enums[name].iter().zip(cases).enumerate() {
@@ -634,22 +826,45 @@ impl Eval<'_> {
 
     fn blank_unless(&mut self, used: T, parts: &mut [T]) {
         for part in parts {
-            let Sort::Scalar(s) = self.terms.sort(*part) else { unreachable!("a word") };
+            let Sort::Scalar(s) = self.terms.sort(*part) else {
+                unreachable!("a word")
+            };
             let zero = self.blank(s);
             *part = self.terms.ite(used, *part, zero);
         }
     }
 
-    pub fn unflatten(&mut self, ty: &Ty, from: &mut dyn Iterator<Item = T>, line: u32) -> Result<Val> {
+    pub fn unflatten(
+        &mut self,
+        ty: &Ty,
+        from: &mut dyn Iterator<Item = T>,
+        line: u32,
+    ) -> Result<Val> {
         let world = self.world;
-        let mut next = || from.next().map_or_else(|| refuse(line, "a message that ends early"), Ok);
+        let mut next = || {
+            from.next()
+                .map_or_else(|| refuse(line, "a message that ends early"), Ok)
+        };
         Ok(match ty {
             Ty::Unit => Val::Unit,
             Ty::Bool => Val::Bool(next()?),
-            Ty::Int(_, signed) => Val::Int { signed: *signed, t: next()? },
-            Ty::Pid => Val::Pid { set: next()?, index: next()? },
-            Ty::Tuple(all) => Val::Tuple(all.iter().map(|ty| self.unflatten(ty, from, line)).collect::<Result<_>>()?),
-            Ty::Option(inner) => Val::Option { some: next()?, inner: Box::new(self.unflatten(inner, from, line)?) },
+            Ty::Int(_, signed) => Val::Int {
+                signed: *signed,
+                t: next()?,
+            },
+            Ty::Pid => Val::Pid {
+                set: next()?,
+                index: next()?,
+            },
+            Ty::Tuple(all) => Val::Tuple(
+                all.iter()
+                    .map(|ty| self.unflatten(ty, from, line))
+                    .collect::<Result<_>>()?,
+            ),
+            Ty::Option(inner) => Val::Option {
+                some: next()?,
+                inner: Box::new(self.unflatten(inner, from, line)?),
+            },
             Ty::Struct(name) if world.structs.contains_key(name) => {
                 let mut fields = BTreeMap::new();
                 for (f, ty) in &world.structs[name] {
@@ -661,9 +876,18 @@ impl Eval<'_> {
                 let tag = next()?;
                 let mut cases = Vec::new();
                 for (_, fields) in &world.enums[name] {
-                    cases.push(Val::Tuple(fields.iter().map(|(_, ty)| self.unflatten(ty, from, line)).collect::<Result<_>>()?));
+                    cases.push(Val::Tuple(
+                        fields
+                            .iter()
+                            .map(|(_, ty)| self.unflatten(ty, from, line))
+                            .collect::<Result<_>>()?,
+                    ));
                 }
-                Val::Enum { name: name.clone(), tag, cases }
+                Val::Enum {
+                    name: name.clone(),
+                    tag,
+                    cases,
+                }
             }
             _ => return refuse(line, "a message of no fixed size"),
         })
@@ -683,7 +907,9 @@ impl Eval<'_> {
     pub fn genuine(&mut self, family: usize, key: &[T], line: u32) -> Result<Vec<T>> {
         let world = self.world;
         let f = &world.mail.families[family];
-        let sent = self.terms.get(world.mail.map(&self.state, Seen::Sent, family), key);
+        let sent = self
+            .terms
+            .get(world.mail.map(&self.state, Seen::Sent, family), key);
         let mut senders = Vec::new();
         for s in &f.senders {
             let number = self.terms.bv(8, *s as u64);
@@ -697,7 +923,10 @@ impl Eval<'_> {
             facts.push(self.canonical(&key[at..at + n], ty, line)?);
             at += n;
         }
-        Ok(facts.into_iter().map(|t| self.terms.implies(sent, t)).collect())
+        Ok(facts
+            .into_iter()
+            .map(|t| self.terms.implies(sent, t))
+            .collect())
     }
 
     /// Every tag in `v` numbers a variant.
@@ -717,7 +946,9 @@ impl Eval<'_> {
 
     /// One arbitrary value of `ty`, as words.
     pub fn arbitrary_key(&mut self, ty: &Ty, name: &str, line: u32) -> Result<Vec<T>> {
-        let Some(all) = scalars(self.world, ty) else { return refuse(line, format!("the elements of `{name}`")) };
+        let Some(all) = scalars(self.world, ty) else {
+            return refuse(line, format!("the elements of `{name}`"));
+        };
         let out: Vec<T> = all.into_iter().map(|s| self.skolem(name, s)).collect();
         Ok(out)
     }
@@ -725,7 +956,11 @@ impl Eval<'_> {
     /// An arbitrary value at which a claim is judged.
     pub fn skolem(&mut self, name: &str, scalar: Scalar) -> T {
         let sort = Sort::Scalar(scalar);
-        let kept = if self.seeking == 0 { self.again.pop_front() } else { None };
+        let kept = if self.seeking == 0 {
+            self.again.pop_front()
+        } else {
+            None
+        };
         let t = match kept {
             Some(t) if self.terms.sort(t) == sort => t,
             _ => self.terms.fresh(name, sort),
@@ -737,13 +972,18 @@ impl Eval<'_> {
     }
 
     fn pid(&mut self, set: usize, index: T) -> Val {
-        Val::Pid { set: self.terms.bv(8, set as u64), index }
+        Val::Pid {
+            set: self.terms.bv(8, set as u64),
+            index,
+        }
     }
 
     /// The process a `send` goes to, or a claim's end of a message.
     /// Also returns whether the text names it.
     fn address(&mut self, tokens: &[Token], line: u32) -> Result<(Val, bool)> {
-        let named = tokens.first().and_then(|t| self.world.procs.iter().position(|p| p.name == t.text));
+        let named = tokens
+            .first()
+            .and_then(|t| self.world.procs.iter().position(|p| p.name == t.text));
         let whole = member(tokens);
         match named {
             Some(set) if tokens.len() == 1 && self.world.procs[set].domain.is_none() => {
@@ -753,7 +993,9 @@ impl Eval<'_> {
             Some(set) if whole && self.world.procs[set].domain.is_some() => {
                 let index = self.tokens(&tokens[2..tokens.len() - 1], line)?;
                 let index = match index {
-                    Val::Int { t, signed: false } if self.terms.width(t) < 64 => self.terms.resize(t, 64, false),
+                    Val::Int { t, signed: false } if self.terms.width(t) < 64 => {
+                        self.terms.resize(t, 64, false)
+                    }
                     v => self.int(v, 64, line)?,
                 };
                 Ok((self.pid(set, index), true))
@@ -768,20 +1010,30 @@ impl Eval<'_> {
 
     fn within(&mut self, set: usize, index: T) -> T {
         let (lo, hi) = (self.world.procs[set].lo, self.world.procs[set].hi);
-        let (above, below) = (self.terms.cmp("bvule", lo, index), self.terms.cmp("bvult", index, hi));
+        let (above, below) = (
+            self.terms.cmp("bvule", lo, index),
+            self.terms.cmp("bvult", index, hi),
+        );
         self.terms.and(&[above, below])
     }
 
     pub fn send(&mut self, target: &[Token], message: &[Token], line: u32) -> Result<()> {
         let world = self.world;
-        let Some(me) = self.me.map(|me| &self.state.slots[me]) else { return refuse(line, "`send` outside a process") };
+        let Some(me) = self.me.map(|me| &self.state.slots[me]) else {
+            return refuse(line, "`send` outside a process");
+        };
         let (mine, my_index) = (me.set, me.index);
-        let (Val::Pid { set, index }, named) = self.address(target, line)? else { unreachable!("an address is a pid") };
+        let (Val::Pid { set, index }, named) = self.address(target, line)? else {
+            unreachable!("an address is a pid")
+        };
         let path = self.path.clone();
         let path = self.terms.and(&path);
         let mine = self.terms.bv(8, mine as u64);
         let mut typed: Option<(String, Val)> = None;
-        let written = message.first().map(|t| &t.text).filter(|n| world.enums.contains_key(*n) || world.structs.contains_key(*n));
+        let written = message
+            .first()
+            .map(|t| &t.text)
+            .filter(|n| world.enums.contains_key(*n) || world.structs.contains_key(*n));
         let (mut reached, mut refused) = (Vec::new(), None);
         for (k, f) in world.mail.families.iter().enumerate() {
             let number = self.terms.bv(8, f.to as u64);
@@ -797,7 +1049,9 @@ impl Eval<'_> {
                 let v = self.typed_tokens(message, &super::eval::parse_ty(&name), line);
                 match v {
                     Ok(v) => typed = Some((name.clone(), v)),
-                    Err(e) if written.is_some() || self.terms.as_bv(set).is_some() => return Err(e),
+                    Err(e) if written.is_some() || self.terms.as_bv(set).is_some() => {
+                        return Err(e)
+                    }
                     Err(e) => {
                         refused = Some(e);
                         continue;
@@ -806,7 +1060,9 @@ impl Eval<'_> {
             }
             let v = &typed.as_ref().unwrap().1;
             let (here, values) = match (f.variant, v) {
-                (_, Val::Enum { name: other, .. } | Val::Struct(other, _)) if *other != name => continue,
+                (_, Val::Enum { name: other, .. } | Val::Struct(other, _)) if *other != name => {
+                    continue
+                }
                 (Some(n), Val::Enum { tag, cases, .. }) => {
                     let number = self.terms.bv(8, n as u64);
                     let here = self.terms.eq(*tag, number);
@@ -815,7 +1071,10 @@ impl Eval<'_> {
                         _ => continue,
                     }
                 }
-                (None, Val::Struct(_, values)) => (chosen, f.fields.iter().map(|(n, _)| values[n].clone()).collect()),
+                (None, Val::Struct(_, values)) => (
+                    chosen,
+                    f.fields.iter().map(|(n, _)| values[n].clone()).collect(),
+                ),
                 (None, v) => (chosen, vec![v.clone()]),
                 _ => return refuse(line, "this message"),
             };
@@ -857,7 +1116,9 @@ impl Eval<'_> {
         let copies = match mail.families[family].copies.as_slice() {
             [n] => self.terms.bv(64, *n),
             options => {
-                let n = self.terms.fresh("the copies that arrive", Sort::Scalar(Scalar::Bv(64)));
+                let n = self
+                    .terms
+                    .fresh("the copies that arrive", Sort::Scalar(Scalar::Bv(64)));
                 let each: Vec<T> = options
                     .iter()
                     .map(|k| {
@@ -883,7 +1144,11 @@ impl Eval<'_> {
             let map = self.terms.ite(when, put, map);
             self.state.globals.insert(slot(seen, family), Val::Map(map));
         }
-        let tracked = mail.tracked.iter().enumerate().filter(|(_, t)| t.family == family);
+        let tracked = mail
+            .tracked
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.family == family);
         for (k, t) in tracked {
             let value = match t.seen {
                 Seen::Sent => yes,
@@ -908,17 +1173,36 @@ impl Eval<'_> {
     }
 
     /// Takes any waiting message for the process that moves, or times out.
-    pub fn receive(&mut self, defers: &[Tokens], timeout: bool, line: u32, when: &mut Vec<T>) -> Result<Arrival> {
+    pub fn receive(
+        &mut self,
+        defers: &[Tokens],
+        timeout: bool,
+        line: u32,
+        when: &mut Vec<T>,
+    ) -> Result<Arrival> {
         let world = self.world;
         let me = &self.state.slots[self.me.expect("a process receives")];
         let (mine, my_index) = (me.set, me.index);
-        let took = if timeout { self.terms.fresh("a message arrives", BOOL) } else { self.terms.bool(true) };
+        let took = if timeout {
+            self.terms.fresh("a message arrives", BOOL)
+        } else {
+            self.terms.bool(true)
+        };
         let from = Val::Pid {
-            set: self.terms.fresh("the sender's set", Sort::Scalar(Scalar::Bv(8))),
+            set: self
+                .terms
+                .fresh("the sender's set", Sort::Scalar(Scalar::Bv(8))),
             index: self.terms.fresh("the sender", Sort::Scalar(Scalar::Bv(64))),
         };
-        let families: Vec<usize> = (0..world.mail.families.len()).filter(|k| world.mail.families[*k].to == mine).collect();
-        let name = world.mail.families[families[0]].path.split("::").next().unwrap_or_default().to_owned();
+        let families: Vec<usize> = (0..world.mail.families.len())
+            .filter(|k| world.mail.families[*k].to == mine)
+            .collect();
+        let name = world.mail.families[families[0]]
+            .path
+            .split("::")
+            .next()
+            .unwrap_or_default()
+            .to_owned();
         let ty = super::eval::parse_ty(&name);
         let message = self.fresh(&ty, "message");
         let mut any = Vec::new();
@@ -926,7 +1210,9 @@ impl Eval<'_> {
         let mut choices = Vec::new();
         for &k in &families {
             let f = &world.mail.families[k];
-            let Val::Pid { set, index } = from else { unreachable!("a sender is a pid") };
+            let Val::Pid { set, index } = from else {
+                unreachable!("a sender is a pid")
+            };
             let (here, values, key) = self.keyed(k, [my_index, set, index], &message, line)?;
             let waiting = world.mail.map(&self.state, Seen::Waiting, k);
             let count = self.terms.get(waiting, &key);
@@ -943,12 +1229,19 @@ impl Eval<'_> {
                 (Val::Enum { tag, .. }, Some(n)) => Some((*tag, n as u64)),
                 _ => None,
             };
-            choices.push(Choice { family: k, tag, words, key: key.clone() });
+            choices.push(Choice {
+                family: k,
+                tag,
+                words,
+                key: key.clone(),
+            });
             keys.push((k, key, here));
         }
         let any = self.terms.or(&any);
         when.push(self.terms.implies(took, any));
-        let Val::Pid { set, index } = from else { unreachable!("a sender is a pid") };
+        let Val::Pid { set, index } = from else {
+            unreachable!("a sender is a pid")
+        };
         let mut senders = Vec::new();
         for s in 0..world.procs.len() {
             let number = self.terms.bv(8, s as u64);
@@ -969,20 +1262,39 @@ impl Eval<'_> {
             let when = self.terms.and(&[took, here]);
             self.consume(k, &key, when);
         }
-        self.incoming = Some(Incoming { took, from, message });
-        Ok(Arrival { took, to: my_index, choices })
+        self.incoming = Some(Incoming {
+            took,
+            from,
+            message,
+        });
+        Ok(Arrival {
+            took,
+            to: my_index,
+            choices,
+        })
     }
 
     /// Whether `message` is of the kind `family`, with its fields and its key there.
-    fn keyed(&mut self, family: usize, ends: [T; HEADER], message: &Val, line: u32) -> Result<(T, Vec<Val>, Vec<T>)> {
+    fn keyed(
+        &mut self,
+        family: usize,
+        ends: [T; HEADER],
+        message: &Val,
+        line: u32,
+    ) -> Result<(T, Vec<Val>, Vec<T>)> {
         let f = &self.world.mail.families[family];
         let (here, values) = match (f.variant, message) {
             (Some(n), Val::Enum { tag, cases, .. }) => {
                 let number = self.terms.bv(8, n as u64);
-                let Val::Tuple(values) = &cases[n] else { unreachable!("a received message has every case") };
+                let Val::Tuple(values) = &cases[n] else {
+                    unreachable!("a received message has every case")
+                };
                 (self.terms.eq(*tag, number), values.clone())
             }
-            (None, Val::Struct(_, values)) => (self.terms.bool(true), f.fields.iter().map(|(n, _)| values[n].clone()).collect()),
+            (None, Val::Struct(_, values)) => (
+                self.terms.bool(true),
+                f.fields.iter().map(|(n, _)| values[n].clone()).collect(),
+            ),
             (_, v) => (self.terms.bool(true), vec![v.clone()]),
         };
         let mut key = ends.to_vec();
@@ -1000,16 +1312,26 @@ impl Eval<'_> {
         let me = self.state.slots[slot].clone();
         let mut out = Vec::new();
         for (_, kept) in me.locals.iter().filter(|(name, _)| name.starts_with(KEPT)) {
-            let Val::Option { some, inner } = kept else { continue };
-            let Val::Tuple(parts) = &**inner else { continue };
-            let [Val::Pid { set, index }, message] = parts.as_slice() else { continue };
-            for family in (0..world.mail.families.len()).filter(|k| world.mail.families[*k].to == me.set) {
+            let Val::Option { some, inner } = kept else {
+                continue;
+            };
+            let Val::Tuple(parts) = &**inner else {
+                continue;
+            };
+            let [Val::Pid { set, index }, message] = parts.as_slice() else {
+                continue;
+            };
+            for family in
+                (0..world.mail.families.len()).filter(|k| world.mail.families[*k].to == me.set)
+            {
                 let (here, _, key) = self.keyed(family, [me.index, *set, *index], message, 0)?;
                 let when = self.terms.and(&[*some, here]);
                 if self.terms.as_bool(when) == Some(false) {
                     continue;
                 }
-                let received = self.terms.get(world.mail.map(&self.state, Seen::Received, family), &key);
+                let received = self
+                    .terms
+                    .get(world.mail.map(&self.state, Seen::Received, family), &key);
                 out.push((family, key, self.terms.implies(when, received)));
             }
         }
@@ -1032,7 +1354,12 @@ impl Eval<'_> {
             let map = self.terms.ite(when, put, map);
             self.state.globals.insert(slot(seen, family), Val::Map(map));
         }
-        for (k, t) in mail.tracked.iter().enumerate().filter(|(_, t)| t.family == family) {
+        for (k, t) in mail
+            .tracked
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.family == family)
+        {
             let value = match t.seen {
                 Seen::Received => yes,
                 Seen::Sent => continue,
@@ -1046,7 +1373,13 @@ impl Eval<'_> {
     }
 
     /// Whether `arm` takes a message, with what it binds.
-    pub fn takes(&mut self, arm: (&[Token], Option<&str>, Option<&Tokens>), from: &Val, message: &Val, line: u32) -> Result<(T, BTreeMap<String, Val>)> {
+    pub fn takes(
+        &mut self,
+        arm: (&[Token], Option<&str>, Option<&Tokens>),
+        from: &Val,
+        message: &Val,
+        line: u32,
+    ) -> Result<(T, BTreeMap<String, Val>)> {
         let (pattern, sender, guard) = arm;
         let mut bound = BTreeMap::new();
         let mut fits = self.fits(&message_pattern(pattern, line)?, message, &mut bound, line)?;
@@ -1065,8 +1398,16 @@ impl Eval<'_> {
     }
 
     /// Runs the arm for the message that the step received.
-    pub fn dispatch(&mut self, arms: &[ReceiveArm], timeout: Option<&Timeout>, line: u32, types: &BTreeMap<String, Ty>) -> Result<()> {
-        let Some(incoming) = self.incoming.clone() else { return refuse(line, "a `receive` inside a step") };
+    pub fn dispatch(
+        &mut self,
+        arms: &[ReceiveArm],
+        timeout: Option<&Timeout>,
+        line: u32,
+        types: &BTreeMap<String, Ty>,
+    ) -> Result<()> {
+        let Some(incoming) = self.incoming.clone() else {
+            return refuse(line, "a `receive` inside a step");
+        };
         self.branch(
             incoming.took,
             line,
@@ -1079,12 +1420,23 @@ impl Eval<'_> {
         .map(|_| ())
     }
 
-    fn arm(&mut self, arms: &[ReceiveArm], incoming: &Incoming, line: u32, types: &BTreeMap<String, Ty>) -> Result<()> {
+    fn arm(
+        &mut self,
+        arms: &[ReceiveArm],
+        incoming: &Incoming,
+        line: u32,
+        types: &BTreeMap<String, Ty>,
+    ) -> Result<()> {
         let Some(arm) = arms.first() else {
             self.unhandled(line);
             return Ok(());
         };
-        let (fits, bound) = self.takes((&arm.pattern, arm.from.as_deref(), arm.guard.as_ref()), &incoming.from, &incoming.message, arm.line)?;
+        let (fits, bound) = self.takes(
+            (&arm.pattern, arm.from.as_deref(), arm.guard.as_ref()),
+            &incoming.from,
+            &incoming.message,
+            arm.line,
+        )?;
         self.branch(
             fits,
             arm.line,
@@ -1108,8 +1460,12 @@ impl Eval<'_> {
     /// A predicate about messages in a claim.
     pub fn messages(&mut self, body: &[Token], line: u32) -> Result<Val> {
         let world = self.world;
-        let Some(asked) = Asked::read(body, line) else { return refuse(line, "a malformed predicate about messages") };
-        let families: Vec<usize> = (0..world.mail.families.len()).filter(|k| names(world, &asked, &world.mail.families[*k])).collect();
+        let Some(asked) = Asked::read(body, line) else {
+            return refuse(line, "a malformed predicate about messages");
+        };
+        let families: Vec<usize> = (0..world.mail.families.len())
+            .filter(|k| names(world, &asked, &world.mail.families[*k]))
+            .collect();
         if asked.how == How::Is {
             return self.whether(&asked, &families, line);
         }
@@ -1118,7 +1474,11 @@ impl Eval<'_> {
         for k in families {
             self.read_at_each(&asked, k, &mut found, line)?;
         }
-        Ok(Val::Bool(if all { self.terms.and(&found) } else { self.terms.or(&found) }))
+        Ok(Val::Bool(if all {
+            self.terms.and(&found)
+        } else {
+            self.terms.or(&found)
+        }))
     }
 
     fn whether(&mut self, asked: &Asked, families: &[usize], line: u32) -> Result<Val> {
@@ -1151,15 +1511,25 @@ impl Eval<'_> {
             if self.sites.len() > sites || self.risks.len() > risks {
                 match self.reading {
                     Reading::Assume(_) => self.sites.truncate(sites),
-                    _ if self.lenient => return refuse(line, "a predicate about messages with a value that may fail to compute"),
+                    _ if self.lenient => {
+                        return refuse(
+                            line,
+                            "a predicate about messages with a value that may fail to compute",
+                        )
+                    }
                     _ => {}
                 }
             }
             let keep = kept(world, asked, f);
             let t = if keep.len() == key.len() {
-                self.terms.get(world.mail.map(&self.state, asked.seen, k), &key)
+                self.terms
+                    .get(world.mail.map(&self.state, asked.seen, k), &key)
             } else {
-                let wanted = Tracked { family: k, seen: asked.seen, keep };
+                let wanted = Tracked {
+                    family: k,
+                    seen: asked.seen,
+                    keep,
+                };
                 let Some(at) = world.mail.tracked.iter().position(|t| *t == wanted) else {
                     return refuse(line, "this predicate about messages");
                 };
@@ -1174,7 +1544,10 @@ impl Eval<'_> {
         for t in found {
             sum = self.terms.bin("bvadd", sum, t);
         }
-        Ok(Val::Int { signed: false, t: sum })
+        Ok(Val::Int {
+            signed: false,
+            t: sum,
+        })
     }
 
     /// The parts of a quantifier over the messages of one family.
@@ -1182,10 +1555,14 @@ impl Eval<'_> {
         let world = self.world;
         let all = asked.how == How::Forall;
         let f = &world.mail.families[k];
-        let Some(generic) = self.arbitrary(all) else { return refuse(line, "a quantifier over messages whose polarity is unclear") };
+        let Some(generic) = self.arbitrary(all) else {
+            return refuse(line, "a quantifier over messages whose polarity is unclear");
+        };
         let keys = if generic {
             let key = sorts(world, f).into_iter().enumerate();
-            vec![key.map(|(n, s)| self.skolem(&format!("{} {}", f.path, part_name(world, f, n)), s)).collect()]
+            vec![key
+                .map(|(n, s)| self.skolem(&format!("{} {}", f.path, part_name(world, f, n)), s))
+                .collect()]
         } else {
             self.partial |= !matches!(self.reading, Reading::Assume(_));
             self.known.get(&group(k)).cloned().unwrap_or_default()
@@ -1193,14 +1570,24 @@ impl Eval<'_> {
         let mut ends: Vec<(usize, Option<String>, usize)> = Vec::new();
         for (end, at) in [(&asked.to, 0), (&asked.from, 2)] {
             if let Some(end) = end {
-                ends.push((at, end.index.as_ref().map(|i| render(i)), set_of(world, end, line)?));
+                ends.push((
+                    at,
+                    end.index.as_ref().map(|i| render(i)),
+                    set_of(world, end, line)?,
+                ));
             }
         }
         let pattern = message_pattern(&asked.message, line)?;
         let expr = super::syntax::statements(&asked.body, line)?;
-        let expr = Expr { line, kind: Box::new(ExprKind::Block(expr)) };
+        let expr = Expr {
+            line,
+            kind: Box::new(ExprKind::Block(expr)),
+        };
         let before = self.depth;
-        let symbolic = ends.iter().filter(|(_, name, set)| name.is_some() && world.procs[*set].symbolic).count();
+        let symbolic = ends
+            .iter()
+            .filter(|(_, name, set)| name.is_some() && world.procs[*set].symbolic)
+            .count();
         let mut deepest = before;
         let anyone = generic && symbolic > 0 && matches!(self.reading, Reading::Assume(_));
         self.seeking += usize::from(!generic);
@@ -1208,7 +1595,10 @@ impl Eval<'_> {
         let tried = keys.len();
         let mut keys = keys;
         if !generic && matches!(self.reading, Reading::Claim(_)) {
-            let key = sorts(world, f).into_iter().map(|s| self.skolem("a message", s)).collect();
+            let key = sorts(world, f)
+                .into_iter()
+                .map(|s| self.skolem("a message", s))
+                .collect();
             keys.push(key);
         }
         let around = self.probing;
@@ -1217,7 +1607,13 @@ impl Eval<'_> {
             let mut placed: Vec<Placed> = vec![(key, Vec::new(), BTreeMap::new())];
             for (at, name, set) in &ends {
                 let number = self.terms.bv(8, *set as u64);
-                let members: Vec<(T, T)> = self.state.slots.iter().filter(|s| s.set == *set).map(|s| (s.exists, s.index)).collect();
+                let members: Vec<(T, T)> = self
+                    .state
+                    .slots
+                    .iter()
+                    .filter(|s| s.set == *set)
+                    .map(|s| (s.exists, s.index))
+                    .collect();
                 let mut next = Vec::new();
                 for (key, guards, bound) in placed {
                     let mut guards = guards;
@@ -1233,16 +1629,29 @@ impl Eval<'_> {
                     if anyone && world.procs[*set].symbolic {
                         let mut bound = bound;
                         guards.push(self.within(*set, key[*at]));
-                        bound.insert(name.clone(), Val::Int { signed: false, t: key[*at] });
+                        bound.insert(
+                            name.clone(),
+                            Val::Int {
+                                signed: false,
+                                t: key[*at],
+                            },
+                        );
                         next.push((key, guards, bound));
                         continue;
                     }
                     for (exists, index) in &members {
                         let here = self.terms.eq(key[*at], *index);
-                        let (mut key, mut guards, mut bound) = (key.clone(), guards.clone(), bound.clone());
+                        let (mut key, mut guards, mut bound) =
+                            (key.clone(), guards.clone(), bound.clone());
                         guards.extend([here, *exists]);
                         key[*at] = *index;
-                        bound.insert(name.clone(), Val::Int { signed: false, t: *index });
+                        bound.insert(
+                            name.clone(),
+                            Val::Int {
+                                signed: false,
+                                t: *index,
+                            },
+                        );
                         next.push((key, guards, bound));
                     }
                 }
@@ -1290,14 +1699,21 @@ impl Eval<'_> {
                 if self.probing && !around {
                     continue;
                 }
-                out.push(if all { self.terms.implies(guard, v) } else { self.terms.and(&[guard, v]) });
+                out.push(if all {
+                    self.terms.implies(guard, v)
+                } else {
+                    self.terms.and(&[guard, v])
+                });
             }
         }
         self.probing = around;
         self.seeking -= usize::from(!generic);
         self.depth = deepest + symbolic;
         if self.depth > 2 && !matches!(self.reading, Reading::Assume(_)) {
-            return refuse(line, "a claim that relates more than two processes of sets with a symbolic size");
+            return refuse(
+                line,
+                "a claim that relates more than two processes of sets with a symbolic size",
+            );
         }
         Ok(())
     }
@@ -1308,11 +1724,20 @@ impl Eval<'_> {
             Some(k) => {
                 let mut cases = vec![Val::Never; self.world.enums[name].len()];
                 cases[k] = Val::Tuple(values);
-                Val::Enum { name: name.to_owned(), tag: self.terms.bv(8, k as u64), cases }
+                Val::Enum {
+                    name: name.to_owned(),
+                    tag: self.terms.bv(8, k as u64),
+                    cases,
+                }
             }
-            None if self.world.structs.contains_key(name) => {
-                Val::Struct(name.to_owned(), f.fields.iter().map(|(n, _)| n.clone()).zip(values).collect())
-            }
+            None if self.world.structs.contains_key(name) => Val::Struct(
+                name.to_owned(),
+                f.fields
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .zip(values)
+                    .collect(),
+            ),
             None => values.into_iter().next().unwrap_or(Val::Unit),
         }
     }
@@ -1332,17 +1757,40 @@ fn member(tokens: &[Token]) -> bool {
 fn sends(program: &Program, proc: usize, to: usize, path: Option<&str>) -> bool {
     let mut found = false;
     crate::ast::walk(&program.procs[proc].body, &mut |s| {
-        let crate::ast::StmtKind::Send { target, message, .. } = &s.kind else { return };
-        let named = target.first().and_then(|t| program.procs.iter().position(|p| p.name == t.text && if p.index.is_some() { member(target) } else { target.len() == 1 }));
+        let crate::ast::StmtKind::Send {
+            target, message, ..
+        } = &s.kind
+        else {
+            return;
+        };
+        let named = target.first().and_then(|t| {
+            program.procs.iter().position(|p| {
+                p.name == t.text
+                    && if p.index.is_some() {
+                        member(target)
+                    } else {
+                        target.len() == 1
+                    }
+            })
+        });
         let enumerated = message.len() > 2 && message[1].is("::");
-        let this = path.is_none_or(|path| !enumerated || format!("{}::{}", message[0].text, message[2].text) == path);
+        let this = path.is_none_or(|path| {
+            !enumerated || format!("{}::{}", message[0].text, message[2].text) == path
+        });
         found |= this && named.is_none_or(|n| n == to);
     });
     found
 }
 
 fn set_of(world: &World, end: &End, line: u32) -> Result<usize> {
-    world.procs.iter().position(|p| p.name == end.name).map_or_else(|| refuse(line, format!("the process set `{}`", end.name)), Ok)
+    world
+        .procs
+        .iter()
+        .position(|p| p.name == end.name)
+        .map_or_else(
+            || refuse(line, format!("the process set `{}`", end.name)),
+            Ok,
+        )
 }
 
 pub fn message_pattern(tokens: &[Token], line: u32) -> Result<Pattern> {

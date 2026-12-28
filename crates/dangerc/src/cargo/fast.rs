@@ -45,9 +45,7 @@ pub(super) fn try_local_rattle(
     work: &Path,
     verbose: bool,
 ) -> Result<Option<super::Product>, String> {
-    if !matches!(request.backend, Backend::Rattle | Backend::RattleO3)
-        || request.verdict
-    {
+    if !matches!(request.backend, Backend::Rattle | Backend::RattleO3) || request.verdict {
         return Ok(None);
     }
     let Some(tc) = host_cfg.local_toolchain() else {
@@ -83,11 +81,9 @@ pub(super) fn try_local_rattle(
         daemon::ensure_stdlib_built(&tc, request.target, request.release)?;
 
     let plan_path = work.join(format!("fast-plan-{plan_key}.txt"));
-    let plan = match load_plan(&plan_path)
-        .and_then(|mut plan| {
-            refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key).then_some(plan)
-        })
-    {
+    let plan = match load_plan(&plan_path).and_then(|mut plan| {
+        refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key).then_some(plan)
+    }) {
         Some(cached) => {
             if verbose {
                 eprintln!(
@@ -101,16 +97,11 @@ pub(super) fn try_local_rattle(
             // A failed replan can leave a partially refreshed staging tree.
             // The previous descriptor must not point into it on a later run.
             if plan_path.exists() {
-                fs::remove_file(&plan_path).map_err(|e| format!("cannot retire {}: {e}", plan_path.display()))?;
+                fs::remove_file(&plan_path)
+                    .map_err(|e| format!("cannot retire {}: {e}", plan_path.display()))?;
             }
-            let Some(built) = build_plan(
-                request,
-                &tc.rattle,
-                &stdlib_key,
-                &plan_key,
-                work,
-                verbose,
-            )?
+            let Some(built) =
+                build_plan(request, &tc.rattle, &stdlib_key, &plan_key, work, verbose)?
             else {
                 return Ok(None);
             };
@@ -199,7 +190,9 @@ pub(super) fn watch_local_rattle(
         return Err("--watch requires --backend rattle".into());
     }
     if request.verdict {
-        return Err("--watch does not support --verdict (omit --verdict or pass --unproved)".into());
+        return Err(
+            "--watch does not support --verdict (omit --verdict or pass --unproved)".into(),
+        );
     }
     let Some(tc) = host_cfg.local_toolchain() else {
         return Err(
@@ -227,24 +220,17 @@ pub(super) fn watch_local_rattle(
         daemon::ensure_stdlib_built(&tc, request.target, request.release)?;
 
     let plan_path = work.join(format!("fast-plan-{plan_key}.txt"));
-    let plan = match load_plan(&plan_path)
-        .and_then(|mut plan| {
-            refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key).then_some(plan)
-        }) {
+    let plan = match load_plan(&plan_path).and_then(|mut plan| {
+        refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key).then_some(plan)
+    }) {
         Some(cached) => cached,
         None => {
             if plan_path.exists() {
                 fs::remove_file(&plan_path)
                     .map_err(|e| format!("cannot retire {}: {e}", plan_path.display()))?;
             }
-            let Some(built) = build_plan(
-                request,
-                &tc.rattle,
-                &stdlib_key,
-                &plan_key,
-                work,
-                verbose,
-            )?
+            let Some(built) =
+                build_plan(request, &tc.rattle, &stdlib_key, &plan_key, work, verbose)?
             else {
                 return Err("`--watch` does not support packages that link native libraries yet; run `danger build --backend rattle` without `--watch`".into());
             };
@@ -312,7 +298,12 @@ fn compute_key(
     for config in metadata::cargo_config_files() {
         s.push_str(&format!("config={:?}\n", config));
     }
-    for key in ["RUSTUP_TOOLCHAIN", "RUSTC", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
+    for key in [
+        "RUSTUP_TOOLCHAIN",
+        "RUSTC",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+    ] {
         s.push_str(&format!("{key}={:?}\n", std::env::var_os(key)));
     }
     for a in selection_args {
@@ -437,7 +428,9 @@ fn build_plan(
                 // Include literal resources such as .inc / .bin files. They
                 // can change the rewritten source without editing any Rust.
                 if !is_immutable_package(&pkg.id) {
-                    let relative = dest.strip_prefix(&dst_unit).expect("inside the staged unit");
+                    let relative = dest
+                        .strip_prefix(&dst_unit)
+                        .expect("inside the staged unit");
                     add_watch(pkg.dir.join(relative));
                 }
                 add_watch(dest.to_owned());
@@ -579,8 +572,15 @@ fn build_plan(
     }))
 }
 
-fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path: &Path, stdlib_key: &str) -> bool {
-    if plan.rattle_path != rattle_path || plan.stdlib_key != stdlib_key || !plan.stage_dir.is_dir() {
+fn refresh_plan(
+    plan: &mut FastPlan,
+    plan_path: &Path,
+    work: &Path,
+    rattle_path: &Path,
+    stdlib_key: &str,
+) -> bool {
+    if plan.rattle_path != rattle_path || plan.stdlib_key != stdlib_key || !plan.stage_dir.is_dir()
+    {
         return false;
     }
     if FileStamp::of(rattle_path) != Some(plan.rattle_stamp) {
@@ -613,9 +613,12 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
                 // Staged edits already failed the watch check above. A plain
                 // direct edit is handled by Rattle's open session. Replan if
                 // this edition of the file can now require a Danger rewrite.
-                let Ok(text) = fs::read_to_string(path) else { return false };
-                if text.contains("include") || !super::forms::rewrite_unsized_ref_wrappers(text.clone())
-                    .is_ok_and(|rewritten| rewritten == text)
+                let Ok(text) = fs::read_to_string(path) else {
+                    return false;
+                };
+                if text.contains("include")
+                    || !super::forms::rewrite_unsized_ref_wrappers(text.clone())
+                        .is_ok_and(|rewritten| rewritten == text)
                 {
                     return false;
                 }
@@ -643,10 +646,13 @@ fn collect_local_code_files(
         if dir == skip_work {
             return Ok(());
         }
-        let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let entries =
+            fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
-            let ft = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
             if ft.is_symlink() {
                 continue;
             }
@@ -680,7 +686,11 @@ fn collect_local_code_files(
 
 /// Syncs `src` into `dst`, writing files ONLY when their contents differ so
 /// unchanged files preserve their mtimes for `rattle build --incremental`.
-fn sync_dir_if_changed(src: &Path, dst: &Path, watch: &mut impl FnMut(&Path)) -> Result<(), String> {
+fn sync_dir_if_changed(
+    src: &Path,
+    dst: &Path,
+    watch: &mut impl FnMut(&Path),
+) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
     let mut expected_entries = HashSet::new();
     for entry in fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))? {

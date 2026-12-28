@@ -11,7 +11,12 @@ fn danger_bin() -> &'static str {
 
 fn write_temp_dg(name: &str, body: &str) -> PathBuf {
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("danger_formal_e2e_{}_{}_{}", std::process::id(), name, id));
+    let dir = std::env::temp_dir().join(format!(
+        "danger_formal_e2e_{}_{}_{}",
+        std::process::id(),
+        name,
+        id
+    ));
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.dg"));
     fs::write(&path, body).unwrap();
@@ -41,8 +46,14 @@ fn stdout_of(out: &Output) -> String {
 
 /// CI installs Z3, so its absence there is a failure.
 fn live_z3() -> bool {
-    let live = Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success());
-    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
+    let live = Command::new("z3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    assert!(
+        live || std::env::var_os("CI").is_none(),
+        "CI runs the solver cases: put z3 on PATH"
+    );
     live
 }
 
@@ -65,8 +76,14 @@ fn e2e_exec_graph_mp_pass_and_fail_on_arm64() {
     );
     let out_bad = run_check(&bad, &["--arch", "aarch64"]);
     let txt_bad = stdout_of(&out_bad);
-    assert!(!out_bad.status.success(), "expected failure on relaxed MP, got:\n{txt_bad}");
-    assert!(txt_bad.contains("exec-graph MP violation"), "got:\n{txt_bad}");
+    assert!(
+        !out_bad.status.success(),
+        "expected failure on relaxed MP, got:\n{txt_bad}"
+    );
+    assert!(
+        txt_bad.contains("exec-graph MP violation"),
+        "got:\n{txt_bad}"
+    );
 
     let good = write_temp_dg(
         "mp_good",
@@ -85,10 +102,22 @@ fn e2e_exec_graph_mp_pass_and_fail_on_arm64() {
     );
     let out_good = run_check(&good, &["--arch", "aarch64", "--optimize"]);
     let txt_good = stdout_of(&out_good);
-    assert!(txt_good.contains("exec-graph proved MP publication"), "got:\n{txt_good}");
-    assert!(txt_good.contains("store data     @relaxed = @relaxed"), "got:\n{txt_good}");
-    assert!(txt_good.contains("store flag     @release = @release"), "got:\n{txt_good}");
-    assert!(txt_good.contains("load flag     @acquire = @acquire"), "got:\n{txt_good}");
+    assert!(
+        txt_good.contains("exec-graph proved MP publication"),
+        "got:\n{txt_good}"
+    );
+    assert!(
+        txt_good.contains("store data     @relaxed = @relaxed"),
+        "got:\n{txt_good}"
+    );
+    assert!(
+        txt_good.contains("store flag     @release = @release"),
+        "got:\n{txt_good}"
+    );
+    assert!(
+        txt_good.contains("load flag     @acquire = @acquire"),
+        "got:\n{txt_good}"
+    );
 }
 
 #[test]
@@ -109,8 +138,14 @@ fn e2e_durability_crash_cut_pass_and_fail() {
     );
     let out_bad = run_check(&bad, &[]);
     let txt_bad = stdout_of(&out_bad);
-    assert!(!out_bad.status.success(), "expected flip-before-flush failure, got:\n{txt_bad}");
-    assert!(txt_bad.contains("crash-safety violation"), "got:\n{txt_bad}");
+    assert!(
+        !out_bad.status.success(),
+        "expected flip-before-flush failure, got:\n{txt_bad}"
+    );
+    assert!(
+        txt_bad.contains("crash-safety violation"),
+        "got:\n{txt_bad}"
+    );
 
     let good = write_temp_dg(
         "dur_good",
@@ -131,7 +166,10 @@ fn e2e_durability_crash_cut_pass_and_fail() {
     );
     let out_good = run_check(&good, &[]);
     let txt_good = combined_of(&out_good);
-    assert!(out_good.status.success(), "expected durable pass, got:\n{txt_good}");
+    assert!(
+        out_good.status.success(),
+        "expected durable pass, got:\n{txt_good}"
+    );
     assert!(txt_good.contains("crash-safety proved"), "got:\n{txt_good}");
 }
 
@@ -152,7 +190,10 @@ fn e2e_csl_framing_pass_and_fail() {
     );
     let out_bad = run_check(&bad, &[]);
     let txt_bad = combined_of(&out_bad);
-    assert!(!out_bad.status.success(), "expected CSL violation, got:\n{txt_bad}");
+    assert!(
+        !out_bad.status.success(),
+        "expected CSL violation, got:\n{txt_bad}"
+    );
     assert!(
         txt_bad.contains("CSL error")
             || txt_bad.contains("separation violation")
@@ -173,8 +214,14 @@ fn e2e_csl_framing_pass_and_fail() {
     );
     let out_good = run_check(&good, &[]);
     let txt_good = stdout_of(&out_good);
-    assert!(out_good.status.success(), "expected CSL pass, got:\n{txt_good}");
-    assert!(txt_good.contains("exclusive lock permissions checked in 1 lexical lock region"), "got:\n{txt_good}");
+    assert!(
+        out_good.status.success(),
+        "expected CSL pass, got:\n{txt_good}"
+    );
+    assert!(
+        txt_good.contains("exclusive lock permissions checked in 1 lexical lock region"),
+        "got:\n{txt_good}"
+    );
 }
 
 #[test]
@@ -192,7 +239,10 @@ fn e2e_smt_induction_pass_and_fail() {
     let out = run_check(&good, &["--prove", "--json"]);
     let text = combined_of(&out);
     if available {
-        assert!(out.status.success() && text.contains("proved inductive"), "{text}");
+        assert!(
+            out.status.success() && text.contains("proved inductive"),
+            "{text}"
+        );
     } else {
         assert_eq!(out.status.code(), Some(4), "{text}");
         assert!(text.contains("z3"), "{text}");
@@ -201,9 +251,27 @@ fn e2e_smt_induction_pass_and_fail() {
     // The bounded execution passes in every case. A claim that more
     // processes break must still fail the request before the explorer starts.
     for (name, initial, body, predicate, expected) in [
-        ("one_more", 0, "fetch x += 1;", "x <= 1", "a run reaches a state that violates it"),
-        ("hidden", 1, "fetch x += 1; cas x: 3 => 0;", "x >= 1", "a run reaches a state that violates it"),
-        ("suffix", 0, "fetch x += 1;", "x >= 0 && x != 2", "a run reaches a state that violates it"),
+        (
+            "one_more",
+            0,
+            "fetch x += 1;",
+            "x <= 1",
+            "a run reaches a state that violates it",
+        ),
+        (
+            "hidden",
+            1,
+            "fetch x += 1; cas x: 3 => 0;",
+            "x >= 1",
+            "a run reaches a state that violates it",
+        ),
+        (
+            "suffix",
+            0,
+            "fetch x += 1;",
+            "x >= 0 && x != 2",
+            "a run reaches a state that violates it",
+        ),
     ] {
         let source = format!(
             "param N: usize = 8; model {{ N = 1; }} shared x: u8 = {initial}; proc worker[i in 0..N] {{ {body} }} invariant bad: {predicate}; expect [] => pass;"
@@ -211,10 +279,17 @@ fn e2e_smt_induction_pass_and_fail() {
         let path = write_temp_dg(name, &source);
         let out = run_check(&path, &["--prove", "--json"]);
         let text = combined_of(&out);
-        assert_eq!(out.status.code(), Some(if available { 2 } else { 4 }), "{text}");
+        assert_eq!(
+            out.status.code(),
+            Some(if available { 2 } else { 4 }),
+            "{text}"
+        );
         assert!(!text.contains("`bad`: proved"), "{text}");
         if available {
-            assert!(text.contains(expected) && text.contains("--model other"), "{text}");
+            assert!(
+                text.contains(expected) && text.contains("--model other"),
+                "{text}"
+            );
         }
     }
 }
@@ -235,10 +310,16 @@ fn e2e_tv_bv_equiv_pass_and_fail() {
     let out_good = run_check(&good, &["--prove", "--verbose"]);
     let txt_good = combined_of(&out_good);
     if !live_z3() {
-        assert!(!out_good.status.success() && txt_good.contains("Z3"), "{txt_good}");
+        assert!(
+            !out_good.status.success() && txt_good.contains("Z3"),
+            "{txt_good}"
+        );
         return;
     }
-    assert!(out_good.status.success(), "expected Z3 QF_BV pass, got:\n{txt_good}");
+    assert!(
+        out_good.status.success(),
+        "expected Z3 QF_BV pass, got:\n{txt_good}"
+    );
     assert!(txt_good.contains("proved via Z3 QF_BV"), "got:\n{txt_good}");
 
     let bad = write_temp_dg(
@@ -254,8 +335,14 @@ fn e2e_tv_bv_equiv_pass_and_fail() {
     );
     let out_bad = run_check(&bad, &["--prove"]);
     let txt_bad = combined_of(&out_bad);
-    assert!(!out_bad.status.success(), "expected Z3 QF_BV disprove, got:\n{txt_bad}");
-    assert!(txt_bad.contains("DISPROVED via Z3 QF_BV"), "got:\n{txt_bad}");
+    assert!(
+        !out_bad.status.success(),
+        "expected Z3 QF_BV disprove, got:\n{txt_bad}"
+    );
+    assert!(
+        txt_bad.contains("DISPROVED via Z3 QF_BV"),
+        "got:\n{txt_bad}"
+    );
 }
 
 #[test]
@@ -274,8 +361,14 @@ fn e2e_mpst_and_security_and_abstract_interp() {
     );
     let out_sec = run_check(&bad_sec, &["--strict"]);
     let txt_sec = stdout_of(&out_sec);
-    assert!(!out_sec.status.success(), "expected non-interference error, got:\n{txt_sec}");
-    assert!(txt_sec.contains("non-interference violated"), "got:\n{txt_sec}");
+    assert!(
+        !out_sec.status.success(),
+        "expected non-interference error, got:\n{txt_sec}"
+    );
+    assert!(
+        txt_sec.contains("non-interference violated"),
+        "got:\n{txt_sec}"
+    );
 
     let abs_prog = write_temp_dg(
         "abs_ok",
@@ -289,7 +382,10 @@ fn e2e_mpst_and_security_and_abstract_interp() {
     let out_abs = run_check(&abs_prog, &["--verbose"]);
     let txt_abs = stdout_of(&out_abs);
     assert!(out_abs.status.success(), "expected pass, got:\n{txt_abs}");
-    assert!(txt_abs.contains("interval widening on `count`"), "got:\n{txt_abs}");
+    assert!(
+        txt_abs.contains("interval widening on `count`"),
+        "got:\n{txt_abs}"
+    );
 }
 
 #[test]
@@ -297,8 +393,10 @@ fn refinement_verdict_comes_from_the_declared_map_and_actions() {
     // Both models have one process and one action. Only the second takes
     // a concrete step that cannot be simulated by that action.
     for (amount, passes) in [(1, true), (2, false)] {
-        let file = write_temp_dg("simulation", &format!(
-            "spec Counter {{
+        let file = write_temp_dg(
+            "simulation",
+            &format!(
+                "spec Counter {{
                 var count: u64 = 0;
                 action increment() {{ count += 1; }}
             }}
@@ -306,54 +404,90 @@ fn refinement_verdict_comes_from_the_declared_map_and_actions() {
             refines Counter {{ count: actual, }}
             proc writer {{ store actual = {amount}; }}
             expect [] => {};",
-            if passes { "pass" } else { "violates Counter" }
-        ));
+                if passes { "pass" } else { "violates Counter" }
+            ),
+        );
         let out = run_check(&file, &[]);
         let text = combined_of(&out);
         assert_eq!(out.status.success(), passes, "{text}");
         assert!(!text.contains("forward simulation to"), "{text}");
         if !passes {
-            assert!(text.contains("neither a stutter nor an abstract Next step"), "{text}");
+            assert!(
+                text.contains("neither a stutter nor an abstract Next step"),
+                "{text}"
+            );
         }
     }
 }
 
 #[test]
 fn formal_errors_and_module_selection_agree_in_human_and_json_results() {
-    let path = write_temp_dg("selected", "shared x: u64 = 0;
+    let path = write_temp_dg(
+        "selected",
+        "shared x: u64 = 0;
         proc w { store x = 1; }
         invariant bounded: x <= 1;
-        expect [] => pass;");
+        expect [] => pass;",
+    );
     let root = path.parent().unwrap();
     fs::create_dir(root.join("src")).unwrap();
-    fs::write(root.join("Cargo.toml"), "[package]\nname='scope'\nversion='0.1.0'\nedition='2021'\n").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='scope'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
     fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
     fs::copy(&path, root.join("src/good.dg")).unwrap();
-    fs::write(root.join("src/bad.dg"), "shared x: u64 = 0;
+    fs::write(
+        root.join("src/bad.dg"),
+        "shared x: u64 = 0;
         shared y: u64 = 0;
         proc a { store @relaxed x = 1; let u = load @relaxed y; }
         proc b { store @relaxed y = 1; let v = load @relaxed x; }
-        expect [] => pass;").unwrap();
-    let run = |args: &[&str]| Command::new(danger_bin()).current_dir(root)
-        .env("DANGER_TARGET_DIR", root.join("cache"))
-        .args(["check", "--arch=aarch64", "--explorer=local"]).args(args).output().unwrap();
+        expect [] => pass;",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(danger_bin())
+            .current_dir(root)
+            .env("DANGER_TARGET_DIR", root.join("cache"))
+            .args(["check", "--arch=aarch64", "--explorer=local"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
     let good = run(&["--json", "--module=good"]);
     let text = stdout_of(&good);
-    assert!(good.status.success() && text.contains(r#""outcome":"pass""#), "{good:?}");
-    assert!(text.contains(r#""formal":{"#) && !text.contains("SB violation"), "{text}");
+    assert!(
+        good.status.success() && text.contains(r#""outcome":"pass""#),
+        "{good:?}"
+    );
+    assert!(
+        text.contains(r#""formal":{"#) && !text.contains("SB violation"),
+        "{text}"
+    );
     for args in [vec!["--module=bad"], vec!["--module=bad", "--json"]] {
         let bad = run(&args);
         let text = stdout_of(&bad);
         assert_eq!(bad.status.code(), Some(3), "{bad:?}");
-        assert!(text.contains("SB violation") && !text.contains("RESULT: PASS"), "{text}");
+        assert!(
+            text.contains("SB violation") && !text.contains("RESULT: PASS"),
+            "{text}"
+        );
         if args.len() == 2 {
             assert_eq!(text.lines().count(), 1, "{text}");
-            assert!(text.contains(r#""outcome":"refused","verdict":null,"exit_code":3"#), "{text}");
+            assert!(
+                text.contains(r#""outcome":"refused","verdict":null,"exit_code":3"#),
+                "{text}"
+            );
         }
     }
     let batch = run(&["--json"]);
     assert!(!batch.status.success());
     let text = stdout_of(&batch);
-    assert!(text.contains(r#""passed":1,"failed":1"#) && text.contains("SB violation"), "{text}");
+    assert!(
+        text.contains(r#""passed":1,"failed":1"#) && text.contains("SB violation"),
+        "{text}"
+    );
     fs::remove_dir_all(root).unwrap();
 }

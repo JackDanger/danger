@@ -116,6 +116,9 @@ mod tests {
         assert!(RemoteBuild::valid_executable(&macho_arm64, Target::Aarch64));
         assert!(!RemoteBuild::valid_executable(&macho_arm64, Target::X86_64));
 
-        assert!(!RemoteBuild::valid_executable(b"not a binary", Target::Aarch64));
+        assert!(!RemoteBuild::valid_executable(
+            b"not a binary",
+            Target::Aarch64
+        ));
     }
 }

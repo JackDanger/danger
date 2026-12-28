@@ -57,54 +57,103 @@ fn leaves(now: &View, v: &View, state: &State) -> Vec<Option<T>> {
     let mut out: Vec<Option<T>> = Vec::new();
     out.extend(now.globals.keys().map(|k| v.globals.get(k).map(|l| l.0)));
     let long = |row: &&Row| words(row).is_some();
-    out.extend(now.arrays.iter().filter(|(_, row)| long(row)).map(|(k, _)| v.arrays.get(k).and_then(words)));
+    out.extend(
+        now.arrays
+            .iter()
+            .filter(|(_, row)| long(row))
+            .map(|(k, _)| v.arrays.get(k).and_then(words)),
+    );
     out.extend(now.maps.keys().map(|k| v.maps.get(k).copied()));
     for (k, slot) in now.slots.iter().enumerate() {
         out.push(Some(state.slots[k].pc));
-        out.extend(slot.locals.keys().map(|n| v.slots[k].locals.get(n).map(|l| l.0)));
-        out.extend(slot.arrays.keys().map(|n| v.slots[k].arrays.get(n).copied()));
+        out.extend(
+            slot.locals
+                .keys()
+                .map(|n| v.slots[k].locals.get(n).map(|l| l.0)),
+        );
+        out.extend(
+            slot.arrays
+                .keys()
+                .map(|n| v.slots[k].arrays.get(n).copied()),
+        );
     }
     out
 }
 
 impl Search<'_, '_> {
     /// Walks at random from initial states, and keeps every state and any claim that one violates.
-    pub(super) fn walk(&mut self, steps: usize, failures: &mut BTreeMap<usize, Failure>) -> Result<(), Halt> {
+    pub(super) fn walk(
+        &mut self,
+        steps: usize,
+        failures: &mut BTreeMap<usize, Failure>,
+    ) -> Result<(), Halt> {
         let system = self.system;
         let mut claims = Vec::new();
         for (g, goal) in self.goals.iter().enumerate().filter(|(_, g)| !g.step) {
-            let c = self.stated_by(&system.state, None, goal, Reading::Seen, super::Overflow::Wraps, (&Keys::new(), &[]))?;
+            let c = self.stated_by(
+                &system.state,
+                None,
+                goal,
+                Reading::Seen,
+                super::Overflow::Wraps,
+                (&Keys::new(), &[]),
+            )?;
             if c.partial {
                 continue;
             }
-            let mut either: Vec<T> = if goal.helper { Vec::new() } else { c.overflows.iter().map(|s| s.when).collect() };
+            let mut either: Vec<T> = if goal.helper {
+                Vec::new()
+            } else {
+                c.overflows.iter().map(|s| s.when).collect()
+            };
             either.push(c.holds);
             let unreadable: Vec<T> = c.panics.iter().map(|s| s.when).collect();
             claims.push((g, self.terms.or(&either), self.terms.or(&unreadable)));
         }
         let (real, reason) = match (system.world.weak.is_empty(), system.world.mail.reorders) {
             (true, false) => (true, "a run reaches a state that violates it"),
-            (true, true) => (false, "the proof lets messages overtake each other, and it fails where they do"),
-            _ => (false, "it fails if a read weaker than `seqcst` returns any value"),
+            (true, true) => (
+                false,
+                "the proof lets messages overtake each other, and it fails where they do",
+            ),
+            _ => (
+                false,
+                "it fails if a read weaker than `seqcst` returns any value",
+            ),
         };
         let now = view(&self.terms, &system.state);
         let vars = leaves(&now, &now, &system.state);
         let every = || system.transitions.iter().chain(&system.mirrored);
-        let states: Vec<&State> = std::iter::once(&system.init).chain(every().map(|s| &s.next)).collect();
+        let states: Vec<&State> = std::iter::once(&system.init)
+            .chain(every().map(|s| &s.next))
+            .collect();
         let unknown = unknown(&self.terms, &system.state, &states);
         claims.retain(|(_, t, _)| !reads(&self.terms, *t, &unknown));
         let known = |after: Vec<Option<T>>| -> Vec<Option<T>> {
-            after.into_iter().zip(&vars).map(|(t, var)| t.filter(|_| var.is_none_or(|var| !unknown.contains(&var)))).collect()
+            after
+                .into_iter()
+                .zip(&vars)
+                .map(|(t, var)| t.filter(|_| var.is_none_or(|var| !unknown.contains(&var))))
+                .collect()
         };
         let first = known(leaves(&now, &view(&self.terms, &system.init), &system.init));
         let mut moves: BTreeMap<(usize, u64), Vec<Move<'_>>> = BTreeMap::new();
         for step in every() {
             let ends = step.sites.iter().filter(|s| s.kind.ends()).map(|s| s.when);
-            if step.when.iter().copied().chain(ends).any(|t| reads(&self.terms, t, &unknown)) {
+            if step
+                .when
+                .iter()
+                .copied()
+                .chain(ends)
+                .any(|t| reads(&self.terms, t, &unknown))
+            {
                 continue;
             }
             let after = known(leaves(&now, &view(&self.terms, &step.next), &step.next));
-            moves.entry((step.slot, step.from as u64)).or_default().push((step, after));
+            moves
+                .entry((step.slot, step.from as u64))
+                .or_default()
+                .push((step, after));
         }
         self.unknown = unknown;
         let terms = &self.terms;
@@ -114,7 +163,9 @@ impl Search<'_, '_> {
         for round in 0..ROUNDS {
             let mut fixed: Vec<(T, Value)> = Vec::new();
             for (_, t, given) in &system.params {
-                let v = given.filter(|_| round == 0).unwrap_or_else(|| dice.roll() % 5 + 1);
+                let v = given
+                    .filter(|_| round == 0)
+                    .unwrap_or_else(|| dice.roll() % 5 + 1);
                 fixed.push((*t, Value::Word(v)));
             }
             memo.clear();
@@ -134,9 +185,22 @@ impl Search<'_, '_> {
             }
             memo.clear();
             fixed.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
-            system.state.slots.iter().for_each(|s| memo.put(s.pc, Value::Word(0)));
-            let ended = system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut |s| dice.pick(s)).word() == 1);
-            if ended || system.shape.iter().any(|t| terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0) {
+            system
+                .state
+                .slots
+                .iter()
+                .for_each(|s| memo.put(s.pc, Value::Word(0)));
+            let ended = system.start_drawn
+                || system.start_sites.iter().any(|s| {
+                    s.kind.ends()
+                        && terms.value(s.when, &mut memo, &mut |s| dice.pick(s)).word() == 1
+                });
+            if ended
+                || system
+                    .shape
+                    .iter()
+                    .any(|t| terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0)
+            {
                 continue;
             }
             let mut seen: HashSet<String> = HashSet::new();
@@ -145,27 +209,61 @@ impl Search<'_, '_> {
                 taken += 1;
                 memo.clear();
                 fixed.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
-                let mut state: Vec<Option<Value>> = first.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut |s| dice.pick(s)))).collect();
-                let schedule = [Schedule::Uniform, Schedule::Bursts, Schedule::Ranks, Schedule::Ranks][dice.roll() as usize % 4];
+                let mut state: Vec<Option<Value>> = first
+                    .iter()
+                    .map(|t| t.map(|t| terms.value(t, &mut memo, &mut |s| dice.pick(s))))
+                    .collect();
+                let schedule = [
+                    Schedule::Uniform,
+                    Schedule::Bursts,
+                    Schedule::Ranks,
+                    Schedule::Ranks,
+                ][dice.roll() as usize % 4];
                 let mut order: Vec<usize> = (0..system.state.slots.len()).collect();
                 dice.shuffle(&mut order);
                 for _ in 0..LENGTH {
                     memo.clear();
                     let mut env = Env::default();
-                    let known = vars.iter().zip(&state).filter_map(|(var, v)| Some(((*var)?, v.clone()?)));
+                    let known = vars
+                        .iter()
+                        .zip(&state)
+                        .filter_map(|(var, v)| Some(((*var)?, v.clone()?)));
                     for (t, v) in fixed.iter().cloned().chain(known) {
                         memo.put(t, v.clone());
                         env.insert(t, v);
                     }
                     if seen.insert(format!("{state:?}")) {
                         for (g, t, unreadable) in &claims {
-                            if !failures.contains_key(g) && terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0 {
+                            if !failures.contains_key(g)
+                                && terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0
+                            {
                                 let mut example = self.shown(&env);
-                                if terms.value(*unreadable, &mut memo, &mut |s| dice.pick(s)).word() == 1 {
+                                if terms
+                                    .value(*unreadable, &mut memo, &mut |s| dice.pick(s))
+                                    .word()
+                                    == 1
+                                {
                                     example.push_str("\n        where reading the claim panics: an index is outside its array, or a value is missing");
                                 }
-                                let values = system.params.iter().map(|(name, t, _)| (name.clone(), Known::get(&env, *t).map_or(0, Value::word))).collect();
-                                failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, stuck: None });
+                                let values = system
+                                    .params
+                                    .iter()
+                                    .map(|(name, t, _)| {
+                                        (name.clone(), Known::get(&env, *t).map_or(0, Value::word))
+                                    })
+                                    .collect();
+                                failures.insert(
+                                    *g,
+                                    Failure {
+                                        round: 0,
+                                        real,
+                                        reached: true,
+                                        reason: reason.into(),
+                                        example: Some(example),
+                                        values,
+                                        stuck: None,
+                                    },
+                                );
                             }
                         }
                         self.reached.push(env);
@@ -177,24 +275,45 @@ impl Search<'_, '_> {
                     let mut next = None;
                     for n in 0..order.len() {
                         let slot = order[n];
-                        let at = terms.value(system.state.slots[slot].pc, &mut memo, &mut |s| dice.pick(s)).word();
-                        let Some(all) = moves.get(&(slot, at)) else { continue };
+                        let at = terms
+                            .value(system.state.slots[slot].pc, &mut memo, &mut |s| {
+                                dice.pick(s)
+                            })
+                            .word();
+                        let Some(all) = moves.get(&(slot, at)) else {
+                            continue;
+                        };
                         let turn = dice.roll() as usize;
                         for k in 0..all.len() {
                             let (step, after) = &all[(k + turn) % all.len()];
                             let arrivals = messages::arrivals(step, system, &memo, terms);
-                            let chosen = (!arrivals.is_empty()).then(|| dice.roll() as usize % arrivals.len());
+                            let chosen = (!arrivals.is_empty())
+                                .then(|| dice.roll() as usize % arrivals.len());
                             let mark = memo.mark();
-                            chosen.iter().flat_map(|c| &arrivals[*c]).for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
+                            chosen
+                                .iter()
+                                .flat_map(|c| &arrivals[*c])
+                                .for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
                             let mut pick = |s| dice.pick(s);
                             let runs = !step.drawn
-                                && step.when.iter().all(|t| terms.value(*t, &mut memo, &mut pick).word() == 1)
-                                && !step.sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut pick).word() == 1);
+                                && step
+                                    .when
+                                    .iter()
+                                    .all(|t| terms.value(*t, &mut memo, &mut pick).word() == 1)
+                                && !step.sites.iter().any(|s| {
+                                    s.kind.ends()
+                                        && terms.value(s.when, &mut memo, &mut pick).word() == 1
+                                });
                             if runs {
                                 if matches!(schedule, Schedule::Bursts) {
                                     order[..=n].rotate_right(1);
                                 }
-                                next = Some(after.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut pick))).collect());
+                                next = Some(
+                                    after
+                                        .iter()
+                                        .map(|t| t.map(|t| terms.value(t, &mut memo, &mut pick)))
+                                        .collect(),
+                                );
                                 break;
                             }
                             memo.back(mark);

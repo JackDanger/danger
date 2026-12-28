@@ -30,7 +30,11 @@ pub fn variant_test<'a>(program: &'a Program, cond: &[Token]) -> Option<(&'a str
         [bang, v] if bang.is("!") => (v, false),
         _ => return None,
     };
-    program.variants.iter().find(|v| token.is(&v.name)).map(|v| (v.name.as_str(), value))
+    program
+        .variants
+        .iter()
+        .find(|v| token.is(&v.name))
+        .map(|v| (v.name.as_str(), value))
 }
 
 /// Visit the statements that the selection leaves reachable.
@@ -42,11 +46,21 @@ fn reachable<'a>(
     visit: &mut dyn FnMut(&'a Stmt, bool),
 ) {
     for s in stmts {
-        if let StmtKind::If { cond, then, otherwise } = &s.kind {
-            let known = variant_test(program, cond)
-                .and_then(|(name, value)| Some(selection.iter().find(|(n, _)| *n == name)?.1 == value));
+        if let StmtKind::If {
+            cond,
+            then,
+            otherwise,
+        } = &s.kind
+        {
+            let known = variant_test(program, cond).and_then(|(name, value)| {
+                Some(selection.iter().find(|(n, _)| *n == name)?.1 == value)
+            });
             if let Some(taken) = known {
-                let branch = if taken { Some(then) } else { otherwise.as_ref() };
+                let branch = if taken {
+                    Some(then)
+                } else {
+                    otherwise.as_ref()
+                };
                 if let Some(branch) = branch {
                     reachable(program, selection, branch, repeated, visit);
                 }
@@ -65,7 +79,10 @@ fn op_tokens<'a>(op: &'a Op, visit: &mut dyn FnMut(&'a Token)) {
         index.iter().for_each(&mut *visit);
     }
     match op {
-        Op::Load { until: Some((_, ts)), .. }
+        Op::Load {
+            until: Some((_, ts)),
+            ..
+        }
         | Op::Store { value: ts, .. }
         | Op::Swap { value: ts, .. }
         | Op::Fetch { value: ts, .. }
@@ -81,20 +98,41 @@ fn tokens<'a>(stmt: &'a Stmt, visit: &mut dyn FnMut(&'a Token)) {
         op_tokens(op, visit);
     }
     match &stmt.kind {
-        StmtKind::Let { aux: false, rhs: Rhs::Expr(ts), .. }
+        StmtKind::Let {
+            aux: false,
+            rhs: Rhs::Expr(ts),
+            ..
+        }
         | StmtKind::Rust(ts)
         | StmtKind::If { cond: ts, .. }
         | StmtKind::While { cond: ts, .. }
         | StmtKind::For { iter: ts, .. }
-        | StmtKind::Start { member: Some(ts), .. } => ts.iter().for_each(visit),
-        StmtKind::Send { target, message, .. } => target.iter().chain(message).for_each(visit),
+        | StmtKind::Start {
+            member: Some(ts), ..
+        } => ts.iter().for_each(visit),
+        StmtKind::Send {
+            target, message, ..
+        } => target.iter().chain(message).for_each(visit),
         StmtKind::Lock { index, until, .. } => index.iter().chain(until).flatten().for_each(visit),
-        StmtKind::Match { scrutinee, arms, .. } => {
-            scrutinee.iter().chain(arms.iter().flat_map(|(p, _)| p)).for_each(visit);
+        StmtKind::Match {
+            scrutinee, arms, ..
+        } => {
+            scrutinee
+                .iter()
+                .chain(arms.iter().flat_map(|(p, _)| p))
+                .for_each(visit);
         }
-        StmtKind::Receive { arms, defers, timeout, .. } => {
+        StmtKind::Receive {
+            arms,
+            defers,
+            timeout,
+            ..
+        } => {
             for arm in arms {
-                arm.pattern.iter().chain(arm.guard.iter().flatten()).for_each(&mut *visit);
+                arm.pattern
+                    .iter()
+                    .chain(arm.guard.iter().flatten())
+                    .for_each(&mut *visit);
             }
             let duration = timeout.iter().flat_map(|t| &t.duration).flatten();
             defers.iter().flatten().chain(duration).for_each(visit);
@@ -134,12 +172,18 @@ pub fn touches(proc: &Proc, word: &str) -> bool {
 /// The type of each binding of `name` in the process, `None` where it is not written.
 fn bindings<'a>(proc: &'a Proc, name: &str) -> Vec<Option<&'a str>> {
     let mut types = Vec::new();
-    if proc.index.as_ref().is_some_and(|(index, _, _)| index == name) {
+    if proc
+        .index
+        .as_ref()
+        .is_some_and(|(index, _, _)| index == name)
+    {
         types.push(Some("usize"));
     }
     walk_all(&proc.body, &mut |s| {
         let untyped = match &s.kind {
-            StmtKind::Let { name: bound, ty, .. } => {
+            StmtKind::Let {
+                name: bound, ty, ..
+            } => {
                 if bound == name {
                     types.push(match ty.as_deref() {
                         Some([ty]) => Some(ty.text.as_str()),
@@ -155,7 +199,8 @@ fn bindings<'a>(proc: &'a Proc, name: &str) -> Vec<Option<&'a str>> {
                 .iter()
                 .any(|a| a.from.as_deref() == Some(name) || a.pattern.iter().any(|t| t.is(name))),
             StmtKind::Rust(ts) => {
-                ts.iter().any(|t| matches!(t.text.as_str(), "let" | "fn" | "use" | "macro_rules" | "|"))
+                ts.iter()
+                    .any(|t| matches!(t.text.as_str(), "let" | "fn" | "use" | "macro_rules" | "|"))
                     && ts.iter().any(|t| t.is(name))
             }
             _ => false,
@@ -218,7 +263,8 @@ pub fn arithmetic(program: &Program, proc: &Proc, expr: &[Token], changing: Opti
                 name => {
                     operand = true;
                     if t.kind == Kind::Literal {
-                        return name.starts_with(|c: char| c.is_ascii_digit()) && !name.contains('.');
+                        return name.starts_with(|c: char| c.is_ascii_digit())
+                            && !name.contains('.');
                     }
                     let param = program.params.iter().find(|p| p.name == name);
                     let ty = match param {
@@ -237,7 +283,11 @@ pub fn arithmetic(program: &Program, proc: &Proc, expr: &[Token], changing: Opti
 impl Flow {
     pub fn of(program: &Program, selection: &Selection) -> Flow {
         let mut flow = Flow {
-            words: program.shared.iter().map(|s| (s.name.clone(), Word::default())).collect(),
+            words: program
+                .shared
+                .iter()
+                .map(|s| (s.name.clone(), Word::default()))
+                .collect(),
             interleaved: true,
             closed: program.requires_mir_explorer().is_none(),
         };
@@ -267,7 +317,10 @@ impl Flow {
         }
         for (name, word) in &mut flow.words {
             if mentioned.contains(name.as_str()) {
-                *word = Word { observed: true, awaited: true };
+                *word = Word {
+                    observed: true,
+                    awaited: true,
+                };
             }
         }
         flow

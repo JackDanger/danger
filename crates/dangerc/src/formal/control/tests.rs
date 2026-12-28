@@ -40,7 +40,11 @@ fn attempt(source: &str, variants: &[&str]) -> Result<Report, String> {
 fn proof(source: &str) -> Certificate {
     let report = attempt(source, &[]).unwrap();
     assert!(report.proved, "{:?}", report.findings);
-    report.findings.into_iter().find_map(|f| f.certificate).unwrap()
+    report
+        .findings
+        .into_iter()
+        .find_map(|f| f.certificate)
+        .unwrap()
 }
 
 fn proves(source: &str, variants: &[&str]) -> bool {
@@ -49,7 +53,10 @@ fn proves(source: &str, variants: &[&str]) -> bool {
 
 fn refused(source: &str, line: u32, what: &str) {
     match attempt(source, &[]) {
-        Err(reason) => assert!(reason.contains(&format!("line {line}: ")) && reason.contains(what), "{reason}"),
+        Err(reason) => assert!(
+            reason.contains(&format!("line {line}: ")) && reason.contains(what),
+            "{reason}"
+        ),
         Ok(report) => panic!("{what}: {:?}", report.findings),
     }
 }
@@ -73,7 +80,11 @@ fn a_ticket_lock_excludes_every_number_of_processes() {
     }
     let proof = proof(TICKET);
     assert_eq!(proof.params, [("N".to_owned(), ParamScope::Every)]);
-    assert_eq!(proof.arithmetic, Arithmetic::UntilOverflow, "more processes than tickets share one");
+    assert_eq!(
+        proof.arithmetic,
+        Arithmetic::UntilOverflow,
+        "more processes than tickets share one"
+    );
     assert!(!proves(TICKET, &["torn"]));
 }
 
@@ -104,7 +115,10 @@ fn a_constraint_on_a_param_is_part_of_the_proof() {
         )
     };
     let kept = proof(&source("constraint N < 3;"));
-    assert_eq!((kept.params, kept.assumptions.len()), (vec![("N".to_owned(), ParamScope::Every)], 1));
+    assert_eq!(
+        (kept.params, kept.assumptions.len()),
+        (vec![("N".to_owned(), ParamScope::Every)], 1)
+    );
     assert!(!proves(&source("constraint N < 5;"), &[]));
 }
 
@@ -123,7 +137,11 @@ fn a_claim_that_a_run_breaks_leaves_the_others_to_be_proved() {
     )
     .unwrap();
     assert!(!report.proved && report.broken);
-    let proved: Vec<String> = report.findings.iter().filter_map(|f| Some(f.certificate.as_ref()?.invariant.clone())).collect();
+    let proved: Vec<String> = report
+        .findings
+        .iter()
+        .filter_map(|f| Some(f.certificate.as_ref()?.invariant.clone()))
+        .collect();
     assert_eq!(proved, ["right"]);
 }
 
@@ -134,11 +152,19 @@ fn a_queue_with_a_free_number_of_producers_is_proved() {
     }
     let queue = include_str!("../../../../../examples/mpmc_queue.dg");
     let kept = proof(queue);
-    let scope = |name: &str| kept.params.iter().find(|p| p.0 == name).map(|p| p.1.clone());
+    let scope = |name: &str| {
+        kept.params
+            .iter()
+            .find(|p| p.0 == name)
+            .map(|p| p.1.clone())
+    };
     assert_eq!(scope("PRODUCERS"), Some(ParamScope::Every));
     assert_eq!(scope("PER_PRODUCER"), Some(ParamScope::Every));
     assert_ne!(scope("CAP"), Some(ParamScope::Every));
-    assert!(!proves(&queue.replace("constraint CAP >= 2;", ""), &[]), "one slot cannot tell a free one from a full one");
+    assert!(
+        !proves(&queue.replace("constraint CAP >= 2;", ""), &[]),
+        "one slot cannot tell a free one from a full one"
+    );
 }
 
 #[test]
@@ -155,7 +181,9 @@ fn a_shipped_variant_that_breaks_an_invariant_is_never_proved() {
         include_str!("../../../../../examples/three_counters.dg"),
     ] {
         for expected in &model(source).expectations {
-            let Verdict::Violates(name) = &expected.verdict else { continue };
+            let Verdict::Violates(name) = &expected.verdict else {
+                continue;
+            };
             let program = model(source);
             if !program.invariants.iter().any(|i| i.name == *name) {
                 continue;
@@ -163,8 +191,17 @@ fn a_shipped_variant_that_breaks_an_invariant_is_never_proved() {
             tried += 1;
             let _alone = alone();
             if let Ok(report) = prove(&Job::new("test", &program, &expected.variants, BUDGET)) {
-                let broken = report.findings.iter().find(|f| f.message.contains(&format!("`{name}`"))).unwrap();
-                assert_eq!(broken.severity, Severity::Error, "{name} {:?}", expected.variants);
+                let broken = report
+                    .findings
+                    .iter()
+                    .find(|f| f.message.contains(&format!("`{name}`")))
+                    .unwrap();
+                assert_eq!(
+                    broken.severity,
+                    Severity::Error,
+                    "{name} {:?}",
+                    expected.variants
+                );
             }
         }
     }
@@ -178,7 +215,10 @@ fn the_shipped_peterson_and_stale_generation_are_proved() {
     }
     let peterson = proof(include_str!("../../../../../examples/peterson.dg"));
     assert_eq!(peterson.params, [("ROUNDS".to_owned(), ParamScope::Every)]);
-    assert_eq!((peterson.arithmetic, peterson.order), (Arithmetic::Wraps, MemoryOrder::SequentiallyConsistent));
+    assert_eq!(
+        (peterson.arithmetic, peterson.order),
+        (Arithmetic::Wraps, MemoryOrder::SequentiallyConsistent)
+    );
     proof(include_str!("../../../../../examples/stale_generation.dg"));
 }
 
@@ -197,7 +237,10 @@ fn a_mutex_a_log_and_a_param_do_not_stop_a_proof() {
         )
     };
     let proof = proof(&source("g.used += 1;"));
-    assert!(proof.params.iter().all(|(_, scope)| *scope == ParamScope::Every));
+    assert!(proof
+        .params
+        .iter()
+        .all(|(_, scope)| *scope == ParamScope::Every));
     assert_eq!(proof.arithmetic, Arithmetic::Wraps);
     assert!(!proves(&source("g.used += 2;"), &[]));
 }
@@ -215,7 +258,10 @@ fn a_weak_ordering_carries_no_sequential_proof() {
             invariant seen: !wrong;"
         )
     };
-    assert_eq!(proof(&source("", "")).order, MemoryOrder::SequentiallyConsistent);
+    assert_eq!(
+        proof(&source("", "")).order,
+        MemoryOrder::SequentiallyConsistent
+    );
     assert!(!proves(&source("@relaxed", "@relaxed"), &[]));
     let beside = "shared hint: u64 = 0; shared n: u8 = 0;
         proc p { store@relaxed hint = 1; let h = load@relaxed hint; if h < 9 { store n = 1; } } invariant small: n <= 1;";
@@ -272,7 +318,10 @@ proc client[i in 0..2] daemon mailbox<Msg>(KIND) {
 ";
 
 fn requests(kind: &str, claim: &str) -> String {
-    format!("{}invariant claim: {claim};", REQUESTS.replace("(KIND)", kind))
+    format!(
+        "{}invariant claim: {claim};",
+        REQUESTS.replace("(KIND)", kind)
+    )
 }
 
 #[test]
@@ -284,7 +333,13 @@ fn an_answer_is_the_one_that_was_asked_for() {
     for kind in ["", "(unordered)", "(unordered, lossy, duplicating)"] {
         assert!(proves(&requests(kind, own), &[]), "{kind}");
     }
-    assert!(!proves(&requests("", "forall i in 0..2 { !client[i].at(answered) || client[i].got == 1 }"), &[]));
+    assert!(!proves(
+        &requests(
+            "",
+            "forall i in 0..2 { !client[i].at(answered) || client[i].got == 1 }"
+        ),
+        &[]
+    ));
 }
 
 #[test]
@@ -306,7 +361,8 @@ fn a_message_received_was_sent() {
         return;
     }
     let genuine = "forall Msg::Answer { n } to client[i] in received { sent(Msg::Answer { n } from server to client[i]) }";
-    let asked = "forall Msg::Answer { n } in sent { exists Msg::Ask { n: m, .. } in received { m == n } }";
+    let asked =
+        "forall Msg::Answer { n } in sent { exists Msg::Ask { n: m, .. } in received { m == n } }";
     assert!(proves(&requests("(lossy, duplicating)", genuine), &[]));
     assert!(proves(&requests("(lossy, duplicating)", asked), &[]));
     assert!(!proves(&requests("", "!received(Msg::Answer { .. })"), &[]));
@@ -334,9 +390,18 @@ fn a_reply_goes_to_the_sender_whatever_it_is_called() {
     let source = |claim: &str| {
         format!("enum Ask {{ Up {{ n: u8 }} }}\n#[derive(Clone, Copy)]\nenum Answer {{ Got {{ n: u8 }} }}\nproc keeper daemon mailbox<Ask, reply Answer> {{ loop {{ receive {{ Ask::Up {{ n }} from user => {{ send to user: Answer::Got {{ n }}; }} }} }} }}\nproc user[u in 0..2] mailbox<Answer> {{ send to keeper: Ask::Up {{ n: u as u8 }}; receive {{ Answer::Got {{ .. }} => {{}} }} }}\ninvariant asked: forall Ask::Up {{ n }} from user[u] in sent {{ n == u as u8 }};\ninvariant claim: {claim};")
     };
-    assert!(proves(&source("forall Answer::Got { n } to user[u] in sent { n == u as u8 }"), &[]));
-    assert!(!proves(&source("!sent(Answer::Got { .. } to user[1])"), &[]));
-    assert!(!proves(&source("!sent(Answer::Got { .. } to user[0])"), &[]));
+    assert!(proves(
+        &source("forall Answer::Got { n } to user[u] in sent { n == u as u8 }"),
+        &[]
+    ));
+    assert!(!proves(
+        &source("!sent(Answer::Got { .. } to user[1])"),
+        &[]
+    ));
+    assert!(!proves(
+        &source("!sent(Answer::Got { .. } to user[0])"),
+        &[]
+    ));
 }
 
 #[test]
@@ -344,9 +409,17 @@ fn a_claim_reads_who_has_started() {
     if !live_z3() {
         return;
     }
-    let claim = |c: &str| format!("{TOKEN}lemma passed: forall Msg::Token {{ .. }} to node[t] in sent {{ t == 1 || node[1].started() && node[1].mine == 1 }};\nlemma taken: node[0].mine == 0 || node[1].mine == 1;\ninvariant claim: {c};");
-    assert!(proves(&claim("!told || (node[1].started() && node[1].mine == 1)"), &[]));
-    assert!(!proves(&claim("!node[0].started() || node[1].started()"), &[]));
+    let claim = |c: &str| {
+        format!("{TOKEN}lemma passed: forall Msg::Token {{ .. }} to node[t] in sent {{ t == 1 || node[1].started() && node[1].mine == 1 }};\nlemma taken: node[0].mine == 0 || node[1].mine == 1;\ninvariant claim: {c};")
+    };
+    assert!(proves(
+        &claim("!told || (node[1].started() && node[1].mine == 1)"),
+        &[]
+    ));
+    assert!(!proves(
+        &claim("!node[0].started() || node[1].started()"),
+        &[]
+    ));
 }
 
 #[test]
@@ -385,16 +458,27 @@ fn a_busy_machine_reaches_the_same_proofs() {
         return;
     }
     let shipped = |name: &str| {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(name);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(name);
         std::fs::read_to_string(path).unwrap()
     };
     let sources = [shipped("peterson.dg"), shipped("stale_generation.dg")];
-    let all = || sources.iter().map(|s| format!("{:?}", attempt(s, &[]).unwrap().findings)).collect::<Vec<_>>();
+    let all = || {
+        sources
+            .iter()
+            .map(|s| format!("{:?}", attempt(s, &[]).unwrap().findings))
+            .collect::<Vec<_>>()
+    };
     let quiet = all();
     let done = std::sync::atomic::AtomicBool::new(false);
     let busy = std::thread::scope(|scope| {
         for _ in 0..2 * std::thread::available_parallelism().map_or(2, usize::from) {
-            scope.spawn(|| while !done.load(std::sync::atomic::Ordering::Relaxed) { std::hint::spin_loop() });
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::spin_loop()
+                }
+            });
         }
         let busy = std::panic::catch_unwind(std::panic::AssertUnwindSafe(all));
         done.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -456,7 +540,11 @@ fn a_sum_of_untyped_literals_takes_the_type_of_its_use() {
     proof(&ok);
     let report = attempt(&format!("{program}invariant bits: {count} <= 1;"), &[]).unwrap();
     assert!(!report.proved, "{:?}", report.findings);
-    refused(&format!("{program}invariant bits: (if b {{ 1 }} else {{ 200 }}) + 100 > a;"), 4, "integer type is not written");
+    refused(
+        &format!("{program}invariant bits: (if b {{ 1 }} else {{ 200 }}) + 100 > a;"),
+        4,
+        "integer type is not written",
+    );
 }
 
 /// The process that sets the flag names the cell, and later the claim itself says that there is one.
@@ -475,14 +563,36 @@ fn a_claim_that_some_cell_exists_in_a_range_of_any_size_is_proved() {
     let scope = |claim: &str| {
         let program = model(&source(claim));
         let _alone = alone();
-        let report = prove(&Job { reduce: Some(super::REDUCING), ..Job::new("test", &program, &[], BUDGET) }).unwrap();
-        report.proved.then(|| report.findings.into_iter().find_map(|f| f.certificate).unwrap().params)
+        let report = prove(&Job {
+            reduce: Some(super::REDUCING),
+            ..Job::new("test", &program, &[], BUDGET)
+        })
+        .unwrap();
+        report.proved.then(|| {
+            report
+                .findings
+                .into_iter()
+                .find_map(|f| f.certificate)
+                .unwrap()
+                .params
+        })
     };
     let every = |name: &str| (name.to_owned(), ParamScope::Every);
-    assert_eq!(scope("!any || exists k in 0..K { flag[k] }"), Some(vec![every("N"), every("K")]));
-    for wrong in ["any || exists k in 0..K { flag[k] }", "!any || exists k in 1..K { flag[k] }", "!any || !exists k in 0..K { flag[k] }"] {
+    assert_eq!(
+        scope("!any || exists k in 0..K { flag[k] }"),
+        Some(vec![every("N"), every("K")])
+    );
+    for wrong in [
+        "any || exists k in 0..K { flag[k] }",
+        "!any || exists k in 1..K { flag[k] }",
+        "!any || !exists k in 0..K { flag[k] }",
+    ] {
         let report = attempt(&source(wrong), &[]).unwrap();
-        assert!(!report.proved && report.broken, "{wrong}: {:?}", report.findings);
+        assert!(
+            !report.proved && report.broken,
+            "{wrong}: {:?}",
+            report.findings
+        );
     }
 }
 
@@ -493,8 +603,18 @@ fn a_ring_whose_length_only_the_number_of_workers_bounds_is_proved() {
     }
     let source = include_str!("../../../../../examples/gzippy_ring.dg");
     let certificate = proof(source);
-    assert!(certificate.params.iter().all(|(_, scope)| *scope == ParamScope::Every), "{:?}", certificate.params);
-    let short = source.replace("blocks_written + SLOTS as u64 + WORKERS as u64", "blocks_written + SLOTS as u64");
+    assert!(
+        certificate
+            .params
+            .iter()
+            .all(|(_, scope)| *scope == ParamScope::Every),
+        "{:?}",
+        certificate.params
+    );
+    let short = source.replace(
+        "blocks_written + SLOTS as u64 + WORKERS as u64",
+        "blocks_written + SLOTS as u64",
+    );
     assert!(short != source && !proves(&short, &[]));
 }
 
@@ -514,7 +634,9 @@ fn a_count_says_nothing_once_its_sum_wraps() {
             invariant few: {claim};\n"
         )
     };
-    let idle = |p: &str| format!("({p}.at(\"start\") || {p}.at(\"t = load x\") || {p}.at(\"cas x : t => t + 1\") || {p}.done())");
+    let idle = |p: &str| {
+        format!("({p}.at(\"start\") || {p}.at(\"t = load x\") || {p}.at(\"cas x : t => t + 1\") || {p}.done())")
+    };
     let facts = [
         "y <= x".to_owned(),
         "forall j in y..x { exists w in 0..N { !p[w].at(\"start\") && !p[w].at(\"t = load x\") && !p[w].at(\"cas x : t => t + 1\") && !p[w].done() && p[w].t == j } }".to_owned(),
@@ -525,9 +647,16 @@ fn a_count_says_nothing_once_its_sum_wraps() {
     ];
     let _alone = super::alone();
     super::BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
-    let few = ["x.wrapping_sub(y) <= N as u64", "x == y || x <= y.wrapping_add(N as u64)"].map(|claim| {
+    let few = [
+        "x.wrapping_sub(y) <= N as u64",
+        "x == y || x <= y.wrapping_add(N as u64)",
+    ]
+    .map(|claim| {
         let program = crate::parser::parse(crate::lexer::lex(&source(claim)).unwrap()).unwrap();
-        let texts: Vec<String> = [claim.to_owned()].into_iter().chain(facts.iter().cloned()).collect();
+        let texts: Vec<String> = [claim.to_owned()]
+            .into_iter()
+            .chain(facts.iter().cloned())
+            .collect();
         super::covers(&program, 200_000_000, &texts, true).and_then(|proved| proved[0])
     });
     super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -550,7 +679,11 @@ fn what_a_claim_said_to_exist_is_a_witness_after_the_step() {
     ]
     .map(str::to_owned);
     let _alone = super::alone();
-    let some = [source.to_owned(), source.replace("store y = 1", "store flag[0] = false")].map(|source| {
+    let some = [
+        source.to_owned(),
+        source.replace("store y = 1", "store flag[0] = false"),
+    ]
+    .map(|source| {
         let program = crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap();
         super::covers(&program, BUDGET, &texts, true).and_then(|proved| proved[0])
     });
@@ -570,9 +703,20 @@ fn a_claim_that_needs_too_much_leaves_the_others_proved() {
     let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
     let _alone = super::alone();
     let report = prove(&Job::new("test", &program, &[], 8_000_000)).unwrap();
-    let verdict = |name: &str| report.findings.iter().find(|f| f.message.contains(&format!("`{name}`"))).map(|f| f.severity);
+    let verdict = |name: &str| {
+        report
+            .findings
+            .iter()
+            .find(|f| f.message.contains(&format!("`{name}`")))
+            .map(|f| f.severity)
+    };
     let (pass, error) = (Some(Severity::Pass), Some(Severity::Error));
-    assert_eq!([verdict("low"), verdict("hard"), verdict("up")], [pass, error, pass], "{:?}", report.findings);
+    assert_eq!(
+        [verdict("low"), verdict("hard"), verdict("up")],
+        [pass, error, pass],
+        "{:?}",
+        report.findings
+    );
     assert!(!report.proved);
 }
 
@@ -582,7 +726,9 @@ fn a_search_through_a_range_in_a_step_is_refused() {
     if !live_z3() {
         return;
     }
-    let source = |step: &str| format!("shared x: u64 = 3;\nshared y: u8 = 0;\nproc p {{ let v = load x;\n{step} }}\ninvariant never: y == 0;");
+    let source = |step: &str| {
+        format!("shared x: u64 = 3;\nshared y: u8 = 0;\nproc p {{ let v = load x;\n{step} }}\ninvariant never: y == 0;")
+    };
     for step in [
         "let mut ok: bool = (0..v).any(|j| j == 1); if ok { store y = 1; }",
         "let mut ok: bool = !(0..v).all(|j| j != 1); if ok { store y = 1; }",
@@ -600,12 +746,22 @@ fn a_search_through_a_range_in_a_step_is_refused() {
     ] {
         refused(&source(step), 4, what);
     }
-    let within = |at: u64| source(&format!("let mut ok: bool = (0..v).contains(&{at}); if ok {{ store y = 1; }}"));
+    let within = |at: u64| {
+        source(&format!(
+            "let mut ok: bool = (0..v).contains(&{at}); if ok {{ store y = 1; }}"
+        ))
+    };
     assert!(proves(&within(3), &[]) && !proves(&within(2), &[]));
     let function = "fn some(v: u64) -> bool { (0..v).any(|j| j == 1) }\nshared x: u64 = 3; shared y: u8 = 0;\nproc p { let v = load x; if some(v) { store y = 1; } }\ninvariant never: y == 0;";
     refused(function, 1, "has to be exact");
-    assert!(proves(&source("assert!((0..v).all(|j| j < 3)); store x = 2;").replace("y == 0", "x <= 3"), &[]));
-    assert!(!proves(&source("if (0..3).any(|j| j == v - 2) { store y = 1; }"), &[]));
+    assert!(proves(
+        &source("assert!((0..v).all(|j| j < 3)); store x = 2;").replace("y == 0", "x <= 3"),
+        &[]
+    ));
+    assert!(!proves(
+        &source("if (0..3).any(|j| j == v - 2) { store y = 1; }"),
+        &[]
+    ));
 }
 
 /// A search in a claim may miss only where that makes the claim harder to prove, and what stands
@@ -615,21 +771,32 @@ fn a_search_in_a_claim_never_helps_to_prove_it() {
     if !live_z3() {
         return;
     }
-    let source = |claim: &str| format!("fn clear(y: u8) -> bool {{ assert!(y == 0); true }}\nshared n: u64 = 9;\nshared y: u8 = 0;\nproc p {{ store y = 1; }}\n{claim}");
+    let source = |claim: &str| {
+        format!("fn clear(y: u8) -> bool {{ assert!(y == 0); true }}\nshared n: u64 = 9;\nshared y: u8 = 0;\nproc p {{ store y = 1; }}\n{claim}")
+    };
     let far = "(0..n).any(|j| j == 7)";
     for claim in [
         format!("invariant c: !({far}) || y == 0;"),
         format!("invariant c: {{ let a: bool = {far}; !a || y == 0 }};"),
         format!("lemma c: !({far}) || y == 0;"),
-        format!("transition c: !({}) || y == 0;", far.replace("n)", "old.n)")),
+        format!(
+            "transition c: !({}) || y == 0;",
+            far.replace("n)", "old.n)")
+        ),
         format!("invariant c: ({far} && clear(y)) || y == 1;"),
         "invariant c: (!(0..n).all(|j| j != 7) && clear(y)) || y == 1;".to_owned(),
     ] {
         assert!(!proves(&source(&claim), &[]), "{claim}");
     }
-    let spills = attempt(&source("invariant c: (0..n).any(|j| j == 1 || (j as u8 + 249) > 0);"), &[]);
+    let spills = attempt(
+        &source("invariant c: (0..n).any(|j| j == 1 || (j as u8 + 249) > 0);"),
+        &[],
+    );
     let findings = spills.map_or_else(|_| Vec::new(), |r| r.findings);
-    let covers = findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.arithmetic == Arithmetic::Wraps);
+    let covers = findings
+        .iter()
+        .filter_map(|f| f.certificate.as_ref())
+        .any(|c| c.arithmetic == Arithmetic::Wraps);
     assert!(!covers, "{findings:?}");
 }
 
@@ -659,7 +826,10 @@ fn what_stands_beside_a_quantifier_is_read_even_if_it_found_nothing() {
         })
         .collect();
     super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(covers, [false, false, false, true, false, false, false, true]);
+    assert_eq!(
+        covers,
+        [false, false, false, true, false, false, false, true]
+    );
 }
 
 /// Each claim is false, and was once within reach of a proof that took what errs on the safe side
@@ -669,7 +839,9 @@ fn what_errs_on_the_safe_side_is_never_taken_as_exact() {
     if !live_z3() {
         return;
     }
-    let step = |body: &str| format!("shared x: u64 = 3;\nshared y: u8 = 0;\nproc p {{ let v: u64 = load x; {body} }}\ninvariant never: y == 0;\n");
+    let step = |body: &str| {
+        format!("shared x: u64 = 3;\nshared y: u8 = 0;\nproc p {{ let v: u64 = load x; {body} }}\ninvariant never: y == 0;\n")
+    };
     let given = |constraint: &str| {
         format!("param N: u64 = 6;\nparam M: u64 = 9;\nmodel {{ constraint {constraint}; }}\nshared y: u8 = 0;\nproc p {{ if N <= 5 {{ store y = 1; }} }}\ninvariant never: y == 0;\n")
     };
@@ -743,7 +915,13 @@ fn an_assertion_about_every_member_still_counts() {
     let source = "param N: u64 = 2;\nshared y: u64 = 0;\nproc p { let v: u64 = 3; assert!((0..N).all(|j| j < N)); store y = v; }\ninvariant few: y <= 3;\n";
     let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
     let _alone = super::alone();
-    assert_eq!(super::answered(&program, 60_000_000), Ok(vec![Some(super::Limits { pinned: false, given: [false, false] })]));
+    assert_eq!(
+        super::answered(&program, 60_000_000),
+        Ok(vec![Some(super::Limits {
+            pinned: false,
+            given: [false, false]
+        })])
+    );
 }
 
 /// Another process may see what a step wrote before the same step panics, so a claim that is false
@@ -756,12 +934,27 @@ fn a_write_that_a_panic_follows_is_proved_given_that_panic() {
     let given = |step: &str, claim: &str| {
         let source = format!("shared y: u64 = 0;\nproc p {{ {step} }}\nproc q {{ let v: u64 = load y; }}\ninvariant even: {claim};\n");
         let program = crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap();
-        super::answered(&program, 60_000_000).unwrap().remove(0).map(|l| l.given)
+        super::answered(&program, 60_000_000)
+            .unwrap()
+            .remove(0)
+            .map(|l| l.given)
     };
     let _alone = super::alone();
-    assert_eq!(given("store y = 1; assert!(1 > 2);", "y % 2 == 0"), Some([true, false]));
-    assert_eq!(given("store y = 1; let h: u8 = load y as u8; let k: u8 = h + 255; store y = 2;", "y % 2 == 0"), None);
-    assert_eq!(given("store y = 2; assert!(2 > 1);", "y % 2 == 0"), Some([false, false]));
+    assert_eq!(
+        given("store y = 1; assert!(1 > 2);", "y % 2 == 0"),
+        Some([true, false])
+    );
+    assert_eq!(
+        given(
+            "store y = 1; let h: u8 = load y as u8; let k: u8 = h + 255; store y = 2;",
+            "y % 2 == 0"
+        ),
+        None
+    );
+    assert_eq!(
+        given("store y = 2; assert!(2 > 1);", "y % 2 == 0"),
+        Some([false, false])
+    );
     assert_eq!(given("store y = 1; assert!(2 > 1);", "y % 2 == 0"), None);
 }
 
@@ -815,7 +1008,11 @@ fn a_claim_that_divides_by_members_does_not_assume_that_none_is_zero() {
              proc w[i in 0..2] {{ store x = 1; aux {{ seen.insert(i as u64{value}); }} }}\ninvariant claim: {claim};"
         )
     };
-    for claim in ["seen.iter().all(|s| 1 / *s <= 1)", "seen.iter().all(|s| *s > 0 || 1 / *s == 7)", "seen.iter().filter(|s| **s < 1).all(|s| 1 / *s == 0)"] {
+    for claim in [
+        "seen.iter().all(|s| 1 / *s <= 1)",
+        "seen.iter().all(|s| *s > 0 || 1 / *s == 7)",
+        "seen.iter().filter(|s| **s < 1).all(|s| 1 / *s == 0)",
+    ] {
         assert!(!proves_unseen(&source("", claim)), "{claim}");
         assert!(proves_unseen(&source(" + 1", claim)), "{claim}");
     }
@@ -867,7 +1064,10 @@ fn a_set_known_only_in_part_answers_nothing_exactly() {
         assert!(!proves_unseen(&source("", &claim)), "{claim}");
     }
     assert!(proves_unseen(&source("found = false;", "!found")));
-    assert!(proves_unseen(&source("", "seen.iter().all(|s| *s <= u64::MAX) && !(seen.iter().any(|s| *s > u64::MAX))")));
+    assert!(proves_unseen(&source(
+        "",
+        "seen.iter().all(|s| *s <= u64::MAX) && !(seen.iter().any(|s| *s > u64::MAX))"
+    )));
 }
 
 /// The server hears from one sender, and the claim is about all of them.
@@ -909,9 +1109,17 @@ fn a_reply_that_is_refused_is_not_skipped() {
 
 /// What a claim's proofs cover, or the line and reason of the gap.
 fn claimed(found: &[Finding], id: &str) -> String {
-    let proofs = found.iter().filter_map(|f| f.certificate.as_ref()).filter(|c| c.invariant == id);
+    let proofs = found
+        .iter()
+        .filter_map(|f| f.certificate.as_ref())
+        .filter(|c| c.invariant == id);
     let covers = |c: &Certificate| {
-        let mut out: Vec<String> = c.params.iter().filter(|(_, s)| *s != ParamScope::Every).map(|(n, _)| format!("only the model's {n}")).collect();
+        let mut out: Vec<String> = c
+            .params
+            .iter()
+            .filter(|(_, s)| *s != ParamScope::Every)
+            .map(|(n, _)| format!("only the model's {n}"))
+            .collect();
         out.extend(c.assumptions.iter().chain(&c.bounds).cloned());
         if c.arithmetic != Arithmetic::Wraps {
             out.push("given overflow".into());
@@ -919,17 +1127,34 @@ fn claimed(found: &[Finding], id: &str) -> String {
         if !c.outlives_panics {
             out.push("given panic".into());
         }
-        if out.is_empty() { "whole".to_owned() } else { out.join(", ") }
+        if out.is_empty() {
+            "whole".to_owned()
+        } else {
+            out.join(", ")
+        }
     };
     let mut proved: Vec<String> = proofs.map(covers).collect();
     proved.sort();
-    let open = found.iter().filter(|f| f.subject.as_ref().is_some_and(|s| s.id == id));
+    let open = found
+        .iter()
+        .filter(|f| f.subject.as_ref().is_some_and(|s| s.id == id));
     let open = open.map(|f| {
         let about = f.subject.as_ref().unwrap();
-        assert!(about.declined || !about.next.is_empty(), "{id} has no next step");
-        format!("{} {}", f.line.map_or("open".into(), |l| format!("line {l}")), about.reason)
+        assert!(
+            about.declined || !about.next.is_empty(),
+            "{id} has no next step"
+        );
+        format!(
+            "{} {}",
+            f.line.map_or("open".into(), |l| format!("line {l}")),
+            about.reason
+        )
     });
-    proved.into_iter().chain(open).collect::<Vec<_>>().join("; ")
+    proved
+        .into_iter()
+        .chain(open)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn found(source: &str) -> Vec<Finding> {
@@ -957,7 +1182,10 @@ fn a_ticket_lock_keeps_its_claims_while_its_counters_wrap() {
     let long = "line 13 after 5 steps, one `worker` repeating lines 13, 15, 16, 17 4294967294 times overflows here. No run was taken that far: the solver shows that each round leads to the next, and the first and last rounds were worked out exactly";
     let found = found(TICKET);
     let claims = ["exclusion", "panic", "overflow", "deadlock"].map(|id| claimed(&found, id));
-    assert_eq!(claims, [&format!("{most}; given overflow"), "whole", long, most]);
+    assert_eq!(
+        claims,
+        [&format!("{most}; given overflow"), "whole", long, most]
+    );
 }
 
 const TAKEN: &str = "param N: usize = 8; model { N = 2; }
@@ -983,9 +1211,16 @@ fn a_ticket_that_each_process_takes_once_proves_every_claim_for_any_number() {
         ["mutex", "panic", "overflow", "deadlock"].map(|id| claimed(&found, id))
     };
     assert_eq!(every(TAKEN), ["whole"; 4]);
-    for (line, why) in [("store serving = t", "nobody serves the second ticket"), ("store serving = t + 2", "the second ticket is passed over"), ("fetch inside -= 0", "the first process keeps its turn")] {
+    for (line, why) in [
+        ("store serving = t", "nobody serves the second ticket"),
+        ("store serving = t + 2", "the second ticket is passed over"),
+        ("fetch inside -= 0", "the first process keeps its turn"),
+    ] {
         let [.., deadlock] = every(&TAKEN.replace("store serving = t + 1", line));
-        assert!(deadlock.starts_with("open") || deadlock.contains("a run reaches"), "{why}: {deadlock}");
+        assert!(
+            deadlock.starts_with("open") || deadlock.contains("a run reaches"),
+            "{why}: {deadlock}"
+        );
     }
 }
 
@@ -1010,18 +1245,32 @@ fn a_claim_may_count_the_processes_at_a_position() {
     let past = |op: &str| format!("(0..N).filter(|i| p[*i].at(past)).count() as u64 {op} x");
     let stays = "let _w: u64 = load x;";
     assert_eq!(settled(&source("3", stays, &past("<=")), "claim"), "whole");
-    assert!(!proves(&source("3", stays, &past("==")), &[]), "a process goes on");
+    assert!(
+        !proves(&source("3", stays, &past("==")), &[]),
+        "a process goes on"
+    );
     assert!(!proves(&source("3", stays, &past("<")), &[]));
     let count = |filter: &str| format!("(0..N).filter(|i| {filter}).count() as u64");
     let facts = [
-        format!("{} == {}", count("p[*i].at(\"fetch x += 1\")"), count("p[*i].at(\"let t: u64 = fetch x += 1\")")),
-        format!("{} == x", count("!p[*i].at(\"start\") && !p[*i].at(\"fetch x += 1\")")),
+        format!(
+            "{} == {}",
+            count("p[*i].at(\"fetch x += 1\")"),
+            count("p[*i].at(\"let t: u64 = fetch x += 1\")")
+        ),
+        format!(
+            "{} == x",
+            count("!p[*i].at(\"start\") && !p[*i].at(\"fetch x += 1\")")
+        ),
         format!("{} == x", count("!p[*i].at(\"fetch x += 1\")")),
     ];
     let program = model(&source("9", stays, "x <= N as u64"));
     let held = alone();
     let helped = super::helped(&program, BUDGET, &facts, true).unwrap();
-    assert_eq!((helped.proved, helped.facts), (true, vec![true, true, false]), "an access names the statement that keeps its result");
+    assert_eq!(
+        (helped.proved, helped.facts),
+        (true, vec![true, true, false]),
+        "an access names the statement that keeps its result"
+    );
     drop(held);
     let few = |n: u8| format!("(0..N).filter(|i| p[*i].at(past)).count() <= {n}");
     for n in [1, 2] {
@@ -1030,12 +1279,40 @@ fn a_claim_may_count_the_processes_at_a_position() {
     let turned = "x >= (0..N).filter(|i| p[*i].at(past)).count() as u64";
     assert!(proves(&source("3", stays, turned), &[]));
     let beside = |claim: &str| source("9", stays, &format!("forall a in 0..N {{ {claim} }}"));
-    assert!(proves(&beside("!p[a].at(past) || (0..N).filter(|i| p[*i].at(past)).count() >= 1"), &[]));
-    assert!(!proves(&beside("!p[a].at(past) || (0..N).filter(|i| p[*i].at(past)).count() == 1"), &[]));
-    assert!(!proves(&beside("(0..N).filter(|i| p[a].at(past)).count() == 0"), &[]), "the filter asks about `a`");
-    assert!(!proves(&beside("(0..N).filter(|a| p[*a].at(past)).count() == 0"), &[]), "the filter hides `a`");
-    let told = settled(&source("3", stays, "(0..N).filter(|i| p[*i].t == 1).count() as u64 <= x"), "claim");
-    assert!(told.contains("only the model's N"), "a kept count knows where processes are and no more: {told}");
+    assert!(proves(
+        &beside("!p[a].at(past) || (0..N).filter(|i| p[*i].at(past)).count() >= 1"),
+        &[]
+    ));
+    assert!(!proves(
+        &beside("!p[a].at(past) || (0..N).filter(|i| p[*i].at(past)).count() == 1"),
+        &[]
+    ));
+    assert!(
+        !proves(
+            &beside("(0..N).filter(|i| p[a].at(past)).count() == 0"),
+            &[]
+        ),
+        "the filter asks about `a`"
+    );
+    assert!(
+        !proves(
+            &beside("(0..N).filter(|a| p[*a].at(past)).count() == 0"),
+            &[]
+        ),
+        "the filter hides `a`"
+    );
+    let told = settled(
+        &source(
+            "3",
+            stays,
+            "(0..N).filter(|i| p[*i].t == 1).count() as u64 <= x",
+        ),
+        "claim",
+    );
+    assert!(
+        told.contains("only the model's N"),
+        "a kept count knows where processes are and no more: {told}"
+    );
 }
 
 #[test]
@@ -1043,14 +1320,19 @@ fn a_wait_that_some_process_ends_is_no_deadlock() {
     if !live_z3() {
         return;
     }
-    let spin = |unlock: &str| format!("{FREE} shared l: u8 = 0; proc p[i in 0..N] {{ let t = swap l = 1; if t == 1 {{ load l until |v| v == 0; }} else {{ {unlock} }} }}");
+    let spin = |unlock: &str| {
+        format!("{FREE} shared l: u8 = 0; proc p[i in 0..N] {{ let t = swap l = 1; if t == 1 {{ load l until |v| v == 0; }} else {{ {unlock} }} }}")
+    };
     assert_eq!(settled(&spin("store l = 0;"), "deadlock"), "whole");
     assert!(settled(&spin("store l = 1;"), "deadlock").contains("a run reaches"));
     let nested = |a: &str, b: &str| {
         format!("{FREE} shared m: Mutex<u8> = Mutex::new(0); shared k: Mutex<u8> = Mutex::new(0);
             proc p[i in 0..N] {{ lock g = m {{ lock h = k {{ }} }} }} proc q {{ lock g = {a} {{ lock h = {b} {{ }} }} }}")
     };
-    assert_eq!(every_builtin(&nested("m", "k")), ["whole", "whole", "whole"]);
+    assert_eq!(
+        every_builtin(&nested("m", "k")),
+        ["whole", "whole", "whole"]
+    );
     assert!(settled(&nested("k", "m"), "deadlock").contains("a run reaches"));
 }
 
@@ -1059,12 +1341,17 @@ fn a_wait_for_what_never_comes_is_a_deadlock_unless_a_daemon_waits() {
     if !live_z3() {
         return;
     }
-    let source = |daemon: &str| format!("shared x: u8 = 0; proc p {daemon} {{ load x until |v| v == 2; }} proc q {{ store x = 1; }}");
+    let source = |daemon: &str| {
+        format!("shared x: u8 = 0; proc p {daemon} {{ load x until |v| v == 2; }} proc q {{ store x = 1; }}")
+    };
     assert!(settled(&source(""), "deadlock").contains("a run reaches"));
     assert_eq!(settled(&source("daemon"), "deadlock"), "whole");
     let lock = "shared m: Mutex<u8> = Mutex::new(0); shared x: u8 = 0;
         proc p { lock g = m { load x until |v| v == 1; } } proc q daemon { lock g = m { } }";
-    assert!(settled(lock, "deadlock").contains("a run reaches"), "a daemon that waits for a lock counts");
+    assert!(
+        settled(lock, "deadlock").contains("a run reaches"),
+        "a daemon that waits for a lock counts"
+    );
 }
 
 #[test]
@@ -1083,17 +1370,31 @@ fn a_panic_is_ruled_out_or_reported_by_line() {
     if !live_z3() {
         return;
     }
-    let source = |step: &str| format!("shared x: u8 = 0; shared a: [u8; 3] = [0, 1, 2];\nproc p[i in 0..3] {{ let v = load x;\n{step}\nif v < 2 {{ store x = v + 1; }} }}");
+    let source = |step: &str| {
+        format!("shared x: u8 = 0; shared a: [u8; 3] = [0, 1, 2];\nproc p[i in 0..3] {{ let v = load x;\n{step}\nif v < 2 {{ store x = v + 1; }} }}")
+    };
     for (safe, reached) in [
         ("assert!(v <= 2);", "assert!(v < 2);"),
-        ("let _w = load a[v as usize];", "let _w = load a[v as usize + 1];"),
+        (
+            "let _w = load a[v as usize];",
+            "let _w = load a[v as usize + 1];",
+        ),
         ("let _w: u8 = 6 / (v + 1);", "let _w: u8 = 6 / v;"),
-        ("if v > 2 { panic!(\"no\"); }", "if v > 1 { panic!(\"no\"); }"),
-        ("let _w: u8 = (if v < 3 { Some(v) } else { None }).unwrap();", "let _w: u8 = (if v < 2 { Some(v) } else { None }).unwrap();"),
+        (
+            "if v > 2 { panic!(\"no\"); }",
+            "if v > 1 { panic!(\"no\"); }",
+        ),
+        (
+            "let _w: u8 = (if v < 3 { Some(v) } else { None }).unwrap();",
+            "let _w: u8 = (if v < 2 { Some(v) } else { None }).unwrap();",
+        ),
     ] {
         assert_eq!(settled(&source(safe), "panic"), "whole", "{safe}");
         let found = settled(&source(reached), "panic");
-        assert!(found.starts_with("line 3 a run reaches a panic"), "{reached}: {found}");
+        assert!(
+            found.starts_with("line 3 a run reaches a panic"),
+            "{reached}: {found}"
+        );
     }
 }
 
@@ -1102,13 +1403,21 @@ fn an_overflow_is_ruled_out_or_reported_by_line() {
     if !live_z3() {
         return;
     }
-    let source = |cap: u8| format!("shared x: u8 = 250;\nproc p[i in 0..2] {{ loop {{ let v = load x; if v < {cap} {{ cas x: v => v + 1; }}\nlet _w: u8 = v + 5; }} }}");
+    let source = |cap: u8| {
+        format!("shared x: u8 = 250;\nproc p[i in 0..2] {{ loop {{ let v = load x; if v < {cap} {{ cas x: v => v + 1; }}\nlet _w: u8 = v + 5; }} }}")
+    };
     assert_eq!(settled(&source(250), "overflow"), "whole");
     let found = settled(&source(253), "overflow");
-    assert!(found.starts_with("line 3 a run reaches an overflow"), "{found}");
+    assert!(
+        found.starts_with("line 3 a run reaches an overflow"),
+        "{found}"
+    );
     let shut = "shared x: u32 = 0; proc p { loop { let v = fetch x += 1; if v == 9 { load x until |w| w == 0; } } }";
     let found = settled(shut, "overflow");
-    assert!(!found.contains("times overflows here"), "the loop ends early: {found}");
+    assert!(
+        !found.contains("times overflows here"),
+        "the loop ends early: {found}"
+    );
 }
 
 /// Arithmetic outside the steps, with a version that never overflows and one that does for some
@@ -1119,12 +1428,25 @@ fn an_overflow_outside_the_steps_is_never_passed_over() {
         return;
     }
     let proc = "shared x: u8 = 1; proc p { let _w = load x; }";
-    let many = |range: &str| format!("param N: usize = 8; model {{ N = 2; }} shared x: u8 = 1; proc p[i in {range}] {{ let _w = load x; }}");
-    let array = |len: &str, more: u8| format!("param N: usize = 8; model {{ N = 2; }} shared a: [u8; {len}] = |k| (k % 200) as u8 + {more}; {proc}");
-    let limit = |more: u8| format!("param N: u8 = 8; model {{ N = 2; constraint N + {more} > 0; }} {proc}");
-    let message = |by: u8| format!("shared x: u8 = 1; proc p {{ let v = load x; log!(\"{{}}\", v - {by}); }}");
-    let assertion = |by: u8| format!("shared x: u8 = 1; proc p {{ let v = load x; assert!(v == 0, \"{{}}\", v - {by}); }}");
-    let weak = |by: u8| format!("fn less(v: u8) -> u8 {{ v - {by} }} shared w: u8 = less(1); proc p {{ store@relaxed w = 1; }}");
+    let many = |range: &str| {
+        format!("param N: usize = 8; model {{ N = 2; }} shared x: u8 = 1; proc p[i in {range}] {{ let _w = load x; }}")
+    };
+    let array = |len: &str, more: u8| {
+        format!("param N: usize = 8; model {{ N = 2; }} shared a: [u8; {len}] = |k| (k % 200) as u8 + {more}; {proc}")
+    };
+    let limit =
+        |more: u8| format!("param N: u8 = 8; model {{ N = 2; constraint N + {more} > 0; }} {proc}");
+    let message = |by: u8| {
+        format!("shared x: u8 = 1; proc p {{ let v = load x; log!(\"{{}}\", v - {by}); }}")
+    };
+    let assertion = |by: u8| {
+        format!(
+            "shared x: u8 = 1; proc p {{ let v = load x; assert!(v == 0, \"{{}}\", v - {by}); }}"
+        )
+    };
+    let weak = |by: u8| {
+        format!("fn less(v: u8) -> u8 {{ v - {by} }} shared w: u8 = less(1); proc p {{ store@relaxed w = 1; }}")
+    };
     for (safe, reached) in [
         (many("0..N"), many("0..N - 1")),
         (array("40", 0), array("40", 217)),
@@ -1137,23 +1459,38 @@ fn an_overflow_outside_the_steps_is_never_passed_over() {
         (weak(1), weak(2)),
     ] {
         let found = settled(&safe, "overflow");
-        assert!(["whole", "N + 0 > 0", "given panic"].contains(&found.as_str()), "{safe}: {found}");
+        assert!(
+            ["whole", "N + 0 > 0", "given panic"].contains(&found.as_str()),
+            "{safe}: {found}"
+        );
         let found = settled(&reached, "overflow");
         let few = reached.contains("[u8; N]") && found == "only the model's N";
-        assert!(few || found.starts_with("line 1 ") || found.starts_with("open line 1"), "{reached}: {found}");
+        assert!(
+            few || found.starts_with("line 1 ") || found.starts_with("open line 1"),
+            "{reached}: {found}"
+        );
     }
     let cast = format!("param N: usize = 8; model {{ N = 2; constraint N as u8 + 253 > 0; }} {proc} invariant few: N < 3;");
     let found = found(&cast);
     assert!(claimed(&found, "overflow").starts_with("line 1 "));
-    assert!(!claimed(&found, "few").contains("N == 3"), "no run starts with `N = 3`");
+    assert!(
+        !claimed(&found, "few").contains("N == 3"),
+        "no run starts with `N = 3`"
+    );
     let never = "shared a: [u8; 300] = |k| (k / 60) as u8 + 254; shared x: u8 = 2; proc p { let _w = load x; } invariant claim: x != 2;";
     let sometimes = "param N: u8 = 8; model { N = 2; } shared x: u8 = N - 2; proc p { let _w = load x; } invariant claim: x != 0;";
     for (source, real) in [(never, false), (sometimes, true)] {
         let findings = self::found(source);
-        let about = findings.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.id == "claim").unwrap();
+        let about = findings
+            .iter()
+            .filter_map(|f| f.subject.as_ref())
+            .find(|s| s.id == "claim")
+            .unwrap();
         assert_eq!(super::breaks(about), real, "{source}: {about:?}");
     }
-    let named = format!("param N: u8 = 8; model {{ N = 2; }} model big {{ N = 255; constraint N + 1 > 0; }} {proc}");
+    let named = format!(
+        "param N: u8 = 8; model {{ N = 2; }} model big {{ N = 255; constraint N + 1 > 0; }} {proc}"
+    );
     assert!(settled(&named, "overflow").starts_with("line 1 "));
     let unread = "shared n: u8 = 0; proc p { let v = load n; log!(\"{}\", v.leading_zeros()); }";
     let hidden = "shared n: u8 = 0; aux a: u32 = 0; proc p { let v = load n; aux { a = v.leading_zeros() + 1; } }";
@@ -1170,9 +1507,15 @@ fn a_builtin_claim_needs_no_declared_one_and_a_refusal_names_its_line() {
     if live_z3() {
         for id in ["panic", "overflow", "deadlock"] {
             let found = settled(refused, id);
-            assert!(found.starts_with("open") && found.contains("line 4: "), "{found}");
+            assert!(
+                found.starts_with("open") && found.contains("line 4: "),
+                "{found}"
+            );
         }
-        assert_eq!(every_builtin("shared n: u8 = 0; proc p { store n = 1; }"), ["whole", "whole", "whole"]);
+        assert_eq!(
+            every_builtin("shared n: u8 = 0; proc p { store n = 1; }"),
+            ["whole", "whole", "whole"]
+        );
     }
 }
 
@@ -1181,7 +1524,9 @@ fn a_wait_on_a_weak_word_is_never_said_to_end() {
     if !live_z3() {
         return;
     }
-    let source = |order: &str| format!("shared x: u8 = 0; proc p {{ load{order} x until |v| v == 1; }} proc q {{ store{order} x = 1; }}");
+    let source = |order: &str| {
+        format!("shared x: u8 = 0; proc p {{ load{order} x until |v| v == 1; }} proc q {{ store{order} x = 1; }}")
+    };
     assert_eq!(settled(&source(""), "deadlock"), "whole");
     assert!(settled(&source("@relaxed"), "deadlock").starts_with("open"));
 }
@@ -1193,9 +1538,14 @@ fn a_claim_that_overflows_does_not_prove_that_it_never_does() {
     if !live_z3() {
         return;
     }
-    let source = |to: u8, claim: &str| format!("shared x: u8 = 0;\nproc p {{ store x = {to}; }}\ninvariant up: {claim};");
+    let source = |to: u8, claim: &str| {
+        format!("shared x: u8 = 0;\nproc p {{ store x = {to}; }}\ninvariant up: {claim};")
+    };
     for claim in ["x + 1 > x", "x + 1 != 0", "x + 1 > 0 && x <= 255"] {
-        assert!(settled(&source(255, claim), "overflow").starts_with("line "), "{claim}");
+        assert!(
+            settled(&source(255, claim), "overflow").starts_with("line "),
+            "{claim}"
+        );
         assert_eq!(settled(&source(254, claim), "overflow"), "whole", "{claim}");
     }
     let starts = "shared x: u8 = 255; proc p { store x = 0; } invariant up: x + 1 > x;";
@@ -1211,7 +1561,9 @@ fn a_choice_of_literals_is_stored_with_the_type_of_the_word() {
     if !live_z3() {
         return;
     }
-    let source = |step: &str, claim: &str| format!("param M: u64 = 1;\nshared y: u64 = 0;\nshared l: [u8; 2] = [0, 0];\nproc p {{ {step} }}\ninvariant c: {claim};");
+    let source = |step: &str, claim: &str| {
+        format!("param M: u64 = 1;\nshared y: u64 = 0;\nshared l: [u8; 2] = [0, 0];\nproc p {{ {step} }}\ninvariant c: {claim};")
+    };
     let pick = "if M > 2 { 3 } else { 0 }";
     for (step, claim) in [
         (format!("store y = {pick};"), "y != 1"),
@@ -1220,8 +1572,18 @@ fn a_choice_of_literals_is_stored_with_the_type_of_the_word() {
         (format!("store l[1] = {pick};"), "l[1] != 1"),
     ] {
         assert!(proves(&source(&step, claim), &[]), "{step}");
-        assert!(!proves(&source(&step, &claim.replace('1', "3").replace("l[3]", "l[1]")), &[]), "{step}");
-        assert_eq!(settled(&source(&step, claim), "overflow"), "whole", "{step}");
+        assert!(
+            !proves(
+                &source(&step, &claim.replace('1', "3").replace("l[3]", "l[1]")),
+                &[]
+            ),
+            "{step}"
+        );
+        assert_eq!(
+            settled(&source(&step, claim), "overflow"),
+            "whole",
+            "{step}"
+        );
     }
 }
 
@@ -1231,7 +1593,9 @@ fn an_overflow_behind_a_quantifier_that_is_not_settled_is_not_passed_over() {
     if !live_z3() {
         return;
     }
-    let source = |claim: &str| format!("shared n: u64 = 9;\nshared y: u8 = 0;\nproc p {{ store y = 255; }}\ninvariant c: {claim};");
+    let source = |claim: &str| {
+        format!("shared n: u64 = 9;\nshared y: u8 = 0;\nproc p {{ store y = 255; }}\ninvariant c: {claim};")
+    };
     for claim in [
         "((0..n).any(|j| j == 7) && y + 1 > 0) || y >= 0",
         "(!(0..n).any(|j| j == 7) || y + 1 > 0) || y >= 0",
@@ -1247,8 +1611,15 @@ fn a_walk_says_nothing_of_a_word_it_cannot_follow() {
     if !live_z3() {
         return;
     }
-    let source = |claim: &str| format!("shared n: u8 = 0;\naux a: u32 = 0;\nproc p {{ let v = load n; aux {{ a = v.leading_zeros() + 1; }} store n = 1; }}\ninvariant c: {claim};");
-    let runs = |claim: &str| found(&source(claim)).iter().filter_map(|f| f.subject.as_ref()).any(|s| s.id == "c" && s.run.is_some());
+    let source = |claim: &str| {
+        format!("shared n: u8 = 0;\naux a: u32 = 0;\nproc p {{ let v = load n; aux {{ a = v.leading_zeros() + 1; }} store n = 1; }}\ninvariant c: {claim};")
+    };
+    let runs = |claim: &str| {
+        found(&source(claim))
+            .iter()
+            .filter_map(|f| f.subject.as_ref())
+            .any(|s| s.id == "c" && s.run.is_some())
+    };
     assert!(runs("n != 1"));
     for claim in ["a != 1", "a != 2", "a == 0", "a < 9 || n > 1"] {
         assert!(!runs(claim), "{claim}");
@@ -1262,7 +1633,10 @@ fn builtin_claims_stay_open_beside_messages_and_sets() {
         return;
     }
     let sets = "shared n: u8 = 0;\naux seen: BTreeSet<u8> = BTreeSet::new();\nproc p { store n = 1; aux { seen.insert(1); } }\ninvariant small: n <= 1;";
-    for source in [include_str!("../../../../../examples/two_phase_commit.dg"), sets] {
+    for source in [
+        include_str!("../../../../../examples/two_phase_commit.dg"),
+        sets,
+    ] {
         for id in ["panic", "overflow", "deadlock"] {
             let said = settled(source, id);
             assert!(said.contains("only in part"), "`{id}`: {said}");
@@ -1283,17 +1657,35 @@ fn a_write_through_a_second_name_for_a_reference_is_never_lost() {
     };
     for (more, body) in [
         ("fn f(l: &mut i64) { let s = l; *s -= 1; }", "f(x);"),
-        ("fn f(l: &mut i64, h: &mut i64, d: bool) { let s = if d { h } else { l }; *s -= 1; }", "f(x, y, false);"),
-        ("fn f(l: &mut i64, h: &mut i64) { let (s, t) = (l, h); *s -= 1; }", "f(x, y);"),
-        ("fn f(l: &mut i64) { match l { s => { *s -= 1; } } }", "f(x);"),
+        (
+            "fn f(l: &mut i64, h: &mut i64, d: bool) { let s = if d { h } else { l }; *s -= 1; }",
+            "f(x, y, false);",
+        ),
+        (
+            "fn f(l: &mut i64, h: &mut i64) { let (s, t) = (l, h); *s -= 1; }",
+            "f(x, y);",
+        ),
+        (
+            "fn f(l: &mut i64) { match l { s => { *s -= 1; } } }",
+            "f(x);",
+        ),
         ("fn f(l: &mut i64) { *l = 1; let l: i64 = 2; }", "f(x);"),
         ("", "match 1u8 { _ => { let r = x; *r = 9; } }"),
         ("fn f(l: &mut i64) { *l -= 1; }", "f(x);"),
     ] {
         assert!(!proves(&source(more, body), &[]), "{more} {body}");
     }
-    assert!(proves(&source("fn f(l: &mut i64) { *l -= 1; }", "f(y);"), &[]));
-    assert!(proves(&source("fn f(l: &mut i64, h: &i64) { *l = *h; let k: i64 = *l; *l = k; }", "*y = 2; f(x, y);"), &[]));
+    assert!(proves(
+        &source("fn f(l: &mut i64) { *l -= 1; }", "f(y);"),
+        &[]
+    ));
+    assert!(proves(
+        &source(
+            "fn f(l: &mut i64, h: &i64) { *l = *h; let k: i64 = *l; *l = k; }",
+            "*y = 2; f(x, y);"
+        ),
+        &[]
+    ));
 }
 
 #[test]
@@ -1305,15 +1697,30 @@ fn a_long_array_of_a_process_keeps_what_it_holds() {
         format!("param N: usize = 2; model {{ N = 2; }} shared a: u8 = 0; proc p {{ {body} }} invariant c: {claim};")
     };
     for (body, claim) in [
-        ("store a = 1; let s: [bool; 40] = [false; 40]; store a = 2;", "!p.s[7]"),
-        ("store a = 1; let s: [bool; N] = [false; N]; store a = 2;", "forall k in 0..N { !p.s[k] }"),
+        (
+            "store a = 1; let s: [bool; 40] = [false; 40]; store a = 2;",
+            "!p.s[7]",
+        ),
+        (
+            "store a = 1; let s: [bool; N] = [false; N]; store a = 2;",
+            "forall k in 0..N { !p.s[k] }",
+        ),
     ] {
         assert!(proves(&source(body, claim), &[]), "{body}");
     }
     for (body, claim) in [
-        ("let mut s: [u8; 20] = [0; 20]; s[4] = 1; store a = s[4];", "a == 0"),
-        ("store a = 1; let mut s: [bool; 40] = [false; 40]; s[7] = true; store a = 2;", "!p.s[7]"),
-        ("let s: [bool; 40] = [true; 40]; store a = 2; if s[3] { store a = 3; }", "a != 3"),
+        (
+            "let mut s: [u8; 20] = [0; 20]; s[4] = 1; store a = s[4];",
+            "a == 0",
+        ),
+        (
+            "store a = 1; let mut s: [bool; 40] = [false; 40]; s[7] = true; store a = 2;",
+            "!p.s[7]",
+        ),
+        (
+            "let s: [bool; 40] = [true; 40]; store a = 2; if s[3] { store a = 3; }",
+            "a != 3",
+        ),
     ] {
         assert!(!proves(&source(body, claim), &[]), "{body}");
     }
@@ -1324,7 +1731,8 @@ fn a_choice_has_the_type_that_its_let_declares() {
     if !live_z3() {
         return;
     }
-    let source = |body: &str| format!("shared a: i64 = 0; proc p {{ {body} }} invariant c: a == 0;");
+    let source =
+        |body: &str| format!("shared a: i64 = 0; proc p {{ {body} }} invariant c: a == 0;");
     for body in [
         "let k: i64 = choose(0..3); if k - 1 < 0 { store a = 1; }",
         "let k: i32 = choose(0..3); let j: i32 = 0 - k; if j < 0 { store a = 1; }",
@@ -1348,8 +1756,15 @@ fn a_choice_has_the_type_that_its_let_declares() {
 
 #[test]
 fn a_choice_has_the_type_of_what_takes_it() {
-    let program = |body: &str, claim: &str| format!("shared x: u8 = 0;\nproc p {{ let mut a: u8 = 0; {body} store x = a; }}\ninvariant claim: {claim};");
-    for body in ["a = choose(0..3);", "if x == 0 { a = choose(1..3); }", "let b: u8 = choose(0..3); a = b;", "a = choose(0..3); if a == 1 { a = 2; }"] {
+    let program = |body: &str, claim: &str| {
+        format!("shared x: u8 = 0;\nproc p {{ let mut a: u8 = 0; {body} store x = a; }}\ninvariant claim: {claim};")
+    };
+    for body in [
+        "a = choose(0..3);",
+        "if x == 0 { a = choose(1..3); }",
+        "let b: u8 = choose(0..3); a = b;",
+        "a = choose(0..3); if a == 1 { a = 2; }",
+    ] {
         let body = body.replace("x == 0", "a == 0");
         assert!(proves(&program(&body, "x < 3"), &[]), "{body}");
         assert!(!proves(&program(&body, "x < 2"), &[]), "{body}");

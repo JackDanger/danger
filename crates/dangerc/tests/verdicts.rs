@@ -2,18 +2,28 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
 }
 
 fn danger(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_danger")).args(args).output().expect("danger runs")
+    Command::new(env!("CARGO_BIN_EXE_danger"))
+        .args(args)
+        .output()
+        .expect("danger runs")
 }
 
 fn expectations_hold(name: &str) {
     let path = fixture(name);
     let output = danger(&["test", path.to_str().unwrap()]);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{name}:\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{name}:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -28,7 +38,10 @@ fn relaxed_data_ordered_by_seqcst_accesses_is_robust_and_a_racing_wait_is_refuse
     let output = danger(&["check", path.to_str().unwrap(), "--variant", "weak_flag"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{stdout}");
-    assert!(stdout.contains("NOT ROBUST: `store ready` by writer races with an access by reader"), "{stdout}");
+    assert!(
+        stdout.contains("NOT ROBUST: `store ready` by writer races with an access by reader"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("RESULT: PASS"), "{stdout}");
 }
 
@@ -58,17 +71,28 @@ fn native_agrees(name: &str, broken: &str) {
     let path = fixture(name);
     let path = path.to_str().unwrap();
     let passes = danger(&["run", path]);
-    assert!(passes.status.success(), "{name} fails natively:\n{}", String::from_utf8_lossy(&passes.stderr));
+    assert!(
+        passes.status.success(),
+        "{name} fails natively:\n{}",
+        String::from_utf8_lossy(&passes.stderr)
+    );
     let fails = danger(&["run", path, "--variant", broken]);
     let stderr = String::from_utf8_lossy(&fails.stderr);
-    assert!(!fails.status.success() && stderr.contains("panicked"), "{name} +{broken} should panic natively:\n{stderr}");
+    assert!(
+        !fails.status.success() && stderr.contains("panicked"),
+        "{name} +{broken} should panic natively:\n{stderr}"
+    );
 }
 
 #[test]
 fn match_arms_interleave_as_the_native_program_does() {
     expectations_hold("match_arms.dg");
     let run = danger(&["run", fixture("match_arms.dg").to_str().unwrap()]);
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
 
 #[test]
@@ -93,7 +117,11 @@ fn a_short_circuit_guards_a_racing_load() {
 fn a_function_with_operations_runs_in_the_steps_of_its_caller() {
     expectations_hold("functions.dg");
     let run = danger(&["run", fixture("functions.dg").to_str().unwrap()]);
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
 
 #[test]
@@ -113,7 +141,11 @@ fn the_fields_of_a_shared_struct_are_places() {
 fn each_lock_of_an_array_is_held_on_its_own() {
     expectations_hold("lock_array.dg");
     let run = danger(&["run", fixture("lock_array.dg").to_str().unwrap()]);
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
 
 #[test]
@@ -121,10 +153,22 @@ fn a_lock_of_an_array_orders_only_the_accesses_under_that_element() {
     expectations_hold("lock_array_weak.dg");
     let path = fixture("lock_array_weak.dg");
     let run = danger(&["run", path.to_str().unwrap()]);
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    let output = danger(&["check", path.to_str().unwrap(), "--variant", "wrong_element"]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let output = danger(&[
+        "check",
+        path.to_str().unwrap(),
+        "--variant",
+        "wrong_element",
+    ]);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!output.status.success() && stdout.contains("NOT ROBUST"), "{stdout}");
+    assert!(
+        !output.status.success() && stdout.contains("NOT ROBUST"),
+        "{stdout}"
+    );
 }
 
 /// Rust's errors in the generated programs name the `.dg` line, in the model and natively, and
@@ -155,43 +199,74 @@ fn a_rust_error_points_at_the_dg_line() {
 fn checked(name: &str, args: &[&str]) -> (Option<i32>, String) {
     let path = fixture(name);
     let output = danger(&[&["check", path.to_str().unwrap()], args].concat());
-    (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned())
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
 }
 
 #[test]
 fn a_pass_cut_off_by_a_constraint_says_so() {
     let (code, text) = checked("bounded.dg", &[]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains(" of these states broke a `constraint`"), "{text}");
+    assert!(
+        text.contains(" of these states broke a `constraint`"),
+        "{text}"
+    );
     assert!(!text.contains("Every reachable state"), "{text}");
     let (_, json) = checked("bounded.dg", &["--json"]);
-    assert!(json.contains(r#""outcome":"pass""#) && json.contains(r#""cut_states":"#), "{json}");
+    assert!(
+        json.contains(r#""outcome":"pass""#) && json.contains(r#""cut_states":"#),
+        "{json}"
+    );
 }
 
 #[test]
 fn a_property_nothing_triggers_and_a_model_without_processes_are_vacuous() {
     let (code, text) = checked("vacuous.dg", &[]);
     assert_eq!(code, Some(2), "{text}");
-    assert!(text.contains("VACUOUS: `never` was never triggered") && text.contains("RESULT: VACUOUS"), "{text}");
+    assert!(
+        text.contains("VACUOUS: `never` was never triggered") && text.contains("RESULT: VACUOUS"),
+        "{text}"
+    );
     assert!(!text.contains("VACUOUS: `some"), "{text}");
     let (_, json) = checked("vacuous.dg", &["--json", "--model", "empty"]);
-    assert!(json.contains(r#""outcome":"vacuous","verdict":null"#) && json.contains("the model has no processes"), "{json}");
+    assert!(
+        json.contains(r#""outcome":"vacuous","verdict":null"#)
+            && json.contains("the model has no processes"),
+        "{json}"
+    );
     let (code, text) = checked("vacuous.dg", &["--", "--no-liveness"]);
-    assert!(code == Some(2) && text.contains("--no-liveness left it out"), "{text}");
+    assert!(
+        code == Some(2) && text.contains("--no-liveness left it out"),
+        "{text}"
+    );
 }
 
 #[test]
 fn a_predicate_that_panics_fails_the_run_and_is_named_with_a_trace() {
     expectations_hold("panicking.dg");
     for (args, name) in [
-        (&["--variant", "invariant_too"][..], "ASSERTION FAILED in invariant `in_range`"),
-        (&["--variant", "bound_too"][..], "ASSERTION FAILED in constraint `constraint 0`"),
+        (
+            &["--variant", "invariant_too"][..],
+            "ASSERTION FAILED in invariant `in_range`",
+        ),
+        (
+            &["--variant", "bound_too"][..],
+            "ASSERTION FAILED in constraint `constraint 0`",
+        ),
         (&[][..], "ASSERTION FAILED in transition `stays`"),
     ] {
         let (code, text) = checked("panicking.dg", args);
         assert_eq!(code, Some(1), "{text}");
-        assert!(text.contains(name) && text.contains("index out of bounds"), "{text}");
-        assert!(text.contains("Counterexample, 3 steps") && text.contains("RESULT: FAIL"), "{text}");
+        assert!(
+            text.contains(name) && text.contains("index out of bounds"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Counterexample, 3 steps") && text.contains("RESULT: FAIL"),
+            "{text}"
+        );
     }
 }
 
@@ -199,24 +274,48 @@ fn a_predicate_that_panics_fails_the_run_and_is_named_with_a_trace() {
 fn a_refusal_names_the_mir_explorer_only_where_it_can_decide() {
     let (code, text) = checked("handoff.dg", &[]);
     assert_eq!(code, Some(3), "{text}");
-    assert!(text.contains("NOT ROBUST") && text.contains("`--explorer mir` can explore"), "{text}");
+    assert!(
+        text.contains("NOT ROBUST") && text.contains("`--explorer mir` can explore"),
+        "{text}"
+    );
     let (_, text) = checked("robust.dg", &["--variant", "weak_flag"]);
-    assert!(text.contains("NOT ROBUST") && !text.contains("--explorer mir"), "{text}");
+    assert!(
+        text.contains("NOT ROBUST") && !text.contains("--explorer mir"),
+        "{text}"
+    );
 }
 
 fn number(text: &str, before: &str) -> usize {
-    let rest = text.split_once(before).unwrap_or_else(|| panic!("no `{before}` in\n{text}")).1;
-    rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+    let rest = text
+        .split_once(before)
+        .unwrap_or_else(|| panic!("no `{before}` in\n{text}"))
+        .1;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 #[test]
 fn interchangeable_processes_are_explored_once_with_the_same_verdicts() {
     expectations_hold("symmetric.dg");
-    for (args, code, count) in [(&[][..], 0, "explored "), (&["--variant", "overlap"][..], 1, "Counterexample, ")] {
+    for (args, code, count) in [
+        (&[][..], 0, "explored "),
+        (&["--variant", "overlap"][..], 1, "Counterexample, "),
+    ] {
         let (reduced_code, reduced) = checked("symmetric.dg", args);
         let (full_code, full) = checked("symmetric.dg", &[args, &["--", "--no-symmetry"]].concat());
-        assert_eq!((reduced_code, full_code), (Some(code), Some(code)), "{reduced}\n{full}");
-        assert!(reduced.contains("worker[0] to worker[3] are interchangeable") && !full.contains("interchangeable"), "{reduced}\n{full}");
+        assert_eq!(
+            (reduced_code, full_code),
+            (Some(code), Some(code)),
+            "{reduced}\n{full}"
+        );
+        assert!(
+            reduced.contains("worker[0] to worker[3] are interchangeable")
+                && !full.contains("interchangeable"),
+            "{reduced}\n{full}"
+        );
         let (small, large) = (number(&reduced, count), number(&full, count));
         if code == 0 {
             assert!(small * 10 < large, "{small} of {large}");

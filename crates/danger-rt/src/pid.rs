@@ -11,7 +11,10 @@ pub struct Pid<M> {
 
 impl<M> Pid<M> {
     pub fn new(index: usize) -> Self {
-        Pid { index, message: PhantomData }
+        Pid {
+            index,
+            message: PhantomData,
+        }
     }
 
     pub fn index(self) -> usize {

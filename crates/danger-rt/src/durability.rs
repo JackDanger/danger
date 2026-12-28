@@ -107,7 +107,10 @@ where
         if !invariant(&recovered) {
             return Err((
                 idx,
-                format!("invariant violated after crash cut {idx}: {:?}", recovered.snapshot()),
+                format!(
+                    "invariant violated after crash cut {idx}: {:?}",
+                    recovered.snapshot()
+                ),
             ));
         }
 
@@ -155,7 +158,10 @@ mod tests {
                 payload == 10 || payload == 20
             },
         );
-        assert!(res.is_err(), "crash cut where primary flipped before slot 1 persisted must fail");
+        assert!(
+            res.is_err(),
+            "crash cut where primary flipped before slot 1 persisted must fail"
+        );
     }
 
     #[test]

@@ -49,7 +49,10 @@ impl FileStamp {
         let mtime = meta.modified().ok()?;
         let (mtime_sec, mtime_nsec) = match mtime.duration_since(UNIX_EPOCH) {
             Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
-            Err(e) => (-(e.duration().as_secs() as i64), e.duration().subsec_nanos()),
+            Err(e) => (
+                -(e.duration().as_secs() as i64),
+                e.duration().subsec_nanos(),
+            ),
         };
         #[cfg(unix)]
         let identity = {
@@ -58,7 +61,12 @@ impl FileStamp {
         };
         #[cfg(not(unix))]
         let identity = (0, 0, 0, 0);
-        Some(Self { mtime_sec, mtime_nsec, size: meta.len(), identity })
+        Some(Self {
+            mtime_sec,
+            mtime_nsec,
+            size: meta.len(),
+            identity,
+        })
     }
 
     pub(crate) fn of(path: &Path) -> Option<Self> {
@@ -68,7 +76,10 @@ impl FileStamp {
 
     pub(crate) fn encode(self) -> String {
         let (dev, ino, sec, ns) = self.identity;
-        format!("{}:{}:{}:{dev}:{ino}:{sec}:{ns}", self.mtime_sec, self.mtime_nsec, self.size)
+        format!(
+            "{}:{}:{}:{dev}:{ino}:{sec}:{ns}",
+            self.mtime_sec, self.mtime_nsec, self.size
+        )
     }
 
     pub(crate) fn decode(s: &str) -> Option<Self> {
@@ -76,8 +87,12 @@ impl FileStamp {
         let mtime_sec = parts.next()?.parse().ok()?;
         let mtime_nsec = parts.next()?.parse().ok()?;
         let size = parts.next()?.parse().ok()?;
-        let identity = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?,
-                        parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+        let identity = (
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        );
         if parts.next().is_some() {
             return None;
         }
@@ -187,34 +202,35 @@ pub(crate) fn stdlib_key(
             }
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let chunks = std::thread::scope(|scope| -> Result<Vec<Vec<(String, FileStamp)>>, String> {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    let lib_dir = &lib_dir;
-                    let work_dirs = &work_dirs;
-                    let next = &next;
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            if idx >= work_dirs.len() {
-                                break;
+            let chunks =
+                std::thread::scope(|scope| -> Result<Vec<Vec<(String, FileStamp)>>, String> {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let lib_dir = &lib_dir;
+                        let work_dirs = &work_dirs;
+                        let next = &next;
+                        handles.push(scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= work_dirs.len() {
+                                    break;
+                                }
+                                collect_source_stamps(lib_dir, &work_dirs[idx], &mut local)?;
                             }
-                            collect_source_stamps(lib_dir, &work_dirs[idx], &mut local)?;
-                        }
-                        Ok::<_, String>(local)
-                    }));
-                }
-                let mut out = Vec::with_capacity(workers);
-                for handle in handles {
-                    out.push(
-                        handle
-                            .join()
-                            .map_err(|_| "stdlib fingerprint worker panicked".to_string())??,
-                    );
-                }
-                Ok(out)
-            })?;
+                            Ok::<_, String>(local)
+                        }));
+                    }
+                    let mut out = Vec::with_capacity(workers);
+                    for handle in handles {
+                        out.push(
+                            handle
+                                .join()
+                                .map_err(|_| "stdlib fingerprint worker panicked".to_string())??,
+                        );
+                    }
+                    Ok(out)
+                })?;
             for chunk in chunks {
                 files.extend(chunk);
             }
@@ -268,11 +284,12 @@ fn collect_source_stamps(
     dir: &Path,
     out: &mut Vec<(String, FileStamp)>,
 ) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        let ft = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
         let path = entry.path();
         if ft.is_dir() {
             collect_source_stamps(base, &path, out)?;
@@ -315,8 +332,7 @@ fn collect_source_paths(
     dir: &Path,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         let ft = entry
@@ -410,8 +426,7 @@ pub(crate) fn ensure_stdlib_built(
         return Ok((key, stdlib_specs(&bundled)));
     }
     let parent = dir.parent().ok_or("missing stdlib cache parent")?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
 
     let lock_path = parent.join(format!(".{key}.lock"));
     let lock_file = OpenOptions::new()
@@ -432,8 +447,7 @@ pub(crate) fn ensure_stdlib_built(
 
     let tmp = parent.join(format!(".tmp-{key}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp)
-        .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+    fs::create_dir_all(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
 
     let build_result = build_stdlib_into(tc, target, release, is_arm64, &tmp);
     if let Err(err) = build_result {
@@ -451,7 +465,8 @@ pub(crate) fn ensure_stdlib_built(
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("cannot replace {}: {e}", dir.display()))?;
     }
-    fs::rename(&tmp, &dir).map_err(|e| format!("cannot publish stdlib cache {}: {e}", dir.display()))?;
+    fs::rename(&tmp, &dir)
+        .map_err(|e| format!("cannot publish stdlib cache {}: {e}", dir.display()))?;
     Ok((key, stdlib_specs(&dir)))
 }
 
@@ -462,7 +477,9 @@ fn stdlib_outputs(dir: &Path, is_arm64: bool) -> bool {
         &["rti", "rtc", "rtb", "rtg", "rts", "rto"]
     };
     STDLIB_CRATES.iter().all(|(name, _)| {
-        extensions.iter().all(|ext| dir.join(format!("{name}.{ext}")).is_file())
+        extensions
+            .iter()
+            .all(|ext| dir.join(format!("{name}.{ext}")).is_file())
     })
 }
 
@@ -623,7 +640,11 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot run {label}: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("{label} failed ({}):\n{}", out.status, stderr.trim()));
+        return Err(format!(
+            "{label} failed ({}):\n{}",
+            out.status,
+            stderr.trim()
+        ));
     }
     Ok(())
 }
@@ -644,7 +665,11 @@ pub(crate) struct DirectRattleSpec {
 
 impl DirectRattleSpec {
     pub(crate) fn rattle_args(&self, incremental: bool) -> Vec<String> {
-        self.rattle_args_mode(if incremental { Some("--incremental") } else { None })
+        self.rattle_args_mode(if incremental {
+            Some("--incremental")
+        } else {
+            None
+        })
     }
 
     pub(crate) fn rattle_watch_args(&self) -> Vec<String> {
@@ -686,7 +711,11 @@ impl DirectRattleSpec {
         );
         // A relative --output belongs to the requesting directory, not the
         // directory from which a previous daemon happened to be started.
-        if let Some(wd) = self.work_dir.clone().or_else(|| std::env::current_dir().ok()) {
+        if let Some(wd) = self
+            .work_dir
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+        {
             material.push_str(&format!("cwd:{}\n", wd.display()));
         }
         for arg in self.rattle_args(true) {
@@ -865,7 +894,10 @@ pub(crate) fn run_watch(
 fn require_output(path: &Path, previous: Option<FileStamp>) -> Result<(), String> {
     let current = FileStamp::of(path).filter(|st| st.size > 0);
     if current.is_none() || current == previous {
-        return Err(format!("Rattle reported success without producing {}", path.display()));
+        return Err(format!(
+            "Rattle reported success without producing {}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -874,7 +906,9 @@ fn require_output(path: &Path, previous: Option<FileStamp>) -> Result<(), String
 /// Never hard-links `src`: incrementing `src`'s link count invalidates Rattle's
 /// `Stamp` (`nlink` check) and disables in-place binary patching on x86-64.
 pub(crate) fn copy_or_link_executable(src: &Path, dst: &Path) -> Result<(), String> {
-    let source = src.canonicalize().map_err(|e| format!("cannot open built executable {}: {e}", src.display()))?;
+    let source = src
+        .canonicalize()
+        .map_err(|e| format!("cannot open built executable {}: {e}", src.display()))?;
     if src == dst || dst.canonicalize().is_ok_and(|dest| dest == source) {
         return Ok(());
     }
@@ -1177,8 +1211,7 @@ fn daemon_status() -> Result<(), String> {
 
     let dir = daemons_dir()?;
     let mut alive = 0usize;
-    let entries = fs::read_dir(&dir)
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let entries = fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("sock") {
@@ -1225,8 +1258,7 @@ fn daemon_stop_all() -> Result<(), String> {
 
     let dir = daemons_dir()?;
     let mut stopped = 0usize;
-    let entries = fs::read_dir(&dir)
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let entries = fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("sock") {
@@ -1320,8 +1352,8 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
         .append(true)
         .open(&err_path)
         .map_err(|e| format!("cannot open {}: {e}", err_path.display()))?;
-    let mut err_read = File::open(&err_path)
-        .map_err(|e| format!("cannot open {}: {e}", err_path.display()))?;
+    let mut err_read =
+        File::open(&err_path).map_err(|e| format!("cannot open {}: {e}", err_path.display()))?;
 
     let mut cmd = Command::new(&rattle_cmd[0]);
     cmd.args(&rattle_cmd[1..])
@@ -1384,8 +1416,8 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
         }
         let req = line.trim();
         if req == "PING" {
-            let _ = stream
-                .write_all(format!("PONG {} {config_hash}\n", std::process::id()).as_bytes());
+            let _ =
+                stream.write_all(format!("PONG {} {config_hash}\n", std::process::id()).as_bytes());
             continue;
         }
         if req == "STOP" {

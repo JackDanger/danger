@@ -27,7 +27,11 @@ fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool
             &["coarse"]
         };
         // A proof takes the coarse steps, whatever step size a search runs at.
-        let modes = if matches!(e.expected(local), Verdict::Proved { .. }) { &modes[..1] } else { modes };
+        let modes = if matches!(e.expected(local), Verdict::Proved { .. }) {
+            &modes[..1]
+        } else {
+            modes
+        };
         for mode in modes {
             cases.push(Case {
                 mode,
@@ -71,7 +75,8 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
     // connection is made and the replay commands explicitly select MIR.
     let mir_plan = inv.list && inv.explorer.is_none();
     let (modules, in_package): (Vec<_>, Vec<_>) = modules.into_iter().partition(|(_, path)| {
-        let planned = mir_plan && Source::load(path).is_ok_and(|s| cargo::models::reason(&s.program).is_some());
+        let planned = mir_plan
+            && Source::load(path).is_ok_and(|s| cargo::models::reason(&s.program).is_some());
         !planned && cargo::models::explorer_for(inv, path) == Explorer::Prototype
     });
     if !modules.is_empty() && inv.fine {
@@ -116,7 +121,9 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
             continue;
         }
         let program = cargo::prepare_check(inv, &manifest, Some(&module), false)?;
-        report.batch(Some(label), &cases, || judged(program.run_cases(&cases)?, inv, &source, &cases))?;
+        report.batch(Some(label), &cases, || {
+            judged(program.run_cases(&cases)?, inv, &source, &cases)
+        })?;
     }
     Ok(report.finish())
 }
@@ -137,7 +144,10 @@ fn local_package(
         source.show_timings = inv.verbose;
         let label = cargo::models::label(&module);
         if let Err(e) = source.program.check_inlined() {
-            return Err(cargo::models::need_mir(label, &format!("line {}: {}", e.line, e.message)));
+            return Err(cargo::models::need_mir(
+                label,
+                &format!("line {}: {}", e.line, e.message),
+            ));
         }
         let mut checks = Vec::new();
         for case in file_plan(inv, &source, report, Some(label))? {
@@ -224,7 +234,9 @@ fn file_cases(
             passthrough: &inv.passthrough,
             stream: false,
         };
-        return report.batch(module, &cases, || judged(program.run_cases(&cases)?, inv, source, &cases));
+        return report.batch(module, &cases, || {
+            judged(program.run_cases(&cases)?, inv, source, &cases)
+        });
     }
     let mut weak = false;
     let mut previous: Option<&Case> = None;
@@ -258,7 +270,6 @@ fn judged(
     inv: &Invocation,
     source: &Source,
     cases: &[Case],
-
 ) -> Result<crate::backend::CheckResults, String> {
     for ((output, _), case) in results.iter_mut().zip(cases) {
         relaxed::judge(output, inv, source, case);
@@ -284,11 +295,17 @@ pub(crate) fn local_check(
     case: &Case,
     progress: bool,
 ) -> Result<crate::backend::ExploreOutput, String> {
-    let show = if progress { Show::Progress } else { Show::Nothing };
+    let show = if progress {
+        Show::Progress
+    } else {
+        Show::Nothing
+    };
     if !matches!(case.expected, Verdict::Proved { .. }) {
         return search::local(binary, source, inv, case, show, None);
     }
-    search::with_proof(binary, source, inv, case, show, false, || proofs(source, inv, case))
+    search::with_proof(binary, source, inv, case, show, false, || {
+        proofs(source, inv, case)
+    })
 }
 
 /// The prover's answers for a case that expects one.
@@ -301,9 +318,15 @@ fn proofs(source: &Source, inv: &Invocation, case: &Case) -> Result<Vec<Claim>, 
         prove: true,
         ..inv.clone()
     };
-    let Some(analysis) = crate::formal::Analysis::check(&check, [(source.stem.as_str(), source)])? else { return Ok(Vec::new()) };
+    let Some(analysis) = crate::formal::Analysis::check(&check, [(source.stem.as_str(), source)])?
+    else {
+        return Ok(Vec::new());
+    };
     match analysis.failure(inv.strict, None) {
-        Some(fault) => Err(format!("a static analysis finds fault with {}: {fault}", source.display)),
+        Some(fault) => Err(format!(
+            "a static analysis finds fault with {}: {fault}",
+            source.display
+        )),
         None => Ok(analysis.answers(None)),
     }
 }

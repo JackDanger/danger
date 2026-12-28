@@ -145,13 +145,18 @@ fn matched_range(
     prim: &str,
     channel: &Channel<'_>,
 ) -> bool {
-    let StmtKind::For { iter: seen, var, .. } = &channel.receive.kind else {
+    let StmtKind::For {
+        iter: seen, var, ..
+    } = &channel.receive.kind
+    else {
         return false;
     };
     // Two all-literal ranges can infer different integer types. At least
     // one endpoint must come from a parameter of the payload type.
     if render(seen) != render(iter)
-        || !iter.iter().any(|t| program.params.iter().any(|p| t.is(&p.name)))
+        || !iter
+            .iter()
+            .any(|t| program.params.iter().any(|p| t.is(&p.name)))
     {
         return false;
     }
@@ -275,8 +280,14 @@ pub fn find(program: &Program) -> Option<Channel<'_>> {
     };
     let private = |c: &Channel, pair: [&Proc; 2]| {
         [&c.payload.name, c.flag].iter().all(|word| {
-            program.procs.iter().all(|p| pair.iter().any(|q| std::ptr::eq(*q, p)) || !flow::touches(p, word))
-                && !program.rust_items.iter().any(|i| i.body.iter().any(|t| t.text == **word))
+            program
+                .procs
+                .iter()
+                .all(|p| pair.iter().any(|q| std::ptr::eq(*q, p)) || !flow::touches(p, word))
+                && !program
+                    .rust_items
+                    .iter()
+                    .any(|i| i.body.iter().any(|t| t.text == **word))
         })
     };
     program.procs.iter().filter(plain).find_map(|sender| {
@@ -285,6 +296,8 @@ pub fn find(program: &Program) -> Option<Channel<'_>> {
             .iter()
             .filter(plain)
             .filter(|reader| !std::ptr::eq(*reader, sender))
-            .find_map(|reader| pair(program, sender, reader).filter(|c| private(c, [sender, reader])))
+            .find_map(|reader| {
+                pair(program, sender, reader).filter(|c| private(c, [sender, reader]))
+            })
     })
 }

@@ -25,17 +25,30 @@ fn compare(a: u64, op: &str, b: u64) -> bool {
 
 impl Search {
     fn random(rng: &mut Rng) -> Self {
-        Self { all: rng.chance(50), not: rng.chance(40), op: rng.pick(&["==", "!=", "<", ">="]), k: rng.below(6) as u64 }
+        Self {
+            all: rng.chance(50),
+            not: rng.chance(40),
+            op: rng.pick(&["==", "!=", "<", ">="]),
+            k: rng.below(6) as u64,
+        }
     }
 
     fn text(self, bound: &str) -> String {
-        let (not, which) = (if self.not { "!" } else { "" }, if self.all { "all" } else { "any" });
+        let (not, which) = (
+            if self.not { "!" } else { "" },
+            if self.all { "all" } else { "any" },
+        );
         format!("{not}(0..{bound}).{which}(|j| j {} {})", self.op, self.k)
     }
 
     fn holds(self, bound: u64) -> bool {
         let mut each = (0..bound).map(|j| compare(j, self.op, self.k));
-        self.not != if self.all { each.all(|b| b) } else { each.any(|b| b) }
+        self.not
+            != if self.all {
+                each.all(|b| b)
+            } else {
+                each.any(|b| b)
+            }
     }
 }
 
@@ -43,7 +56,10 @@ impl Search {
 const STEPS: [&str; 7] = ["let", "if", "assert", "function", "await", "match", "cast"];
 
 /// Where a claim has its search, beside whether `y` is still 0.
-const SHAPES: [&str; 12] = ["alone", "or", "not", "before", "let", "if", "same", "and", "panics", "guarded", "spills", "cast"];
+const SHAPES: [&str; 12] = [
+    "alone", "or", "not", "before", "let", "if", "same", "and", "panics", "guarded", "spills",
+    "cast",
+];
 
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -61,12 +77,30 @@ impl Program {
         let asks = Search::random(rng);
         let claims = (0..3)
             .map(|_| {
-                let search = if rng.chance(30) { asks } else { Search::random(rng) };
-                (rng.pick(&["invariant", "invariant", "lemma", "transition"]), rng.pick(&SHAPES), search)
+                let search = if rng.chance(30) {
+                    asks
+                } else {
+                    Search::random(rng)
+                };
+                (
+                    rng.pick(&["invariant", "invariant", "lemma", "transition"]),
+                    rng.pick(&SHAPES),
+                    search,
+                )
             })
             .collect();
         let then = rng.chance(60).then(|| rng.below(6) as u64);
-        Self { first: rng.below(6) as u64, then, step: if rng.chance(60) { "none" } else { rng.pick(&STEPS) }, asks, claims }
+        Self {
+            first: rng.below(6) as u64,
+            then,
+            step: if rng.chance(60) {
+                "none"
+            } else {
+                rng.pick(&STEPS)
+            },
+            asks,
+            claims,
+        }
     }
 
     fn claim(&self, k: usize) -> String {
@@ -98,11 +132,19 @@ impl Program {
             "assert" => format!("let v = load n; assert!({q}); store y = 1;"),
             "function" => "let v = load n; if asks(v) { store y = 1; }".to_owned(),
             "await" => format!("load n until |v| {q}; store y = 1;"),
-            "match" => format!("let v = load n; match {q} {{ true => {{ store y = 1; }} _ => {{}} }}"),
+            "match" => {
+                format!("let v = load n; match {q} {{ true => {{ store y = 1; }} _ => {{}} }}")
+            }
             _ => format!("let v = load n; let b: u8 = ({q}) as u8; if b == 1 {{ store y = 1; }}"),
         };
-        let asks = if self.step == "function" { format!("fn asks(v: u64) -> bool {{ {q} }}\n") } else { String::new() };
-        let then = self.then.map_or(String::new(), |k| format!("proc q {{ store n = {k}; }}\n"));
+        let asks = if self.step == "function" {
+            format!("fn asks(v: u64) -> bool {{ {q} }}\n")
+        } else {
+            String::new()
+        };
+        let then = self
+            .then
+            .map_or(String::new(), |k| format!("proc q {{ store n = {k}; }}\n"));
         let claims: String = (0..self.claims.len()).map(|k| self.claim(k)).collect();
         format!(
             "fn fresh(y: u8) -> bool {{ assert!(y == 0); true }}\n{asks}shared n: u64 = {};\nshared y: u8 = 0;\nproc p {{ {step} }}\n{then}{claims}",

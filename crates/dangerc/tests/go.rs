@@ -149,7 +149,8 @@ fn go_module_welcome_doctor_check_test_build_run_and_clean_overlay() {
     assert!(test_go.status.success(), "{}", out_str(&test_go));
     let tgtext = String::from_utf8_lossy(&test_go.stdout);
     assert!(
-        tgtext.contains("PASS: TestHandoffFromDangerModel") && tgtext.contains("PASS: TestWorkerPool"),
+        tgtext.contains("PASS: TestHandoffFromDangerModel")
+            && tgtext.contains("PASS: TestWorkerPool"),
         "{tgtext}"
     );
 
@@ -163,7 +164,8 @@ fn go_module_welcome_doctor_check_test_build_run_and_clean_overlay() {
     assert!(run.status.success(), "{}", out_str(&run));
     let rtext = String::from_utf8_lossy(&run.stdout);
     assert!(
-        rtext.contains("handoff sum 50005000") && rtext.contains("verified checksum=50005000 pool=12"),
+        rtext.contains("handoff sum 50005000")
+            && rtext.contains("verified checksum=50005000 pool=12"),
         "{rtext}"
     );
 
@@ -189,7 +191,10 @@ fn go_module_welcome_doctor_check_test_build_run_and_clean_overlay() {
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| n.ends_with("_dg.go"))
         .collect();
-    assert!(leftover.is_empty(), "leftover generated Go files: {leftover:?}");
+    assert!(
+        leftover.is_empty(),
+        "leftover generated Go files: {leftover:?}"
+    );
 }
 
 #[test]
@@ -225,7 +230,12 @@ fn go_check_catches_all_four_bug_classes_with_locations() {
             .arg(&path)
             .output()
             .unwrap();
-        assert_eq!(jout.status.code(), Some(1), "{file} json: {}", out_str(&jout));
+        assert_eq!(
+            jout.status.code(),
+            Some(1),
+            "{file} json: {}",
+            out_str(&jout)
+        );
         let jtext = String::from_utf8_lossy(&jout.stdout);
         assert!(
             jtext.contains("\"outcome\":\"fail\"") && jtext.contains("\"trace\":["),
@@ -242,7 +252,11 @@ fn dg_emit_go_and_init_model_go_and_backend_go() {
     // 1. `danger init --model --go` inside a Go module creates `<name>.dg` at module root
     let mod_dir = tmp.0.join("mygo");
     fs::create_dir_all(&mod_dir).unwrap();
-    fs::write(mod_dir.join("go.mod"), "module example.com/mygo\n\ngo 1.21\n").unwrap();
+    fs::write(
+        mod_dir.join("go.mod"),
+        "module example.com/mygo\n\ngo 1.21\n",
+    )
+    .unwrap();
     let init = danger()
         .current_dir(&mod_dir)
         .env("DANGER_TARGET_DIR", &cache)
@@ -331,7 +345,11 @@ fn go_rootless_multi_package_module_and_standalone_go_dir() {
     // 1. Multi-package Go module with NO `.go` files at root (like deepeval-go)
     let mod_dir = tmp.0.join("libmod");
     fs::create_dir_all(mod_dir.join("evaluate")).unwrap();
-    fs::write(mod_dir.join("go.mod"), "module example.com/libmod\n\ngo 1.21\n").unwrap();
+    fs::write(
+        mod_dir.join("go.mod"),
+        "module example.com/libmod\n\ngo 1.21\n",
+    )
+    .unwrap();
     fs::write(
         mod_dir.join("evaluate/eval.go"),
         r#"package evaluate
@@ -433,7 +451,10 @@ func Run(items []int) int {
         .output()
         .unwrap();
     assert!(build_dir.status.success(), "{}", out_str(&build_dir));
-    assert!(out_bin.is_file(), "expected relative -o to resolve from caller cwd");
+    assert!(
+        out_bin.is_file(),
+        "expected relative -o to resolve from caller cwd"
+    );
 }
 
 #[test]
@@ -467,10 +488,19 @@ fn go_overlay_preserves_real_vet_and_test_failures() {
     let vet = run();
     let text = out_str(&vet);
     assert!(!vet.status.success(), "{text}");
-    assert!(text.contains("lib.go:3:") && text.contains("fmt.Printf format %d"), "{text}");
-    assert!(text.contains("lib_test.go:3:") && text.contains("Errorf format %d"), "{text}");
+    assert!(
+        text.contains("lib.go:3:") && text.contains("fmt.Printf format %d"),
+        "{text}"
+    );
+    assert!(
+        text.contains("lib_test.go:3:") && text.contains("Errorf format %d"),
+        "{text}"
+    );
 
-    tmp.write("module & space/lib/lib.go", "package lib\nfunc Run() { RunCounter() }\n");
+    tmp.write(
+        "module & space/lib/lib.go",
+        "package lib\nfunc Run() { RunCounter() }\n",
+    );
     tmp.write(
         "module & space/lib/lib_test.go",
         r#"package lib
@@ -485,7 +515,10 @@ func TestRun(t *testing.T) {
     );
     let test = run();
     let text = out_str(&test);
-    assert!(!test.status.success() && text.contains("intentional test failure"), "{text}");
+    assert!(
+        !test.status.success() && text.contains("intentional test failure"),
+        "{text}"
+    );
     assert!(!module.join("lib/counter_dg.go").exists());
 }
 
@@ -494,7 +527,10 @@ func TestRun(t *testing.T) {
 fn go_overlay_keeps_the_callers_toolexec_command() {
     let tmp = TempDir::new("go-tool");
     tmp.write("app/go.mod", "module example.org/app\n\ngo 1.21\n");
-    tmp.write("app/handoff.dg", include_str!("../../../examples/go_app/handoff.dg"));
+    tmp.write(
+        "app/handoff.dg",
+        include_str!("../../../examples/go_app/handoff.dg"),
+    );
     tmp.write("app/app.go", "package app\nfunc Run() { RunHandoff() }\n");
     tmp.write("tool.sh", "echo \"$1\" >> \"$GO_TEST_LOG\"\nexec \"$@\"\n");
     let wrapper = format!("sh '{}'", tmp.0.join("tool.sh").display());
@@ -526,7 +562,10 @@ fn go_overlay_keeps_the_callers_toolexec_command() {
 fn go_module_limits_reach_both_checkers_and_cannot_turn_into_passes() {
     let tmp = TempDir::new("go-budget");
     tmp.write("app/go.mod", "module example.org/budget\n\ngo 1.21\n");
-    tmp.write("app/main.go", "package main\nfunc main() { go func() {}() }\n");
+    tmp.write(
+        "app/main.go",
+        "package main\nfunc main() { go func() {}() }\n",
+    );
     tmp.write(
         "app/tick.dg",
         r#"shared count: u64 = 0;
@@ -554,35 +593,81 @@ expect [] => pass;
     let cutoff = r#""outcome":"incomplete","verdict":null"#;
     for args in [
         &["check", "--go", "--json", "--", "--max-states", "1"][..],
-        &["check", "--module", "tick", "--json", "--", "--max-states=1"],
+        &[
+            "check",
+            "--module",
+            "tick",
+            "--json",
+            "--",
+            "--max-states=1",
+        ],
         &["check", "--json", "--", "--max-states", "1"],
     ] {
         let text = run(args, 2);
-        assert!(text.contains(cutoff) && text.contains(r#""states":1,"exit_code":2"#), "{text}");
+        assert!(
+            text.contains(cutoff) && text.contains(r#""states":1,"exit_code":2"#),
+            "{text}"
+        );
     }
     for args in [
         &["check", "--json", "--", "--max-states=0"][..],
-        &["check", "--json", "--max-states", "1", "--", "--max-states", "2"],
+        &[
+            "check",
+            "--json",
+            "--max-states",
+            "1",
+            "--",
+            "--max-states",
+            "2",
+        ],
         &["test", "--go", "--json", "--max-states", "1"],
     ] {
         let text = run(args, 4);
-        assert!(text.contains(r#""outcome":"error","verdict":null"#), "{text}");
+        assert!(
+            text.contains(r#""outcome":"error","verdict":null"#),
+            "{text}"
+        );
     }
     let tests = run(&["test", "--json", "--", "--max-states", "1"], 2);
-    assert!(tests.contains(r#""complete":false"#) && tests.matches(cutoff).count() == 2, "{tests}");
+    assert!(
+        tests.contains(r#""complete":false"#) && tests.matches(cutoff).count() == 2,
+        "{tests}"
+    );
 
     // Go can finish at exactly five states. The .dg chain still has work.
     let text = run(&["check", "--json", "--max-states=5"], 2);
-    assert!(text.contains(r#""dg_failed":0,"dg_incomplete":1"#), "{text}");
-    assert!(text.contains(r#""outcome":"pass","verdict":"pass","states":5"#), "{text}");
-    assert!(text.contains(&format!(r#"{cutoff},"exit_code":2"#)), "{text}");
+    assert!(
+        text.contains(r#""dg_failed":0,"dg_incomplete":1"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""outcome":"pass","verdict":"pass","states":5"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(r#"{cutoff},"exit_code":2"#)),
+        "{text}"
+    );
     let human = run(&["check", "--max-states", "5"], 2);
-    assert!(human.lines().last().unwrap().starts_with("RESULT: INCOMPLETE"), "{human}");
+    assert!(
+        human
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("RESULT: INCOMPLETE"),
+        "{human}"
+    );
 
     // A real failure in Go takes precedence over the .dg cutoff.
-    tmp.write("app/main.go", "package main\nfunc main() { go func() { panic(\"boom\") }() }\n");
+    tmp.write(
+        "app/main.go",
+        "package main\nfunc main() { go func() { panic(\"boom\") }() }\n",
+    );
     let failed = run(&["check", "--json", "--max-states", "5"], 1);
-    assert!(failed.contains(r#""outcome":"fail","verdict":null,"exit_code":1"#), "{failed}");
+    assert!(
+        failed.contains(r#""outcome":"fail","verdict":null,"exit_code":1"#),
+        "{failed}"
+    );
     assert!(failed.contains(cutoff), "{failed}");
 
     // Above the old default, the .dg search completes one state before Go.
@@ -592,7 +677,10 @@ expect [] => pass;
     );
     let short = run(&["check", "--json", "--", "--max-states=205003"], 2);
     assert!(short.contains(r#""dg_passed":1,"dg_failed":0"#), "{short}");
-    assert!(short.contains(&format!(r#"{cutoff},"states":205003"#)), "{short}");
+    assert!(
+        short.contains(&format!(r#"{cutoff},"states":205003"#)),
+        "{short}"
+    );
     for args in [
         &["check", "--json"][..],
         &["check", "--json", "--max-states", "205004"],

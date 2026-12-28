@@ -3,8 +3,8 @@ pub(crate) use batch::Results as CheckResults;
 mod host;
 mod locations;
 mod remote;
-pub(super) use remote::RemoteBuild;
 pub(crate) use host::{BuildHost, Capture, LocalToolchain};
+pub(super) use remote::RemoteBuild;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -31,7 +31,9 @@ impl Backend {
             "rattle" => Ok(Backend::Rattle),
             "rattle-o3" => Ok(Backend::RattleO3),
             "llvm" => Ok(Backend::Llvm),
-            other => Err(format!("no back end {other}: use rustc, go, rattle, rattle-o3 or llvm")),
+            other => Err(format!(
+                "no back end {other}: use rustc, go, rattle, rattle-o3 or llvm"
+            )),
         }
     }
 
@@ -167,18 +169,29 @@ impl Build<'_> {
     }
 
     fn unwinds(&self) -> bool {
-        std::fs::read_to_string(self.source).is_ok_and(|text| crate::cargo::panic::has_attribute(&text))
+        std::fs::read_to_string(self.source)
+            .is_ok_and(|text| crate::cargo::panic::has_attribute(&text))
     }
 
-    pub fn execute(&self, edition: &str, args: &[String]) -> Result<std::process::ExitCode, String> {
+    pub fn execute(
+        &self,
+        edition: &str,
+        args: &[String],
+    ) -> Result<std::process::ExitCode, String> {
         self.validate()?;
         self.remote_build(edition, false)?.execute(args)
     }
 
-    pub fn compile(&self, edition: &str, rust_options: &[&str], verbose: bool) -> Result<(), String> {
+    pub fn compile(
+        &self,
+        edition: &str,
+        rust_options: &[&str],
+        verbose: bool,
+    ) -> Result<(), String> {
         self.validate()?;
         if let Some(dir) = self.output.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
         let started = Instant::now();
         match self.backend {
@@ -191,12 +204,19 @@ impl Build<'_> {
                     )?;
                 }
             }
-            _ => write_executable(self.output, &self.remote_build(edition, false)?.download(false)?)?,
+            _ => write_executable(
+                self.output,
+                &self.remote_build(edition, false)?.download(false)?,
+            )?,
         }
         if verbose {
             let secs = started.elapsed().as_secs_f64();
             if secs < 1.0 {
-                eprintln!("danger: {} back end {:.1} ms", self.describe(), secs * 1000.0);
+                eprintln!(
+                    "danger: {} back end {:.1} ms",
+                    self.describe(),
+                    secs * 1000.0
+                );
             } else {
                 eprintln!("danger: {} back end {:.2} s", self.describe(), secs);
             }
@@ -303,19 +323,36 @@ impl Build<'_> {
             Target::X86_64 => "",
             Target::Aarch64 => " aarch64",
         };
-        let proof = if self.verdict { " with a verdict" } else if self.backend != Backend::Rustc { " (unproved)" } else { "" };
+        let proof = if self.verdict {
+            " with a verdict"
+        } else if self.backend != Backend::Rustc {
+            " (unproved)"
+        } else {
+            ""
+        };
         format!("{}{target}{proof}", self.backend.name())
     }
 
     fn rustc_command(&self, edition: &str, options: &[&str]) -> Command {
         let mut rustc = Command::new("rustc");
         let checks = if self.release { "off" } else { "on" };
-        rustc.args(["--edition", edition, "-C", "strip=debuginfo", "--crate-name", self.crate_name]);
+        rustc.args([
+            "--edition",
+            edition,
+            "-C",
+            "strip=debuginfo",
+            "--crate-name",
+            self.crate_name,
+        ]);
         if self.release || options.is_empty() {
             rustc.arg("-O");
         }
         rustc.args(options);
-        rustc.arg("-C").arg(format!("overflow-checks={checks}")).arg("-C").arg(format!("debug-assertions={checks}"));
+        rustc
+            .arg("-C")
+            .arg(format!("overflow-checks={checks}"))
+            .arg("-C")
+            .arg(format!("debug-assertions={checks}"));
         if let Some(cpu) = self.target_cpu {
             rustc.arg("-C").arg(format!("target-cpu={cpu}"));
         }
@@ -328,12 +365,21 @@ impl Build<'_> {
     }
 
     /// Compiles with rustc as `compile` does, and returns what it prints instead of printing it.
-    pub fn rustc_output(&self, source: &Path, extra: &[&str]) -> Result<std::process::Output, String> {
+    pub fn rustc_output(
+        &self,
+        source: &Path,
+        extra: &[&str],
+    ) -> Result<std::process::Output, String> {
         self.validate()?;
         if let Some(dir) = self.output.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
-        Build { source, ..*self }.rustc_command("2021", &[]).args(extra).output().map_err(Self::no_rustc)
+        Build { source, ..*self }
+            .rustc_command("2021", &[])
+            .args(extra)
+            .output()
+            .map_err(Self::no_rustc)
     }
 
     fn no_rustc(e: std::io::Error) -> String {
@@ -342,19 +388,29 @@ impl Build<'_> {
 
     /// Only standalone checks capture diagnostics. Builds and interactive
     /// checks keep their normal streaming behavior.
-    pub fn type_check_output(&self, edition: &str, options: &[&str]) -> Result<std::process::Output, String> {
+    pub fn type_check_output(
+        &self,
+        edition: &str,
+        options: &[&str],
+    ) -> Result<std::process::Output, String> {
         self.validate()?;
         if self.backend != Backend::Rustc {
             return self.remote_build(edition, true)?.check_library();
         }
         if let Some(dir) = self.output.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
-        self.rustc_command(edition, options).output().map_err(Self::no_rustc)
+        self.rustc_command(edition, options)
+            .output()
+            .map_err(Self::no_rustc)
     }
 
     fn rustc(&self, edition: &str, options: &[&str]) -> Result<(), String> {
-        let status = self.rustc_command(edition, options).status().map_err(Self::no_rustc)?;
+        let status = self
+            .rustc_command(edition, options)
+            .status()
+            .map_err(Self::no_rustc)?;
         if !status.success() {
             return Err(format!("rustc rejected {}", self.source.display()));
         }
@@ -368,7 +424,10 @@ impl Build<'_> {
         let started = Instant::now();
         self.remote_build(edition, true)?.download(true)?;
         if verbose {
-            eprintln!("danger: Rattle library {:.2} s", started.elapsed().as_secs_f64());
+            eprintln!(
+                "danger: Rattle library {:.2} s",
+                started.elapsed().as_secs_f64()
+            );
         }
         Ok(())
     }
@@ -385,18 +444,38 @@ impl Build<'_> {
         for variant in self.variants {
             validate_feature_name("variant", variant)?;
         }
-        let features: String = self.variants.iter().map(|v| format!(" --feature {v}")).collect();
+        let features: String = self
+            .variants
+            .iter()
+            .map(|v| format!(" --feature {v}"))
+            .collect();
         let release = if self.release { " --release" } else { "" };
         let cpu = match self.target_cpu {
-            Some(cpu) if cpu.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') => format!(" --target-cpu {cpu}"),
+            Some(cpu)
+                if cpu
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') =>
+            {
+                format!(" --target-cpu {cpu}")
+            }
             Some(cpu) => return Err(format!("no target CPU {cpu}")),
             None => String::new(),
         };
         let proof = if self.verdict { "-verdict" } else { "" };
         let name = self.crate_name;
-        let stem = format!("{name}-{}-{}{}{proof}", self.backend.name(), self.target.name(), release.replace(" --", "-"));
+        let stem = format!(
+            "{name}-{}-{}{}{proof}",
+            self.backend.name(),
+            self.target.name(),
+            release.replace(" --", "-")
+        );
         let build_dir = format!("$builds/{stem}.XXXXXX");
-        let host = host.with_locations(locations::Locations::standalone(&stem, name, self.source, self.project_root));
+        let host = host.with_locations(locations::Locations::standalone(
+            &stem,
+            name,
+            self.source,
+            self.project_root,
+        ));
         let mut script = format!(
             "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"{build_dir}\")\n\
              trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
@@ -405,7 +484,11 @@ impl Build<'_> {
              cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n"
         );
         let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
-        let crate_dir_flag = if self.project_root.is_some() { " --crate-dir \"$dir/crate\"" } else { "" };
+        let crate_dir_flag = if self.project_root.is_some() {
+            " --crate-dir \"$dir/crate\""
+        } else {
+            ""
+        };
         let level = match self.backend {
             Backend::RattleO3 => " -O3".to_string(),
             Backend::Llvm => format!(" --llvm --target {}{cpu}", self.target.name()),
@@ -438,7 +521,10 @@ impl Build<'_> {
 
 /// Stage files beside their final destination and replace atomically. Never
 /// follow an existing symlink or truncate a concurrent build's partial file.
-fn stage_executable(dest: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<(), String> {
+fn stage_executable(
+    dest: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     use std::fs::{self, File};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -469,7 +555,8 @@ pub fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn copy_executable(source: &Path, dest: &Path) -> Result<(), String> {
-    let mut input = std::fs::File::open(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    let mut input = std::fs::File::open(source)
+        .map_err(|e| format!("cannot read {}: {e}", source.display()))?;
     stage_executable(dest, |file| std::io::copy(&mut input, file).map(|_| ()))
 }
 
@@ -483,7 +570,9 @@ fn pack_sources(root: &Path, files: &[PathBuf]) -> Result<String, String> {
     for rel in files {
         tar.arg(rel);
     }
-    let output = tar.output().map_err(|e| format!("cannot run tar to pack {}: {e}", root.display()))?;
+    let output = tar
+        .output()
+        .map_err(|e| format!("cannot run tar to pack {}: {e}", root.display()))?;
     if !output.status.success() {
         return Err(format!(
             "tar failed while packing {}: {}",
@@ -495,15 +584,22 @@ fn pack_sources(root: &Path, files: &[PathBuf]) -> Result<String, String> {
 }
 
 fn collect_proofs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         let path = entry.path();
-        if entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?.is_symlink() {
+        if entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?
+            .is_symlink()
+        {
             continue;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with('.') { continue; }
+        if name.starts_with('.') {
+            continue;
+        }
         if path.is_dir() {
             if matches!(name, "target" | "build") || name.starts_with("bazel-") {
                 continue;
@@ -530,8 +626,16 @@ fn base64_encode(bytes: &[u8]) -> String {
         let quad = [
             TABLE[((n >> 18) & 0x3f) as usize],
             TABLE[((n >> 12) & 0x3f) as usize],
-            if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] } else { b'=' },
-            if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] } else { b'=' },
+            if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3f) as usize]
+            } else {
+                b'='
+            },
+            if chunk.len() > 2 {
+                TABLE[(n & 0x3f) as usize]
+            } else {
+                b'='
+            },
         ];
         for ch in quad {
             out.push(ch as char);
@@ -591,14 +695,28 @@ pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
 
 /// Write exact source bytes, even without a final newline. The returned shell
 /// word quotes the user-provided path separately from the host's scratch path.
-fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &str) -> Result<String, String> {
+fn stage_source(
+    script: &mut String,
+    source: &Path,
+    root: Option<&Path>,
+    name: &str,
+) -> Result<String, String> {
     let folder = root.or_else(|| source.parent());
     let mut files = Vec::new();
-    if let Some(dir) = folder.filter(|_| matches!(source.extension().and_then(|e|e.to_str()), Some("rs" | "rt"))) {
+    if let Some(dir) = folder.filter(|_| {
+        matches!(
+            source.extension().and_then(|e| e.to_str()),
+            Some("rs" | "rt")
+        )
+    }) {
         let sources = crate::cargo::direct_files(dir, source)?;
         files = sources.files;
         if let Some(entry) = sources.linked_entry {
-            let file = if source.ends_with("src/lib.rt") { "lib.rt" } else { "main.rt" };
+            let file = if source.ends_with("src/lib.rt") {
+                "lib.rt"
+            } else {
+                "main.rt"
+            };
             let encoded = base64_encode(entry.as_bytes());
             script.push_str(&format!(
                 "mkdir -p \"$dir/crate/src\"\nbase64 -d > \"$dir/crate/src/{file}\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"
@@ -614,7 +732,9 @@ fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &
         }
     }
     if let Some(root) = folder.filter(|_| root.is_some() || files.len() > 1) {
-        let rel = source.strip_prefix(root).map_err(|_| format!("{} is not inside {}", source.display(), root.display()))?;
+        let rel = source
+            .strip_prefix(root)
+            .map_err(|_| format!("{} is not inside {}", source.display(), root.display()))?;
         let rel = rel.to_str().ok_or("expected a UTF-8 source path")?;
         #[cfg(windows)]
         let normalized = rel.replace('\\', "/");
@@ -631,12 +751,18 @@ fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &
         }
         Ok(format!("\"$dir/crate/\"{}", shell_quote(rel)))
     } else {
-        let input = std::fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-        let plain = std::str::from_utf8(&input).ok().filter(|_| source.extension().is_some_and(|e| e == "dg")).and_then(crate::claims::plain);
+        let input =
+            std::fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+        let plain = std::str::from_utf8(&input)
+            .ok()
+            .filter(|_| source.extension().is_some_and(|e| e == "dg"))
+            .and_then(crate::claims::plain);
         let encoded = base64_encode(plain.as_deref().map_or(&input, str::as_bytes));
         let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("rs");
         let file = format!("\"$dir/{name}.{ext}\"");
-        script.push_str(&format!("base64 -d > {file} <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"));
+        script.push_str(&format!(
+            "base64 -d > {file} <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"
+        ));
         Ok(file)
     }
 }
@@ -646,7 +772,11 @@ pub(crate) fn shell_quote(word: &str) -> String {
 }
 
 pub(crate) fn validate_feature_name(kind: &str, name: &str) -> Result<(), String> {
-    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
         Ok(())
     } else {
         Err(format!("invalid {kind} name `{name}`"))
@@ -656,18 +786,33 @@ pub(crate) fn validate_feature_name(kind: &str, name: &str) -> Result<(), String
 impl Explore<'_> {
     fn host(&self) -> Result<BuildHost, String> {
         let stem = format!("explore-{}", self.crate_name);
-        Ok(BuildHost::choose()?.with_locations(locations::Locations::standalone(
-            &stem, self.crate_name, self.source, self.project_root,
-        )))
+        Ok(
+            BuildHost::choose()?.with_locations(locations::Locations::standalone(
+                &stem,
+                self.crate_name,
+                self.source,
+                self.project_root,
+            )),
+        )
     }
 
     pub fn run(&self) -> Result<ExploreOutput, String> {
         let host = self.host()?;
-        let output = host.run(self.build_script()?, if self.stream { Capture::Stdout } else { Capture::Both })?;
+        let output = host.run(
+            self.build_script()?,
+            if self.stream {
+                Capture::Stdout
+            } else {
+                Capture::Both
+            },
+        )?;
         Ok(output.into())
     }
 
-    pub(crate) fn run_cases(&self, cases: &[crate::cli::report::Case]) -> Result<CheckResults, String> {
+    pub(crate) fn run_cases(
+        &self,
+        cases: &[crate::cli::report::Case],
+    ) -> Result<CheckResults, String> {
         let host = self.host()?;
         let (setup, run) = self.script_parts("\"$@\"")?;
         host.check_cases(setup, &run, self.crate_name, cases)
@@ -675,7 +820,11 @@ impl Explore<'_> {
 
     pub(crate) fn build_script(&self) -> Result<String, String> {
         let options = batch::features(self.crate_name, self.variants, self.model, self.spec)?;
-        let options = options.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        let options = options
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
         let (mut setup, run) = self.script_parts(&options)?;
         setup.push_str(&run);
         Ok(setup)
@@ -736,14 +885,24 @@ impl Explore<'_> {
             panic_options = panic.trim_start(),
         );
         if !has_no_model_heap {
-            script.push_str("if [[ $rattle_help == *--model-heap* ]]; then heap=('--model-heap'); fi\n");
+            script.push_str(
+                "if [[ $rattle_help == *--model-heap* ]]; then heap=('--model-heap'); fi\n",
+            );
         }
 
         let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
         let setup = script;
         let mut script = String::new();
-        let mir_flags_str = mir_flags.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
-        let defaults_str = defaults.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        let mir_flags_str = mir_flags
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let defaults_str = defaults
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
         let extra_str = extra.join(" ");
 
         script += &format!(
@@ -800,8 +959,15 @@ fn is_native_macos_binary(path: &Path, target: Target) -> bool {
 }
 
 /// Run a native program by absolute path (even when the user wrote -o tool).
-pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String]) -> Result<std::process::ExitCode, String> {
-    let binary = path.canonicalize().map_err(|e| format!("cannot find {}: {e}", path.display()))?;
+pub fn run_program(
+    path: &Path,
+    backend: Backend,
+    target: Target,
+    args: &[String],
+) -> Result<std::process::ExitCode, String> {
+    let binary = path
+        .canonicalize()
+        .map_err(|e| format!("cannot find {}: {e}", path.display()))?;
     let mut cmd = if backend == Backend::Rustc || is_native_macos_binary(&binary, target) {
         Command::new(&binary)
     } else if let Some(wrapper) = std::env::var_os("DANGER_RUNNER").filter(|v| !v.is_empty()) {
@@ -819,14 +985,22 @@ pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String
     };
     let status = cmd.args(args).status().map_err(|e| {
         let runner = cmd.get_program().to_string_lossy();
-        let hint = if runner.starts_with("qemu-") { ". Install qemu-user or set DANGER_RUNNER." } else { "" };
+        let hint = if runner.starts_with("qemu-") {
+            ". Install qemu-user or set DANGER_RUNNER."
+        } else {
+            ""
+        };
         format!("cannot run {runner}: {e}{hint}")
     })?;
     #[cfg(unix)]
-    if let Some(why) = std::os::unix::process::ExitStatusExt::signal(&status).and_then(|signal| silent_end(signal, backend, target)) {
+    if let Some(why) = std::os::unix::process::ExitStatusExt::signal(&status)
+        .and_then(|signal| silent_end(signal, backend, target))
+    {
         eprintln!("danger: {why}");
     }
-    Ok(std::process::ExitCode::from(status.code().unwrap_or(1) as u8))
+    Ok(std::process::ExitCode::from(
+        status.code().unwrap_or(1) as u8
+    ))
 }
 
 /// Why a program that Rattle compiled ended by `signal`, where the program itself says nothing. On
@@ -866,8 +1040,12 @@ mod tests {
     #[test]
     fn a_trap_is_explained_as_an_empty_stack() {
         let (trap, illegal) = (5, 4);
-        assert!(silent_end(trap, Backend::Rattle, Target::X86_64).unwrap().starts_with("the program ran out of stack"));
-        assert!(silent_end(trap, Backend::Rattle, Target::Aarch64).unwrap().starts_with("if the program printed no panic"));
+        assert!(silent_end(trap, Backend::Rattle, Target::X86_64)
+            .unwrap()
+            .starts_with("the program ran out of stack"));
+        assert!(silent_end(trap, Backend::Rattle, Target::Aarch64)
+            .unwrap()
+            .starts_with("if the program printed no panic"));
         assert!(silent_end(illegal, Backend::Rattle, Target::X86_64).is_none());
         assert!(silent_end(trap, Backend::Rustc, Target::X86_64).is_none());
     }

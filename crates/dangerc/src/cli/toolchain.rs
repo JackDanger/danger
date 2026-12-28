@@ -418,7 +418,10 @@ fn run_status(args: &[OsString]) -> Result<ExitCode, String> {
             } else {
                 "missing bin/rattle"
             };
-            println!("Active:     {} (via DANGER_TOOLCHAIN; {state})", dir.display());
+            println!(
+                "Active:     {} (via DANGER_TOOLCHAIN; {state})",
+                dir.display()
+            );
             print_toolchain_details(dir);
         }
         ActiveToolchain::BundledToolchain(dir) => {
@@ -458,7 +461,9 @@ fn run_status(args: &[OsString]) -> Result<ExitCode, String> {
     if matches!(active, ActiveToolchain::None) {
         println!("\nNext steps:");
         println!("  danger toolchain install");
-        println!("  danger toolchain install --archive /path/to/danger-rattle-<ver>-{target}.tar.gz");
+        println!(
+            "  danger toolchain install --archive /path/to/danger-rattle-<ver>-{target}.tar.gz"
+        );
         println!("  # Or use a remote Linux host: export DANGER_BUILD_HOST='ssh HOST bash -s'");
     }
 
@@ -479,7 +484,11 @@ fn print_toolchain_details(dir: &Path) {
     println!(
         "  Contents: bin/rattle{}{}{}",
         if has_stdlib { ", rattle/library" } else { "" },
-        if has_stdlib_built { ", stdlib-built" } else { "" },
+        if has_stdlib_built {
+            ", stdlib-built"
+        } else {
+            ""
+        },
         if has_mir_llvm { ", mir-llvm" } else { "" }
     );
 }
@@ -640,7 +649,13 @@ fn run_install(args: &[OsString]) -> Result<ExitCode, String> {
                 }
             }
         };
-        install_from_archive(&archive, &dest, &target, expected_sha.as_deref(), opts.force)?
+        install_from_archive(
+            &archive,
+            &dest,
+            &target,
+            expected_sha.as_deref(),
+            opts.force,
+        )?
     } else if let Some(url) = opts.url {
         let dl = TempDir::new(&std::env::temp_dir(), "danger-tc-download")?;
         let filename = url
@@ -736,7 +751,10 @@ fn run_install(args: &[OsString]) -> Result<ExitCode, String> {
         if has_mir_llvm { ", mir-llvm" } else { "" }
     );
     if custom_prefix {
-        println!("\nUse it with:\n  export DANGER_TOOLCHAIN={}", dest.display());
+        println!(
+            "\nUse it with:\n  export DANGER_TOOLCHAIN={}",
+            dest.display()
+        );
     } else {
         println!("\nDanger discovers this toolchain automatically. Verify with:\n  danger doctor --probe");
     }
@@ -778,9 +796,7 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
         .arg(dest)
         .arg(url)
         .output()
-        .map_err(|e| {
-            format!("cannot download {url}: neither curl nor wget is available ({e})")
-        })?;
+        .map_err(|e| format!("cannot download {url}: neither curl nor wget is available ({e})"))?;
     if !wget.status.success() {
         let err = String::from_utf8_lossy(&wget.stderr);
         return Err(format!(
@@ -885,8 +901,7 @@ pub(crate) fn install_from_archive(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
 
     let stage = TempDir::new(parent, ".danger-toolchain-stage")?;
     let status = Command::new("tar")
@@ -965,7 +980,10 @@ pub(crate) fn install_from_archive(
         if let Some(ref backup_path) = backup {
             let _ = fs::rename(backup_path, dest);
         }
-        return Err(format!("cannot move toolchain into {}: {e}", dest.display()));
+        return Err(format!(
+            "cannot move toolchain into {}: {e}",
+            dest.display()
+        ));
     }
 
     if let Some(backup_path) = backup {
@@ -1025,8 +1043,8 @@ impl Sha256 {
     fn new() -> Self {
         Self {
             state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -1199,7 +1217,10 @@ mod tests {
         fs::write(root.join("rattle/library/std/src/lib.rt"), "// std\n").unwrap();
 
         let mir_sha = if with_mir_llvm {
-            make_executable(&root.join("mir-llvm/target/release/mir-llvm"), mir_llvm_bytes);
+            make_executable(
+                &root.join("mir-llvm/target/release/mir-llvm"),
+                mir_llvm_bytes,
+            );
             make_executable(&root.join("mir-llvm/compile.sh"), b"#!/bin/sh\n");
             make_executable(&root.join("mir-llvm/library.sh"), b"#!/bin/sh\n");
             sha256_bytes(mir_llvm_bytes)
@@ -1292,8 +1313,11 @@ mod tests {
         let h2 = "2".repeat(64);
         let multi = format!("{h1}  danger-rattle-0.1.0-x86_64-unknown-linux-gnu.tar.gz\n{h2}  danger-rattle-0.1.0-aarch64-apple-darwin.tar.gz\n");
         assert_eq!(
-            parse_sha256_file(&multi, Some("danger-rattle-0.1.0-aarch64-apple-darwin.tar.gz"))
-                .unwrap(),
+            parse_sha256_file(
+                &multi,
+                Some("danger-rattle-0.1.0-aarch64-apple-darwin.tar.gz")
+            )
+            .unwrap(),
             h2
         );
         assert_eq!(parse_sha256_file(&format!("{h1}\n"), None).unwrap(), h1);
@@ -1314,9 +1338,19 @@ mod tests {
             "0.1.21"
         );
         assert!(parse_latest_tag_url("https://github.com/JackDanger/danger/releases").is_err());
-        let told = missing("curl failed: The requested URL returned error: 404", "0.1.29", "aarch64-apple-darwin");
-        assert!(told.starts_with("release 0.1.29 has no toolchain for aarch64-apple-darwin"), "{told}");
-        assert_eq!(missing("no network", "0.1.29", "aarch64-apple-darwin"), "no network");
+        let told = missing(
+            "curl failed: The requested URL returned error: 404",
+            "0.1.29",
+            "aarch64-apple-darwin",
+        );
+        assert!(
+            told.starts_with("release 0.1.29 has no toolchain for aarch64-apple-darwin"),
+            "{told}"
+        );
+        assert_eq!(
+            missing("no network", "0.1.29", "aarch64-apple-darwin"),
+            "no network"
+        );
     }
 
     #[test]
@@ -1358,8 +1392,8 @@ mod tests {
         assert!(dest.join("rattle/library/core/src/lib.rt").is_file());
 
         // Second install without --force fails cleanly
-        let err = install_from_archive(&archive, &dest, target, Some(&archive_sha), false)
-            .unwrap_err();
+        let err =
+            install_from_archive(&archive, &dest, target, Some(&archive_sha), false).unwrap_err();
         assert!(err.contains("--force"), "got: {err}");
 
         // Second install with --force succeeds
@@ -1399,15 +1433,15 @@ mod tests {
         assert!(err.contains("SHA-256 mismatch"), "got: {err}");
 
         // Wrong target
-        let err = install_from_archive(&archive, &dest, "aarch64-apple-darwin", None, false)
-            .unwrap_err();
+        let err =
+            install_from_archive(&archive, &dest, "aarch64-apple-darwin", None, false).unwrap_err();
         assert!(err.contains("target mismatch"), "got: {err}");
 
         // Corrupt bin/rattle sha256 inside manifest.txt
         let tmp2 = TempDir::new(&std::env::temp_dir(), "danger-tc-corrupt-test").unwrap();
         let bad = build_fake_archive(&tmp2.path, "bad.tar.gz", target, None, false, true);
-        let err = install_from_archive(&bad, &tmp2.path.join("out"), target, None, false)
-            .unwrap_err();
+        let err =
+            install_from_archive(&bad, &tmp2.path.join("out"), target, None, false).unwrap_err();
         assert!(err.contains("bin/rattle SHA-256 mismatch"), "got: {err}");
     }
 }

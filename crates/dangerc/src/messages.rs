@@ -85,13 +85,19 @@ impl Asked {
     /// Reads the arguments of the marker macro.
     pub fn read(body: &[Token], line: u32) -> Option<Self> {
         let parts = split_top(body, ";");
-        let [head, message, from, to, body] = parts.as_slice() else { return None };
+        let [head, message, from, to, body] = parts.as_slice() else {
+            return None;
+        };
         let how = match head.first()?.text.as_str() {
             "is" => How::Is,
             "forall" => How::Forall,
             _ => How::Exists,
         };
-        let path: String = message.iter().take_while(|t| t.is_ident() || t.is("::")).map(|t| t.text.as_str()).collect();
+        let path: String = message
+            .iter()
+            .take_while(|t| t.is_ident() || t.is("::"))
+            .map(|t| t.text.as_str())
+            .collect();
         Some(Asked {
             how,
             seen: Seen::parse(&head.get(1)?.text)?,
@@ -110,11 +116,16 @@ impl Asked {
 
     /// The fields written, by name or position, and whether `..` stands for the rest.
     pub fn fields(&self) -> (Vec<(String, Tokens)>, bool) {
-        let Some(open) = self.message.iter().position(|t| t.is("{") || t.is("(")) else { return (Vec::new(), true) };
+        let Some(open) = self.message.iter().position(|t| t.is("{") || t.is("(")) else {
+            return (Vec::new(), true);
+        };
         let named = self.message[open].is("{");
         let mut out = Vec::new();
         let mut rest = false;
-        for part in split_top(&self.message[open + 1..self.message.len() - 1], ",").iter().filter(|p| !p.is_empty()) {
+        for part in split_top(&self.message[open + 1..self.message.len() - 1], ",")
+            .iter()
+            .filter(|p| !p.is_empty())
+        {
             if part[0].is("..") {
                 rest = true;
             } else if !named {
@@ -136,7 +147,9 @@ fn find(tokens: &[Token]) -> Vec<(usize, usize, Asked)> {
         if t.text != MACRO {
             continue;
         }
-        let Some(close) = matching_close(tokens, i + 2) else { continue };
+        let Some(close) = matching_close(tokens, i + 2) else {
+            continue;
+        };
         if let Some(asked) = Asked::read(&tokens[i + 3..close], t.line) {
             out.push((i, close, asked));
         }
@@ -149,12 +162,16 @@ pub fn asked(tokens: &[Token]) -> Vec<Asked> {
 }
 
 fn path_end(tokens: &[Token], mut i: usize) -> Option<usize> {
-    let starts = tokens.get(i).is_some_and(|t| t.is_ident() && t.text.starts_with(char::is_uppercase));
+    let starts = tokens
+        .get(i)
+        .is_some_and(|t| t.is_ident() && t.text.starts_with(char::is_uppercase));
     if !starts {
         return None;
     }
     i += 1;
-    while tokens.get(i).is_some_and(|t| t.is("::")) && tokens.get(i + 1).is_some_and(Token::is_ident) {
+    while tokens.get(i).is_some_and(|t| t.is("::"))
+        && tokens.get(i + 1).is_some_and(Token::is_ident)
+    {
         i += 2;
     }
     Some(i)
@@ -173,9 +190,16 @@ fn message(tokens: &[Token], at: usize) -> Option<Written> {
     if tokens.get(i).is_some_and(|t| t.is("{") || t.is("(")) {
         i = matching_close(tokens, i)? + 1;
     }
-    let mut out = Written { message: tokens[at..i].to_vec(), from: Vec::new(), to: Vec::new(), end: i };
+    let mut out = Written {
+        message: tokens[at..i].to_vec(),
+        from: Vec::new(),
+        to: Vec::new(),
+        end: i,
+    };
     for word in ["from", "to"] {
-        if !tokens.get(i).is_some_and(|t| t.is(word)) || !tokens.get(i + 1).is_some_and(Token::is_ident) {
+        if !tokens.get(i).is_some_and(|t| t.is(word))
+            || !tokens.get(i + 1).is_some_and(Token::is_ident)
+        {
             continue;
         }
         let start = i + 1;
@@ -184,7 +208,11 @@ fn message(tokens: &[Token], at: usize) -> Option<Written> {
             i = matching_close(tokens, i)? + 1;
         }
         let end = tokens[start..i].to_vec();
-        if word == "from" { out.from = end } else { out.to = end }
+        if word == "from" {
+            out.from = end
+        } else {
+            out.to = end
+        }
     }
     out.end = i;
     Some(out)
@@ -210,7 +238,9 @@ pub fn sugar(tokens: &[Token], at: usize) -> Result<Option<(Tokens, usize)>> {
     }
     if Seen::parse(&t.text).is_some() && is(at + 1, "(") {
         let plain = is(at + 3, ")") || is(at + 3, ",");
-        let Some(written) = message(tokens, at + 2).filter(|_| !plain) else { return Ok(None) };
+        let Some(written) = message(tokens, at + 2).filter(|_| !plain) else {
+            return Ok(None);
+        };
         if !is(written.end, ")") {
             let found = tokens.get(written.end).map_or("the end", |t| &t.text);
             return Err(Error::at(
@@ -219,29 +249,47 @@ pub fn sugar(tokens: &[Token], at: usize) -> Result<Option<(Tokens, usize)>> {
             ));
         }
         let end = written.end + 1;
-        let written = Written { message: fields(&written.message)?, from: quantify(&written.from)?, to: quantify(&written.to)?, end };
+        let written = Written {
+            message: fields(&written.message)?,
+            from: quantify(&written.from)?,
+            to: quantify(&written.to)?,
+            end,
+        };
         return Ok(Some((marker("is", &t.text, &written, &[], t.line), end)));
     }
     if !(t.is("forall") || t.is("exists")) {
         return Ok(None);
     }
-    let Some(written) = message(tokens, at + 1) else { return Ok(None) };
+    let Some(written) = message(tokens, at + 1) else {
+        return Ok(None);
+    };
     let (seen, open) = (tokens.get(written.end + 1), written.end + 2);
-    let range = written.message.len() == 1 && is(at + 2, "in") && !seen.is_some_and(|s| Seen::parse(&s.text).is_some());
+    let range = written.message.len() == 1
+        && is(at + 2, "in")
+        && !seen.is_some_and(|s| Seen::parse(&s.text).is_some());
     if range {
         return Ok(None);
     }
-    let Some(seen) = seen.filter(|s| is(written.end, "in") && Seen::parse(&s.text).is_some() && is(open, "{")) else {
+    let Some(seen) =
+        seen.filter(|s| is(written.end, "in") && Seen::parse(&s.text).is_some() && is(open, "{"))
+    else {
         return Err(Error::at(t.line, format!("`{} MESSAGE [from PROC] [to PROC] in ..` needs `sent`, `received` or `waiting`, then a body in braces", t.text)));
     };
-    let Some(close) = matching_close(tokens, open) else { return Err(Error::at(t.line, format!("unclosed body of `{}`", t.text))) };
+    let Some(close) = matching_close(tokens, open) else {
+        return Err(Error::at(t.line, format!("unclosed body of `{}`", t.text)));
+    };
     let body = quantify(&tokens[open + 1..close])?;
-    Ok(Some((marker(&t.text, &seen.text, &written, &body, t.line), close + 1)))
+    Ok(Some((
+        marker(&t.text, &seen.text, &written, &body, t.line),
+        close + 1,
+    )))
 }
 
 /// Applies the sugar inside a message's field values.
 fn fields(message: &[Token]) -> Result<Tokens> {
-    let Some(open) = message.iter().position(|t| t.is("{") || t.is("(")) else { return Ok(message.to_vec()) };
+    let Some(open) = message.iter().position(|t| t.is("{") || t.is("(")) else {
+        return Ok(message.to_vec());
+    };
     let mut out = message[..=open].to_vec();
     out.extend(quantify(&message[open + 1..message.len() - 1])?);
     out.push(message[message.len() - 1].clone());
@@ -270,7 +318,10 @@ pub fn variants(body: &[Token]) -> Option<Vec<Variant>> {
         return None;
     }
     let mut out = Vec::new();
-    for variant in split_top(&body[open + 1..close], ",").iter().filter(|v| !v.is_empty()) {
+    for variant in split_top(&body[open + 1..close], ",")
+        .iter()
+        .filter(|v| !v.is_empty())
+    {
         let mut start = 0;
         while variant.get(start).is_some_and(|t| t.is("#")) {
             start = matching_close(variant, start + 1)? + 1;
@@ -283,11 +334,18 @@ pub fn variants(body: &[Token]) -> Option<Vec<Variant>> {
             Some(t) if t.is("{") => named_fields(&inner(rest)),
             Some(t) if t.is("(") => {
                 let all = split_top(&inner(rest), ",");
-                all.into_iter().filter(|p| !p.is_empty()).enumerate().map(|(k, p)| (k.to_string(), p)).collect()
+                all.into_iter()
+                    .filter(|p| !p.is_empty())
+                    .enumerate()
+                    .map(|(k, p)| (k.to_string(), p))
+                    .collect()
             }
             _ => return None,
         };
-        out.push(Variant { name: name.text.clone(), fields });
+        out.push(Variant {
+            name: name.text.clone(),
+            fields,
+        });
     }
     (!out.is_empty()).then_some(out)
 }
@@ -310,17 +368,29 @@ fn check_one(program: &Program, asked: &Asked) -> Result<()> {
             return fail(format!("`{}` is not a process", end.name));
         };
         if end.index.is_some() && proc.index.is_none() {
-            return fail(format!("`{}` is one process: write it without an index", end.name));
+            return fail(format!(
+                "`{}` is one process: write it without an index",
+                end.name
+            ));
         }
-        let binds = end.index.as_ref().is_none_or(|i| i.len() == 1 && i[0].is_ident());
+        let binds = end
+            .index
+            .as_ref()
+            .is_none_or(|i| i.len() == 1 && i[0].is_ident());
         if asked.how != How::Is && !binds {
             return fail(format!("the brackets after `{}` bind a name for its index here: compare that name in the body", end.name));
         }
     }
     let found = boxes(program, asked);
     if found.is_empty() {
-        let whose = asked.to.as_ref().map_or_else(|| "no process".to_owned(), |to| format!("not `{}`", to.name));
-        return fail(format!("`{}` is not the message type of a mailbox: {whose} receives it", asked.type_name()));
+        let whose = asked.to.as_ref().map_or_else(
+            || "no process".to_owned(),
+            |to| format!("not `{}`", to.name),
+        );
+        return fail(format!(
+            "`{}` is not the message type of a mailbox: {whose} receives it",
+            asked.type_name()
+        ));
     }
     if asked.from.is_some() && asked.seen != Seen::Sent {
         if let Some((proc, _)) = found.iter().find(|(_, m)| m.unordered) {
@@ -331,26 +401,47 @@ fn check_one(program: &Program, asked: &Asked) -> Result<()> {
             ));
         }
     }
-    let item = program.rust_items.iter().find(|i| i.name.as_deref() == Some(asked.type_name()));
+    let item = program
+        .rust_items
+        .iter()
+        .find(|i| i.name.as_deref() == Some(asked.type_name()));
     let declared: Vec<String> = match asked.path.split_once("::") {
         Some((ty, variant)) => {
-            let all = item.filter(|i| i.keyword == "enum").and_then(|i| variants(&i.body)).unwrap_or_default();
-            let Some(v) = all.into_iter().find(|v| v.name == variant) else { return fail(format!("`{ty}` has no variant `{variant}`")) };
+            let all = item
+                .filter(|i| i.keyword == "enum")
+                .and_then(|i| variants(&i.body))
+                .unwrap_or_default();
+            let Some(v) = all.into_iter().find(|v| v.name == variant) else {
+                return fail(format!("`{ty}` has no variant `{variant}`"));
+            };
             v.fields.into_iter().map(|(n, _)| n).collect()
         }
-        None if item.is_some_and(|i| i.keyword == "enum") => return fail(format!("name a variant of `{}`", asked.path)),
+        None if item.is_some_and(|i| i.keyword == "enum") => {
+            return fail(format!("name a variant of `{}`", asked.path))
+        }
         None => {
             let body = item.map_or(&[][..], |i| &i.body);
             let open = body.iter().position(|t| t.is("{"));
-            open.map_or_else(Vec::new, |open| named_fields(&body[open + 1..body.len() - 1]).into_iter().map(|(n, _)| n).collect())
+            open.map_or_else(Vec::new, |open| {
+                named_fields(&body[open + 1..body.len() - 1])
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .collect()
+            })
         }
     };
     let (fields, rest) = asked.fields();
     if let Some((name, _)) = fields.iter().find(|(n, _)| !declared.contains(n)) {
         return fail(format!("`{}` has no field `{name}`", asked.path));
     }
-    if let Some(missing) = declared.iter().find(|d| !rest && !fields.iter().any(|(n, _)| n == *d)) {
-        return fail(format!("this `{}` leaves out `{missing}`: give it a value, or write `..` for any", asked.path));
+    if let Some(missing) = declared
+        .iter()
+        .find(|d| !rest && !fields.iter().any(|(n, _)| n == *d))
+    {
+        return fail(format!(
+            "this `{}` leaves out `{missing}`: give it a value, or write `..` for any",
+            asked.path
+        ));
     }
     Ok(())
 }
@@ -361,11 +452,18 @@ pub fn fits(program: &Program, tokens: &[Token]) -> Result<()> {
 }
 
 pub fn claims(program: &Program) -> Vec<&Tokens> {
-    let mut all: Vec<&Tokens> = program.invariants.iter().chain(&program.lemmas).map(|p| &p.expr).collect();
+    let mut all: Vec<&Tokens> = program
+        .invariants
+        .iter()
+        .chain(&program.lemmas)
+        .map(|p| &p.expr)
+        .collect();
     for p in &program.properties {
         match &p.formula {
             Temporal::LeadsTo { p, q } => all.extend([p, q]),
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => all.push(p),
+            Temporal::AlwaysEventually { p }
+            | Temporal::Eventually { p }
+            | Temporal::EventuallyAlways { p } => all.push(p),
         }
     }
     all
@@ -376,12 +474,24 @@ pub fn check(program: &Program) -> Result<()> {
         fits(program, tokens)?;
     }
     let constraints = program.models.iter().flat_map(|m| &m.constraints);
-    let maps = program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e));
-    let specs = program.specs.iter().flat_map(|s| s.invariants.iter().map(|i| &i.expr));
+    let maps = program
+        .refinements
+        .iter()
+        .flat_map(|r| r.fields.iter().map(|(_, e)| e));
+    let specs = program
+        .specs
+        .iter()
+        .flat_map(|s| s.invariants.iter().map(|i| &i.expr));
     let steps = program.transitions.iter().map(|t| &t.expr);
     for tokens in constraints.chain(maps).chain(specs).chain(steps) {
         if let Some(a) = asked(tokens).first() {
-            return Err(Error::at(a.line, format!("`{}(..)` belongs in an invariant, a lemma or a property", a.seen.word())));
+            return Err(Error::at(
+                a.line,
+                format!(
+                    "`{}(..)` belongs in an invariant, a lemma or a property",
+                    a.seen.word()
+                ),
+            ));
         }
     }
     Ok(())
@@ -399,7 +509,9 @@ pub fn expand(program: &Program) -> Program {
                 *p = expanded(program, p);
                 *q = expanded(program, q);
             }
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => *p = expanded(program, p),
+            Temporal::AlwaysEventually { p }
+            | Temporal::Eventually { p }
+            | Temporal::EventuallyAlways { p } => *p = expanded(program, p),
         }
     }
     out
@@ -428,7 +540,10 @@ fn belongs(program: &Program, pid: &str, end: Option<&End>, exact: bool) -> Stri
     match &end.index {
         Some(index) if exact => {
             let index = render(&expanded(program, index));
-            format!("({inside} && {} == (({index}) as usize))", member(program, n, pid))
+            format!(
+                "({inside} && {} == (({index}) as usize))",
+                member(program, n, pid)
+            )
         }
         _ => format!("({inside})"),
     }
@@ -436,7 +551,11 @@ fn belongs(program: &Program, pid: &str, end: Option<&End>, exact: bool) -> Stri
 
 /// The index of the process numbered `pid` in the set `name`.
 fn member(program: &Program, name: &str, pid: &str) -> String {
-    let start = program.procs.iter().find(|p| p.name == name).map_or_else(String::new, crate::gen::index_start);
+    let start = program
+        .procs
+        .iter()
+        .find(|p| p.name == name)
+        .map_or_else(String::new, crate::gen::index_start);
     format!("({pid} - pid::base_{name}() + {start})")
 }
 
@@ -444,9 +563,23 @@ fn code(program: &Program, asked: &Asked) -> String {
     let exact = asked.how == How::Is;
     let to: Vec<String> = boxes(program, asked)
         .iter()
-        .map(|(p, _)| belongs(program, "__to", Some(&End { name: p.name.clone(), index: asked.to.as_ref().and_then(|t| t.index.clone()) }), exact))
+        .map(|(p, _)| {
+            belongs(
+                program,
+                "__to",
+                Some(&End {
+                    name: p.name.clone(),
+                    index: asked.to.as_ref().and_then(|t| t.index.clone()),
+                }),
+                exact,
+            )
+        })
         .collect();
-    let ends = format!("({}) && {}", to.join(" || "), belongs(program, "__from", asked.from.as_ref(), exact));
+    let ends = format!(
+        "({}) && {}",
+        to.join(" || "),
+        belongs(program, "__from", asked.from.as_ref(), exact)
+    );
     let peek = format!("<{} as __Envelope>::peek(__m)", asked.type_name());
     let all = match asked.seen {
         Seen::Sent => "__s.net.sent()",
@@ -457,11 +590,23 @@ fn code(program: &Program, asked: &Asked) -> String {
         let (fields, _) = asked.fields();
         let mut binds = String::new();
         let mut holds = String::from("true");
-        for (k, (name, value)) in fields.iter().enumerate().filter(|(_, (_, v))| !(v.len() == 1 && v[0].is("_"))) {
+        for (k, (name, value)) in fields
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, v))| !(v.len() == 1 && v[0].is("_")))
+        {
             write!(binds, "{name}: __f{k}, ").unwrap();
-            write!(holds, " && *__f{k} == ({})", render(&expanded(program, value))).unwrap();
+            write!(
+                holds,
+                " && *__f{k} == ({})",
+                render(&expanded(program, value))
+            )
+            .unwrap();
         }
-        let test = format!("{ends} && match {peek} {{ {} {{ {binds} .. }} => {{ {holds} }}, _ => false }}", asked.path);
+        let test = format!(
+            "{ends} && match {peek} {{ {} {{ {binds} .. }} => {{ {holds} }}, _ => false }}",
+            asked.path
+        );
         return match asked.seen {
             Seen::Waiting => format!("({all}.filter(|&(__to, __from, __m)| {test}).count())"),
             _ => format!("({all}.any(|(__to, __from, __m)| {test}))"),
@@ -469,11 +614,25 @@ fn code(program: &Program, asked: &Asked) -> String {
     }
     let mut names = String::new();
     for (end, pid) in [(&asked.from, "__from"), (&asked.to, "__to")] {
-        if let Some(End { name, index: Some(index) }) = end {
-            write!(names, "let {}: usize = {};", render(index), member(program, name, pid)).unwrap();
+        if let Some(End {
+            name,
+            index: Some(index),
+        }) = end
+        {
+            write!(
+                names,
+                "let {}: usize = {};",
+                render(index),
+                member(program, name, pid)
+            )
+            .unwrap();
         }
     }
-    let (method, otherwise) = if asked.how == How::Forall { ("all", true) } else { ("any", false) };
+    let (method, otherwise) = if asked.how == How::Forall {
+        ("all", true)
+    } else {
+        ("any", false)
+    };
     let pattern = match asked.message.iter().any(|t| t.is("{") || t.is("(")) {
         true => render(&asked.message),
         false => format!("{} {{ .. }}", asked.path),
@@ -492,9 +651,14 @@ pub struct Remembered {
 
 impl Remembered {
     pub fn of(program: &Program, types: &[String]) -> Self {
-        let mut out = Remembered { kinds: Vec::new(), waiting: false };
+        let mut out = Remembered {
+            kinds: Vec::new(),
+            waiting: false,
+        };
         for asked in claims(program).into_iter().flat_map(|c| asked(c)) {
-            let Some(k) = types.iter().position(|t| t == asked.type_name()) else { continue };
+            let Some(k) = types.iter().position(|t| t == asked.type_name()) else {
+                continue;
+            };
             let kind = (asked.seen, k, asked.path.clone());
             out.waiting |= asked.seen == Seen::Waiting;
             if asked.seen != Seen::Waiting && !out.kinds.contains(&kind) {
@@ -519,7 +683,13 @@ impl Remembered {
                 .map(|(_, k, path)| format!("__Message::__{k}({path} {{ .. }})"))
                 .collect();
             if !arms.is_empty() {
-                writeln!(out, "fn __remembers_{}(m: &__Message) -> bool {{ matches!(m, {}) }}\n", seen.word(), arms.join(" | ")).unwrap();
+                writeln!(
+                    out,
+                    "fn __remembers_{}(m: &__Message) -> bool {{ matches!(m, {}) }}\n",
+                    seen.word(),
+                    arms.join(" | ")
+                )
+                .unwrap();
             }
         }
         if self.waiting {
@@ -550,14 +720,17 @@ proc voter[i in 0..2] mailbox<Msg> { send to counter: Msg::Vote { ballot: 1, yes
 ";
 
     fn read(claims: &str) -> Result<Program, String> {
-        let program = parser::parse(lexer::lex(&format!("{MODEL}{claims}")).unwrap()).map_err(|e| format!("{e:?}"))?;
+        let program = parser::parse(lexer::lex(&format!("{MODEL}{claims}")).unwrap())
+            .map_err(|e| format!("{e:?}"))?;
         super::check(&program).map_err(|e| format!("{e:?}"))?;
         Ok(program)
     }
 
     #[track_caller]
     fn refused(claim: &str, why: &str) {
-        let error = read(&format!("invariant c: {claim};")).err().unwrap_or_else(|| panic!("accepted: {claim}"));
+        let error = read(&format!("invariant c: {claim};"))
+            .err()
+            .unwrap_or_else(|| panic!("accepted: {claim}"));
         assert!(error.contains(why), "{error}");
     }
 
@@ -576,20 +749,31 @@ proc voter[i in 0..2] mailbox<Msg> { send to counter: Msg::Vote { ballot: 1, yes
 
     #[test]
     fn a_step_cannot_speak_of_messages() {
-        let error = read("transition t: old.x <= x || sent(Msg::Stop);\nshared x: u8 = 0;").err().unwrap();
+        let error = read("transition t: old.x <= x || sent(Msg::Stop);\nshared x: u8 = 0;")
+            .err()
+            .unwrap();
         assert!(error.contains("belongs in an invariant"), "{error}");
     }
 
     #[test]
     fn a_range_may_bind_a_name_in_capitals() {
         let program = read("const MOST: u64 = 3;\ninvariant c: forall N in 0..MOST { exists K in 0..4 { N <= K } };").unwrap();
-        assert!(!program.invariants[0].expr.iter().any(|t| t.is(super::MACRO)));
-        refused("forall Msg::Stop in 0..3 { true }", "needs `sent`, `received` or `waiting`");
+        assert!(!program.invariants[0]
+            .expr
+            .iter()
+            .any(|t| t.is(super::MACRO)));
+        refused(
+            "forall Msg::Stop in 0..3 { true }",
+            "needs `sent`, `received` or `waiting`",
+        );
     }
 
     #[test]
     fn a_function_of_the_same_name_is_still_called() {
-        let program = read("const MOST: u64 = 3;\nfn sent(n: u64) -> bool { n < 4 }\ninvariant c: sent(MOST);").unwrap();
+        let program = read(
+            "const MOST: u64 = 3;\nfn sent(n: u64) -> bool { n < 4 }\ninvariant c: sent(MOST);",
+        )
+        .unwrap();
         assert!(super::asked(&program.invariants[0].expr).is_empty());
     }
 
@@ -598,12 +782,24 @@ proc voter[i in 0..2] mailbox<Msg> { send to counter: Msg::Vote { ballot: 1, yes
         refused("sent(Msg::Go { .. })", "no variant `Go`");
         refused("sent(Msg::Vote { round: 1, .. })", "no field `round`");
         refused("sent(Msg::Vote { ballot: 1 })", "leaves out `yes`");
-        refused("sent(Other::Vote { .. })", "not the message type of a mailbox");
+        refused(
+            "sent(Other::Vote { .. })",
+            "not the message type of a mailbox",
+        );
         refused("sent(Msg::Stop to nobody)", "not a process");
         refused("sent(Msg::Stop to counter[0])", "without an index");
-        refused("received(Msg::Vote { .. } from voter[0] to counter)", "does not say");
+        refused(
+            "received(Msg::Vote { .. } from voter[0] to counter)",
+            "does not say",
+        );
         refused("sent(Msg::Stop, 1)", "takes one message");
-        refused("forall Msg::Stop to voter[0] in sent { true }", "bind a name");
-        refused("forall Msg::Stop in 0..2 { true }", "needs `sent`, `received` or `waiting`");
+        refused(
+            "forall Msg::Stop to voter[0] in sent { true }",
+            "bind a name",
+        );
+        refused(
+            "forall Msg::Stop in 0..2 { true }",
+            "needs `sent`, `received` or `waiting`",
+        );
     }
 }

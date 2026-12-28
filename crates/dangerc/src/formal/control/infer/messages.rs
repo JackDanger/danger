@@ -24,7 +24,11 @@ pub fn unit(system: &System<'_>, w: &Word) -> Unit {
     match w {
         Word::Copies => Unit::Messages,
         Word::Part(_) => Unit::Index,
-        Word::Global(n) | Word::Local(_, n) if n.trim_start_matches('_').starts_with("waiting(") => Unit::Messages,
+        Word::Global(n) | Word::Local(_, n)
+            if n.trim_start_matches('_').starts_with("waiting(") =>
+        {
+            Unit::Messages
+        }
         Word::Local(_, n) if system.indexes.contains(n) => Unit::Index,
         _ => Unit::Any,
     }
@@ -32,19 +36,30 @@ pub fn unit(system: &System<'_>, w: &Word) -> Unit {
 
 /// Counts of messages are worth relating to what the program counts, and to nothing else.
 pub fn comparable(system: &System<'_>, a: &Word, b: &Word) -> bool {
-    !matches!((unit(system, a), unit(system, b)), (Unit::Messages, Unit::Messages | Unit::Index) | (Unit::Index, Unit::Messages))
+    !matches!(
+        (unit(system, a), unit(system, b)),
+        (Unit::Messages, Unit::Messages | Unit::Index) | (Unit::Index, Unit::Messages)
+    )
 }
 
 /// Two parts of a message that a number the program adds lies between.
 fn apart(terms: &Terms, parts: &Words) -> Vec<Atom> {
-    let steps: BTreeSet<u64> = [0, 1].into_iter().chain(terms.added().into_iter().take(STEPS)).collect();
+    let steps: BTreeSet<u64> = [0, 1]
+        .into_iter()
+        .chain(terms.added().into_iter().take(STEPS))
+        .collect();
     let mut out = Vec::new();
     for (k, (a, x)) in parts.iter().enumerate() {
         for (b, y) in &parts[k + 1..] {
-            let (Shape::Int(v, false), Shape::Int(w, false)) = (x, y) else { continue };
+            let (Shape::Int(v, false), Shape::Int(w, false)) = (x, y) else {
+                continue;
+            };
             let width = *v.max(w);
             let wide = |w: &Word| Box::new(Word::Wide(Box::new(w.clone()), width));
-            for n in steps.iter().filter(|n| (**n > 0 || v != w) && (width == 64 || **n < 1 << width)) {
+            for n in steps
+                .iter()
+                .filter(|n| (**n > 0 || v != w) && (width == 64 || **n < 1 << width))
+            {
                 out.extend([(a, b), (b, a)].map(|(a, b)| {
                     let end = Word::Op(Arith::Plus, wide(b), Box::new(Word::Number(*n)));
                     Atom::Compare(Order::Eq, *wide(a), end)
@@ -57,14 +72,24 @@ fn apart(terms: &Terms, parts: &Words) -> Vec<Atom> {
 
 /// That a part of a message is a number which the program sends there, or no greater.
 fn literal(system: &System<'_>, terms: &Terms, family: usize, parts: &Words) -> Vec<Atom> {
-    let maps: Vec<T> = system.transitions.iter().map(|t| system.world.mail.map(&t.next, Seen::Waiting, family)).collect();
+    let maps: Vec<T> = system
+        .transitions
+        .iter()
+        .map(|t| system.world.mail.map(&t.next, Seen::Waiting, family))
+        .collect();
     let written = terms.written(&maps);
     let mut out = Vec::new();
     for (part, _) in parts {
         let Word::Part(k) = part else { continue };
-        let sent: BTreeSet<u64> = written.iter().filter_map(|key| terms.as_bv(*key.get(*k)?)).filter(|n| *k >= HEADER && *n > 1).collect();
+        let sent: BTreeSet<u64> = written
+            .iter()
+            .filter_map(|key| terms.as_bv(*key.get(*k)?))
+            .filter(|n| *k >= HEADER && *n > 1)
+            .collect();
         for n in sent.into_iter().take(STEPS) {
-            out.extend([Order::Eq, Order::Le].map(|op| Atom::Compare(op, part.clone(), Word::Number(n))));
+            out.extend(
+                [Order::Eq, Order::Le].map(|op| Atom::Compare(op, part.clone(), Word::Number(n))),
+            );
         }
     }
     out
@@ -72,10 +97,22 @@ fn literal(system: &System<'_>, terms: &Terms, family: usize, parts: &Words) -> 
 
 /// Guesses about the messages of each kind: their parts, how many copies wait, and how both relate
 /// to the processes at either end.
-pub fn guesses(all: &mut Guesses<'_>, terms: &Terms, whos: &[(Who, usize)], (globals, everywhere): (&Words, &[Atom])) {
+pub fn guesses(
+    all: &mut Guesses<'_>,
+    terms: &Terms,
+    whos: &[(Who, usize)],
+    (globals, everywhere): (&Words, &[Atom]),
+) {
     let system = all.system;
     let crowd = |set: usize| system.state.slots.iter().filter(|s| s.set == set).count() > 1;
-    for (family, f) in system.world.mail.families.iter().enumerate().filter(|(_, f)| !f.senders.is_empty()) {
+    for (family, f) in system
+        .world
+        .mail
+        .families
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.senders.is_empty())
+    {
         let shapes: Vec<Shape> = words(&system.world, f)
             .into_iter()
             .map(|(s, signed)| match s {
@@ -89,9 +126,21 @@ pub fn guesses(all: &mut Guesses<'_>, terms: &Terms, whos: &[(Who, usize)], (glo
             2 => f.senders.iter().any(|s| crowd(*s)),
             _ => true,
         };
-        let parts: Words = shapes.iter().enumerate().filter(|(k, _)| telling(*k)).map(|(k, s)| (Word::Part(k), *s)).collect();
-        let flagged = shapes.iter().enumerate().skip(HEADER).filter(|(_, s)| **s == Shape::Bool);
-        let flags: Vec<Option<(usize, bool)>> = [None].into_iter().chain(flagged.flat_map(|(k, _)| [Some((k, true)), Some((k, false))])).collect();
+        let parts: Words = shapes
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| telling(*k))
+            .map(|(k, s)| (Word::Part(k), *s))
+            .collect();
+        let flagged = shapes
+            .iter()
+            .enumerate()
+            .skip(HEADER)
+            .filter(|(_, s)| **s == Shape::Bool);
+        let flags: Vec<Option<(usize, bool)>> = [None]
+            .into_iter()
+            .chain(flagged.flat_map(|(k, _)| [Some((k, true)), Some((k, false))]))
+            .collect();
         let apart = apart(terms, &parts);
         let literal = literal(system, terms, family, &parts);
         for seen in [Seen::Sent, Seen::Waiting] {
@@ -102,8 +151,20 @@ pub fn guesses(all: &mut Guesses<'_>, terms: &Terms, whos: &[(Who, usize)], (glo
                 about.push(Atom::Compare(Order::Le, Word::Copies, Word::Number(1)));
             }
             for flag in &flags {
-                let said = |end| Some(Said { family, seen, flag: *flag, end });
-                let mut say = |end, who: &[Who], any: Vec<Atom>| all.add(Fact { said: said(end), ..Fact::new(who.to_vec(), Vec::new(), any) });
+                let said = |end| {
+                    Some(Said {
+                        family,
+                        seen,
+                        flag: *flag,
+                        end,
+                    })
+                };
+                let mut say = |end, who: &[Who], any: Vec<Atom>| {
+                    all.add(Fact {
+                        said: said(end),
+                        ..Fact::new(who.to_vec(), Vec::new(), any)
+                    })
+                };
                 say(End::Sender, &[], Vec::new());
                 for atom in about.iter().chain(everywhere) {
                     say(End::Sender, &[], vec![atom.clone()]);
@@ -114,20 +175,46 @@ pub fn guesses(all: &mut Guesses<'_>, terms: &Terms, whos: &[(Who, usize)], (glo
                 let mine = all.locals(*slot);
                 let mut own = all.atoms(&mine, &Vec::new());
                 for (part, shape) in &parts {
-                    for (local, _) in mine.iter().filter(|(l, other)| other == shape && comparable(system, part, l)) {
-                        let ops = if *shape == Shape::Bool { &ORDERS[..0] } else { &ORDERS[..] };
-                        own.extend(ops.iter().map(|op| Atom::Compare(*op, part.clone(), local.clone())));
+                    for (local, _) in mine
+                        .iter()
+                        .filter(|(l, other)| other == shape && comparable(system, part, l))
+                    {
+                        let ops = if *shape == Shape::Bool {
+                            &ORDERS[..0]
+                        } else {
+                            &ORDERS[..]
+                        };
+                        own.extend(
+                            ops.iter()
+                                .map(|op| Atom::Compare(*op, part.clone(), local.clone())),
+                        );
                     }
                 }
                 let places = all.places(*slot);
-                for (end, _) in [(End::Sender, f.senders.contains(&set)), (End::Receiver, f.to == set)].iter().filter(|(_, is)| *is) {
+                for (end, _) in [
+                    (End::Sender, f.senders.contains(&set)),
+                    (End::Receiver, f.to == set),
+                ]
+                .iter()
+                .filter(|(_, is)| *is)
+                {
                     for flag in &flags {
                         let mut say = |any: Vec<Atom>| {
-                            let said = Some(Said { family, seen, flag: *flag, end: *end });
-                            all.add(Fact { said, ..Fact::new(vec![*who], Vec::new(), any) });
+                            let said = Some(Said {
+                                family,
+                                seen,
+                                flag: *flag,
+                                end: *end,
+                            });
+                            all.add(Fact {
+                                said,
+                                ..Fact::new(vec![*who], Vec::new(), any)
+                            });
                         };
                         own.iter().for_each(|atom| say(vec![atom.clone()]));
-                        places.iter().for_each(|at| say(vec![Atom::Here(0, *at, false)]));
+                        places
+                            .iter()
+                            .for_each(|at| say(vec![Atom::Here(0, *at, false)]));
                     }
                 }
             }
@@ -137,31 +224,64 @@ pub fn guesses(all: &mut Guesses<'_>, terms: &Terms, whos: &[(Who, usize)], (glo
 
 /// Whether a fact is one that a reader of the program takes for granted.
 pub fn obvious(system: &System<'_>, terms: &Terms, f: &Fact) -> bool {
-    let place = f.any.iter().find_map(|a| if let Atom::Here(_, at, false) = a { Some(*at) } else { None });
-    let rest: Vec<&Atom> = f.any.iter().filter(|a| !matches!(a, Atom::Here(..))).collect();
+    let place = f.any.iter().find_map(|a| {
+        if let Atom::Here(_, at, false) = a {
+            Some(*at)
+        } else {
+            None
+        }
+    });
+    let rest: Vec<&Atom> = f
+        .any
+        .iter()
+        .filter(|a| !matches!(a, Atom::Here(..)))
+        .collect();
     if f.said.is_some() {
-        let known = |w: &Word| matches!(w, Word::Part(_) | Word::Wide(..) | Word::Op(..) | Word::Number(_) | Word::Param(_));
+        let known = |w: &Word| {
+            matches!(
+                w,
+                Word::Part(_) | Word::Wide(..) | Word::Op(..) | Word::Number(_) | Word::Param(_)
+            )
+        };
         return match rest.as_slice() {
             [] | [Atom::Is(..)] => true,
-            [Atom::Compare(Order::Le, Word::Copies, _) | Atom::Compare(Order::Le, Word::Part(_), Word::Number(_))] => true,
+            [Atom::Compare(Order::Le, Word::Copies, _)
+            | Atom::Compare(Order::Le, Word::Part(_), Word::Number(_))] => true,
             [Atom::Compare(Order::Eq, a, b)] => f.who.is_empty() && known(a) && known(b),
             _ => false,
         };
     }
-    let ([who], Some(at)) = (f.who.as_slice(), place) else { return false };
+    let ([who], Some(at)) = (f.who.as_slice(), place) else {
+        return false;
+    };
     let set = match who {
         Who::Slot(k) => system.state.slots[*k].set,
         Who::Any(set) => *set,
     };
-    let begins = system.init.slots.iter().any(|s| s.set == set && terms.as_bv(s.pc) == Some(at));
-    let posted = |n: &str| ["__sent(", "__received(", "__waiting("].iter().any(|w| n.starts_with(w));
-    let counted = |n: &str| ["sent(", "received(", "waiting("].iter().any(|w| n.starts_with(w));
+    let begins = system
+        .init
+        .slots
+        .iter()
+        .any(|s| s.set == set && terms.as_bv(s.pc) == Some(at));
+    let posted = |n: &str| {
+        ["__sent(", "__received(", "__waiting("]
+            .iter()
+            .any(|w| n.starts_with(w))
+    };
+    let counted = |n: &str| {
+        ["sent(", "received(", "waiting("]
+            .iter()
+            .any(|w| n.starts_with(w))
+    };
     match rest.as_slice() {
         [] | [Atom::Is(Word::Local(..), _)] => true,
-        [Atom::Compare(_, Word::Local(..), Word::Number(1) | Word::Param(_)) | Atom::Compare(Order::Le, Word::Local(..), Word::Number(_))] => true,
+        [Atom::Compare(_, Word::Local(..), Word::Number(1) | Word::Param(_))
+        | Atom::Compare(Order::Le, Word::Local(..), Word::Number(_))] => true,
         [Atom::Is(Word::Global(n), false)] => begins && counted(n),
         [Atom::Compare(Order::Eq, Word::Global(n), Word::Number(0))] => begins && counted(n),
-        [Atom::Compare(_, Word::Local(_, n), Word::Number(0))] => begins || !posted(n) || matches!(rest[0], Atom::Compare(Order::Eq, ..)),
+        [Atom::Compare(_, Word::Local(_, n), Word::Number(0))] => {
+            begins || !posted(n) || matches!(rest[0], Atom::Compare(Order::Eq, ..))
+        }
         _ => false,
     }
 }
@@ -190,10 +310,20 @@ fn of_message(w: &Word) -> bool {
 /// Facts that each imply `f` with one atom fewer, a stronger one, or less said of the message.
 fn stronger(f: &Fact) -> Vec<Fact> {
     let mut out = Vec::new();
-    let with = |any: Vec<Atom>| Fact { said: f.said.clone(), ..Fact::new(f.who.clone(), f.cells.clone(), any) };
+    let with = |any: Vec<Atom>| Fact {
+        said: f.said.clone(),
+        ..Fact::new(f.who.clone(), f.cells.clone(), any)
+    };
     let (mut read, mut speaks) = (vec![false; f.who.len()], false);
     for (k, atom) in f.any.iter().enumerate() {
-        out.push(with(f.any.iter().enumerate().filter(|(n, _)| *n != k).map(|(_, a)| a.clone()).collect()));
+        out.push(with(
+            f.any
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| *n != k)
+                .map(|(_, a)| a.clone())
+                .collect(),
+        ));
         match atom {
             Atom::Here(role, ..) => read[*role] = true,
             Atom::Cover(_) => {}
@@ -221,16 +351,38 @@ fn stronger(f: &Fact) -> Vec<Fact> {
     }
     if let Some(said) = &f.said {
         if said.flag.is_some() {
-            out.push(Fact { said: Some(Said { flag: None, ..said.clone() }), ..f.clone() });
+            out.push(Fact {
+                said: Some(Said {
+                    flag: None,
+                    ..said.clone()
+                }),
+                ..f.clone()
+            });
         }
         if said.seen == Seen::Waiting {
-            out.push(Fact { said: Some(Said { seen: Seen::Sent, ..said.clone() }), ..f.clone() });
+            out.push(Fact {
+                said: Some(Said {
+                    seen: Seen::Sent,
+                    ..said.clone()
+                }),
+                ..f.clone()
+            });
         }
         if !speaks {
-            out.push(Fact { said: None, ..f.clone() });
+            out.push(Fact {
+                said: None,
+                ..f.clone()
+            });
         }
         if f.who.len() == 1 && !read[0] {
-            out.push(Fact { who: Vec::new(), said: Some(Said { end: End::Sender, ..said.clone() }), ..f.clone() });
+            out.push(Fact {
+                who: Vec::new(),
+                said: Some(Said {
+                    end: End::Sender,
+                    ..said.clone()
+                }),
+                ..f.clone()
+            });
         }
     }
     out
@@ -241,22 +393,40 @@ pub fn covers(pool: &[Fact]) -> Vec<Vec<usize>> {
     let at: HashMap<&Fact, usize> = pool.iter().enumerate().map(|(k, f)| (f, k)).collect();
     let above = |(k, f): (usize, &Fact)| {
         let twin = Some(at[f]).filter(|other| *other != k);
-        twin.into_iter().chain(stronger(f).iter().filter_map(|s| at.get(s).copied())).collect()
+        twin.into_iter()
+            .chain(stronger(f).iter().filter_map(|s| at.get(s).copied()))
+            .collect()
     };
     pool.iter().enumerate().map(above).collect()
 }
 
 /// The messages that `step` could receive in `state`, each as the values of the
 /// variables that stand for it, and the timeout if it has one.
-pub fn arrivals(step: &Transition, system: &System<'_>, state: &impl Known, terms: &Terms) -> Vec<Vec<(T, u64)>> {
-    let Some(arrival) = &step.arrival else { return Vec::new() };
+pub fn arrivals(
+    step: &Transition,
+    system: &System<'_>,
+    state: &impl Known,
+    terms: &Terms,
+) -> Vec<Vec<(T, u64)>> {
+    let Some(arrival) = &step.arrival else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let known = |t: T| terms.as_bv(t).or_else(|| state.get(t).map(Value::word));
     let took = terms.as_bool(arrival.took).is_none();
     for choice in &arrival.choices {
-        let map = system.world.mail.map(&system.state, Seen::Waiting, choice.family);
-        let Some(Value::Table(rows, _)) = state.get(map) else { continue };
-        for row in rows.keys().filter(|row| known(arrival.to) == Some(row[0])).take(ENTRIES) {
+        let map = system
+            .world
+            .mail
+            .map(&system.state, Seen::Waiting, choice.family);
+        let Some(Value::Table(rows, _)) = state.get(map) else {
+            continue;
+        };
+        for row in rows
+            .keys()
+            .filter(|row| known(arrival.to) == Some(row[0]))
+            .take(ENTRIES)
+        {
             let mut set: Vec<(T, u64)> = choice.words.iter().map(|(k, t)| (*t, row[*k])).collect();
             set.extend(choice.tag);
             if took {

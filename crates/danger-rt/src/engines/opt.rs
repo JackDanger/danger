@@ -28,7 +28,9 @@ pub struct SleepSet<A: Eq + Hash + Clone> {
 
 impl<A: Eq + Hash + Clone> SleepSet<A> {
     pub fn new() -> Self {
-        Self { asleep: HashSet::new() }
+        Self {
+            asleep: HashSet::new(),
+        }
     }
 
     pub fn is_asleep(&self, action: &A) -> bool {
@@ -94,7 +96,10 @@ where
         }
         let chunk_size = frontier.len().div_ceil(workers);
         frontier = std::thread::scope(|scope| {
-            let tasks: Vec<_> = frontier.chunks(chunk_size).map(|chunk| scope.spawn(|| expand(chunk))).collect();
+            let tasks: Vec<_> = frontier
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(|| expand(chunk)))
+                .collect();
             let mut result = Ok(Vec::new());
             for task in tasks {
                 // The worker with the last slot may have a counterexample
@@ -123,7 +128,9 @@ pub struct QueryCache<V> {
 
 impl<V: Clone> QueryCache<V> {
     pub fn new() -> Self {
-        Self { map: HashMap::new() }
+        Self {
+            map: HashMap::new(),
+        }
     }
 
     pub fn hash_key(bytes: &[u8]) -> u64 {
@@ -184,15 +191,31 @@ mod tests {
 
     #[test]
     fn symmetry_canonicalizes_permutations() {
-        assert_eq!(canonicalize_symmetric(&[3, 1, 2]), canonicalize_symmetric(&[2, 3, 1]));
+        assert_eq!(
+            canonicalize_symmetric(&[3, 1, 2]),
+            canonicalize_symmetric(&[2, 3, 1])
+        );
     }
 
     #[test]
     fn parallel_bfs_explores_and_finds_violation() {
-        let count = parallel_bfs(0u64, 4, 100, |&n| if n < 10 { vec![n + 1] } else { vec![] }, |&n| n <= 10).unwrap();
+        let count = parallel_bfs(
+            0u64,
+            4,
+            100,
+            |&n| if n < 10 { vec![n + 1] } else { vec![] },
+            |&n| n <= 10,
+        )
+        .unwrap();
         assert_eq!(count, 11);
 
-        let bad = parallel_bfs(0u64, 4, 100, |&n| if n < 10 { vec![n + 1] } else { vec![] }, |&n| n < 5);
+        let bad = parallel_bfs(
+            0u64,
+            4,
+            100,
+            |&n| if n < 10 { vec![n + 1] } else { vec![] },
+            |&n| n < 5,
+        );
         assert_eq!(bad, Err(SearchError::Violation(5)));
     }
 
@@ -244,7 +267,13 @@ mod tests {
     #[test]
     fn a_concurrent_cutoff_preserves_a_known_counterexample() {
         // Exactly one of the two workers admits its failing successor.
-        let result = parallel_bfs(0, 2, 4, |&n| if n == 0 { vec![1, 2] } else { vec![n + 2] }, |&n| n < 3);
+        let result = parallel_bfs(
+            0,
+            2,
+            4,
+            |&n| if n == 0 { vec![1, 2] } else { vec![n + 2] },
+            |&n| n < 3,
+        );
         assert!(matches!(result, Err(SearchError::Violation(3 | 4))));
     }
 

@@ -41,7 +41,12 @@ pub fn dtmc_reachability(
 
 /// Computes worst-case execution time (WCET) over a DAG of timed transitions
 /// `(from, to, max_duration_us)` from `start` to `end`.
-pub fn wcet_dag(num_nodes: usize, start: usize, end: usize, edges: &[(usize, usize, u64)]) -> Option<u64> {
+pub fn wcet_dag(
+    num_nodes: usize,
+    start: usize,
+    end: usize,
+    edges: &[(usize, usize, u64)],
+) -> Option<u64> {
     let mut dist = vec![None; num_nodes];
     dist[start] = Some(0);
     for _ in 0..num_nodes {

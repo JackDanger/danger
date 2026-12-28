@@ -28,9 +28,9 @@ impl Token {
 }
 
 const PUNCTS: &[&str] = &[
-    "..=", "...", "<<=", ">>=", "::", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "..", "+=", "-=", "*=", "/=",
-    "%=", "^=", "&=", "|=", "<<", ">>", "+", "-", "*", "/", "%", "^", "!", "&", "|", "=", "<", ">", "@", ".",
-    ",", ";", ":", "#", "$", "?", "~", "(", ")", "[", "]", "{", "}",
+    "..=", "...", "<<=", ">>=", "::", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "..", "+=",
+    "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<", ">>", "+", "-", "*", "/", "%", "^", "!", "&",
+    "|", "=", "<", ">", "@", ".", ",", ";", ":", "#", "$", "?", "~", "(", ")", "[", "]", "{", "}",
 ];
 
 pub fn lex(source: &str) -> Result<Vec<Token>> {
@@ -92,7 +92,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
                 }
             }
             kind = Kind::Literal;
-        } else if (c == 'r' && (peek(at + 1) == '"' || (peek(at + 1) == '#' && matches!(peek(at + 2), '"' | '#'))))
+        } else if (c == 'r'
+            && (peek(at + 1) == '"' || (peek(at + 1) == '#' && matches!(peek(at + 2), '"' | '#'))))
             || (c == 'b' && peek(at + 1) == 'r' && matches!(peek(at + 2), '"' | '#'))
         {
             at += if c == 'b' { 2 } else { 1 };
@@ -167,7 +168,11 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             at += punct.chars().count();
             kind = Kind::Punct;
         }
-        tokens.push(Token { kind, text: chars[start..at].iter().collect(), line: start_line });
+        tokens.push(Token {
+            kind,
+            text: chars[start..at].iter().collect(),
+            line: start_line,
+        });
     }
     Ok(tokens)
 }
@@ -215,10 +220,19 @@ pub fn pretty(tokens: &[Token]) -> String {
     for (i, token) in tokens.iter().enumerate() {
         if i > 0 {
             let previous = &tokens[i - 1];
-            let tight_before = matches!(token.text.as_str(), "," | ";" | "." | ")" | "]" | "?" | "::")
-                || (matches!(token.text.as_str(), "(" | "[") && (previous.is_ident() || previous.is(")") || previous.is("]") || previous.is("!")))
-                || (token.is("!") && previous.is_ident() && tokens.get(i + 1).is_some_and(|t| t.is("(")));
-            let tight_after = matches!(previous.text.as_str(), "(" | "[" | "." | "::") && previous.kind == Kind::Punct;
+            let tight_before = matches!(
+                token.text.as_str(),
+                "," | ";" | "." | ")" | "]" | "?" | "::"
+            ) || (matches!(token.text.as_str(), "(" | "[")
+                && (previous.is_ident()
+                    || previous.is(")")
+                    || previous.is("]")
+                    || previous.is("!")))
+                || (token.is("!")
+                    && previous.is_ident()
+                    && tokens.get(i + 1).is_some_and(|t| t.is("(")));
+            let tight_after = matches!(previous.text.as_str(), "(" | "[" | "." | "::")
+                && previous.kind == Kind::Punct;
             if !tight_before && !tight_after {
                 out.push(' ');
             }

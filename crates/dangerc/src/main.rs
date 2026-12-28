@@ -5,40 +5,40 @@ mod cargo;
 mod checker_cache;
 mod claims;
 mod cli;
+mod covered;
 mod daemon;
+mod demo;
 mod diag;
 mod diagnose;
-mod demo;
+mod facts;
+mod fields;
+mod flow;
+mod fold;
 mod formal;
 mod gen;
 mod go;
+mod helpers;
 mod hidden;
 mod home;
-mod helpers;
 mod inline;
 mod interleave;
 mod lexer;
 mod messages;
 mod model;
 mod moments;
-mod facts;
-mod flow;
-mod fields;
-mod fold;
 mod native;
+mod ops;
+mod parser;
 mod reduction;
 mod relaxed;
 mod rename;
 mod repeat_payload;
-mod single_slot;
-mod ops;
-mod parser;
 mod search;
 mod sema;
+mod single_slot;
 mod sugar;
 mod suite;
 mod symmetry;
-mod covered;
 #[cfg(test)]
 mod tests;
 
@@ -90,21 +90,35 @@ struct Invocation {
 impl Invocation {
     // --by-replay still searches all schedules, rebuilding each from its picks.
     fn scripted_replay(&self) -> bool {
-        self.passthrough.iter().any(|s| s == "--replay" || s.starts_with("--replay="))
+        self.passthrough
+            .iter()
+            .any(|s| s == "--replay" || s.starts_with("--replay="))
     }
 }
 
 fn version() -> String {
     let release = option_env!("DANGER_RELEASE_VERSION").unwrap_or("development");
-    format!("Danger {release} ({} {})", std::env::consts::OS, std::env::consts::ARCH)
+    format!(
+        "Danger {release} ({} {})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
 }
 
 fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
-    let command = args.next().ok_or("expected a command. Run `danger --help`.")?;
-    if !matches!(command.as_str(), "check" | "test" | "run" | "build" | "emit") {
+    let command = args
+        .next()
+        .ok_or("expected a command. Run `danger --help`.")?;
+    if !matches!(
+        command.as_str(),
+        "check" | "test" | "run" | "build" | "emit"
+    ) {
         return Err(cli::unknown(&command));
     }
-    let file = PathBuf::from(args.next().ok_or_else(|| format!("pass an input path. See `danger {command} --help`."))?);
+    let file = PathBuf::from(
+        args.next()
+            .ok_or_else(|| format!("pass an input path. See `danger {command} --help`."))?,
+    );
     let is_cargo = cargo::manifest_of(&file).is_some();
     let direct = direct_source_of(&file);
     let rust = direct.as_ref().is_some_and(|d| !d.is_rattle) && !is_cargo;
@@ -155,14 +169,25 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--explorer" => invocation.explorer = Some(Explorer::parse(&args.next().ok_or("--explorer takes prototype or mir")?)?),
-            "--variant" => invocation.variants.push(args.next().ok_or("--variant takes a name")?),
+            "--explorer" => {
+                invocation.explorer = Some(Explorer::parse(
+                    &args.next().ok_or("--explorer takes prototype or mir")?,
+                )?)
+            }
+            "--variant" => invocation
+                .variants
+                .push(args.next().ok_or("--variant takes a name")?),
             "--model" => invocation.model = Some(args.next().ok_or("--model takes a name")?),
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
             "--trace" => {
-                invocation.trace = Some(PathBuf::from(args.next().ok_or("--trace takes the path of an observed trace file")?))
+                invocation.trace = Some(PathBuf::from(
+                    args.next()
+                        .ok_or("--trace takes the path of an observed trace file")?,
+                ))
             }
-            "--module" => invocation.module = Some(args.next().ok_or("--module takes a module path")?),
+            "--module" => {
+                invocation.module = Some(args.next().ok_or("--module takes a module path")?)
+            }
             "--fine" => invocation.fine = true,
             "--quick" => invocation.quick = true,
             "--list" => invocation.list = true,
@@ -170,8 +195,15 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--watch" => invocation.watch = true,
             "--json" => invocation.json = true,
             "--on-host" => invocation.on_host = true,
-            "--backend" => invocation.backend = Some(Backend::parse(&args.next().ok_or("--backend takes a name")?)?),
-            "--target" => invocation.target = Some(Target::parse(&args.next().ok_or("--target takes a name")?)?),
+            "--backend" => {
+                invocation.backend = Some(Backend::parse(
+                    &args.next().ok_or("--backend takes a name")?,
+                )?)
+            }
+            "--target" => {
+                invocation.target =
+                    Some(Target::parse(&args.next().ok_or("--target takes a name")?)?)
+            }
             "--release" => invocation.release = true,
             "--edition" => {
                 let edition = args.next().ok_or("--edition needs a year")?;
@@ -183,13 +215,20 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--verdict" => invocation.verdict = Some(true),
             "--unproved" => invocation.verdict = Some(false),
             "--trust-deps" => invocation.trust_deps = true,
-            "--target-cpu" => invocation.target_cpu = Some(args.next().ok_or("--target-cpu takes a name")?),
-            "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
+            "--target-cpu" => {
+                invocation.target_cpu = Some(args.next().ok_or("--target-cpu takes a name")?)
+            }
+            "--output" => {
+                invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?))
+            }
             "--bin" => invocation.bin = Some(args.next().ok_or("--bin takes a name")?),
             "--bench" => invocation.bench = Some(args.next().ok_or("--bench takes a name")?),
             "--lib" => invocation.lib = true,
             "--rattle-deps" => invocation.rattle_deps = true,
-            "--features" => invocation.selection.features.push(args.next().ok_or("--features takes a list")?),
+            "--features" => invocation
+                .selection
+                .features
+                .push(args.next().ok_or("--features takes a list")?),
             "--no-default-features" => invocation.selection.no_default_features = true,
             "--all-features" => invocation.selection.all_features = true,
             "--locked" => invocation.selection.locked = true,
@@ -200,17 +239,19 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             }
             "--arch" | "--memory-model" => {
                 let value = args.next().ok_or("--arch takes x86_64, aarch64, or rc11")?;
-                invocation.arch = Some(
-                    formal::MemoryModel::parse(&value)
-                        .ok_or_else(|| format!("unknown memory model `{value}` (expected x86_64, aarch64, or rc11)"))?,
-                );
+                invocation.arch = Some(formal::MemoryModel::parse(&value).ok_or_else(|| {
+                    format!("unknown memory model `{value}` (expected x86_64, aarch64, or rc11)")
+                })?);
             }
             "--optimize" | "--synthesize-orderings" => invocation.optimize = true,
             "--prove" => invocation.prove = true,
             "--strict" => invocation.strict = true,
             "--" => invocation.passthrough.extend(args.by_ref()),
             other => {
-                return Err(format!("unknown option `{other}`. See `danger {} --help`.",invocation.command))
+                return Err(format!(
+                    "unknown option `{other}`. See `danger {} --help`.",
+                    invocation.command
+                ))
             }
         }
     }
@@ -237,7 +278,10 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             return Err("--prove does not yet support --spec".into());
         }
         if invocation.trace.is_some() {
-            return Err("--prove proves every schedule; a recorded trace replays one. Run them separately.".into());
+            return Err(
+                "--prove proves every schedule; a recorded trace replays one. Run them separately."
+                    .into(),
+            );
         }
         // A forwarded option must not select another program or bypass checking.
         let mut flags = invocation.passthrough.iter().filter(|_| !builds);
@@ -245,8 +289,13 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             match flag.as_str() {
                 "--no-liveness" | "--no-symmetry" => {}
                 "--allow-slow-storage" => {}
-                "--max-states" | "--preemptions" if flags.next().is_some_and(|n| n.parse::<usize>().is_ok()) => {}
-                _ => return Err(format!("unsupported explorer argument `{flag}` with --prove")),
+                "--max-states" | "--preemptions"
+                    if flags.next().is_some_and(|n| n.parse::<usize>().is_ok()) => {}
+                _ => {
+                    return Err(format!(
+                        "unsupported explorer argument `{flag}` with --prove"
+                    ))
+                }
             }
         }
     }
@@ -291,7 +340,10 @@ fn main() -> ExitCode {
 /// A compile error as `FILE:LINE: MESSAGE`, followed by the line it names.
 fn located(display: &str, text: &str, error: diag::Error) -> String {
     let mut message = format!("{display}:{}: {}", error.line, error.message);
-    let line = (error.line as usize).checked_sub(1).and_then(|n| text.lines().nth(n)).filter(|l| !l.trim().is_empty());
+    let line = (error.line as usize)
+        .checked_sub(1)
+        .and_then(|n| text.lines().nth(n))
+        .filter(|l| !l.trim().is_empty());
     if let Some(line) = line {
         message.push_str(&format!("\n  {:>4} | {}", error.line, line.trim_end()));
     }
@@ -326,8 +378,10 @@ struct Source {
 
 impl Source {
     fn load(file: &Path) -> Result<Source, String> {
-        let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-        let stem = sanitize_crate_name(file.file_stem().and_then(|s| s.to_str()).unwrap_or("model"));
+        let text = std::fs::read_to_string(file)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        let stem =
+            sanitize_crate_name(file.file_stem().and_then(|s| s.to_str()).unwrap_or("model"));
         let display = file.display().to_string();
         let tokens = lexer::lex(&text).map_err(|e| located(&display, &text, e))?;
         let program = parser::parse(tokens).map_err(|e| located(&display, &text, e))?;
@@ -336,7 +390,19 @@ impl Source {
         let home = Home::find()?;
         let key = home::source_key(file);
         let crate_dir = home.work.join("danger").join(format!("{stem}-{key}"));
-        Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true, facts: facts::Facts::default() })
+        Ok(Source {
+            file: file.to_owned(),
+            display,
+            text,
+            stem,
+            program,
+            variants,
+            crate_dir,
+            key,
+            home,
+            show_timings: true,
+            facts: facts::Facts::default(),
+        })
     }
 
     /// Run the same validation for a standalone file and a batch of package models.
@@ -344,7 +410,12 @@ impl Source {
         self.generated(model, native, false)
     }
 
-    fn generated(&self, model: Option<&str>, native: bool, marked: bool) -> Result<Generated, String> {
+    fn generated(
+        &self,
+        model: Option<&str>,
+        native: bool,
+        marked: bool,
+    ) -> Result<Generated, String> {
         let located = |e: diag::Error| located(&self.display, &self.text, e);
         let started = Instant::now();
         self.program.check_inlined().map_err(located)?;
@@ -352,24 +423,52 @@ impl Source {
         let native_program = program.for_build(ast::Only::Native);
         let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
         let native_rs = native.then(|| {
-            let generate = || native::standalone(&native_program, &native_symbols, &self.facts, &self.stem);
-            if marked { lexer::with_line_marks(generate) } else { generate() }
+            let generate =
+                || native::standalone(&native_program, &native_symbols, &self.facts, &self.stem);
+            if marked {
+                lexer::with_line_marks(generate)
+            } else {
+                generate()
+            }
         });
         let mut model_program = program.for_build(ast::Only::Model);
         let constraints = model_program.apply_model(model).map_err(located)?;
         let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
-        let generate = || model::generate(&model_program, &symbols, &infos, &constraints, &self.stem);
-        let model_rs = if marked { lexer::with_line_marks(generate) } else { generate() }.map_err(located)?;
+        let generate =
+            || model::generate(&model_program, &symbols, &infos, &constraints, &self.stem);
+        let model_rs = if marked {
+            lexer::with_line_marks(generate)
+        } else {
+            generate()
+        }
+        .map_err(located)?;
         if self.show_timings && !marked {
-            eprintln!("danger: front end {:.1} ms ({})", started.elapsed().as_secs_f64() * 1e3, self.display);
+            eprintln!(
+                "danger: front end {:.1} ms ({})",
+                started.elapsed().as_secs_f64() * 1e3,
+                self.display
+            );
         }
 
-        Ok(Generated { native: native_rs, checker: model_rs, weak: symbols.weak_orderings() })
+        Ok(Generated {
+            native: native_rs,
+            checker: model_rs,
+            weak: symbols.weak_orderings(),
+        })
     }
 
     fn checker_package(&self, name: &str, bin: &str) -> String {
-        let features: String = self.variants.iter().map(|f| format!("{f} = []\n")).collect();
-        let runtime = self.home.runtime().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let features: String = self
+            .variants
+            .iter()
+            .map(|f| format!("{f} = []\n"))
+            .collect();
+        let runtime = self
+            .home
+            .runtime()
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         format!(
             "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
              [[bin]]\nname = \"{bin}\"\npath = \"src/check.rs\"\n\n\
@@ -381,11 +480,21 @@ impl Source {
     fn generate(&self, model: Option<&str>) -> Result<bool, String> {
         let generated = self.lower(model, true)?;
         let src = self.crate_dir.join("src");
-        std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
-        let package = self.checker_package(&format!("dg_{}", self.stem), &format!("{}-{}-check", self.stem, self.key));
+        std::fs::create_dir_all(&src)
+            .map_err(|e| format!("cannot create {}: {e}", src.display()))?;
+        let package = self.checker_package(
+            &format!("dg_{}", self.stem),
+            &format!("{}-{}-check", self.stem, self.key),
+        );
         let manifest = format!("{package}[workspace]\n\n{CHECKER_PROFILE}");
         write_if_changed(&self.crate_dir.join("Cargo.toml"), &manifest)?;
-        write_if_changed(&self.native_source(), generated.native.as_deref().expect("native lowering requested"))?;
+        write_if_changed(
+            &self.native_source(),
+            generated
+                .native
+                .as_deref()
+                .expect("native lowering requested"),
+        )?;
         write_if_changed(&src.join("check.rs"), &generated.checker)?;
         Ok(generated.weak)
     }
@@ -396,20 +505,45 @@ impl Source {
     }
 
     fn known_variants(&self, variants: &[String]) -> Result<(), String> {
-        let Some(v) = variants.iter().find(|v| !self.variants.contains(v)) else { return Ok(()) };
+        let Some(v) = variants.iter().find(|v| !self.variants.contains(v)) else {
+            return Ok(());
+        };
         let declared = if self.variants.is_empty() {
             "it declares none".to_string()
         } else {
-            format!("it declares {}", self.variants.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", "))
+            format!(
+                "it declares {}",
+                self.variants
+                    .iter()
+                    .map(|d| format!("`{d}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         };
-        Err(format!("{} has no `variant {v};` ({declared})", self.display))
+        Err(format!(
+            "{} has no `variant {v};` ({declared})",
+            self.display
+        ))
     }
 
-    fn validate_case(&self, variants: &[String], model: Option<&str>, spec: Option<&str>) -> Result<(), String> {
+    fn validate_case(
+        &self,
+        variants: &[String],
+        model: Option<&str>,
+        spec: Option<&str>,
+    ) -> Result<(), String> {
         self.known_variants(variants)?;
         if let Some(name) = model {
-            if !self.program.models.iter().any(|m| m.name.as_deref() == Some(name)) {
-                return Err(format!("{}: no `model {name} {{ .. }}` block", self.display));
+            if !self
+                .program
+                .models
+                .iter()
+                .any(|m| m.name.as_deref() == Some(name))
+            {
+                return Err(format!(
+                    "{}: no `model {name} {{ .. }}` block",
+                    self.display
+                ));
             }
         }
         if let Some(name) = spec {
@@ -423,13 +557,35 @@ impl Source {
     fn drive_native(&self, invocation: &Invocation) -> Result<ExitCode, String> {
         self.known_variants(&invocation.variants)?;
         let backend = invocation.backend.unwrap_or(Backend::Rustc);
-        let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
+        let target = invocation
+            .target
+            .unwrap_or_else(|| backend::default_target(backend));
         let output = invocation.output.clone().unwrap_or_else(|| {
-            let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
-            let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
+            let variants: String = invocation
+                .variants
+                .iter()
+                .map(|v| format!("+{v}"))
+                .collect();
+            let target_suffix = if target == Target::Aarch64 {
+                "-aarch64"
+            } else {
+                ""
+            };
             let release = if invocation.release { "-release" } else { "" };
-            let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
-            self.home.work.join("danger-build/bin").join(&self.key).join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", self.stem, backend.name()))
+            let suffix = if backend == Backend::Rustc {
+                std::env::consts::EXE_SUFFIX
+            } else {
+                ""
+            };
+            self.home
+                .work
+                .join("danger-build/bin")
+                .join(&self.key)
+                .join(format!(
+                    "{}{variants}-{}{target_suffix}{release}{suffix}",
+                    self.stem,
+                    backend.name()
+                ))
         });
         let build = backend::Build {
             source: &self.native_source(),
@@ -440,10 +596,14 @@ impl Source {
             target,
             release: invocation.release,
             target_cpu: invocation.target_cpu.as_deref(),
-            verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release)),
+            verdict: invocation.verdict.unwrap_or_else(|| {
+                backend::verdict_by_default(backend, target, invocation.release)
+            }),
             output: &output,
         };
-        if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
+        if invocation.on_host {
+            return build.execute("2021", &invocation.passthrough);
+        }
         if backend == Backend::Rustc {
             self.compile_native(&build, invocation.verbose)?;
         } else {
@@ -464,7 +624,10 @@ impl Source {
         if output.status.success() {
             eprint!("{rendered}");
             if verbose {
-                eprintln!("danger: rustc back end {:.2} s", started.elapsed().as_secs_f64());
+                eprintln!(
+                    "danger: rustc back end {:.2} s",
+                    started.elapsed().as_secs_f64()
+                );
             }
             return Ok(());
         }
@@ -473,7 +636,13 @@ impl Source {
             let native = generated.native?;
             write_if_changed(&marked, &native).ok()?;
             let output = build.rustc_output(&marked, &["--error-format=json"]).ok()?;
-            diagnose::explain(&self.display, &self.text, &native, &String::from_utf8_lossy(&output.stderr), &rendered)
+            diagnose::explain(
+                &self.display,
+                &self.text,
+                &native,
+                &String::from_utf8_lossy(&output.stderr),
+                &rendered,
+            )
         });
         Err(explained.unwrap_or_else(|| {
             eprint!("{rendered}");
@@ -512,7 +681,15 @@ impl Source {
         let build = |format: &str| {
             let mut cargo = Command::new("cargo");
             cargo
-                .args(["build", "--release", "--quiet", "--bin", &bin, format, "--manifest-path"])
+                .args([
+                    "build",
+                    "--release",
+                    "--quiet",
+                    "--bin",
+                    &bin,
+                    format,
+                    "--manifest-path",
+                ])
                 .arg(self.crate_dir.join("Cargo.toml"))
                 .env("CARGO_TARGET_DIR", &target_dir);
             if !variants.is_empty() {
@@ -530,7 +707,13 @@ impl Source {
             let explained = self.marked(None, false).ok().and_then(|generated| {
                 write_if_changed(&source, &generated.checker).ok()?;
                 let output = build("--message-format=json").ok()?;
-                diagnose::explain(&self.display, &self.text, &generated.checker, &String::from_utf8_lossy(&output.stdout), &rendered)
+                diagnose::explain(
+                    &self.display,
+                    &self.text,
+                    &generated.checker,
+                    &String::from_utf8_lossy(&output.stdout),
+                    &rendered,
+                )
             });
             write_if_changed(&source, &unmarked)?;
             return Err(explained.unwrap_or_else(|| {
@@ -540,9 +723,14 @@ impl Source {
         }
         eprint!("{rendered}");
         if self.show_timings {
-            eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
+            eprintln!(
+                "danger: checker build (rustc) {:.2} s",
+                started.elapsed().as_secs_f64()
+            );
         }
-        let binary = target_dir.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+        let binary = target_dir
+            .join("release")
+            .join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
         Ok(checker_cache::executable(&self.crate_dir, binary))
     }
 }
@@ -553,7 +741,11 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         "check" => return cargo::check(invocation, &manifest),
         "test" => return suite::cargo(invocation, manifest),
         "build" | "run" => {}
-        other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
+        other => {
+            return Err(format!(
+                "danger {other} reads a .dg file; a Cargo package takes build, run, check or test"
+            ))
+        }
     }
     let backend = invocation.backend.unwrap_or(if invocation.watch {
         Backend::Rattle
@@ -568,20 +760,34 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         return Err("--trust-deps applies only with --verdict".to_string());
     }
     if !invocation.variants.is_empty() {
-        return Err("a Cargo build has no variants; use --features or `danger check --variant`".to_string());
+        return Err(
+            "a Cargo build has no variants; use --features or `danger check --variant`".to_string(),
+        );
     }
-    let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
+    let target = invocation
+        .target
+        .unwrap_or_else(|| backend::default_target(backend));
     if backend == Backend::Rustc && target != Target::host() {
-        return Err(format!("the rustc back end builds for this machine only, not {}", target.name()));
+        return Err(format!(
+            "the rustc back end builds for this machine only, not {}",
+            target.name()
+        ));
     }
-    if verdict && target == Target::Aarch64 && matches!(backend, Backend::Rattle | Backend::RattleO3) {
+    if verdict
+        && target == Target::Aarch64
+        && matches!(backend, Backend::Rattle | Backend::RattleO3)
+    {
         return Err(format!(
             "the {} back end does not support --verdict on aarch64 yet; pass --unproved, build for x86_64, or use --backend llvm",
             backend.name()
         ));
     }
-    if invocation.lib && (invocation.bin.is_some() || invocation.bench.is_some() || invocation.command == "run") {
-        return Err("--lib builds no program, so it takes neither --bin, --bench nor run".to_string());
+    if invocation.lib
+        && (invocation.bin.is_some() || invocation.bench.is_some() || invocation.command == "run")
+    {
+        return Err(
+            "--lib builds no program, so it takes neither --bin, --bench nor run".to_string(),
+        );
     }
     if invocation.bin.is_some() && invocation.bench.is_some() {
         return Err("--bin and --bench cannot be used together".to_string());
@@ -604,7 +810,9 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         cargo::watch(&request, invocation.verbose)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let on_host = invocation.on_host.then_some(invocation.passthrough.as_slice());
+    let on_host = invocation
+        .on_host
+        .then_some(invocation.passthrough.as_slice());
     let executable = match cargo::build(&request, on_host, invocation.verbose)? {
         cargo::Product::Library => {
             println!("{}: every crate compiles", request.manifest.display());
@@ -643,9 +851,19 @@ struct DirectSource {
 fn sanitize_crate_name(raw: &str) -> String {
     let mut name: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
         name.insert(0, '_');
     }
     name
@@ -677,13 +895,21 @@ fn direct_source_of(path: &Path) -> Option<DirectSource> {
     // Preserve a tracked Rattle entry link and its original module root.
     // direct_files checks the link and its destination before staging it.
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let abs = if is_rattle && (absolute.ends_with("src/main.rt") || absolute.ends_with("src/lib.rt")) {
-        let root = absolute.parent()?.parent()?;
-        root.canonicalize().unwrap_or_else(|_| root.to_owned()).join("src").join(absolute.file_name()?)
-    } else {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    };
-    let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("program").to_string();
+    let abs =
+        if is_rattle && (absolute.ends_with("src/main.rt") || absolute.ends_with("src/lib.rt")) {
+            let root = absolute.parent()?.parent()?;
+            root.canonicalize()
+                .unwrap_or_else(|_| root.to_owned())
+                .join("src")
+                .join(absolute.file_name()?)
+        } else {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+    let stem = abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("program")
+        .to_string();
     // If this is `.../foo/src/main.rt`, treat `.../foo` as the crate directory so sibling modules
     // and `proofs/`/`specs/` are packed together and the crate name is `foo`.
     if is_rattle {
@@ -711,7 +937,11 @@ fn direct_source_of(path: &Path) -> Option<DirectSource> {
     }
     let project_root = if is_rattle {
         abs.parent()
-            .filter(|p| ["proofs", "specs", "lemmas"].iter().any(|dir| p.join(dir).is_dir()))
+            .filter(|p| {
+                ["proofs", "specs", "lemmas"]
+                    .iter()
+                    .any(|dir| p.join(dir).is_dir())
+            })
             .map(Path::to_path_buf)
     } else {
         None
@@ -727,34 +957,59 @@ fn direct_source_of(path: &Path) -> Option<DirectSource> {
 
 fn library_complete(invocation: &Invocation, verdict: bool) -> ExitCode {
     if invocation.command == "check" {
-        println!("Type check passed for {}. No executable linked.", invocation.file.display());
+        println!(
+            "Type check passed for {}. No executable linked.",
+            invocation.file.display()
+        );
     } else {
-        let scope = if verdict { "crate proofs checked" } else { "compiled without proofs" };
-        println!("{}: Rattle library {scope}. No executable linked.", invocation.file.display());
+        let scope = if verdict {
+            "crate proofs checked"
+        } else {
+            "compiled without proofs"
+        };
+        println!(
+            "{}: Rattle library {scope}. No executable linked.",
+            invocation.file.display()
+        );
     }
     ExitCode::SUCCESS
 }
 
-fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Result<ExitCode, String> {
+fn drive_direct_source(
+    invocation: &Invocation,
+    mut direct: DirectSource,
+) -> Result<ExitCode, String> {
     if invocation.model.is_some() || invocation.spec.is_some() {
         return Err("--model and --spec apply only to .dg files".into());
     }
     if invocation.lib && invocation.file.is_dir() && direct.is_rattle {
         let library = invocation.file.join("src/lib.rt");
         if !library.is_file() {
-            return Err(format!("no library at {}. Omit --lib to use src/main.rt.", library.display()));
+            return Err(format!(
+                "no library at {}. Omit --lib to use src/main.rt.",
+                library.display()
+            ));
         }
         direct.source = direct.source.with_file_name("lib.rt");
     }
-    let library = invocation.lib || matches!(direct.source.file_name().and_then(|n| n.to_str()), Some("lib.rt" | "lib.rs"));
+    let library = invocation.lib
+        || matches!(
+            direct.source.file_name().and_then(|n| n.to_str()),
+            Some("lib.rt" | "lib.rs")
+        );
     if library && invocation.command == "run" {
         return Err("a library has no executable entry point. Use `danger build` or run a program that calls it.".into());
     }
-    if library && invocation.command == "check" && (invocation.explorer.is_some() || invocation.fine
-        || !invocation.passthrough.is_empty()) {
+    if library
+        && invocation.command == "check"
+        && (invocation.explorer.is_some() || invocation.fine || !invocation.passthrough.is_empty())
+    {
         return Err("library checks type-check the crate. To explore schedules, check a program with a main function.".into());
     }
-    if !library && invocation.command == "check" && (direct.is_rattle || invocation.explorer.is_some()) {
+    if !library
+        && invocation.command == "check"
+        && (direct.is_rattle || invocation.explorer.is_some())
+    {
         if invocation.explorer == Some(Explorer::Prototype) {
             return Err("the prototype explorer checks .dg files only. For Rattle or Rust use --explorer mir.".into());
         }
@@ -777,7 +1032,12 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
             stream: !invocation.json,
         }
         .run()?;
-        if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
+        if invocation.verbose {
+            eprintln!(
+                "danger: mir explorer {:.2} s",
+                started.elapsed().as_secs_f64()
+            );
+        }
         let sources = match &direct.project_root {
             Some(root) => relaxed::sources(&root.join("src")),
             None => vec![direct.source.clone()],
@@ -807,31 +1067,55 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     if matches!(backend, Backend::Rattle | Backend::RattleO3) && invocation.target_cpu.is_some() {
         return Err("--target-cpu with Rattle sources needs --backend llvm".into());
     }
-    let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
+    let target = invocation
+        .target
+        .unwrap_or_else(|| backend::default_target(backend));
     let verdict = if invocation.watch {
         false
     } else {
-        invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release))
+        invocation
+            .verdict
+            .unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release))
     };
-    if library && backend != Backend::Rustc && (invocation.output.is_some() || invocation.target_cpu.is_some()) {
-        return Err("Rattle library checks do not link native code. Omit --output and --target-cpu.".into());
+    if library
+        && backend != Backend::Rustc
+        && (invocation.output.is_some() || invocation.target_cpu.is_some())
+    {
+        return Err(
+            "Rattle library checks do not link native code. Omit --output and --target-cpu.".into(),
+        );
     }
     let home = Home::find()?;
     let output = invocation.output.clone().unwrap_or_else(|| {
-        let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
-        let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
+        let variants: String = invocation
+            .variants
+            .iter()
+            .map(|v| format!("+{v}"))
+            .collect();
+        let target_suffix = if target == Target::Aarch64 {
+            "-aarch64"
+        } else {
+            ""
+        };
         let release = if invocation.release { "-release" } else { "" };
-        let base = home.work.join("danger-build/bin").join(home::source_key(&direct.source));
+        let base = home
+            .work
+            .join("danger-build/bin")
+            .join(home::source_key(&direct.source));
         if library && invocation.command == "build" {
             return base.join(format!("lib{}{variants}{release}.rlib", direct.crate_name));
         }
         let suffix = match invocation.command.as_str() {
             "check" => ".rmeta".into(),
-            "test" => format!("-tests{}",std::env::consts::EXE_SUFFIX),
+            "test" => format!("-tests{}", std::env::consts::EXE_SUFFIX),
             _ if backend == Backend::Rustc => std::env::consts::EXE_SUFFIX.into(),
             _ => String::new(),
         };
-        base.join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", direct.crate_name, backend.name()))
+        base.join(format!(
+            "{}{variants}-{}{target_suffix}{release}{suffix}",
+            direct.crate_name,
+            backend.name()
+        ))
     });
     let options: &[&str] = match invocation.command.as_str() {
         "build" if library => &["--crate-type=lib"],
@@ -865,16 +1149,28 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     }
     if invocation.command == "check" && invocation.json {
         let output = build.type_check_output(edition, options)?;
-        return Ok(cli::report::type_check(invocation, backend, library, &direct.source, output));
+        return Ok(cli::report::type_check(
+            invocation,
+            backend,
+            library,
+            &direct.source,
+            output,
+        ));
     }
     if library && backend != Backend::Rustc {
         build.compile_library(edition, invocation.verbose)?;
         return Ok(library_complete(invocation, verdict));
     }
-    if invocation.on_host { return build.execute(edition, &invocation.passthrough); }
+    if invocation.on_host {
+        return build.execute(edition, &invocation.passthrough);
+    }
     if let Err(error) = build.compile(edition, options, invocation.verbose) {
         if backend == Backend::Rustc {
-            return Err(cli::projects::standalone_error(error, &direct.source, &invocation.command));
+            return Err(cli::projects::standalone_error(
+                error,
+                &direct.source,
+                &invocation.command,
+            ));
         }
         return Err(error);
     }
@@ -899,11 +1195,16 @@ fn drive() -> Result<ExitCode, String> {
     cargo::protect_program_args(&mut raw)?;
     // Project aliases and explicit Cargo commands can exec before dispatch.
     // Only a program's own argv (after --) may contain an unrelated --prove.
-    let mut args = raw.iter().skip_while(|arg| arg.as_encoded_bytes().starts_with(b"+"));
+    let mut args = raw
+        .iter()
+        .skip_while(|arg| arg.as_encoded_bytes().starts_with(b"+"));
     let command = args.next().and_then(|arg| arg.to_str());
     let checking = matches!(command, Some("check" | "c"));
     let building = matches!(command, Some("build" | "b" | "run" | "r"))
-        && args.clone().take_while(|arg| *arg != "--").any(|arg| Path::new(arg).extension().is_some_and(|e| e == "dg"));
+        && args
+            .clone()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| Path::new(arg).extension().is_some_and(|e| e == "dg"));
     let mut proving = false;
     let mut forwarded = false;
     for arg in args {
@@ -932,8 +1233,12 @@ fn drive() -> Result<ExitCode, String> {
     if let Some(result) = cargo::dispatch(&mut raw, proving)? {
         return Ok(result);
     }
-    let args = raw.into_iter()
-        .map(|s| s.into_string().map_err(|_| "Danger source arguments must be UTF-8"))
+    let args = raw
+        .into_iter()
+        .map(|s| {
+            s.into_string()
+                .map_err(|_| "Danger source arguments must be UTF-8")
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let invocation = parse_args_from(args.into_iter())?;
     if !invocation.file.exists() {
@@ -941,12 +1246,21 @@ fn drive() -> Result<ExitCode, String> {
     }
     if let Some(output) = &invocation.output {
         if output.is_dir() {
-            return Err(format!("--output needs a file name. {} is a directory.", output.display()));
+            return Err(format!(
+                "--output needs a file name. {} is a directory.",
+                output.display()
+            ));
         }
         if let Ok(dest) = output.canonicalize() {
-            let source = direct_source_of(&invocation.file).map(|d| d.source).or_else(|| cargo::manifest_of(&invocation.file)).unwrap_or_else(|| invocation.file.clone());
+            let source = direct_source_of(&invocation.file)
+                .map(|d| d.source)
+                .or_else(|| cargo::manifest_of(&invocation.file))
+                .unwrap_or_else(|| invocation.file.clone());
             if source.canonicalize().is_ok_and(|input| input == dest) {
-                return Err(format!("refusing to overwrite input {}. Choose another --output.", source.display()));
+                return Err(format!(
+                    "refusing to overwrite input {}. Choose another --output.",
+                    source.display()
+                ));
             }
         }
     }
@@ -962,8 +1276,10 @@ fn drive() -> Result<ExitCode, String> {
 fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
     let source = Source::load(file)?;
     // The local explorer looks for a bug before it waits for a proof.
-    let searches_first = invocation.prove && invocation.command == "check"
-        && invocation.explorer != Some(Explorer::Mir) && !source.program.unwinds;
+    let searches_first = invocation.prove
+        && invocation.command == "check"
+        && invocation.explorer != Some(Explorer::Mir)
+        && !source.program.unwinds;
     if searches_first {
         return drive_loaded_model(invocation, file, source, None);
     }
@@ -974,10 +1290,23 @@ fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String>
     drive_loaded_model(invocation, file, source, analysis.as_ref())
 }
 
-fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, analysis: Option<&formal::Analysis>) -> Result<ExitCode, String> {
+fn drive_loaded_model(
+    invocation: &Invocation,
+    file: &Path,
+    mut source: Source,
+    analysis: Option<&formal::Analysis>,
+) -> Result<ExitCode, String> {
     source.show_timings = invocation.verbose;
-    source.validate_case(&invocation.variants, invocation.model.as_deref(), invocation.spec.as_deref())?;
-    let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
+    source.validate_case(
+        &invocation.variants,
+        invocation.model.as_deref(),
+        invocation.spec.as_deref(),
+    )?;
+    let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) {
+        None
+    } else {
+        Some(home::lock(&source.crate_dir)?)
+    };
     let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
     if invocation.command == "test" {
         return suite::file(invocation, &source);
@@ -999,13 +1328,20 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
             stream: !invocation.json,
         }
         .run()?;
-        if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
+        if invocation.verbose {
+            eprintln!(
+                "danger: mir explorer {:.2} s",
+                started.elapsed().as_secs_f64()
+            );
+        }
         let mut output = output;
         let case = cli::report::Case::selected(invocation);
         relaxed::judge(&mut output, invocation, &source, &case);
         search::mir(&mut output, invocation, Some((&source, &case)));
         prove_into(&mut output, analysis);
-        return Ok(cli::report::checked_model(invocation, "mir", output, analysis));
+        return Ok(cli::report::checked_model(
+            invocation, "mir", output, analysis,
+        ));
     }
     if invocation.command == "check" && source.program.unwinds {
         return Err(cli::report::unwind_notice(invocation));
@@ -1028,10 +1364,16 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
     cli::report::local_intro(invocation, &source);
     let binary = source.build_checker(&invocation.variants)?;
     let case = cli::report::Case::selected(invocation);
-    let show = if invocation.json { search::Show::Nothing } else { search::Show::Everything };
+    let show = if invocation.json {
+        search::Show::Nothing
+    } else {
+        search::Show::Everything
+    };
     if !invocation.prove {
         let output = search::local(&binary, &source, invocation, &case, show, None)?;
-        return Ok(cli::report::checked_model(invocation, "local", output, analysis));
+        return Ok(cli::report::checked_model(
+            invocation, "local", output, analysis,
+        ));
     }
     let mut proof = None;
     let output = search::with_proof(&binary, &source, invocation, &case, show, true, || {
@@ -1048,7 +1390,9 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
     if let Some(code) = cli::report::start_analysis(invocation, proof, false) {
         return Ok(code);
     }
-    Ok(cli::report::checked_model(invocation, "local", output, proof))
+    Ok(cli::report::checked_model(
+        invocation, "local", output, proof,
+    ))
 }
 
 /// Adds what the prover answered to what an explorer did.
@@ -1062,8 +1406,14 @@ fn verdict_of(output: &str) -> Option<Verdict> {
     let mut replay = false;
     for line in output.lines() {
         // The MIR interpreter indents the ending under the replay trace.
-        if line == "Replay:" { replay = true; }
-        let line = if replay { line.strip_prefix("  ").unwrap_or(line) } else { line };
+        if line == "Replay:" {
+            replay = true;
+        }
+        let line = if replay {
+            line.strip_prefix("  ").unwrap_or(line)
+        } else {
+            line
+        };
         for kind in ["INVARIANT", "TRANSITION", "REFINEMENT", "LIVENESS", "TRACE"] {
             if let Some(rest) = line.strip_prefix(&format!("{kind} VIOLATED: `")) {
                 let name = rest.split('`').next().unwrap_or_default();
@@ -1078,7 +1428,11 @@ fn verdict_of(output: &str) -> Option<Verdict> {
                     .or_else(|| name.strip_prefix("__dg_refines_map__"));
                 let name = match stripped {
                     Some(s) => match s.rsplit_once("__") {
-                        Some((base, suffix)) if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) => base,
+                        Some((base, suffix))
+                            if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) =>
+                        {
+                            base
+                        }
                         _ => s,
                     },
                     None => name,
@@ -1089,17 +1443,28 @@ fn verdict_of(output: &str) -> Option<Verdict> {
         // MIR reports the barrier before printing the panic site. An
         // expectation echoed in a counterexample is never a verdict.
         if line.starts_with("BARRIER ABORT")
-            || (line.starts_with("the run aborted (UserAbort)") && line.contains("; a panic aborts at a barrier: "))
+            || (line.starts_with("the run aborted (UserAbort)")
+                && line.contains("; a panic aborts at a barrier: "))
         {
             return Some(Verdict::Barrier);
         }
-        if line.starts_with("OVERFLOW") || line.contains("with overflow") || line.contains("Overflow") || line.contains("overflowed") {
+        if line.starts_with("OVERFLOW")
+            || line.contains("with overflow")
+            || line.contains("Overflow")
+            || line.contains("overflowed")
+        {
             return Some(Verdict::Overflow);
         }
-        if line.starts_with("ASSERTION FAILED") || line.contains("panicked at") || line.starts_with("Panic") {
+        if line.starts_with("ASSERTION FAILED")
+            || line.contains("panicked at")
+            || line.starts_with("Panic")
+        {
             return Some(Verdict::Assertion);
         }
-        if line.starts_with("DEADLOCK") || line.starts_with("BLOCKED FOREVER") || line.contains("deadlocked") {
+        if line.starts_with("DEADLOCK")
+            || line.starts_with("BLOCKED FOREVER")
+            || line.contains("deadlocked")
+        {
             return Some(Verdict::Deadlock);
         }
         if line.starts_with("LEAK") {

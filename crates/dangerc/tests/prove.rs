@@ -108,8 +108,14 @@ fn result(output: Output, success: bool) -> String {
 
 /// CI installs Z3, so its absence there is a failure.
 fn live_z3() -> bool {
-    let live = Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success());
-    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
+    let live = Command::new("z3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    assert!(
+        live || std::env::var_os("CI").is_none(),
+        "CI runs the solver cases: put z3 on PATH"
+    );
     live
 }
 
@@ -161,9 +167,18 @@ fn proof_rejects_unsupported_cases_and_wrongly_forwarded_options() {
         p.json(&args, false);
     }
     // A variant selection is recorded in the report, never reused from one.
-    let selected = p.json(&["check", "variant.dg", "--prove", "--variant", "changed"], true);
-    assert!(selected.contains("proved with `--variant changed`"), "{selected}");
-    assert!(selected.contains("nothing from an earlier model, variant, mode or solver is reused"), "{selected}");
+    let selected = p.json(
+        &["check", "variant.dg", "--prove", "--variant", "changed"],
+        true,
+    );
+    assert!(
+        selected.contains("proved with `--variant changed`"),
+        "{selected}"
+    );
+    assert!(
+        selected.contains("nothing from an earlier model, variant, mode or solver is reused"),
+        "{selected}"
+    );
     for tail in [
         vec!["--", "--prove"],
         vec!["--prove", "--", "--spec", "other"],
@@ -183,8 +198,15 @@ fn proof_rejects_unsupported_cases_and_wrongly_forwarded_options() {
 fn only_checked(output: Output) -> String {
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(0), "{text}");
-    assert!(text.contains(r#""id":"even","kind":"invariant""#) && text.contains(r#""status":"checked","scope":"model""#), "{text}");
-    assert!(!text.contains(r#""status":"proved""#) && text.contains("no proof reaches further"), "{text}");
+    assert!(
+        text.contains(r#""id":"even","kind":"invariant""#)
+            && text.contains(r#""status":"checked","scope":"model""#),
+        "{text}"
+    );
+    assert!(
+        !text.contains(r#""status":"proved""#) && text.contains("no proof reaches further"),
+        "{text}"
+    );
     text
 }
 
@@ -199,12 +221,31 @@ fn a_failed_induction_leaves_the_claim_to_the_search() {
             printf 'unsat\ndone\n'
         fi"#,
     );
-    let out = only_checked(p.cmd().args(["check", "--prove", "even.dg", "--json", "--explorer=local"]).output().unwrap());
+    let out = only_checked(
+        p.cmd()
+            .args(["check", "--prove", "even.dg", "--json", "--explorer=local"])
+            .output()
+            .unwrap(),
+    );
     assert!(out.contains("induction step"), "{out}");
-    let refused = p.cmd().args(["check", "--prove", "even.dg", "--json", "--explorer=mir"]).output().unwrap();
+    let refused = p
+        .cmd()
+        .args(["check", "--prove", "even.dg", "--json", "--explorer=mir"])
+        .output()
+        .unwrap();
     let text = String::from_utf8(refused.stdout).unwrap();
-    assert!(refused.status.code() == Some(3) && text.contains("induction step") && !text.contains(r#""outcome":"settled""#), "{text}");
-    let bare = p.cmd().env("PATH", "").args(["check", "--prove", "even.dg", "--json", "--explorer=mir"]).output().unwrap();
+    assert!(
+        refused.status.code() == Some(3)
+            && text.contains("induction step")
+            && !text.contains(r#""outcome":"settled""#),
+        "{text}"
+    );
+    let bare = p
+        .cmd()
+        .env("PATH", "")
+        .args(["check", "--prove", "even.dg", "--json", "--explorer=mir"])
+        .output()
+        .unwrap();
     assert!(result(bare, false).contains("--prove needs z3 on PATH"));
 }
 
@@ -220,15 +261,31 @@ fn a_clean_base_case_cannot_cover_a_missing_or_invalid_step() {
     ] {
         p.script(
             "z3",
-            &format!("if grep -Fq '(assert (inv x))'; then {step}; else printf 'unsat\\ndone\\n'; fi"),
+            &format!(
+                "if grep -Fq '(assert (inv x))'; then {step}; else printf 'unsat\\ndone\\n'; fi"
+            ),
         );
-        let out = p.cmd().args(["check", "even.dg", "--prove", "--explorer=local", "--json"]).output().unwrap();
+        let out = p
+            .cmd()
+            .args(["check", "even.dg", "--prove", "--explorer=local", "--json"])
+            .output()
+            .unwrap();
         assert!(only_checked(out).contains("z3"));
-        let undecided = p.cmd().env("DANGER_BUILD_HOST", "cat >/dev/null; echo 'RESULT: INCOMPLETE, 10 states'")
-            .args(["check", "even.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
+        let undecided = p
+            .cmd()
+            .env(
+                "DANGER_BUILD_HOST",
+                "cat >/dev/null; echo 'RESULT: INCOMPLETE, 10 states'",
+            )
+            .args(["check", "even.dg", "--prove", "--explorer=mir", "--json"])
+            .output()
+            .unwrap();
         let text = String::from_utf8(undecided.stdout).unwrap();
         assert_eq!(undecided.status.code(), Some(2), "{text}");
-        assert!(text.contains(r#""overall":"undecided""#) && !text.contains(r#""outcome":"settled""#), "{text}");
+        assert!(
+            text.contains(r#""overall":"undecided""#) && !text.contains(r#""outcome":"settled""#),
+            "{text}"
+        );
     }
 }
 
@@ -238,8 +295,16 @@ fn mir_proof_is_visible_and_cannot_outlive_the_input() {
     let args = ["check", "--prove", "even.dg", "--explorer=mir"];
     let out = p.cmd().args(args).arg("--json").output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(3), "a proof of one claim does not answer for the search: {text}");
-    assert!(text.contains(r#""explorer":"mir""#) && text.contains(r#""status":"proved","scope":"every""#), "{text}");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a proof of one claim does not answer for the search: {text}"
+    );
+    assert!(
+        text.contains(r#""explorer":"mir""#)
+            && text.contains(r#""status":"proved","scope":"every""#),
+        "{text}"
+    );
     assert!(p.0.join("host-input").exists());
     let out = p
         .cmd()
@@ -280,7 +345,10 @@ fn conjunctions_prove_one_conjunct_at_a_time_and_name_the_failing_one() {
         "shared x: u8 = 0;\nshared y: u8 = 1;\nproc p { fetch x += 2; fetch y |= 1; }\ninvariant both: (x & 1) == 0 && (y & 1) == 1;\nexpect [] => pass;",
     );
     let ok = p.json(&["check", "two.dg", "--prove", "--explorer=local"], true);
-    assert!(ok.contains(r#""analysis":"unbounded","severity":"pass""#), "{ok}");
+    assert!(
+        ok.contains(r#""analysis":"unbounded","severity":"pass""#),
+        "{ok}"
+    );
     assert!(ok.contains("one solver session per conjunct"), "{ok}");
 
     p.write(
@@ -293,7 +361,11 @@ fn conjunctions_prove_one_conjunct_at_a_time_and_name_the_failing_one() {
         "z3",
         "body=$(cat)\nprintf '%s' \"$body\" | grep -q 'y' && printf 'sat\\ndone\\n' || printf 'unsat\\ndone\\n'",
     );
-    let bad = p.cmd().args(["check", "mixed.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
+    let bad = p
+        .cmd()
+        .args(["check", "mixed.dg", "--prove", "--explorer=mir", "--json"])
+        .output()
+        .unwrap();
     let bad = String::from_utf8(bad.stdout).unwrap();
     assert!(
         (bad.contains("mixed.dg:4") || bad.contains("conjunct 2"))
@@ -333,12 +405,25 @@ fn a_build_relies_on_a_range_only_after_its_own_proof() {
     p.write("ring.dg", RING);
     let native = || {
         let emitted = fs::read_dir(p.0.join("cache/danger")).unwrap();
-        let dir = emitted.map(|e| e.unwrap().path()).find(|d| d.join("ring.rs").exists()).unwrap();
+        let dir = emitted
+            .map(|e| e.unwrap().path())
+            .find(|d| d.join("ring.rs").exists())
+            .unwrap();
         fs::read_to_string(dir.join("ring.rs")).unwrap()
     };
-    let run = |extra: &[&str]| p.cmd().args(["run", "ring.dg", "--release"]).args(extra).output().unwrap();
+    let run = |extra: &[&str]| {
+        p.cmd()
+            .args(["run", "ring.dg", "--release"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
     let out = run(&["--prove"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(native().contains("assert_unchecked(__dg_value < 8)"));
 
     assert!(run(&[]).status.success());
@@ -348,7 +433,10 @@ fn a_build_relies_on_a_range_only_after_its_own_proof() {
     assert!(!run(&["--prove"]).status.success());
 
     p.script("z3", SOLVED);
-    p.write("ring.dg", &format!("param N: u32 = 9; model {{ N = 2; }} {RING}"));
+    p.write(
+        "ring.dg",
+        &format!("param N: u32 = 9; model {{ N = 2; }} {RING}"),
+    );
     let refused = run(&["--prove"]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot prove"));
@@ -364,9 +452,24 @@ fn a_licensing_proof_counts_the_wrapped_value_of_an_overflow() {
     fs::remove_file(p.0.join("bin/z3")).unwrap();
     let source = "shared x: u8 = 200; proc p { fetch x += 100; } invariant high: x >= 200;";
     p.write("high.dg", source);
-    let out = p.cmd().args(["build", "high.dg", "--release", "--prove"]).output().unwrap();
+    let out = p
+        .cmd()
+        .args(["build", "high.dg", "--release", "--prove"])
+        .output()
+        .unwrap();
     assert!(!out.status.success());
-    p.write("high.dg", &source.replace("fetch x += 100", "fetch x |= 100"));
-    let out = p.cmd().args(["build", "high.dg", "--release", "--prove"]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    p.write(
+        "high.dg",
+        &source.replace("fetch x += 100", "fetch x |= 100"),
+    );
+    let out = p
+        .cmd()
+        .args(["build", "high.dg", "--release", "--prove"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

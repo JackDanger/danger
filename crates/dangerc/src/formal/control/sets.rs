@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::eval::{names, parse_ty, visit, Eval, Kind, Reached, Reading, Site, State, Ty, Val, World};
+use super::eval::{
+    names, parse_ty, visit, Eval, Kind, Reached, Reading, Site, State, Ty, Val, World,
+};
 use super::syntax::{refuse, Expr, ExprKind, Pattern, Result};
 use super::term::{Terms, T};
 use crate::ast::{Program, StmtKind, Tokens};
@@ -49,7 +51,11 @@ fn aux_blocks(program: &Program) -> Vec<(Option<usize>, Tokens)> {
     for (k, proc) in program.procs.iter().enumerate() {
         crate::ast::walk(&proc.body, &mut |s| match &s.kind {
             StmtKind::Aux(tokens) => out.push((Some(k), tokens.clone())),
-            StmtKind::Let { aux: true, rhs: crate::ast::Rhs::Expr(tokens), .. } => out.push((None, tokens.clone())),
+            StmtKind::Let {
+                aux: true,
+                rhs: crate::ast::Rhs::Expr(tokens),
+                ..
+            } => out.push((None, tokens.clone())),
             _ => {}
         });
     }
@@ -68,7 +74,9 @@ fn only_read(tokens: &[Token], at: usize) -> bool {
 
 fn mentions(tokens: &[Token], name: &str) -> Vec<usize> {
     let free = |i: usize| i == 0 || !tokens[i - 1].is(".");
-    (0..tokens.len()).filter(|&i| tokens[i].is_ident() && tokens[i].text == name && free(i)).collect()
+    (0..tokens.len())
+        .filter(|&i| tokens[i].is_ident() && tokens[i].text == name && free(i))
+        .collect()
 }
 
 /// The last statement `NAME = EXPR;` of a block, and the tokens before it.
@@ -84,17 +92,29 @@ fn recomputed<'t>(tokens: &'t [Token], name: &str) -> Option<(&'t [Token], Token
 fn definition(program: &Program, blocks: &[(Option<usize>, Tokens)], name: &str) -> Option<Tokens> {
     let expr = blocks.iter().find_map(|(_, b)| recomputed(b, name))?.1;
     let is_aux = |n: &str| program.auxes.iter().any(|a| a.name == n);
-    let free: Vec<String> = crate::sema::free_identifiers(&expr).into_iter().map(|t| t.text.clone()).collect();
+    let free: Vec<String> = crate::sema::free_identifiers(&expr)
+        .into_iter()
+        .map(|t| t.text.clone())
+        .collect();
     let sources: BTreeSet<&String> = free.iter().filter(|n| is_aux(n)).collect();
     let fixed = |n: &str| {
         program.params.iter().any(|p| p.name == n)
             || program.variants.iter().any(|v| v.name == n)
-            || program.rust_items.iter().any(|i| i.name.as_deref() == Some(n))
+            || program
+                .rust_items
+                .iter()
+                .any(|i| i.name.as_deref() == Some(n))
     };
-    if sources.is_empty() || sources.iter().any(|s| *s == name) || free.iter().any(|n| !is_aux(n) && !fixed(n)) {
+    if sources.is_empty()
+        || sources.iter().any(|s| *s == name)
+        || free.iter().any(|n| !is_aux(n) && !fixed(n))
+    {
         return None;
     }
-    if sources.iter().any(|s| mentions(&expr, s).iter().any(|&i| !only_read(&expr, i))) {
+    if sources
+        .iter()
+        .any(|s| mentions(&expr, s).iter().any(|&i| !only_read(&expr, i)))
+    {
         return None;
     }
     for (_, block) in blocks {
@@ -120,7 +140,10 @@ impl Sets {
     pub fn of(program: &Program, world: &World, terms: &Terms) -> Self {
         let blocks = aux_blocks(program);
         let mut out = Self::default();
-        let sets = program.auxes.iter().filter(|a| matches!(super::eval::parse_ty(&render(&a.ty)), Ty::Set(_)));
+        let sets = program
+            .auxes
+            .iter()
+            .filter(|a| matches!(super::eval::parse_ty(&render(&a.ty)), Ty::Set(_)));
         for aux in sets {
             if let Some(expr) = definition(program, &blocks, &aux.name) {
                 out.derived.insert(aux.name.clone(), expr);
@@ -133,7 +156,10 @@ impl Sets {
 
     /// `aux` code without the statement that recomputes a derived set.
     pub fn strip<'t>(&self, tokens: &'t [Token]) -> &'t [Token] {
-        self.derived.keys().find_map(|name| recomputed(tokens, name)).map_or(tokens, |(before, _)| self.strip(before))
+        self.derived
+            .keys()
+            .find_map(|name| recomputed(tokens, name))
+            .map_or(tokens, |(before, _)| self.strip(before))
     }
 }
 
@@ -176,9 +202,11 @@ fn inserted(
                 .collect();
             out = Some(match out {
                 None => ranges,
-                Some(before) if before.len() == ranges.len() => {
-                    before.into_iter().zip(ranges).map(|(a, b)| a.zip(b).map(|(a, b)| (a.0.min(b.0), a.1.max(b.1)))).collect()
-                }
+                Some(before) if before.len() == ranges.len() => before
+                    .into_iter()
+                    .zip(ranges)
+                    .map(|(a, b)| a.zip(b).map(|(a, b)| (a.0.min(b.0), a.1.max(b.1))))
+                    .collect(),
                 Some(_) => return None,
             });
         }
@@ -232,7 +260,10 @@ impl Captured {
     fn told(&self, body: &Expr) -> bool {
         let bound = |n: &str| self.scopes.iter().any(|s| s.contains_key(n));
         let mut out = false;
-        visit(body, &mut |e| out |= matches!(&*e.kind, ExprKind::Name(n) if bound(n)) || matches!(&*e.kind, ExprKind::Macro(..)));
+        visit(body, &mut |e| {
+            out |= matches!(&*e.kind, ExprKind::Name(n) if bound(n))
+                || matches!(&*e.kind, ExprKind::Macro(..))
+        });
         out
     }
 }
@@ -246,12 +277,20 @@ fn filter_key(pattern: &Pattern, body: &Expr) -> String {
 fn filters(e: &Expr) -> Vec<(Pattern, Expr, bool)> {
     let mut out = Vec::new();
     let mut counted = |e: &Expr, few: bool| {
-        let ExprKind::Method(on, name, none) = &*e.kind else { return };
-        let ExprKind::Method(_, filter, args) = &*on.kind else { return };
+        let ExprKind::Method(on, name, none) = &*e.kind else {
+            return;
+        };
+        let ExprKind::Method(_, filter, args) = &*on.kind else {
+            return;
+        };
         if name == "count" && none.is_empty() && filter == "filter" {
             match args.first().map(|a| &*a.kind) {
-                Some(ExprKind::Closure(var, body)) => out.push((Pattern::Bind(var.clone()), body.clone(), few)),
-                Some(ExprKind::Lambda(pattern, body)) => out.push((pattern.clone(), body.clone(), few)),
+                Some(ExprKind::Closure(var, body)) => {
+                    out.push((Pattern::Bind(var.clone()), body.clone(), few))
+                }
+                Some(ExprKind::Lambda(pattern, body)) => {
+                    out.push((pattern.clone(), body.clone(), few))
+                }
                 _ => {}
             }
         }
@@ -299,10 +338,18 @@ type Placed = (usize, BTreeSet<u64>, String);
 
 /// Those counts in `asked`, and why the other filters are not such. `state` is arbitrary, so what
 /// does not depend on it depends on the place alone.
-pub fn placed(world: &World, terms: &mut Terms, state: &State, locations: &[Vec<u64>], asked: &[&[Token]]) -> (Vec<Placed>, BTreeMap<String, String>) {
+pub fn placed(
+    world: &World,
+    terms: &mut Terms,
+    state: &State,
+    locations: &[Vec<u64>],
+    asked: &[&[Token]],
+) -> (Vec<Placed>, BTreeMap<String, String>) {
     let (mut out, mut refused): (Vec<Placed>, _) = (Vec::new(), BTreeMap::new());
     for tokens in asked.iter().filter(|t| t.iter().any(|t| t.is("count"))) {
-        let Ok(e) = super::syntax::expression(tokens, tokens[0].line) else { continue };
+        let Ok(e) = super::syntax::expression(tokens, tokens[0].line) else {
+            continue;
+        };
         for (pattern, body, few) in filters(&e) {
             let key = filter_key(&pattern, &body);
             for set in (0..world.procs.len()).filter(|set| world.procs[*set].symbolic) {
@@ -313,11 +360,16 @@ pub fn placed(world: &World, terms: &mut Terms, state: &State, locations: &[Vec<
                 if out.iter().any(|(s, _, k)| (*s, k) == (set, &key)) {
                     continue;
                 }
-                let Some(slot) = state.slots.iter().position(|s| s.set == set) else { continue };
+                let Some(slot) = state.slots.iter().position(|s| s.set == set) else {
+                    continue;
+                };
                 let inside = |at: u64, terms: &mut Terms| -> Result<bool> {
                     let mut state = state.clone();
                     state.slots[slot].pc = terms.bv(16, at);
-                    let who = Val::Int { signed: false, t: state.slots[slot].index };
+                    let who = Val::Int {
+                        signed: false,
+                        t: state.slots[slot].index,
+                    };
                     let exists = state.slots[slot].exists;
                     let mut e = Eval::new(world, terms, state);
                     e.path.push(exists);
@@ -331,9 +383,20 @@ pub fn placed(world: &World, terms: &mut Terms, state: &State, locations: &[Vec<
                         _ => refuse(body.line, "a count over a set of any size that asks for more than where each process is"),
                     }
                 };
-                let every: Result<Vec<(u64, bool)>> = locations[set].iter().map(|at| Ok((*at, inside(*at, terms)?))).collect();
+                let every: Result<Vec<(u64, bool)>> = locations[set]
+                    .iter()
+                    .map(|at| Ok((*at, inside(*at, terms)?)))
+                    .collect();
                 match every {
-                    Ok(every) => out.push((set, every.into_iter().filter(|(_, is)| *is).map(|(at, _)| at).collect(), key.clone())),
+                    Ok(every) => out.push((
+                        set,
+                        every
+                            .into_iter()
+                            .filter(|(_, is)| *is)
+                            .map(|(at, _)| at)
+                            .collect(),
+                        key.clone(),
+                    )),
                     Err(why) => drop(refused.insert(key.clone(), why.what)),
                 }
             }
@@ -344,10 +407,18 @@ pub fn placed(world: &World, terms: &mut Terms, state: &State, locations: &[Vec<
 
 impl Eval<'_> {
     fn captured(&self) -> Captured {
-        Captured { scopes: self.scopes.clone(), in_function: self.in_function }
+        Captured {
+            scopes: self.scopes.clone(),
+            in_function: self.in_function,
+        }
     }
 
-    fn inside<X>(&mut self, with: &Captured, bound: BTreeMap<String, Val>, run: impl FnOnce(&mut Self) -> X) -> X {
+    fn inside<X>(
+        &mut self,
+        with: &Captured,
+        bound: BTreeMap<String, Val>,
+        run: impl FnOnce(&mut Self) -> X,
+    ) -> X {
         let mut scopes = with.scopes.clone();
         scopes.push(bound);
         let scopes = std::mem::replace(&mut self.scopes, scopes);
@@ -368,7 +439,8 @@ impl Eval<'_> {
 
     /// Whether the set `name` is empty both as declared and as its definition computes it.
     pub fn starts_empty(&mut self, name: &str, init: &[Token], line: u32) -> Result<bool> {
-        let declared = init.len() == 5 && init[1].is("::") && (init[2].is("new") || init[2].is("default"));
+        let declared =
+            init.len() == 5 && init[1].is("::") && (init[2].is("new") || init[2].is("default"));
         let v = self.derived(name, line)?;
         let positive = self.positive.replace(true);
         let found = self.elements(&v, true, line);
@@ -381,22 +453,47 @@ impl Eval<'_> {
         match (self.used(base)?, args) {
             (Val::Option { some, inner }, []) => {
                 let none = self.terms.bool(false);
-                self.assign(base, Val::Option { some: none, inner: inner.clone() })?;
+                self.assign(
+                    base,
+                    Val::Option {
+                        some: none,
+                        inner: inner.clone(),
+                    },
+                )?;
                 Ok(Val::Option { some, inner })
             }
-            (Val::Set { name: set, key, map }, [item]) => {
+            (
+                Val::Set {
+                    name: set,
+                    key,
+                    map,
+                },
+                [item],
+            ) => {
                 let v = self.typed(item, &key)?;
                 let mut at = Vec::new();
                 self.flatten(&v, &key, &mut at, line)?;
-                for (part, range) in at.iter().zip(self.world.sets.domains.get(&set).into_iter().flatten()) {
-                    let inside = |(lo, hi): (u64, u64)| self.terms.as_bv(*part).is_some_and(|n| lo <= n && n < hi);
+                for (part, range) in at
+                    .iter()
+                    .zip(self.world.sets.domains.get(&set).into_iter().flatten())
+                {
+                    let inside = |(lo, hi): (u64, u64)| {
+                        self.terms.as_bv(*part).is_some_and(|n| lo <= n && n < hi)
+                    };
                     if range.is_some_and(|r| !inside(r)) {
                         return refuse(line, format!("this insert into `{set}`"));
                     }
                 }
                 let (had, yes) = (self.terms.get(map, &at), self.terms.bool(true));
                 let map = self.terms.put(map, &at, yes);
-                self.assign(base, Val::Set { name: set, key, map })?;
+                self.assign(
+                    base,
+                    Val::Set {
+                        name: set,
+                        key,
+                        map,
+                    },
+                )?;
                 Ok(Val::Bool(self.terms.not(had)))
             }
             (Val::Opaque(what), _) => refuse(line, what),
@@ -431,7 +528,9 @@ impl Eval<'_> {
             },
             ("map", [f]) => match (closure(f), bare(f)) {
                 (Some((p, body)), _) => seq(Seq::Map(on, p, body, self.captured())),
-                (_, Some(name)) if self.world.functions.contains_key(name) => seq(Seq::MapBy(on, name.to_owned())),
+                (_, Some(name)) if self.world.functions.contains_key(name) => {
+                    seq(Seq::MapBy(on, name.to_owned()))
+                }
                 _ => refuse(line, "`.map(..)` without a closure"),
             },
             ("collect", []) => seq(Seq::Collected(on)),
@@ -453,7 +552,8 @@ impl Eval<'_> {
                 let v = self.unsigned(|s| s.expr(x))?;
                 if let Val::Range(lo, hi, inclusive) = &on {
                     let above = self.binary("<=", (**lo).clone(), v.clone(), line)?;
-                    let below = self.binary(if *inclusive { "<=" } else { "<" }, v, (**hi).clone(), line)?;
+                    let below =
+                        self.binary(if *inclusive { "<=" } else { "<" }, v, (**hi).clone(), line)?;
                     let (above, below) = (self.truth(above, line)?, self.truth(below, line)?);
                     return Ok(Val::Bool(self.terms.and(&[above, below])));
                 }
@@ -464,7 +564,14 @@ impl Eval<'_> {
     }
 
     /// `forall` or `exists` over a set, an array or a chain.
-    pub fn over(&mut self, domain: Val, all: bool, pattern: &Pattern, body: &Expr, line: u32) -> Result<Val> {
+    pub fn over(
+        &mut self,
+        domain: Val,
+        all: bool,
+        pattern: &Pattern,
+        body: &Expr,
+        line: u32,
+    ) -> Result<Val> {
         self.quantify(&domain, all, line, &mut |s, e| {
             let mut bound = BTreeMap::new();
             let fits = s.fits(pattern, &e, &mut bound, line)?;
@@ -487,7 +594,13 @@ impl Eval<'_> {
         })
     }
 
-    fn quantify(&mut self, domain: &Val, all: bool, line: u32, holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>) -> Result<Val> {
+    fn quantify(
+        &mut self,
+        domain: &Val,
+        all: bool,
+        line: u32,
+        holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>,
+    ) -> Result<Val> {
         let generic = self.arbitrary(all);
         let hazy = self.hazy;
         let needed = self.needed;
@@ -520,7 +633,11 @@ impl Eval<'_> {
             self.probing = around;
         }
         self.seeking -= usize::from(looked);
-        Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
+        Ok(Val::Bool(if all {
+            self.terms.and(&parts)
+        } else {
+            self.terms.or(&parts)
+        }))
     }
 
     /// The elements of what a quantifier goes through, whose filters err on its safe side.
@@ -534,14 +651,22 @@ impl Eval<'_> {
 
     /// What a quantifier says of one element. Computing the element fails only in a run that gets to
     /// it, past what `path` has gathered since the quantifier began.
-    fn part(&mut self, e: Element, (all, whole): (bool, bool), path: usize, holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>) -> Result<T> {
+    fn part(
+        &mut self,
+        e: Element,
+        (all, whole): (bool, bool),
+        path: usize,
+        holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>,
+    ) -> Result<T> {
         let mut over = Vec::new();
         for mut site in e.fails {
             let mut when = self.path[path..].to_vec();
             when.push(site.when);
             site.when = self.terms.and(&when);
             site.reached = match () {
-                () if self.path.len() > self.sure.len() || !whole && !(all && self.needed) => Reached::Maybe,
+                () if self.path.len() > self.sure.len() || !whole && !(all && self.needed) => {
+                    Reached::Maybe
+                }
                 () if !whole => site.reached.max(Reached::IfTrue),
                 () => site.reached,
             };
@@ -550,8 +675,14 @@ impl Eval<'_> {
                 _ => self.sites.push(site),
             }
         }
-        let t = self.through(all, whole, |s| s.under(e.there, e.exact, |s| holds(s, e.value)))?;
-        let t = if all { self.terms.implies(e.there, t) } else { self.terms.and(&[e.there, t]) };
+        let t = self.through(all, whole, |s| {
+            s.under(e.there, e.exact, |s| holds(s, e.value))
+        })?;
+        let t = if all {
+            self.terms.implies(e.there, t)
+        } else {
+            self.terms.and(&[e.there, t])
+        };
         let mut any: Vec<T> = over.iter().map(|s| s.when).collect();
         self.spared.extend(over);
         if self.positive == Some(true) {
@@ -564,7 +695,11 @@ impl Eval<'_> {
     }
 
     /// Computes a part of `e`, and keeps where that fails with it.
-    fn computed<X>(&mut self, e: &mut Element, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
+    fn computed<X>(
+        &mut self,
+        e: &mut Element,
+        run: impl FnOnce(&mut Self) -> Result<X>,
+    ) -> Result<X> {
         let (from, hazy) = (self.sites.len(), self.hazy);
         let out = self.under(e.there, e.exact, run);
         e.exact &= self.hazy == hazy;
@@ -575,14 +710,37 @@ impl Eval<'_> {
     fn elements(&mut self, of: &Val, generic: bool, line: u32) -> Result<Elements> {
         let yes = self.terms.bool(true);
         match of {
-            Val::Array(parts) => Ok(Elements { all: parts.iter().map(|p| Element { there: yes, value: p.clone(), fails: Vec::new(), exact: true }).collect(), exact: true }),
+            Val::Array(parts) => Ok(Elements {
+                all: parts
+                    .iter()
+                    .map(|p| Element {
+                        there: yes,
+                        value: p.clone(),
+                        fails: Vec::new(),
+                        exact: true,
+                    })
+                    .collect(),
+                exact: true,
+            }),
             Val::Range(lo, hi, inclusive) => {
                 let (ty, lo, hi) = self.range((**lo).clone(), (**hi).clone(), line)?;
-                let Ty::Int(w, signed) = ty else { unreachable!() };
+                let Ty::Int(w, signed) = ty else {
+                    unreachable!()
+                };
                 if let (Some(a), Some(b)) = (self.terms.as_bv(lo), self.terms.as_bv(hi)) {
                     let b = b + u64::from(*inclusive);
                     if b.saturating_sub(a) <= 256 {
-                        let all = (a..b).map(|n| Element { there: yes, value: Val::Int { signed, t: self.terms.bv(w, n) }, fails: Vec::new(), exact: true }).collect();
+                        let all = (a..b)
+                            .map(|n| Element {
+                                there: yes,
+                                value: Val::Int {
+                                    signed,
+                                    t: self.terms.bv(w, n),
+                                },
+                                fails: Vec::new(),
+                                exact: true,
+                            })
+                            .collect();
                         return Ok(Elements { all, exact: true });
                     }
                 }
@@ -612,17 +770,26 @@ impl Eval<'_> {
                     for e in &mut found.all {
                         let mut bound = BTreeMap::new();
                         self.fits(pattern, &e.value, &mut bound, line)?;
-                        e.value = self.computed(e, |s| s.inside(captured, bound, |s| s.unsigned(|s| s.expr(body))))?;
+                        e.value = self.computed(e, |s| {
+                            s.inside(captured, bound, |s| s.unsigned(|s| s.expr(body)))
+                        })?;
                     }
                     Ok(found)
                 }
                 Seq::MapBy(inner, function) => {
                     let mut found = self.elements(inner, generic, line)?;
                     for e in &mut found.all {
-                        let arg = Expr { line, kind: Box::new(ExprKind::Name("__element".into())) };
-                        let call = Expr { line, kind: Box::new(ExprKind::Call(function.clone(), vec![arg])) };
+                        let arg = Expr {
+                            line,
+                            kind: Box::new(ExprKind::Name("__element".into())),
+                        };
+                        let call = Expr {
+                            line,
+                            kind: Box::new(ExprKind::Call(function.clone(), vec![arg])),
+                        };
                         let value = e.value.clone();
-                        e.value = self.computed(e, |s| s.unsigned(|s| s.bind("__element", value, &call)))?;
+                        e.value = self
+                            .computed(e, |s| s.unsigned(|s| s.bind("__element", value, &call)))?;
                     }
                     Ok(found)
                 }
@@ -632,7 +799,14 @@ impl Eval<'_> {
         }
     }
 
-    fn members(&mut self, name: &str, key: &Ty, map: T, generic: bool, line: u32) -> Result<Elements> {
+    fn members(
+        &mut self,
+        name: &str,
+        key: &Ty,
+        map: T,
+        generic: bool,
+        line: u32,
+    ) -> Result<Elements> {
         let world = self.world;
         let domains = world.sets.domains.get(name);
         let before = self.partial;
@@ -644,14 +818,18 @@ impl Eval<'_> {
         };
         let mut exact = false;
         if let Some(domains) = domains.filter(|d| keys.first().is_none_or(|k| k.len() == d.len())) {
-            exact = domains.iter().all(|d| d.is_some_and(|(lo, hi)| hi - lo <= MANY));
+            exact = domains
+                .iter()
+                .all(|d| d.is_some_and(|(lo, hi)| hi - lo <= MANY));
             if exact {
                 self.partial = before;
                 let blank = self.arbitrary_key(key, name, line)?;
                 keys = vec![blank];
             }
             for (part, range) in domains.iter().enumerate() {
-                let Some((lo, hi)) = range.filter(|(lo, hi)| hi - lo <= MANY) else { continue };
+                let Some((lo, hi)) = range.filter(|(lo, hi)| hi - lo <= MANY) else {
+                    continue;
+                };
                 let mut spread = BTreeSet::new();
                 for key in keys {
                     let w = self.terms.width(key[part]);
@@ -674,7 +852,12 @@ impl Eval<'_> {
             }
             let whole = self.canonical(&at, key, line)?;
             let v = self.unflatten(key, &mut at.iter().copied(), line)?;
-            all.push(Element { there: self.terms.and(&[there, whole]), value: v, fails: Vec::new(), exact: true });
+            all.push(Element {
+                there: self.terms.and(&[there, whole]),
+                value: v,
+                fails: Vec::new(),
+                exact: true,
+            });
         }
         Ok(Elements { all, exact })
     }
@@ -691,17 +874,26 @@ impl Eval<'_> {
     /// Whether `v` filters a range with an end that is not known.
     fn open(&self, v: &Val) -> bool {
         let Val::Seq(seq) = v else { return false };
-        let Seq::Filter(Val::Range(lo, hi, _), ..) = &**seq else { return false };
-        [lo, hi].iter().any(|end| matches!(&***end, Val::Int { t, .. } if self.terms.as_bv(*t).is_none()))
+        let Seq::Filter(Val::Range(lo, hi, _), ..) = &**seq else {
+            return false;
+        };
+        [lo, hi]
+            .iter()
+            .any(|end| matches!(&***end, Val::Int { t, .. } if self.terms.as_bv(*t).is_none()))
     }
 
     /// The number that `v` is, if it is a count: the word in which the steps keep it.
     pub fn number(&mut self, v: Val, line: u32) -> Result<Val> {
         let Val::Seq(seq) = &v else { return Ok(v) };
         let Seq::Count(of) = &**seq else { return Ok(v) };
-        let unknown = "a count of unknown candidates compared with something other than zero or one";
-        let Val::Seq(seq) = of else { return refuse(line, unknown) };
-        let Seq::Filter(Val::Range(lo, hi, false), pattern, body, captured) = &**seq else { return refuse(line, unknown) };
+        let unknown =
+            "a count of unknown candidates compared with something other than zero or one";
+        let Val::Seq(seq) = of else {
+            return refuse(line, unknown);
+        };
+        let Seq::Filter(Val::Range(lo, hi, false), pattern, body, captured) = &**seq else {
+            return refuse(line, unknown);
+        };
         if captured.in_function != 0 || captured.told(body) {
             return refuse(line, unknown);
         }
@@ -709,10 +901,16 @@ impl Eval<'_> {
         let key = filter_key(pattern, body);
         let world = self.world;
         let same = |set: usize| (world.procs[set].lo, world.procs[set].hi) == (lo, hi);
-        let kept = world.counted.iter().find(|k| k.filter == key && same(k.set));
+        let kept = world
+            .counted
+            .iter()
+            .find(|k| k.filter == key && same(k.set));
         match kept.and_then(|k| self.state.globals.get(&k.word)) {
             Some(n) => Ok(n.clone()),
-            None => refuse(line, world.uncounted.get(&key).map_or(unknown, String::as_str)),
+            None => refuse(
+                line,
+                world.uncounted.get(&key).map_or(unknown, String::as_str),
+            ),
         }
     }
 
@@ -725,12 +923,17 @@ impl Eval<'_> {
             let bit = self.terms.ite(*t, one, zero);
             sum = self.terms.bin("bvadd", sum, bit);
         }
-        Val::Int { signed: false, t: self.terms.resize(sum, 64, false) }
+        Val::Int {
+            signed: false,
+            t: self.terms.resize(sum, 64, false),
+        }
     }
 
     /// The sum of a chain with finitely many known candidates.
     fn added(&mut self, of: &Val, ty: &Ty, line: u32) -> Result<Val> {
-        let Ty::Int(w, signed) = *ty else { return refuse(line, "a sum of something other than integers") };
+        let Ty::Int(w, signed) = *ty else {
+            return refuse(line, "a sum of something other than integers");
+        };
         let positive = self.positive.take();
         let found = self.elements(of, false, line);
         self.positive = positive;
@@ -740,9 +943,17 @@ impl Eval<'_> {
         }
         let zero = self.terms.bv(w, 0);
         let mut sum = Val::Int { signed, t: zero };
-        for Element { there, value, fails, .. } in found.all {
+        for Element {
+            there,
+            value,
+            fails,
+            ..
+        } in found.all
+        {
             self.sites.extend(fails);
-            let Val::Int { t, .. } = self.coerce(value, ty, line)? else { return refuse(line, "a sum of something other than integers") };
+            let Val::Int { t, .. } = self.coerce(value, ty, line)? else {
+                return refuse(line, "a sum of something other than integers");
+            };
             let t = self.terms.ite(there, t, zero);
             sum = self.binary("+", sum, Val::Int { signed, t }, line)?;
         }
@@ -753,7 +964,8 @@ impl Eval<'_> {
     fn candidates(&mut self, of: &Val, line: u32) -> Result<Option<Vec<T>>> {
         let distinct = |v: &Val| !matches!(v, Val::Seq(s) if matches!(&**s, Seq::Collected(_)));
         if let Val::Seq(seq) = of {
-            if let Seq::Filter(set @ Val::Set { name, key, map }, pattern, body, captured) = &**seq {
+            if let Seq::Filter(set @ Val::Set { name, key, map }, pattern, body, captured) = &**seq
+            {
                 if let Some(keys) = self.pinned(name, key, pattern, body, captured, line)? {
                     let mut out = Vec::new();
                     for at in keys {
@@ -803,7 +1015,12 @@ impl Eval<'_> {
                 };
                 known(lo) && known(hi)
             }
-            Val::Set { name, .. } => self.world.sets.domains.get(name).is_some_and(|d| d.iter().all(Option::is_some)),
+            Val::Set { name, .. } => self
+                .world
+                .sets
+                .domains
+                .get(name)
+                .is_some_and(|d| d.iter().all(Option::is_some)),
             Val::Seq(seq) => match &**seq {
                 Seq::Filter(inner, ..) => self.finite(inner),
                 _ => false,
@@ -814,23 +1031,44 @@ impl Eval<'_> {
 
     /// The only keys that a filter over a set can keep, where its equations and the set's domains
     /// leave finitely many.
-    fn pinned(&mut self, name: &str, key: &Ty, pattern: &Pattern, body: &Expr, captured: &Captured, line: u32) -> Result<Option<Vec<Vec<T>>>> {
+    fn pinned(
+        &mut self,
+        name: &str,
+        key: &Ty,
+        pattern: &Pattern,
+        body: &Expr,
+        captured: &Captured,
+        line: u32,
+    ) -> Result<Option<Vec<Vec<T>>>> {
         let world = self.world;
-        let (Ty::Tuple(types), Pattern::Tuple(parts)) = (key, pattern) else { return Ok(None) };
+        let (Ty::Tuple(types), Pattern::Tuple(parts)) = (key, pattern) else {
+            return Ok(None);
+        };
         let mut binders = BTreeSet::new();
         names(pattern, &mut |n| {
             binders.insert(n.to_owned());
         });
         let mut facts = Vec::new();
         conjuncts(body, &mut facts);
-        let domains = world.sets.domains.get(name).filter(|d| d.len() == types.len());
+        let domains = world
+            .sets
+            .domains
+            .get(name)
+            .filter(|d| d.len() == types.len());
         let mut keys = vec![Vec::new()];
         for (k, (ty, part)) in types.iter().zip(parts).enumerate() {
             let fixed = facts.iter().find_map(|f| {
-                let (ExprKind::Binary(op, a, b), Pattern::Bind(binder)) = (&*f.kind, part) else { return None };
-                let other = [(a, b), (b, a)].into_iter().find(|(x, _)| bare(x) == Some(binder.as_str())).map(|(_, y)| y)?;
+                let (ExprKind::Binary(op, a, b), Pattern::Bind(binder)) = (&*f.kind, part) else {
+                    return None;
+                };
+                let other = [(a, b), (b, a)]
+                    .into_iter()
+                    .find(|(x, _)| bare(x) == Some(binder.as_str()))
+                    .map(|(_, y)| y)?;
                 let mut free = true;
-                visit(other, &mut |e| free &= !matches!(&*e.kind, ExprKind::Name(n) if binders.contains(n)));
+                visit(other, &mut |e| {
+                    free &= !matches!(&*e.kind, ExprKind::Name(n) if binders.contains(n))
+                });
                 (op == "==" && free).then_some(other)
             });
             let options: Vec<Vec<T>> = if let Some(e) = fixed {
@@ -838,12 +1076,20 @@ impl Eval<'_> {
                 let mut at = Vec::new();
                 self.flatten(&v, ty, &mut at, line)?;
                 vec![at]
-            } else if let (Some((lo, hi)), Ty::Int(w, _)) = (domains.and_then(|d| d[k]).filter(|(lo, hi)| hi - lo <= MANY), ty) {
+            } else if let (Some((lo, hi)), Ty::Int(w, _)) = (
+                domains
+                    .and_then(|d| d[k])
+                    .filter(|(lo, hi)| hi - lo <= MANY),
+                ty,
+            ) {
                 (lo..hi).map(|n| vec![self.terms.bv(*w, n)]).collect()
             } else {
                 return Ok(None);
             };
-            keys = keys.iter().flat_map(|key| options.iter().map(move |o| [key.as_slice(), o].concat())).collect();
+            keys = keys
+                .iter()
+                .flat_map(|key| options.iter().map(move |o| [key.as_slice(), o].concat()))
+                .collect();
         }
         Ok(Some(keys))
     }
@@ -853,7 +1099,9 @@ impl Eval<'_> {
         let left = matches!(a, Val::Seq(_));
         let (of, bound) = if left { (&a, &b) } else { (&b, &a) };
         let Val::Seq(seq) = of else { unreachable!() };
-        let Seq::Count(of) = &**seq else { return refuse(line, format!("`{op}` on a chain")) };
+        let Seq::Count(of) = &**seq else {
+            return refuse(line, format!("`{op}` on a chain"));
+        };
         let n = match bound {
             Val::Lit(n) => Some(*n),
             Val::Int { t, .. } => self.terms.as_bv(*t).map(i128::from),

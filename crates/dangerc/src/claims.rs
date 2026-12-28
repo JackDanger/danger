@@ -21,12 +21,17 @@ pub(crate) fn plain(text: &str) -> Option<String> {
     let mut starts = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         let word = |k: usize, text: &str| tokens.get(i + k).is_some_and(|t| t.is(text));
-        let item = i == 0 || tokens[i - 1].is(";") || tokens[i - 1].is("}") || tokens[i - 1].is("]");
-        if item && t.is("accept") && word(2, ":") && tokens.get(i + 1).is_some_and(Token::is_ident) {
+        let item =
+            i == 0 || tokens[i - 1].is(";") || tokens[i - 1].is("}") || tokens[i - 1].is("]");
+        if item && t.is("accept") && word(2, ":") && tokens.get(i + 1).is_some_and(Token::is_ident)
+        {
             starts.push((t.line, "accept"));
         } else if item && t.is("expect") && word(1, "[") {
             let end = tokens[i..].iter().position(|t| t.is(";")).unwrap_or(0);
-            if tokens[i..i + end].windows(2).any(|w| w[0].is("=>") && w[1].is("proved")) {
+            if tokens[i..i + end]
+                .windows(2)
+                .any(|w| w[0].is("=>") && w[1].is("proved"))
+            {
                 starts.push((t.line, "expect"));
             }
         }
@@ -35,7 +40,15 @@ pub(crate) fn plain(text: &str) -> Option<String> {
         return None;
     }
     let mut out: Vec<char> = text.chars().collect();
-    let lines: Vec<usize> = [0].into_iter().chain(out.iter().enumerate().filter(|(_, c)| **c == '\n').map(|(i, _)| i + 1)).collect();
+    let lines: Vec<usize> = [0]
+        .into_iter()
+        .chain(
+            out.iter()
+                .enumerate()
+                .filter(|(_, c)| **c == '\n')
+                .map(|(i, _)| i + 1),
+        )
+        .collect();
     for (line, word) in starts {
         let from = *lines.get(line as usize - 1)?;
         let word: Vec<char> = word.chars().collect();
@@ -89,17 +102,39 @@ pub(crate) fn declared(program: &Program, spec: Option<&str>) -> Vec<Claim> {
     match spec {
         Some(name) => {
             for s in program.specs.iter().filter(|s| s.name == name) {
-                out.extend(s.invariants.iter().map(|i| unanswered(Kind::Invariant, &i.name, first(&i.expr))));
+                out.extend(
+                    s.invariants
+                        .iter()
+                        .map(|i| unanswered(Kind::Invariant, &i.name, first(&i.expr))),
+                );
                 out.extend(s.properties.iter().map(property));
             }
         }
         None => {
-            out.extend(program.invariants.iter().map(|i| unanswered(Kind::Invariant, &i.name, first(&i.expr))));
-            out.extend(program.transitions.iter().map(|t| unanswered(Kind::Transition, &t.name, first(&t.expr))));
+            out.extend(
+                program
+                    .invariants
+                    .iter()
+                    .map(|i| unanswered(Kind::Invariant, &i.name, first(&i.expr))),
+            );
+            out.extend(
+                program
+                    .transitions
+                    .iter()
+                    .map(|t| unanswered(Kind::Transition, &t.name, first(&t.expr))),
+            );
             out.extend(program.properties.iter().map(property));
-            let hot = program.monitors.iter().filter(|m| m.states.iter().any(|s| s.hot));
+            let hot = program
+                .monitors
+                .iter()
+                .filter(|m| m.states.iter().any(|s| s.hot));
             out.extend(hot.map(|m| unanswered(Kind::LeadsTo, &m.name, Some(m.line))));
-            out.extend(program.refinements.iter().map(|r| unanswered(Kind::Refinement, &r.spec, Some(r.line))));
+            out.extend(
+                program
+                    .refinements
+                    .iter()
+                    .map(|r| unanswered(Kind::Refinement, &r.spec, Some(r.line))),
+            );
         }
     }
     out.extend(BUILT_IN.map(|kind| unanswered(kind, kind.slug(), None)));
@@ -116,10 +151,24 @@ pub(crate) fn distinct(program: &Program) -> Result<()> {
             let line = claim.line.unwrap_or(1);
             match seen.insert(claim.id.clone(), claim.kind) {
                 Some(kind) if BUILT_IN.contains(&kind) => {
-                    return Err(Error::at(line, format!("`{}` names a built-in claim: rename this {}", claim.id, claim.kind.slug())));
+                    return Err(Error::at(
+                        line,
+                        format!(
+                            "`{}` names a built-in claim: rename this {}",
+                            claim.id,
+                            claim.kind.slug()
+                        ),
+                    ));
                 }
                 Some(kind) => {
-                    return Err(Error::at(line, format!("`{}` is also the name of a {}: each claim needs its own name", claim.id, kind.slug())));
+                    return Err(Error::at(
+                        line,
+                        format!(
+                            "`{}` is also the name of a {}: each claim needs its own name",
+                            claim.id,
+                            kind.slug()
+                        ),
+                    ));
                 }
                 None => {}
             }
@@ -128,20 +177,46 @@ pub(crate) fn distinct(program: &Program) -> Result<()> {
     let claims = declared(program, None);
     for (k, accept) in program.acceptances.iter().enumerate() {
         // `danger audit` answers for these two: a break it makes, and a variant no `expect` runs.
-        let audited = accept.claim.starts_with("break_") || program.variants.iter().any(|v| v.name == accept.claim);
+        let audited = accept.claim.starts_with("break_")
+            || program.variants.iter().any(|v| v.name == accept.claim);
         if !audited && !claims.iter().any(|c| c.id == accept.claim) {
             let known: Vec<&str> = claims.iter().map(|c| c.id.as_str()).collect();
-            return Err(Error::at(accept.line, format!("`accept {}` names no claim of this program: its claims are {}", accept.claim, known.join(", "))));
+            return Err(Error::at(
+                accept.line,
+                format!(
+                    "`accept {}` names no claim of this program: its claims are {}",
+                    accept.claim,
+                    known.join(", ")
+                ),
+            ));
         }
-        if program.acceptances[..k].iter().any(|a| a.claim == accept.claim) {
-            return Err(Error::at(accept.line, format!("`{}` is accepted twice", accept.claim)));
+        if program.acceptances[..k]
+            .iter()
+            .any(|a| a.claim == accept.claim)
+        {
+            return Err(Error::at(
+                accept.line,
+                format!("`{}` is accepted twice", accept.claim),
+            ));
         }
     }
     for expect in &program.expectations {
-        for verdict in [Some(&expect.verdict), expect.local_verdict.as_ref()].into_iter().flatten() {
-            let Verdict::Proved { claim, given } = verdict else { continue };
-            if let Some(unknown) = [claim].into_iter().chain(given).find(|id| !claims.iter().any(|c| c.id == **id)) {
-                return Err(Error::at(expect.line, format!("`{unknown}` in this `expect` names no claim of this program")));
+        for verdict in [Some(&expect.verdict), expect.local_verdict.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let Verdict::Proved { claim, given } = verdict else {
+                continue;
+            };
+            if let Some(unknown) = [claim]
+                .into_iter()
+                .chain(given)
+                .find(|id| !claims.iter().any(|c| c.id == **id))
+            {
+                return Err(Error::at(
+                    expect.line,
+                    format!("`{unknown}` in this `expect` names no claim of this program"),
+                ));
             }
         }
     }
@@ -212,17 +287,29 @@ pub(crate) struct Row {
 }
 
 fn listed(ids: &[&str]) -> String {
-    ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(" and ")
+    ids.iter()
+        .map(|id| format!("`{id}`"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 impl Report {
     /// The claims of a `.dg` program under one selection, all still open.
     pub(crate) fn of(program: &Program, file: &str, spec: Option<&str>, default: bool) -> Self {
-        let mut report = Report { file: file.to_owned(), default: default && spec.is_none(), spec: spec.is_some(), ..Report::default() };
+        let mut report = Report {
+            file: file.to_owned(),
+            default: default && spec.is_none(),
+            spec: spec.is_some(),
+            ..Report::default()
+        };
         report.lemmas = program.lemmas.iter().map(|l| l.name.clone()).collect();
         for mut claim in declared(program, spec) {
             if spec.is_none() {
-                claim.accepted = program.acceptances.iter().find(|a| a.claim == claim.id).map(|a| a.reason.clone());
+                claim.accepted = program
+                    .acceptances
+                    .iter()
+                    .find(|a| a.claim == claim.id)
+                    .map(|a| a.reason.clone());
             }
             report.add(claim);
         }
@@ -231,8 +318,13 @@ impl Report {
 
     /// The claims of a program that declares none of its own.
     pub(crate) fn built_in(file: &str) -> Self {
-        let mut report = Report { file: file.to_owned(), ..Report::default() };
-        BUILT_IN.into_iter().for_each(|kind| report.add(unanswered(kind, kind.slug(), None)));
+        let mut report = Report {
+            file: file.to_owned(),
+            ..Report::default()
+        };
+        BUILT_IN
+            .into_iter()
+            .for_each(|kind| report.add(unanswered(kind, kind.slug(), None)));
         report
     }
 
@@ -268,7 +360,9 @@ impl Report {
     /// Whether every claim is settled without the search that is still to come. An accepted claim
     /// is not: the search could find the run that breaks it.
     pub(crate) fn needs_no_search(&self) -> bool {
-        self.order.iter().all(|id| self.claims.settled(id).is_some())
+        self.order
+            .iter()
+            .all(|id| self.claims.settled(id).is_some())
     }
 
     pub(crate) fn failed_without_a_name(&mut self, why: &str) {
@@ -276,20 +370,29 @@ impl Report {
     }
 
     pub(crate) fn ids(&self) -> impl Iterator<Item = (Kind, &str)> {
-        self.order.iter().filter_map(|id| Some((self.claims.answers(id).first()?.kind, id.as_str())))
+        self.order
+            .iter()
+            .filter_map(|id| Some((self.claims.answers(id).first()?.kind, id.as_str())))
     }
 
     /// The answer that `expect .. => proved CLAIM given ..;` asks about.
     pub(crate) fn proofs(&self, id: &str) -> impl Iterator<Item = &BTreeSet<String>> {
-        self.claims.answers(id).iter().filter_map(|c| match &c.status {
-            Status::Proved { given, .. } => Some(given),
-            _ => None,
-        })
+        self.claims
+            .answers(id)
+            .iter()
+            .filter_map(|c| match &c.status {
+                Status::Proved { given, .. } => Some(given),
+                _ => None,
+            })
     }
 
     /// The claims that a run breaks.
     pub(crate) fn broken(&self) -> Vec<String> {
-        self.order.iter().filter(|id| self.claims.outcome(id) == Outcome::Broken).cloned().collect()
+        self.order
+            .iter()
+            .filter(|id| self.claims.outcome(id) == Outcome::Broken)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn overall(&self) -> Overall {
@@ -306,17 +409,71 @@ impl Report {
         }
     }
 
-    /// Accepted claims that this run settles.
+    /// Accepted claims that this run settles, unless a saved `.proof` beside the model still cites
+    /// the claim as its proof's `given`: then the acceptance belongs to the prove tier — that
+    /// proof rests on the claim however far this search is from reaching it — and this run does
+    /// not call it stale.
     fn stale(&self) -> Vec<&str> {
         let accepted = |id: &&String| self.claims.answers(id).iter().any(|c| c.accepted.is_some());
-        let ids = self.order.iter().filter(|_| self.default).filter(accepted);
-        ids.filter(|id| self.claims.settled(id).is_some()).map(String::as_str).collect()
+        let settled = |id: &&String| self.claims.settled(id).is_some();
+        let leased = self.proof_givens();
+        let on_the_document = |id: &&String| {
+            leased
+                .as_ref()
+                .is_some_and(|givens| givens.contains(id.as_str()))
+        };
+        let ids = self
+            .order
+            .iter()
+            .filter(|_| self.default)
+            .filter(accepted)
+            .filter(|id| settled(id))
+            .filter(|id| !(self.proving || on_the_document(id)));
+        ids.map(String::as_str).collect()
+    }
+
+    /// The claims that a saved `.proof` beside this model lists as its proofs' `given`, when one
+    /// is there: `proof limit { .. given overflow; .. }` keeps `overflow` open on the prove tier
+    /// (a.saved certificate's own list of what it does not settle).
+    fn proof_givens(&self) -> Option<BTreeSet<String>> {
+        let path = std::path::Path::new(&self.file).with_extension("proof");
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut out = BTreeSet::new();
+        let mut reading = false;
+        for token in text.split_whitespace() {
+            let word = token
+                .trim_end_matches(';')
+                .trim_matches(|c| c == '{' || c == '}');
+            match word {
+                "given" => reading = true,
+                "fact" | "proof" if reading => reading = false,
+                _ if reading => {
+                    if word != "{" {
+                        out.insert(word.to_owned());
+                    }
+                    reading = false;
+                }
+                _ => {}
+            }
+            if token.ends_with(';') {
+                reading = false;
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// Whether all that keeps the claims open is a left side that no run reached.
     pub(crate) fn vacuous(&self) -> bool {
-        let open: Vec<Row> = self.rows().into_iter().filter(|r| r.outcome == Outcome::Undecided).collect();
-        !open.is_empty() && open.iter().all(|r| r.claim.reason.contains("never put to the test") || r.claim.reason.contains("no processes"))
+        let open: Vec<Row> = self
+            .rows()
+            .into_iter()
+            .filter(|r| r.outcome == Outcome::Undecided)
+            .collect();
+        !open.is_empty()
+            && open.iter().all(|r| {
+                r.claim.reason.contains("never put to the test")
+                    || r.claim.reason.contains("no processes")
+            })
     }
 
     pub(crate) fn rows(&self) -> Vec<Row> {
@@ -326,11 +483,29 @@ impl Report {
     fn row(&self, id: &str) -> Row {
         let outcome = self.claims.outcome(id);
         let answers = self.claims.answers(id);
-        let mut claim = self.claims.telling(id).cloned().expect("a listed claim has an answer");
-        claim.line = answers.iter().find_map(|c| c.line.filter(|_| matches!(c.status, Status::Broken { .. }))).or(answers[0].line).or(claim.line);
+        let mut claim = self
+            .claims
+            .telling(id)
+            .cloned()
+            .expect("a listed claim has an answer");
+        claim.line = answers
+            .iter()
+            .find_map(|c| c.line.filter(|_| matches!(c.status, Status::Broken { .. })))
+            .or(answers[0].line)
+            .or(claim.line);
         claim.accepted = answers.iter().find_map(|c| c.accepted.clone());
-        let elsewhere = answers.iter().find(|c| matches!(c.status, Status::Unproved { elsewhere: true, .. }));
-        let failed = answers.iter().find(|c| matches!(c.status, Status::Unproved { .. }));
+        let elsewhere = answers.iter().find(|c| {
+            matches!(
+                c.status,
+                Status::Unproved {
+                    elsewhere: true,
+                    ..
+                }
+            )
+        });
+        let failed = answers
+            .iter()
+            .find(|c| matches!(c.status, Status::Unproved { .. }));
         let open = |c: &&Claim| matches!(c.status, Status::Unchecked) && c.reason != UNANSWERED;
         let mut undecided: Vec<&Claim> = Vec::new();
         for c in answers.iter().filter(open) {
@@ -338,7 +513,9 @@ impl Report {
                 undecided.push(c);
             }
         }
-        if let (Some(settled), Status::Proved { scope, .. } | Status::Checked { scope }) = (self.claims.settled(id), &mut claim.status) {
+        if let (Some(settled), Status::Proved { scope, .. } | Status::Checked { scope }) =
+            (self.claims.settled(id), &mut claim.status)
+        {
             *scope = settled;
         }
         match (&claim.status, outcome) {
@@ -347,38 +524,62 @@ impl Report {
                 claim.line = answers[0].line.or(claim.line);
             }
             (_, Outcome::Broken) => {
-                claim.next = format!("fix the program so that no run breaks `{id}`: the trace is a real run");
+                claim.next = format!(
+                    "fix the program so that no run breaks `{id}`: the trace is a real run"
+                );
             }
             (Status::Proved { given, .. }, _) if !given.is_empty() => {
                 let given: Vec<&str> = given.iter().map(String::as_str).collect();
-                let missing: Vec<&str> = given.iter().copied().filter(|g| self.claims.settled(g).is_none()).collect();
-                claim.reason.push_str(&format!(", given {}", listed(&given)));
+                let missing: Vec<&str> = given
+                    .iter()
+                    .copied()
+                    .filter(|g| self.claims.settled(g).is_none())
+                    .collect();
+                claim
+                    .reason
+                    .push_str(&format!(", given {}", listed(&given)));
                 claim.next.clear();
                 if !missing.is_empty() {
                     let word = if missing.len() == 1 { "is" } else { "are" };
-                    claim.reason.push_str(&format!(", but {} {word} not settled", listed(&missing)));
+                    claim
+                        .reason
+                        .push_str(&format!(", but {} {word} not settled", listed(&missing)));
                     claim.next = format!("settle {}", listed(&missing));
                 }
             }
             (Status::Checked { .. }, Outcome::Settled) => {
                 claim.next.clear();
                 if let Some(failed) = failed {
-                    claim.reason.push_str(&format!("; no proof reaches further: {}", failed.reason));
+                    claim
+                        .reason
+                        .push_str(&format!("; no proof reaches further: {}", failed.reason));
                 }
             }
             (Status::Unproved { .. }, _) => {
                 let search: Vec<&str> = undecided.iter().map(|c| c.reason.as_str()).collect();
-                claim.reason = [&[claim.reason.as_str()], search.as_slice()].concat().join("; ");
+                claim.reason = [&[claim.reason.as_str()], search.as_slice()]
+                    .concat()
+                    .join("; ");
                 if claim.next.is_empty() {
                     claim.next = "state the fact that rules out the stuck step as `lemma NAME: ..;`, and check again with --prove".into();
                 }
             }
             (Status::Unchecked, _) => {
                 if !undecided.is_empty() {
-                    claim.reason = undecided.iter().map(|c| c.reason.as_str()).collect::<Vec<_>>().join("; ");
+                    claim.reason = undecided
+                        .iter()
+                        .map(|c| c.reason.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
                 }
                 // The prover answers last, and knows better than a search that was cut short.
-                claim.next = undecided.iter().rev().map(|c| c.next.as_str()).find(|n| !n.is_empty()).unwrap_or_default().to_owned();
+                claim.next = undecided
+                    .iter()
+                    .rev()
+                    .map(|c| c.next.as_str())
+                    .find(|n| !n.is_empty())
+                    .unwrap_or_default()
+                    .to_owned();
                 if claim.next.is_empty() {
                     claim.next = self.beyond_search();
                 }
@@ -393,15 +594,24 @@ impl Report {
 
     /// What to do for a claim that a longer search is no help with.
     fn beyond_search(&self) -> String {
-        let bound = |g: &Growing| match &g.constraint {
+        let bound = |g: &Growing| {
+            match &g.constraint {
             Some(c) => format!("add `constraint {c};` to the `model {{ .. }}` block, so that the search ends and settles this within it"),
             None => format!("give what makes `{}` grow a bound in the `model {{ .. }}` block, and check again", g.word),
+        }
         };
         match &self.growing {
-            _ if !self.proving && !self.spec => "check again with --prove, which covers runs of every length".into(),
+            _ if !self.proving && !self.spec => {
+                "check again with --prove, which covers runs of every length".into()
+            }
             Some(g) if self.spec => bound(g),
-            Some(g) => format!("{}, or write `accept CLAIM: \"REASON\";` for a gap that is acceptable", bound(g)),
-            None => "give the params small values in a `model { .. }` block, and check again".into(),
+            Some(g) => format!(
+                "{}, or write `accept CLAIM: \"REASON\";` for a gap that is acceptable",
+                bound(g)
+            ),
+            None => {
+                "give the params small values in a `model { .. }` block, and check again".into()
+            }
         }
     }
 
@@ -424,21 +634,32 @@ impl Report {
             let what = match (&claim.status, outcome) {
                 (Status::Proved { scope, given }, _) => {
                     let given: Vec<&str> = given.iter().map(String::as_str).collect();
-                    let given = if given.is_empty() { String::new() } else { format!(", given {}", listed(&given)) };
+                    let given = if given.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", given {}", listed(&given))
+                    };
                     format!("proved, {}{given}", runs(*scope))
                 }
                 (Status::Checked { scope }, _) => format!("checked, {}", runs(*scope)),
                 (status, _) => status.slug().to_owned(),
             };
-            let line = format!("  {mark:<8}  {:<width$}  {what}{}", claim.id, self.place(claim.line));
+            let line = format!(
+                "  {mark:<8}  {:<width$}  {what}{}",
+                claim.id,
+                self.place(claim.line)
+            );
             out.push_str(line.trim_end());
             out.push('\n');
         }
         let mut told: Vec<(Vec<&str>, &Row)> = Vec::new();
         for row in rows.iter().filter(|r| r.outcome != Outcome::Settled) {
             let same = |other: &Row| {
-                other.outcome == row.outcome && other.claim.accepted == row.claim.accepted
-                    && other.claim.status == row.claim.status && other.claim.reason == row.claim.reason && other.claim.next == row.claim.next
+                other.outcome == row.outcome
+                    && other.claim.accepted == row.claim.accepted
+                    && other.claim.status == row.claim.status
+                    && other.claim.reason == row.claim.reason
+                    && other.claim.next == row.claim.next
             };
             match told.iter_mut().find(|(_, first)| same(first)) {
                 Some((ids, _)) => ids.push(&row.claim.id),
@@ -447,22 +668,43 @@ impl Report {
         }
         let several = rows.iter().filter(|r| r.outcome == Outcome::Broken).count() > 1;
         for (ids, Row { claim, .. }) in told {
-            out.push_str(&format!("\n{}{}\n", ids.join(", "), if ids.len() == 1 { self.place(claim.line) } else { String::new() }));
+            out.push_str(&format!(
+                "\n{}{}\n",
+                ids.join(", "),
+                if ids.len() == 1 {
+                    self.place(claim.line)
+                } else {
+                    String::new()
+                }
+            ));
             out.push_str(&format!("  why: {}\n", claim.reason));
             if let Some(accepted) = &claim.accepted {
                 out.push_str(&format!("  accepted in the source: {accepted}\n"));
             }
             match &claim.status {
-                Status::Unproved { stuck: Some(stuck), elsewhere: true } => {
-                    out.push_str(&format!("  the prover's run ends in:\n{}\n", indented(stuck)));
+                Status::Unproved {
+                    stuck: Some(stuck),
+                    elsewhere: true,
+                } => {
+                    out.push_str(&format!(
+                        "  the prover's run ends in:\n{}\n",
+                        indented(stuck)
+                    ));
                 }
-                Status::Unproved { stuck: Some(stuck), .. } => {
+                Status::Unproved {
+                    stuck: Some(stuck), ..
+                } => {
                     out.push_str(&format!("  stuck step, which the program may never take, so it is no evidence of a bug:\n{}\n", indented(stuck)));
                 }
                 Status::Broken { trace: Some(trace) } if several => {
-                    out.push_str(&format!("  trace: above, from the line \"{}\"\n", trace.lines().next().unwrap_or_default()));
+                    out.push_str(&format!(
+                        "  trace: above, from the line \"{}\"\n",
+                        trace.lines().next().unwrap_or_default()
+                    ));
                 }
-                Status::Broken { trace: Some(_) } => out.push_str("  trace: the counterexample above\n"),
+                Status::Broken { trace: Some(_) } => {
+                    out.push_str("  trace: the counterexample above\n")
+                }
                 _ => {}
             }
             if !claim.next.is_empty() {
@@ -484,21 +726,37 @@ impl Report {
     /// The lemmas that this run says nothing about.
     fn unread(&self) -> Option<String> {
         let lemmas: Vec<&str> = self.lemmas.iter().map(String::as_str).collect();
-        let (verb, one) = if lemmas.len() == 1 { ("is a lemma", "it") } else { ("are lemmas", "one") };
+        let (verb, one) = if lemmas.len() == 1 {
+            ("is a lemma", "it")
+        } else {
+            ("are lemmas", "one")
+        };
         (!self.proving && !self.spec && !lemmas.is_empty())
             .then(|| format!("{} {verb}, which only `danger prove` reads. To check {one}, write it as an `invariant`", listed(&lemmas)))
     }
 
     /// `2 of 5 claims settled`, with the accepted ones, and those that wait only for another claim.
     pub(crate) fn tally(&self) -> String {
-        let outcomes: Vec<Outcome> = self.order.iter().map(|id| self.claims.outcome(id)).collect();
+        let outcomes: Vec<Outcome> = self
+            .order
+            .iter()
+            .map(|id| self.claims.outcome(id))
+            .collect();
         let count = |o: Outcome| outcomes.iter().filter(|x| **x == o).count();
-        let mut out = format!("{} of {} claims settled", count(Outcome::Settled), outcomes.len());
+        let mut out = format!(
+            "{} of {} claims settled",
+            count(Outcome::Settled),
+            outcomes.len()
+        );
         if count(Outcome::Accepted) > 0 {
             out.push_str(&format!(", {} accepted", count(Outcome::Accepted)));
         }
         let mut waiting: BTreeMap<BTreeSet<String>, Vec<String>> = BTreeMap::new();
-        for Row { claim, .. } in self.rows().into_iter().filter(|r| r.outcome == Outcome::Undecided) {
+        for Row { claim, .. } in self
+            .rows()
+            .into_iter()
+            .filter(|r| r.outcome == Outcome::Undecided)
+        {
             if let Status::Proved { given, .. } = claim.status {
                 waiting.entry(given).or_default().push(claim.id);
             }
@@ -506,7 +764,11 @@ impl Report {
         for (given, ids) in waiting {
             let given: Vec<&str> = given.iter().map(String::as_str).collect();
             let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-            let what = if ids.len() > 3 { format!("{} claims", ids.len()) } else { listed(&ids) };
+            let what = if ids.len() > 3 {
+                format!("{} claims", ids.len())
+            } else {
+                listed(&ids)
+            };
             out.push_str(&format!("; {what} proved given {}", listed(&given)));
         }
         out
@@ -516,7 +778,11 @@ impl Report {
     pub(crate) fn json(&self) -> String {
         let rows: Vec<String> = self.rows().iter().map(|r| json(r, &self.file)).collect();
         let stale: Vec<String> = self.stale().into_iter().map(quoted).collect();
-        let mut out = format!("\"overall\":{},\"claims\":[{}]", quoted(self.overall().slug()), rows.join(","));
+        let mut out = format!(
+            "\"overall\":{},\"claims\":[{}]",
+            quoted(self.overall().slug()),
+            rows.join(",")
+        );
         if !stale.is_empty() {
             out.push_str(&format!(",\"stale_acceptances\":[{}]", stale.join(",")));
         }
@@ -536,13 +802,21 @@ fn runs(scope: Scope) -> &'static str {
 }
 
 fn indented(text: &str) -> String {
-    text.trim_matches('\n').lines().map(|l| format!("    {}", l.trim_start_matches("    "))).collect::<Vec<_>>().join("\n")
+    text.trim_matches('\n')
+        .lines()
+        .map(|l| format!("    {}", l.trim_start_matches("    ")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn json(Row { claim, outcome }: &Row, file: &str) -> String {
     let text = |value: Option<&str>| value.map_or_else(|| "null".to_owned(), quoted);
     let (scope, given, evidence) = match &claim.status {
-        Status::Proved { scope, given } => (Some(scope.slug()), given.iter().map(|g| quoted(g)).collect(), None),
+        Status::Proved { scope, given } => (
+            Some(scope.slug()),
+            given.iter().map(|g| quoted(g)).collect(),
+            None,
+        ),
         Status::Checked { scope } => (Some(scope.slug()), Vec::new(), None),
         Status::Broken { trace } => (None, Vec::new(), Some(("trace", trace.as_deref()))),
         Status::Unproved { stuck, .. } => (None, Vec::new(), Some(("stuck", stuck.as_deref()))),
@@ -574,7 +848,10 @@ mod tests {
     use crate::{lexer, parser};
 
     fn refusal(source: &str) -> String {
-        parser::parse(lexer::lex(source).unwrap()).err().map(|e| e.message).unwrap_or_default()
+        parser::parse(lexer::lex(source).unwrap())
+            .err()
+            .map(|e| e.message)
+            .unwrap_or_default()
     }
 
     #[test]
@@ -582,7 +859,10 @@ mod tests {
         let text = "shared x: u8 = 0;\naccept overflow: \"at most; 2\"; // why\nexpect [] => proved a\n    given overflow;\nexpect [] => pass;\n";
         let plain = super::plain(text).unwrap();
         assert_eq!(plain.len(), text.len());
-        assert_eq!(plain.lines().map(str::trim).collect::<Vec<_>>(), ["shared x: u8 = 0;", "// why", "", "", "expect [] => pass;"]);
+        assert_eq!(
+            plain.lines().map(str::trim).collect::<Vec<_>>(),
+            ["shared x: u8 = 0;", "// why", "", "", "expect [] => pass;"]
+        );
         assert_eq!(super::plain("expect [] => pass;"), None);
     }
 
@@ -590,12 +870,24 @@ mod tests {
     fn an_acceptance_names_one_claim_and_gives_a_reason() {
         let model = "shared x: u8 = 0; proc p { store x = 1; } invariant a: x <= 1;";
         assert_eq!(refusal(&format!("{model} accept overflow: \"rare\";")), "");
-        assert!(refusal(&format!("{model} accept b: \"rare\";")).contains("names no claim of this program: its claims are a, panic"));
-        assert!(refusal(&format!("{model} accept a: \"x\"; accept a: \"y\";")).contains("accepted twice"));
+        assert!(refusal(&format!("{model} accept b: \"rare\";"))
+            .contains("names no claim of this program: its claims are a, panic"));
+        assert!(
+            refusal(&format!("{model} accept a: \"x\"; accept a: \"y\";"))
+                .contains("accepted twice")
+        );
         assert!(refusal(&format!("{model} expect [] => proved b;")).contains("names no claim"));
-        assert!(refusal(&format!("{model} expect [] => proved a given b;")).contains("names no claim"));
+        assert!(
+            refusal(&format!("{model} expect [] => proved a given b;")).contains("names no claim")
+        );
         for bad in ["accept a: \"  \";", "accept a: 3;", "accept a: ;"] {
-            assert!(parser::parse(lexer::lex(bad).unwrap()).unwrap_err().message.contains("say why"), "{bad}");
+            assert!(
+                parser::parse(lexer::lex(bad).unwrap())
+                    .unwrap_err()
+                    .message
+                    .contains("say why"),
+                "{bad}"
+            );
         }
     }
 
@@ -603,9 +895,23 @@ mod tests {
     fn no_claim_can_take_the_name_of_another_or_of_a_built_in_one() {
         let model = "shared x: u8 = 0; proc p { store x = 1; }";
         assert!(refusal(&format!("{model} invariant overflow: x <= 1;")).contains("built-in claim"));
-        assert!(refusal(&format!("{model} property deadlock: eventually (x == 1);")).contains("built-in claim"));
-        assert!(refusal(&format!("{model} invariant a: x <= 1; transition a: old.x <= x;")).contains("also the name"));
-        assert!(refusal(&format!("{model} invariant a: x <= 1; invariant a: x <= 2;")).contains("also the name"));
-        assert_eq!(refusal(&format!("{model} invariant a: x <= 1; transition b: old.x <= x;")), "");
+        assert!(
+            refusal(&format!("{model} property deadlock: eventually (x == 1);"))
+                .contains("built-in claim")
+        );
+        assert!(refusal(&format!(
+            "{model} invariant a: x <= 1; transition a: old.x <= x;"
+        ))
+        .contains("also the name"));
+        assert!(refusal(&format!(
+            "{model} invariant a: x <= 1; invariant a: x <= 2;"
+        ))
+        .contains("also the name"));
+        assert_eq!(
+            refusal(&format!(
+                "{model} invariant a: x <= 1; transition b: old.x <= x;"
+            )),
+            ""
+        );
     }
 }

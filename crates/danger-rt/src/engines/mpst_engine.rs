@@ -57,15 +57,33 @@ pub fn project(g: &GlobalType, role: &str) -> Result<LocalType, String> {
             var: var.clone(),
             body: Box::new(project(body, role)?),
         }),
-        GlobalType::Send { from, to, label, payload, cont } => {
+        GlobalType::Send {
+            from,
+            to,
+            label,
+            payload,
+            cont,
+        } => {
             if from == to {
-                return Err(format!("self-send forbidden in MPST global type: `{from}` -> `{to}`"));
+                return Err(format!(
+                    "self-send forbidden in MPST global type: `{from}` -> `{to}`"
+                ));
             }
             let tail = Box::new(project(cont, role)?);
             if role == from {
-                Ok(LocalType::Send { to: to.clone(), label: label.clone(), payload: payload.clone(), cont: tail })
+                Ok(LocalType::Send {
+                    to: to.clone(),
+                    label: label.clone(),
+                    payload: payload.clone(),
+                    cont: tail,
+                })
             } else if role == to {
-                Ok(LocalType::Recv { from: from.clone(), label: label.clone(), payload: payload.clone(), cont: tail })
+                Ok(LocalType::Recv {
+                    from: from.clone(),
+                    label: label.clone(),
+                    payload: payload.clone(),
+                    cont: tail,
+                })
             } else {
                 Ok(*tail)
             }
@@ -102,12 +120,32 @@ pub fn are_dual(a: &LocalType, b: &LocalType) -> bool {
             v1 == v2 && are_dual(b1, b2)
         }
         (
-            LocalType::Send { label: l1, payload: p1, cont: c1, .. },
-            LocalType::Recv { label: l2, payload: p2, cont: c2, .. },
+            LocalType::Send {
+                label: l1,
+                payload: p1,
+                cont: c1,
+                ..
+            },
+            LocalType::Recv {
+                label: l2,
+                payload: p2,
+                cont: c2,
+                ..
+            },
         )
         | (
-            LocalType::Recv { label: l1, payload: p1, cont: c1, .. },
-            LocalType::Send { label: l2, payload: p2, cont: c2, .. },
+            LocalType::Recv {
+                label: l1,
+                payload: p1,
+                cont: c1,
+                ..
+            },
+            LocalType::Send {
+                label: l2,
+                payload: p2,
+                cont: c2,
+                ..
+            },
         ) => l1 == l2 && p1 == p2 && are_dual(c1, c2),
         (LocalType::Select(bs1), LocalType::Offer(bs2))
         | (LocalType::Offer(bs1), LocalType::Select(bs2)) => {

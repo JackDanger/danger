@@ -57,23 +57,43 @@ impl Clause {
         }
         let mut parts = cut(rest, " || ");
         let role = |name: &str| forall.iter().any(|(n, _)| n == name);
-        let equal = |part: &&str| part.split_once(" == ").is_some_and(|(a, b)| role(a) && role(b));
-        let apart: Vec<String> = parts.iter().take_while(|p| equal(p)).map(|p| (*p).to_owned()).collect();
+        let equal = |part: &&str| {
+            part.split_once(" == ")
+                .is_some_and(|(a, b)| role(a) && role(b))
+        };
+        let apart: Vec<String> = parts
+            .iter()
+            .take_while(|p| equal(p))
+            .map(|p| (*p).to_owned())
+            .collect();
         parts.drain(..apart.len());
         let mut when = Vec::new();
         if let Some(negated) = parts.first().and_then(|p| p.strip_prefix('!')) {
-            let any = |text: &str| cut(text, " || ").into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let any = |text: &str| {
+                cut(text, " || ")
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
             when = match inside(negated) {
                 None => vec![vec![negated.to_owned()]],
                 Some(all) => match cut(all, " && ").as_slice() {
                     [one] => vec![any(one)],
-                    all => all.iter().map(|one| any(inside(one).unwrap_or(one))).collect(),
+                    all => all
+                        .iter()
+                        .map(|one| any(inside(one).unwrap_or(one)))
+                        .collect(),
                 },
             };
             parts.remove(0);
         }
         let body = (!parts.is_empty()).then(|| parts.join(" || "));
-        let clause = Clause { forall, apart, when, body };
+        let clause = Clause {
+            forall,
+            apart,
+            when,
+            body,
+        };
         (clause.text() == text).then_some(clause)
     }
 
@@ -85,21 +105,49 @@ impl Clause {
                 any => Some(format!("!({})", any.join(" || "))),
             },
             all => {
-                let all: Vec<String> = all.iter().map(|any| if let [one] = any.as_slice() { one.clone() } else { format!("({})", any.join(" || ")) }).collect();
+                let all: Vec<String> = all
+                    .iter()
+                    .map(|any| {
+                        if let [one] = any.as_slice() {
+                            one.clone()
+                        } else {
+                            format!("({})", any.join(" || "))
+                        }
+                    })
+                    .collect();
                 Some(format!("!({})", all.join(" && ")))
             }
         };
-        let parts: Vec<String> = self.apart.iter().cloned().chain(not).chain(self.body.clone()).collect();
-        self.forall.iter().rev().fold(parts.join(" || "), |body, (name, domain)| format!("forall {name} in {domain} {{ {body} }}"))
+        let parts: Vec<String> = self
+            .apart
+            .iter()
+            .cloned()
+            .chain(not)
+            .chain(self.body.clone())
+            .collect();
+        self.forall
+            .iter()
+            .rev()
+            .fold(parts.join(" || "), |body, (name, domain)| {
+                format!("forall {name} in {domain} {{ {body} }}")
+            })
     }
 
     /// Takes in `other` if the two differ in one condition only.
     fn join(&mut self, other: &Clause) -> bool {
-        if self.forall != other.forall || self.apart != other.apart || self.body != other.body || self.when.len() != other.when.len() {
+        if self.forall != other.forall
+            || self.apart != other.apart
+            || self.body != other.body
+            || self.when.len() != other.when.len()
+        {
             return false;
         }
-        let differ: Vec<usize> = (0..self.when.len()).filter(|k| self.when[*k] != other.when[*k]).collect();
-        let [k] = differ[..] else { return differ.is_empty() };
+        let differ: Vec<usize> = (0..self.when.len())
+            .filter(|k| self.when[*k] != other.when[*k])
+            .collect();
+        let [k] = differ[..] else {
+            return differ.is_empty();
+        };
         for one in &other.when[k] {
             if !self.when[k].contains(one) {
                 self.when[k].push(one.clone());
@@ -111,7 +159,10 @@ impl Clause {
 
 /// The same facts in fewer lines.
 pub fn merged(facts: Vec<String>) -> Vec<String> {
-    let mut all: Vec<Result<Clause, String>> = facts.into_iter().map(|f| Clause::read(&f).ok_or(f)).collect();
+    let mut all: Vec<Result<Clause, String>> = facts
+        .into_iter()
+        .map(|f| Clause::read(&f).ok_or(f))
+        .collect();
     loop {
         let before = all.len();
         let mut at = 0;
@@ -119,7 +170,11 @@ pub fn merged(facts: Vec<String>) -> Vec<String> {
             let mut next = at + 1;
             while next < all.len() {
                 let (head, tail) = all.split_at_mut(next);
-                let joined = if let (Ok(a), Ok(b)) = (&mut head[at], &tail[0]) { a.join(b) } else { false };
+                let joined = if let (Ok(a), Ok(b)) = (&mut head[at], &tail[0]) {
+                    a.join(b)
+                } else {
+                    false
+                };
                 if joined {
                     drop(all.remove(next));
                 } else {
@@ -129,19 +184,38 @@ pub fn merged(facts: Vec<String>) -> Vec<String> {
             at += 1;
         }
         if all.len() == before {
-            return all.into_iter().map(|c| c.map_or_else(|f| f, |c| c.text())).collect();
+            return all
+                .into_iter()
+                .map(|c| c.map_or_else(|f| f, |c| c.text()))
+                .collect();
         }
     }
 }
 
 /// The parts of a merged fact, or nothing if it is a single one.
 pub fn parts(fact: &str) -> Vec<String> {
-    let Some(clause) = Clause::read(fact).filter(|c| c.when.iter().any(|any| any.len() > 1)) else { return Vec::new() };
+    let Some(clause) = Clause::read(fact).filter(|c| c.when.iter().any(|any| any.len() > 1)) else {
+        return Vec::new();
+    };
     let mut all = vec![Vec::new()];
     for any in &clause.when {
-        all = all.iter().flat_map(|done: &Vec<Vec<String>>| any.iter().map(|one| [done.as_slice(), &[vec![one.clone()]]].concat())).collect();
+        all = all
+            .iter()
+            .flat_map(|done: &Vec<Vec<String>>| {
+                any.iter()
+                    .map(|one| [done.as_slice(), &[vec![one.clone()]]].concat())
+            })
+            .collect();
     }
-    all.into_iter().map(|when| Clause { when, ..clause.clone() }.text()).collect()
+    all.into_iter()
+        .map(|when| {
+            Clause {
+                when,
+                ..clause.clone()
+            }
+            .text()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -150,8 +224,13 @@ mod tests {
 
     #[test]
     fn facts_that_differ_in_one_condition_are_written_as_one_and_split_again() {
-        let fact = |a: &str, b: &str| format!("forall a in 0..N {{ forall b in 0..N {{ a == b || !(p[a].at({a}) && p[b].at({b})) || p[a].x < p[b].x }} }}");
-        let four: Vec<String> = [("x", "\"f(1) || g = \\\"&& \"")].iter().flat_map(|(x, q)| [fact(x, x), fact(x, q), fact(q, x), fact(q, q)]).collect();
+        let fact = |a: &str, b: &str| {
+            format!("forall a in 0..N {{ forall b in 0..N {{ a == b || !(p[a].at({a}) && p[b].at({b})) || p[a].x < p[b].x }} }}")
+        };
+        let four: Vec<String> = [("x", "\"f(1) || g = \\\"&& \"")]
+            .iter()
+            .flat_map(|(x, q)| [fact(x, x), fact(x, q), fact(q, x), fact(q, q)])
+            .collect();
         let one = merged(four.clone());
         assert_eq!(one.len(), 1, "{one:?}");
         let mut back = parts(&one[0]);
@@ -164,11 +243,25 @@ mod tests {
 
     #[test]
     fn other_facts_keep_their_text() {
-        let apart = ["x < y", "!p.at(a) || x == 1", "!p.at(a) || x == 2", "!(i < w.len()) || w[i]", "!p.done()", "{ odd } || !x", "(a) || (b)"];
+        let apart = [
+            "x < y",
+            "!p.at(a) || x == 1",
+            "!p.at(a) || x == 2",
+            "!(i < w.len()) || w[i]",
+            "!p.done()",
+            "{ odd } || !x",
+            "(a) || (b)",
+        ];
         let apart: Vec<String> = apart.iter().map(|f| (*f).to_owned()).collect();
         assert_eq!(merged(apart.clone()), apart);
         assert!(apart.iter().all(|f| parts(f).is_empty()));
-        assert_eq!(merged(vec!["!p.at(a)".into(), "!p.at(b)".into()]), ["!(p.at(a) || p.at(b))"]);
-        assert_eq!(parts("!((p.at(a) || p.at(b)) && q.done()) || x"), ["!(p.at(a) && q.done()) || x", "!(p.at(b) && q.done()) || x"]);
+        assert_eq!(
+            merged(vec!["!p.at(a)".into(), "!p.at(b)".into()]),
+            ["!(p.at(a) || p.at(b))"]
+        );
+        assert_eq!(
+            parts("!((p.at(a) || p.at(b)) && q.done()) || x"),
+            ["!(p.at(a) && q.done()) || x", "!(p.at(b) && q.done()) || x"]
+        );
     }
 }

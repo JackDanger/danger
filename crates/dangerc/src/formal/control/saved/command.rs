@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use danger_rt::claims::{Claims, Outcome, Status};
 
-use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
+use super::super::{
+    alongside, entire, relates_weak, stated, Effort, Fate, Job, Offer, Report, BUDGET, OFFERING,
+    REDUCING,
+};
 use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use crate::ast::{Only, Program};
 use crate::cli::quoted;
@@ -35,23 +38,44 @@ struct Request {
 
 /// The command that tries `facts` together on the program at `path`.
 pub fn try_line(path: &Path, variants: &[String], model: Option<&str>, facts: &[&str]) -> String {
-    let variants: String = variants.iter().map(|v| format!(" --variant {v}")).chain(model.map(|m| format!(" --model {m}"))).collect();
-    let path = if path.as_os_str().is_empty() { Path::new("FILE.dg") } else { path };
-    let tries: String = facts.iter().map(|f| format!(" --try '{}'", f.replace('\'', "'\\''"))).collect();
+    let variants: String = variants
+        .iter()
+        .map(|v| format!(" --variant {v}"))
+        .chain(model.map(|m| format!(" --model {m}")))
+        .collect();
+    let path = if path.as_os_str().is_empty() {
+        Path::new("FILE.dg")
+    } else {
+        path
+    };
+    let tries: String = facts
+        .iter()
+        .map(|f| format!(" --try '{}'", f.replace('\'', "'\\''")))
+        .collect();
     format!("danger prove {}{variants}{tries}", path.display())
 }
 
 fn parse(args: &[OsString]) -> Result<Request, String> {
     let mut out = Request::default();
-    let mut args = args.iter().map(|a| a.to_str().ok_or("arguments must be UTF-8"));
+    let mut args = args
+        .iter()
+        .map(|a| a.to_str().ok_or("arguments must be UTF-8"));
     while let Some(arg) = args.next() {
         let arg = arg?;
-        let mut value = |what: &str| args.next().transpose()?.map(str::to_owned).ok_or(format!("{arg} takes {what}"));
+        let mut value = |what: &str| {
+            args.next()
+                .transpose()?
+                .map(str::to_owned)
+                .ok_or(format!("{arg} takes {what}"))
+        };
         match arg {
             "--try" => {
                 let text = value("a fact")?;
                 let fact = Fact::parse(&text).map_err(|why| format!("--try '{text}': {why}"))?;
-                out.tries.push(Fact { tried: true, ..fact });
+                out.tries.push(Fact {
+                    tried: true,
+                    ..fact
+                });
             }
             "--variant" => out.variants.push(value("a name")?),
             "--model" => out.model = Some(value("a name")?),
@@ -67,7 +91,9 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
         return Err(USAGE.into());
     }
     if out.check && (out.fresh || !out.tries.is_empty()) {
-        return Err("--check only reads the saved proof, so it takes neither --try nor --fresh".into());
+        return Err(
+            "--check only reads the saved proof, so it takes neither --try nor --fresh".into(),
+        );
     }
     out.variants = sorted(&out.variants);
     Ok(out)
@@ -106,31 +132,60 @@ struct Open {
 }
 
 /// What the proof of each claim rests on, and the claims that this leaves open.
-fn rests(program: &Program, variants: &[String], findings: &[Finding]) -> (BTreeMap<String, BTreeSet<String>>, Vec<Open>) {
+fn rests(
+    program: &Program,
+    variants: &[String],
+    findings: &[Finding],
+) -> (BTreeMap<String, BTreeSet<String>>, Vec<Open>) {
     let mut all = Claims::default();
     let mut on: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for mut claim in claims::answers(findings, program, variants) {
-        claim.accepted = program.acceptances.iter().find(|a| a.claim == claim.id).map(|a| a.reason.clone());
+        claim.accepted = program
+            .acceptances
+            .iter()
+            .find(|a| a.claim == claim.id)
+            .map(|a| a.reason.clone());
         if let Status::Proved { given, .. } = &claim.status {
-            if on.get(&claim.id).is_none_or(|known| given.len() < known.len()) {
+            if on
+                .get(&claim.id)
+                .is_none_or(|known| given.len() < known.len())
+            {
                 on.insert(claim.id.clone(), given.clone());
             }
         }
         all.add(claim);
     }
-    let declared = program.invariants.iter().chain(&program.transitions).map(|c| &c.name);
-    let open = declared.filter(|c| all.outcome(c) >= Outcome::Undecided).map(|claim| Open {
-        claim: claim.clone(),
-        given: on.get(claim).into_iter().flatten().filter(|g| all.settled(g).is_none()).cloned().collect(),
-        why: all.telling(claim).map_or_else(|| "nothing proves it".to_owned(), |c| c.reason.clone()),
-    });
+    let declared = program
+        .invariants
+        .iter()
+        .chain(&program.transitions)
+        .map(|c| &c.name);
+    let open = declared
+        .filter(|c| all.outcome(c) >= Outcome::Undecided)
+        .map(|claim| Open {
+            claim: claim.clone(),
+            given: on
+                .get(claim)
+                .into_iter()
+                .flatten()
+                .filter(|g| all.settled(g).is_none())
+                .cloned()
+                .collect(),
+            why: all
+                .telling(claim)
+                .map_or_else(|| "nothing proves it".to_owned(), |c| c.reason.clone()),
+        });
     let open = open.collect();
     (on, open)
 }
 
 fn listed(claims: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
     let all: Vec<String> = claims.into_iter().map(|c| format!("`{c}`")).collect();
-    if all.is_empty() { "nothing".into() } else { all.join(" and ") }
+    if all.is_empty() {
+        "nothing".into()
+    } else {
+        all.join(" and ")
+    }
 }
 
 pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
@@ -138,7 +193,11 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
         Err(why) => (args.iter().any(|a| a == "--json"), Err(why)),
         Ok(request) => (request.json, answer(&request)),
     };
-    let answer = answer.unwrap_or_else(|why| Answer { code: INVALID, headline: why, ..Answer::default() });
+    let answer = answer.unwrap_or_else(|why| Answer {
+        code: INVALID,
+        headline: why,
+        ..Answer::default()
+    });
     if json {
         println!("{}", answer.json());
     } else if answer.code == INVALID {
@@ -154,26 +213,47 @@ fn answer(request: &Request) -> Result<Answer, String> {
     source.validate_case(&request.variants, request.model.as_deref(), None)?;
     let locate = |e| crate::located(&source.display, &source.text, e);
     let mut program = source.program.for_build(Only::Model);
-    program.apply_model(request.model.as_deref()).map_err(locate)?;
+    program
+        .apply_model(request.model.as_deref())
+        .map_err(locate)?;
     crate::sema::analyze(&program).map_err(locate)?;
     source.shows_its_state()?;
     let mut findings = Vec::new();
     let program = translation_val::discharge(&source.stem, &program, &mut findings);
     if let Some(f) = findings.iter().find(|f| f.severity == Severity::Error) {
-        return Ok(Answer { code: UNDECIDED, headline: f.message.clone(), ..Answer::default() });
+        return Ok(Answer {
+            code: UNDECIDED,
+            headline: f.message.clone(),
+            ..Answer::default()
+        });
     }
     let mut out = decide(request, &source.stem, &program)?;
-    let run = crate::Invocation { command: "prove".into(), file: request.file.clone(), variants: request.variants.clone(), model: request.model.clone(), ..crate::Invocation::default() };
+    let run = crate::Invocation {
+        command: "prove".into(),
+        file: request.file.clone(),
+        variants: request.variants.clone(),
+        model: request.model.clone(),
+        ..crate::Invocation::default()
+    };
     claims::confirm(&mut out.findings, &source, &run);
     for (fact, result, why) in out.tries.iter_mut().filter(|t| t.1 == "false") {
         let values = out.runs.get(fact).cloned().unwrap_or_default();
-        let known = request.tries.iter().find(|t| t.text == *fact).map(|t| &t.expr);
+        let known = request
+            .tries
+            .iter()
+            .find(|t| t.text == *fact)
+            .map(|t| &t.expr);
         if let Err(doubt) = claims::contradicts(&source, &run, &values, known) {
             *result = "not_confirmed";
             *why = format!("it may be true: the prover names a run that contradicts it, but {doubt}, so it is not known to be one\n{}", why.split_once('\n').map_or("", |w| w.1));
         }
     }
-    if out.code == BROKEN && !out.findings.iter().any(|f| f.subject.as_ref().is_some_and(|about| about.run.is_some())) {
+    if out.code == BROKEN
+        && !out
+            .findings
+            .iter()
+            .any(|f| f.subject.as_ref().is_some_and(|about| about.run.is_some()))
+    {
         out.code = UNDECIDED;
     }
     Ok(out)
@@ -184,10 +264,18 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     let book = Book::load(&request.file);
     let goals = stated(program);
     if goals.is_empty() {
-        return Err(format!("{} declares no invariant, lemma or transition to prove", request.file.display()));
+        return Err(format!(
+            "{} declares no invariant, lemma or transition to prove",
+            request.file.display()
+        ));
     }
     let asks = |tokens: &crate::ast::Tokens| !crate::messages::asked(tokens).is_empty();
-    if let Some(fact) = request.tries.iter().find(|f| asks(&f.expr)).filter(|_| !crate::messages::claims(program).into_iter().any(asks)) {
+    if let Some(fact) = request
+        .tries
+        .iter()
+        .find(|f| asks(&f.expr))
+        .filter(|_| !crate::messages::claims(program).into_iter().any(asks))
+    {
         return Ok(Answer {
             code: REFUSED,
             headline: format!("`{}` speaks of messages and no claim of {} does, so its steps hide the moments between sends", fact.text, request.file.display()),
@@ -198,11 +286,22 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     let known = book.as_ref().and_then(|b| b.select(&request.variants));
     if request.tries.is_empty() && program.transitions.is_empty() {
         let lowered = unbounded::lower_program_with_variants(program, &request.variants);
-        let scalar = unbounded::analyze_with_smt(module, program, Some(&lowered), &request.variants);
-        if scalar.iter().all(|f| f.severity != Severity::Error) && !relates_weak(program, lowered.is_ok()) {
-            let mut out = Answer { saved: Some("not_needed"), ..Answer::default() };
+        let scalar =
+            unbounded::analyze_with_smt(module, program, Some(&lowered), &request.variants);
+        if scalar.iter().all(|f| f.severity != Severity::Error)
+            && !relates_weak(program, lowered.is_ok())
+        {
+            let mut out = Answer {
+                saved: Some("not_needed"),
+                ..Answer::default()
+            };
             let mut scalar = scalar;
-            scalar.extend(alongside(&Job::new(module, program, &request.variants, BUDGET)));
+            scalar.extend(alongside(&Job::new(
+                module,
+                program,
+                &request.variants,
+                BUDGET,
+            )));
             concluded(request, &mut out, program, scalar);
             if request.check {
                 out.code = SETTLED;
@@ -213,7 +312,8 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
                 if request.check {
                     out.code = UNDECIDED;
                     out.saved = Some("stale");
-                    out.notes.push(format!("{} still lists facts for them", file.display()));
+                    out.notes
+                        .push(format!("{} still lists facts for them", file.display()));
                     out.next = Some(again(&request.file, &request.variants));
                 } else {
                     keep(request, &mut out, book.unwrap_or_default(), Vec::new())?;
@@ -226,7 +326,14 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     if !request.tries.is_empty() {
         seeds.get_or_insert_with(Seeds::default).add(&request.tries);
     }
-    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, model: request.model.as_deref(), ..Job::new(module, program, &request.variants, BUDGET) };
+    let mut job = Job {
+        path: &request.file,
+        seeds: seeds.as_ref(),
+        reduce: (!request.check).then_some(REDUCING),
+        search: Effort::None,
+        model: request.model.as_deref(),
+        ..Job::new(module, program, &request.variants, BUDGET)
+    };
     if request.check {
         return Ok(checked(request, &job, book.as_ref()));
     }
@@ -236,10 +343,25 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
             (job.search, job.most) = (effort, OFFERING);
             let report = match entire(&job) {
                 Ok(report) => report,
-                Err(halt) => return Ok(Answer { code: REFUSED, headline: halt.to_string(), ..Answer::default() }),
+                Err(halt) => {
+                    return Ok(Answer {
+                        code: REFUSED,
+                        headline: halt.to_string(),
+                        ..Answer::default()
+                    })
+                }
             };
-            out.tries = report.fates.iter().filter(|(f, _)| f.tried).map(|(fact, fate)| judged(fact, fate, &report)).collect();
-            out.runs = report.fates.iter().filter_map(|(fact, fate)| Some((fact.text.clone(), contradicting(fate)?))).collect();
+            out.tries = report
+                .fates
+                .iter()
+                .filter(|(f, _)| f.tried)
+                .map(|(fact, fate)| judged(fact, fate, &report))
+                .collect();
+            out.runs = report
+                .fates
+                .iter()
+                .filter_map(|(fact, fate)| Some((fact.text.clone(), contradicting(fate)?)))
+                .collect();
             if report.proved {
                 return settle(request, out, report, book, program);
             }
@@ -248,14 +370,30 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
             }
             let hopeless = out.tries.iter().any(|t| matches!(t.1, "false" | "refused"));
             if effort == Effort::Full || hopeless {
-                (out.offer, out.next) = if hopeless { (None, None) } else { (report.offer, report.next) };
-                return Ok(Answer { code: UNDECIDED, headline: "not proved: a suggested fact is not".into(), ..out });
+                (out.offer, out.next) = if hopeless {
+                    (None, None)
+                } else {
+                    (report.offer, report.next)
+                };
+                return Ok(Answer {
+                    code: UNDECIDED,
+                    headline: "not proved: a suggested fact is not".into(),
+                    ..out
+                });
             }
         }
     }
     (job.search, job.most) = (Effort::Full, BUDGET);
     match entire(&job) {
-        Err(halt) => Ok(Answer { code: if matches!(halt, super::super::Halt::Failed(_)) { REFUSED } else { UNDECIDED }, headline: halt.to_string(), ..out }),
+        Err(halt) => Ok(Answer {
+            code: if matches!(halt, super::super::Halt::Failed(_)) {
+                REFUSED
+            } else {
+                UNDECIDED
+            },
+            headline: halt.to_string(),
+            ..out
+        }),
         Ok(report) if report.proved => settle(request, out, report, book, program),
         Ok(report) => {
             for (_, result, _) in out.tries.iter_mut().filter(|t| t.1 == "holds") {
@@ -274,50 +412,126 @@ pub fn again(path: &Path, variants: &[String]) -> String {
 
 fn unsettled(out: Answer, report: Report, headline: &str) -> Answer {
     let next = report.next.filter(|_| !report.broken);
-    Answer { code: if report.broken { BROKEN } else { UNDECIDED }, headline: headline.into(), findings: report.findings, offer: report.offer, next, ..out }
+    Answer {
+        code: if report.broken { BROKEN } else { UNDECIDED },
+        headline: headline.into(),
+        findings: report.findings,
+        offer: report.offer,
+        next,
+        ..out
+    }
 }
 
 /// Whether the saved proof alone still proves every claim.
 fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     let file = beside(&request.file);
     let next = Some(again(&request.file, &request.variants));
-    let stale = |headline: String, findings| Answer { code: UNDECIDED, headline, findings, saved: Some("stale"), next: next.clone(), ..Answer::default() };
+    let stale = |headline: String, findings| Answer {
+        code: UNDECIDED,
+        headline,
+        findings,
+        saved: Some("stale"),
+        next: next.clone(),
+        ..Answer::default()
+    };
     let Some(seeds) = job.seeds else {
-        return Answer { saved: Some("missing"), ..stale(format!("{} has no saved proof for this selection", file.display()), Vec::new()) };
+        return Answer {
+            saved: Some("missing"),
+            ..stale(
+                format!("{} has no saved proof for this selection", file.display()),
+                Vec::new(),
+            )
+        };
     };
     if let Some((line, why)) = book.and_then(|b| b.problems.first()) {
         return stale(format!("{}:{line}: {why}", file.display()), Vec::new());
     }
     let report = match entire(job) {
         Ok(report) => report,
-        Err(halt) => return Answer { code: REFUSED, headline: halt.to_string(), next, ..Answer::default() },
+        Err(halt) => {
+            return Answer {
+                code: REFUSED,
+                headline: halt.to_string(),
+                next,
+                ..Answer::default()
+            }
+        }
     };
     if !report.proved {
-        return stale(format!("{} no longer proves every claim", file.display()), report.findings);
+        return stale(
+            format!("{} no longer proves every claim", file.display()),
+            report.findings,
+        );
     }
-    if let Some((fact, fate)) = report.fates.iter().find(|(_, fate)| !matches!(fate, Fate::Proved)) {
-        let why = if let Fate::Refused(why) = fate { format!(", since {why}") } else { String::new() };
-        return stale(format!("{}:{}: this fact no longer holds: {}{why}", file.display(), fact.line, fact.text), Vec::new());
+    if let Some((fact, fate)) = report
+        .fates
+        .iter()
+        .find(|(_, fate)| !matches!(fate, Fate::Proved))
+    {
+        let why = if let Fate::Refused(why) = fate {
+            format!(", since {why}")
+        } else {
+            String::new()
+        };
+        return stale(
+            format!(
+                "{}:{}: this fact no longer holds: {}{why}",
+                file.display(),
+                fact.line,
+                fact.text
+            ),
+            Vec::new(),
+        );
     }
     let names: Vec<&str> = stated(job.program).iter().map(|g| g.name).collect();
     if let Some(gone) = seeds.claims.keys().find(|c| !names.contains(&c.as_str())) {
-        return stale(format!("{} has a proof of `{gone}`, which the program does not state", file.display()), Vec::new());
+        return stale(
+            format!(
+                "{} has a proof of `{gone}`, which the program does not state",
+                file.display()
+            ),
+            Vec::new(),
+        );
     }
     if report.held.iter().collect::<BTreeSet<_>>() != seeds.held.iter().collect() {
         let (now, was) = (listed(&report.held), listed(&seeds.held));
         return stale(format!("{} holds {was} at the model's value, and its facts now prove the claims with {now} held", file.display()), report.findings);
     }
     let (on, open) = rests(job.program, job.selected, &report.findings);
-    for claim in job.program.invariants.iter().chain(&job.program.transitions).map(|c| &c.name) {
+    for claim in job
+        .program
+        .invariants
+        .iter()
+        .chain(&job.program.transitions)
+        .map(|c| &c.name)
+    {
         let Some(was) = seeds.claims.get(claim) else {
-            return stale(format!("{} has no proof of `{claim}`", file.display()), report.findings);
+            return stale(
+                format!("{} has no proof of `{claim}`", file.display()),
+                report.findings,
+            );
         };
         let now = on.get(claim).cloned().unwrap_or_default();
         if now != *was {
-            return stale(format!("{} says that the proof of `{claim}` rests on {}, and now it rests on {}", file.display(), listed(was), listed(now)), report.findings);
+            return stale(
+                format!(
+                    "{} says that the proof of `{claim}` rests on {}, and now it rests on {}",
+                    file.display(),
+                    listed(was),
+                    listed(now)
+                ),
+                report.findings,
+            );
         }
     }
-    Answer { code: SETTLED, headline: format!("{} is current", file.display()), findings: report.findings, saved: Some("current"), open, ..Answer::default() }
+    Answer {
+        code: SETTLED,
+        headline: format!("{} is current", file.display()),
+        findings: report.findings,
+        saved: Some("current"),
+        open,
+        ..Answer::default()
+    }
 }
 
 /// Says whether `findings`, which prove every claim, also settle it.
@@ -331,14 +545,27 @@ fn concluded(request: &Request, out: &mut Answer, program: &Program, findings: V
     }
     out.code = UNDECIDED;
     out.headline = "every claim has a proof, but not every claim is settled".into();
-    let variants: String = request.variants.iter().map(|v| format!(" --variant {v}")).collect();
-    let model = request.model.as_ref().map_or_else(String::new, |m| format!(" --model {m}"));
-    out.next = Some(format!("danger check {}{variants}{model} --prove", request.file.display()));
+    let variants: String = request
+        .variants
+        .iter()
+        .map(|v| format!(" --variant {v}"))
+        .collect();
+    let model = request
+        .model
+        .as_ref()
+        .map_or_else(String::new, |m| format!(" --model {m}"));
+    out.next = Some(format!(
+        "danger check {}{variants}{model} --prove",
+        request.file.display()
+    ));
 }
 
 /// Whether a proof rests on `fact`, on its own or merged with others.
 fn used(facts: &ByClaim, fact: &str) -> bool {
-    facts.values().flatten().any(|f| f.text == fact || clause::parts(&f.text).iter().any(|p| p == fact))
+    facts
+        .values()
+        .flatten()
+        .any(|f| f.text == fact || clause::parts(&f.text).iter().any(|p| p == fact))
 }
 
 /// The values of the params in the run that contradicts a fact.
@@ -354,24 +581,48 @@ fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, S
     let (result, why) = match fate {
         Fate::Proved if !report.proved => ("holds", "it holds in every run".to_owned()),
         Fate::Proved => {
-            if report.facts.as_ref().is_some_and(|all| used(all, &fact.text)) {
-                ("completes", "it holds in every run and completes the proof".to_owned())
+            if report
+                .facts
+                .as_ref()
+                .is_some_and(|all| used(all, &fact.text))
+            {
+                (
+                    "completes",
+                    "it holds in every run and completes the proof".to_owned(),
+                )
             } else {
-                ("holds", "it holds in every run, and the proof does not need it".to_owned())
+                (
+                    "holds",
+                    "it holds in every run, and the proof does not need it".to_owned(),
+                )
             }
         }
-        Fate::Refused(why) => ("refused", format!("it says nothing about this program: {why}")),
-        Fate::Failed { run: Some(run), .. } => ("false", format!("this run contradicts it:\n{}", run.text())),
+        Fate::Refused(why) => (
+            "refused",
+            format!("it says nothing about this program: {why}"),
+        ),
+        Fate::Failed { run: Some(run), .. } => {
+            ("false", format!("this run contradicts it:\n{}", run.text()))
+        }
         Fate::Failed { failure, .. } if failure.real => {
             let state = failure.example.as_deref().unwrap_or_default();
-            ("false", format!("a run reaches a state that contradicts it:\n{state}"))
+            (
+                "false",
+                format!("a run reaches a state that contradicts it:\n{state}"),
+            )
         }
         Fate::Failed { failure, .. } => {
-            let step = failure.example.as_ref().map_or_else(String::new, |e| format!("\n{e}"));
+            let step = failure
+                .example
+                .as_ref()
+                .map_or_else(String::new, |e| format!("\n{e}"));
             if failure.round > 0 {
                 ("depends", format!("it holds as long as every claim does, so it is no use until the claims are proved. Without them, {}{step}", failure.reason))
             } else {
-                ("not_inductive", format!("it may be true, but {}{step}", failure.reason))
+                (
+                    "not_inductive",
+                    format!("it may be true, but {}{step}", failure.reason),
+                )
             }
         }
     };
@@ -379,21 +630,40 @@ fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, S
 }
 
 /// Saves the facts of a proof that succeeded.
-fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>, program: &Program) -> Result<Answer, String> {
+fn settle(
+    request: &Request,
+    mut out: Answer,
+    report: Report,
+    book: Option<Book>,
+    program: &Program,
+) -> Result<Answer, String> {
     let (on, _) = rests(program, &request.variants, &report.findings);
     concluded(request, &mut out, program, report.findings);
     let Some(facts) = report.facts else {
         out.saved = Some("missing");
-        let why = report.unsaved.unwrap_or_else(|| "the search kept no facts".into());
-        out.notes.push(format!("nothing saved, so each check must search again: {why}"));
-        out.next.get_or_insert_with(|| format!("state what the proof needs as a lemma about messages and locals, then run {}", again(&request.file, &request.variants)));
+        let why = report
+            .unsaved
+            .unwrap_or_else(|| "the search kept no facts".into());
+        out.notes.push(format!(
+            "nothing saved, so each check must search again: {why}"
+        ));
+        out.next.get_or_insert_with(|| {
+            format!(
+                "state what the proof needs as a lemma about messages and locals, then run {}",
+                again(&request.file, &request.variants)
+            )
+        });
         return Ok(out);
     };
     out.saved = Some("current");
     for (fact, result, why) in out.tries.iter_mut().filter(|t| t.1 == "holds") {
         *why = "it holds in every run, and the proof does not need it".to_owned();
         if used(&facts, fact) {
-            (*result, *why) = ("completes", "it holds in every run and, with what the search found, completes the proof".to_owned());
+            (*result, *why) = (
+                "completes",
+                "it holds in every run and, with what the search found, completes the proof"
+                    .to_owned(),
+            );
         }
     }
     let mut blocks = Vec::new();
@@ -402,34 +672,69 @@ fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>
         let lemma = program.lemmas.iter().any(|l| l.name == goal.name);
         if !lemma || !mine.is_empty() {
             let given = on.get(goal.name).into_iter().flatten().cloned().collect();
-            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine });
+            blocks.push(Block {
+                variants: request.variants.clone(),
+                claim: goal.name.to_owned(),
+                held: report.held.clone(),
+                given,
+                facts: mine,
+            });
         }
     }
-    out.facts = blocks.iter().map(|b| (b.claim.clone(), b.facts.iter().map(|f| f.text.clone()).collect())).collect();
+    out.facts = blocks
+        .iter()
+        .map(|b| {
+            (
+                b.claim.clone(),
+                b.facts.iter().map(|f| f.text.clone()).collect(),
+            )
+        })
+        .collect();
     keep(request, &mut out, book.unwrap_or_default(), blocks)?;
     Ok(out)
 }
 
-fn keep(request: &Request, out: &mut Answer, mut book: Book, blocks: Vec<Block>) -> Result<(), String> {
+fn keep(
+    request: &Request,
+    out: &mut Answer,
+    mut book: Book,
+    blocks: Vec<Block>,
+) -> Result<(), String> {
     let file = beside(&request.file);
     let lines = |b: &Book| -> Vec<String> {
         let of = |b: &Block| -> Vec<String> {
             let held = b.held.iter().map(|p| format!("{}: hold {p}", b.claim));
             let given = b.given.iter().map(|c| format!("{}: given {c}", b.claim));
-            held.chain(given).chain(b.facts.iter().map(|f| format!("{}: {}", b.claim, f.text))).collect()
+            held.chain(given)
+                .chain(b.facts.iter().map(|f| format!("{}: {}", b.claim, f.text)))
+                .collect()
         };
         b.blocks.iter().flat_map(of).collect()
     };
     let before = lines(&book);
-    out.notes.extend(book.problems.iter().map(|(line, why)| format!("{}:{line}: dropped, {why}", file.display())));
+    out.notes.extend(
+        book.problems
+            .iter()
+            .map(|(line, why)| format!("{}:{line}: dropped, {why}", file.display())),
+    );
     book.replace(&request.variants, blocks);
     let after = lines(&book);
-    out.added = after.iter().filter(|l| !before.contains(l)).cloned().collect();
-    out.removed = before.iter().filter(|l| !after.contains(l)).cloned().collect();
+    out.added = after
+        .iter()
+        .filter(|l| !before.contains(l))
+        .cloned()
+        .collect();
+    out.removed = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .cloned()
+        .collect();
     if book.blocks.is_empty() {
         if file.exists() {
-            std::fs::remove_file(&file).map_err(|e| format!("cannot remove {}: {e}", file.display()))?;
-            out.notes.push(format!("removed {}: no claim needs it", file.display()));
+            std::fs::remove_file(&file)
+                .map_err(|e| format!("cannot remove {}: {e}", file.display()))?;
+            out.notes
+                .push(format!("removed {}: no claim needs it", file.display()));
         }
         return Ok(());
     }
@@ -445,7 +750,9 @@ fn keep(request: &Request, out: &mut Answer, mut book: Book, blocks: Vec<Block>)
 
 /// Whether the explorer can evaluate the fact too, so that it can stand in the source.
 fn as_lemma(fact: &str) -> bool {
-    !["at(\"", "locked(", ".added(", "total("].iter().any(|only| fact.contains(only))
+    !["at(\"", "locked(", ".added(", "total("]
+        .iter()
+        .any(|only| fact.contains(only))
 }
 
 impl Answer {
@@ -454,7 +761,9 @@ impl Answer {
         for (fact, result, why) in &self.tries {
             out.push_str(&format!("--try '{fact}'\n  {result}: {why}\n"));
             if matches!(*result, "completes" | "insufficient") && as_lemma(fact) {
-                out.push_str(&format!("  to keep it in the source instead: lemma NAME: {fact};\n"));
+                out.push_str(&format!(
+                    "  to keep it in the source instead: lemma NAME: {fact};\n"
+                ));
             }
             if *result == "insufficient" {
                 out.push_str("  it is not saved, so `next` passes it again\n");
@@ -467,24 +776,44 @@ impl Answer {
             }
         }
         for (claim, facts) in &self.facts {
-            out.push_str(&format!("{claim} needs {} fact{}\n", facts.len(), if facts.len() == 1 { "" } else { "s" }));
-            facts.iter().for_each(|f| out.push_str(&format!("    {f}\n")));
+            out.push_str(&format!(
+                "{claim} needs {} fact{}\n",
+                facts.len(),
+                if facts.len() == 1 { "" } else { "s" }
+            ));
+            facts
+                .iter()
+                .for_each(|f| out.push_str(&format!("    {f}\n")));
         }
         if let Some(file) = &self.wrote {
             out.push_str(&format!("wrote {}\n", file.display()));
-            self.added.iter().for_each(|l| out.push_str(&format!("  + {l}\n")));
-            self.removed.iter().for_each(|l| out.push_str(&format!("  - {l}\n")));
+            self.added
+                .iter()
+                .for_each(|l| out.push_str(&format!("  + {l}\n")));
+            self.removed
+                .iter()
+                .for_each(|l| out.push_str(&format!("  - {l}\n")));
         }
-        self.notes.iter().for_each(|n| out.push_str(&format!("{n}\n")));
+        self.notes
+            .iter()
+            .for_each(|n| out.push_str(&format!("{n}\n")));
         out.push_str(&format!("{}\n", self.headline));
         for open in &self.open {
             out.push_str(&match open.given.as_slice() {
                 [] => format!("open: `{}`, {}\n", open.claim, open.why),
-                given => format!("open: `{}` is proved given {}, which this command does not settle\n", open.claim, listed(given)),
+                given => format!(
+                    "open: `{}` is proved given {}, which this command does not settle\n",
+                    open.claim,
+                    listed(given)
+                ),
             });
         }
         if let Some(Offer { fact, holds }) = &self.offer {
-            let worth = if *holds { "it holds, but does not complete the proof" } else { "no run tried contradicts it, but it is not proved" };
+            let worth = if *holds {
+                "it holds, but does not complete the proof"
+            } else {
+                "no run tried contradicts it, but it is not proved"
+            };
             out.push_str(&format!("suggested: {fact}\n  {worth}\n"));
         }
         if let Some(next) = &self.next {
@@ -494,7 +823,12 @@ impl Answer {
     }
 
     fn json(&self) -> String {
-        let list = |all: &[String]| format!("[{}]", all.iter().map(|s| quoted(s)).collect::<Vec<_>>().join(","));
+        let list = |all: &[String]| {
+            format!(
+                "[{}]",
+                all.iter().map(|s| quoted(s)).collect::<Vec<_>>().join(",")
+            )
+        };
         let status = match self.code {
             SETTLED if self.open.is_empty() => "settled",
             SETTLED => "undecided",
@@ -517,9 +851,25 @@ impl Answer {
                 field(subject.map(|s| &s.next)),
             )
         });
-        let tries = self.tries.iter().map(|(fact, result, why)| format!("{{\"fact\":{},\"result\":{},\"reason\":{}}}", quoted(fact), quoted(result), quoted(why)));
-        let facts = self.facts.iter().map(|(claim, facts)| format!("{{\"claim\":{},\"facts\":{}}}", quoted(claim), list(facts)));
-        let open = self.open.iter().map(|o| format!("{{\"claim\":{},\"given\":{},\"reason\":{}}}", quoted(&o.claim), list(&o.given), quoted(&o.why)));
+        let tries = self.tries.iter().map(|(fact, result, why)| {
+            format!(
+                "{{\"fact\":{},\"result\":{},\"reason\":{}}}",
+                quoted(fact),
+                quoted(result),
+                quoted(why)
+            )
+        });
+        let facts = self.facts.iter().map(|(claim, facts)| {
+            format!("{{\"claim\":{},\"facts\":{}}}", quoted(claim), list(facts))
+        });
+        let open = self.open.iter().map(|o| {
+            format!(
+                "{{\"claim\":{},\"given\":{},\"reason\":{}}}",
+                quoted(&o.claim),
+                list(&o.given),
+                quoted(&o.why)
+            )
+        });
         format!(
             "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{}}}",
             quoted(status),

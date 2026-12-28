@@ -13,7 +13,10 @@ const ELEMENTS: usize = 64;
 
 /// The named fields of a struct the file declares, each with whether it is an array.
 fn fields(program: &Program, ty: &str) -> Option<Vec<(String, bool)>> {
-    let item = program.rust_items.iter().find(|i| i.keyword == "struct" && i.name.as_deref() == Some(ty.trim()))?;
+    let item = program
+        .rust_items
+        .iter()
+        .find(|i| i.keyword == "struct" && i.name.as_deref() == Some(ty.trim()))?;
     let open = item.body.iter().position(|t| t.is("{"))?;
     let inner = &item.body[open + 1..item.body.len() - 1];
     let parts = crate::sugar::split_top(inner, ",");
@@ -22,7 +25,10 @@ fn fields(program: &Program, ty: &str) -> Option<Vec<(String, bool)>> {
             .iter()
             .filter_map(|part| {
                 let colon = part.iter().position(|t| t.is(":"))?;
-                Some((part[colon.checked_sub(1)?].text.clone(), part.get(colon + 1)?.is("[")))
+                Some((
+                    part[colon.checked_sub(1)?].text.clone(),
+                    part.get(colon + 1)?.is("["),
+                ))
             })
             .collect(),
     )
@@ -31,25 +37,37 @@ fn fields(program: &Program, ty: &str) -> Option<Vec<(String, bool)>> {
 /// How a claim writes element `k` of an array. A field of an array of structs is an array of its
 /// own here, under a name that joins the two and that the file never uses.
 fn element(name: &str, words: &HashSet<String>) -> String {
-    let joined = |(at, _): &(usize, &str)| words.contains(&name[..*at]) && words.contains(&name[at + 1..]);
+    let joined =
+        |(at, _): &(usize, &str)| words.contains(&name[..*at]) && words.contains(&name[at + 1..]);
     match name.match_indices('_').find(joined) {
-        Some((at, _)) if !words.contains(name) => format!("{}[{{k}}].{}", &name[..at], &name[at + 1..]),
+        Some((at, _)) if !words.contains(name) => {
+            format!("{}[{{k}}].{}", &name[..at], &name[at + 1..])
+        }
         _ => format!("{name}[{{k}}]"),
     }
 }
 
 /// The variants of an enum the file declares, each as a pattern that matches it.
 fn variants(program: &Program, ty: &str) -> Vec<String> {
-    let Some(item) = program.rust_items.iter().find(|i| i.keyword == "enum" && i.name.as_deref() == Some(ty)) else { return Vec::new() };
-    let Some(open) = item.body.iter().position(|t| t.is("{")) else { return Vec::new() };
+    let Some(item) = program
+        .rust_items
+        .iter()
+        .find(|i| i.keyword == "enum" && i.name.as_deref() == Some(ty))
+    else {
+        return Vec::new();
+    };
+    let Some(open) = item.body.iter().position(|t| t.is("{")) else {
+        return Vec::new();
+    };
     let named = |part: &Vec<crate::lexer::Token>| {
         let mut at = 0;
         while part.get(at)?.is("#") {
             let mut depth = 0;
-            at += 1 + part[at + 1..].iter().position(|t| {
-                depth += i32::from(t.is("[")) - i32::from(t.is("]"));
-                depth == 0
-            })? + 1;
+            at +=
+                1 + part[at + 1..].iter().position(|t| {
+                    depth += i32::from(t.is("[")) - i32::from(t.is("]"));
+                    depth == 0
+                })? + 1;
         }
         let fields = match part.get(at + 1) {
             Some(t) if t.is("(") => "(..)",
@@ -58,7 +76,10 @@ fn variants(program: &Program, ty: &str) -> Vec<String> {
         };
         Some(format!("{ty}::{}{fields}", part[at].text))
     };
-    crate::sugar::split_top(&item.body[open + 1..item.body.len() - 1], ",").iter().filter_map(named).collect()
+    crate::sugar::split_top(&item.body[open + 1..item.body.len() - 1], ",")
+        .iter()
+        .filter_map(named)
+        .collect()
 }
 
 /// Statements that call `emit(nameable, name, value, member, element, kind)` for every value a
@@ -67,7 +88,11 @@ fn each_value(program: &Program, infos: &[ProcInfo], words: &HashSet<String>) ->
     let mut out = String::new();
     let nameable = |name: &str| words.contains(name);
     let scalar = |out: &mut String, expr: &str, value: &str, what: &str| {
-        writeln!(out, "        emit!(true, format!(\"{expr}\"), {value}, None, None, {what});").unwrap();
+        writeln!(
+            out,
+            "        emit!(true, format!(\"{expr}\"), {value}, None, None, {what});"
+        )
+        .unwrap();
     };
     let array = |out: &mut String, expr: &str, value: &str, what: &str| {
         writeln!(
@@ -77,22 +102,37 @@ fn each_value(program: &Program, infos: &[ProcInfo], words: &HashSet<String>) ->
         .unwrap();
     };
     let structured = |out: &mut String, name: &str, ty: &str, value: &str, what: &str| -> bool {
-        let Some(fields) = fields(program, ty) else { return false };
+        let Some(fields) = fields(program, ty) else {
+            return false;
+        };
         for (field, is_array) in fields {
             let (expr, value) = (format!("{name}.{field}"), format!("{value}.{field}"));
-            if is_array { array(out, &format!("{expr}[{{k}}]"), &value, what) } else { scalar(out, &expr, &format!("&{value}"), what) }
+            if is_array {
+                array(out, &format!("{expr}[{{k}}]"), &value, what)
+            } else {
+                scalar(out, &expr, &format!("&{value}"), what)
+            }
         }
         true
     };
     for s in &program.shared {
         let (name, value) = (&s.name, format!("s.g.{}", s.name));
         match &s.kind {
-            SharedKind::Atomic { .. } => scalar(&mut out, name, &format!("&{value}"), "What::Shared"),
-            SharedKind::AtomicArray { .. } | SharedKind::Mutex { len: Some(_), .. } => array(&mut out, &element(name, words), &value, "What::Shared"),
+            SharedKind::Atomic { .. } => {
+                scalar(&mut out, name, &format!("&{value}"), "What::Shared")
+            }
+            SharedKind::AtomicArray { .. } | SharedKind::Mutex { len: Some(_), .. } => {
+                array(&mut out, &element(name, words), &value, "What::Shared")
+            }
             SharedKind::Mutex { inner, len: None } => {
                 let ty = render(inner);
                 if !structured(&mut out, name, &ty, &value, "What::Shared") {
-                    scalar(&mut out, &format!("*{name}"), &format!("&{value}"), "What::Shared");
+                    scalar(
+                        &mut out,
+                        &format!("*{name}"),
+                        &format!("&{value}"),
+                        "What::Shared",
+                    );
                 }
             }
         }
@@ -115,7 +155,10 @@ fn each_value(program: &Program, infos: &[ProcInfo], words: &HashSet<String>) ->
             let (named, expr) = (nameable(&h.name), format!("{n}[{{k}}].{}", h.name));
             let ty = h.ty.split_whitespace().collect::<String>();
             let choices = variants(program, &ty);
-            let asked = ["Result<", "Option<"].iter().position(|t| ty.starts_with(t)).map(|k| ["is_ok", "is_some"][k]);
+            let asked = ["Result<", "Option<"]
+                .iter()
+                .position(|t| ty.starts_with(t))
+                .map(|k| ["is_ok", "is_some"][k]);
             if let Some(question) = asked {
                 writeln!(out, "            ask!({named}, format!(\"{expr}.{question}()\"), format!(\"{expr}\"), l.{}.{question}(), Some(({set}, k)));", h.name).unwrap();
             }
@@ -145,7 +188,12 @@ fn labels(proc: &Proc) -> Vec<String> {
 }
 
 /// The `Audited` implementation and the `main` of an audit's checker.
-pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, words: &HashSet<String>) -> String {
+pub fn code(
+    program: &Program,
+    infos: &[ProcInfo],
+    breaks: usize,
+    words: &HashSet<String>,
+) -> String {
     let mut out = format!("fn {ASK}(number: u32) -> bool {{ danger_rt::audit::broken(number) }}\n\nimpl danger_rt::audit::Audited for TheModel {{\n    const BREAKS: u32 = {breaks};\n\n");
     let per_process = |otherwise: &str, body: &dyn Fn(usize) -> String| -> String {
         let mut text = String::new();
@@ -161,35 +209,68 @@ pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, words: &HashSe
         writeln!(text, "        {otherwise}\n    }}\n").unwrap();
         text
     };
-    let local = |k: usize| format!("let l = &s.{0}[pid - pid::base_{0}()];", program.procs[k].name);
+    let local = |k: usize| {
+        format!(
+            "let l = &s.{0}[pid - pid::base_{0}()];",
+            program.procs[k].name
+        )
+    };
     out.push_str("    fn view<H: std::hash::Hasher>(s: &State, pid: usize, h: &mut H) -> Option<()> {\n        use std::hash::Hash;\n");
     out.push_str(&per_process("None", &|k| {
         let proc = &program.procs[k];
         let mut set = std::collections::BTreeSet::new();
-        walk(&proc.body, &mut |s| set.extend(retries(s).into_iter().flatten()));
+        walk(&proc.body, &mut |s| {
+            set.extend(retries(s).into_iter().flatten())
+        });
         let hashes: String = infos[k]
             .hoisted
             .iter()
             .filter(|h| !h.name.starts_with("__danger_") && !h.name.starts_with("__end_"))
-            .map(|h| if set.contains(&h.name) { format!(" if !retried_{0}(l.pc, \"{1}\") {{ l.{1}.hash(h); }}", proc.name, h.name) } else { format!(" l.{}.hash(h);", h.name) })
+            .map(|h| {
+                if set.contains(&h.name) {
+                    format!(
+                        " if !retried_{0}(l.pc, \"{1}\") {{ l.{1}.hash(h); }}",
+                        proc.name, h.name
+                    )
+                } else {
+                    format!(" l.{}.hash(h);", h.name)
+                }
+            })
             .collect();
-        format!("{} if broken_{}(l.pc) {{ return None; }} l.pc.hash(h);{hashes} return Some(());", local(k), proc.name)
+        format!(
+            "{} if broken_{}(l.pc) {{ return None; }} l.pc.hash(h);{hashes} return Some(());",
+            local(k),
+            proc.name
+        )
     }));
     out.push_str("    fn place<H: std::hash::Hasher>(s: &State, pid: usize, h: &mut H) {\n        use std::hash::Hash;\n");
     out.push_str(&per_process("", &|k| format!("{} l.pc.hash(h);", local(k))));
     out.push_str("    fn retry(s: &State, pid: usize) -> u32 {\n");
-    out.push_str(&per_process("0", &|k| format!("{} return retry_{}(l.pc);", local(k), program.procs[k].name)));
+    out.push_str(&per_process("0", &|k| {
+        format!("{} return retry_{}(l.pc);", local(k), program.procs[k].name)
+    }));
     out.push_str("    fn memory<H: std::hash::Hasher>(s: &State, h: &mut H) {\n        use std::hash::Hash;\n");
-    for name in program.shared.iter().map(|s| &s.name).chain(program.auxes.iter().map(|a| &a.name)) {
+    for name in program
+        .shared
+        .iter()
+        .map(|s| &s.name)
+        .chain(program.auxes.iter().map(|a| &a.name))
+    {
         writeln!(out, "        s.g.{name}.hash(h);").unwrap();
     }
     out.push_str("    }\n\n    fn mail<H: std::hash::Hasher>(s: &State, h: &mut H) {\n        use std::hash::Hash;\n        s.net.hash(h);\n    }\n\n    fn labels(s: &State, pid: usize) -> u64 {\n");
     out.push_str(&per_process("0", &|k| {
-        let bits: String = labels(&program.procs[k]).iter().enumerate().map(|(b, l)| format!(" | (u64::from(l.at_{l}()) << {b})")).collect();
+        let bits: String = labels(&program.procs[k])
+            .iter()
+            .enumerate()
+            .map(|(b, l)| format!(" | (u64::from(l.at_{l}()) << {b})"))
+            .collect();
         format!("{} return 0{bits};", local(k))
     }));
     out.push_str("    fn label_names(pid: usize) -> Vec<&'static str> {\n");
-    out.push_str(&per_process("Vec::new()", &|k| format!("return vec!{:?};", labels(&program.procs[k]))));
+    out.push_str(&per_process("Vec::new()", &|k| {
+        format!("return vec!{:?};", labels(&program.procs[k]))
+    }));
     out.push_str("    fn bytes(s: &State) -> usize {\n        std::mem::size_of_val(s)");
     for proc in &program.procs {
         write!(out, " + std::mem::size_of_val(&s.{}[..])", proc.name).unwrap();
@@ -204,7 +285,12 @@ pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, words: &HashSe
     out.push_str("        #[allow(unused_macros)]\n        macro_rules! ask { ($n:expr, $e:expr, $of:expr, $v:expr, $m:expr) => { out.push(i64::from($v)) } }\n");
     write!(out, "{values}    }}\n\n    fn params() -> Vec<(&'static str, &'static str, i64)> {{\n        use danger_rt::audit::{{Anything, Look, Number}};\n        vec![").unwrap();
     for p in &program.params {
-        write!(out, "(\"{0}\", (&Look(&{0})).ty(), (&Look(&{0})).look()), ", p.name).unwrap();
+        write!(
+            out,
+            "(\"{0}\", (&Look(&{0})).ty(), (&Look(&{0})).look()), ",
+            p.name
+        )
+        .unwrap();
     }
     out.push_str("]\n    }\n}\n\nfn main() {\n    danger_rt::audit::run::<TheModel>();\n}\n");
     out

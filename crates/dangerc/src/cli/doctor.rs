@@ -33,21 +33,34 @@ const INSTALL_CLANG: &str = "On Debian or Ubuntu run `sudo apt install clang-19 
 
 fn major_version(banner: &str) -> Option<u32> {
     let rest = &banner[banner.find("version ")? + "version ".len()..];
-    rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+    rest.chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 /// Whether this machine can finish an llvm build, which runs clang and ld.lld from PATH.
 fn clang(on_path: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     let named = |variable: &str| std::env::var(variable).ok().filter(|v| !v.is_empty());
     let clang = named("CLANG").map_or_else(
-        || ["clang-19", "clang-20", "clang-18", "clang"].into_iter().find_map(&on_path),
+        || {
+            ["clang-19", "clang-20", "clang-18", "clang"]
+                .into_iter()
+                .find_map(&on_path)
+        },
         |tool| on_path(&tool),
     );
-    let lld = named("LLD").is_some() || ["ld.lld", "ld.lld-19", "ld.lld-20", "ld.lld-18"].into_iter().any(|t| on_path(t).is_some());
+    let lld = named("LLD").is_some()
+        || ["ld.lld", "ld.lld-19", "ld.lld-20", "ld.lld-18"]
+            .into_iter()
+            .any(|t| on_path(t).is_some());
     let missing = match (&clang, lld) {
         (Some(banner), true) => {
             return match major_version(banner) {
-                Some(major) if major < 18 => Err(format!("{banner} is too old for the llvm back end. {INSTALL_CLANG}")),
+                Some(major) if major < 18 => Err(format!(
+                    "{banner} is too old for the llvm back end. {INSTALL_CLANG}"
+                )),
                 _ => Ok(banner.clone()),
             };
         }
@@ -119,7 +132,9 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         }
     }
     if probe && matches!(backend, Some(Backend::Rustc | Backend::Go)) {
-        return Err("--probe tests the Rattle host. Omit --probe to inspect local compilers.".into());
+        return Err(
+            "--probe tests the Rattle host. Omit --probe to inspect local compilers.".into(),
+        );
     }
     let detected = crate::cli::detect_project()?;
     let go_mod = match &detected {
@@ -278,9 +293,20 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     if cfg!(target_os = "linux") && builds_with_llvm && BuildHost::is_local() {
         let (state, detail) = match clang(|tool| version(tool).ok()) {
             Ok(found) => ("ok", found),
-            Err(message) => (if backend.is_some() { "error" } else { "warning" }, message),
+            Err(message) => (
+                if backend.is_some() {
+                    "error"
+                } else {
+                    "warning"
+                },
+                message,
+            ),
         };
-        rows.push(Row { name: "Clang", state, detail });
+        rows.push(Row {
+            name: "Clang",
+            state,
+            detail,
+        });
     }
     if let Some(mismatch) = check_rattle_sources_mismatch() {
         rows.push(Row {
@@ -330,7 +356,10 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
             } else {
                 println!("\nTry `danger check` to model-check Go concurrency, `danger test` for `go test`, or `danger init --model --go` to add a .dg model.");
             }
-        } else if ok && !rust && project.as_deref().and_then(super::rattle_entry) == Some("src/lib.rt") {
+        } else if ok
+            && !rust
+            && project.as_deref().and_then(super::rattle_entry) == Some("src/lib.rt")
+        {
             println!("\nTry `danger check` to type-check src/lib.rt or `danger build --verdict` to check its crate proofs.");
         } else if ok && rattle_project && !rust {
             if rattle_detail.contains("no --explore") {
@@ -394,7 +423,10 @@ fn check_rattle_sources_mismatch() -> Option<String> {
             let candidate = sources_path.join("build/rattle");
             candidate.is_file().then_some(candidate)
         })?;
-    let output = std::process::Command::new(&rattle).arg("--help").output().ok()?;
+    let output = std::process::Command::new(&rattle)
+        .arg("--help")
+        .output()
+        .ok()?;
     let help = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -430,7 +462,10 @@ mod tests {
 
     #[test]
     fn reads_clang_versions() {
-        assert_eq!(major_version("Debian clang version 19.1.7 (3~deb12u1)"), Some(19));
+        assert_eq!(
+            major_version("Debian clang version 19.1.7 (3~deb12u1)"),
+            Some(19)
+        );
         assert_eq!(major_version("clang version 14.0.6"), Some(14));
         assert_eq!(major_version("something else"), None);
     }
@@ -440,11 +475,34 @@ mod tests {
         if std::env::var_os("CLANG").is_some() || std::env::var_os("LLD").is_some() {
             return;
         }
-        let with = |tools: &'static [(&str, &str)]| clang(move |t| tools.iter().find(|(name, _)| *name == t).map(|(_, v)| v.to_string()));
-        assert_eq!(with(&[("clang-19", "clang version 19.1.7"), ("ld.lld-19", "LLD 19")]), Ok("clang version 19.1.7".into()));
-        assert!(with(&[]).unwrap_err().starts_with("clang and ld.lld are missing"));
-        assert!(with(&[("clang", "clang version 19.1.7")]).unwrap_err().starts_with("ld.lld is missing"));
-        assert!(with(&[("clang", "clang version 14.0.6"), ("ld.lld", "LLD 14")]).unwrap_err().contains("too old"));
-        assert!(with(&[]).unwrap_err().contains("apt install clang-19 lld-19 llvm-19"));
+        let with = |tools: &'static [(&str, &str)]| {
+            clang(move |t| {
+                tools
+                    .iter()
+                    .find(|(name, _)| *name == t)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(
+            with(&[
+                ("clang-19", "clang version 19.1.7"),
+                ("ld.lld-19", "LLD 19")
+            ]),
+            Ok("clang version 19.1.7".into())
+        );
+        assert!(with(&[])
+            .unwrap_err()
+            .starts_with("clang and ld.lld are missing"));
+        assert!(with(&[("clang", "clang version 19.1.7")])
+            .unwrap_err()
+            .starts_with("ld.lld is missing"));
+        assert!(
+            with(&[("clang", "clang version 14.0.6"), ("ld.lld", "LLD 14")])
+                .unwrap_err()
+                .contains("too old")
+        );
+        assert!(with(&[])
+            .unwrap_err()
+            .contains("apt install clang-19 lld-19 llvm-19"));
     }
 }

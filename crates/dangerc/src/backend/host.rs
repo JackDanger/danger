@@ -326,7 +326,11 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
         Ok(Self::local(root, environment))
     }
 
-    fn discover_user_toolchain(home_dir: Option<&Path>, work: &Path, target: &str) -> Result<Option<Self>, String> {
+    fn discover_user_toolchain(
+        home_dir: Option<&Path>,
+        work: &Path,
+        target: &str,
+    ) -> Result<Option<Self>, String> {
         let Some(home_dir) = home_dir else {
             return Ok(None);
         };
@@ -605,7 +609,8 @@ mod tests {
 
     #[test]
     fn probe_explains_darwin_incompatible_rattle_clearly() {
-        let host = fake_host("cat >/dev/null; printf 'danger-probe darwin-incompatible\\n'; exit 2");
+        let host =
+            fake_host("cat >/dev/null; printf 'danger-probe darwin-incompatible\\n'; exit 2");
         let err = host.probe(Some(super::super::Backend::Rattle)).unwrap_err();
         assert!(err.contains("cannot run on macOS"), "got: {err}");
         assert!(err.contains("DANGER_BUILD_HOST"), "got: {err}");
@@ -613,16 +618,16 @@ mod tests {
 
     #[test]
     fn discover_user_toolchain_auto_discovers_source_bearing_toolchain() {
-        let root = std::env::temp_dir().join(format!(
-            "danger-host-discover-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("danger-host-discover-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let target = "x86_64-unknown-linux-gnu";
         let work = root.join("work");
-        assert!(BuildHost::discover_user_toolchain(Some(&root), &work, target)
-            .unwrap()
-            .is_none());
+        assert!(
+            BuildHost::discover_user_toolchain(Some(&root), &work, target)
+                .unwrap()
+                .is_none()
+        );
 
         let tc = root.join(".danger/toolchain").join(target);
         make_exec(&tc.join("bin/rattle"));
@@ -655,10 +660,8 @@ mod tests {
 
     #[test]
     fn from_toolchain_preserves_prebuilt_mir_layout_without_sources() {
-        let root = std::env::temp_dir().join(format!(
-            "danger-host-prebuilt-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("danger-host-prebuilt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let work = root.join("work");
         let tc = root.join("tc");

@@ -55,13 +55,18 @@ fn sends_only_to_self(proc: &Proc, body: &[Stmt]) -> bool {
                 return false;
             }
         }
-        stmt.children().iter().all(|child| sends_only_to_self(proc, child))
+        stmt.children()
+            .iter()
+            .all(|child| sends_only_to_self(proc, child))
     })
 }
 
 fn fifo_only(body: &[Stmt]) -> bool {
     body.iter().all(|stmt| {
-        if let StmtKind::Receive { defers, timeout, .. } = &stmt.kind {
+        if let StmtKind::Receive {
+            defers, timeout, ..
+        } = &stmt.kind
+        {
             if !defers.is_empty() || timeout.is_some() {
                 return false;
             }
@@ -99,7 +104,10 @@ fn paired(body: &[Stmt]) -> bool {
 }
 
 fn delivery(proc: &Proc, private: bool) -> Delivery {
-    let reliable = proc.mailbox.as_ref().is_some_and(|m| !m.unordered && !m.lossy && !m.duplicating);
+    let reliable = proc
+        .mailbox
+        .as_ref()
+        .is_some_and(|m| !m.unordered && !m.lossy && !m.duplicating);
     if !reliable || !fifo_only(&proc.body) {
         Delivery::Shared
     } else if !private || proc.index.is_some() {
@@ -121,7 +129,13 @@ struct Burst<'a> {
 
 impl Burst<'_> {
     fn publish(&self, single: bool) -> String {
-        let Self { target, var, iter, message, .. } = self;
+        let Self {
+            target,
+            var,
+            iter,
+            message,
+            ..
+        } = self;
         if single {
             // Publish a real first message, preserving blocking and sender identity.
             // In particular an empty producer never unblocks a receive.
@@ -132,9 +146,17 @@ impl Burst<'_> {
     }
 
     fn reader(&self, out: &mut String) {
-        let Self { target, var, limit, message, .. } = self;
+        let Self {
+            target,
+            var,
+            limit,
+            message,
+            ..
+        } = self;
         // Reconstruct outside receive arms, where local names could shadow the constructor.
-        writeln!(out, "
+        writeln!(
+            out,
+            "
 fn __dg_next(__mailboxes: &danger_rt::native::Mailboxes<__Message>, __me: usize,
              __cursor: &mut (usize, std::ops::Range<u64>)) -> (usize, __Message) {{
     if let Some({var}) = __cursor.1.next() {{
@@ -143,48 +165,97 @@ fn __dg_next(__mailboxes: &danger_rt::native::Mailboxes<__Message>, __me: usize,
     let __first = __mailboxes.receive(__me, |_| true, None).unwrap();
     *__cursor = (__first.0, 1u64..{limit});
     __first
-}}").unwrap();
+}}"
+        )
+        .unwrap();
     }
 }
 
 fn no_sends(body: &[Stmt]) -> bool {
-    body.iter().all(|s| !matches!(s.kind, StmtKind::Send { .. })
-        && s.children().iter().all(|child| no_sends(child)))
+    body.iter().all(|s| {
+        !matches!(s.kind, StmtKind::Send { .. }) && s.children().iter().all(|child| no_sends(child))
+    })
 }
 
 // Only a complete finite producer with a plain integer tuple constructor.
 // A call, custom iterator or computed address could wait on the recipient.
-fn bulk_producer<'a>(proc: &'a Proc, program: &Program, fifo: &BTreeSet<String>) -> Option<Burst<'a>> {
+fn bulk_producer<'a>(
+    proc: &'a Proc,
+    program: &Program,
+    fifo: &BTreeSet<String>,
+) -> Option<Burst<'a>> {
     if proc.daemon || proc.dormant || proc.mailbox.is_some() || program.unwinds {
         return None;
     }
-    let [Stmt { kind: StmtKind::For { var, iter, body }, .. }] = proc.body.as_slice() else { return None };
-    let [lo, range, limit] = iter.as_slice() else { return None };
-    if lo.text != "0" || !range.is("..") ||
-        !program.params.iter().any(|p| limit.is(&p.name) && render(&p.ty) == "u64") {
+    let [Stmt {
+        kind: StmtKind::For { var, iter, body },
+        ..
+    }] = proc.body.as_slice()
+    else {
+        return None;
+    };
+    let [lo, range, limit] = iter.as_slice() else {
+        return None;
+    };
+    if lo.text != "0"
+        || !range.is("..")
+        || !program
+            .params
+            .iter()
+            .any(|p| limit.is(&p.name) && render(&p.ty) == "u64")
+    {
         return None;
     }
-    let [Stmt { kind: StmtKind::Send { target, message, .. }, .. }] = body.as_slice() else { return None };
+    let [Stmt {
+        kind: StmtKind::Send {
+            target, message, ..
+        },
+        ..
+    }] = body.as_slice()
+    else {
+        return None;
+    };
     let [to] = target.as_slice() else { return None };
-    if !fifo.contains(&to.text) || !program.procs.iter().any(|p| to.is(&p.name) && p.index.is_none()) {
+    if !fifo.contains(&to.text)
+        || !program
+            .procs
+            .iter()
+            .any(|p| to.is(&p.name) && p.index.is_none())
+    {
         return None;
     }
-    let [ty, path, variant, open, field, close] = message.as_slice() else { return None };
-    if !path.is("::") || !open.is("(") || !field.is(var) || !close.is(")") { return None; }
-    let [item] = program.rust_items.as_slice() else { return None };
-    let [keyword, name, left, variants @ .., right] = item.body.as_slice() else { return None };
+    let [ty, path, variant, open, field, close] = message.as_slice() else {
+        return None;
+    };
+    if !path.is("::") || !open.is("(") || !field.is(var) || !close.is(")") {
+        return None;
+    }
+    let [item] = program.rust_items.as_slice() else {
+        return None;
+    };
+    let [keyword, name, left, variants @ .., right] = item.body.as_slice() else {
+        return None;
+    };
     if !item.attrs.is_empty() || !keyword.is("enum") || !name.is(&ty.text)
         || !left.is("{") || !right.is("}") || !crate::sugar::split_top(variants, ",").iter().any(|v|
             matches!(v.as_slice(), [tag, l, t, r] if tag.is(&variant.text) && l.is("(") && t.is("u64") && r.is(")")))
     {
         return None;
     }
-    Some(Burst { target: &to.text, var, iter: render(iter), limit: &limit.text, message: render(message) })
+    Some(Burst {
+        target: &to.text,
+        var,
+        iter: render(iter),
+        limit: &limit.text,
+        message: render(message),
+    })
 }
 
 pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str) -> String {
     let mut out = String::from(gen::LINT_ALLOWS);
-    out.push_str("use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n");
+    out.push_str(
+        "use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n",
+    );
     out.push_str("fn __dg_choose<T: TryFrom<u128> + TryInto<u128> + Copy>(range: std::ops::Range<T>) -> T { danger_rt::native::choose_range(range) }\n\n");
     out.push_str(&gen::rust_items(program, Only::Native));
     out.push_str(&gen::envelope(program, symbols));
@@ -199,23 +270,36 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         collect_locks(&proc.body, &mut waits, &mut used);
         for lock in used {
             let eligible = proc.index.is_none() && !proc.may_panic && !program.unwinds;
-            owners.entry(lock).and_modify(|unique| *unique = false).or_insert(eligible);
+            owners
+                .entry(lock)
+                .and_modify(|unique| *unique = false)
+                .or_insert(eligible);
         }
     }
-    let exclusive: BTreeSet<_> = owners.into_iter()
+    let exclusive: BTreeSet<_> = owners
+        .into_iter()
         .filter_map(|(lock, unique)| (unique && !waits.contains(&lock)).then_some(lock))
         .collect();
     for s in &program.shared {
         if let Some(align) = s.align {
-            writeln!(out, "#[repr(align({align}))]\npub struct __Aligned_{}<T>(pub T);", s.name).unwrap();
+            writeln!(
+                out,
+                "#[repr(align({align}))]\npub struct __Aligned_{}<T>(pub T);",
+                s.name
+            )
+            .unwrap();
         }
     }
     out.push_str("\npub struct Globals {\n");
     for s in &program.shared {
         let ty = match &s.kind {
             SharedKind::Atomic { prim } => atomic_type(prim),
-            SharedKind::AtomicArray { prim, len } => format!("[{}; {}]", atomic_type(prim), render(len)),
-            SharedKind::Mutex { inner, len } => gen::array_of(format!("std::sync::Mutex<{}>", render(inner)), len),
+            SharedKind::AtomicArray { prim, len } => {
+                format!("[{}; {}]", atomic_type(prim), render(len))
+            }
+            SharedKind::Mutex { inner, len } => {
+                gen::array_of(format!("std::sync::Mutex<{}>", render(inner)), len)
+            }
         };
         let ty = match s.align {
             Some(_) => format!("__Aligned_{}<{ty}>", s.name),
@@ -223,8 +307,16 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         };
         writeln!(out, "    pub {}: {ty},", s.name).unwrap();
         if waits.contains(&s.name) {
-            let SharedKind::Mutex { len, .. } = &s.kind else { unreachable!("only a lock is waited for") };
-            writeln!(out, "    pub {}__released: {},", s.name, gen::array_of("std::sync::Condvar".into(), len)).unwrap();
+            let SharedKind::Mutex { len, .. } = &s.kind else {
+                unreachable!("only a lock is waited for")
+            };
+            writeln!(
+                out,
+                "    pub {}__released: {},",
+                s.name,
+                gen::array_of("std::sync::Condvar".into(), len)
+            )
+            .unwrap();
         }
     }
     out.push_str("}\n\nimpl Globals {\n    fn new() -> Self {\n        Globals {\n");
@@ -233,16 +325,31 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         let value = match &s.kind {
             SharedKind::Atomic { prim } => format!("{}::new({init})", atomic_type(prim)),
             SharedKind::AtomicArray { prim, .. } if s.init_by_index() => {
-                format!("std::array::from_fn(|__k| {}::new(({init})(__k)))", atomic_type(prim))
+                format!(
+                    "std::array::from_fn(|__k| {}::new(({init})(__k)))",
+                    atomic_type(prim)
+                )
             }
             SharedKind::AtomicArray { prim, len } => {
-                format!("{{ let values: [{prim}; {}] = {init}; values.map(|value| {}::new(value)) }}", render(len), atomic_type(prim))
+                format!(
+                    "{{ let values: [{prim}; {}] = {init}; values.map(|value| {}::new(value)) }}",
+                    render(len),
+                    atomic_type(prim)
+                )
             }
             SharedKind::Mutex { len: None, .. } => format!("std::sync::Mutex::new({init})"),
-            SharedKind::Mutex { inner, len: len @ Some(_) } if !s.init_by_index() => {
-                format!("{{ let values: {} = {init}; values.map(std::sync::Mutex::new) }}", gen::array_of(render(inner), len))
+            SharedKind::Mutex {
+                inner,
+                len: len @ Some(_),
+            } if !s.init_by_index() => {
+                format!(
+                    "{{ let values: {} = {init}; values.map(std::sync::Mutex::new) }}",
+                    gen::array_of(render(inner), len)
+                )
             }
-            SharedKind::Mutex { .. } => format!("std::array::from_fn(|__k| std::sync::Mutex::new(({init})(__k)))"),
+            SharedKind::Mutex { .. } => {
+                format!("std::array::from_fn(|__k| std::sync::Mutex::new(({init})(__k)))")
+            }
         };
         let value = match s.align {
             Some(_) => format!("__Aligned_{}({value})", s.name),
@@ -251,7 +358,9 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         writeln!(out, "            {}: {value},", s.name).unwrap();
         if waits.contains(&s.name) {
             let value = match &s.kind {
-                SharedKind::Mutex { len: Some(_), .. } => "std::array::from_fn(|_| std::sync::Condvar::new())",
+                SharedKind::Mutex { len: Some(_), .. } => {
+                    "std::array::from_fn(|_| std::sync::Condvar::new())"
+                }
                 _ => "std::sync::Condvar::new()",
             };
             writeln!(out, "            {}__released: {value},", s.name).unwrap();
@@ -261,27 +370,46 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
 
     // Omit unused runtime services from both startup and the thread captures.
     let private = program.procs.iter().all(|p| sends_only_to_self(p, &p.body));
-    let batched: BTreeSet<_> = program.procs.iter()
+    let batched: BTreeSet<_> = program
+        .procs
+        .iter()
         .filter(|p| delivery(p, private) == Delivery::Batched)
         .map(|p| p.name.clone())
         .collect();
-    let mail = program.procs.iter().any(|p| p.mailbox.is_some() && delivery(p, private) != Delivery::Direct);
-    let producers: BTreeMap<_, _> = program.procs.iter()
-        .filter_map(|p| bulk_producer(p, program, &batched).map(|code| (&p.name, code))).collect();
+    let mail = program
+        .procs
+        .iter()
+        .any(|p| p.mailbox.is_some() && delivery(p, private) != Delivery::Direct);
+    let producers: BTreeMap<_, _> = program
+        .procs
+        .iter()
+        .filter_map(|p| bulk_producer(p, program, &batched).map(|code| (&p.name, code)))
+        .collect();
     // With a single sender, a finite, pure sequence can be represented by its
     // first element and a cursor. An indexed producer could run more than once.
     let range = producers.first_key_value().and_then(|(sender, burst)| {
-        program.procs.iter().all(|p| if &p.name == *sender {
-            p.index.is_none()
-        } else {
-            no_sends(&p.body)
-        }).then_some(burst)
+        program
+            .procs
+            .iter()
+            .all(|p| {
+                if &p.name == *sender {
+                    p.index.is_none()
+                } else {
+                    no_sends(&p.body)
+                }
+            })
+            .then_some(burst)
     });
     if let Some(burst) = range {
         burst.reader(&mut out);
     }
-    let transport = if producers.is_empty() && !batched.is_empty() && program.procs.iter()
-        .filter(|p| p.mailbox.is_some()).all(|p| batched.contains(&p.name))
+    let transport = if producers.is_empty()
+        && !batched.is_empty()
+        && program
+            .procs
+            .iter()
+            .filter(|p| p.mailbox.is_some())
+            .all(|p| batched.contains(&p.name))
     {
         "Streams"
     } else {
@@ -291,7 +419,11 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
     let mut params = String::new();
     let mut args = String::new();
     if mail {
-        write!(params, ", __mailboxes: &'static danger_rt::native::{transport}<__Message>").unwrap();
+        write!(
+            params,
+            ", __mailboxes: &'static danger_rt::native::{transport}<__Message>"
+        )
+        .unwrap();
         args.push_str(", mailboxes");
     }
     if gated {
@@ -300,12 +432,21 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
     }
     let channel = crate::single_slot::find(program);
     let folds = crate::fold::Budget::default();
-    let aligned: Vec<String> = program.shared.iter().filter(|s| s.align.is_some()).map(|s| s.name.clone()).collect();
+    let aligned: Vec<String> = program
+        .shared
+        .iter()
+        .filter(|s| s.align.is_some())
+        .map(|s| s.name.clone())
+        .collect();
     for proc in &program.procs {
         if specialize(proc) {
             out.push_str("#[inline(always)]\n");
         }
-        let index = proc.index.as_ref().map(|(var, _, _)| format!(", {var}: usize")).unwrap_or_default();
+        let index = proc
+            .index
+            .as_ref()
+            .map(|(var, _, _)| format!(", {var}: usize"))
+            .unwrap_or_default();
         writeln!(
             out,
             "fn proc_{}(__g: &'static Globals{params}, __me: usize{index}) {{",
@@ -315,7 +456,12 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         if proc.dormant {
             out.push_str("    __gates.wait(__me);\n");
         }
-        writeln!(out, "    let me = Pid::<{}>::new(__me);", gen::message_type(proc)).unwrap();
+        writeln!(
+            out,
+            "    let me = Pid::<{}>::new(__me);",
+            gen::message_type(proc)
+        )
+        .unwrap();
         let delivery = if range.is_some_and(|burst| burst.target == proc.name) {
             Delivery::Range
         } else {
@@ -330,7 +476,20 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
             out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
         }
         let mut emitter = Emitter {
-            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, channel, folds: &folds, facts, fresh: 0,
+            out: String::new(),
+            depth: 1,
+            symbols,
+            program,
+            proc,
+            aligned: &aligned,
+            waits: &waits,
+            exclusive: &exclusive,
+            batched: &batched,
+            delivery,
+            channel,
+            folds: &folds,
+            facts,
+            fresh: 0,
         };
         if let Some(burst) = producers.get(&proc.name) {
             emitter.line(&burst.publish(range.is_some()));
@@ -361,7 +520,11 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
             } else {
                 writeln!(out, "    for k in 0..pid::count_{n}() {{").unwrap();
             }
-            let offset = if fixed { format!("{k}usize") } else { "k".to_owned() };
+            let offset = if fixed {
+                format!("{k}usize")
+            } else {
+                "k".to_owned()
+            };
             let call = if proc.index.is_some() {
                 format!("proc_{n}(globals{args}, pid::base_{n}() + {offset}, {start} + {offset})")
             } else {
@@ -376,7 +539,9 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
             out.push_str("    }\n");
         }
     }
-    out.push_str("    for handle in waited_for { handle.join().expect(\"a process panicked\"); }\n");
+    out.push_str(
+        "    for handle in waited_for { handle.join().expect(\"a process panicked\"); }\n",
+    );
     if gated {
         out.push_str("    while let Some(at) = dormant.iter().position(|(pid, _)| gates.is_open(*pid)) {\n        dormant.swap_remove(at).1.join().expect(\"a process panicked\");\n    }\n");
     }
@@ -394,10 +559,19 @@ fn specialize(proc: &Proc) -> bool {
 // have different latency costs, and loops doing useful work should never pause.
 fn polling_loop(body: &[Stmt]) -> bool {
     let (pairs, tail) = body.as_chunks::<2>();
-    pairs.len() >= 2 && tail.is_empty() && pairs.iter().all(|pair| matches!(&pair[0].kind,
-            StmtKind::Let { rhs: Rhs::Op(Op::Load { until: None, .. }), aux: false, .. })
-            && matches!(&pair[1].kind, StmtKind::If { then, otherwise: None, .. }
-                if matches!(then.as_slice(), [Stmt { kind: StmtKind::Break, .. }])))
+    pairs.len() >= 2
+        && tail.is_empty()
+        && pairs.iter().all(|pair| {
+            matches!(
+                &pair[0].kind,
+                StmtKind::Let {
+                    rhs: Rhs::Op(Op::Load { until: None, .. }),
+                    aux: false,
+                    ..
+                }
+            ) && matches!(&pair[1].kind, StmtKind::If { then, otherwise: None, .. }
+                if matches!(then.as_slice(), [Stmt { kind: StmtKind::Break, .. }]))
+        })
 }
 
 struct Emitter<'a> {
@@ -419,7 +593,11 @@ struct Emitter<'a> {
 
 impl Emitter<'_> {
     fn place(&self, place: &Place) -> String {
-        let root = if self.aligned.contains(&place.name) { format!("__g.{}.0", place.name) } else { format!("__g.{}", place.name) };
+        let root = if self.aligned.contains(&place.name) {
+            format!("__g.{}.0", place.name)
+        } else {
+            format!("__g.{}", place.name)
+        };
         match &place.index {
             Some(index) => format!("{root}[({}) as usize]", render(index)),
             None => root,
@@ -440,7 +618,9 @@ impl Emitter<'_> {
     /// The operation, and what a proof says about the value it returns.
     fn op(&self, op: &Op) -> String {
         let code = self.operation(op);
-        let (Op::Load { place, .. } | Op::Swap { place, .. } | Op::Fetch { place, .. }) = op else { return code };
+        let (Op::Load { place, .. } | Op::Swap { place, .. } | Op::Fetch { place, .. }) = op else {
+            return code;
+        };
         match self.facts.range(self.program, &place.name, "__dg_value") {
             Some(range) => format!(
                 "{{ let __dg_value = {code}; if !cfg!(debug_assertions) {{ unsafe {{ std::hint::assert_unchecked({range}); }} }} __dg_value }}"
@@ -499,9 +679,14 @@ impl Emitter<'_> {
     fn single_slot(&mut self, stmt: &Stmt, var: &str, iter: &[Token], body: &[Stmt]) -> bool {
         let Some(c) = self.channel else { return false };
         let sending = std::ptr::eq(stmt, c.send);
-        if !sending && !std::ptr::eq(stmt, c.receive) { return false; }
+        if !sending && !std::ptr::eq(stmt, c.receive) {
+            return false;
+        }
 
-        let gate = c.disabled_by.map(|v| format!(" && !{v}")).unwrap_or_default();
+        let gate = c
+            .disabled_by
+            .map(|v| format!(" && !{v}"))
+            .unwrap_or_default();
         let head = format!("for {var} in {}", render(iter));
         let slot = self.place(c.payload);
         let sc = "std::sync::atomic::Ordering::SeqCst";
@@ -516,7 +701,9 @@ impl Emitter<'_> {
             if sending {
                 self.line(&format!("{slot}.store(__dg_batch.start + 1, {sc});"));
             } else {
-                self.line(&format!("while {slot}.load({sc}) == 0 {{ std::hint::spin_loop(); }}"));
+                self.line(&format!(
+                    "while {slot}.load({sc}) == 0 {{ std::hint::spin_loop(); }}"
+                ));
                 self.line("for __dg_index in __dg_batch {");
                 self.depth += 1;
                 self.line(&format!("let {var} = __dg_index;"));
@@ -540,7 +727,15 @@ impl Emitter<'_> {
         true
     }
 
-    fn packed_slot(&mut self, c: crate::single_slot::Channel<'_>, sending: bool, head: &str, var: &str, slot: &str, sc: &str) {
+    fn packed_slot(
+        &mut self,
+        c: crate::single_slot::Channel<'_>,
+        sending: bool,
+        head: &str,
+        var: &str,
+        slot: &str,
+        sc: &str,
+    ) {
         self.line(&format!("{head} {{"));
         self.depth += 1;
         // Poll tightly for a nearby peer. Longer waits benefit from
@@ -574,13 +769,29 @@ impl Emitter<'_> {
     // lock that is the entire loop body. Never evaluate the bounds twice.
     // Restrict the range to integers so iterator code cannot run under the lock.
     fn locked_range(&mut self, var: &str, iter: &[Token], body: &[Stmt]) -> bool {
-        let [Stmt { kind: StmtKind::Lock { guard, lock, index: None, until: None, body }, .. }] = body else {
+        let [Stmt {
+            kind:
+                StmtKind::Lock {
+                    guard,
+                    lock,
+                    index: None,
+                    until: None,
+                    body,
+                },
+            ..
+        }] = body
+        else {
             return false;
         };
-        let [start, dots, end] = iter else { return false };
-        if !self.exclusive.contains(lock) || !dots.is("..") || start.text != "0"
+        let [start, dots, end] = iter else {
+            return false;
+        };
+        if !self.exclusive.contains(lock)
+            || !dots.is("..")
+            || start.text != "0"
             || self.aligned.contains(lock)
-            || !(end.text.parse::<u64>().is_ok() || self.symbols.params.contains_key(&end.text)) {
+            || !(end.text.parse::<u64>().is_ok() || self.symbols.params.contains_key(&end.text))
+        {
             return false;
         }
         self.line("{");
@@ -610,15 +821,25 @@ impl Emitter<'_> {
         }
         for (k, r) in reductions.iter().enumerate() {
             let otherwise = if k == 0 { "" } else { "} else " };
-            self.line(&format!("{otherwise}if !cfg!(debug_assertions){} {{", r.enabled));
+            self.line(&format!(
+                "{otherwise}if !cfg!(debug_assertions){} {{",
+                r.enabled
+            ));
             self.depth += 1;
             let after = match &r.trips {
                 Trips::While { var, ty, limit } => {
-                    self.line(&format!("let __dg_from = {var}; let __dg_to: {ty} = {};", render(limit)));
+                    self.line(&format!(
+                        "let __dg_from = {var}; let __dg_to: {ty} = {};",
+                        render(limit)
+                    ));
                     Some(format!("{var} = __dg_to;"))
                 }
                 Trips::Range { from, to } => {
-                    self.line(&format!("let __dg_from = {}; let __dg_to = {};", render(from), render(to)));
+                    self.line(&format!(
+                        "let __dg_from = {}; let __dg_to = {};",
+                        render(from),
+                        render(to)
+                    ));
                     None
                 }
             };
@@ -631,18 +852,27 @@ impl Emitter<'_> {
                 self.line(&format!("let __dg_step: {} = {first};", u.prim));
                 for step in steps {
                     let next = render(step);
-                    self.line(&format!("let __dg_step: {} = {};", u.prim, match u.kind {
-                        FetchOp::And => format!("__dg_step & ({next})"),
-                        FetchOp::Or => format!("__dg_step | ({next})"),
-                        _ => format!("__dg_step.wrapping_add({next})"),
-                    }));
+                    self.line(&format!(
+                        "let __dg_step: {} = {};",
+                        u.prim,
+                        match u.kind {
+                            FetchOp::And => format!("__dg_step & ({next})"),
+                            FetchOp::Or => format!("__dg_step | ({next})"),
+                            _ => format!("__dg_step.wrapping_add({next})"),
+                        }
+                    ));
                 }
                 let value = if u.kind.checked().is_some() {
                     format!("(__dg_trips as {}).wrapping_mul(__dg_step)", u.prim)
                 } else {
                     "__dg_step".to_owned()
                 };
-                self.line(&format!("{}.{}({value}, {});", self.place(u.place), u.kind.method(), u.order.rust()));
+                self.line(&format!(
+                    "{}.{}({value}, {});",
+                    self.place(u.place),
+                    u.kind.method(),
+                    u.order.rust()
+                ));
             }
             if let Some(after) = after {
                 self.line(&after);
@@ -662,9 +892,10 @@ impl Emitter<'_> {
         while let Some((s, tail)) = stmts.split_first() {
             stmts = tail;
             let forwarded = match tail {
-                [receive, after @ ..] if self.delivery == Delivery::Direct =>
+                [receive, after @ ..] if self.delivery == Delivery::Direct => {
                     crate::repeat_payload::forward(self.program, self.proc, s, receive)
-                        .map(|lines| (receive, after, lines)),
+                        .map(|lines| (receive, after, lines))
+                }
                 _ => None,
             };
             if let Some((receive, after, lines)) = forwarded {
@@ -690,14 +921,24 @@ impl Emitter<'_> {
 
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
-            StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) | StmtKind::Pause => {}
-            StmtKind::Let { name, ty, mutable, rhs, .. } => {
-                let ty = ty.as_ref().map(|t| format!(": {}", render(t))).unwrap_or_default();
+            StmtKind::Let { aux: true, .. }
+            | StmtKind::Aux(_)
+            | StmtKind::Label(_)
+            | StmtKind::Pause => {}
+            StmtKind::Let {
+                name,
+                ty,
+                mutable,
+                rhs,
+                ..
+            } => {
+                let ty = ty
+                    .as_ref()
+                    .map(|t| format!(": {}", render(t)))
+                    .unwrap_or_default();
                 let value = match rhs {
-                    Rhs::Expr(e) => {
-                        crate::fold::specialize(self.program, self.proc, e, self.folds)
-                            .unwrap_or_else(|| render(e))
-                    }
+                    Rhs::Expr(e) => crate::fold::specialize(self.program, self.proc, e, self.folds)
+                        .unwrap_or_else(|| render(e)),
                     Rhs::Op(op) => self.op(op),
                 };
                 let binding = if *mutable { "let mut" } else { "let" };
@@ -705,13 +946,26 @@ impl Emitter<'_> {
             }
             StmtKind::Assign { name, op } => self.line(&format!("{name} = {};", self.op(op))),
             StmtKind::OpStmt(op) => self.line(&format!("{};", self.op(op))),
-            StmtKind::Lock { guard, lock, index, until, body } => {
+            StmtKind::Lock {
+                guard,
+                lock,
+                index,
+                until,
+                body,
+            } => {
                 self.fresh += 1;
                 let held = format!("__held_{}", self.fresh);
                 self.line("{");
                 self.depth += 1;
-                let at = index.as_ref().map(|i| format!("[{}]", render(i))).unwrap_or_default();
-                let root = if self.aligned.contains(lock) { format!("__g.{lock}.0{at}") } else { format!("__g.{lock}{at}") };
+                let at = index
+                    .as_ref()
+                    .map(|i| format!("[{}]", render(i)))
+                    .unwrap_or_default();
+                let root = if self.aligned.contains(lock) {
+                    format!("__g.{lock}.0{at}")
+                } else {
+                    format!("__g.{lock}{at}")
+                };
                 if self.waits.contains(lock) {
                     let inner = &self.symbols.mutexes[lock].0;
                     let condition = until.as_ref().map_or("true".to_string(), |c| render(c));
@@ -726,7 +980,9 @@ impl Emitter<'_> {
                 self.depth -= 1;
                 self.line("}");
             }
-            StmtKind::Send { target, message, .. } => {
+            StmtKind::Send {
+                target, message, ..
+            } => {
                 let address = gen::target(target, &self.symbols.procs);
                 let value = render(message);
                 match self.delivery {
@@ -749,12 +1005,21 @@ impl Emitter<'_> {
                     }
                 }
             }
-            StmtKind::Start { proc, member } => {
-                self.line(&format!("__gates.open({}, \"{proc}\");", gen::start_target(proc, member)))
-            }
-            StmtKind::Receive { arms, defers, timeout, .. } => {
+            StmtKind::Start { proc, member } => self.line(&format!(
+                "__gates.open({}, \"{proc}\");",
+                gen::start_target(proc, member)
+            )),
+            StmtKind::Receive {
+                arms,
+                defers,
+                timeout,
+                ..
+            } => {
                 let message = gen::message_type(self.proc);
-                let deferred: String = defers.iter().map(|d| format!("{} => false, ", render(d))).collect();
+                let deferred: String = defers
+                    .iter()
+                    .map(|d| format!("{} => false, ", render(d)))
+                    .collect();
                 let wait = match timeout {
                     None => "None".to_string(),
                     Some(t) => match &t.duration {
@@ -778,14 +1043,26 @@ impl Emitter<'_> {
                     // Empty is a real blocking receive. Preserve the runtime's wait path.
                     self.line("match __inbox.pop_front().or_else(|| __mailboxes.receive(__me, |_| true, None)) {");
                 } else {
-                    self.line(&format!("match __mailboxes.receive(__me, {wanted}, {wait}) {{"));
+                    self.line(&format!(
+                        "match __mailboxes.receive(__me, {wanted}, {wait}) {{"
+                    ));
                 }
                 self.depth += 1;
-                self.line(&format!("Some((__from, __m)) => match <{message} as __Envelope>::unwrap(__m) {{"));
+                self.line(&format!(
+                    "Some((__from, __m)) => match <{message} as __Envelope>::unwrap(__m) {{"
+                ));
                 self.depth += 1;
                 for arm in arms {
-                    let from = arm.from.as_ref().map(|f| gen::from_binding(self.proc, f)).unwrap_or_default();
-                    let guard = arm.guard.as_ref().map(|g| format!(" if {{ {from} {} }}", render(g))).unwrap_or_default();
+                    let from = arm
+                        .from
+                        .as_ref()
+                        .map(|f| gen::from_binding(self.proc, f))
+                        .unwrap_or_default();
+                    let guard = arm
+                        .guard
+                        .as_ref()
+                        .map(|g| format!(" if {{ {from} {} }}", render(g)))
+                        .unwrap_or_default();
                     self.line(&format!("{}{guard} => {{", render(&arm.pattern)));
                     self.depth += 1;
                     if !from.is_empty() {
@@ -795,7 +1072,10 @@ impl Emitter<'_> {
                     self.depth -= 1;
                     self.line("}");
                 }
-                self.line(&format!("__other => panic!(\"{} received a message no arm handles: {{:?}}\", __other),", self.proc.name));
+                self.line(&format!(
+                    "__other => panic!(\"{} received a message no arm handles: {{:?}}\", __other),",
+                    self.proc.name
+                ));
                 self.depth -= 1;
                 self.line("},");
                 match timeout {
@@ -806,7 +1086,11 @@ impl Emitter<'_> {
                 self.line("}");
             }
             StmtKind::Goto(_) => unreachable!("the parser resolves goto"),
-            StmtKind::If { cond, then, otherwise } => {
+            StmtKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
                 self.block(&format!("if {}", render(cond)), then);
                 if let Some(o) = otherwise {
                     self.block("else", o);
@@ -827,7 +1111,9 @@ impl Emitter<'_> {
                     self.line("#[cfg(target_arch = \"x86_64\")] {");
                     self.depth += 1;
                     let extra = "std::hint::spin_loop(); ".repeat(5);
-                    self.line(&format!("if __dg_retries >= 4 {{ {extra}}} else {{ __dg_retries += 1; }}"));
+                    self.line(&format!(
+                        "if __dg_retries >= 4 {{ {extra}}} else {{ __dg_retries += 1; }}"
+                    ));
                     self.line("std::hint::spin_loop(); std::hint::spin_loop();");
                     self.depth -= 1;
                     self.line("}");
@@ -838,8 +1124,10 @@ impl Emitter<'_> {
                     self.line("}");
                 } else {
                     let group = body.first().and_then(|first| match &first.kind {
-                        StmtKind::Let { rhs: Rhs::Op(op @ Op::Fetch { .. }), .. } =>
-                            crate::interleave::group(self.program, self.proc, s, &self.op(op)),
+                        StmtKind::Let {
+                            rhs: Rhs::Op(op @ Op::Fetch { .. }),
+                            ..
+                        } => crate::interleave::group(self.program, self.proc, s, &self.op(op)),
                         _ => None,
                     });
                     if let Some(code) = group {
@@ -858,7 +1146,9 @@ impl Emitter<'_> {
                     self.counted(s, &format!("for {var} in {}", render(iter)), body);
                 }
             }
-            StmtKind::Match { scrutinee, arms, .. } => {
+            StmtKind::Match {
+                scrutinee, arms, ..
+            } => {
                 self.line(&format!("match {} {{", render(scrutinee)));
                 self.depth += 1;
                 for (pattern, body) in arms {
@@ -877,5 +1167,8 @@ impl Emitter<'_> {
 }
 
 pub fn escape(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"").replace('{', "{{").replace('}', "}}")
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('{', "{{")
+        .replace('}', "}}")
 }

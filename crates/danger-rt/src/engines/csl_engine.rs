@@ -28,7 +28,10 @@ impl Frac {
         let den = (self.den / g) * other.den;
         let num = self.num * (other.den / g) + other.num * (self.den / g);
         let g2 = gcd(num, den);
-        Self { num: num / g2, den: den / g2 }
+        Self {
+            num: num / g2,
+            den: den / g2,
+        }
     }
 
     pub fn le_one(self) -> bool {
@@ -116,15 +119,26 @@ pub struct BorrowStack {
 
 impl BorrowStack {
     pub fn new(root_tag: u64) -> Self {
-        Self { stack: vec![(root_tag, BorrowKind::Unique)] }
+        Self {
+            stack: vec![(root_tag, BorrowKind::Unique)],
+        }
     }
 
-    pub fn reborrow(&mut self, parent_tag: u64, new_tag: u64, kind: BorrowKind) -> Result<(), String> {
+    pub fn reborrow(
+        &mut self,
+        parent_tag: u64,
+        new_tag: u64,
+        kind: BorrowKind,
+    ) -> Result<(), String> {
         let Some(pos) = self.stack.iter().rposition(|(t, _)| *t == parent_tag) else {
-            return Err(format!("use-after-pop: parent tag {parent_tag} not on borrow stack"));
+            return Err(format!(
+                "use-after-pop: parent tag {parent_tag} not on borrow stack"
+            ));
         };
         if kind == BorrowKind::Unique && self.stack[pos].1 == BorrowKind::SharedReadOnly {
-            return Err(format!("cannot derive Unique reborrow from SharedReadOnly tag {parent_tag}"));
+            return Err(format!(
+                "cannot derive Unique reborrow from SharedReadOnly tag {parent_tag}"
+            ));
         }
         if kind == BorrowKind::Unique {
             self.stack.truncate(pos + 1);
@@ -138,7 +152,9 @@ impl BorrowStack {
             return Err(format!("Stacked Borrows UB: tag {tag} missing from stack"));
         };
         if write && self.stack[pos].1 != BorrowKind::Unique {
-            return Err(format!("Stacked Borrows UB: write through SharedReadOnly tag {tag}"));
+            return Err(format!(
+                "Stacked Borrows UB: write through SharedReadOnly tag {tag}"
+            ));
         }
         if write {
             self.stack.truncate(pos + 1);
@@ -157,7 +173,10 @@ mod tests {
         heap.acquire("page", Frac::HALF).unwrap();
         heap.acquire("page", Frac::HALF).unwrap();
         assert!(heap.check_read("page").is_ok());
-        assert!(heap.acquire("page", Frac::HALF).is_err(), "3/2 > 1 must fail");
+        assert!(
+            heap.acquire("page", Frac::HALF).is_err(),
+            "3/2 > 1 must fail"
+        );
         heap.release("page").unwrap();
         assert!(heap.release("page").is_err(), "double release must fail");
     }

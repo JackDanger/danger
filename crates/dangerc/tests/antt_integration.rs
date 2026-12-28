@@ -98,10 +98,22 @@ fn run(cmd: &mut Command, success: bool) -> String {
     let out = cmd.output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     let code = out.status.code();
-    assert!(if success { code == Some(0) } else { matches!(code, Some(3 | 4)) }, "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        if success {
+            code == Some(0)
+        } else {
+            matches!(code, Some(3 | 4))
+        },
+        "{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(text.lines().count(), 1, "{text}");
     if !success {
-        let outcome = if code == Some(3) { r#""outcome":"refused","verdict":null"# } else { r#""outcome":"error","verdict":null"# };
+        let outcome = if code == Some(3) {
+            r#""outcome":"refused","verdict":null"#
+        } else {
+            r#""outcome":"error","verdict":null"#
+        };
         assert!(text.contains(outcome), "{text}");
     }
     text
@@ -136,7 +148,11 @@ fn ordinary_check_never_runs_a_checker_from_the_model_tree() {
     p.write("proofs/src/Lib.antt", GOOD);
     p.script("rattle/antt/target/release/antt", "touch invoked; exit 1");
     fs::create_dir_all(p.0.join("rattle/antt/lib/native")).unwrap();
-    run(p.cmd().env("ANTT", p.0.join("rattle/antt/target/release/antt")), true);
+    run(
+        p.cmd()
+            .env("ANTT", p.0.join("rattle/antt/target/release/antt")),
+        true,
+    );
     assert!(!p.0.join("invoked").exists());
 }
 
@@ -203,12 +219,18 @@ fn real_project_checks_nested_files_and_never_replaces_obligations() {
         return;
     }
     let p = Project::new();
-    p.write("proofs/src/Lib.antt", "pub mod Obligations\npub mod Nested\n");
+    p.write(
+        "proofs/src/Lib.antt",
+        "pub mod Obligations\npub mod Nested\n",
+    );
     p.write("proofs/src/Obligations.antt", GOOD);
     p.write("proofs/src/Nested.antt", "pub mod Value\n");
     p.write("proofs/src/Nested/Value.antt", GOOD);
     let text = p.prove(true);
-    assert!(text.contains("AnTT kernel checked 4 project file(s)"), "{text}");
+    assert!(
+        text.contains("AnTT kernel checked 4 project file(s)"),
+        "{text}"
+    );
     assert!(text.contains("AnTT verified 1 initial predicate"), "{text}");
     assert!(!p.0.join("old-cache").exists());
     for file in ["Nested/Value.antt", "Obligations.antt"] {
@@ -240,8 +262,14 @@ fn unsupported_predicate_names_the_gap_and_cannot_become_a_proof() {
     let p = Project::new();
     p.write("model.dg", &EVEN.replace("(x & 1) == 0", "x >= 0 || false"));
     let text = p.prove(true);
-    assert!(text.contains("cannot prove") && text.contains("expected a comparison"), "{text}");
-    assert!(!text.contains("AnTT verified") && !text.contains(r#""status":"proved""#), "{text}");
+    assert!(
+        text.contains("cannot prove") && text.contains("expected a comparison"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("AnTT verified") && !text.contains(r#""status":"proved""#),
+        "{text}"
+    );
 }
 
 #[test]

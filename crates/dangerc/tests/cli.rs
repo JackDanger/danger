@@ -97,12 +97,24 @@ fn error(out: Output) -> String {
 #[test]
 fn the_symmetry_switch_works_on_either_side_of_the_separator() {
     let p = Project::new("no-symmetry");
-    p.file("pair.dg", "shared x: u8 = 0;\nproc a[i in 0..2] { fetch x += 1; }\ninvariant two: x <= 2;\n");
+    p.file(
+        "pair.dg",
+        "shared x: u8 = 0;\nproc a[i in 0..2] { fetch x += 1; }\ninvariant two: x <= 2;\n",
+    );
     let reduced = stdout(p.run(&["check", "pair.dg"]));
-    assert!(reduced.contains("a[0] and a[1] are interchangeable"), "{reduced}");
-    for args in [["check", "pair.dg", "--no-symmetry"].as_slice(), &["check", "pair.dg", "--", "--no-symmetry"]] {
+    assert!(
+        reduced.contains("a[0] and a[1] are interchangeable"),
+        "{reduced}"
+    );
+    for args in [
+        ["check", "pair.dg", "--no-symmetry"].as_slice(),
+        &["check", "pair.dg", "--", "--no-symmetry"],
+    ] {
         let full = stdout(p.run(args));
-        assert!(full.contains("RESULT: PASS") && !full.contains("interchangeable"), "{full}");
+        assert!(
+            full.contains("RESULT: PASS") && !full.contains("interchangeable"),
+            "{full}"
+        );
     }
 }
 
@@ -193,12 +205,22 @@ fn the_language_page_is_a_model_that_passes_and_whose_claims_miss_nothing() {
     p.file("language.dg", &String::from_utf8(page.stdout).unwrap());
     for command in ["test", "audit"] {
         let run = p.cmd().args([command, "language.dg"]).output().unwrap();
-        assert!(run.status.success(), "{command}: {}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(
+            run.status.success(),
+            "{command}: {}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
     let agents = p.cmd().args(["help", "agents"]).output().unwrap();
     assert!(String::from_utf8_lossy(&agents.stdout).contains("danger help language"));
-    let check = p.cmd().args(["check", "language.dg", "--json"]).output().unwrap();
-    assert!(String::from_utf8_lossy(&check.stdout).contains(r#""next":["danger audit language.dg","danger prove language.dg"]"#));
+    let check = p
+        .cmd()
+        .args(["check", "language.dg", "--json"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&check.stdout)
+        .contains(r#""next":["danger audit language.dg","danger prove language.dg"]"#));
 }
 
 #[test]
@@ -500,10 +522,15 @@ fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
         "{data}"
     );
     let exact = stdout(p.run(&["check", "my counter.dg", "--max-states=20", "--json"]));
-    assert!(exact.contains("\"states\":20,") && exact.contains("\"outcome\":\"pass\""), "{exact}");
+    assert!(
+        exact.contains("\"states\":20,") && exact.contains("\"outcome\":\"pass\""),
+        "{exact}"
+    );
     let short = p.run(&["check", "my counter.dg", "--max-states=19", "--json"]);
     assert_eq!(short.status.code(), Some(2));
-    assert!(String::from_utf8(short.stdout).unwrap().contains("\"states\":19,"));
+    assert!(String::from_utf8(short.stdout)
+        .unwrap()
+        .contains("\"states\":19,"));
     #[cfg(target_pointer_width = "64")]
     stdout(p.run(&["check", "my counter.dg", "--max-states=4294967297"]));
     let bad = p.run(&["test", "my counter.dg", "--max-states=1", "--json"]);
@@ -532,9 +559,19 @@ invariant all_zero: !chosen;
 expect [] => violates all_zero;
 "#,
     );
-    let data = stdout(p.run(&["test", "wide.dg", "--explorer=local", "--max-states=4", "--json"]));
+    let data = stdout(p.run(&[
+        "test",
+        "wide.dg",
+        "--explorer=local",
+        "--max-states=4",
+        "--json",
+    ]));
     assert_eq!(data.matches("\"matched\":true").count(), 2, "{data}");
-    assert_eq!(data.matches("\"verdict\":\"violates all_zero\"").count(), 2, "{data}");
+    assert_eq!(
+        data.matches("\"verdict\":\"violates all_zero\"").count(),
+        2,
+        "{data}"
+    );
 }
 
 #[test]
@@ -554,7 +591,11 @@ expect [] => assertion;
     let check = p.run(&["check", "finite.dg", "--explorer=local"]);
     assert_eq!(check.status.code(), Some(2));
     let text = String::from_utf8(check.stdout).unwrap();
-    assert!(text.contains("RESULT: INCOMPLETE") && text.contains("local steps without reaching another operation"), "{text}");
+    assert!(
+        text.contains("RESULT: INCOMPLETE")
+            && text.contains("local steps without reaching another operation"),
+        "{text}"
+    );
     assert!(!text.contains("ASSERTION FAILED"), "{text}");
     assert!(!String::from_utf8_lossy(&check.stderr).contains("--max-states"));
     let test = p.run(&["test", "finite.dg", "--explorer=local", "--json"]);
@@ -562,8 +603,17 @@ expect [] => assertion;
     let data = String::from_utf8(test.stdout).unwrap();
     assert!(data.contains("\"complete\":false"), "{data}");
     assert_eq!(data.matches("\"matched\":false").count(), 2, "{data}");
-    assert_eq!(data.matches("\"outcome\":\"incomplete\",\"verdict\":null").count(), 2, "{data}");
-    assert_eq!(data.matches("local step limit reached").count(), 2, "{data}");
+    assert_eq!(
+        data.matches("\"outcome\":\"incomplete\",\"verdict\":null")
+            .count(),
+        2,
+        "{data}"
+    );
+    assert_eq!(
+        data.matches("local step limit reached").count(),
+        2,
+        "{data}"
+    );
 }
 
 #[test]
@@ -592,7 +642,10 @@ fn deferred_checks_are_labeled_and_explain_how_to_run_them() {
     );
     let notice = error(p.run(&["check", "unwinds.dg", "--variant", "no_ticket"]));
     assert!(notice.contains("No verdict was produced"), "{notice}");
-    assert!(notice.contains("danger check unwinds.dg --explorer mir --variant no_ticket"), "{notice}");
+    assert!(
+        notice.contains("danger check unwinds.dg --explorer mir --variant no_ticket"),
+        "{notice}"
+    );
     assert!(stdout(p.run(&["example"])).contains("experimental"));
     let out = stdout(p.run(&["test", "unwinds.dg"]));
     assert!(
@@ -754,7 +807,15 @@ fn list_models_without_a_compiler_host_or_cache() {
     let human = plan(&["my counter.dg"]);
     assert!(human.contains("danger check 'my counter.dg' --fine --variant racy"));
     assert!(human.contains("4 planned") && human.contains("No checks were run"));
-    let json = plan(&["--json", "--explorer", "mir", "--module", "model", "--fine", "--max-states=3"]);
+    let json = plan(&[
+        "--json",
+        "--explorer",
+        "mir",
+        "--module",
+        "model",
+        "--fine",
+        "--max-states=3",
+    ]);
     assert_eq!(json.lines().count(), 1);
     assert!(
         json.contains("\"planned\":2") && !json.contains("\"passed\""),
@@ -809,10 +870,15 @@ fn local_expectation_uses_one_exact_verdict_for_each_explorer() {
     assert_eq!(local.matches(r#""expected":"deadlock""#).count(), 2);
     let failed = p.run(&["check", "wait.dg", "--variant", "miss"]);
     assert_eq!(failed.status.code(), Some(1));
-    assert!(String::from_utf8(failed.stderr).unwrap().contains("expects `deadlock`"));
+    assert!(String::from_utf8(failed.stderr)
+        .unwrap()
+        .contains("expects `deadlock`"));
 
     let mir = stdout(p.run(&["test", "wait.dg", "--explorer", "mir", "--list", "--json"]));
-    assert!(mir.contains(r#""planned":2"#) && mir.contains(r#""expected":"violates delivered""#), "{mir}");
+    assert!(
+        mir.contains(r#""planned":2"#) && mir.contains(r#""expected":"violates delivered""#),
+        "{mir}"
+    );
     assert!(!mir.contains("deadlock"), "{mir}");
     // Give MIR the exact same deadlock as the local checker. It must fail
     // the expectation, even though the local result matched.
@@ -822,40 +888,96 @@ b='DEADLOCK
 RESULT: FAIL, 3 states'
 printf 'danger-mir-v1 0 0 1 %s 0\n%s' "${#a}" "$a"
 printf 'danger-mir-v1 1 1 1 %s 0\n%s' "${#b}" "$b""#;
-    let out = p.cmd().env("DANGER_BUILD_HOST", stub)
-        .args(["test", "wait.dg", "--explorer", "mir", "--json"]).output().unwrap();
+    let out = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", stub)
+        .args(["test", "wait.dg", "--explorer", "mir", "--json"])
+        .output()
+        .unwrap();
     let json = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(1), "{json}\n{}", String::from_utf8_lossy(&out.stderr));
-    assert!(json.contains(r#""matched":false"#) && json.contains(r#""verdict":"deadlock""#)
-        && json.contains(r#""expected":"violates delivered""#), "{json}");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{json}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        json.contains(r#""matched":false"#)
+            && json.contains(r#""verdict":"deadlock""#)
+            && json.contains(r#""expected":"violates delivered""#),
+        "{json}"
+    );
 }
 
 #[test]
 fn local_expectation_validates_attributes_even_on_an_unexecuted_mir_plan() {
     let p = Project::new("expect-local-errors");
     for (declaration, error) in [
-        ("#[expect_lcoal(deadlock)] expect [] => pass;", "expect_lcoal"),
-        ("#[expect_local(dealock)] expect [] => pass;", "unknown verdict"),
-        ("#[expect_local(violates)] expect [] => pass;", "violates(NAME)"),
-        ("#[expect_local(violates a)] expect [] => pass;", "violates(NAME)"),
-        ("#[expect_local(violates())] expect [] => pass;", "expected a name"),
-        ("#[expect_local(violates(misspelled))] expect [] => pass;", "unknown rule"),
-        ("#[expect_local(deadlock, pass)] expect [] => pass;", "expected `)`"),
-        ("#[expect_local(deadlock)] #[expect_local(pass)] expect [] => pass;", "duplicate"),
+        (
+            "#[expect_lcoal(deadlock)] expect [] => pass;",
+            "expect_lcoal",
+        ),
+        (
+            "#[expect_local(dealock)] expect [] => pass;",
+            "unknown verdict",
+        ),
+        (
+            "#[expect_local(violates)] expect [] => pass;",
+            "violates(NAME)",
+        ),
+        (
+            "#[expect_local(violates a)] expect [] => pass;",
+            "violates(NAME)",
+        ),
+        (
+            "#[expect_local(violates())] expect [] => pass;",
+            "expected a name",
+        ),
+        (
+            "#[expect_local(violates(misspelled))] expect [] => pass;",
+            "unknown rule",
+        ),
+        (
+            "#[expect_local(deadlock, pass)] expect [] => pass;",
+            "expected `)`",
+        ),
+        (
+            "#[expect_local(deadlock)] #[expect_local(pass)] expect [] => pass;",
+            "duplicate",
+        ),
         ("#[slow] #[slow] expect [] => pass;", "duplicate"),
-        ("#[expect_local(deadlock)] expect [a,b] => pass; expect [b,a] => deadlock;", "duplicate"),
-        ("#[expect_local(deadlock)] expect [a,a] => pass;", "duplicate"),
+        (
+            "#[expect_local(deadlock)] expect [a,b] => pass; expect [b,a] => deadlock;",
+            "duplicate",
+        ),
+        (
+            "#[expect_local(deadlock)] expect [a,a] => pass;",
+            "duplicate",
+        ),
     ] {
-        p.file("wait.dg", &format!("variant a; variant b; proc p {{}} {declaration}"));
+        p.file(
+            "wait.dg",
+            &format!("variant a; variant b; proc p {{}} {declaration}"),
+        );
         let out = p.run(&["test", "wait.dg", "--explorer", "mir", "--list", "--json"]);
         let json = String::from_utf8(out.stdout).unwrap();
         assert_eq!(out.status.code(), Some(4), "{declaration}\n{json}");
-        assert!(json.contains(error) && json.contains(r#""outcome":"error""#), "{json}");
+        assert!(
+            json.contains(error) && json.contains(r#""outcome":"error""#),
+            "{json}"
+        );
     }
-    p.file("wait.dg", "variant miss; proc worker {} property sent: eventually true;
-        #[slow] #[expect_local(violates(sent))] expect [miss] => pass;");
+    p.file(
+        "wait.dg",
+        "variant miss; proc worker {} property sent: eventually true;
+        #[slow] #[expect_local(violates(sent))] expect [miss] => pass;",
+    );
     let plan = stdout(p.run(&["test", "wait.dg", "--explorer", "local", "--list", "--json"]));
-    assert_eq!(plan.matches(r#""expected":"violates sent""#).count(), 2, "{plan}");
+    assert_eq!(
+        plan.matches(r#""expected":"violates sent""#).count(),
+        2,
+        "{plan}"
+    );
     let quick = stdout(p.run(&["test", "wait.dg", "--list", "--quick", "--json"]));
     assert!(quick.contains(r#""planned":0,"skipped":1"#), "{quick}");
 }
@@ -867,33 +989,64 @@ fn mir_script_success_is_a_replay_even_with_an_older_toolchain() {
     p.file("model.dg", "proc worker {} expect [] => pass;");
     let run = |text: &str, code: i32, args: &[&str]| {
         p.file("response", &format!("{RULES}\n{text}"));
-        let output = p.cmd()
-            .env("DANGER_BUILD_HOST", "cat > request; cat response; exit \"$code\"")
+        let output = p
+            .cmd()
+            .env(
+                "DANGER_BUILD_HOST",
+                "cat > request; cat response; exit \"$code\"",
+            )
             .env("code", code.to_string())
             .args(["check", "model.dg", "--explorer", "mir"])
             .args(args)
-            .output().unwrap();
+            .output()
+            .unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         let expected = if text.contains("INCOMPLETE") { 2 } else { code };
-        assert_eq!(output.status.code(), Some(expected), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{text}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         text
     };
     for word in ["REPLAYED", "PASS"] {
         let response = format!("Replay:\n  stopped after the script's 1 picks\nRESULT: {word}, 0 states, 0 transitions\n");
         let json = run(&response, 0, &["--json", "--", "--replay", "0"]);
-        assert!(json.contains(r#""outcome":"replayed","verdict":null,"states":0,"exit_code":0"#), "{json}");
+        assert!(
+            json.contains(r#""outcome":"replayed","verdict":null,"states":0,"exit_code":0"#),
+            "{json}"
+        );
         assert!(!json.contains("RESULT: PASS"), "{json}");
         let human = run(&response, 0, &["--", "--replay", "0"]);
-        assert!(human.contains("RESULT: REPLAYED, 0 states") && !human.contains("RESULT: PASS"), "{human}");
+        assert!(
+            human.contains("RESULT: REPLAYED, 0 states") && !human.contains("RESULT: PASS"),
+            "{human}"
+        );
     }
     let full = run("Replay:\nRESULT: PASS, 7 states", 0, &["--json"]);
-    assert!(full.contains(r#""outcome":"pass","verdict":"pass","states":7"#), "{full}");
-    let fail = run("Replay:\n  INVARIANT VIOLATED: `safe`\nRESULT: FAIL, 0 states", 1,
-        &["--json", "--", "--replay", "0"]);
-    assert!(fail.contains(r#""outcome":"fail","verdict":"violates safe""#), "{fail}");
-    let bad = run("Replay:\n  REPLAY DIVERGED\nRESULT: INCOMPLETE, 0 states", 1,
-        &["--json", "--", "--replay", "99"]);
-    assert!(bad.contains(r#""outcome":"incomplete","verdict":null"#), "{bad}");
+    assert!(
+        full.contains(r#""outcome":"pass","verdict":"pass","states":7"#),
+        "{full}"
+    );
+    let fail = run(
+        "Replay:\n  INVARIANT VIOLATED: `safe`\nRESULT: FAIL, 0 states",
+        1,
+        &["--json", "--", "--replay", "0"],
+    );
+    assert!(
+        fail.contains(r#""outcome":"fail","verdict":"violates safe""#),
+        "{fail}"
+    );
+    let bad = run(
+        "Replay:\n  REPLAY DIVERGED\nRESULT: INCOMPLETE, 0 states",
+        1,
+        &["--json", "--", "--replay", "99"],
+    );
+    assert!(
+        bad.contains(r#""outcome":"incomplete","verdict":null"#),
+        "{bad}"
+    );
 }
 
 #[cfg(unix)]
@@ -901,23 +1054,66 @@ fn mir_script_success_is_a_replay_even_with_an_older_toolchain() {
 fn mir_script_cannot_satisfy_an_expected_pass_or_prove_a_model() {
     let p = Project::new("script-expect");
     p.file("model.dg", "proc worker {} expect [] => pass;");
-    p.file("response", "Replay:\nRESULT: PASS, 0 states, 0 transitions\n");
-    let output = p.cmd().env("DANGER_BUILD_HOST", r#"cat >/dev/null
+    p.file(
+        "response",
+        "Replay:\nRESULT: PASS, 0 states, 0 transitions\n",
+    );
+    let output = p
+        .cmd()
+        .env(
+            "DANGER_BUILD_HOST",
+            r#"cat >/dev/null
 printf 'danger-mir-v1 0 0 1 %s 0\n' "$(wc -c <response)"
-cat response"#)
-        .args(["test", "model.dg", "--explorer", "mir", "--json", "--", "--replay", "0"])
-        .output().unwrap();
+cat response"#,
+        )
+        .args([
+            "test",
+            "model.dg",
+            "--explorer",
+            "mir",
+            "--json",
+            "--",
+            "--replay",
+            "0",
+        ])
+        .output()
+        .unwrap();
     let json = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(1), "{json}\n{}", String::from_utf8_lossy(&output.stderr));
-    assert!(json.contains(r#""passed":0,"failed":1"#) && json.contains(r#""complete":false"#)
-        && json.contains(r#""matched":false"#) && json.contains(r#""outcome":"replayed","verdict":null"#)
-        && !json.contains("RESULT: PASS"), "{json}");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{json}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        json.contains(r#""passed":0,"failed":1"#)
+            && json.contains(r#""complete":false"#)
+            && json.contains(r#""matched":false"#)
+            && json.contains(r#""outcome":"replayed","verdict":null"#)
+            && !json.contains("RESULT: PASS"),
+        "{json}"
+    );
 
-    let proof = p.cmd().env("DANGER_BUILD_HOST", "cat > unexpected")
-        .args(["check", "model.dg", "--explorer", "mir", "--prove", "--json", "--", "--replay", "0"])
-        .output().unwrap();
+    let proof = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", "cat > unexpected")
+        .args([
+            "check",
+            "model.dg",
+            "--explorer",
+            "mir",
+            "--prove",
+            "--json",
+            "--",
+            "--replay",
+            "0",
+        ])
+        .output()
+        .unwrap();
     assert_eq!(proof.status.code(), Some(4));
-    assert!(String::from_utf8(proof.stdout).unwrap().contains(r#""outcome":"error","verdict":null"#));
+    assert!(String::from_utf8(proof.stdout)
+        .unwrap()
+        .contains(r#""outcome":"error","verdict":null"#));
     assert!(!p.0.join("unexpected").exists());
 }
 
@@ -928,31 +1124,52 @@ fn mir_script_selects_one_module_and_never_certifies_a_package() {
     p.file("Cargo.toml", APP);
     p.file("src/main.rs", "mod one; mod two; fn main() {}");
     for module in ["one", "two"] {
-        p.file(&format!("src/{module}.dg"), "proc worker {} expect [] => pass;");
+        p.file(
+            &format!("src/{module}.dg"),
+            "proc worker {} expect [] => pass;",
+        );
     }
-    let run = |extra: &[&str]| p.cmd()
+    let run = |extra: &[&str]| {
+        p.cmd()
         .env("DANGER_BUILD_HOST", "cat > request; echo 'Replay:'; echo \"$rules\"; echo 'RESULT: PASS, 0 states, 0 transitions'")
         .env("rules", RULES)
-        .args(["check", "--explorer", "mir", "--json"]).args(extra).output().unwrap();
+        .args(["check", "--explorer", "mir", "--json"]).args(extra).output().unwrap()
+    };
     let ambiguous = run(&["--", "--replay", "0"]);
     assert_eq!(ambiguous.status.code(), Some(4));
-    assert!(String::from_utf8(ambiguous.stdout).unwrap().contains("--module"));
+    assert!(String::from_utf8(ambiguous.stdout)
+        .unwrap()
+        .contains("--module"));
     assert!(!p.0.join("request").exists());
 
     p.file("schedule picks.txt", "do-not-upload-this-text");
-    let chosen = stdout(run(&["--module", "two", "--", "--replay", "@schedule picks.txt"]));
-    assert!(chosen.contains(r#""module":"two""#)
-        && chosen.contains(r#""outcome":"replayed","verdict":null"#), "{chosen}");
+    let chosen = stdout(run(&[
+        "--module",
+        "two",
+        "--",
+        "--replay",
+        "@schedule picks.txt",
+    ]));
+    assert!(
+        chosen.contains(r#""module":"two""#)
+            && chosen.contains(r#""outcome":"replayed","verdict":null"#),
+        "{chosen}"
+    );
     let request = fs::read_to_string(p.0.join("request")).unwrap();
-    assert!(request.contains("'@schedule picks.txt'") && !request.contains("do-not-upload-this-text"));
+    assert!(
+        request.contains("'@schedule picks.txt'") && !request.contains("do-not-upload-this-text")
+    );
 
     // Even if the host unexpectedly replays a script, a batch needs search verdicts.
     let batch = run(&[]);
     let json = String::from_utf8(batch.stdout).unwrap();
     assert_eq!(batch.status.code(), Some(2), "{json}");
-    assert!(json.contains(r#""outcome":"incomplete","verdict":null"#)
-        && json.contains(r#""passed":0,"failed":2,"complete":false"#)
-        && !json.contains("RESULT: PASS"), "{json}");
+    assert!(
+        json.contains(r#""outcome":"incomplete","verdict":null"#)
+            && json.contains(r#""passed":0,"failed":2,"complete":false"#)
+            && !json.contains("RESULT: PASS"),
+        "{json}"
+    );
 }
 
 #[cfg(unix)]
@@ -1010,7 +1227,12 @@ source "$capture"
         .output()
         .unwrap();
     let json = String::from_utf8(result.stdout).unwrap();
-    assert!(json.contains("\"passed\":1,\"failed\":1") && json.contains(r#""verdict":"violates nothing_lost""#) && json.contains(r#""outcome":"refused""#), "{json}");
+    assert!(
+        json.contains("\"passed\":1,\"failed\":1")
+            && json.contains(r#""verdict":"violates nothing_lost""#)
+            && json.contains(r#""outcome":"refused""#),
+        "{json}"
+    );
     assert_eq!(
         fs::read_to_string(p.0.join("connections")).unwrap(),
         "connected\n"
@@ -1250,7 +1472,8 @@ fn mixed_cargo_hints_only_after_a_failed_human_build() {
     let e = String::from_utf8_lossy(&result.stderr);
     assert!(!result.status.success(), "{e}");
     assert!(
-        e.contains("To fall back to rustc, run:") || (e.contains("E0583") && e.contains("queue.dg")),
+        e.contains("To fall back to rustc, run:")
+            || (e.contains("E0583") && e.contains("queue.dg")),
         "{e}"
     );
     for args in [
@@ -1262,7 +1485,9 @@ fn mixed_cargo_hints_only_after_a_failed_human_build() {
         assert!(!result.status.success(), "{e}");
         assert!(
             e.contains("To fall back to rustc, run:")
-                || (e.contains("E0583") && e.contains("queue.dg") && e.contains("--backend rattle")),
+                || (e.contains("E0583")
+                    && e.contains("queue.dg")
+                    && e.contains("--backend rattle")),
             "{e}"
         );
     }
@@ -1492,7 +1717,10 @@ exec "$real_cargo" "$@"
     fs::remove_file(p.0.join("trace")).unwrap();
     stdout(run(&["--frozen"]));
     let calls = fs::read_to_string(p.0.join("trace")).unwrap();
-    assert!(calls.starts_with("metadata ") && calls.lines().count() == 1, "{calls}");
+    assert!(
+        calls.starts_with("metadata ") && calls.lines().count() == 1,
+        "{calls}"
+    );
 }
 
 #[test]
@@ -1797,13 +2025,18 @@ exit 1"#,
     let trace = String::from_utf8(human.stdout).unwrap();
     assert_eq!(trace.matches("RESULT: INCOMPLETE").count(), 1, "{trace}");
     let message = String::from_utf8(human.stderr).unwrap();
-    assert!(message.contains("exploring schedules") && trace.contains("next: check again with --max-states 262144"), "{message}\n{trace}");
+    assert!(
+        message.contains("exploring schedules")
+            && trace.contains("next: check again with --max-states 262144"),
+        "{message}\n{trace}"
+    );
     let json = run(true);
     assert_eq!(json.status.code(), Some(2));
     let report = String::from_utf8(json.stdout).unwrap();
     assert_eq!(report.lines().count(), 1);
     assert!(
-        report.contains(r#""outcome":"incomplete","verdict":null"#) && report.contains(r#""next":"check again with --max-states 262144""#),
+        report.contains(r#""outcome":"incomplete","verdict":null"#)
+            && report.contains(r#""next":"check again with --max-states 262144""#),
         "{report}"
     );
 }
@@ -2359,10 +2592,7 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
             .output()
             .unwrap(),
     );
-    for part in [
-        "Explore all models locally",
-        "No Rattle setup needed",
-    ] {
+    for part in ["Explore all models locally", "No Rattle setup needed"] {
         assert!(configured.contains(part), "{configured}");
     }
     assert!(!p.0.join("cache").exists() && !p.0.join("target").exists());
@@ -2422,7 +2652,9 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
     );
     let verbose = p.run(&["check", "--max-states=16", "--verbose"]);
     assert_eq!(verbose.status.code(), Some(2));
-    assert!(String::from_utf8(verbose.stdout).unwrap().contains("stopped after"));
+    assert!(String::from_utf8(verbose.stdout)
+        .unwrap()
+        .contains("stopped after"));
     stdout(p.run(&retry.split_whitespace().collect::<Vec<_>>()));
     let small = p.run(&["check", "--max-states=1", "--json"]);
     assert_eq!(small.status.code(), Some(2));
@@ -2504,7 +2736,8 @@ fn users_can_preview_a_mir_only_model_before_setting_up_the_host() {
             .unwrap(),
     );
     assert!(
-        configured.contains("with Rattle where one needs its package") && !configured.contains("--explorer local"),
+        configured.contains("with Rattle where one needs its package")
+            && !configured.contains("--explorer local"),
         "{configured}"
     );
     let plan = stdout(
@@ -2514,14 +2747,13 @@ fn users_can_preview_a_mir_only_model_before_setting_up_the_host() {
             .output()
             .unwrap(),
     );
-    let planned = plan
-        .split("\"planned\":")
-        .nth(1)
-        .and_then(|tail| tail.split(&[',', '}'][..]).next().and_then(|v| v.parse::<usize>().ok()));
+    let planned = plan.split("\"planned\":").nth(1).and_then(|tail| {
+        tail.split(&[',', '}'][..])
+            .next()
+            .and_then(|v| v.parse::<usize>().ok())
+    });
     assert!(
-        plan.contains(r#""explorer":"mir""#)
-            && plan.contains(r#""planned":"#)
-            && planned.is_some(),
+        plan.contains(r#""explorer":"mir""#) && plan.contains(r#""planned":"#) && planned.is_some(),
         "{plan}"
     );
     let failure = error(p.run(&["check"]));
@@ -2795,37 +3027,68 @@ fn a_new_rust_user_can_follow_the_suggested_commands_through_an_expected_failure
 #[test]
 fn a_mir_pass_does_not_stand_on_relaxed_accesses_that_race() {
     let p = Project::new("relaxed-mir");
-    p.file("response", &format!("{RULES}\nRESULT: PASS, 99 states, 245 transitions\n"));
-    let model = |flag: &str, data: &str| format!(
-        "shared data: u64 = 0; shared flag: bool = false;\n\
+    p.file(
+        "response",
+        &format!("{RULES}\nRESULT: PASS, 99 states, 245 transitions\n"),
+    );
+    let model = |flag: &str, data: &str| {
+        format!(
+            "shared data: u64 = 0; shared flag: bool = false;\n\
          proc w {{ store{data} data = 42; store{flag} flag = true; }}\n\
          proc r {{ load@acquire flag until |v| v; let d = load{data} data; assert!(d == 42); }}\n\
          expect [] => pass;"
-    );
+        )
+    };
     let run = |name: &str, args: &[&str]| {
-        let output = p.cmd()
+        let output = p
+            .cmd()
             .env("DANGER_BUILD_HOST", "cat > /dev/null; cat response")
-            .args(["check", name, "--explorer", "mir"]).args(args).output().unwrap();
-        (output.status.code(), String::from_utf8(output.stdout).unwrap())
+            .args(["check", name, "--explorer", "mir"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
     };
     p.file("relaxed.dg", &model("@relaxed", "@relaxed"));
     let (code, text) = run("relaxed.dg", &[]);
     assert_eq!(code, Some(3), "{text}");
-    assert!(text.contains("RESULT: REFUSED, 99 states") && text.contains("`shared data`") && !text.contains("RESULT: PASS"), "{text}");
+    assert!(
+        text.contains("RESULT: REFUSED, 99 states")
+            && text.contains("`shared data`")
+            && !text.contains("RESULT: PASS"),
+        "{text}"
+    );
     let (_, json) = run("relaxed.dg", &["--json"]);
-    assert!(json.contains(r#""outcome":"refused","verdict":null,"states":99"#), "{json}");
+    assert!(
+        json.contains(r#""outcome":"refused","verdict":null,"states":99"#),
+        "{json}"
+    );
     p.file("mixed.dg", &model("@release", "@relaxed"));
     assert_eq!(run("mixed.dg", &[]).0, Some(3));
-    p.file("release.dg", "shared x: u8 = 0; shared y: u8 = 0; proc w { store@release x = 1; store y = 1; }");
+    p.file(
+        "release.dg",
+        "shared x: u8 = 0; shared y: u8 = 0; proc w { store@release x = 1; store y = 1; }",
+    );
     let (code, text) = run("release.dg", &[]);
-    assert!(code == Some(3) && text.contains("a `@release` at line 1 beside a sequentially consistent operation"), "{text}");
+    assert!(
+        code == Some(3)
+            && text.contains("a `@release` at line 1 beside a sequentially consistent operation"),
+        "{text}"
+    );
     p.file("plain.dg", "shared x: u8 = 0; proc w { store x = 1; }");
     let (code, text) = run("plain.dg", &[]);
     assert!(code == Some(0) && text.contains("RESULT: PASS"), "{text}");
     for (name, body, wanted) in [
         ("loose.rs", "x.store(1, Relaxed)", 3),
         ("spin.rs", "x.swap(1, Ordering::Acquire)", 3),
-        ("exchange.rs", "x.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)", 0),
+        (
+            "exchange.rs",
+            "x.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)",
+            0,
+        ),
         ("ordered.rs", "x.store(1, Ordering::Release)", 0),
         ("chooses.rs", "std::danger::choose(0..3)", 3),
     ] {
@@ -2834,11 +3097,21 @@ fn a_mir_pass_does_not_stand_on_relaxed_accesses_that_race() {
         assert_eq!(code, Some(wanted), "{name}: {text}");
     }
 
-    p.file("response", "INVARIANT VIOLATED: `safe`\nRESULT: FAIL, 9 states\n");
-    let output = p.cmd().env("DANGER_BUILD_HOST", "cat > /dev/null; cat response; exit 1")
-        .args(["check", "relaxed.dg", "--explorer", "mir", "--json"]).output().unwrap();
+    p.file(
+        "response",
+        "INVARIANT VIOLATED: `safe`\nRESULT: FAIL, 9 states\n",
+    );
+    let output = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", "cat > /dev/null; cat response; exit 1")
+        .args(["check", "relaxed.dg", "--explorer", "mir", "--json"])
+        .output()
+        .unwrap();
     let json = String::from_utf8(output.stdout).unwrap();
-    assert!(json.contains(r#""outcome":"fail","verdict":"violates safe""#), "{json}");
+    assert!(
+        json.contains(r#""outcome":"fail","verdict":"violates safe""#),
+        "{json}"
+    );
 }
 
 /// What stopped agents who had read only the language page.
@@ -2847,7 +3120,14 @@ fn a_model_written_from_the_language_page_gets_answers_it_can_use() {
     let p = Project::new("first-model");
     let said = |args: &[&str]| {
         let run = p.cmd().args(args).output().unwrap();
-        (run.status.code(), format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr)))
+        (
+            run.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            ),
+        )
     };
     let bank = |verdict: &str| {
         format!(
@@ -2869,7 +3149,10 @@ fn a_model_written_from_the_language_page_gets_answers_it_can_use() {
     assert_eq!(code, Some(0), "{text}");
     p.file("named.dg", &bank("violates deadlock"));
     let (code, text) = said(&["test", "named.dg"]);
-    assert!(code == Some(4) && text.contains("write `=> deadlock`"), "{text}");
+    assert!(
+        code == Some(4) && text.contains("write `=> deadlock`"),
+        "{text}"
+    );
 
     let mail = |claim: &str| {
         format!(
@@ -2881,21 +3164,47 @@ fn a_model_written_from_the_language_page_gets_answers_it_can_use() {
     };
     p.file("mail.dg", &mail("x < 2 && adder[0].seen < 2"));
     let (code, text) = said(&["check", "mail.dg", "--json"]);
-    assert!(code == Some(0) && text.contains(r#""not_checked":"`helps` is a lemma"#), "{text}");
+    assert!(
+        code == Some(0) && text.contains(r#""not_checked":"`helps` is a lemma"#),
+        "{text}"
+    );
     p.file("set.dg", &mail("adder.seen < 2"));
     let (code, text) = said(&["check", "set.dg"]);
-    assert!(code == Some(4) && text.contains("write `adder[0].seen`"), "{text}");
+    assert!(
+        code == Some(4) && text.contains("write `adder[0].seen`"),
+        "{text}"
+    );
 
     let (_, page) = said(&["help", "agents"]);
-    assert!(page.contains("](https://github.com/JackDanger/danger/blob/main/docs/") && !page.contains("](docs/") && !page.contains("CONTRIBUTING"));
+    assert!(
+        page.contains("](https://github.com/JackDanger/danger/blob/main/docs/")
+            && !page.contains("](docs/")
+            && !page.contains("CONTRIBUTING")
+    );
 }
 
 #[test]
 fn a_reader_who_stops_reading_ends_the_command_quietly() {
     let p = Project::new("closed-pipe");
-    p.file("one.dg", "shared x: u8 = 0; proc p { store x = 1; } invariant c: x < 2;");
-    let mut child = p.cmd().args(["check", "one.dg"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    p.file(
+        "one.dg",
+        "shared x: u8 = 0; proc p { store x = 1; } invariant c: x < 2;",
+    );
+    let mut child = p
+        .cmd()
+        .args(["check", "one.dg"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
     drop(child.stdout.take());
     let out = child.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stderr).matches("panicked").count(), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .matches("panicked")
+            .count(),
+        0,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

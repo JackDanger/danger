@@ -8,12 +8,28 @@ use crate::ast::{Fairness, Proc, Program, Temporal, Tokens};
 
 use super::Finding;
 
-pub(super) fn analyze(module: &str, program: &Program, liveness_checked: bool, mode: &str) -> Vec<Finding> {
-    if program.properties.is_empty() && program.fairness.is_empty() && program.recoveries.is_empty() {
+pub(super) fn analyze(
+    module: &str,
+    program: &Program,
+    liveness_checked: bool,
+    mode: &str,
+) -> Vec<Finding> {
+    if program.properties.is_empty() && program.fairness.is_empty() && program.recoveries.is_empty()
+    {
         return Vec::new();
     }
-    let weak: Vec<String> = program.procs.iter().filter(|p| !p.unfair).map(proc_label).collect();
-    let unfair: Vec<String> = program.procs.iter().filter(|p| p.unfair).map(proc_label).collect();
+    let weak: Vec<String> = program
+        .procs
+        .iter()
+        .filter(|p| !p.unfair)
+        .map(proc_label)
+        .collect();
+    let unfair: Vec<String> = program
+        .procs
+        .iter()
+        .filter(|p| p.unfair)
+        .map(proc_label)
+        .collect();
     let strong: Vec<String> = program
         .fairness
         .iter()
@@ -41,7 +57,10 @@ pub(super) fn analyze(module: &str, program: &Program, liveness_checked: bool, m
     };
     let mut fair_note = String::new();
     if !weak.is_empty() {
-        fair_note.push_str(&format!(" weak fairness for {} (every process not marked `unfair`);", weak.join(", ")));
+        fair_note.push_str(&format!(
+            " weak fairness for {} (every process not marked `unfair`);",
+            weak.join(", ")
+        ));
     }
     if !unfair.is_empty() {
         fair_note.push_str(&format!(" no fairness assumed for {};", unfair.join(", ")));
@@ -96,5 +115,9 @@ fn proc_label(p: &Proc) -> String {
 }
 
 fn tokens(tokens: &Tokens) -> String {
-    tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("")
+    tokens
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join("")
 }

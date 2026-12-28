@@ -14,7 +14,9 @@ fn unambiguous(value: &Json) -> bool {
     match value {
         Json::Object(fields) => {
             let mut seen = BTreeSet::new();
-            fields.iter().all(|(key, value)| seen.insert(key) && unambiguous(value))
+            fields
+                .iter()
+                .all(|(key, value)| seen.insert(key) && unambiguous(value))
         }
         Json::Array(values) => values.iter().all(unambiguous),
         _ => true,
@@ -68,7 +70,9 @@ pub(super) fn check(
         "modules_with_errors_among_dependencies",
         "not_admitted",
     ];
-    if problems.iter().any(|k| report.get("sums").get(k) != &Json::Number(0.0))
+    if problems
+        .iter()
+        .any(|k| report.get("sums").get(k) != &Json::Number(0.0))
         || Path::new(report.get("project").text()) != root.join("antt-project.json")
         || Path::new(lib.get("src").text()) != src
         || lib.get("name").text() != library
@@ -78,7 +82,10 @@ pub(super) fn check(
         || report.get("trust").get("on_trust_by_module") != &Json::Array(Vec::new())
         || !matches!(report.get("trust").get("native_extensions"), Json::Array(exts) if exts.iter().all(|e| e.text() == "nat"))
     {
-        return Err("AnTT report covers the wrong project, unchecked files, or additional assumptions".into());
+        return Err(
+            "AnTT report covers the wrong project, unchecked files, or additional assumptions"
+                .into(),
+        );
     }
 
     let mut missing: BTreeSet<_> = files.keys().map(|file| src.join(file)).collect();
@@ -106,10 +113,15 @@ pub(super) fn check(
         if module.get("library").text() == library {
             let file = Path::new(module.get("file").text());
             if !missing.remove(file) {
-                return Err(format!("unexpected or repeated AnTT source {}", file.display()));
+                return Err(format!(
+                    "unexpected or repeated AnTT source {}",
+                    file.display()
+                ));
             }
             match counts.get("admitted") {
-                Json::Number(n) if n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(n) => admitted += *n as u64,
+                Json::Number(n) if n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(n) => {
+                    admitted += *n as u64
+                }
                 _ => return Err(format!("missing declaration count for AnTT module {name}")),
             }
         }
@@ -127,7 +139,9 @@ pub(super) fn check(
             .strings()
             .into_iter()
             .collect::<BTreeSet<_>>();
-        if generated.lemmas.iter().any(|lemma| !names.contains(lemma)) || admitted < generated.lemmas.len() as u64 {
+        if generated.lemmas.iter().any(|lemma| !names.contains(lemma))
+            || admitted < generated.lemmas.len() as u64
+        {
             return Err("AnTT did not check every generated lemma".into());
         }
     }
@@ -141,7 +155,9 @@ fn diagnostic(report: &Json, src: &Path, source: Source<'_>) -> Option<String> {
             for error in decl.get("errors").array() {
                 let span = error.get("span");
                 let path = Path::new(span.get("file").text());
-                let Ok(relative) = path.strip_prefix(src) else { continue };
+                let Ok(relative) = path.strip_prefix(src) else {
+                    continue;
+                };
                 let Some(Json::Number(n)) = span.get("start").array().first() else {
                     continue;
                 };

@@ -167,7 +167,8 @@ impl CargoGuide {
     }
 
     pub(super) fn runs_locally(&self) -> bool {
-        models::default_for(self.models.iter().flatten().map(|(_, path)| path)) == Explorer::Prototype
+        models::default_for(self.models.iter().flatten().map(|(_, path)| path))
+            == Explorer::Prototype
     }
 
     /// Offer a runnable example in the package, even from a subdirectory.
@@ -258,7 +259,8 @@ impl CargoGuide {
     }
 
     fn models_guide(&self, entries: &[(String, PathBuf)]) {
-        let local = models::default_for(entries.iter().map(|(_, path)| path)) == Explorer::Prototype;
+        let local =
+            models::default_for(entries.iter().map(|(_, path)| path)) == Explorer::Prototype;
         let count = entries.len();
         let noun = if count == 1 { "model" } else { "models" };
         let mut blocked = 0;

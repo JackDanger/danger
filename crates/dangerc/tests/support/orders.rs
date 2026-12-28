@@ -172,19 +172,38 @@ impl State {
 
     /// Puts a write after the one at `at`.
     fn put(&mut self, me: usize, w: usize, at: usize, value: u8, follows: bool) {
-        for seen in self.seen.iter_mut().chain(self.words.iter_mut().flatten().map(|m| &mut m.seen)) {
+        for seen in self
+            .seen
+            .iter_mut()
+            .chain(self.words.iter_mut().flatten().map(|m| &mut m.seen))
+        {
             seen[w] += usize::from(seen[w] > at);
         }
         self.seen[me][w] = at + 1;
-        self.words[w].insert(at + 1, Written { value, seen: self.seen[me], follows });
+        self.words[w].insert(
+            at + 1,
+            Written {
+                value,
+                seen: self.seen[me],
+                follows,
+            },
+        );
     }
 
     /// Drops every write that nobody can read or write behind any more.
     fn forget(&mut self, weak: bool) {
         for w in 0..2 {
-            let oldest = if weak { self.seen.iter().map(|s| s[w]).min().unwrap() } else { self.words[w].len() - 1 };
+            let oldest = if weak {
+                self.seen.iter().map(|s| s[w]).min().unwrap()
+            } else {
+                self.words[w].len() - 1
+            };
             self.words[w].drain(..oldest);
-            for seen in self.seen.iter_mut().chain(self.words.iter_mut().flatten().map(|m| &mut m.seen)) {
+            for seen in self
+                .seen
+                .iter_mut()
+                .chain(self.words.iter_mut().flatten().map(|m| &mut m.seen))
+            {
                 seen[w] = seen[w].saturating_sub(oldest);
             }
             self.words[w][0].follows = false;
@@ -194,13 +213,24 @@ impl State {
     /// Every state right after the one operation at the start of the process's step. Sets `panics` if
     /// it can overflow.
     fn act(&self, me: usize, code: &[Code], weak: bool, panics: &mut bool) -> Vec<State> {
-        let Some(first) = code.get(self.at[me]) else { return Vec::new() };
+        let Some(first) = code.get(self.at[me]) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         let mut next = self.clone();
         next.at[me] += 1;
-        let from = |w: usize| if weak { self.seen[me][w]..self.words[w].len() } else { self.words[w].len() - 1..self.words[w].len() };
+        let from = |w: usize| {
+            if weak {
+                self.seen[me][w]..self.words[w].len()
+            } else {
+                self.words[w].len() - 1..self.words[w].len()
+            }
+        };
         let is_free = |w: usize, at: usize| self.words[w].get(at + 1).is_none_or(|m| !m.follows);
-        let mut read = |w: usize, k: Option<usize>, fits: &dyn Fn(u8) -> bool, update: &mut dyn FnMut(u8) -> Option<u8>| {
+        let mut read = |w: usize,
+                        k: Option<usize>,
+                        fits: &dyn Fn(u8) -> bool,
+                        update: &mut dyn FnMut(u8) -> Option<u8>| {
             for at in from(w) {
                 let value = self.words[w][at].value;
                 let written = update(value);
@@ -221,7 +251,9 @@ impl State {
         match *first {
             Code::Load(k, w) => read(w, Some(k), &|_| true, &mut |_| None),
             Code::Until(k, w, n) => read(w, Some(k), &|v| v == n, &mut |_| None),
-            Code::Update(k, w, Update::Swap(e)) => read(w, Some(k), &|_| true, &mut |_| Some(self.value(me, e))),
+            Code::Update(k, w, Update::Swap(e)) => {
+                read(w, Some(k), &|_| true, &mut |_| Some(self.value(me, e)))
+            }
             Code::Update(k, w, Update::Fetch(op, n)) => {
                 let updated = |v: u8| match op {
                     '&' => Some(v & n),
@@ -230,7 +262,8 @@ impl State {
                     '+' => v.checked_add(n),
                     _ => v.checked_sub(n),
                 };
-                *panics |= from(w).any(|at| is_free(w, at) && updated(self.words[w][at].value).is_none());
+                *panics |=
+                    from(w).any(|at| is_free(w, at) && updated(self.words[w][at].value).is_none());
                 read(w, Some(k), &|v| updated(v).is_some(), &mut |v| updated(v));
             }
             Code::Cas(w, old, new) => read(w, None, &|_| true, &mut |v| (v == old).then_some(new)),
@@ -331,7 +364,11 @@ impl Maker<'_> {
     }
 
     fn cond(&mut self, name: Name) -> Cond {
-        Cond(name, self.rng.pick(&["==", "!=", "<=", "=="]), self.number())
+        Cond(
+            name,
+            self.rng.pick(&["==", "!=", "<=", "=="]),
+            self.number(),
+        )
     }
 
     fn own(&mut self) -> Name {
@@ -344,14 +381,23 @@ impl Maker<'_> {
             0..=6 => Stmt::Load(k, w),
             7..=13 => Stmt::Store(w, self.expr()),
             14 => Stmt::Until(k, w, self.number()),
-            15 | 16 => Stmt::Update(k, w, Update::Fetch(self.rng.pick(&['&', '|', '^', '+', '-']), 1 + self.rng.below(3) as u8)),
+            15 | 16 => Stmt::Update(
+                k,
+                w,
+                Update::Fetch(
+                    self.rng.pick(&['&', '|', '^', '+', '-']),
+                    1 + self.rng.below(3) as u8,
+                ),
+            ),
             17 => Stmt::Update(k, w, Update::Swap(self.expr())),
             _ => Stmt::Cas(w, self.number(), self.number()),
         }
     }
 
     fn body(&mut self, depth: usize, most: usize) -> Vec<Stmt> {
-        (0..1 + self.rng.below(most)).map(|_| self.stmt(depth)).collect()
+        (0..1 + self.rng.below(most))
+            .map(|_| self.stmt(depth))
+            .collect()
     }
 
     fn stmt(&mut self, depth: usize) -> Stmt {
@@ -366,7 +412,11 @@ impl Maker<'_> {
             21..=22 => Stmt::Label,
             23..=32 if depth > 0 => {
                 let own = self.own();
-                let otherwise = if self.rng.chance(40) { self.body(depth - 1, 2) } else { Vec::new() };
+                let otherwise = if self.rng.chance(40) {
+                    self.body(depth - 1, 2)
+                } else {
+                    Vec::new()
+                };
                 Stmt::If(self.cond(own), self.body(depth - 1, 2), otherwise)
             }
             33..=54 if depth > 1 && !self.weak => {
@@ -407,8 +457,20 @@ impl Maker<'_> {
             6 => Claim::Eventually(self.any(procs, 2)),
             7 => Claim::EventuallyAlways(self.any(procs, 2)),
             _ => {
-                let actions = (0..1 + self.rng.below(3)).map(|_| Action(self.rng.pick(&["==", "!=", "<="]), self.number(), self.rng.chance(70).then(|| self.number()))).collect();
-                let to = if self.rng.chance(75) { Name::Word(self.rng.below(2)) } else { Name::Ghost };
+                let actions = (0..1 + self.rng.below(3))
+                    .map(|_| {
+                        Action(
+                            self.rng.pick(&["==", "!=", "<="]),
+                            self.number(),
+                            self.rng.chance(70).then(|| self.number()),
+                        )
+                    })
+                    .collect();
+                let to = if self.rng.chance(75) {
+                    Name::Word(self.rng.below(2))
+                } else {
+                    Name::Ghost
+                };
                 Claim::Refines(actions, to)
             }
         }
@@ -423,10 +485,20 @@ impl Program {
         let weak = rng.chance(40);
         let procs = 2 + usize::from(rng.chance(if weak { 35 } else { 20 }));
         let mut maker = Maker { rng, weak };
-        let mut program = Program { procs: Vec::new(), weak, claim: Claim::Always(vec![]) };
+        let mut program = Program {
+            procs: Vec::new(),
+            weak,
+            claim: Claim::Always(vec![]),
+        };
         for _ in 0..procs {
             let body = maker.body(2, if procs == 3 { 3 } else { 4 });
-            let fair = if weak { Fair::Weak } else { maker.rng.pick(&[Fair::Weak, Fair::Weak, Fair::Weak, Fair::Strong, Fair::Not]) };
+            let fair = if weak {
+                Fair::Weak
+            } else {
+                maker
+                    .rng
+                    .pick(&[Fair::Weak, Fair::Weak, Fair::Weak, Fair::Strong, Fair::Not])
+            };
             program.procs.push((body, fair));
         }
         let graph = program.graph(weak, most)?;
@@ -434,7 +506,11 @@ impl Program {
             program.claim = maker.claim(procs);
             return (!program.is_vacuous(&graph)).then_some((program, true));
         }
-        let plain = if weak { program.graph(false, most) } else { None };
+        let plain = if weak {
+            program.graph(false, most)
+        } else {
+            None
+        };
         let narrow = maker.rng.chance(60);
         let mut found: [Option<Claim>; 3] = [None, None, None];
         for _ in 0..CANDIDATES {
@@ -445,12 +521,19 @@ impl Program {
             let fails = program.fails(&graph, |p| program.procs[p].1);
             let close = match &plain {
                 Some(plain) => fails && !program.fails(plain, |_| Fair::Weak),
-                None => fails != program.fails(&graph, |_| if fails { Fair::Strong } else { Fair::Not }),
+                None => {
+                    fails != program.fails(&graph, |_| if fails { Fair::Strong } else { Fair::Not })
+                }
             };
-            found[if close { 0 } else { 1 + usize::from(!fails) }].get_or_insert(program.claim.clone());
+            found[if close { 0 } else { 1 + usize::from(!fails) }]
+                .get_or_insert(program.claim.clone());
         }
         let [close, broken, held] = found;
-        let order = if narrow { [close, broken, held] } else { [held, close, broken] };
+        let order = if narrow {
+            [close, broken, held]
+        } else {
+            [held, close, broken]
+        };
         program.claim = order.into_iter().flatten().next()?;
         let fails = program.fails(&graph, |p| program.procs[p].1);
         Some((program, fails))
@@ -484,10 +567,27 @@ impl Program {
             })
             .collect();
         let count = codes.len();
-        let word = || vec![Written { value: 0, seen: [0; 2], follows: false }];
-        let first = State { at: vec![0; count], own: vec![[0; 2]; count], seen: vec![[0; 2]; count], words: [word(), word()], ghost: 0 };
+        let word = || {
+            vec![Written {
+                value: 0,
+                seen: [0; 2],
+                follows: false,
+            }]
+        };
+        let first = State {
+            at: vec![0; count],
+            own: vec![[0; 2]; count],
+            seen: vec![[0; 2]; count],
+            words: [word(), word()],
+            ghost: 0,
+        };
         let mut ids = HashMap::from([(first.clone(), 0)]);
-        let mut graph = Graph { states: vec![first], steps: vec![Vec::new()], panics: false, deadlocks: false };
+        let mut graph = Graph {
+            states: vec![first],
+            steps: vec![Vec::new()],
+            panics: false,
+            deadlocks: false,
+        };
         let mut left = VecDeque::from([0]);
         while let Some(id) = left.pop_front() {
             let state = graph.states[id].clone();
@@ -507,7 +607,9 @@ impl Program {
                     }
                 }
             }
-            graph.deadlocks |= graph.steps[id].is_empty() && !graph.panics && (0..count).any(|me| state.at[me] < codes[me].len());
+            graph.deadlocks |= graph.steps[id].is_empty()
+                && !graph.panics
+                && (0..count).any(|me| state.at[me] < codes[me].len());
             if graph.states.len() > most {
                 return None;
             }
@@ -537,7 +639,8 @@ impl Program {
 
     /// Whether some run breaks the claim, if each process is as `fair` as that.
     fn fails(&self, graph: &Graph, fair: impl Fn(usize) -> Fair) -> bool {
-        let of = |any: &Any| -> Vec<bool> { graph.states.iter().map(|s| self.says(s, any)).collect() };
+        let of =
+            |any: &Any| -> Vec<bool> { graph.states.iter().map(|s| self.says(s, any)).collect() };
         let all = vec![true; graph.states.len()];
         match &self.claim {
             Claim::Always(p) => of(p).contains(&false),
@@ -550,12 +653,29 @@ impl Program {
             Claim::EventuallyAlways(p) => {
                 let holds = of(p);
                 let lacks = |id: &usize| !holds[*id];
-                let stops = |id: &usize| graph.steps[*id].iter().all(|(me, _)| fair(*me) == Fair::Not);
-                (0..all.len()).any(|id| lacks(&id) && stops(&id)) || self.lasting(graph, &all, &fair, &|part| part.iter().any(lacks))
+                let stops = |id: &usize| {
+                    graph.steps[*id]
+                        .iter()
+                        .all(|(me, _)| fair(*me) == Fair::Not)
+                };
+                (0..all.len()).any(|id| lacks(&id) && stops(&id))
+                    || self.lasting(graph, &all, &fair, &|part| part.iter().any(lacks))
             }
             Claim::Refines(actions, to) => {
-                let allows = |a: u8, b: u8| a == b || actions.iter().any(|Action(op, n, new)| compare(a, op, *n) && new.map_or(b < 3, |new| new == b));
-                (0..all.len()).any(|id| graph.steps[id].iter().any(|(_, end)| !allows(graph.states[id].read(0, *to), graph.states[*end].read(0, *to))))
+                let allows = |a: u8, b: u8| {
+                    a == b
+                        || actions.iter().any(|Action(op, n, new)| {
+                            compare(a, op, *n) && new.map_or(b < 3, |new| new == b)
+                        })
+                };
+                (0..all.len()).any(|id| {
+                    graph.steps[id].iter().any(|(_, end)| {
+                        !allows(
+                            graph.states[id].read(0, *to),
+                            graph.states[*end].read(0, *to),
+                        )
+                    })
+                })
             }
         }
     }
@@ -566,34 +686,67 @@ impl Program {
         let mut left: Vec<usize> = (0..q.len()).filter(|id| p[*id] && !q[*id]).collect();
         while let Some(id) = left.pop() {
             if !std::mem::replace(&mut inside[id], true) {
-                left.extend(graph.steps[id].iter().map(|(_, to)| *to).filter(|to| !q[*to]));
+                left.extend(
+                    graph.steps[id]
+                        .iter()
+                        .map(|(_, to)| *to)
+                        .filter(|to| !q[*to]),
+                );
             }
         }
         let stops = |id: usize| graph.steps[id].iter().all(|(me, _)| fair(*me) == Fair::Not);
-        (0..q.len()).any(|id| inside[id] && stops(id)) || self.lasting(graph, &inside, fair, &|_| true)
+        (0..q.len()).any(|id| inside[id] && stops(id))
+            || self.lasting(graph, &inside, fair, &|_| true)
     }
 
     /// Whether a fair run can go round forever in some connected part of `inside` that `fits`.
-    fn lasting(&self, graph: &Graph, inside: &[bool], fair: &dyn Fn(usize) -> Fair, fits: &dyn Fn(&[usize]) -> bool) -> bool {
+    fn lasting(
+        &self,
+        graph: &Graph,
+        inside: &[bool],
+        fair: &dyn Fn(usize) -> Fair,
+        fits: &dyn Fn(&[usize]) -> bool,
+    ) -> bool {
         let mut left: Vec<Vec<usize>> = vec![(0..inside.len()).filter(|id| inside[*id]).collect()];
         while let Some(among) = left.pop() {
             for part in parts(graph, &among) {
                 let here: HashSet<usize> = part.iter().copied().collect();
-                let within = |id: &usize| graph.steps[*id].iter().filter(|(_, to)| here.contains(to)).map(|(me, _)| *me).collect::<Vec<_>>();
+                let within = |id: &usize| {
+                    graph.steps[*id]
+                        .iter()
+                        .filter(|(_, to)| here.contains(to))
+                        .map(|(me, _)| *me)
+                        .collect::<Vec<_>>()
+                };
                 let moves: HashSet<usize> = part.iter().flat_map(within).collect();
                 if moves.is_empty() || !fits(&part) {
                     continue;
                 }
-                let enabled = |id: &usize, me: usize| graph.steps[*id].iter().any(|(by, _)| *by == me);
-                let idle: Vec<usize> = (0..self.procs.len()).filter(|me| !moves.contains(me)).collect();
-                if idle.iter().any(|me| fair(*me) != Fair::Not && part.iter().all(|id| enabled(id, *me))) {
+                let enabled =
+                    |id: &usize, me: usize| graph.steps[*id].iter().any(|(by, _)| *by == me);
+                let idle: Vec<usize> = (0..self.procs.len())
+                    .filter(|me| !moves.contains(me))
+                    .collect();
+                if idle
+                    .iter()
+                    .any(|me| fair(*me) != Fair::Not && part.iter().all(|id| enabled(id, *me)))
+                {
                     continue;
                 }
-                let barred: Vec<usize> = idle.into_iter().filter(|me| fair(*me) == Fair::Strong && part.iter().any(|id| enabled(id, *me))).collect();
+                let barred: Vec<usize> = idle
+                    .into_iter()
+                    .filter(|me| {
+                        fair(*me) == Fair::Strong && part.iter().any(|id| enabled(id, *me))
+                    })
+                    .collect();
                 if barred.is_empty() {
                     return true;
                 }
-                left.push(part.into_iter().filter(|id| !barred.iter().any(|me| enabled(id, *me))).collect());
+                left.push(
+                    part.into_iter()
+                        .filter(|id| !barred.iter().any(|me| enabled(id, *me)))
+                        .collect(),
+                );
             }
         }
         false
@@ -601,7 +754,11 @@ impl Program {
 
     fn stmts(&self, stmts: &[Stmt], pad: usize, out: &mut String) {
         let gap = "    ".repeat(pad);
-        let [load, store, both] = if self.weak { ["@acquire", "@release", "@acqrel"] } else { [""; 3] };
+        let [load, store, both] = if self.weak {
+            ["@acquire", "@release", "@acqrel"]
+        } else {
+            [""; 3]
+        };
         for s in stmts {
             match s {
                 Stmt::Set(k, e) => writeln!(out, "{gap}{} = {};", LOCALS[*k], expr(*e)),
@@ -609,12 +766,32 @@ impl Program {
                 Stmt::Aux(e) => writeln!(out, "{gap}aux {{ g = {}; }}", expr(*e)),
                 Stmt::Assert(c) => writeln!(out, "{gap}assert!({});", cond(*c)),
                 Stmt::Label => writeln!(out, "{gap}label l{};", out.len()),
-                Stmt::Load(k, w) => writeln!(out, "{gap}{} = load{load} {};", LOCALS[*k], WORDS[*w]),
-                Stmt::Until(k, w, n) => writeln!(out, "{gap}{} = load{load} {} until |v| v == {n};", LOCALS[*k], WORDS[*w]),
-                Stmt::Store(w, e) => writeln!(out, "{gap}store{store} {} = {};", WORDS[*w], expr(*e)),
-                Stmt::Update(k, w, Update::Swap(e)) => writeln!(out, "{gap}{} = swap{both} {} = {};", LOCALS[*k], WORDS[*w], expr(*e)),
-                Stmt::Update(k, w, Update::Fetch(op, n)) => writeln!(out, "{gap}{} = fetch{both} {} {op}= {n};", LOCALS[*k], WORDS[*w]),
-                Stmt::Cas(w, old, new) => writeln!(out, "{gap}cas{both} {}: {old} => {new};", WORDS[*w]),
+                Stmt::Load(k, w) => {
+                    writeln!(out, "{gap}{} = load{load} {};", LOCALS[*k], WORDS[*w])
+                }
+                Stmt::Until(k, w, n) => writeln!(
+                    out,
+                    "{gap}{} = load{load} {} until |v| v == {n};",
+                    LOCALS[*k], WORDS[*w]
+                ),
+                Stmt::Store(w, e) => {
+                    writeln!(out, "{gap}store{store} {} = {};", WORDS[*w], expr(*e))
+                }
+                Stmt::Update(k, w, Update::Swap(e)) => writeln!(
+                    out,
+                    "{gap}{} = swap{both} {} = {};",
+                    LOCALS[*k],
+                    WORDS[*w],
+                    expr(*e)
+                ),
+                Stmt::Update(k, w, Update::Fetch(op, n)) => writeln!(
+                    out,
+                    "{gap}{} = fetch{both} {} {op}= {n};",
+                    LOCALS[*k], WORDS[*w]
+                ),
+                Stmt::Cas(w, old, new) => {
+                    writeln!(out, "{gap}cas{both} {}: {old} => {new};", WORDS[*w])
+                }
                 Stmt::If(c, then, otherwise) => {
                     writeln!(out, "{gap}if {} {{", cond(*c)).unwrap();
                     self.stmts(then, pad + 1, out);
@@ -641,24 +818,42 @@ impl Program {
         let mut out = String::from("shared x: u8 = 0;\nshared y: u8 = 0;\naux g: u8 = 0;\n");
         for (n, (body, fair)) in self.procs.iter().enumerate() {
             let fair = if *fair == Fair::Not { " unfair" } else { "" };
-            writeln!(out, "proc p{n}{fair} {{\n    let mut a: u8 = 0;\n    let mut b: u8 = 0;").unwrap();
+            writeln!(
+                out,
+                "proc p{n}{fair} {{\n    let mut a: u8 = 0;\n    let mut b: u8 = 0;"
+            )
+            .unwrap();
             self.stmts(body, 1, &mut out);
             out.push_str("}\n");
         }
-        for (n, _) in self.procs.iter().enumerate().filter(|(_, p)| p.1 == Fair::Strong) {
+        for (n, _) in self
+            .procs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.1 == Fair::Strong)
+        {
             writeln!(out, "fair strong p{n};").unwrap();
         }
         match &self.claim {
             Claim::Always(p) => writeln!(out, "invariant c: {};", any(p)),
             Claim::LeadsTo(p, q) => writeln!(out, "property c: {} leads_to {};", any(p), any(q)),
-            Claim::AlwaysEventually(q) => writeln!(out, "property c: always eventually {};", any(q)),
+            Claim::AlwaysEventually(q) => {
+                writeln!(out, "property c: always eventually {};", any(q))
+            }
             Claim::Eventually(q) => writeln!(out, "property c: eventually {};", any(q)),
-            Claim::EventuallyAlways(p) => writeln!(out, "property c: eventually always {};", any(p)),
+            Claim::EventuallyAlways(p) => {
+                writeln!(out, "property c: eventually always {};", any(p))
+            }
             Claim::Refines(actions, to) => {
                 out.push_str("spec S {\n    var v: u8 = 0;\n");
                 for (n, Action(op, limit, new)) in actions.iter().enumerate() {
-                    let (param, new) = new.map_or(("w in 0..3", "w".to_owned()), |new| ("", new.to_string()));
-                    writeln!(out, "    action s{n}({param}) when v {op} {limit} {{ v = {new}; }}").unwrap();
+                    let (param, new) =
+                        new.map_or(("w in 0..3", "w".to_owned()), |new| ("", new.to_string()));
+                    writeln!(
+                        out,
+                        "    action s{n}({param}) when v {op} {limit} {{ v = {new}; }}"
+                    )
+                    .unwrap();
                 }
                 writeln!(out, "}}\nrefines S {{ v: {} }}", name(*to))
             }
@@ -731,5 +926,9 @@ fn any(atoms: &Any) -> String {
         Atom::Done(p) => format!("p{p}[0].done()"),
     };
     let all: Vec<String> = atoms.iter().map(one).collect();
-    if all.len() == 1 { all[0].clone() } else { format!("({})", all.join(" || ")) }
+    if all.len() == 1 {
+        all[0].clone()
+    } else {
+        format!("({})", all.join(" || "))
+    }
 }

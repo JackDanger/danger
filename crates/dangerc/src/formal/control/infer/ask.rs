@@ -33,12 +33,24 @@ pub(super) struct Question<'a> {
 impl Search<'_, '_> {
     /// Whether `claims` all follow from `hypotheses`, asked of a solver that keeps nothing else.
     /// `Unsat` says that they do.
-    pub(super) fn follow(&self, z3: &mut Solver, hypotheses: &[T], claims: &[T], effort: Ask) -> Result<Verdict, Halt> {
+    pub(super) fn follow(
+        &self,
+        z3: &mut Solver,
+        hypotheses: &[T],
+        claims: &[T],
+        effort: Ask,
+    ) -> Result<Verdict, Halt> {
         Ok(self.asked(z3, hypotheses, claims, effort)?.0)
     }
 
     /// Also returns the terms that the solver knows by name.
-    fn asked(&self, z3: &mut Solver, hypotheses: &[T], claims: &[T], effort: Ask) -> Result<(Verdict, HashSet<T>), Halt> {
+    fn asked(
+        &self,
+        z3: &mut Solver,
+        hypotheses: &[T],
+        claims: &[T],
+        effort: Ask,
+    ) -> Result<(Verdict, HashSet<T>), Halt> {
         z3.reset()?;
         let mut declared = HashSet::new();
         self.assume(z3, hypotheses, &mut declared)?;
@@ -46,21 +58,38 @@ impl Search<'_, '_> {
         for t in claims {
             self.terms.declare(*t, &mut declared, &mut text);
         }
-        let broken: Vec<String> = claims.iter().map(|t| format!("(not {})", self.terms.text(*t))).collect();
+        let broken: Vec<String> = claims
+            .iter()
+            .map(|t| format!("(not {})", self.terms.text(*t)))
+            .collect();
         z3.send(&format!("{text}(assert (or false {}))\n", broken.join(" ")))?;
         Ok((z3.check_alone(effort, self.meter)?, declared))
     }
 
     /// Whether the claim follows from what is `known` and from `others`. It starts from `known`
     /// alone, and takes from `others` what each counterexample contradicts.
-    pub(super) fn judged(&mut self, z3: &mut Solver, question: &Question<'_>) -> Result<(Verdict, Option<Vec<T>>), Halt> {
+    pub(super) fn judged(
+        &mut self,
+        z3: &mut Solver,
+        question: &Question<'_>,
+    ) -> Result<(Verdict, Option<Vec<T>>), Halt> {
         let mut whole = true;
-        let Question { known, others, stated, lemmas, claim, skolems } = *question;
+        let Question {
+            known,
+            others,
+            stated,
+            lemmas,
+            claim,
+            skolems,
+        } = *question;
         let mut used = parts(&self.terms, known);
         let mut left = parts(&self.terms, others);
         let own: HashSet<T> = used.iter().copied().collect();
         left.retain(|t| !own.contains(t));
-        let first = [parts(&self.terms, stated).into_iter().collect(), parts(&self.terms, lemmas).into_iter().collect()];
+        let first = [
+            parts(&self.terms, stated).into_iter().collect(),
+            parts(&self.terms, lemmas).into_iter().collect(),
+        ];
         for part in parts(&self.terms, &[claim]) {
             if self.pursued(z3, &mut used, &mut left, &first, part, skolems)? {
                 continue;
@@ -77,13 +106,22 @@ impl Search<'_, '_> {
 
     /// Whether a few hypotheses prove `claim`. They stay in `used`, since they may serve again. A
     /// question that is hard as a whole is split into cases.
-    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[HashSet<T>; 2], claim: T, skolems: &[T]) -> Result<bool, Halt> {
+    fn pursued(
+        &mut self,
+        z3: &mut Solver,
+        used: &mut Vec<T>,
+        left: &mut Vec<T>,
+        first: &[HashSet<T>; 2],
+        claim: T,
+        skolems: &[T],
+    ) -> Result<bool, Halt> {
         let mut cases = vec![Vec::new()];
         let mut whole = true;
         let mut rounds = 0;
         while let Some(case) = cases.last() {
             let effort = if whole { Ask::Short } else { Ask::Full };
-            let (verdict, declared) = self.asked(z3, &[used, &case[..]].concat(), &[claim], effort)?;
+            let (verdict, declared) =
+                self.asked(z3, &[used, &case[..]].concat(), &[claim], effort)?;
             match verdict {
                 Verdict::Unsat => {
                     cases.pop();
@@ -112,11 +150,21 @@ impl Search<'_, '_> {
 
     /// Some of `left` that are false in the solver's counterexample. What lemmas say after the step
     /// comes first, since a claim often follows from that alone, and then lemmas and small ones.
-    fn contradicted(&self, z3: &mut Solver, declared: &HashSet<T>, left: &[T], [stated, lemmas]: &[HashSet<T>; 2]) -> Result<HashSet<T>, Halt> {
+    fn contradicted(
+        &self,
+        z3: &mut Solver,
+        declared: &HashSet<T>,
+        left: &[T],
+        [stated, lemmas]: &[HashSet<T>; 2],
+    ) -> Result<HashSet<T>, Halt> {
         let leaves = self.terms.leaves(declared);
         let names: Vec<String> = leaves.iter().map(|t| self.terms.text(*t)).collect();
         let values = z3.values(&names)?;
-        let known: Vec<(T, u64)> = leaves.into_iter().zip(&values).filter_map(|(t, v)| Some((t, number(v)?))).collect();
+        let known: Vec<(T, u64)> = leaves
+            .into_iter()
+            .zip(&values)
+            .filter_map(|(t, v)| Some((t, number(v)?)))
+            .collect();
         let mut env = self.terms.environment(&known);
         let mut broken: Vec<(usize, T)> = Vec::new();
         for t in left {
@@ -126,18 +174,38 @@ impl Search<'_, '_> {
         }
         self.meter.charge(env.len() as u64)?;
         broken.sort_unstable();
-        let after: HashSet<T> = broken.iter().filter(|(_, t)| stated.contains(t)).take(STATED).map(|(_, t)| *t).collect();
+        let after: HashSet<T> = broken
+            .iter()
+            .filter(|(_, t)| stated.contains(t))
+            .take(STATED)
+            .map(|(_, t)| *t)
+            .collect();
         if !after.is_empty() {
             return Ok(after);
         }
-        let before = broken.iter().filter(|(_, t)| lemmas.contains(t)).take(STATED);
-        let small = broken.iter().filter(|(size, t)| *size <= SMALL && !lemmas.contains(t)).take(GAINED);
+        let before = broken
+            .iter()
+            .filter(|(_, t)| lemmas.contains(t))
+            .take(STATED);
+        let small = broken
+            .iter()
+            .filter(|(size, t)| *size <= SMALL && !lemmas.contains(t))
+            .take(GAINED);
         let gained: HashSet<T> = before.chain(small).map(|(_, t)| *t).collect();
-        Ok(if gained.is_empty() { broken.iter().take(LARGE).map(|(_, t)| *t).collect() } else { gained })
+        Ok(if gained.is_empty() {
+            broken.iter().take(LARGE).map(|(_, t)| *t).collect()
+        } else {
+            gained
+        })
     }
 
     /// The cases of `skolems` that can take only a few values, such as the index of a process.
-    fn split(&mut self, z3: &mut Solver, hypotheses: &[T], skolems: &[T]) -> Result<Vec<Vec<T>>, Halt> {
+    fn split(
+        &mut self,
+        z3: &mut Solver,
+        hypotheses: &[T],
+        skolems: &[T],
+    ) -> Result<Vec<Vec<T>>, Halt> {
         let mut cases = vec![Vec::new()];
         for s in skolems {
             if self.terms.sort(*s) != Sort::Scalar(Scalar::Bv(64)) {
@@ -145,12 +213,20 @@ impl Search<'_, '_> {
             }
             let most = self.terms.bv(64, FEW_VALUES);
             let few = self.terms.cmp("bvult", *s, most);
-            if cases.len() as u64 * FEW_VALUES > MOST_CASES || self.follow(z3, hypotheses, &[few], Ask::Glance)? != Verdict::Unsat {
+            if cases.len() as u64 * FEW_VALUES > MOST_CASES
+                || self.follow(z3, hypotheses, &[few], Ask::Glance)? != Verdict::Unsat
+            {
                 continue;
             }
             let values: Vec<T> = (0..FEW_VALUES).map(|n| self.terms.bv(64, n)).collect();
             let each: Vec<T> = values.into_iter().map(|n| self.terms.eq(*s, n)).collect();
-            cases = cases.iter().flat_map(|case| each.iter().map(move |is| [case.as_slice(), &[*is]].concat())).collect();
+            cases = cases
+                .iter()
+                .flat_map(|case| {
+                    each.iter()
+                        .map(move |is| [case.as_slice(), &[*is]].concat())
+                })
+                .collect();
         }
         Ok(cases)
     }
@@ -165,7 +241,10 @@ pub fn parts(terms: &Terms, all: &[T]) -> Vec<T> {
             Some(("and", parts)) => parts,
             _ => std::slice::from_ref(t),
         };
-        out.extend(each.iter().filter(|t| terms.as_bool(**t) != Some(true) && seen.insert(**t)));
+        out.extend(
+            each.iter()
+                .filter(|t| terms.as_bool(**t) != Some(true) && seen.insert(**t)),
+        );
     }
     out
 }

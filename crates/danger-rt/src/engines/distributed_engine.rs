@@ -20,7 +20,12 @@ pub struct FaultConfig {
 
 impl Default for FaultConfig {
     fn default() -> Self {
-        Self { allow_drop: true, allow_duplicate: true, allow_reorder: true, max_states: usize::MAX }
+        Self {
+            allow_drop: true,
+            allow_duplicate: true,
+            allow_reorder: true,
+            max_states: usize::MAX,
+        }
     }
 }
 
@@ -49,7 +54,9 @@ where
     let mut visited = HashSet::new();
     admit(&mut visited, &init, cfg.max_states)?;
     if !invariant(&init) {
-        return Err(SearchError::Violation(format!("initial network state violates invariant: {init:?}")));
+        return Err(SearchError::Violation(format!(
+            "initial network state violates invariant: {init:?}"
+        )));
     }
     let mut queue = VecDeque::from([init]);
 
@@ -102,11 +109,19 @@ mod tests {
 
     #[test]
     fn duplicate_delivery_breaks_non_idempotent_receiver_but_passes_idempotent() {
-        let init = NetState { nodes: vec![0u64], in_flight: BTreeSet::from([(0usize, 1u64)]) };
+        let init = NetState {
+            nodes: vec![0u64],
+            in_flight: BTreeSet::from([(0usize, 1u64)]),
+        };
         // Non-idempotent: += breaks under duplicate delivery.
         let bad = explore_network(
             init.clone(),
-            FaultConfig { allow_drop: false, allow_duplicate: true, allow_reorder: false, max_states: 100 },
+            FaultConfig {
+                allow_drop: false,
+                allow_duplicate: true,
+                allow_reorder: false,
+                max_states: 100,
+            },
             |n, m| {
                 *n += *m;
                 vec![]
@@ -118,7 +133,12 @@ mod tests {
         // Idempotent: max() holds under drop + duplicate.
         let ok = explore_network(
             init,
-            FaultConfig { allow_drop: true, allow_duplicate: true, allow_reorder: true, max_states: 100 },
+            FaultConfig {
+                allow_drop: true,
+                allow_duplicate: true,
+                allow_reorder: true,
+                max_states: 100,
+            },
             |n, m| {
                 *n = (*n).max(*m);
                 vec![]
@@ -132,8 +152,14 @@ mod tests {
     fn counts_delivery_drop_and_duplicate_at_the_boundary() {
         let run = |max_states, resend| {
             explore_network(
-                NetState { nodes: vec![()], in_flight: BTreeSet::from([(0, ())]) },
-                FaultConfig { max_states, ..FaultConfig::default() },
+                NetState {
+                    nodes: vec![()],
+                    in_flight: BTreeSet::from([(0, ())]),
+                },
+                FaultConfig {
+                    max_states,
+                    ..FaultConfig::default()
+                },
                 |_, _| if resend { vec![(0, ())] } else { vec![] },
                 |_| true,
             )
@@ -150,8 +176,15 @@ mod tests {
     #[test]
     fn finite_protocol_can_outgrow_the_old_default() {
         let result = explore_network(
-            NetState { nodes: vec![0usize], in_flight: BTreeSet::from([(0, ())]) },
-            FaultConfig { allow_duplicate: false, allow_drop: false, ..FaultConfig::default() },
+            NetState {
+                nodes: vec![0usize],
+                in_flight: BTreeSet::from([(0, ())]),
+            },
+            FaultConfig {
+                allow_duplicate: false,
+                allow_drop: false,
+                ..FaultConfig::default()
+            },
             |n, _| {
                 *n += 1;
                 if *n < 10_000 {
@@ -168,8 +201,14 @@ mod tests {
     #[test]
     fn explicit_limit_stops_unbounded_duplicate_delivery() {
         let result = explore_network(
-            NetState { nodes: vec![0usize], in_flight: BTreeSet::from([(0, ())]) },
-            FaultConfig { max_states: 8, ..FaultConfig::default() },
+            NetState {
+                nodes: vec![0usize],
+                in_flight: BTreeSet::from([(0, ())]),
+            },
+            FaultConfig {
+                max_states: 8,
+                ..FaultConfig::default()
+            },
             |n, _| {
                 *n += 1;
                 vec![]

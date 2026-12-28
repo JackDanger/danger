@@ -20,7 +20,14 @@ pub(crate) struct StepLimit;
 
 impl Oracle {
     pub fn new(prefix: Vec<usize>) -> Self {
-        Oracle { received_from: None, spurious: false, prefix, arities: Vec::new(), position: 0, fuel: STEP_FUEL }
+        Oracle {
+            received_from: None,
+            spurious: false,
+            prefix,
+            arities: Vec::new(),
+            position: 0,
+            fuel: STEP_FUEL,
+        }
     }
 
     pub fn choose(&mut self, arity: usize) -> usize {
@@ -41,8 +48,16 @@ impl Oracle {
     where
         T: TryFrom<u128> + TryInto<u128> + Copy,
     {
-        let mut lo: u128 = range.start.try_into().ok().expect("choose: range start out of bounds");
-        let mut hi: u128 = range.end.try_into().ok().expect("choose: range end out of bounds");
+        let mut lo: u128 = range
+            .start
+            .try_into()
+            .ok()
+            .expect("choose: range start out of bounds");
+        let mut hi: u128 = range
+            .end
+            .try_into()
+            .ok()
+            .expect("choose: range end out of bounds");
         assert!(hi > lo, "choose over an empty range");
         // A prefix digit holds a usize. Split larger ranges into adjacent
         // halves so depth-first replay still visits each value in order.
@@ -58,7 +73,9 @@ impl Oracle {
                 lo = mid;
             }
         };
-        T::try_from(picked).ok().expect("choose: value out of bounds")
+        T::try_from(picked)
+            .ok()
+            .expect("choose: value out of bounds")
     }
 
     pub fn tick(&mut self) {
@@ -76,10 +93,13 @@ impl Oracle {
 
     pub fn next_prefix(&self) -> Option<Vec<usize>> {
         let taken = &self.prefix[..self.position];
-        (0..taken.len()).rev().find(|&i| taken[i] + 1 < self.arities[i]).map(|i| {
-            let mut next = taken[..=i].to_vec();
-            next[i] += 1;
-            next
-        })
+        (0..taken.len())
+            .rev()
+            .find(|&i| taken[i] + 1 < self.arities[i])
+            .map(|i| {
+                let mut next = taken[..=i].to_vec();
+                next[i] += 1;
+                next
+            })
     }
 }

@@ -14,7 +14,9 @@ pub fn starts_op(tokens: &[Token], i: usize) -> bool {
     let t = &tokens[i];
     t.is_ident()
         && OP_WORDS.contains(&t.text.as_str())
-        && tokens.get(i + 1).is_some_and(|n| (n.is_ident() && !matches!(n.text.as_str(), "as" | "if" | "else" | "in")) || n.is("@"))
+        && tokens.get(i + 1).is_some_and(|n| {
+            (n.is_ident() && !matches!(n.text.as_str(), "as" | "if" | "else" | "in")) || n.is("@")
+        })
         && !(i > 0 && (tokens[i - 1].is(".") || tokens[i - 1].is("::")))
 }
 
@@ -32,7 +34,13 @@ fn ends_operand(t: &Token) -> bool {
 
 /// The operand that starts at `tokens[*at]`: everything up to a terminator at depth 0, or up to
 /// `stop` when given.
-fn operand(tokens: &[Token], at: &mut usize, stop: Option<&str>, line: u32, what: &str) -> Result<Tokens> {
+fn operand(
+    tokens: &[Token],
+    at: &mut usize,
+    stop: Option<&str>,
+    line: u32,
+    what: &str,
+) -> Result<Tokens> {
     let start = *at;
     let mut depth = 0i32;
     while let Some(t) = tokens.get(*at) {
@@ -64,7 +72,12 @@ fn operand(tokens: &[Token], at: &mut usize, stop: Option<&str>, line: u32, what
 fn ordering(tokens: &[Token], at: &mut usize, line: u32) -> Result<Ordering> {
     let word = tokens.get(*at).map(|t| t.text.clone()).unwrap_or_default();
     let order = Ordering::parse(&word).ok_or_else(|| {
-        Error::at(line, format!("`@{word}` is not an ordering: write relaxed, acquire, release, acqrel or seqcst"))
+        Error::at(
+            line,
+            format!(
+                "`@{word}` is not an ordering: write relaxed, acquire, release, acqrel or seqcst"
+            ),
+        )
     })?;
     *at += 1;
     Ok(order)
@@ -72,7 +85,10 @@ fn ordering(tokens: &[Token], at: &mut usize, line: u32) -> Result<Ordering> {
 
 fn place(tokens: &[Token], at: &mut usize, line: u32) -> Result<Place> {
     let Some(name) = tokens.get(*at).filter(|t| t.is_ident()) else {
-        return Err(Error::at(line, "an operation needs a place: a `shared` item, or an element of a `shared` array"));
+        return Err(Error::at(
+            line,
+            "an operation needs a place: a `shared` item, or an element of a `shared` array",
+        ));
     };
     let name = name.text.clone();
     *at += 1;
@@ -81,7 +97,9 @@ fn place(tokens: &[Token], at: &mut usize, line: u32) -> Result<Place> {
         let open = *at;
         let mut depth = 0;
         loop {
-            let Some(t) = tokens.get(*at) else { return Err(Error::at(line, "unclosed `[` in a place")) };
+            let Some(t) = tokens.get(*at) else {
+                return Err(Error::at(line, "unclosed `[` in a place"));
+            };
             if opens(t) {
                 depth += 1;
             } else if closes(t) {
@@ -94,7 +112,9 @@ fn place(tokens: &[Token], at: &mut usize, line: u32) -> Result<Place> {
         }
         index = Some(tokens[open + 1..*at - 1].to_vec());
     }
-    let deeper = tokens.get(*at).is_some_and(|t| t.is("[") || (t.is(".") && !tokens.get(*at + 2).is_some_and(|n| n.is("("))));
+    let deeper = tokens.get(*at).is_some_and(|t| {
+        t.is("[") || (t.is(".") && !tokens.get(*at + 2).is_some_and(|n| n.is("(")))
+    });
     if deeper {
         return Err(Error::at(
             line,
@@ -109,8 +129,15 @@ fn expect(tokens: &[Token], at: &mut usize, text: &str, line: u32, hint: &str) -
         *at += 1;
         Ok(())
     } else {
-        let found = tokens.get(*at).map_or("the end of the statement".to_string(), |t| format!("`{}`", t.text));
-        Err(Error::at(line, format!("expected `{text}`, found {found}: {hint}")))
+        let found = tokens
+            .get(*at)
+            .map_or("the end of the statement".to_string(), |t| {
+                format!("`{}`", t.text)
+            });
+        Err(Error::at(
+            line,
+            format!("expected `{text}`, found {found}: {hint}"),
+        ))
     }
 }
 
@@ -128,50 +155,109 @@ pub fn parse_op(tokens: &[Token], start: usize, line: u32) -> Result<(Op, usize)
         }
     }
     if orders.len() == 2 && !word.starts_with("cas") {
-        return Err(Error::at(line, format!("only `cas` takes two orderings (success/failure), not `{word}`")));
+        return Err(Error::at(
+            line,
+            format!("only `cas` takes two orderings (success/failure), not `{word}`"),
+        ));
     }
     let order = orders.first().copied().unwrap_or(Ordering::SeqCst);
     let place = place(tokens, &mut at, line)?;
     let op = match word.as_str() {
         "load" => {
             if matches!(order, Ordering::Release | Ordering::AcqRel) {
-                return Err(Error::at(line, format!("a load cannot be `@{}`: it has no store to release", order.word())));
+                return Err(Error::at(
+                    line,
+                    format!(
+                        "a load cannot be `@{}`: it has no store to release",
+                        order.word()
+                    ),
+                ));
             }
             let until = if tokens.get(at).is_some_and(|t| t.is("until")) {
                 at += 1;
-                expect(tokens, &mut at, "|", line, "`load S until |v| COND` names the loaded value")?;
+                expect(
+                    tokens,
+                    &mut at,
+                    "|",
+                    line,
+                    "`load S until |v| COND` names the loaded value",
+                )?;
                 let Some(name) = tokens.get(at).filter(|t| t.is_ident()) else {
-                    return Err(Error::at(line, "`load S until |v| COND` names the loaded value"));
+                    return Err(Error::at(
+                        line,
+                        "`load S until |v| COND` names the loaded value",
+                    ));
                 };
                 let name = name.text.clone();
                 at += 1;
-                expect(tokens, &mut at, "|", line, "`load S until |v| COND` names the loaded value")?;
+                expect(
+                    tokens,
+                    &mut at,
+                    "|",
+                    line,
+                    "`load S until |v| COND` names the loaded value",
+                )?;
                 let cond = operand(tokens, &mut at, None, line, "`until`")?;
                 Some((name, cond))
             } else {
                 None
             };
-            Op::Load { place, order, until }
+            Op::Load {
+                place,
+                order,
+                until,
+            }
         }
         "store" | "swap" => {
             if word == "store" && matches!(order, Ordering::Acquire | Ordering::AcqRel) {
-                return Err(Error::at(line, format!("a store cannot be `@{}`: it has no load to acquire", order.word())));
+                return Err(Error::at(
+                    line,
+                    format!(
+                        "a store cannot be `@{}`: it has no load to acquire",
+                        order.word()
+                    ),
+                ));
             }
-            expect(tokens, &mut at, "=", line, &format!("v3 writes `{word} S = VALUE`"))?;
+            expect(
+                tokens,
+                &mut at,
+                "=",
+                line,
+                &format!("v3 writes `{word} S = VALUE`"),
+            )?;
             let value = operand(tokens, &mut at, None, line, &format!("`{word}`"))?;
             if word == "store" {
-                Op::Store { place, order, value }
+                Op::Store {
+                    place,
+                    order,
+                    value,
+                }
             } else {
-                Op::Swap { place, order, value }
+                Op::Swap {
+                    place,
+                    order,
+                    value,
+                }
             }
         }
         "fetch" => {
-            let kind = tokens.get(at).and_then(|t| FetchOp::parse(&t.text)).ok_or_else(|| {
-                Error::at(line, "`fetch` takes one of `+=`, `-=`, `&=`, `|=`, `^=`: `fetch S += VALUE`")
-            })?;
+            let kind = tokens
+                .get(at)
+                .and_then(|t| FetchOp::parse(&t.text))
+                .ok_or_else(|| {
+                    Error::at(
+                        line,
+                        "`fetch` takes one of `+=`, `-=`, `&=`, `|=`, `^=`: `fetch S += VALUE`",
+                    )
+                })?;
             at += 1;
             let value = operand(tokens, &mut at, None, line, "`fetch`")?;
-            Op::Fetch { place, order, kind, value }
+            Op::Fetch {
+                place,
+                order,
+                kind,
+                value,
+            }
         }
         _ => {
             expect(tokens, &mut at, ":", line, "v3 writes `cas S: OLD => NEW`")?;
@@ -180,17 +266,34 @@ pub fn parse_op(tokens: &[Token], start: usize, line: u32) -> Result<(Op, usize)
             let new = operand(tokens, &mut at, None, line, "`cas`'s new value")?;
             let failure = orders.get(1).copied().unwrap_or(order.implied_failure());
             if matches!(failure, Ordering::Release | Ordering::AcqRel) {
-                return Err(Error::at(line, format!("a `cas` cannot fail with `@{}`: a failed cas only loads", failure.word())));
+                return Err(Error::at(
+                    line,
+                    format!(
+                        "a `cas` cannot fail with `@{}`: a failed cas only loads",
+                        failure.word()
+                    ),
+                ));
             }
-            Op::Cas { place, success: order, failure, weak: word == "cas_weak", old, new }
+            Op::Cas {
+                place,
+                success: order,
+                failure,
+                weak: word == "cas_weak",
+                old,
+                new,
+            }
         }
     };
     Ok((op, at))
 }
 
-const KEYWORDS_BEFORE_OPERANDS: &[&str] = &["return", "break", "move", "in", "if", "else", "match", "while", "mut", "ref", "let", "as"];
+const KEYWORDS_BEFORE_OPERANDS: &[&str] = &[
+    "return", "break", "move", "in", "if", "else", "match", "while", "mut", "ref", "let", "as",
+];
 
-const SEPARATORS: &[&str] = &[",", ";", "=>", "..", "..=", "=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="];
+const SEPARATORS: &[&str] = &[
+    ",", ";", "=>", "..", "..=", "=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>=",
+];
 
 /// The index past `if .. { } else { }`, `match .. { }` or another block expression that starts at
 /// `tokens[start]`, or `None` when no block follows.
@@ -198,7 +301,11 @@ pub fn block_expression_end(tokens: &[Token], start: usize) -> Option<usize> {
     let mut at = start + 1;
     loop {
         while !tokens.get(at)?.is("{") {
-            at = if opens(&tokens[at]) { group_end(tokens, at) } else { at + 1 };
+            at = if opens(&tokens[at]) {
+                group_end(tokens, at)
+            } else {
+                at + 1
+            };
         }
         at = group_end(tokens, at);
         if !(tokens[start].is("if") && tokens.get(at).is_some_and(|t| t.is("else"))) {
@@ -209,8 +316,10 @@ pub fn block_expression_end(tokens: &[Token], start: usize) -> Option<usize> {
 }
 
 fn starts_block_expression(tokens: &[Token], i: usize) -> bool {
-    matches!(tokens[i].text.as_str(), "if" | "match" | "loop" | "while" | "for" | "unsafe")
-        && tokens[i].is_ident()
+    matches!(
+        tokens[i].text.as_str(),
+        "if" | "match" | "loop" | "while" | "for" | "unsafe"
+    ) && tokens[i].is_ident()
         && !(i > 0 && tokens[i - 1].is("."))
 }
 
@@ -243,7 +352,13 @@ pub trait Host {
     fn call_at(&self, tokens: &[Token], i: usize) -> bool;
     /// Inlines a call, appending its statements to `temps`, and returns the tokens of its value; or
     /// `None` when the call must stay as it is.
-    fn call(&mut self, name: &Token, arguments: Vec<Tokens>, line: u32, temps: &mut Vec<Stmt>) -> Result<Option<Tokens>>;
+    fn call(
+        &mut self,
+        name: &Token,
+        arguments: Vec<Tokens>,
+        line: u32,
+        temps: &mut Vec<Stmt>,
+    ) -> Result<Option<Tokens>>;
     /// Whether code being parsed is inside a function that `?` may return from.
     fn returns_early(&self) -> bool;
     /// Inlines `value?`, as `call` does.
@@ -258,8 +373,15 @@ impl Hoister<'_> {
     }
 
     fn operation<'t>(&self, tokens: &'t [Token]) -> Option<&'t Token> {
-        let question = || leaves(tokens).filter(|(_, t)| t.is("?") && self.host.returns_early()).map(|(_, t)| t);
-        (0..tokens.len()).find(|i| starts_op(tokens, *i) || self.host.call_at(tokens, *i)).map(|i| &tokens[i]).or_else(question)
+        let question = || {
+            leaves(tokens)
+                .filter(|(_, t)| t.is("?") && self.host.returns_early())
+                .map(|(_, t)| t)
+        };
+        (0..tokens.len())
+            .find(|i| starts_op(tokens, *i) || self.host.call_at(tokens, *i))
+            .map(|i| &tokens[i])
+            .or_else(question)
     }
 
     fn unconditional(&self, tokens: &[Token], place: &str) -> Result<Tokens> {
@@ -273,12 +395,33 @@ impl Hoister<'_> {
     }
 
     fn temporary(&mut self, prefix: &str) -> Token {
-        Token { kind: Kind::Ident, text: format!("{prefix}_{}", self.host.fresh()), line: self.line }
+        Token {
+            kind: Kind::Ident,
+            text: format!("{prefix}_{}", self.host.fresh()),
+            line: self.line,
+        }
     }
 
-    fn bind(&self, name: &Token, ty: Option<&str>, mutable: bool, source: String, rhs: Rhs) -> Stmt {
+    fn bind(
+        &self,
+        name: &Token,
+        ty: Option<&str>,
+        mutable: bool,
+        source: String,
+        rhs: Rhs,
+    ) -> Stmt {
         let ty = ty.map(|t| toks(t, self.line));
-        Stmt { line: self.line, source, kind: StmtKind::Let { name: name.text.clone(), ty, mutable, aux: false, rhs } }
+        Stmt {
+            line: self.line,
+            source,
+            kind: StmtKind::Let {
+                name: name.text.clone(),
+                ty,
+                mutable,
+                aux: false,
+                rhs,
+            },
+        }
     }
 
     /// The pieces of `tokens` at depth 0. `|` and `||` open a closure only where an operand is
@@ -298,7 +441,10 @@ impl Hoister<'_> {
             } else if !after_operand && (t.is("|") || t.is("||")) {
                 let mut end = i + 1;
                 while end < tokens.len() && !tokens[end].is(",") && !tokens[end].is(";") {
-                    end = if tokens[end].is("|") && t.is("|") && !tokens[i + 1..end].iter().any(|x| x.is("|")) {
+                    end = if tokens[end].is("|")
+                        && t.is("|")
+                        && !tokens[i + 1..end].iter().any(|x| x.is("|"))
+                    {
                         end + 1
                     } else if opens(&tokens[end]) {
                         group_end(tokens, end)
@@ -307,7 +453,10 @@ impl Hoister<'_> {
                     };
                 }
                 (Piece::Closure, end)
-            } else if let Some(end) = starts_block_expression(tokens, i).then(|| block_expression_end(tokens, i)).flatten() {
+            } else if let Some(end) = starts_block_expression(tokens, i)
+                .then(|| block_expression_end(tokens, i))
+                .flatten()
+            {
                 (Piece::Block, end)
             } else {
                 (Piece::Token, i + 1)
@@ -330,11 +479,16 @@ impl Hoister<'_> {
 
     /// Splits `tokens` where `separates` holds for a token at depth 0. A part and the separator
     /// before it alternate in the result.
-    fn split<'t>(&self, tokens: &'t [Token], separates: impl Fn(Option<&Token>, &Token) -> bool) -> Result<Vec<&'t [Token]>> {
+    fn split<'t>(
+        &self,
+        tokens: &'t [Token],
+        separates: impl Fn(Option<&Token>, &Token) -> bool,
+    ) -> Result<Vec<&'t [Token]>> {
         let mut parts = Vec::new();
         let mut start = 0;
         for (piece, i, end) in self.pieces(tokens)? {
-            if piece == Piece::Token && separates(i.checked_sub(1).map(|j| &tokens[j]), &tokens[i]) {
+            if piece == Piece::Token && separates(i.checked_sub(1).map(|j| &tokens[j]), &tokens[i])
+            {
                 parts.push(&tokens[start..i]);
                 parts.push(&tokens[i..end]);
                 start = end;
@@ -347,14 +501,25 @@ impl Hoister<'_> {
     fn expression(&mut self, tokens: &[Token], temps: &mut Vec<Stmt>) -> Result<Tokens> {
         for (t, next) in tokens.iter().zip(tokens.iter().skip(1)) {
             if t.is_ident() && V2_RMW_WORDS.contains(&t.text.as_str()) && next.is_ident() {
-                return Err(Error::at(t.line, format!("v2's `{} S, V` is `fetch S {}= V` in v3", t.text, rmw_symbol(&t.text))));
+                return Err(Error::at(
+                    t.line,
+                    format!(
+                        "v2's `{} S, V` is `fetch S {}= V` in v3",
+                        t.text,
+                        rmw_symbol(&t.text)
+                    ),
+                ));
             }
         }
         if self.operation(tokens).is_none() {
             return Ok(pure(tokens));
         }
         let mut out = Vec::new();
-        for (k, part) in self.split(tokens, |_, t| SEPARATORS.contains(&t.text.as_str()))?.into_iter().enumerate() {
+        for (k, part) in self
+            .split(tokens, |_, t| SEPARATORS.contains(&t.text.as_str()))?
+            .into_iter()
+            .enumerate()
+        {
             if k % 2 == 1 {
                 out.extend(part.iter().cloned());
             } else {
@@ -372,7 +537,9 @@ impl Hoister<'_> {
         }
         for operator in ["||", "&&"] {
             let binary = |before: Option<&Token>, t: &Token| {
-                let unary = before.is_none_or(|b| b.kind == Kind::Punct && !matches!(b.text.as_str(), ")" | "]" | "}" | "?" | ">"));
+                let unary = before.is_none_or(|b| {
+                    b.kind == Kind::Punct && !matches!(b.text.as_str(), ")" | "]" | "}" | "?" | ">")
+                });
                 t.is(operator) && !unary
             };
             let parts: Vec<&[Token]> = self.split(tokens, binary)?.into_iter().step_by(2).collect();
@@ -410,19 +577,41 @@ impl Hoister<'_> {
                 code.extend(toks("=", line));
                 code.extend(value);
                 code.extend(toks(";", line));
-                Stmt { line, source: source.clone(), kind: StmtKind::Rust(code) }
+                Stmt {
+                    line,
+                    source: source.clone(),
+                    kind: StmtKind::Rust(code),
+                }
             };
             temps.push(self.bind(&so_far, Some("bool"), true, source.clone(), Rhs::Expr(left)));
             for group in &groups[1..] {
                 let mut then = Vec::new();
                 let value = self.short_circuit(group, &mut then)?;
                 then.push(assign(value, self.line));
-                let mut cond = if operator == "||" { toks("!", self.line) } else { Vec::new() };
+                let mut cond = if operator == "||" {
+                    toks("!", self.line)
+                } else {
+                    Vec::new()
+                };
                 cond.push(so_far.clone());
-                temps.push(Stmt { line: self.line, source: source.clone(), kind: StmtKind::If { cond, then, otherwise: None } });
+                temps.push(Stmt {
+                    line: self.line,
+                    source: source.clone(),
+                    kind: StmtKind::If {
+                        cond,
+                        then,
+                        otherwise: None,
+                    },
+                });
             }
             let result = self.temporary("__dg_op");
-            temps.push(self.bind(&result, Some("bool"), false, source.clone(), Rhs::Expr(vec![so_far.clone()])));
+            temps.push(self.bind(
+                &result,
+                Some("bool"),
+                false,
+                source.clone(),
+                Rhs::Expr(vec![so_far.clone()]),
+            ));
             temps.push(assign(toks("false", self.line), self.line));
             return Ok(vec![result]);
         }
@@ -443,7 +632,10 @@ impl Hoister<'_> {
                     out.push(name);
                 }
                 Piece::Call => {
-                    let arguments = split_top(&part[2..part.len() - 1], ",").into_iter().filter(|a| !a.is_empty()).collect();
+                    let arguments = split_top(&part[2..part.len() - 1], ",")
+                        .into_iter()
+                        .filter(|a| !a.is_empty())
+                        .collect();
                     match self.host.call(&part[0], arguments, self.line, temps)? {
                         Some(value) => out.extend(value),
                         None => {
@@ -465,9 +657,12 @@ impl Hoister<'_> {
                 }
                 Piece::Closure => out.extend(self.unconditional(part, "a closure")?),
                 Piece::Block => {
-                    let open = (1..part.len()).find(|k| part[*k].is("{")).unwrap_or(part.len());
+                    let open = (1..part.len())
+                        .find(|k| part[*k].is("{"))
+                        .unwrap_or(part.len());
                     let once = part[0].is("if") || part[0].is("match");
-                    let chained = part[1..open].first().is_some_and(|t| t.is("let")) && split_top(&part[1..open], "&&").len() > 1;
+                    let chained = part[1..open].first().is_some_and(|t| t.is("let"))
+                        && split_top(&part[1..open], "&&").len() > 1;
                     if once && !chained {
                         out.push(part[0].clone());
                         out.extend(self.expression(&part[1..open], temps)?);
@@ -476,7 +671,11 @@ impl Hoister<'_> {
                         out.extend(self.unconditional(part, "a condition or a block")?);
                     }
                 }
-                Piece::Token if part[0].is("choose") && tokens.get(end).is_some_and(|n| n.is("(")) => out.extend(pure(&tokens[i..end + 1]).drain(..1)),
+                Piece::Token
+                    if part[0].is("choose") && tokens.get(end).is_some_and(|n| n.is("(")) =>
+                {
+                    out.extend(pure(&tokens[i..end + 1]).drain(..1))
+                }
                 Piece::Group | Piece::Token => out.extend(part.iter().cloned()),
             }
         }
@@ -485,35 +684,92 @@ impl Hoister<'_> {
 
     fn hoist_operands(&mut self, op: Op, temps: &mut Vec<Stmt>) -> Result<Op> {
         let mut place_of = |place: Place, temps: &mut Vec<Stmt>| -> Result<Place> {
-            let index = place.index.map(|index| self.expression(&index, temps)).transpose()?;
-            Ok(Place { name: place.name, index })
+            let index = place
+                .index
+                .map(|index| self.expression(&index, temps))
+                .transpose()?;
+            Ok(Place {
+                name: place.name,
+                index,
+            })
         };
         Ok(match op {
-            Op::Load { place, order, until } => {
+            Op::Load {
+                place,
+                order,
+                until,
+            } => {
                 if let Some((_, cond)) = &until {
                     if (0..cond.len()).any(|i| starts_op(cond, i)) {
-                        return Err(Error::at(self.line, "a `load .. until` condition may not contain an operation"));
+                        return Err(Error::at(
+                            self.line,
+                            "a `load .. until` condition may not contain an operation",
+                        ));
                     }
                 }
-                Op::Load { place: place_of(place, temps)?, order, until }
+                Op::Load {
+                    place: place_of(place, temps)?,
+                    order,
+                    until,
+                }
             }
-            Op::Store { place, order, value } => {
+            Op::Store {
+                place,
+                order,
+                value,
+            } => {
                 let place = place_of(place, temps)?;
-                Op::Store { place, order, value: self.expression(&value, temps)? }
+                Op::Store {
+                    place,
+                    order,
+                    value: self.expression(&value, temps)?,
+                }
             }
-            Op::Swap { place, order, value } => {
+            Op::Swap {
+                place,
+                order,
+                value,
+            } => {
                 let place = place_of(place, temps)?;
-                Op::Swap { place, order, value: self.expression(&value, temps)? }
+                Op::Swap {
+                    place,
+                    order,
+                    value: self.expression(&value, temps)?,
+                }
             }
-            Op::Fetch { place, order, kind, value } => {
+            Op::Fetch {
+                place,
+                order,
+                kind,
+                value,
+            } => {
                 let place = place_of(place, temps)?;
-                Op::Fetch { place, order, kind, value: self.expression(&value, temps)? }
+                Op::Fetch {
+                    place,
+                    order,
+                    kind,
+                    value: self.expression(&value, temps)?,
+                }
             }
-            Op::Cas { place, success, failure, weak, old, new } => {
+            Op::Cas {
+                place,
+                success,
+                failure,
+                weak,
+                old,
+                new,
+            } => {
                 let place = place_of(place, temps)?;
                 let old = self.expression(&old, temps)?;
                 let new = self.expression(&new, temps)?;
-                Op::Cas { place, success, failure, weak, old, new }
+                Op::Cas {
+                    place,
+                    success,
+                    failure,
+                    weak,
+                    old,
+                    new,
+                }
             }
             other => other,
         })
@@ -522,7 +778,10 @@ impl Hoister<'_> {
     /// An expression that must not contain an operation, such as a guard.
     pub fn forbid(&mut self, tokens: &[Token], what: &str) -> Result<Tokens> {
         match self.operation(tokens) {
-            Some(t) => Err(Error::at(t.line, format!("{what} may not contain an operation: it must not interleave"))),
+            Some(t) => Err(Error::at(
+                t.line,
+                format!("{what} may not contain an operation: it must not interleave"),
+            )),
             None => self.expression(tokens, &mut Vec::new()),
         }
     }
@@ -549,7 +808,10 @@ fn postfix_start(tokens: &[Token]) -> usize {
         if at > 0 && tokens[at - 1].is("!") {
             at -= 1;
         }
-        if at > 0 && tokens[at - 1].kind != Kind::Punct && !KEYWORDS_BEFORE_OPERANDS.contains(&tokens[at - 1].text.as_str()) {
+        if at > 0
+            && tokens[at - 1].kind != Kind::Punct
+            && !KEYWORDS_BEFORE_OPERANDS.contains(&tokens[at - 1].text.as_str())
+        {
             at -= 1;
         }
         if at > 0 && matches!(tokens[at - 1].text.as_str(), "." | "::") {
@@ -562,11 +824,24 @@ fn postfix_start(tokens: &[Token]) -> usize {
 
 /// An expression with no operation in it, whose `choose(..)` calls the checker or the runtime.
 fn pure(tokens: &[Token]) -> Tokens {
-    let calls_choose = |i: usize| tokens[i].is("choose") && tokens.get(i + 1).is_some_and(|n| n.is("(")) && !(i > 0 && tokens[i - 1].is("."));
+    let calls_choose = |i: usize| {
+        tokens[i].is("choose")
+            && tokens.get(i + 1).is_some_and(|n| n.is("("))
+            && !(i > 0 && tokens[i - 1].is("."))
+    };
     tokens
         .iter()
         .enumerate()
-        .map(|(i, t)| if calls_choose(i) { Token { text: "__dg_choose".into(), ..t.clone() } } else { t.clone() })
+        .map(|(i, t)| {
+            if calls_choose(i) {
+                Token {
+                    text: "__dg_choose".into(),
+                    ..t.clone()
+                }
+            } else {
+                t.clone()
+            }
+        })
         .collect()
 }
 
@@ -581,6 +856,13 @@ fn rmw_symbol(word: &str) -> &'static str {
 
 /// Whether `tokens` is exactly the temporary that the last of `temps` binds.
 pub fn is_just_last_temp(temps: &[Stmt], tokens: &[Token]) -> bool {
-    let Some(StmtKind::Let { name, rhs: Rhs::Op(_), .. }) = temps.last().map(|s| &s.kind) else { return false };
+    let Some(StmtKind::Let {
+        name,
+        rhs: Rhs::Op(_),
+        ..
+    }) = temps.last().map(|s| &s.kind)
+    else {
+        return false;
+    };
     tokens.len() == 1 && tokens[0].text == *name
 }

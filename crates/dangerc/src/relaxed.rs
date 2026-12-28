@@ -27,7 +27,9 @@ fn strengthened(op: &Op) -> bool {
     match op {
         Op::Load { order, .. } | Op::Store { order, .. } => *order == Ordering::Relaxed,
         Op::Swap { order, .. } | Op::Fetch { order, .. } => !both(*order),
-        Op::Cas { success, failure, .. } => !both(*success) || *failure == Ordering::Relaxed,
+        Op::Cas {
+            success, failure, ..
+        } => !both(*success) || *failure == Ordering::Relaxed,
         Op::Fence | Op::Choose(_) => false,
     }
 }
@@ -55,7 +57,10 @@ fn in_rust(tokens: &Tokens) -> bool {
         if word(i) == "Relaxed" || (word(i) == "@" && word(i + 1) == "relaxed") {
             return true;
         }
-        if UPDATES.contains(&word(i)) && word(i + 1) == "@" && matches!(word(i + 2), "acquire" | "release") {
+        if UPDATES.contains(&word(i))
+            && word(i + 1) == "@"
+            && matches!(word(i + 2), "acquire" | "release")
+        {
             return true;
         }
         let exchange = word(i).starts_with("compare_exchange") || word(i) == "fetch_update";
@@ -90,11 +95,15 @@ fn refuse(output: &mut ExploreOutput, why: &str) {
 /// Turns a pass into a refusal that says what the pass does not cover and what to do.
 fn withhold(output: &mut ExploreOutput, Withheld { why, how, next }: &Withheld) {
     let start = output.stdout.rfind("\nRESULT: ").map_or(0, |i| i + 1);
-    output.stdout.replace_range(start..start + "RESULT: PASS".len(), "RESULT: REFUSED");
+    output
+        .stdout
+        .replace_range(start..start + "RESULT: PASS".len(), "RESULT: REFUSED");
     if !output.stdout.ends_with('\n') {
         output.stdout.push('\n');
     }
-    output.stdout.push_str(&format!("  No failure was found, but {why}.\n  {how}\n  {NEXT}{next}.\n"));
+    output.stdout.push_str(&format!(
+        "  No failure was found, but {why}.\n  {how}\n  {NEXT}{next}.\n"
+    ));
     output.exit_code = crate::cli::report::REFUSED.into();
 }
 
@@ -108,14 +117,25 @@ pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Sourc
     if !passed(inv, output) {
         return;
     }
-    if let Some(withheld) = crate::covered::withheld(output, &source.program, &source.file, &source.text, case.spec.is_some(), inv) {
+    if let Some(withheld) = crate::covered::withheld(
+        output,
+        &source.program,
+        &source.file,
+        &source.text,
+        case.spec.is_some(),
+        inv,
+    ) {
         return withhold(output, &withheld);
     }
     if case.spec.is_some() {
         return;
     }
     let places = places(&source.program);
-    let rust = source.program.rust_items.iter().any(|item| !item.inlined && in_rust(&item.body));
+    let rust = source
+        .program
+        .rust_items
+        .iter()
+        .any(|item| !item.inlined && in_rust(&item.body));
     if places.is_empty() && !rust {
         return;
     }
@@ -123,10 +143,18 @@ pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Sourc
         "a Rust function in it uses relaxed orderings".to_string()
     } else {
         let names: Vec<String> = places.iter().map(|p| format!("`{p}`")).collect();
-        format!("it uses accesses weaker than acquire and release on {}", names.join(", "))
+        format!(
+            "it uses accesses weaker than acquire and release on {}",
+            names.join(", ")
+        )
     };
     if let Some(reason) = cargo::models::reason(&source.program) {
-        return refuse(output, &format!("{what}, and the local checker cannot rule out a race on them because {reason}"));
+        return refuse(
+            output,
+            &format!(
+                "{what}, and the local checker cannot rule out a race on them because {reason}"
+            ),
+        );
     }
     match (rust, robust(inv, source, case)) {
         (false, Ok(true)) => output.stdout.push_str(
@@ -157,27 +185,54 @@ pub(crate) fn judge_sources(output: &mut ExploreOutput, inv: &Invocation, source
         return;
     }
     if let Some(path) = weak_source(sources) {
-        return refuse(output, &format!("{} uses relaxed orderings", path.display()));
+        return refuse(
+            output,
+            &format!("{} uses relaxed orderings", path.display()),
+        );
     }
-    let chooses = |path: &&PathBuf| std::fs::read_to_string(path).is_ok_and(|text| crate::lexer::lex(&text).is_ok_and(|tokens| crate::covered::chooses(&tokens)));
+    let chooses = |path: &&PathBuf| {
+        std::fs::read_to_string(path).is_ok_and(|text| {
+            crate::lexer::lex(&text).is_ok_and(|tokens| crate::covered::chooses(&tokens))
+        })
+    };
     if let Some(path) = sources.iter().find(chooses) {
-        withhold(output, &Withheld {
-            why: format!("{} has a `choose`, and the installed explorer may try only one of its values", path.display()),
-            how: "A failure that it finds is real.",
-            next: "write the choice in a .dg model, and check that with --explorer local".to_owned(),
-        });
+        withhold(
+            output,
+            &Withheld {
+                why: format!(
+                    "{} has a `choose`, and the installed explorer may try only one of its values",
+                    path.display()
+                ),
+                how: "A failure that it finds is real.",
+                next: "write the choice in a .dg model, and check that with --explorer local"
+                    .to_owned(),
+            },
+        );
     }
 }
 
 /// A model that names the package's own modules can reach the relaxed accesses in them. Which of
 /// them it runs is not known, so a pass is refused.
-pub(crate) fn judge_package(output: &mut ExploreOutput, inv: &Invocation, source: &Source, sources: &[PathBuf]) {
-    let outside = |text: &str| crate::lexer::lex(text).is_ok_and(|all| all.iter().any(|t| t.is("crate") || t.is("super")));
+pub(crate) fn judge_package(
+    output: &mut ExploreOutput,
+    inv: &Invocation,
+    source: &Source,
+    sources: &[PathBuf],
+) {
+    let outside = |text: &str| {
+        crate::lexer::lex(text).is_ok_and(|all| all.iter().any(|t| t.is("crate") || t.is("super")))
+    };
     if !passed(inv, output) || !outside(&source.text) {
         return;
     }
     if let Some(path) = weak_source(sources) {
-        refuse(output, &format!("the model uses its package's Rust, and {} uses relaxed orderings", path.display()));
+        refuse(
+            output,
+            &format!(
+                "the model uses its package's Rust, and {} uses relaxed orderings",
+                path.display()
+            ),
+        );
     }
 }
 
@@ -203,7 +258,10 @@ fn files(folder: &Path, kinds: &[&str]) -> Vec<PathBuf> {
             let path = entry.path();
             if path.is_dir() && !path.is_symlink() {
                 folders.push(path);
-            } else if path.extension().is_some_and(|e| kinds.iter().any(|k| e == *k)) {
+            } else if path
+                .extension()
+                .is_some_and(|e| kinds.iter().any(|k| e == *k))
+            {
                 found.push(path);
             }
         }

@@ -36,7 +36,12 @@ impl Kinds {
             out.kind(terms, *t);
         }
         for (k, slot) in system.state.slots.iter().enumerate() {
-            let first = system.state.slots.iter().position(|s| s.set == slot.set).unwrap_or(k);
+            let first = system
+                .state
+                .slots
+                .iter()
+                .position(|s| s.set == slot.set)
+                .unwrap_or(k);
             for (name, (t, _)) in &now.slots[k].locals {
                 if let Some((other, _)) = now.slots[first].locals.get(name) {
                     out.relate(terms, *t, *other);
@@ -49,14 +54,20 @@ impl Kinds {
             }
             let next = view(terms, &step.next);
             let pairs = now.globals.iter().map(|(n, l)| (l.0, next.globals.get(n)));
-            let locals = now.slots.iter().zip(&next.slots).flat_map(|(a, b)| a.locals.iter().map(|(n, l)| (l.0, b.locals.get(n))));
+            let locals = now
+                .slots
+                .iter()
+                .zip(&next.slots)
+                .flat_map(|(a, b)| a.locals.iter().map(|(n, l)| (l.0, b.locals.get(n))));
             for (t, after) in pairs.chain(locals) {
                 if let Some((after, _)) = after {
                     out.relate(terms, t, *after);
                 }
             }
             for (name, row) in &now.arrays {
-                if let (Cells::Words { words, .. }, Some(Cells::Words { words: after, .. })) = (&row.cells, next.arrays.get(name).map(|r| &r.cells)) {
+                if let (Cells::Words { words, .. }, Some(Cells::Words { words: after, .. })) =
+                    (&row.cells, next.arrays.get(name).map(|r| &r.cells))
+                {
                     let ((a, i), (b, j)) = (out.array(terms, *words), out.array(terms, *after));
                     out.join(a, b);
                     out.join(i, j);
@@ -189,7 +200,11 @@ impl Kinds {
                     for a in args {
                         self.kind(terms, *a);
                     }
-                    let rest = self.rests.get(&args[1]).copied().unwrap_or_else(|| self.fresh());
+                    let rest = self
+                        .rests
+                        .get(&args[1])
+                        .copied()
+                        .unwrap_or_else(|| self.fresh());
                     self.rests.insert(args[1], rest);
                     Kind::Word(rest)
                 }
@@ -198,7 +213,11 @@ impl Kinds {
                     for a in args {
                         self.kind(terms, *a);
                     }
-                    if terms.is_word(t) { Kind::Word(self.fresh()) } else { Kind::None }
+                    if terms.is_word(t) {
+                        Kind::Word(self.fresh())
+                    } else {
+                        Kind::None
+                    }
                 }
             },
         };
@@ -240,18 +259,47 @@ impl Live {
         let mut always = Vec::new();
         let claimed: HashSet<T> = claims.iter().flat_map(|t| terms.free(*t)).collect();
         for slot in &now.slots {
-            always.push(slot.locals.iter().filter(|(n, l)| claimed.contains(&l.0) || n.starts_with("__added_")).map(|l| l.0.clone()).collect::<BTreeSet<String>>());
+            always.push(
+                slot.locals
+                    .iter()
+                    .filter(|(n, l)| claimed.contains(&l.0) || n.starts_with("__added_"))
+                    .map(|l| l.0.clone())
+                    .collect::<BTreeSet<String>>(),
+            );
         }
-        let at = (0..system.state.slots.len()).map(|slot| Self::slot(terms, system, &now, slot)).collect();
+        let at = (0..system.state.slots.len())
+            .map(|slot| Self::slot(terms, system, &now, slot))
+            .collect();
         Live { at, always }
     }
 
-    fn slot(terms: &Terms, system: &System<'_>, now: &View, slot: usize) -> HashMap<u64, BTreeSet<String>> {
+    fn slot(
+        terms: &Terms,
+        system: &System<'_>,
+        now: &View,
+        slot: usize,
+    ) -> HashMap<u64, BTreeSet<String>> {
         let set = system.state.slots[slot].set;
-        let names: BTreeMap<T, &String> = now.slots[slot].locals.iter().map(|(n, l)| (l.0, n)).collect();
-        let reads = |t: T| -> BTreeSet<String> { terms.free(t).iter().filter_map(|v| names.get(v)).map(|n| (*n).clone()).collect() };
+        let names: BTreeMap<T, &String> = now.slots[slot]
+            .locals
+            .iter()
+            .map(|(n, l)| (l.0, n))
+            .collect();
+        let reads = |t: T| -> BTreeSet<String> {
+            terms
+                .free(t)
+                .iter()
+                .filter_map(|v| names.get(v))
+                .map(|n| (*n).clone())
+                .collect()
+        };
         let mut steps = Vec::new();
-        for step in system.transitions.iter().chain(&system.mirrored).filter(|s| s.slot == slot) {
+        for step in system
+            .transitions
+            .iter()
+            .chain(&system.mirrored)
+            .filter(|s| s.slot == slot)
+        {
             let next = view(terms, &step.next);
             let mut used: BTreeSet<String> = BTreeSet::new();
             for t in step.when.iter().chain(step.sites.iter().map(|s| &s.when)) {
@@ -265,7 +313,11 @@ impl Live {
                     used.extend(reads(words));
                 }
             }
-            let copies: Vec<(String, BTreeSet<String>)> = next.slots[slot].locals.iter().map(|(n, l)| (n.clone(), reads(l.0))).collect();
+            let copies: Vec<(String, BTreeSet<String>)> = next.slots[slot]
+                .locals
+                .iter()
+                .map(|(n, l)| (n.clone(), reads(l.0)))
+                .collect();
             let to: Vec<u64> = match terms.as_bv(next.slots[slot].pc) {
                 Some(to) => vec![to],
                 None => (0..=system.world.procs[set].done).collect(),
@@ -278,7 +330,10 @@ impl Live {
             for (from, to, used, copies) in &steps {
                 let mut here = used.clone();
                 for (name, from) in copies {
-                    if to.iter().any(|to| live.get(to).is_some_and(|l| l.contains(name))) {
+                    if to
+                        .iter()
+                        .any(|to| live.get(to).is_some_and(|l| l.contains(name)))
+                    {
                         here.extend(from.iter().cloned());
                     }
                 }

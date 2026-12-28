@@ -15,7 +15,12 @@ fn model(source: &str) -> Program {
 
 fn facts(texts: &[&str]) -> Seeds {
     let mut seeds = Seeds::default();
-    seeds.add(&texts.iter().map(|t| Fact::parse(t).unwrap_or_else(|e| panic!("{t}: {e}"))).collect::<Vec<_>>());
+    seeds.add(
+        &texts
+            .iter()
+            .map(|t| Fact::parse(t).unwrap_or_else(|e| panic!("{t}: {e}")))
+            .collect::<Vec<_>>(),
+    );
     seeds
 }
 
@@ -23,7 +28,11 @@ fn facts(texts: &[&str]) -> Seeds {
 fn given(source: &str, seeds: &Seeds) -> Result<Report, String> {
     let _alone = alone();
     let program = model(source);
-    let job = Job { seeds: Some(seeds), search: Effort::None, ..Job::new("test", &program, &[], BUDGET) };
+    let job = Job {
+        seeds: Some(seeds),
+        search: Effort::None,
+        ..Job::new("test", &program, &[], BUDGET)
+    };
     prove(&job).map_err(|halt| halt.to_string())
 }
 
@@ -45,14 +54,20 @@ fn a_book_reads_back_as_it_was_written() {
         proof two { }";
     let book = Book::parse(text);
     assert!(book.problems.is_empty(), "{:?}", book.problems);
-    assert_eq!((book.blocks[0].variants.clone(), book.blocks[0].held.clone()), (vec!["bug".into(), "slow".into()], vec!["CAP".into()]));
+    assert_eq!(
+        (book.blocks[0].variants.clone(), book.blocks[0].held.clone()),
+        (vec!["bug".into(), "slow".into()], vec!["CAP".into()])
+    );
     assert_eq!(book.blocks[0].given, ["overflow"]);
     let out = book.text(Path::new("dir/lock.dg"));
     assert_eq!(Book::parse(&out).text(Path::new("lock.dg")), out);
     assert!(out.contains("    fact x <= 1;\n"), "{out}");
     assert!(book.select(&["bug".into()]).is_none());
     assert!(book.select(&["bug".into(), "slow".into()]).is_some());
-    assert!(book.select(&[]).is_some_and(|s| s.facts.is_empty()), "a claim without facts still needs no search");
+    assert!(
+        book.select(&[]).is_some_and(|s| s.facts.is_empty()),
+        "a claim without facts still needs no search"
+    );
 }
 
 /// A clause over two processes and one array cell is the widest shape that the search guesses.
@@ -67,13 +82,20 @@ fn a_disjunction_over_processes_and_a_cell_survives_writing_and_proves() {
     let source = "shared cells: [u8; 4] = [0; 4]; shared n: u32 = 0;
         proc p[i in 0..2] { store cells[i] = 1; label up; fetch n += 1; }
         invariant small: n < 4000000000 || n >= 0;";
-    assert_eq!(fates(source, &[clause, &clause.replace("== 1", "== 2")]), ["proved", "failed"]);
+    assert_eq!(
+        fates(source, &[clause, &clause.replace("== 1", "== 2")]),
+        ["proved", "failed"]
+    );
 }
 
 #[test]
 fn a_damaged_file_loses_only_what_does_not_read() {
     let book = Book::parse("proof a { fact x == 1; fact x ==; proved; fact { let y = 1; y == x }; fact x = 1; fact x == 2 }\nverdict a passes;\nproof b { fact y == 1; }\nproof c { fact z == 1;");
-    let read: Vec<(&str, usize)> = book.blocks.iter().map(|b| (b.claim.as_str(), b.facts.len())).collect();
+    let read: Vec<(&str, usize)> = book
+        .blocks
+        .iter()
+        .map(|b| (b.claim.as_str(), b.facts.len()))
+        .collect();
     assert_eq!(read, [("a", 2), ("b", 1), ("c", 1)]);
     assert_eq!(book.problems.len(), 6, "{:?}", book.problems);
     let conflict = Book::parse("proof a {\n<<<<<<< ours\n fact x == 1;\n=======\n fact x == 2;\n>>>>>>> theirs\n fact x == 3;\n}\n");
@@ -82,12 +104,35 @@ fn a_damaged_file_loses_only_what_does_not_read() {
 
 #[test]
 fn a_hostile_file_costs_little() {
-    let deep = |open: &str, close: &str, n: usize| format!("proof a {{ fact {}x{}; }}", open.repeat(n), close.repeat(n));
-    for text in [deep("(", ")", 100_000), deep("!", "", 100_000), deep("- ", "", 100_000), deep("{", "}", 100_000), deep("f(", ")", 5000), deep("|x| ", "", 300)] {
+    let deep = |open: &str, close: &str, n: usize| {
+        format!("proof a {{ fact {}x{}; }}", open.repeat(n), close.repeat(n))
+    };
+    for text in [
+        deep("(", ")", 100_000),
+        deep("!", "", 100_000),
+        deep("- ", "", 100_000),
+        deep("{", "}", 100_000),
+        deep("f(", ")", 5000),
+        deep("|x| ", "", 300),
+    ] {
         let book = Book::parse(&text);
         assert!(!book.problems.is_empty() && book.blocks.iter().all(|b| b.facts.is_empty()));
     }
-    for text in ["", "}", "proof", "proof [", "proof a", "proof a {", "{{{", ";;;", "\"", "/*", "proof a { fact", "proof a { hold", "proof a { fact ) ; }"] {
+    for text in [
+        "",
+        "}",
+        "proof",
+        "proof [",
+        "proof a",
+        "proof a {",
+        "{{{",
+        ";;;",
+        "\"",
+        "/*",
+        "proof a { fact",
+        "proof a { hold",
+        "proof a { fact ) ; }",
+    ] {
         Book::parse(text);
     }
     let many = format!("proof a {{ {} }}", "fact x == 1; ".repeat(5 * MOST_FACTS));
@@ -109,7 +154,10 @@ fn no_fact_proves_a_false_claim() {
         &["n == 0"],
         &["n <= 1", "n < 2", "!(n >= 2)"],
         &["n == 0", "n == 1"],
-        &["!(p[0].at(up) && p[1].at(up))", "!(p[0].done() && p[1].done())"],
+        &[
+            "!(p[0].at(up) && p[1].at(up))",
+            "!(p[0].done() && p[1].done())",
+        ],
         &["n + 4294967295 > 0 || n <= 1"],
         &["n * 0 == 0 && n + 4294967294 < 4294967295"],
         &["n / g == 0"],
@@ -153,7 +201,10 @@ fn a_lie_beside_a_true_fact_does_not_spoil_a_proof() {
     more.extend(["n == 0", "false", "missing == 1"]);
     let report = given(&source, &facts(&more)).unwrap();
     assert!(report.proved);
-    assert_eq!(fates(&source, &more), ["proved", "proved", "proved", "failed", "failed", "refused"]);
+    assert_eq!(
+        fates(&source, &more),
+        ["proved", "proved", "proved", "failed", "failed", "refused"]
+    );
 }
 
 /// A fact that is arithmetic about words may overflow, and then it says nothing.
@@ -163,7 +214,10 @@ fn a_fact_that_may_overflow_is_not_proved() {
         return;
     }
     let source = "shared n: u8 = 0; proc p[i in 0..2] { loop { store n = 255; store n = 0; } } invariant any: n >= 0;";
-    assert_eq!(fates(source, &["n + 1 > n", "n.wrapping_add(1) != n", "n <= 255"]), ["failed", "proved", "proved"]);
+    assert_eq!(
+        fates(source, &["n + 1 > n", "n.wrapping_add(1) != n", "n <= 255"]),
+        ["failed", "proved", "proved"]
+    );
 }
 
 /// A quantifier covers processes that the engine does not model, also where a name or a negation
@@ -181,7 +235,10 @@ fn a_claim_cannot_hide_a_quantifier_behind_a_name() {
     ] {
         for keyword in ["invariant", "lemma"] {
             let source = format!("{head} {keyword} hidden: {claim}; invariant never: forall a in 0..N {{ !p[a].at(up) }};");
-            assert!(!given(&source, &Seeds::default()).is_ok_and(|r| r.proved), "{source}");
+            assert!(
+                !given(&source, &Seeds::default()).is_ok_and(|r| r.proved),
+                "{source}"
+            );
         }
     }
 }
@@ -196,11 +253,22 @@ fn a_proof_is_saved_however_little_is_left_to_reduce_it() {
     let mut counts = Vec::new();
     for most in [1, 1_000_000, REDUCING] {
         let _alone = alone();
-        let report = prove(&Job { reduce: Some(most), ..Job::new("test", &program, &[], BUDGET) }).unwrap_or_else(|e| panic!("{e}"));
-        let facts = report.facts.unwrap_or_else(|| panic!("nothing saved after {most}"));
+        let report = prove(&Job {
+            reduce: Some(most),
+            ..Job::new("test", &program, &[], BUDGET)
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        let facts = report
+            .facts
+            .unwrap_or_else(|| panic!("nothing saved after {most}"));
         let mut seeds = Seeds::default();
         facts.values().for_each(|f| seeds.add(f));
-        let again = prove(&Job { seeds: Some(&seeds), search: Effort::None, ..Job::new("test", &program, &[], BUDGET) }).unwrap_or_else(|e| panic!("{e}"));
+        let again = prove(&Job {
+            seeds: Some(&seeds),
+            search: Effort::None,
+            ..Job::new("test", &program, &[], BUDGET)
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
         assert!(again.proved && again.held.is_empty(), "{most}");
         counts.push(seeds.facts.len());
     }
@@ -222,13 +290,18 @@ const WINDOW: &str = "shared sent: u32 = 0; shared taken: u32 = 0;
     proc r { loop { let t: u32 = load taken; let n: u32 = load sent; if t < n { store taken = t + 1; } } }
     invariant window: sent - taken <= 4;";
 /// True, but only for a reason that no simple fact gives, like the next.
-const EVENS: &str = "shared n: u32 = 0; proc p[i in 0..2] { loop { fetch n += 2; } } invariant seven: n != 7;";
+const EVENS: &str =
+    "shared n: u32 = 0; proc p[i in 0..2] { loop { fetch n += 2; } } invariant seven: n != 7;";
 const ODD: &str = "shared x: u32 = 1; shared y: u32 = 1; proc p { loop { let a: u32 = load x; let b: u32 = load y; store x = a.wrapping_mul(3); store y = b.wrapping_mul(5); } }
     invariant apart: x != 6 && y != 14;";
 
 /// The facts that a printed command tries.
 fn tries(command: &str) -> Vec<String> {
-    command.split(" --try '").skip(1).map(|t| t.trim_end_matches('\'').to_owned()).collect()
+    command
+        .split(" --try '")
+        .skip(1)
+        .map(|t| t.trim_end_matches('\'').to_owned())
+        .collect()
 }
 
 /// Does what the reports say and nothing else, with a search too short to help. Says whether that
@@ -239,21 +312,39 @@ fn followed(source: &str, first: &[&str], most: u64) -> (bool, usize) {
     let mut facts: Vec<String> = first.iter().map(|f| (*f).to_owned()).collect();
     loop {
         let mut seeds = Seeds::default();
-        seeds.add(&facts.iter().map(|f| Fact { tried: true, ..Fact::parse(f).unwrap_or_else(|e| panic!("{f}: {e}")) }).collect::<Vec<_>>());
+        seeds.add(
+            &facts
+                .iter()
+                .map(|f| Fact {
+                    tried: true,
+                    ..Fact::parse(f).unwrap_or_else(|e| panic!("{f}: {e}"))
+                })
+                .collect::<Vec<_>>(),
+        );
         let _alone = alone();
-        let job = Job { seeds: Some(&seeds), most, reduce: Some(REDUCING), ..Job::new("test", &program, &[], BUDGET) };
+        let job = Job {
+            seeds: Some(&seeds),
+            most,
+            reduce: Some(REDUCING),
+            ..Job::new("test", &program, &[], BUDGET)
+        };
         let report = prove(&job).unwrap_or_else(|halt| panic!("{halt}"));
         if report.proved {
             return (true, seen.len());
         }
         let next = report.next.unwrap_or_default();
         println!("  {next}");
-        let Some(offer) = report.offer else { return (false, seen.len()) };
+        let Some(offer) = report.offer else {
+            return (false, seen.len());
+        };
         assert!(!facts.contains(&offer.fact), "{next}");
         seen.push(facts);
         facts = tries(&next);
         assert_eq!(facts.last(), Some(&offer.fact), "{next}");
-        assert!(!seen.contains(&facts) && seen.len() <= super::super::MOST_TRIES, "{seen:?}");
+        assert!(
+            !seen.contains(&facts) && seen.len() <= super::super::MOST_TRIES,
+            "{seen:?}"
+        );
     }
 }
 
@@ -263,7 +354,11 @@ fn closed(all: &[(&str, &str, &[&str])]) -> usize {
     for (name, source, first) in all {
         let began = std::time::Instant::now();
         let (proved, steps) = followed(source, first, 100_000);
-        println!("{name}: {} after {steps} ({:?})", if proved { "proved" } else { "no suggestion" }, began.elapsed());
+        println!(
+            "{name}: {} after {steps} ({:?})",
+            if proved { "proved" } else { "no suggestion" },
+            began.elapsed()
+        );
         closed += usize::from(proved);
     }
     println!("{closed} of {} proved", all.len());
@@ -275,11 +370,19 @@ fn following_the_suggestions_ends() {
     if !live_z3() {
         return;
     }
-    let all: [(&str, &str, &[&str]); 5] =
-        [("pair", PAIR, &[]), ("pair, a loose bound", PAIR, &["b <= 200"]), ("pair, the other word", PAIR, &["a <= 10"]), ("flags", FLAGS, &[]), ("evens", EVENS, &["n != 5"])];
+    let all: [(&str, &str, &[&str]); 5] = [
+        ("pair", PAIR, &[]),
+        ("pair, a loose bound", PAIR, &["b <= 200"]),
+        ("pair, the other word", PAIR, &["a <= 10"]),
+        ("flags", FLAGS, &[]),
+        ("evens", EVENS, &["n != 5"]),
+    ];
     assert_eq!(closed(&all), 4);
     let (proved, steps) = followed(EVENS, &["n != 5"], 100_000);
-    assert!(!proved && steps <= 1, "ruling out one count at a time leads nowhere: {steps}");
+    assert!(
+        !proved && steps <= 1,
+        "ruling out one count at a time leads nowhere: {steps}"
+    );
 }
 
 /// Run it after a change to the suggestions: `cargo test --release -p dangerc suggestions -- --ignored --nocapture`.
@@ -290,8 +393,16 @@ fn following_the_suggestions_ends_for_larger_models() {
         ("odd", ODD, &[]),
         ("handover", HANDOVER, &[]),
         ("window", WINDOW, &[]),
-        ("peterson", include_str!("../../../../../../examples/peterson.dg"), &[]),
-        ("stale_generation", include_str!("../../../../../../examples/stale_generation.dg"), &[]),
+        (
+            "peterson",
+            include_str!("../../../../../../examples/peterson.dg"),
+            &[],
+        ),
+        (
+            "stale_generation",
+            include_str!("../../../../../../examples/stale_generation.dg"),
+            &[],
+        ),
         ("ticket", super::super::tests::TICKET, &[]),
     ];
     assert!(closed(&all) >= 2);
@@ -299,13 +410,31 @@ fn following_the_suggestions_ends_for_larger_models() {
 
 #[test]
 fn an_edited_statement_keeps_its_facts() {
-    let places = |all: &[&str]| BTreeMap::from([("w".to_owned(), all.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())]);
-    let seeds = facts(&["!w[a].at(\"let old = load x\") || x == 1", "w.at(\"store x = 1\")"]);
-    assert!(seeds.follow(&places(&["let old = load x", "store x = 1"])).is_none());
-    let followed = seeds.follow(&places(&["store x = 1", "store y = 2", "let new = load x"])).unwrap();
-    assert_eq!(followed.facts[0].text, "!w[a].at(\"let new = load x\") || x == 1");
+    let places = |all: &[&str]| {
+        BTreeMap::from([(
+            "w".to_owned(),
+            all.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        )])
+    };
+    let seeds = facts(&[
+        "!w[a].at(\"let old = load x\") || x == 1",
+        "w.at(\"store x = 1\")",
+    ]);
+    assert!(seeds
+        .follow(&places(&["let old = load x", "store x = 1"]))
+        .is_none());
+    let followed = seeds
+        .follow(&places(&["store x = 1", "store y = 2", "let new = load x"]))
+        .unwrap();
+    assert_eq!(
+        followed.facts[0].text,
+        "!w[a].at(\"let new = load x\") || x == 1"
+    );
     assert_eq!(followed.facts[1].text, seeds.facts[1].text);
-    assert!(seeds.follow(&places(&["store x = 1", "fence"])).is_none(), "nothing like it is left");
+    assert!(
+        seeds.follow(&places(&["store x = 1", "fence"])).is_none(),
+        "nothing like it is left"
+    );
 }
 
 #[test]
@@ -314,14 +443,36 @@ fn a_fact_that_no_text_states_says_what_it_is_about() {
         let source = format!("#[derive(Clone, Copy)]\nenum Msg {{ A }}\nproc sink daemon mailbox<Msg>{kind} {{ loop {{ receive {{ Msg::A => {{}} }} }} }}\nproc p[i in 0..2] {{ send to sink: Msg::A; }}\ninvariant few: waiting(Msg::A to sink) <= 2;");
         let program = model(&source);
         let mut terms = Terms::default();
-        let setup = Setup { program: &program, selected: &[], pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new() };
+        let setup = Setup {
+            program: &program,
+            selected: &[],
+            pinned: &[],
+            offsets: &[],
+            witnesses: false,
+            asked: &[],
+            most: None,
+            facts: Vec::new(),
+        };
         let system = build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
         let count = Word::Local(0, "__waiting(Msg::A to sink) by sender set, sender".into());
-        let fact = Clause::new(vec![Who::Slot(1)], Vec::new(), vec![Atom::Compare(Order::Eq, count, Word::Number(0))]);
-        (written::fact(&terms, &system, &written::Names::new(&system), &fact), written::subject(&system, &fact))
+        let fact = Clause::new(
+            vec![Who::Slot(1)],
+            Vec::new(),
+            vec![Atom::Compare(Order::Eq, count, Word::Number(0))],
+        );
+        (
+            written::fact(&terms, &system, &written::Names::new(&system), &fact),
+            written::subject(&system, &fact),
+        )
     };
-    assert_eq!(stated("").0.as_deref(), Some("waiting(Msg::A from p[0] to sink) == 0"));
+    assert_eq!(
+        stated("").0.as_deref(),
+        Some("waiting(Msg::A from p[0] to sink) == 0")
+    );
     let (text, about) = stated("(unordered)");
     assert_eq!(text, None);
-    assert_eq!(about, "which process sent a `Msg::A` that waits in the `unordered` mailbox of `sink`");
+    assert_eq!(
+        about,
+        "which process sent a `Msg::A` that waits in the `unordered` mailbox of `sink`"
+    );
 }

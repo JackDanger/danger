@@ -17,7 +17,10 @@ pub struct Dictionary<T> {
 
 impl<T> Default for Dictionary<T> {
     fn default() -> Self {
-        Self { ids: HashMap::default(), values: Vec::new() }
+        Self {
+            ids: HashMap::default(),
+            values: Vec::new(),
+        }
     }
 }
 
@@ -34,7 +37,10 @@ impl Writer<'_> {
             let id = u16::try_from(dict.values.len()).ok()?;
             let mut bytes = StateSize::default();
             item.hash(&mut bytes);
-            let estimate = bytes.0.saturating_mul(2).saturating_add(size_of::<T>() + 96);
+            let estimate = bytes
+                .0
+                .saturating_mul(2)
+                .saturating_add(size_of::<T>() + 96);
             *self.remaining = self.remaining.checked_sub(estimate)?;
             dict.ids.try_reserve(1).ok()?;
             dict.values.try_reserve(1).ok()?;
@@ -47,7 +53,11 @@ impl Writer<'_> {
         Some(())
     }
 
-    pub fn many<T: Clone + Eq + Hash>(&mut self, dict: &mut Dictionary<T>, items: &[T]) -> Option<()> {
+    pub fn many<T: Clone + Eq + Hash>(
+        &mut self,
+        dict: &mut Dictionary<T>,
+        items: &[T],
+    ) -> Option<()> {
         self.words.push(u16::try_from(items.len()).ok()?);
         for item in items {
             self.one(dict, item)?;
@@ -71,7 +81,11 @@ impl Reader<'_> {
 
     /// A component that only some models write, always last.
     pub fn last<T: Clone>(&mut self, dict: &Dictionary<T>) -> Option<Option<T>> {
-        if self.0.is_empty() { Some(None) } else { self.one(dict).cloned().map(Some) }
+        if self.0.is_empty() {
+            Some(None)
+        } else {
+            self.one(dict).cloned().map(Some)
+        }
     }
 
     pub fn many<T: Clone>(&mut self, dict: &Dictionary<T>) -> Option<Vec<T>> {
@@ -158,8 +172,15 @@ impl<S> Cache<S> {
         // quarters set a hard bound on the size of the circular row log.
         let remaining = bytes / 4;
         Self {
-            codec, remaining, words: Vec::new(), row: Vec::new(), width: 0,
-            capacity: (bytes - remaining) / size_of::<u16>(), origin: first, first, end: first,
+            codec,
+            remaining,
+            words: Vec::new(),
+            row: Vec::new(),
+            width: 0,
+            capacity: (bytes - remaining) / size_of::<u16>(),
+            origin: first,
+            first,
+            end: first,
             archive_requested: Cell::new(false),
         }
     }
@@ -167,14 +188,22 @@ impl<S> Cache<S> {
     pub fn push(&mut self, id: usize, state: &S) -> Option<()> {
         debug_assert_eq!(id, self.end);
         self.row.clear();
-        self.codec.pack(state, &mut Writer { remaining: &mut self.remaining, words: &mut self.row })?;
+        self.codec.pack(
+            state,
+            &mut Writer {
+                remaining: &mut self.remaining,
+                words: &mut self.row,
+            },
+        )?;
         if self.width == 0 {
             self.width = self.row.len();
             self.capacity = self.capacity.checked_div(self.width)?;
             if self.capacity == 0 {
                 return None;
             }
-            self.words.try_reserve_exact(self.capacity * self.width).ok()?;
+            self.words
+                .try_reserve_exact(self.capacity * self.width)
+                .ok()?;
         }
         if self.width != self.row.len() {
             return None;
@@ -213,7 +242,12 @@ impl<S> Cache<S> {
         Some(Reader(&self.words[offset..offset + self.width]))
     }
 
-    fn read<T>(&self, id: usize, history: &History, run: impl FnOnce(Reader<'_>) -> Option<T>) -> Option<T> {
+    fn read<T>(
+        &self,
+        id: usize,
+        history: &History,
+        run: impl FnOnce(Reader<'_>) -> Option<T>,
+    ) -> Option<T> {
         if let Some(row) = self.reader(id) {
             return run(row);
         }

@@ -13,7 +13,10 @@ static NULL: Json = Json::Null;
 
 impl Json {
     pub fn parse(text: &str) -> Result<Json, String> {
-        let mut parser = Parser { bytes: text.as_bytes(), at: 0 };
+        let mut parser = Parser {
+            bytes: text.as_bytes(),
+            at: 0,
+        };
         let value = parser.value(0)?;
         parser.blank();
         if parser.at != parser.bytes.len() {
@@ -25,7 +28,10 @@ impl Json {
     /// The member named `key`, or `null`.
     pub fn get(&self, key: &str) -> &Json {
         match self {
-            Json::Object(members) => members.iter().find(|(name, _)| name == key).map_or(&NULL, |(_, value)| value),
+            Json::Object(members) => members
+                .iter()
+                .find(|(name, _)| name == key)
+                .map_or(&NULL, |(_, value)| value),
             _ => &NULL,
         }
     }
@@ -55,7 +61,10 @@ impl Json {
 
     /// The strings of an array, skipping anything else.
     pub fn strings(&self) -> Vec<String> {
-        self.array().iter().filter_map(|item| item.str().map(String::from)).collect()
+        self.array()
+            .iter()
+            .filter_map(|item| item.str().map(String::from))
+            .collect()
     }
 }
 
@@ -68,7 +77,9 @@ const MAX_DEPTH: usize = 256;
 
 impl Parser<'_> {
     fn blank(&mut self) {
-        while self.at < self.bytes.len() && matches!(self.bytes[self.at], b' ' | b'\t' | b'\n' | b'\r') {
+        while self.at < self.bytes.len()
+            && matches!(self.bytes[self.at], b' ' | b'\t' | b'\n' | b'\r')
+        {
             self.at += 1;
         }
     }
@@ -83,7 +94,10 @@ impl Parser<'_> {
             self.at += 1;
             Ok(())
         } else {
-            Err(format!("expected `{}` at byte {} of the JSON", byte as char, self.at))
+            Err(format!(
+                "expected `{}` at byte {} of the JSON",
+                byte as char, self.at
+            ))
         }
     }
 
@@ -123,7 +137,12 @@ impl Parser<'_> {
                             self.at += 1;
                             return Ok(Json::Array(items));
                         }
-                        _ => return Err(format!("expected `,` or `]` at byte {} of the JSON", self.at)),
+                        _ => {
+                            return Err(format!(
+                                "expected `,` or `]` at byte {} of the JSON",
+                                self.at
+                            ))
+                        }
                     }
                 }
             }
@@ -148,7 +167,12 @@ impl Parser<'_> {
                             self.at += 1;
                             return Ok(Json::Object(members));
                         }
-                        _ => return Err(format!("expected `,` or `}}` at byte {} of the JSON", self.at)),
+                        _ => {
+                            return Err(format!(
+                                "expected `,` or `}}` at byte {} of the JSON",
+                                self.at
+                            ))
+                        }
                     }
                 }
             }
@@ -159,17 +183,30 @@ impl Parser<'_> {
 
     fn number(&mut self) -> Result<Json, String> {
         let start = self.at;
-        while self.at < self.bytes.len() && matches!(self.bytes[self.at], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+        while self.at < self.bytes.len()
+            && matches!(
+                self.bytes[self.at],
+                b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+            )
+        {
             self.at += 1;
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_| "a number is not UTF-8".to_string())?;
-        text.parse::<f64>().map(Json::Number).map_err(|_| format!("`{text}` is not a number"))
+        let text = std::str::from_utf8(&self.bytes[start..self.at])
+            .map_err(|_| "a number is not UTF-8".to_string())?;
+        text.parse::<f64>()
+            .map(Json::Number)
+            .map_err(|_| format!("`{text}` is not a number"))
     }
 
     fn hex4(&mut self) -> Result<u32, String> {
-        let digits = self.bytes.get(self.at..self.at + 4).ok_or("a `\\u` escape is cut short")?;
-        let text = std::str::from_utf8(digits).map_err(|_| "a `\\u` escape is not UTF-8".to_string())?;
-        let value = u32::from_str_radix(text, 16).map_err(|_| format!("`\\u{text}` is not an escape"))?;
+        let digits = self
+            .bytes
+            .get(self.at..self.at + 4)
+            .ok_or("a `\\u` escape is cut short")?;
+        let text =
+            std::str::from_utf8(digits).map_err(|_| "a `\\u` escape is not UTF-8".to_string())?;
+        let value =
+            u32::from_str_radix(text, 16).map_err(|_| format!("`\\u{text}` is not an escape"))?;
         self.at += 4;
         Ok(value)
     }
@@ -199,10 +236,14 @@ impl Parser<'_> {
                         b't' => '\t',
                         b'u' => {
                             let first = self.hex4()?;
-                            let code = if (0xd800..0xdc00).contains(&first) && self.bytes[self.at..].starts_with(b"\\u") {
+                            let code = if (0xd800..0xdc00).contains(&first)
+                                && self.bytes[self.at..].starts_with(b"\\u")
+                            {
                                 self.at += 2;
                                 let second = self.hex4()?;
-                                0x10000 + ((first - 0xd800) << 10) + (second.wrapping_sub(0xdc00) & 0x3ff)
+                                0x10000
+                                    + ((first - 0xd800) << 10)
+                                    + (second.wrapping_sub(0xdc00) & 0x3ff)
                             } else {
                                 first
                             };
@@ -226,7 +267,8 @@ mod tests {
 
     #[test]
     fn reads_what_cargo_prints() {
-        let value = Json::parse(r#"{"a": [1, true, null, "x\"\u00e9\ud83d\ude00"], "b": {}}"#).unwrap();
+        let value =
+            Json::parse(r#"{"a": [1, true, null, "x\"\u00e9\ud83d\ude00"], "b": {}}"#).unwrap();
         assert_eq!(value.get("a").array().len(), 4);
         assert_eq!(value.get("a").array()[3].str(), Some("x\"é😀"));
         assert!(value.get("missing").is_null());

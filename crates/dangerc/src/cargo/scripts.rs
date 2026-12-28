@@ -33,15 +33,15 @@ fn has_rustc_target(triple: &str) -> bool {
     }
     let dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
     dir.is_dir()
-        && std::fs::read_dir(&dir)
-            .ok()
-            .is_some_and(|mut entries| entries.any(|entry| {
+        && std::fs::read_dir(&dir).ok().is_some_and(|mut entries| {
+            entries.any(|entry| {
                 entry.ok().is_some_and(|e| {
                     e.file_name()
                         .to_str()
                         .is_some_and(|n| n.starts_with("libcore-") && n.ends_with(".rlib"))
                 })
-            }))
+            })
+        })
 }
 
 /// What one build script printed.
@@ -71,7 +71,9 @@ fn cross_cc_hint(errors: &str, host_triple: Option<&str>, platform_triple: &str)
     if host_triple == Some(platform_triple) {
         return String::new();
     }
-    if !(errors.contains("Compiler family detection failed") || errors.contains("failed to find tool \"")) {
+    if !(errors.contains("Compiler family detection failed")
+        || errors.contains("failed to find tool \""))
+    {
         return String::new();
     }
     let native = match host_triple {
@@ -97,7 +99,10 @@ pub fn run(
 ) -> Result<Report, String> {
     // Keep Cargo's dependency diagnostics, including for mixed .dg roots.
     // A standalone crate without a build script has no inputs to prepare.
-    let has_scripts = graph.packages.values().any(|package| package.has_build_script);
+    let has_scripts = graph
+        .packages
+        .values()
+        .any(|package| package.has_build_script);
     if graph.packages.len() == 1 && !has_scripts {
         return Ok(Report::default());
     }
@@ -131,9 +136,17 @@ pub fn run(
     if release {
         command.arg("--release");
     }
-    let mut child = command.spawn().map_err(|e| format!("cannot run cargo check: {e}"))?;
-    let stdout = child.stdout.take().ok_or("cargo check has no standard output")?;
-    let stderr = child.stderr.take().ok_or("cargo check has no standard error")?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot run cargo check: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("cargo check has no standard output")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("cargo check has no standard error")?;
     let errors = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut text);
@@ -149,15 +162,35 @@ pub fn run(
     let mut rendered = String::new();
     for line in BufReader::new(stdout).lines() {
         let line = line.map_err(|e| format!("cannot read cargo check's output: {e}"))?;
-        let Ok(message) = Json::parse(&line) else { continue };
+        let Ok(message) = Json::parse(&line) else {
+            continue;
+        };
         match message.get("reason").str() {
             Some("build-script-executed") => {
-                outputs.entry(message.get("package_id").text().to_string()).or_insert_with(|| read_output(&message));
+                outputs
+                    .entry(message.get("package_id").text().to_string())
+                    .or_insert_with(|| read_output(&message));
             }
             Some("compiler-artifact") => {
-                let is_runtime = message.get("target").get("kind").array().iter().any(|kind| {
-                    matches!(kind.str(), Some("bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"))
-                });
+                let is_runtime = message
+                    .get("target")
+                    .get("kind")
+                    .array()
+                    .iter()
+                    .any(|kind| {
+                        matches!(
+                            kind.str(),
+                            Some(
+                                "bin"
+                                    | "lib"
+                                    | "rlib"
+                                    | "dylib"
+                                    | "cdylib"
+                                    | "staticlib"
+                                    | "proc-macro"
+                            )
+                        )
+                    });
                 if is_runtime {
                     let pkg_id = message.get("package_id").text().to_string();
                     let entry = artifacts.entry(pkg_id).or_default();
@@ -172,16 +205,31 @@ pub fn run(
                 let diagnostic = message.get("message");
                 let level = diagnostic.get("level").str();
                 if matches!(level, Some("error" | "ice" | "failure-note")) {
-                    if let Some(text) = diagnostic.get("rendered").str().or_else(|| diagnostic.get("message").str()) {
+                    if let Some(text) = diagnostic
+                        .get("rendered")
+                        .str()
+                        .or_else(|| diagnostic.get("message").str())
+                    {
                         rendered.push_str(text);
-                        if !text.ends_with('\n') { rendered.push('\n'); }
+                        if !text.ends_with('\n') {
+                            rendered.push('\n');
+                        }
                     }
                 }
                 if matches!(level, Some("error" | "ice")) {
                     if level == Some("error")
                         && message.get("package_id").str() == Some(graph.root.as_str())
-                        && message.get("target").get("kind").array().iter().any(|kind|
-                            matches!(kind.str(), Some("bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib")))
+                        && message
+                            .get("target")
+                            .get("kind")
+                            .array()
+                            .iter()
+                            .any(|kind| {
+                                matches!(
+                                    kind.str(),
+                                    Some("bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib")
+                                )
+                            })
                     {
                         root_error = true;
                     } else {
@@ -192,16 +240,27 @@ pub fn run(
             _ => {}
         }
     }
-    let status = child.wait().map_err(|e| format!("cargo check failed: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("cargo check failed: {e}"))?;
     let errors = errors.join().unwrap_or_default();
-    if !status.success() && !(allow_root_error && root_error && !other_error && status.code() == Some(101)) {
+    if !status.success()
+        && !(allow_root_error && root_error && !other_error && status.code() == Some(101))
+    {
         let install = format!("rustup target add {}", platform.triple);
-        let hint = if cross && has_scripts && !rendered.contains(&install)
-            && !errors.contains(&install) && !has_rustc_target(platform.triple)
+        let hint = if cross
+            && has_scripts
+            && !rendered.contains(&install)
+            && !errors.contains(&install)
+            && !has_rustc_target(platform.triple)
         {
             format!("The Rust target is missing. Install it with `{install}`.\n")
         } else {
-            cross_cc_hint(&format!("{rendered}{errors}"), host_triple.as_deref(), platform.triple)
+            cross_cc_hint(
+                &format!("{rendered}{errors}"),
+                host_triple.as_deref(),
+                platform.triple,
+            )
         };
         return Err(format!(
             "Cargo could not prepare this package for Rattle.\n{hint}{rendered}{errors}"
@@ -235,7 +294,11 @@ pub fn split_cfg(cfg: &str) -> Result<(String, Option<String>), String> {
     let malformed = || format!("a build script printed a cfg the fork cannot take: `{cfg}`");
     match cfg.split_once('=') {
         Some((name, quoted)) => {
-            let value = quoted.trim().strip_prefix('"').and_then(|it| it.strip_suffix('"')).ok_or_else(malformed)?;
+            let value = quoted
+                .trim()
+                .strip_prefix('"')
+                .and_then(|it| it.strip_suffix('"'))
+                .ok_or_else(malformed)?;
             if value.contains('"') || value.contains('\\') {
                 return Err(malformed());
             }
@@ -256,14 +319,24 @@ mod tests {
         let host = "aarch64-unknown-linux-gnu";
         let hint = cross_cc_hint(failure, Some(host), "x86_64-unknown-linux-gnu");
         assert!(hint.contains("cross C toolchain"), "got: {hint}");
-        assert!(hint.contains("--target aarch64-unknown-linux-gnu"), "got: {hint}");
+        assert!(
+            hint.contains("--target aarch64-unknown-linux-gnu"),
+            "got: {hint}"
+        );
         // A native build (or a non-cross failure) gets no hint.
         assert_eq!(cross_cc_hint(failure, Some(host), host), "");
         assert_eq!(
             cross_cc_hint(failure, None, "x86_64-unknown-linux-gnu"),
             "The dependency crate compiled C for the cross target `x86_64-unknown-linux-gnu` and no cross C toolchain is in the PATH. Install the target's cross C toolchain.\n"
         );
-        assert_eq!(cross_cc_hint("another script failed", Some(host), "x86_64-unknown-linux-gnu"), "");
+        assert_eq!(
+            cross_cc_hint(
+                "another script failed",
+                Some(host),
+                "x86_64-unknown-linux-gnu"
+            ),
+            ""
+        );
     }
 
     #[test]
@@ -276,7 +349,10 @@ mod tests {
         assert_eq!(output.cfgs, vec!["fast", "level=\"3\""]);
         assert_eq!(output.env, vec![("A".to_string(), "1".to_string())]);
         assert_eq!(output.linked_libs, vec!["z"]);
-        assert_eq!(split_cfg("level=\"3\"").unwrap(), ("level".to_string(), Some("3".to_string())));
+        assert_eq!(
+            split_cfg("level=\"3\"").unwrap(),
+            ("level".to_string(), Some("3".to_string()))
+        );
         assert_eq!(split_cfg("fast").unwrap(), ("fast".to_string(), None));
         assert!(split_cfg("level=3").is_err());
     }

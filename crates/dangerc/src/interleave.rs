@@ -112,7 +112,9 @@ pub fn group(program: &Program, proc: &Proc, stmt: &Stmt, claim: &str) -> Option
         return None;
     };
     if place.index.is_some()
-        || !value.iter().all(|t| t.text.parse::<u64>().is_ok() || program.params.iter().any(|p| t.is(&p.name)))
+        || !value
+            .iter()
+            .all(|t| t.text.parse::<u64>().is_ok() || program.params.iter().any(|p| t.is(&p.name)))
         || !program.shared.iter().any(|s| {
             s.name == place.name && matches!(&s.kind,SharedKind::Atomic{prim} if prim=="u64")
         })

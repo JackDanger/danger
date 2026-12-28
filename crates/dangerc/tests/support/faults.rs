@@ -60,12 +60,20 @@ struct Search {
 
 impl Search {
     fn random(rng: &mut Rng) -> Self {
-        Self { all: rng.chance(50), stop: rng.below(4) as u8, by: rng.pick(&[1, 253, 254, 255]) }
+        Self {
+            all: rng.chance(50),
+            stop: rng.below(4) as u8,
+            by: rng.pick(&[1, 253, 254, 255]),
+        }
     }
 
     fn text(self, word: &str, range: &str) -> String {
         let Search { all, stop, by } = self;
-        if all { format!("{range}.all(|j| j != {stop} && {word} + {by} > {word})") } else { format!("{range}.any(|j| j == {stop} || {word} + {by} < {word})") }
+        if all {
+            format!("{range}.all(|j| j != {stop} && {word} + {by} > {word})")
+        } else {
+            format!("{range}.any(|j| j == {stop} || {word} + {by} < {word})")
+        }
     }
 }
 
@@ -146,39 +154,88 @@ fn protocol(rng: &mut Rng) -> Vec<Vec<Stmt>> {
     use Stmt::*;
     let is = |v| ("==", v);
     match rng.below(11) {
-        0 => vec![vec![Loop(vec![Fetch(Some(0), 0, '+', 1), Until(1, is(Val::Local(0))), Here, Fetch(None, 1, '+', 1)])]],
-        1 => vec![vec![Fetch(Some(0), 0, '+', 1), Until(1, is(Val::Local(0))), Here, Fetch(None, 1, '+', 1)]],
+        0 => vec![vec![Loop(vec![
+            Fetch(Some(0), 0, '+', 1),
+            Until(1, is(Val::Local(0))),
+            Here,
+            Fetch(None, 1, '+', 1),
+        ])]],
+        1 => vec![vec![
+            Fetch(Some(0), 0, '+', 1),
+            Until(1, is(Val::Local(0))),
+            Here,
+            Fetch(None, 1, '+', 1),
+        ]],
         2 => vec![vec![Loop(vec![
             Until(0, is(Val::Num(0))),
             Fetch(Some(0), 0, '|', 1),
             If(0, is(Val::Num(0)), vec![Here, Store(0, Val::Num(0))]),
         ])]],
-        3 => vec![vec![Fetch(None, 0, '+', 1), Until(0, is(Val::Count)), Here, Load(0, 0)]],
+        3 => vec![vec![
+            Fetch(None, 0, '+', 1),
+            Until(0, is(Val::Count)),
+            Here,
+            Load(0, 0),
+        ]],
         4 => vec![
-            vec![Until(0, is(Val::Num(1))), Load(0, 1), Assert(0, is(Val::Num(1))), Index(1, 0)],
+            vec![
+                Until(0, is(Val::Num(1))),
+                Load(0, 1),
+                Assert(0, is(Val::Num(1))),
+                Index(1, 0),
+            ],
             vec![Store(1, Val::Num(1)), Store(0, Val::Num(1))],
         ],
         5 => {
             let first = rng.below(2);
             vec![
-                vec![Lock(0, vec![Lock(1, vec![Load(0, 0), Store(0, Val::Next(0))])])],
+                vec![Lock(
+                    0,
+                    vec![Lock(1, vec![Load(0, 0), Store(0, Val::Next(0))])],
+                )],
                 vec![Lock(first, vec![Lock(1 - first, vec![Load(0, 0)])])],
             ]
         }
-        6 => vec![vec![Loop(vec![Lock(0, vec![
-            Load(0, 0),
-            If(0, ("<", Val::Num(2)), vec![Set(1, Val::Next(0)), Store(0, Val::Local(1)), Index(1, 1)]),
-        ])])]],
+        6 => vec![vec![Loop(vec![Lock(
+            0,
+            vec![
+                Load(0, 0),
+                If(
+                    0,
+                    ("<", Val::Num(2)),
+                    vec![Set(1, Val::Next(0)), Store(0, Val::Local(1)), Index(1, 1)],
+                ),
+            ],
+        )])]],
         7 => vec![
             vec![Loop(vec![Until(0, is(Val::Num(0))), Store(0, Val::Num(1))])],
-            vec![Loop(vec![Until(0, is(Val::Num(1))), Here, Store(0, Val::Num(0))])],
+            vec![Loop(vec![
+                Until(0, is(Val::Num(1))),
+                Here,
+                Store(0, Val::Num(0)),
+            ])],
         ],
         8 | 9 => {
-            let turn = vec![Fetch(Some(0), 0, '+', 1), Until(1, is(Val::Local(0))), Fetch(None, 2, '+', 1), Here, Fetch(None, 2, '-', 1), Store(1, Val::Next(0))];
-            vec![if rng.chance(50) { vec![Loop(turn)] } else { turn }]
+            let turn = vec![
+                Fetch(Some(0), 0, '+', 1),
+                Until(1, is(Val::Local(0))),
+                Fetch(None, 2, '+', 1),
+                Here,
+                Fetch(None, 2, '-', 1),
+                Store(1, Val::Next(0)),
+            ];
+            vec![if rng.chance(50) {
+                vec![Loop(turn)]
+            } else {
+                turn
+            }]
         }
         _ => vec![vec![
-            Loop(vec![Load(0, 0), Break(0, (">", Val::Num(1))), Lock(0, vec![Fetch(Some(1), 0, '+', 1)])]),
+            Loop(vec![
+                Load(0, 0),
+                Break(0, (">", Val::Num(1))),
+                Lock(0, vec![Fetch(Some(1), 0, '+', 1)]),
+            ]),
             Load(1, 0),
             Divide(0, 1),
             Assert(0, ("<", Val::Num(4))),
@@ -200,7 +257,14 @@ fn val(rng: &mut Rng) -> Val {
 }
 
 fn test(rng: &mut Rng) -> Test {
-    (rng.pick(&["==", "==", "!=", "<", ">"]), if rng.chance(70) { Val::Num(number(rng)) } else { val(rng) })
+    (
+        rng.pick(&["==", "==", "!=", "<", ">"]),
+        if rng.chance(70) {
+            Val::Num(number(rng))
+        } else {
+            val(rng)
+        },
+    )
 }
 
 /// `held` are the locks around the statement.
@@ -208,7 +272,12 @@ fn random(rng: &mut Rng, depth: usize, held: &[usize]) -> Stmt {
     let (word, local) = (rng.below(3), rng.below(2));
     match rng.below(if depth == 0 { 14 } else { 17 }) {
         0 => Stmt::Load(local, word),
-        1 | 2 => Stmt::Fetch(rng.chance(50).then_some(local), word, rng.pick(&['+', '+', '-', '|']), 1),
+        1 | 2 => Stmt::Fetch(
+            rng.chance(50).then_some(local),
+            word,
+            rng.pick(&['+', '+', '-', '|']),
+            1,
+        ),
         3 => Stmt::Store(word, val(rng)),
         4 => Stmt::Cas(word, number(rng), number(rng)),
         5 => Stmt::Until(word, test(rng)),
@@ -228,7 +297,12 @@ fn random(rng: &mut Rng, depth: usize, held: &[usize]) -> Stmt {
                 free => {
                     let lock = rng.pick(free);
                     let held: Vec<usize> = held.iter().copied().chain([lock]).collect();
-                    Stmt::Lock(lock, (0..1 + rng.below(2)).map(|_| random(rng, depth - 1, &held)).collect())
+                    Stmt::Lock(
+                        lock,
+                        (0..1 + rng.below(2))
+                            .map(|_| random(rng, depth - 1, &held))
+                            .collect(),
+                    )
                 }
             }
         }
@@ -236,9 +310,13 @@ fn random(rng: &mut Rng, depth: usize, held: &[usize]) -> Stmt {
 }
 
 fn mutate(rng: &mut Rng, body: &mut Vec<Stmt>, held: &[usize]) {
-    let nested = body.iter().any(|s| matches!(s, Stmt::Lock(..) | Stmt::If(..) | Stmt::Loop(_)));
+    let nested = body
+        .iter()
+        .any(|s| matches!(s, Stmt::Lock(..) | Stmt::If(..) | Stmt::Loop(_)));
     if nested && rng.chance(65) {
-        let inner: Vec<usize> = (0..body.len()).filter(|k| matches!(body[*k], Stmt::Lock(..) | Stmt::If(..) | Stmt::Loop(_))).collect();
+        let inner: Vec<usize> = (0..body.len())
+            .filter(|k| matches!(body[*k], Stmt::Lock(..) | Stmt::If(..) | Stmt::Loop(_)))
+            .collect();
         match &mut body[rng.pick(&inner)] {
             Stmt::Lock(lock, body) => {
                 let held: Vec<usize> = held.iter().copied().chain([*lock]).collect();
@@ -256,10 +334,16 @@ fn mutate(rng: &mut Rng, body: &mut Vec<Stmt>, held: &[usize]) {
             body.swap(at, next);
         }
         2 if !body.is_empty() => match &mut body[at] {
-            Stmt::Until(_, on) | Stmt::Assert(_, on) | Stmt::Explain(_, on) | Stmt::If(_, on, _) | Stmt::Break(_, on) => *on = test(rng),
+            Stmt::Until(_, on)
+            | Stmt::Assert(_, on)
+            | Stmt::Explain(_, on)
+            | Stmt::If(_, on, _)
+            | Stmt::Break(_, on) => *on = test(rng),
             Stmt::Store(_, to) | Stmt::Set(_, to) => *to = val(rng),
             Stmt::Cas(_, old, new) => (*old, *new) = (number(rng), number(rng)),
-            Stmt::Fetch(_, _, op, by) => (*op, *by) = (rng.pick(&['+', '-', '|']), rng.pick(&[1, 2])),
+            Stmt::Fetch(_, _, op, by) => {
+                (*op, *by) = (rng.pick(&['+', '-', '|']), rng.pick(&[1, 2]))
+            }
             _ => body.insert(at, random(rng, 1, held)),
         },
         _ => body.insert(at, random(rng, 1, held)),
@@ -270,14 +354,19 @@ fn mutate(rng: &mut Rng, body: &mut Vec<Stmt>, held: &[usize]) {
 fn settle_label(body: &mut Vec<Stmt>, seen: &mut bool) {
     let mut k = 0;
     while k < body.len() {
-        let access = matches!(body.get(k + 1), Some(Stmt::Load(..) | Stmt::Fetch(..) | Stmt::Store(..) | Stmt::Cas(..)));
+        let access = matches!(
+            body.get(k + 1),
+            Some(Stmt::Load(..) | Stmt::Fetch(..) | Stmt::Store(..) | Stmt::Cas(..))
+        );
         match &mut body[k] {
             Stmt::Here if *seen || !access => {
                 body.remove(k);
                 continue;
             }
             Stmt::Here => *seen = true,
-            Stmt::Lock(_, inner) | Stmt::If(_, _, inner) | Stmt::Loop(inner) => settle_label(inner, seen),
+            Stmt::Lock(_, inner) | Stmt::If(_, _, inner) | Stmt::Loop(inner) => {
+                settle_label(inner, seen)
+            }
             _ => {}
         }
         k += 1;
@@ -300,7 +389,13 @@ impl Code {
         match self {
             Code::Do(stmt) => matches!(
                 stmt,
-                Stmt::Set(..) | Stmt::Assert(..) | Stmt::Explain(..) | Stmt::Log(_) | Stmt::Divide(..) | Stmt::Choose(..) | Stmt::Find(..)
+                Stmt::Set(..)
+                    | Stmt::Assert(..)
+                    | Stmt::Explain(..)
+                    | Stmt::Log(_)
+                    | Stmt::Divide(..)
+                    | Stmt::Choose(..)
+                    | Stmt::Find(..)
             ),
             Code::Jump(_) | Code::Unless(..) => true,
             Code::Lock(_) | Code::Unlock(_) => false,
@@ -308,7 +403,12 @@ impl Code {
     }
 }
 
-fn compile(stmts: &[Stmt], code: &mut Vec<Code>, breaks: &mut Vec<usize>, here: &mut Option<usize>) {
+fn compile(
+    stmts: &[Stmt],
+    code: &mut Vec<Code>,
+    breaks: &mut Vec<usize>,
+    here: &mut Option<usize>,
+) {
     for stmt in stmts {
         match stmt {
             Stmt::Here => *here = Some(code.len()),
@@ -369,7 +469,11 @@ impl Machine {
             _ => (a | b, false),
         };
         self.overflowed |= over;
-        if over && !self.wraps { Err(Fault::Overflow) } else { Ok(value) }
+        if over && !self.wraps {
+            Err(Fault::Overflow)
+        } else {
+            Ok(value)
+        }
     }
 
     fn val(&mut self, v: Val, locals: &[u8; 2]) -> Result<u8, Fault> {
@@ -410,7 +514,10 @@ impl Machine {
         let (mut out, mut panics) = (Vec::new(), false);
         let mut open = vec![(state.clone(), 0)];
         while let Some((now, taken)) = open.pop() {
-            match code.get(now.procs[me].0).filter(|next| taken == 0 || (taken < 64 && next.local())) {
+            match code
+                .get(now.procs[me].0)
+                .filter(|next| taken == 0 || (taken < 64 && next.local()))
+            {
                 None => out.push(now),
                 Some(next) => match self.run(next, &now, me) {
                     Ok(all) => open.extend(all.into_iter().map(|s| (s, taken + 1))),
@@ -472,10 +579,16 @@ impl Machine {
                         return Err(Fault::Panic);
                     }
                 }
-                Stmt::Find(local, on) => locals[*local] = u8::from(self.find(*on, locals[1 - *local], 3)?),
+                Stmt::Find(local, on) => {
+                    locals[*local] = u8::from(self.find(*on, locals[1 - *local], 3)?)
+                }
                 Stmt::Log(local) => self.unseen |= locals[*local] == 0,
-                Stmt::Index(local, at) => locals[*local] = *TABLE.get(usize::from(locals[*at])).ok_or(Fault::Panic)?,
-                Stmt::Divide(local, by) => locals[*local] = 6u8.checked_div(locals[*by]).ok_or(Fault::Panic)?,
+                Stmt::Index(local, at) => {
+                    locals[*local] = *TABLE.get(usize::from(locals[*at])).ok_or(Fault::Panic)?
+                }
+                Stmt::Divide(local, by) => {
+                    locals[*local] = 6u8.checked_div(locals[*by]).ok_or(Fault::Panic)?
+                }
                 Stmt::Choose(local, end) => {
                     let to = |v| {
                         let mut one = next.clone();
@@ -508,7 +621,15 @@ impl Program {
             if body.is_empty() {
                 body.push(Stmt::Load(0, 0));
             }
-            sets.push(Set { symbolic: if n == 0 { rng.chance(75) } else { rng.chance(25) }, daemon: rng.chance(15), body });
+            sets.push(Set {
+                symbolic: if n == 0 {
+                    rng.chance(75)
+                } else {
+                    rng.chance(25)
+                },
+                daemon: rng.chance(15),
+                body,
+            });
         }
         let claims = [0, 1].map(|_| match rng.below(15) {
             0 | 1 => Claim::Next(rng.below(3), 9),
@@ -517,17 +638,35 @@ impl Program {
             4 if sets[0].symbolic => Claim::Among(rng.below(3), Search::random(rng)),
             5 => Claim::Check(rng.below(3), rng.pick(&[1, 2, 100])),
             6..=8 if label => Claim::Apart,
-            9 | 10 if label && sets[0].symbolic => Claim::Few(rng.pick(&["<=", "<", "!="]), rng.pick(&[1, 2, 3])),
-            11 | 12 if label && sets[0].symbolic => Claim::Rest(rng.pick(&["==", "<=", ">="]), rng.below(3)),
-            _ => Claim::Word(rng.below(3), rng.pick(&["<=", "!="]), rng.pick(&[2, 3, 100])),
+            9 | 10 if label && sets[0].symbolic => {
+                Claim::Few(rng.pick(&["<=", "<", "!="]), rng.pick(&[1, 2, 3]))
+            }
+            11 | 12 if label && sets[0].symbolic => {
+                Claim::Rest(rng.pick(&["==", "<=", ">="]), rng.below(3))
+            }
+            _ => Claim::Word(
+                rng.below(3),
+                rng.pick(&["<=", "!="]),
+                rng.pick(&[2, 3, 100]),
+            ),
         });
-        let init = if rng.chance(80) { [0; 3] } else { [number(rng), number(rng), number(rng)] };
+        let init = if rng.chance(80) {
+            [0; 3]
+        } else {
+            [number(rng), number(rng), number(rng)]
+        };
         let opening = rng.chance(30).then(|| match rng.below(4) {
             0 | 1 => Opening::Array(rng.pick(&[10, 40, 300]), rng.pick(&[0, 250, 251, 254])),
             2 => Opening::Range(rng.pick(&[0, 1, 2])),
             _ => Opening::Constraint(rng.pick(&[1, 253])),
         });
-        Program { init, sets, claims, opening, wide: rng.chance(20) }
+        Program {
+            init,
+            sets,
+            claims,
+            opening,
+            wide: rng.chance(20),
+        }
     }
 
     /// Runs every interleaving with `count` as `N`. A process starts before its first label. An
@@ -535,7 +674,10 @@ impl Program {
     /// With `past_claims`, a run goes on when only a claim overflows in it, as the checker does.
     pub fn run(&self, count: u8, wraps: bool, past_claims: bool, limit: usize) -> Seen {
         if self.opening.is_some_and(|o| o.overflows(count)) {
-            return Seen { overflow: true, ..Seen::default() };
+            return Seen {
+                overflow: true,
+                ..Seen::default()
+            };
         }
         let mut codes = Vec::new();
         for (n, set) in self.sets.iter().enumerate() {
@@ -551,18 +693,33 @@ impl Program {
         if self.wide {
             codes.extend((0..count).map(|_| (vec![Code::Do(Stmt::Load(0, 0))], None, false)));
         }
-        let first = State { words: self.init, holders: [None; 2], procs: vec![(0, [0; 2]); codes.len()] };
-        let mut machine = Machine { wraps, count, overflowed: false, unseen: false };
+        let first = State {
+            words: self.init,
+            holders: [None; 2],
+            procs: vec![(0, [0; 2]); codes.len()],
+        };
+        let mut machine = Machine {
+            wraps,
+            count,
+            overflowed: false,
+            unseen: false,
+        };
         let mut out = Seen::default();
         let mut seen = HashSet::from([first.clone()]);
         let mut open = vec![first];
         while let Some(state) = open.pop() {
-            let [one, other] = self.claims.map(|c| self.claimed(c, &mut machine, &state, &codes));
+            let [one, other] = self
+                .claims
+                .map(|c| self.claimed(c, &mut machine, &state, &codes));
             let over = |holds: &Result<bool, Fault>| matches!(holds, Err(Fault::Overflow));
             if !past_claims && (over(&one) || over(&other)) {
                 continue;
             }
-            for (k, holds) in [one, other].into_iter().enumerate().filter(|(_, holds)| !over(holds)) {
+            for (k, holds) in [one, other]
+                .into_iter()
+                .enumerate()
+                .filter(|(_, holds)| !over(holds))
+            {
                 out.panic |= holds.is_err();
                 out.broken[k] |= !holds.unwrap_or(false);
             }
@@ -572,7 +729,9 @@ impl Program {
             }
             let (mut moved, mut waits) = (false, false);
             for (me, (code, _, daemon)) in codes.iter().enumerate() {
-                let Some(step) = code.get(state.procs[me].0) else { continue };
+                let Some(step) = code.get(state.procs[me].0) else {
+                    continue;
+                };
                 let over = std::mem::replace(&mut machine.overflowed, false);
                 let (next, panics) = machine.step(code, &state, me);
                 let stuck = next.is_empty() && !panics && !machine.overflowed;
@@ -592,8 +751,21 @@ impl Program {
         out
     }
 
-    fn claimed(&self, claim: Claim, machine: &mut Machine, state: &State, codes: &[(Vec<Code>, Option<usize>, bool)]) -> Result<bool, Fault> {
-        let here = || state.procs.iter().zip(codes).filter(|((pc, _), (_, here, _))| *here == Some(*pc)).count() as u8;
+    fn claimed(
+        &self,
+        claim: Claim,
+        machine: &mut Machine,
+        state: &State,
+        codes: &[(Vec<Code>, Option<usize>, bool)],
+    ) -> Result<bool, Fault> {
+        let here = || {
+            state
+                .procs
+                .iter()
+                .zip(codes)
+                .filter(|((pc, _), (_, here, _))| *here == Some(*pc))
+                .count() as u8
+        };
         Ok(match claim {
             Claim::Rise(w, by) => machine.sum(state.words[w], '+', by)? > state.words[w],
             Claim::Find(w, on) => machine.find(on, state.words[w], 3)?,
@@ -623,21 +795,40 @@ impl Program {
         }
         writeln!(out, "shared table: [u8; 3] = {TABLE:?};").unwrap();
         match self.opening {
-            Some(Opening::Array(len, by)) => writeln!(out, "shared long: [u8; {len}] = |k| (k / {}) as u8 + {by};", len / 5).unwrap(),
-            Some(Opening::Range(less)) => writeln!(out, "proc some[i in 0..N - {less}] {{ let _w = load x; }}").unwrap(),
+            Some(Opening::Array(len, by)) => writeln!(
+                out,
+                "shared long: [u8; {len}] = |k| (k / {}) as u8 + {by};",
+                len / 5
+            )
+            .unwrap(),
+            Some(Opening::Range(less)) => {
+                writeln!(out, "proc some[i in 0..N - {less}] {{ let _w = load x; }}").unwrap()
+            }
             _ => {}
         }
         if self.wide {
-            writeln!(out, "shared far: u64 = 0;\nproc more[i in 0..N] {{ fetch far += 1; }}").unwrap();
+            writeln!(
+                out,
+                "shared far: u64 = 0;\nproc more[i in 0..N] {{ fetch far += 1; }}"
+            )
+            .unwrap();
         }
         for (n, set) in self.sets.iter().enumerate() {
             let many = if set.symbolic { "[i in 0..N]" } else { "" };
             let daemon = if set.daemon { " daemon" } else { "" };
-            writeln!(out, "proc p{n}{many}{daemon} {{\n    let mut t: u8 = 0;\n    let mut u: u8 = 0;").unwrap();
+            writeln!(
+                out,
+                "proc p{n}{many}{daemon} {{\n    let mut t: u8 = 0;\n    let mut u: u8 = 0;"
+            )
+            .unwrap();
             stmts(&set.body, 1, &mut out);
             out.push_str("}\n");
         }
-        writeln!(out, "fn fine(v: u8, most: u8) -> bool {{ assert!(v <= most); true }}").unwrap();
+        writeln!(
+            out,
+            "fn fine(v: u8, most: u8) -> bool {{ assert!(v <= most); true }}"
+        )
+        .unwrap();
         for (name, claim) in CLAIMS.iter().zip(self.claims) {
             let text = match claim {
                 Claim::Word(w, op, n) => format!("{} {op} {n}", WORDS[w]),
@@ -680,22 +871,52 @@ fn stmts(all: &[Stmt], pad: usize, out: &mut String) {
         match stmt {
             Stmt::Set(l, v) => writeln!(out, "{} = {};", LOCALS[*l], shown(*v)).unwrap(),
             Stmt::Load(l, w) => writeln!(out, "{} = load {};", LOCALS[*l], WORDS[*w]).unwrap(),
-            Stmt::Fetch(None, w, op, by) => writeln!(out, "fetch {} {op}= {by};", WORDS[*w]).unwrap(),
-            Stmt::Fetch(Some(l), w, op, by) => writeln!(out, "{} = fetch {} {op}= {by};", LOCALS[*l], WORDS[*w]).unwrap(),
+            Stmt::Fetch(None, w, op, by) => {
+                writeln!(out, "fetch {} {op}= {by};", WORDS[*w]).unwrap()
+            }
+            Stmt::Fetch(Some(l), w, op, by) => {
+                writeln!(out, "{} = fetch {} {op}= {by};", LOCALS[*l], WORDS[*w]).unwrap()
+            }
             Stmt::Store(w, v) => writeln!(out, "store {} = {};", WORDS[*w], shown(*v)).unwrap(),
             Stmt::Cas(w, old, new) => writeln!(out, "cas {}: {old} => {new};", WORDS[*w]).unwrap(),
-            Stmt::Until(w, (op, v)) => writeln!(out, "load {} until |v| v {op} {};", WORDS[*w], shown(*v)).unwrap(),
-            Stmt::Assert(l, (op, v)) => writeln!(out, "assert!({} {op} {});", LOCALS[*l], shown(*v)).unwrap(),
-            Stmt::Explain(l, (op, v)) => writeln!(out, "assert!({} {op} {}, \"{{}}\", {} - 1);", LOCALS[*l], shown(*v), LOCALS[1 - *l]).unwrap(),
+            Stmt::Until(w, (op, v)) => {
+                writeln!(out, "load {} until |v| v {op} {};", WORDS[*w], shown(*v)).unwrap()
+            }
+            Stmt::Assert(l, (op, v)) => {
+                writeln!(out, "assert!({} {op} {});", LOCALS[*l], shown(*v)).unwrap()
+            }
+            Stmt::Explain(l, (op, v)) => writeln!(
+                out,
+                "assert!({} {op} {}, \"{{}}\", {} - 1);",
+                LOCALS[*l],
+                shown(*v),
+                LOCALS[1 - *l]
+            )
+            .unwrap(),
             Stmt::Log(l) => writeln!(out, "log!(\"{{}}\", {} - 1);", LOCALS[*l]).unwrap(),
-            Stmt::Index(l, at) => writeln!(out, "{} = load table[{} as usize];", LOCALS[*l], LOCALS[*at]).unwrap(),
+            Stmt::Index(l, at) => writeln!(
+                out,
+                "{} = load table[{} as usize];",
+                LOCALS[*l], LOCALS[*at]
+            )
+            .unwrap(),
             Stmt::Divide(l, by) => writeln!(out, "{} = 6 / {};", LOCALS[*l], LOCALS[*by]).unwrap(),
             Stmt::Choose(l, end) => writeln!(out, "{} = choose(0..{end}u8);", LOCALS[*l]).unwrap(),
-            Stmt::Break(l, (op, v)) => writeln!(out, "if {} {op} {} {{ break; }}", LOCALS[*l], shown(*v)).unwrap(),
-            Stmt::If(l, (op, v), body) => nest(format!("if {} {op} {}", LOCALS[*l], shown(*v)), body, out),
+            Stmt::Break(l, (op, v)) => {
+                writeln!(out, "if {} {op} {} {{ break; }}", LOCALS[*l], shown(*v)).unwrap()
+            }
+            Stmt::If(l, (op, v), body) => {
+                nest(format!("if {} {op} {}", LOCALS[*l], shown(*v)), body, out)
+            }
             Stmt::Lock(l, body) => nest(format!("lock g{l} = {}", LOCKS[*l]), body, out),
             Stmt::Loop(body) => nest("loop".into(), body, out),
-            Stmt::Find(l, on) => writeln!(out, "{} = {} as u8;", LOCALS[*l], on.text(LOCALS[1 - *l], "(0..3)")).unwrap(),
+            Stmt::Find(l, on) => writeln!(
+                out,
+                "{} = {} as u8;",
+                LOCALS[*l],
+                on.text(LOCALS[1 - *l], "(0..3)")
+            )
+            .unwrap(),
             Stmt::Here => writeln!(out, "label here;").unwrap(),
         }
     }

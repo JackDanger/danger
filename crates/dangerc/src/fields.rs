@@ -27,9 +27,14 @@ struct SharedStruct {
 
 fn prim(ty: &[Token]) -> Option<String> {
     let text = render(ty);
-    let name = text.strip_prefix("Atomic < ").and_then(|t| t.strip_suffix(" >")).map(str::to_string);
+    let name = text
+        .strip_prefix("Atomic < ")
+        .and_then(|t| t.strip_suffix(" >"))
+        .map(str::to_string);
     let name = name.or_else(|| text.strip_prefix("Atomic").map(str::to_lowercase))?;
-    crate::parser::ATOMIC_PRIMS.contains(&name.as_str()).then_some(name)
+    crate::parser::ATOMIC_PRIMS
+        .contains(&name.as_str())
+        .then_some(name)
 }
 
 /// Writes `Atomic<u64>` and `AtomicU64` as `u64`, alone or as an array's element: every `shared`
@@ -66,7 +71,10 @@ pub fn cell_value(init: &[Token]) -> Tokens {
             && init.get(i + 2).is_some_and(|n| n.is("new"))
             && init.get(i + 3).is_some_and(|n| n.is("("));
         if wraps {
-            while out.len() >= 2 && out[out.len() - 1].is("::") && matches!(out[out.len() - 2].text.as_str(), "std" | "sync" | "atomic") {
+            while out.len() >= 2
+                && out[out.len() - 1].is("::")
+                && matches!(out[out.len() - 2].text.as_str(), "std" | "sync" | "atomic")
+            {
                 out.truncate(out.len() - 2);
             }
             let end = group_end(init, i + 3);
@@ -117,10 +125,16 @@ fn fields(name: &str, body: &[Token]) -> Result<Vec<Field>> {
             }
         }
         let [field, colon, ty @ ..] = &part[at..] else {
-            return Err(Error::at(part[0].line, format!("`{name}` is shared, so each of its fields needs a name and a type")));
+            return Err(Error::at(
+                part[0].line,
+                format!("`{name}` is shared, so each of its fields needs a name and a type"),
+            ));
         };
         if !colon.is(":") {
-            return Err(Error::at(field.line, format!("`{name}` is shared, so each of its fields needs a name and a type")));
+            return Err(Error::at(
+                field.line,
+                format!("`{name}` is shared, so each of its fields needs a name and a type"),
+            ));
         }
         let cell = cell_type(ty);
         let is_array = cell[0].is("[");
@@ -135,38 +149,78 @@ fn fields(name: &str, body: &[Token]) -> Result<Vec<Field>> {
                 ),
             ));
         }
-        out.push(Field { name: field.text.clone(), attrs, ty: cell, is_array });
+        out.push(Field {
+            name: field.text.clone(),
+            attrs,
+            ty: cell,
+            is_array,
+        });
     }
     Ok(out)
 }
 
 /// The value each field takes in `NAME { field: VALUE, .. }`.
-fn literal(name: &str, tokens: &[Token], fields: &[Field], line: u32) -> Result<BTreeMap<String, Tokens>> {
-    let whole = tokens.len() >= 3 && tokens[0].is(name) && tokens[1].is("{") && group_end(tokens, 1) == tokens.len();
+fn literal(
+    name: &str,
+    tokens: &[Token],
+    fields: &[Field],
+    line: u32,
+) -> Result<BTreeMap<String, Tokens>> {
+    let whole = tokens.len() >= 3
+        && tokens[0].is(name)
+        && tokens[1].is("{")
+        && group_end(tokens, 1) == tokens.len();
     if !whole {
-        return Err(Error::at(line, format!("a shared `{name}` starts as `{name} {{ field: value, .. }}`, not `{}`", render(tokens))));
+        return Err(Error::at(
+            line,
+            format!(
+                "a shared `{name}` starts as `{name} {{ field: value, .. }}`, not `{}`",
+                render(tokens)
+            ),
+        ));
     }
     let mut values = BTreeMap::new();
-    for part in split_top(&tokens[2..tokens.len() - 1], ",").into_iter().filter(|p| !p.is_empty()) {
+    for part in split_top(&tokens[2..tokens.len() - 1], ",")
+        .into_iter()
+        .filter(|p| !p.is_empty())
+    {
         if part.len() < 3 || !part[1].is(":") || !fields.iter().any(|f| part[0].is(&f.name)) {
-            return Err(Error::at(part[0].line, format!("`{}` does not give a field of `{name}` its value", render(&part))));
+            return Err(Error::at(
+                part[0].line,
+                format!(
+                    "`{}` does not give a field of `{name}` its value",
+                    render(&part)
+                ),
+            ));
         }
         values.insert(part[0].text.clone(), part[2..].to_vec());
     }
     match fields.iter().find(|f| !values.contains_key(&f.name)) {
-        Some(missing) => Err(Error::at(line, format!("the initial `{name}` gives `{}` no value", missing.name))),
+        Some(missing) => Err(Error::at(
+            line,
+            format!("the initial `{name}` gives `{}` no value", missing.name),
+        )),
         None => Ok(values),
     }
 }
 
 /// The initializer of each field's own `shared` item.
-fn initializers(name: &str, init: &[Token], is_array: bool, fields: &[Field], line: u32) -> Result<BTreeMap<String, Tokens>> {
+fn initializers(
+    name: &str,
+    init: &[Token],
+    is_array: bool,
+    fields: &[Field],
+    line: u32,
+) -> Result<BTreeMap<String, Tokens>> {
     if !is_array {
         return literal(name, init, fields, line);
     }
     let by_index = |head: &[Token], body: &[Token]| -> Result<BTreeMap<String, Tokens>> {
         let values = literal(name, body, fields, line)?;
-        Ok(values.into_iter().map(|(f, value)| (f, head.iter().cloned().chain(value).collect())).collect())
+        Ok(values
+            .into_iter()
+            .map(|(f, value)| (f, head.iter().cloned().chain(value).collect()))
+            .collect())
     };
     if init.len() > 3 && init[0].is("|") && init[2].is("|") {
         return by_index(&init[..3], &init[3..]);
@@ -178,7 +232,10 @@ fn initializers(name: &str, init: &[Token], is_array: bool, fields: &[Field], li
     if let [element, _] = &split_top(inner, ";")[..] {
         return by_index(&toks("|_|", line), element);
     }
-    let mut out: BTreeMap<String, Tokens> = fields.iter().map(|f| (f.name.clone(), toks("[", line))).collect();
+    let mut out: BTreeMap<String, Tokens> = fields
+        .iter()
+        .map(|f| (f.name.clone(), toks("[", line)))
+        .collect();
     for element in split_top(inner, ",").iter().filter(|e| !e.is_empty()) {
         for (field, value) in literal(name, element, fields, line)? {
             let list = out.get_mut(&field).unwrap();
@@ -186,7 +243,8 @@ fn initializers(name: &str, init: &[Token], is_array: bool, fields: &[Field], li
             list.extend(toks(",", line));
         }
     }
-    out.values_mut().for_each(|list| list.extend(toks("]", line)));
+    out.values_mut()
+        .for_each(|list| list.extend(toks("]", line)));
     Ok(out)
 }
 
@@ -204,39 +262,72 @@ pub fn flatten(tokens: Tokens) -> Result<Tokens> {
         }
         if tokens[i].is("struct") && named && tokens.get(i + 2).is_some_and(|t| t.is("{")) {
             let end = group_end(&tokens, i + 2);
-            structs.insert(tokens[i + 1].text.clone(), Struct { fields: Vec::new(), start: item, end });
+            structs.insert(
+                tokens[i + 1].text.clone(),
+                Struct {
+                    fields: Vec::new(),
+                    start: item,
+                    end,
+                },
+            );
             i = end;
             item = end;
             continue;
         }
-        let open = tokens[i].kind == Kind::Punct && matches!(tokens[i].text.as_str(), "(" | "[" | "{");
+        let open =
+            tokens[i].kind == Kind::Punct && matches!(tokens[i].text.as_str(), "(" | "[" | "{");
         let ends = tokens[i].is(";") || tokens[i].is("{");
         i = if open { group_end(&tokens, i) } else { i + 1 };
         if ends {
             item = i;
         }
     }
-    let mut names: BTreeSet<String> = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();
+    let mut names: BTreeSet<String> = tokens
+        .iter()
+        .filter(|t| t.is_ident())
+        .map(|t| t.text.clone())
+        .collect();
     let mut replaced: BTreeMap<usize, (usize, Tokens)> = BTreeMap::new();
     let mut flat: BTreeMap<String, SharedStruct> = BTreeMap::new();
     let mut used: BTreeSet<String> = BTreeSet::new();
     for (start, at) in shared {
         let end = at + split_top(&tokens[at..], ";")[0].len();
-        let Some(eq) = split_top(&tokens[at + 3..end], "=").first().map(|ty| at + 3 + ty.len()).filter(|eq| *eq < end) else { continue };
+        let Some(eq) = split_top(&tokens[at + 3..end], "=")
+            .first()
+            .map(|ty| at + 3 + ty.len())
+            .filter(|eq| *eq < end)
+        else {
+            continue;
+        };
         let (ty, init) = (&tokens[at + 3..eq], &tokens[eq + 1..end]);
         let (element, len) = match ty {
             [name] => (name, None),
-            [open, name, semi, len @ .., close] if open.is("[") && semi.is(";") && close.is("]") => (name, Some(len.to_vec())),
+            [open, name, semi, len @ .., close]
+                if open.is("[") && semi.is(";") && close.is("]") =>
+            {
+                (name, Some(len.to_vec()))
+            }
             _ => continue,
         };
-        let Some(s) = structs.get_mut(&element.text) else { continue };
+        let Some(s) = structs.get_mut(&element.text) else {
+            continue;
+        };
         let line = tokens[at].line;
         let name = tokens[at + 1].text.clone();
         if s.fields.is_empty() {
-            if let Some(t) = tokens[s.start..s.end].iter().take_while(|t| !t.is("struct")).find(|t| t.is("repr")) {
+            if let Some(t) = tokens[s.start..s.end]
+                .iter()
+                .take_while(|t| !t.is("struct"))
+                .find(|t| t.is("repr"))
+            {
                 return Err(Error::at(t.line, format!("`{}` is shared, so its fields are laid out one by one: write `#[align(N)]` on the fields that need it", element.text)));
             }
-            let open = s.start + tokens[s.start..s.end].iter().position(|t| t.is("struct")).unwrap() + 2;
+            let open = s.start
+                + tokens[s.start..s.end]
+                    .iter()
+                    .position(|t| t.is("struct"))
+                    .unwrap()
+                + 2;
             s.fields = fields(&element.text, &tokens[open + 1..s.end - 1])?;
         }
         let attrs = &tokens[start..at];
@@ -251,7 +342,11 @@ pub fn flatten(tokens: Tokens) -> Result<Tokens> {
                 return Err(Error::at(line, format!("`{name}` is an array of `{}`, whose field `{}` is an array too (prototype limit): use one array and compute the index", element.text, f.name)));
             }
             let base = format!("{name}_{}", f.name);
-            let item = if names.contains(&base) { unused_name(&base, &mut names) } else { base };
+            let item = if names.contains(&base) {
+                unused_name(&base, &mut names)
+            } else {
+                base
+            };
             names.insert(item.clone());
             out.extend(attrs.iter().cloned());
             out.extend(f.attrs.iter().cloned());
@@ -272,7 +367,13 @@ pub fn flatten(tokens: Tokens) -> Result<Tokens> {
             items.insert(f.name.clone(), item);
         }
         used.insert(element.text.clone());
-        flat.insert(name, SharedStruct { is_array: len.is_some(), items });
+        flat.insert(
+            name,
+            SharedStruct {
+                is_array: len.is_some(),
+                items,
+            },
+        );
         replaced.insert(start, (end + 1, out));
     }
     if flat.is_empty() {
@@ -311,13 +412,18 @@ fn places(tokens: &[Token], flat: &BTreeMap<String, SharedStruct>) -> Result<Tok
                 _ => {}
             }
         }
-        let after_dot = i > 0 && matches!(tokens[i - 1].text.as_str(), "." | "::") && !(i > 1 && tokens[i - 2].is("old") && tokens[i - 1].is("."));
+        let after_dot = i > 0
+            && matches!(tokens[i - 1].text.as_str(), "." | "::")
+            && !(i > 1 && tokens[i - 2].is("old") && tokens[i - 1].is("."));
         let Some(s) = flat.get(&t.text).filter(|_| t.is_ident() && !after_dot) else {
             out.push(t.clone());
             i += 1;
             continue;
         };
-        let names_a_field = tokens.get(i + 1).is_some_and(|n| n.is(":")) && braces.last() == Some(&true) && i > 0 && matches!(tokens[i - 1].text.as_str(), "{" | ",");
+        let names_a_field = tokens.get(i + 1).is_some_and(|n| n.is(":"))
+            && braces.last() == Some(&true)
+            && i > 0
+            && matches!(tokens[i - 1].text.as_str(), "{" | ",");
         if names_a_field {
             out.push(t.clone());
             i += 1;
@@ -325,8 +431,20 @@ fn places(tokens: &[Token], flat: &BTreeMap<String, SharedStruct>) -> Result<Tok
         }
         let fields: Vec<&str> = s.items.keys().map(String::as_str).collect();
         let refuse = || {
-            let example = format!("{}{}.{}", t.text, if s.is_array { "[i]" } else { "" }, fields[0]);
-            Error::at(t.line, format!("shared `{}` is a struct: name one of its fields ({}), as `{example}`", t.text, fields.join(", ")))
+            let example = format!(
+                "{}{}.{}",
+                t.text,
+                if s.is_array { "[i]" } else { "" },
+                fields[0]
+            );
+            Error::at(
+                t.line,
+                format!(
+                    "shared `{}` is a struct: name one of its fields ({}), as `{example}`",
+                    t.text,
+                    fields.join(", ")
+                ),
+            )
         };
         let mut at = i + 1;
         let mut index = None;
@@ -338,8 +456,16 @@ fn places(tokens: &[Token], flat: &BTreeMap<String, SharedStruct>) -> Result<Tok
             index = Some(places(&tokens[at + 1..end - 1], flat)?);
             at = end;
         }
-        let item = tokens.get(at).filter(|n| n.is(".")).and(tokens.get(at + 1)).and_then(|f| s.items.get(&f.text)).ok_or_else(refuse)?;
-        out.push(Token { text: item.clone(), ..t.clone() });
+        let item = tokens
+            .get(at)
+            .filter(|n| n.is("."))
+            .and(tokens.get(at + 1))
+            .and_then(|f| s.items.get(&f.text))
+            .ok_or_else(refuse)?;
+        out.push(Token {
+            text: item.clone(),
+            ..t.clone()
+        });
         if let Some(index) = index {
             out.extend(toks("[", t.line));
             out.extend(index);

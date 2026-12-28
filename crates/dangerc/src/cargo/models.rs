@@ -25,12 +25,16 @@ pub(crate) fn default_explorer() -> Explorer {
 }
 
 /// What a run says when a toolchain is configured and the model does not need it.
-pub(crate) const LOCAL_FIRST: &str = "Checking with the local checker, as this model calls nothing outside its file.";
+pub(crate) const LOCAL_FIRST: &str =
+    "Checking with the local checker, as this model calls nothing outside its file.";
 
 /// Whether an option speaks of a Cargo target, or is one that only the MIR explorer has.
 fn needs_target(inv: &Invocation) -> bool {
     let of_mir = |s: &String| s == "--preemptions" || s.starts_with("--preemptions=");
-    inv.lib || inv.bin.is_some() || inv.selection != Default::default() || inv.passthrough.iter().any(of_mir)
+    inv.lib
+        || inv.bin.is_some()
+        || inv.selection != Default::default()
+        || inv.passthrough.iter().any(of_mir)
 }
 
 pub(crate) fn explorer(inv: &Invocation) -> Explorer {
@@ -47,18 +51,34 @@ pub(crate) fn explorer(inv: &Invocation) -> Explorer {
 /// be checked on its own.
 pub(crate) fn default_for<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Explorer {
     let inv = Invocation::default();
-    let local = paths.into_iter().all(|path| explorer_for(&inv, path) == Explorer::Prototype);
-    if local { Explorer::Prototype } else { Explorer::Mir }
+    let local = paths
+        .into_iter()
+        .all(|path| explorer_for(&inv, path) == Explorer::Prototype);
+    if local {
+        Explorer::Prototype
+    } else {
+        Explorer::Mir
+    }
 }
 
 /// The explorer for one model of a package. Without a choice by the user, only a model that the local
 /// checker cannot run goes to a configured MIR explorer.
 pub(crate) fn explorer_for(inv: &Invocation, path: &Path) -> Explorer {
     let chosen = explorer(inv);
-    const LOCAL: &[&str] = &["--max-states", "--no-liveness", "--no-symmetry", "--allow-slow-storage", "--first-failure", "--fine", "--trace"];
+    const LOCAL: &[&str] = &[
+        "--max-states",
+        "--no-liveness",
+        "--no-symmetry",
+        "--allow-slow-storage",
+        "--first-failure",
+        "--fine",
+        "--trace",
+    ];
     let of_mir = |option: &String| option.starts_with("--") && !LOCAL.contains(&option.as_str());
     let asked = inv.explorer.is_some() || needs_target(inv) || inv.passthrough.iter().any(of_mir);
-    let alone = || Source::load(path).is_ok_and(|s| crate::covered::stands_alone(&s.program, &s.file, &s.text));
+    let alone = || {
+        Source::load(path).is_ok_and(|s| crate::covered::stands_alone(&s.program, &s.file, &s.text))
+    };
     if chosen == Explorer::Mir && !asked && alone() {
         Explorer::Prototype
     } else {
@@ -177,7 +197,10 @@ pub(crate) fn reason(program: &crate::Program) -> Option<String> {
     if program.unwinds {
         return Some("it uses panic unwinding".into());
     }
-    program.not_inlined.first().map(|e| format!("of line {}: {}", e.line, e.message))
+    program
+        .not_inlined
+        .first()
+        .map(|e| format!("of line {}: {}", e.line, e.message))
 }
 
 pub(crate) fn need_mir(module: &str, reason: &str) -> String {

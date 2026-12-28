@@ -46,25 +46,48 @@ fn endpoint(proc: &Proc, peer: &str) -> Option<Vec<(String, LocalType)>> {
     {
         return None;
     }
-    proc.body.iter().map(|stmt| {
-        let (label, send) = match &stmt.kind {
-            StmtKind::Send { target, message, .. } if matches!(target.as_slice(), [name] if name.is(peer)) =>
-                (label(message)?, true),
-            StmtKind::Receive { arms, defers, timeout: None, .. } if defers.is_empty() => {
-                let [arm] = arms.as_slice() else { return None };
-                if !arm.body.is_empty() || arm.guard.is_some() { return None; }
-                (label(&arm.pattern)?, false)
-            }
-            _ => return None,
-        };
-        let cont = Box::new(LocalType::End);
-        let action = if send {
-            LocalType::Send { to: peer.to_owned(), label: label.clone(), payload: String::new(), cont }
-        } else {
-            LocalType::Recv { from: peer.to_owned(), label: label.clone(), payload: String::new(), cont }
-        };
-        Some((label, action))
-    }).collect()
+    proc.body
+        .iter()
+        .map(|stmt| {
+            let (label, send) = match &stmt.kind {
+                StmtKind::Send {
+                    target, message, ..
+                } if matches!(target.as_slice(), [name] if name.is(peer)) => {
+                    (label(message)?, true)
+                }
+                StmtKind::Receive {
+                    arms,
+                    defers,
+                    timeout: None,
+                    ..
+                } if defers.is_empty() => {
+                    let [arm] = arms.as_slice() else { return None };
+                    if !arm.body.is_empty() || arm.guard.is_some() {
+                        return None;
+                    }
+                    (label(&arm.pattern)?, false)
+                }
+                _ => return None,
+            };
+            let cont = Box::new(LocalType::End);
+            let action = if send {
+                LocalType::Send {
+                    to: peer.to_owned(),
+                    label: label.clone(),
+                    payload: String::new(),
+                    cont,
+                }
+            } else {
+                LocalType::Recv {
+                    from: peer.to_owned(),
+                    label: label.clone(),
+                    payload: String::new(),
+                    cont,
+                }
+            };
+            Some((label, action))
+        })
+        .collect()
 }
 
 pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {

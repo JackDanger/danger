@@ -51,7 +51,9 @@ impl<'a> Tokens<'a> {
             match token.kind {
                 Kind::Open(_) => open.push(index),
                 Kind::Close(close) => {
-                    let start = open.pop().ok_or_else(|| format!("an unmatched `{}` at byte {}", close as char, token.start))?;
+                    let start = open.pop().ok_or_else(|| {
+                        format!("an unmatched `{}` at byte {}", close as char, token.start)
+                    })?;
                     partner[start] = index;
                     partner[index] = start;
                 }
@@ -61,7 +63,11 @@ impl<'a> Tokens<'a> {
         if let Some(&start) = open.last() {
             return Err(format!("an unclosed bracket at byte {}", list[start].start));
         }
-        Ok(Tokens { text, list, partner })
+        Ok(Tokens {
+            text,
+            list,
+            partner,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -94,7 +100,9 @@ impl<'a> Tokens<'a> {
 
     /// Whether `index` starts `::`.
     pub fn is_path_separator(&self, index: usize) -> bool {
-        self.is_punct(index, b':') && self.is_punct(index + 1, b':') && self.list[index].end == self.list[index + 1].start
+        self.is_punct(index, b':')
+            && self.is_punct(index + 1, b':')
+            && self.list[index].end == self.list[index + 1].start
     }
 
     /// The path that starts at `index`, as its segments, and the index after it. A leading `::`
@@ -236,7 +244,10 @@ fn lex(text: &str, rattle: bool) -> Result<Vec<Token>, String> {
             }
         } else if lexer.rest().starts_with("/*") {
             let rest = lexer.rest();
-            let kind = if rest.starts_with("/**") && !rest.starts_with("/***") && !rest.starts_with("/**/") {
+            let kind = if rest.starts_with("/**")
+                && !rest.starts_with("/***")
+                && !rest.starts_with("/**/")
+            {
                 Some(Kind::OuterDoc)
             } else if rest.starts_with("/*!") {
                 Some(Kind::InnerDoc)
@@ -250,14 +261,27 @@ fn lex(text: &str, rattle: bool) -> Result<Vec<Token>, String> {
             }
         } else if is_ident_start(c) {
             let rest = lexer.rest();
-            let prefix_length = ["br", "cr", "r", "b", "c"].iter().find(|prefix| rest.starts_with(**prefix)).map_or(0, |prefix| prefix.len());
+            let prefix_length = ["br", "cr", "r", "b", "c"]
+                .iter()
+                .find(|prefix| rest.starts_with(**prefix))
+                .map_or(0, |prefix| prefix.len());
             let after = rest[prefix_length..].chars().next();
-            if prefix_length > 0 && rest[..prefix_length].ends_with('r') && (after == Some('"') || (after == Some('#') && rest[prefix_length..].trim_start_matches('#').starts_with('"'))) {
+            if prefix_length > 0
+                && rest[..prefix_length].ends_with('r')
+                && (after == Some('"')
+                    || (after == Some('#')
+                        && rest[prefix_length..]
+                            .trim_start_matches('#')
+                            .starts_with('"')))
+            {
                 lexer.at += prefix_length;
                 lexer.raw_string()?;
                 lexer.suffix();
                 Kind::Literal
-            } else if prefix_length > 0 && !rest[..prefix_length].ends_with('r') && after == Some('"') {
+            } else if prefix_length > 0
+                && !rest[..prefix_length].ends_with('r')
+                && after == Some('"')
+            {
                 lexer.at += prefix_length + 1;
                 lexer.quoted('"')?;
                 lexer.suffix();
@@ -279,7 +303,9 @@ fn lex(text: &str, rattle: bool) -> Result<Vec<Token>, String> {
             loop {
                 match lexer.peek(0) {
                     Some(d) if is_ident_continue(d) => {
-                        let is_exponent = matches!(d, 'e' | 'E') && matches!(lexer.peek(1), Some('+' | '-')) && !lexer.text[start..lexer.at].starts_with("0x");
+                        let is_exponent = matches!(d, 'e' | 'E')
+                            && matches!(lexer.peek(1), Some('+' | '-'))
+                            && !lexer.text[start..lexer.at].starts_with("0x");
                         lexer.bump();
                         if is_exponent {
                             lexer.bump();
@@ -288,7 +314,10 @@ fn lex(text: &str, rattle: bool) -> Result<Vec<Token>, String> {
                     Some('.') if lexer.peek(1).is_some_and(|d| d.is_ascii_digit()) => {
                         lexer.bump();
                     }
-                    Some('.') if !lexer.peek(1).is_some_and(|d| d == '.' || is_ident_start(d)) && !lexer.text[start..lexer.at].contains('.') => {
+                    Some('.')
+                        if !lexer.peek(1).is_some_and(|d| d == '.' || is_ident_start(d))
+                            && !lexer.text[start..lexer.at].contains('.') =>
+                    {
                         lexer.bump();
                     }
                     _ => break,
@@ -301,7 +330,10 @@ fn lex(text: &str, rattle: bool) -> Result<Vec<Token>, String> {
             lexer.suffix();
             Kind::Literal
         } else if c == '\'' {
-            let is_char = matches!((lexer.peek(1), lexer.peek(2)), (Some('\\'), _) | (Some(_), Some('\'')));
+            let is_char = matches!(
+                (lexer.peek(1), lexer.peek(2)),
+                (Some('\\'), _) | (Some(_), Some('\''))
+            );
             lexer.bump();
             if is_char {
                 lexer.quoted('\'')?;
@@ -325,7 +357,11 @@ fn lex(text: &str, rattle: bool) -> Result<Vec<Token>, String> {
                 _ => return Err(lexer.error(&format!("an unexpected character `{c}`"))),
             }
         };
-        list.push(Token { kind, start, end: lexer.at });
+        list.push(Token {
+            kind,
+            start,
+            end: lexer.at,
+        });
     }
     Ok(list)
 }
@@ -336,7 +372,14 @@ mod tests {
 
     fn kinds(text: &str) -> Vec<(Kind, String)> {
         let tokens = Tokens::lex(text).unwrap();
-        (0..tokens.len()).map(|index| (tokens.kind(index).unwrap(), tokens.spelling(index).to_string())).collect()
+        (0..tokens.len())
+            .map(|index| {
+                (
+                    tokens.kind(index).unwrap(),
+                    tokens.spelling(index).to_string(),
+                )
+            })
+            .collect()
     }
 
     #[test]

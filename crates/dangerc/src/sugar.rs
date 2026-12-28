@@ -70,7 +70,10 @@ pub fn quantify(tokens: &[Token]) -> Result<Tokens> {
         let mut depth = 0;
         loop {
             let Some(x) = tokens.get(j) else {
-                return Err(Error::at(t.line, format!("`{} {var} in ..` needs a body in braces", t.text)));
+                return Err(Error::at(
+                    t.line,
+                    format!("`{} {var} in ..` needs a body in braces", t.text),
+                ));
             };
             if depth == 0 && x.is("{") {
                 break;
@@ -79,7 +82,10 @@ pub fn quantify(tokens: &[Token]) -> Result<Tokens> {
                 depth += 1;
             } else if closes(x) {
                 if depth == 0 {
-                    return Err(Error::at(x.line, format!("`{} {var} in ..` needs a body in braces", t.text)));
+                    return Err(Error::at(
+                        x.line,
+                        format!("`{} {var} in ..` needs a body in braces", t.text),
+                    ));
                 }
                 depth -= 1;
             }
@@ -90,7 +96,10 @@ pub fn quantify(tokens: &[Token]) -> Result<Tokens> {
         depth = 0;
         loop {
             let Some(x) = tokens.get(k) else {
-                return Err(Error::at(t.line, format!("unclosed body of `{} {var}`", t.text)));
+                return Err(Error::at(
+                    t.line,
+                    format!("unclosed body of `{} {var}`", t.text),
+                ));
             };
             if opens(x) {
                 depth += 1;
@@ -127,15 +136,27 @@ pub fn monitor_gotos(tokens: &[Token], states: &[String], state_enum: &str) -> R
         }
         let target = &tokens[i + 1].text;
         if !states.contains(target) {
-            return Err(Error::at(t.line, format!("`goto {target}`: this monitor has no state `{target}`")));
+            return Err(Error::at(
+                t.line,
+                format!("`goto {target}`: this monitor has no state `{target}`"),
+            ));
         }
         if !tokens.get(i + 2).is_some_and(|n| n.is(";")) {
-            return Err(Error::at(t.line, format!("expected `;` after `goto {target}`")));
+            return Err(Error::at(
+                t.line,
+                format!("expected `;` after `goto {target}`"),
+            ));
         }
         if tokens.get(i + 3).is_some_and(|n| !n.is("}")) {
-            return Err(Error::at(t.line, format!("`goto {target};` must be the last statement of its block")));
+            return Err(Error::at(
+                t.line,
+                format!("`goto {target};` must be the last statement of its block"),
+            ));
         }
-        out.extend(toks(&format!("{{ __goto = Some({state_enum}::{target}); }}"), t.line));
+        out.extend(toks(
+            &format!("{{ __goto = Some({state_enum}::{target}); }}"),
+            t.line,
+        ));
         i += 3;
     }
     Ok(out)
@@ -183,7 +204,11 @@ pub fn clause_expr(tokens: &[Token], olds: &mut Vec<String>) -> Result<Tokens> {
     let mut i = 0;
     while i < tokens.len() {
         let t = &tokens[i];
-        let suffix = tokens.get(i + 1).filter(|n| n.is(".")).and(tokens.get(i + 2)).map(|n| n.text.as_str());
+        let suffix = tokens
+            .get(i + 1)
+            .filter(|n| n.is("."))
+            .and(tokens.get(i + 2))
+            .map(|n| n.text.as_str());
         let free = i == 0 || !tokens[i - 1].is(".");
         if t.is_ident() && free && suffix == Some("old") {
             if !olds.contains(&t.text) {
@@ -206,7 +231,10 @@ pub fn clause_expr(tokens: &[Token], olds: &mut Vec<String>) -> Result<Tokens> {
             "∨" => "||",
             "¬" => "!",
             text if t.kind == Kind::Punct && !text.is_ascii() => {
-                return Err(Error::at(t.line, format!("the prototype cannot check a clause that uses `{text}`")));
+                return Err(Error::at(
+                    t.line,
+                    format!("the prototype cannot check a clause that uses `{text}`"),
+                ));
             }
             _ => {
                 out.push(t.clone());

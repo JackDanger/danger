@@ -37,7 +37,10 @@ pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
         for op in &ops {
             if let Some(var) = &op.var {
                 if op.writes {
-                    writers.entry(var.clone()).or_default().insert(proc.name.clone());
+                    writers
+                        .entry(var.clone())
+                        .or_default()
+                        .insert(proc.name.clone());
                 }
                 if is_idx {
                     indexed.insert(var.clone());
@@ -94,12 +97,22 @@ fn collect_movers(stmts: &[Stmt], out: &mut Vec<TaggedOp>) {
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Lock { lock, body, .. } => {
-                out.push(TaggedOp { var: Some(lock.clone()), writes: true, mover: Mover::Right });
+                out.push(TaggedOp {
+                    var: Some(lock.clone()),
+                    writes: true,
+                    mover: Mover::Right,
+                });
                 collect_movers(body, out);
-                out.push(TaggedOp { var: Some(lock.clone()), writes: true, mover: Mover::Left });
+                out.push(TaggedOp {
+                    var: Some(lock.clone()),
+                    writes: true,
+                    mover: Mover::Left,
+                });
                 continue;
             }
-            StmtKind::Let { rhs: Rhs::Op(op), .. }
+            StmtKind::Let {
+                rhs: Rhs::Op(op), ..
+            }
             | StmtKind::Assign { op, .. }
             | StmtKind::OpStmt(op) => {
                 out.push(classify_op(op));
@@ -114,23 +127,39 @@ fn collect_movers(stmts: &[Stmt], out: &mut Vec<TaggedOp>) {
 
 fn classify_op(op: &Op) -> TaggedOp {
     match op {
-        Op::Load { place, order, .. } if order.acquires() => {
-            TaggedOp { var: Some(place.name.clone()), writes: false, mover: Mover::Right }
-        }
-        Op::Store { place, order, .. } if order.releases() => {
-            TaggedOp { var: Some(place.name.clone()), writes: true, mover: Mover::Left }
-        }
-        Op::Load { place, .. } => {
-            TaggedOp { var: Some(place.name.clone()), writes: false, mover: Mover::Non }
-        }
+        Op::Load { place, order, .. } if order.acquires() => TaggedOp {
+            var: Some(place.name.clone()),
+            writes: false,
+            mover: Mover::Right,
+        },
+        Op::Store { place, order, .. } if order.releases() => TaggedOp {
+            var: Some(place.name.clone()),
+            writes: true,
+            mover: Mover::Left,
+        },
+        Op::Load { place, .. } => TaggedOp {
+            var: Some(place.name.clone()),
+            writes: false,
+            mover: Mover::Non,
+        },
         Op::Store { place, .. }
         | Op::Swap { place, .. }
         | Op::Fetch { place, .. }
-        | Op::Cas { place, .. } => {
-            TaggedOp { var: Some(place.name.clone()), writes: true, mover: Mover::Non }
-        }
-        Op::Fence => TaggedOp { var: None, writes: true, mover: Mover::Non },
-        Op::Choose(_) => TaggedOp { var: None, writes: false, mover: Mover::Both },
+        | Op::Cas { place, .. } => TaggedOp {
+            var: Some(place.name.clone()),
+            writes: true,
+            mover: Mover::Non,
+        },
+        Op::Fence => TaggedOp {
+            var: None,
+            writes: true,
+            mover: Mover::Non,
+        },
+        Op::Choose(_) => TaggedOp {
+            var: None,
+            writes: false,
+            mover: Mover::Both,
+        },
     }
 }
 

@@ -41,13 +41,22 @@ const ANY_SENDER: usize = usize::MAX;
 
 impl<M: Ord + Clone> Net<M> {
     pub fn new(processes: usize) -> Self {
-        Net { boxes: vec![Vec::new(); processes], history: None }
+        Net {
+            boxes: vec![Vec::new(); processes],
+            history: None,
+        }
     }
 
     /// A network that remembers the messages it is told to.
     pub fn remembering(processes: usize) -> Self {
-        let history = History { sent: BTreeSet::new(), received: BTreeSet::new() };
-        Net { history: Some(Box::new(history)), ..Net::new(processes) }
+        let history = History {
+            sent: BTreeSet::new(),
+            received: BTreeSet::new(),
+        };
+        Net {
+            history: Some(Box::new(history)),
+            ..Net::new(processes)
+        }
     }
 
     /// Remembers that `from` ran a `send` of `message` to `to`, whatever the network does with it.
@@ -65,11 +74,17 @@ impl<M: Ord + Clone> Net<M> {
 
     /// Each remembered message that was sent, as its receiver, its sender and itself.
     pub fn sent(&self) -> impl Iterator<Item = (usize, usize, &M)> {
-        self.history.iter().flat_map(|h| &h.sent).map(|(to, from, m)| (*to, *from, m))
+        self.history
+            .iter()
+            .flat_map(|h| &h.sent)
+            .map(|(to, from, m)| (*to, *from, m))
     }
 
     pub fn received(&self) -> impl Iterator<Item = (usize, usize, &M)> {
-        self.history.iter().flat_map(|h| &h.received).map(|(to, from, m)| (*to, *from, m))
+        self.history
+            .iter()
+            .flat_map(|h| &h.received)
+            .map(|(to, from, m)| (*to, *from, m))
     }
 
     pub fn send(&mut self, to: usize, from: usize, message: M, unordered: bool) {
@@ -94,10 +109,20 @@ impl<M: Ord + Clone> Net<M> {
     /// A selective receive. From each sender it may take only the first message that `wanted`
     /// accepts; messages it doesn't accept stay queued. With `timeout`, giving up (`None`) is
     /// always one of the choices, so `after` arms are explored even when a message is waiting.
-    pub fn receive(&mut self, me: usize, wanted: impl Fn(&M) -> bool, timeout: bool, oracle: &mut Oracle) -> Option<(usize, M)> {
+    pub fn receive(
+        &mut self,
+        me: usize,
+        wanted: impl Fn(&M) -> bool,
+        timeout: bool,
+        oracle: &mut Oracle,
+    ) -> Option<(usize, M)> {
         let candidates = self.eligible(me, &wanted);
         let choices = candidates.len() + usize::from(timeout);
-        let pick = if choices == 1 { 0 } else { oracle.choose(choices) };
+        let pick = if choices == 1 {
+            0
+        } else {
+            oracle.choose(choices)
+        };
         let (sender, message) = self.boxes[me].remove(*candidates.get(pick)?);
         oracle.received_from = (sender != ANY_SENDER).then_some(sender);
         Some((sender, message))

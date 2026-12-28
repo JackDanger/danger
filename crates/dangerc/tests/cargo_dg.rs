@@ -243,7 +243,10 @@ fn danger_owns_build_help_and_backend_selection() {
         let out = build(&proof);
         assert!(!out.status.success());
         let error = String::from_utf8_lossy(&out.stderr);
-        assert!(error.contains("--verdict on aarch64") && error.contains("--unproved"), "{error}");
+        assert!(
+            error.contains("--verdict on aarch64") && error.contains("--unproved"),
+            "{error}"
+        );
 
         // A native ARM64 build reaches the selected host. Capture the
         // request so this test needs neither a cross compiler nor hardware.
@@ -262,10 +265,18 @@ fn danger_owns_build_help_and_backend_selection() {
                 .args(["--unproved", "-o", "arm-bin"])
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             assert!(!String::from_utf8_lossy(&out.stderr).contains("rustup target add"));
             let script = fs::read_to_string(dir.join("arm-request")).unwrap();
-            let backend = if args.contains(&"--backend=rattle-o3") { "rattle-o3" } else { "rattle" };
+            let backend = if args.contains(&"--backend=rattle-o3") {
+                "rattle-o3"
+            } else {
+                "rattle"
+            };
             assert!(script.contains(&format!("--backend {backend} --target aarch64")));
             assert_eq!(fs::read(dir.join("arm-bin")).unwrap(), arm_elf);
         }

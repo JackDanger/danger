@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use super::super::cover::LONG;
 use super::super::eval::{ProcShape, Val};
-use super::super::facts::{choices, view, Arith, Atom, End, Fact, Order, Said, Shape, View, Who, Word};
+use super::super::facts::{
+    choices, view, Arith, Atom, End, Fact, Order, Said, Shape, View, Who, Word,
+};
 use super::super::mail::{readings, scalars, words, Family, Seen, HEADER};
 use super::super::steps::witness::ghostly;
 use super::super::steps::System;
@@ -29,13 +31,25 @@ impl Names {
     /// Letters that the program uses for nothing a predicate can read.
     pub fn new(system: &System<'_>) -> Self {
         let world = &system.world;
-        let mut taken: BTreeSet<&str> = world.constants.keys().chain(world.functions.keys()).map(String::as_str).collect();
+        let mut taken: BTreeSet<&str> = world
+            .constants
+            .keys()
+            .chain(world.functions.keys())
+            .map(String::as_str)
+            .collect();
         taken.extend(system.state.globals.keys().map(String::as_str));
         taken.extend(world.procs.iter().map(|p| p.name.as_str()));
         taken.extend(world.weak.iter().map(String::as_str));
         let letters = (b'a'..=b'z').map(|c| char::from(c).to_string());
-        let roles = letters.chain((0..).map(|n| format!("p{n}"))).filter(|n| !taken.contains(n.as_str())).take(NAMES).collect();
-        Names { roles, general: false }
+        let roles = letters
+            .chain((0..).map(|n| format!("p{n}")))
+            .filter(|n| !taken.contains(n.as_str()))
+            .take(NAMES)
+            .collect();
+        Names {
+            roles,
+            general: false,
+        }
     }
 
     pub fn role(&self, k: usize) -> &str {
@@ -48,7 +62,9 @@ impl Names {
         let shape = &system.world.procs[slot.set];
         match (&shape.domain, terms.as_bv(slot.index)) {
             (None, _) => shape.name.clone(),
-            (Some(_), Some(n)) if !shape.symbolic && !self.general => format!("{}[{n}]", shape.name),
+            (Some(_), Some(n)) if !shape.symbolic && !self.general => {
+                format!("{}[{n}]", shape.name)
+            }
             _ => format!("{}[{}]", shape.name, self.role(role)),
         }
     }
@@ -71,7 +87,11 @@ pub fn standing(shape: &ProcShape, who: &str, at: u64) -> String {
 }
 
 /// What must hold for the leaf `name` to have a meaning: the options and results above it.
-pub fn guards(name: &str, whole: impl Fn(&str) -> String, known: impl Fn(&str) -> bool) -> Vec<String> {
+pub fn guards(
+    name: &str,
+    whole: impl Fn(&str) -> String,
+    known: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     for (at, found) in name.match_indices(".unwrap") {
         let above = &name[..at];
@@ -118,7 +138,12 @@ pub fn number(shape: Shape, value: u64) -> String {
 }
 
 /// `body` for every choice of the processes that `sets` lists by role.
-pub fn quantified(system: &System<'_>, names: &Names, sets: &[Option<usize>], body: String) -> String {
+pub fn quantified(
+    system: &System<'_>,
+    names: &Names,
+    sets: &[Option<usize>],
+    body: String,
+) -> String {
     let mut body = body;
     let mut apart = Vec::new();
     for (j, set) in sets.iter().enumerate() {
@@ -145,7 +170,9 @@ pub fn under(when: &[String], body: Option<&str>) -> String {
         ([], Some(body)) => body.to_owned(),
         ([], None) => "false".to_owned(),
         ([one], _) if !one.contains(" < ") => {
-            let not = one.strip_prefix('!').map_or_else(|| format!("!{one}"), str::to_owned);
+            let not = one
+                .strip_prefix('!')
+                .map_or_else(|| format!("!{one}"), str::to_owned);
             body.map_or_else(|| not.clone(), |b| format!("{not} || {b}"))
         }
         (all, body) => {
@@ -157,7 +184,11 @@ pub fn under(when: &[String], body: Option<&str>) -> String {
 
 /// Whether a process has the word `name` from the network, and not from its own code.
 fn of_network(name: &str) -> bool {
-    Seen::ALL.iter().any(|s| name.strip_prefix("__").and_then(|n| n.strip_prefix(s.word())).is_some_and(|n| n.starts_with('(')))
+    Seen::ALL.iter().any(|s| {
+        name.strip_prefix("__")
+            .and_then(|n| n.strip_prefix(s.word()))
+            .is_some_and(|n| n.starts_with('('))
+    })
 }
 
 struct Writer<'w, 'a> {
@@ -209,19 +240,30 @@ impl Writer<'_, '_> {
         for (k, (name, ty)) in f.fields.iter().enumerate() {
             let next = at + scalars(world, ty)?.len();
             let named = !pattern || (at..next).any(|p| self.parts.contains(&p));
-            fields.push((name, named.then(|| self.names.roles.get(PARTS + 2 + k)).flatten()));
+            fields.push((
+                name,
+                named.then(|| self.names.roles.get(PARTS + 2 + k)).flatten(),
+            ));
             at = next;
         }
-        let tuple = fields.first().is_some_and(|(name, _)| name.starts_with(|c: char| c.is_ascii_digit()));
+        let tuple = fields
+            .first()
+            .is_some_and(|(name, _)| name.starts_with(|c: char| c.is_ascii_digit()));
         let mut out = f.path.clone();
         if !out.starts_with(char::is_uppercase) {
             return None;
         }
         if tuple {
-            let all: Vec<&str> = fields.iter().map(|(_, bound)| bound.map_or("_", String::as_str)).collect();
+            let all: Vec<&str> = fields
+                .iter()
+                .map(|(_, bound)| bound.map_or("_", String::as_str))
+                .collect();
             out.push_str(&format!("({})", all.join(", ")));
         } else if !fields.is_empty() {
-            let mut all: Vec<String> = fields.iter().filter_map(|(name, bound)| Some(format!("{name}: {}", (*bound)?))).collect();
+            let mut all: Vec<String> = fields
+                .iter()
+                .filter_map(|(name, bound)| Some(format!("{name}: {}", (*bound)?)))
+                .collect();
             if all.len() < fields.len() {
                 all.push("..".into());
             }
@@ -230,10 +272,19 @@ impl Writer<'_, '_> {
         let end = |set: usize, part: usize| {
             let shape = &world.procs[set];
             let named = shape.domain.is_some() && (!pattern || self.parts.contains(&part));
-            if named { format!("{}[{}]", shape.name, self.names.role(PARTS + part / 2)) } else { shape.name.clone() }
+            if named {
+                format!("{}[{}]", shape.name, self.names.role(PARTS + part / 2))
+            } else {
+                shape.name.clone()
+            }
         };
-        if !pattern || self.parts.contains(&2) || matches!(said.end, End::Sender) && !self.picked.is_empty() {
-            let [set] = self.sender(said)?[..] else { return None };
+        if !pattern
+            || self.parts.contains(&2)
+            || matches!(said.end, End::Sender) && !self.picked.is_empty()
+        {
+            let [set] = self.sender(said)?[..] else {
+                return None;
+            };
             if seen == Seen::Sent || f.signed {
                 out.push_str(&format!(" from {}", end(set, 2)));
             } else if pattern || world.procs[set].domain.is_some() {
@@ -256,7 +307,13 @@ impl Writer<'_, '_> {
     fn total(&self, name: &str, who: Option<&str>) -> Option<String> {
         let world = &self.system.world;
         let mail = &world.mail;
-        let k = (0..mail.tracked.len()).find(|k| if who.is_some() { mail.beside(world, *k) == name } else { mail.name(world, *k) == name })?;
+        let k = (0..mail.tracked.len()).find(|k| {
+            if who.is_some() {
+                mail.beside(world, *k) == name
+            } else {
+                mail.name(world, *k) == name
+            }
+        })?;
         let t = &mail.tracked[k];
         let f = &mail.families[t.family];
         if !f.path.starts_with(char::is_uppercase) {
@@ -266,7 +323,9 @@ impl Writer<'_, '_> {
         let ends = match (t.keep.as_slice(), who) {
             ([], None) => format!("to {to}"),
             ([0], Some(who)) => format!("to {who}"),
-            ([1, 2], Some(who)) if t.seen == Seen::Sent || f.signed => format!("from {who} to {to}"),
+            ([1, 2], Some(who)) if t.seen == Seen::Sent || f.signed => {
+                format!("from {who} to {to}")
+            }
             _ => return None,
         };
         Some(format!("{}({} {ends})", t.seen.word(), f.path))
@@ -276,17 +335,28 @@ impl Writer<'_, '_> {
     fn shape(&self, w: &Word) -> Option<Shape> {
         match w {
             Word::Global(name) => self.view.globals.get(name).map(|l| l.1),
-            Word::Local(_, name) if of_network(name) => Some(if name.starts_with("__waiting(") { Shape::Int(64, false) } else { Shape::Bool }),
-            Word::Local(role, name) => self.view.slots[self.picked[*role]].locals.get(name).map(|l| l.1),
+            Word::Local(_, name) if of_network(name) => Some(if name.starts_with("__waiting(") {
+                Shape::Int(64, false)
+            } else {
+                Shape::Bool
+            }),
+            Word::Local(role, name) => self.view.slots[self.picked[*role]]
+                .locals
+                .get(name)
+                .map(|l| l.1),
             Word::Cell(_) => Some(Shape::Int(64, false)),
             Word::At(array, _) => self.view.arrays.get(array).map(|row| row.shape),
             Word::Number(_) => None,
             Word::Part(k) => {
                 let world = &self.system.world;
-                Some(match *words(world, &world.mail.families[self.fact.said.as_ref()?.family]).get(*k)? {
-                    (Scalar::Bool, _) => Shape::Bool,
-                    (Scalar::Bv(w), signed) => Shape::Int(w, signed),
-                })
+                Some(
+                    match *words(world, &world.mail.families[self.fact.said.as_ref()?.family])
+                        .get(*k)?
+                    {
+                        (Scalar::Bool, _) => Shape::Bool,
+                        (Scalar::Bv(w), signed) => Shape::Int(w, signed),
+                    },
+                )
             }
             Word::Copies => Some(Shape::Int(64, false)),
             Word::Wide(_, width) => Some(Shape::Int(*width, false)),
@@ -306,22 +376,32 @@ impl Writer<'_, '_> {
         Some(match w {
             Word::Global(name) if of_network(&format!("__{name}")) => self.total(name, None)?,
             Word::Global(name) => {
-                self.when.extend(guards(name, str::to_owned, |n| self.view.globals.contains_key(n)));
+                self.when.extend(guards(name, str::to_owned, |n| {
+                    self.view.globals.contains_key(n)
+                }));
                 global(self.system, name)
             }
             Word::Local(role, name) => {
                 let slot = self.picked[*role];
                 if of_network(name) {
-                    return self.total(name, Some(&self.names.process(self.terms, system, slot, *role)));
+                    return self.total(
+                        name,
+                        Some(&self.names.process(self.terms, system, slot, *role)),
+                    );
                 }
                 let locals = &self.view.slots[slot].locals;
                 let (t, shape) = *locals.get(name)?;
                 if t == system.state.slots[slot].index {
                     let of = &system.world.procs[system.state.slots[slot].set];
-                    return if of.symbolic || self.names.general && of.domain.is_some() { Some(self.names.role(*role).to_owned()) } else { self.terms.as_bv(t).map(|v| number(shape, v)) };
+                    return if of.symbolic || self.names.general && of.domain.is_some() {
+                        Some(self.names.role(*role).to_owned())
+                    } else {
+                        self.terms.as_bv(t).map(|v| number(shape, v))
+                    };
                 }
                 let who = self.names.process(self.terms, system, slot, *role);
-                self.when.extend(guards(name, |n| local(&who, n), |n| locals.contains_key(n)));
+                self.when
+                    .extend(guards(name, |n| local(&who, n), |n| locals.contains_key(n)));
                 local(&who, name)
             }
             Word::Cell(k) => self.names.role(self.picked.len() + k).to_owned(),
@@ -339,19 +419,36 @@ impl Writer<'_, '_> {
             Word::Copies | Word::Taken => {
                 let said = self.fact.said.as_ref()?;
                 let all = words(&system.world, &system.world.mail.families[said.family]).len();
-                let from = said.seen == Seen::Sent || system.world.mail.families[said.family].signed;
-                self.parts.extend((0..all).filter(|k| *k != 1 && (*k != 2 || from)));
-                let seen = if *w == Word::Copies { Seen::Waiting } else { Seen::Received };
+                let from =
+                    said.seen == Seen::Sent || system.world.mail.families[said.family].signed;
+                self.parts
+                    .extend((0..all).filter(|k| *k != 1 && (*k != 2 || from)));
+                let seen = if *w == Word::Copies {
+                    Seen::Waiting
+                } else {
+                    Seen::Received
+                };
                 format!("{}({})", seen.word(), self.message(said, seen, false)?)
             }
             Word::Wide(w, width) => format!("({} as u{width})", self.word(w, None)?),
             Word::Sum(..) | Word::Sized(..) | Word::Fixed(_) => return None,
             Word::Op(op, a, b) => {
                 let (x, y) = self.pair(a, b, beside)?;
-                let x = if matches!(**a, Word::Op(Arith::Rem, ..)) { format!("({x})") } else { x };
+                let x = if matches!(**a, Word::Op(Arith::Rem, ..)) {
+                    format!("({x})")
+                } else {
+                    x
+                };
                 match op {
                     Arith::Plus => format!("{x}.wrapping_add({y})"),
-                    Arith::Rem => format!("{x} % {}", if matches!(**b, Word::Op(..)) { format!("({y})") } else { y }),
+                    Arith::Rem => format!(
+                        "{x} % {}",
+                        if matches!(**b, Word::Op(..)) {
+                            format!("({y})")
+                        } else {
+                            y
+                        }
+                    ),
                 }
             }
         })
@@ -367,17 +464,26 @@ impl Writer<'_, '_> {
             _ => system.state.globals.get(first)?,
         };
         for field in path {
-            let Val::Struct(_, fields) = v else { return None };
+            let Val::Struct(_, fields) = v else {
+                return None;
+            };
             v = fields.get(field)?;
         }
-        let Val::Enum { name: ty, .. } = v else { return None };
+        let Val::Enum { name: ty, .. } = v else {
+            return None;
+        };
         let all = &system.world.enums[ty];
         if all.iter().any(|(_, fields)| !fields.is_empty()) {
             return None;
         }
         let (variant, _) = all.get(usize::try_from(n).ok()?)?;
         let read = match of {
-            Word::Local(role, _) => local(&self.names.process(self.terms, system, self.picked[*role], *role), name),
+            Word::Local(role, _) => local(
+                &self
+                    .names
+                    .process(self.terms, system, self.picked[*role], *role),
+                name,
+            ),
             _ => global(self.system, name),
         };
         Some(format!("{read} {} {ty}::{variant}", order(op)))
@@ -403,8 +509,19 @@ fn order(op: Order) -> &'static str {
 /// What a fact without a source text is about.
 pub fn subject(system: &System<'_>, fact: &Fact) -> String {
     let world = &system.world;
-    let unordered = |f: &Family| format!("which process sent a `{}` that waits in the `unordered` mailbox of `{}`", f.path, world.procs[f.to].name);
-    if let Some(f) = fact.said.as_ref().filter(|s| s.seen != Seen::Sent).map(|s| &world.mail.families[s.family]).filter(|f| !f.signed) {
+    let unordered = |f: &Family| {
+        format!(
+            "which process sent a `{}` that waits in the `unordered` mailbox of `{}`",
+            f.path, world.procs[f.to].name
+        )
+    };
+    if let Some(f) = fact
+        .said
+        .as_ref()
+        .filter(|s| s.seen != Seen::Sent)
+        .map(|s| &world.mail.families[s.family])
+        .filter(|f| !f.signed)
+    {
         return unordered(f);
     }
     let words = fact.any.iter().flat_map(|a| match a {
@@ -412,14 +529,24 @@ pub fn subject(system: &System<'_>, fact: &Fact) -> String {
         Atom::Compare(_, a, b) => vec![a, b],
         _ => Vec::new(),
     });
-    for name in words.filter_map(|w| if let Word::Local(_, n) | Word::Global(n) = w { Some(n) } else { None }) {
-        let k = (0..world.mail.tracked.len()).find(|k| world.mail.beside(world, *k) == *name || world.mail.name(world, *k) == *name);
+    for name in words.filter_map(|w| {
+        if let Word::Local(_, n) | Word::Global(n) = w {
+            Some(n)
+        } else {
+            None
+        }
+    }) {
+        let k = (0..world.mail.tracked.len())
+            .find(|k| world.mail.beside(world, *k) == *name || world.mail.name(world, *k) == *name);
         if let Some(t) = k.map(|k| &world.mail.tracked[k]) {
             let f = &world.mail.families[t.family];
             if t.seen != Seen::Sent && !f.signed && t.keep.contains(&2) {
                 return unordered(f);
             }
-            return format!("how many `{}` the network holds for some processes only", f.path);
+            return format!(
+                "how many `{}` the network holds for some processes only",
+                f.path
+            );
         }
         if let Some(of) = name.strip_suffix(VARIANT) {
             return format!("which variant `{of}` is, where a variant has fields");
@@ -432,43 +559,85 @@ pub fn subject(system: &System<'_>, fact: &Fact) -> String {
 /// without reading it is left out, since the text would then say nothing where no such process exists.
 pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Option<String> {
     let picked = choices(system, &fact.who).into_iter().next()?;
-    let read: Vec<bool> = (0..fact.who.len()).map(|role| fact.said.is_some() || fact.any.iter().any(|a| a.reads(role))).collect();
+    let read: Vec<bool> = (0..fact.who.len())
+        .map(|role| fact.said.is_some() || fact.any.iter().any(|a| a.reads(role)))
+        .collect();
     let sets = fact.who.iter().zip(read).map(|(w, read)| match w {
         Who::Any(set) if read => Some(*set),
-        Who::Slot(k) if read && names.general => Some(system.state.slots[*k].set).filter(|set| system.world.procs[*set].domain.is_some()),
+        Who::Slot(k) if read && names.general => {
+            Some(system.state.slots[*k].set).filter(|set| system.world.procs[*set].domain.is_some())
+        }
         _ => None,
     });
     let sets: Vec<Option<usize>> = sets.collect();
-    let mut w = Writer { terms, system, names, view: view(terms, &system.state), fact, picked, when: Vec::new(), parts: BTreeSet::new() };
+    let mut w = Writer {
+        terms,
+        system,
+        names,
+        view: view(terms, &system.state),
+        fact,
+        picked,
+        when: Vec::new(),
+        parts: BTreeSet::new(),
+    };
     let mut any = Vec::new();
     for atom in &fact.any {
         match atom {
             Atom::Here(role, at, here) => {
                 let slot = w.picked[*role];
-                let place = standing(&system.world.procs[system.state.slots[slot].set], &names.process(terms, system, slot, *role), *at);
-                if *here { any.push(place) } else { w.when.push(place) }
+                let place = standing(
+                    &system.world.procs[system.state.slots[slot].set],
+                    &names.process(terms, system, slot, *role),
+                    *at,
+                );
+                if *here {
+                    any.push(place)
+                } else {
+                    w.when.push(place)
+                }
             }
             Atom::Is(word, wanted) => {
                 let text = w.word(word, None)?;
                 any.push(if *wanted { text } else { format!("!{text}") });
             }
-            Atom::Compare(op @ (Order::Eq | Order::Ne), of @ (Word::Global(name) | Word::Local(_, name)), Word::Number(n)) if name.ends_with(VARIANT) => {
+            Atom::Compare(
+                op @ (Order::Eq | Order::Ne),
+                of @ (Word::Global(name) | Word::Local(_, name)),
+                Word::Number(n),
+            ) if name.ends_with(VARIANT) => {
                 any.push(w.variant(of, name.strip_suffix(VARIANT)?, *op, *n)?);
             }
             Atom::Compare(op, a, b) => {
                 let (x, y) = w.pair(a, b, None)?;
                 let constant = matches!(a, Word::Number(_)) && !matches!(b, Word::Number(_));
-                any.push(if constant { format!("{y} {} {x}", order(op.mirrored())) } else { format!("{x} {} {y}", order(*op)) });
+                any.push(if constant {
+                    format!("{y} {} {x}", order(op.mirrored()))
+                } else {
+                    format!("{x} {} {y}", order(*op))
+                });
             }
             Atom::Total(name) => any.push(format!("{name} == total({name})")),
             Atom::Cover(cover) => {
                 let slot = system.state.slots.iter().position(|s| s.set == cover.set)?;
-                let (from, to) = (w.word(&cover.from, Some(LONG))?, w.word(&cover.to, Some(LONG))?);
+                let (from, to) = (
+                    w.word(&cover.from, Some(LONG))?,
+                    w.word(&cover.to, Some(LONG))?,
+                );
                 let shape = &system.world.procs[cover.set];
                 let who = format!("{}[{}]", shape.name, names.role(1));
-                let away: String = cover.away.iter().map(|at| format!("!{} && ", standing(&system.world.procs[cover.set], &who, *at))).collect();
+                let away: String = cover
+                    .away
+                    .iter()
+                    .map(|at| {
+                        format!(
+                            "!{} && ",
+                            standing(&system.world.procs[cover.set], &who, *at)
+                        )
+                    })
+                    .collect();
                 let held = local(&who, &cover.local);
-                let (number, member, domain) = (names.role(0), names.role(1), shape.domain.as_ref()?);
+                let (number, member, domain) =
+                    (names.role(0), names.role(1), shape.domain.as_ref()?);
                 w.view.slots[slot].locals.get(&cover.local)?;
                 any.push(format!("forall {number} in {from}..{to} {{ exists {member} in {domain} {{ {away}{held} == {number} }} }}"));
             }
@@ -480,7 +649,11 @@ pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> O
             w.when.push(if wanted { flag } else { format!("!{flag}") });
         }
         if let Some(slot) = w.picked.first().copied() {
-            let part = if matches!(said.end, End::Receiver) { 0 } else { 2 };
+            let part = if matches!(said.end, End::Receiver) {
+                0
+            } else {
+                2
+            };
             let shape = &system.world.procs[system.state.slots[slot].set];
             if shape.domain.is_some() {
                 let index = match terms.as_bv(system.state.slots[slot].index) {
@@ -498,12 +671,19 @@ pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> O
     let body = (!any.is_empty()).then(|| any.join(" || "));
     let mut body = under(&when, body.as_deref());
     if let Some(said) = &fact.said {
-        body = format!("forall {} in {} {{ {body} }}", w.message(said, said.seen, true)?, said.seen.word());
+        body = format!(
+            "forall {} in {} {{ {body} }}",
+            w.message(said, said.seen, true)?,
+            said.seen.word()
+        );
     }
     let mut out = quantified(system, names, &sets, body);
     for (k, array) in fact.cells.iter().enumerate().rev() {
         let base = array.split_once("[]")?.0;
-        out = format!("forall {} in 0..{base}.len() {{ {out} }}", names.role(fact.who.len() + k));
+        out = format!(
+            "forall {} in 0..{base}.len() {{ {out} }}",
+            names.role(fact.who.len() + k)
+        );
     }
     super::Fact::parse(&out).is_ok().then_some(out)
 }

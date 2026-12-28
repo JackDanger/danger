@@ -40,7 +40,16 @@ impl Hb {
         Hb {
             clocks: vec![vec![0; processes]; processes],
             release: vec![vec![0; processes]; tracked.len()],
-            stamps: tracked.iter().map(|&t| if t { vec![[0; 4]; processes] } else { Vec::new() }).collect(),
+            stamps: tracked
+                .iter()
+                .map(|&t| {
+                    if t {
+                        vec![[0; 4]; processes]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect(),
         }
     }
 
@@ -60,7 +69,11 @@ impl Hb {
                     continue;
                 }
                 let unordered = |stamp: u32| stamp != 0 && stamp > self.clocks[pid][other];
-                let (write, read) = if access.weak { (WRITE, READ) } else { (WEAK_WRITE, WEAK_READ) };
+                let (write, read) = if access.weak {
+                    (WRITE, READ)
+                } else {
+                    (WEAK_WRITE, WEAK_READ)
+                };
                 if unordered(stamps[write]) || (access.writes && unordered(stamps[read])) {
                     racer = Some(other);
                     break;
@@ -84,7 +97,11 @@ impl Hb {
             }
         }
         if access.writes {
-            self.release[location] = if access.release { self.clocks[pid].clone() } else { vec![0; self.clocks.len()] };
+            self.release[location] = if access.release {
+                self.clocks[pid].clone()
+            } else {
+                vec![0; self.clocks.len()]
+            };
         }
         self.canonicalize();
         racer
@@ -92,11 +109,31 @@ impl Hb {
 
     /// Taking a lock acquires what its last unlock released.
     pub fn lock(&mut self, pid: usize, location: usize) {
-        self.access(pid, location, Access { reads: true, writes: false, weak: false, acquire: true, release: false });
+        self.access(
+            pid,
+            location,
+            Access {
+                reads: true,
+                writes: false,
+                weak: false,
+                acquire: true,
+                release: false,
+            },
+        );
     }
 
     pub fn unlock(&mut self, pid: usize, location: usize) {
-        self.access(pid, location, Access { reads: false, writes: true, weak: false, acquire: false, release: true });
+        self.access(
+            pid,
+            location,
+            Access {
+                reads: false,
+                writes: true,
+                weak: false,
+                acquire: false,
+                release: true,
+            },
+        );
     }
 
     fn canonicalize(&mut self) {
@@ -109,7 +146,13 @@ impl Hb {
             }
             values.sort_unstable();
             values.dedup();
-            let rank = |v: u32| if v == 0 { 0 } else { values.iter().filter(|&&x| x != 0 && x <= v).count() as u32 };
+            let rank = |v: u32| {
+                if v == 0 {
+                    0
+                } else {
+                    values.iter().filter(|&&x| x != 0 && x <= v).count() as u32
+                }
+            };
             for c in &mut self.clocks {
                 c[component] = rank(c[component]);
             }

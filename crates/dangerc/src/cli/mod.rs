@@ -100,7 +100,8 @@ fn unknown_command(name: &str, help: bool) -> String {
         return format!("expected a command before the path. Try `{command}`.");
     }
     let mut suggestion = None;
-    for candidate in completions::commands().chain(["backends", "language", "agents", "toolchain"]) {
+    for candidate in completions::commands().chain(["backends", "language", "agents", "toolchain"])
+    {
         // Accept a single missing, added or changed character or a transposition.
         if !name.is_ascii() || name.len().abs_diff(candidate.len()) > 1 {
             continue;
@@ -127,7 +128,9 @@ fn unknown_command(name: &str, help: bool) -> String {
         }
     }
     match suggestion {
-        Some(topic @ ("backends" | "language" | "agents")) => format!("unknown command `{name}`. Try `danger help {topic}`."),
+        Some(topic @ ("backends" | "language" | "agents")) => {
+            format!("unknown command `{name}`. Try `danger help {topic}`.")
+        }
         Some(cmd) if help => format!("unknown command `{name}`. Did you mean `danger help {cmd}`?"),
         Some(cmd) => format!("unknown command `{name}`. Did you mean `danger {cmd}`?"),
         None => format!("unknown command `{name}`. Run `danger --help` to list commands."),
@@ -182,7 +185,10 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
             None => {
                 hint("danger new my-app", "Create a Rust project with Cargo");
                 hint("danger run FILE.rs", "Compile and run a single Rust file");
-                hint("danger check FILE.go", "Model-check a Go file's concurrency");
+                hint(
+                    "danger check FILE.go",
+                    "Model-check a Go file's concurrency",
+                );
                 hint("danger check FILE.dg", "Explore a model locally");
                 hint("danger build FILE.rt", "Compile a Rattle program for Linux");
             }
@@ -190,7 +196,10 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         println!();
         hint("danger demo", "See a lost update and its failing schedule");
         hint("danger doctor", "Inspect your toolchain");
-        hint("danger help agents", "Learn the workflow, if you are an agent");
+        hint(
+            "danger help agents",
+            "Learn the workflow, if you are an agent",
+        );
         hint("danger --help", "List commands");
         return Ok(Some(ExitCode::SUCCESS));
     };

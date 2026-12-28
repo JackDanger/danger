@@ -46,7 +46,11 @@ pub struct Terms {
 pub const BOOL: Sort = Sort::Scalar(Scalar::Bool);
 
 fn mask(width: u32) -> u64 {
-    if width >= 64 { u64::MAX } else { (1 << width) - 1 }
+    if width >= 64 {
+        u64::MAX
+    } else {
+        (1 << width) - 1
+    }
 }
 
 pub fn signed(width: u32, value: u64) -> i64 {
@@ -58,7 +62,11 @@ pub fn signed(width: u32, value: u64) -> i64 {
 pub const SHORT: u32 = 8;
 
 fn shorter(width: u32) -> u32 {
-    if width > 16 { SHORT } else { width }
+    if width > 16 {
+        SHORT
+    } else {
+        width
+    }
 }
 
 /// The short word that plays the part of a long one: its low bits, but the bounds stay bounds.
@@ -88,19 +96,28 @@ impl Terms {
 
     /// An operation as a script writes it. None for a resize that changes nothing there.
     fn op_text(&self, op: &str, args: &[T], sort: Sort) -> Option<String> {
-        let (true, Sort::Scalar(Scalar::Bv(to)), true) = (self.short, sort, op.starts_with("(_ ")) else { return Some(op.to_owned()) };
+        let (true, Sort::Scalar(Scalar::Bv(to)), true) = (self.short, sort, op.starts_with("(_ "))
+        else {
+            return Some(op.to_owned());
+        };
         let (from, to) = (shorter(self.width(args[0])), shorter(to));
         match from.cmp(&to) {
             std::cmp::Ordering::Equal => None,
             std::cmp::Ordering::Greater => Some(format!("(_ extract {} 0)", to - 1)),
-            std::cmp::Ordering::Less if op.starts_with("(_ sign") => Some(format!("(_ sign_extend {})", to - from)),
+            std::cmp::Ordering::Less if op.starts_with("(_ sign") => {
+                Some(format!("(_ sign_extend {})", to - from))
+            }
             std::cmp::Ordering::Less => Some(format!("(_ zero_extend {})", to - from)),
         }
     }
 
     /// The word of `width` bits that a script's value stands for.
     pub fn lengthened(&self, width: u32, is_signed: bool, value: u64) -> u64 {
-        if self.short && is_signed && shorter(width) < width { signed(SHORT, value) as u64 & mask(width) } else { value }
+        if self.short && is_signed && shorter(width) < width {
+            signed(SHORT, value) as u64 & mask(width)
+        } else {
+            value
+        }
     }
 
     fn add(&mut self, node: Node, sort: Sort) -> T {
@@ -133,7 +150,10 @@ impl Terms {
     }
 
     pub fn name_of(&self, t: T) -> Option<&str> {
-        self.names.iter().find(|(n, _)| *n == t).map(|(_, name)| name.as_str())
+        self.names
+            .iter()
+            .find(|(n, _)| *n == t)
+            .map(|(_, name)| name.as_str())
     }
 
     /// Whether `t` is a constant whose value the script does not fix.
@@ -146,7 +166,10 @@ impl Terms {
     }
 
     pub fn bv(&mut self, width: u32, value: u64) -> T {
-        self.add(Node::Bv(width, value & mask(width)), Sort::Scalar(Scalar::Bv(width)))
+        self.add(
+            Node::Bv(width, value & mask(width)),
+            Sort::Scalar(Scalar::Bv(width)),
+        )
     }
 
     pub fn as_bool(&self, t: T) -> Option<bool> {
@@ -265,13 +288,20 @@ impl Terms {
         let zero = |s: &Self, t: T| s.as_bv(t) == Some(0);
         match op {
             "bvadd" | "bvor" | "bvxor" if zero(self, a) => return b,
-            "bvadd" | "bvor" | "bvxor" | "bvsub" | "bvshl" | "bvlshr" | "bvashr" if zero(self, b) => return a,
+            "bvadd" | "bvor" | "bvxor" | "bvsub" | "bvshl" | "bvlshr" | "bvashr"
+                if zero(self, b) =>
+            {
+                return a
+            }
             "bvand" | "bvmul" if zero(self, a) || zero(self, b) => return self.bv(w, 0),
             "bvmul" if self.as_bv(a) == Some(1) => return b,
             "bvmul" | "bvudiv" if self.as_bv(b) == Some(1) => return a,
             _ => {}
         }
-        self.add(Node::App(op.into(), vec![a, b]), Sort::Scalar(Scalar::Bv(w)))
+        self.add(
+            Node::App(op.into(), vec![a, b]),
+            Sort::Scalar(Scalar::Bv(w)),
+        )
     }
 
     /// A comparison by its SMT-LIB name.
@@ -313,12 +343,16 @@ impl Terms {
     }
 
     pub fn constant_array(&mut self, value: T) -> T {
-        let Sort::Scalar(elem) = self.sort(value) else { unreachable!("nested array") };
+        let Sort::Scalar(elem) = self.sort(value) else {
+            unreachable!("nested array")
+        };
         self.add(Node::Constant(value), Sort::Array(elem))
     }
 
     pub fn lambda(&mut self, bound: T, body: T) -> T {
-        let Sort::Scalar(elem) = self.sort(body) else { unreachable!("nested array") };
+        let Sort::Scalar(elem) = self.sort(body) else {
+            unreachable!("nested array")
+        };
         self.add(Node::Lambda(bound, body), Sort::Array(elem))
     }
 
@@ -340,8 +374,13 @@ impl Terms {
                 _ => break,
             }
         }
-        let Sort::Array(elem) = self.sort(at) else { unreachable!("select from a scalar") };
-        self.add(Node::App("select".into(), vec![at, index]), Sort::Scalar(elem))
+        let Sort::Array(elem) = self.sort(at) else {
+            unreachable!("select from a scalar")
+        };
+        self.add(
+            Node::App("select".into(), vec![at, index]),
+            Sort::Scalar(elem),
+        )
     }
 
     pub fn store(&mut self, array: T, index: T, value: T) -> T {
@@ -351,7 +390,11 @@ impl Terms {
 
     /// The operation at `t` and what it applies to.
     pub fn applied(&self, t: T) -> Option<(&str, &[T])> {
-        if let Node::App(op, args) = &self.nodes[t as usize].0 { Some((op, args)) } else { None }
+        if let Node::App(op, args) = &self.nodes[t as usize].0 {
+            Some((op, args))
+        } else {
+            None
+        }
     }
 
     pub fn is_word(&self, t: T) -> bool {
@@ -364,7 +407,9 @@ impl Terms {
 
     /// A map that holds `value` at every key.
     pub fn constant_map(&mut self, value: T) -> T {
-        let Sort::Scalar(elem) = self.sort(value) else { unreachable!("nested map") };
+        let Sort::Scalar(elem) = self.sort(value) else {
+            unreachable!("nested map")
+        };
         self.add(Node::Constant(value), Sort::Map(elem))
     }
 
@@ -384,7 +429,9 @@ impl Terms {
         if let Some(&t) = self.found.get(&(map, key.to_vec())) {
             return t;
         }
-        let Sort::Map(elem) = self.sort(map) else { unreachable!("a read of something that is not a map") };
+        let Sort::Map(elem) = self.sort(map) else {
+            unreachable!("a read of something that is not a map")
+        };
         let t = match self.nodes[map as usize].0.clone() {
             Node::Constant(value) => value,
             Node::App(op, args) if op == "put" => {
@@ -455,7 +502,11 @@ impl Terms {
         for (node, _) in &self.nodes {
             if let Node::App(op, args) = node {
                 if op == "bvadd" {
-                    out.extend(args.iter().filter_map(|a| self.as_bv(*a)).filter(|n| (1..256).contains(n)));
+                    out.extend(
+                        args.iter()
+                            .filter_map(|a| self.as_bv(*a))
+                            .filter(|n| (1..256).contains(n)),
+                    );
                 }
             }
         }
@@ -520,7 +571,10 @@ impl Terms {
     /// The unconstrained constants below `roots`.
     pub fn constants(&self, roots: &[T]) -> Vec<T> {
         let (seen, bound) = self.below(roots);
-        let mut out: Vec<T> = seen.into_iter().filter(|t| matches!(self.nodes[*t as usize].0, Node::Var(_)) && !bound.contains(t)).collect();
+        let mut out: Vec<T> = seen
+            .into_iter()
+            .filter(|t| matches!(self.nodes[*t as usize].0, Node::Var(_)) && !bound.contains(t))
+            .collect();
         out.sort_unstable();
         out
     }
@@ -530,14 +584,26 @@ impl Terms {
         let (seen, _) = self.below(roots);
         let mut at: Vec<T> = seen.into_iter().collect();
         at.sort_unstable();
-        let key = |t: T| if let Node::App(op, args) = &self.nodes[t as usize].0 { (op == "put").then(|| &args[1..args.len() - 1]) } else { None };
+        let key = |t: T| {
+            if let Node::App(op, args) = &self.nodes[t as usize].0 {
+                (op == "put").then(|| &args[1..args.len() - 1])
+            } else {
+                None
+            }
+        };
         at.into_iter().filter_map(key).collect()
     }
 
     /// The numbers below `roots`, each with its width.
     pub fn numbers(&self, roots: &[T]) -> BTreeSet<(u32, u64)> {
         let (seen, _) = self.below(roots);
-        let number = |t: T| if let Node::Bv(w, v) = self.nodes[t as usize].0 { Some((w, v)) } else { None };
+        let number = |t: T| {
+            if let Node::Bv(w, v) = self.nodes[t as usize].0 {
+                Some((w, v))
+            } else {
+                None
+            }
+        };
         seen.into_iter().filter_map(number).collect()
     }
 
@@ -545,11 +611,23 @@ impl Terms {
         match &self.nodes[t as usize].0 {
             Node::App(op, raw) => {
                 let args: Vec<String> = raw.iter().map(|&a| self.inline(a)).collect();
-                self.op_text(op, raw, self.sort(t)).map_or_else(|| args[0].clone(), |op| format!("({op} {})", args.join(" ")))
+                self.op_text(op, raw, self.sort(t)).map_or_else(
+                    || args[0].clone(),
+                    |op| format!("({op} {})", args.join(" ")),
+                )
             }
-            Node::Constant(v) => format!("((as const {}) {})", self.sort_text(self.sort(t)), self.inline(*v)),
+            Node::Constant(v) => format!(
+                "((as const {}) {})",
+                self.sort_text(self.sort(t)),
+                self.inline(*v)
+            ),
             Node::Lambda(bound, body) => {
-                format!("(lambda (({} {})) {})", self.inline(*bound), self.sort_text(self.sort(*bound)), self.inline(*body))
+                format!(
+                    "(lambda (({} {})) {})",
+                    self.inline(*bound),
+                    self.sort_text(self.sort(*bound)),
+                    self.inline(*body)
+                )
             }
             _ => self.text(t),
         }
@@ -599,18 +677,37 @@ impl Terms {
             match node {
                 Node::App(op, args) if op == "get" => {
                     writeln!(out, "(declare-const t{t} {})", self.sort_text(*sort)).unwrap();
-                    for other in self.reads[&args[0]].iter().filter(|o| **o != t && declared.contains(o)) {
+                    for other in self.reads[&args[0]]
+                        .iter()
+                        .filter(|o| **o != t && declared.contains(o))
+                    {
                         self.congruent(t, *other, out);
                     }
                 }
-                Node::Var(name) => writeln!(out, "(declare-const {name} {})", self.sort_text(*sort)).unwrap(),
+                Node::Var(name) => {
+                    writeln!(out, "(declare-const {name} {})", self.sort_text(*sort)).unwrap()
+                }
                 Node::App(op, args) => {
                     let texts: Vec<String> = args.iter().map(|&a| self.text(a)).collect();
-                    let value = self.op_text(op, args, *sort).map_or_else(|| texts[0].clone(), |op| format!("({op} {})", texts.join(" ")));
-                    writeln!(out, "(define-fun t{t} () {} {value})", self.sort_text(*sort)).unwrap();
+                    let value = self.op_text(op, args, *sort).map_or_else(
+                        || texts[0].clone(),
+                        |op| format!("({op} {})", texts.join(" ")),
+                    );
+                    writeln!(
+                        out,
+                        "(define-fun t{t} () {} {value})",
+                        self.sort_text(*sort)
+                    )
+                    .unwrap();
                 }
                 Node::Constant(_) | Node::Lambda(..) => {
-                    writeln!(out, "(define-fun t{t} () {} {})", self.sort_text(*sort), self.inline(t)).unwrap();
+                    writeln!(
+                        out,
+                        "(define-fun t{t} () {} {})",
+                        self.sort_text(*sort),
+                        self.inline(t)
+                    )
+                    .unwrap();
                 }
                 Node::Bool(_) | Node::Bv(..) => {}
             }
@@ -619,15 +716,28 @@ impl Terms {
 
     /// Two reads of one map agree wherever their keys do.
     fn congruent(&self, a: T, b: T, out: &mut String) {
-        let (Node::App(_, x), Node::App(_, y)) = (&self.nodes[a as usize].0, &self.nodes[b as usize].0) else { return };
+        let (Node::App(_, x), Node::App(_, y)) =
+            (&self.nodes[a as usize].0, &self.nodes[b as usize].0)
+        else {
+            return;
+        };
         let mut apart = Vec::new();
         for (x, y) in x[1..].iter().zip(&y[1..]).filter(|(x, y)| x != y) {
-            if self.as_bv(*x).is_some() && self.as_bv(*y).is_some() || self.as_bool(*x).is_some() && self.as_bool(*y).is_some() {
+            if self.as_bv(*x).is_some() && self.as_bv(*y).is_some()
+                || self.as_bool(*x).is_some() && self.as_bool(*y).is_some()
+            {
                 return;
             }
             apart.push(format!("(not (= {} {}))", self.text(*x), self.text(*y)));
         }
-        writeln!(out, "(assert (or false {} (= {} {})))", apart.join(" "), self.text(a), self.text(b)).unwrap();
+        writeln!(
+            out,
+            "(assert (or false {} (= {} {})))",
+            apart.join(" "),
+            self.text(a),
+            self.text(b)
+        )
+        .unwrap();
     }
 
     fn variables(&self, t: T, out: &mut HashSet<T>) {
@@ -661,8 +771,20 @@ fn fold(op: &str, w: u32, x: u64, y: u64) -> Option<u64> {
         "bvurem" if y != 0 => x % y,
         "bvsdiv" if q != 0 => p.wrapping_div(q) as u64,
         "bvsrem" if q != 0 => p.wrapping_rem(q) as u64,
-        "bvshl" => if y >= u64::from(w) { 0 } else { x << y },
-        "bvlshr" => if y >= u64::from(w) { 0 } else { x >> y },
+        "bvshl" => {
+            if y >= u64::from(w) {
+                0
+            } else {
+                x << y
+            }
+        }
+        "bvlshr" => {
+            if y >= u64::from(w) {
+                0
+            } else {
+                x >> y
+            }
+        }
         "bvashr" => (p >> y.min(63)) as u64,
         _ => return None,
     })
@@ -710,7 +832,9 @@ impl std::hash::Hasher for ByNumber {
     }
 
     fn write_u32(&mut self, n: u32) {
-        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
+        self.0 = (self.0 ^ u64::from(n))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(23);
     }
 }
 
@@ -741,7 +865,11 @@ pub struct Memo {
 
 impl Memo {
     pub fn new(terms: usize) -> Self {
-        Memo { values: vec![None; terms], set: Vec::new(), done: 0 }
+        Memo {
+            values: vec![None; terms],
+            set: Vec::new(),
+            done: 0,
+        }
     }
 
     pub fn clear(&mut self) {
@@ -804,12 +932,19 @@ impl Terms {
         for (t, v) in leaves {
             if let Node::App(op, args) = &self.nodes[*t as usize].0 {
                 if op == "get" {
-                    let key = args[1..].iter().map(|a| self.value(*a, &mut scratch, &mut |_| Value::Word(0)).word()).collect();
+                    let key = args[1..]
+                        .iter()
+                        .map(|a| self.value(*a, &mut scratch, &mut |_| Value::Word(0)).word())
+                        .collect();
                     tables.entry(args[0]).or_default().insert(key, *v);
                 }
             }
         }
-        env.extend(tables.into_iter().map(|(map, rows)| (map, Value::Table(rows, 0))));
+        env.extend(
+            tables
+                .into_iter()
+                .map(|(map, rows)| (map, Value::Table(rows, 0))),
+        );
         env
     }
 
@@ -819,7 +954,12 @@ impl Terms {
     }
 
     /// The value of `t` where `known` gives each constant. `pick` chooses a constant it lacks.
-    pub fn value<K: Known>(&self, t: T, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> Value {
+    pub fn value<K: Known>(
+        &self,
+        t: T,
+        known: &mut K,
+        pick: &mut dyn FnMut(Sort) -> Value,
+    ) -> Value {
         if let Some(v) = known.get(t) {
             return v.clone();
         }
@@ -830,13 +970,19 @@ impl Terms {
             Node::Var(_) => pick(*sort),
             Node::Constant(v) => {
                 let v = self.value(*v, known, pick).word();
-                if matches!(sort, Sort::Map(_)) { Value::Table(BTreeMap::new(), v) } else { Value::Words(BTreeMap::new(), v) }
+                if matches!(sort, Sort::Map(_)) {
+                    Value::Table(BTreeMap::new(), v)
+                } else {
+                    Value::Words(BTreeMap::new(), v)
+                }
             }
             Node::Lambda(bound, body) => {
                 let mut free = HashSet::new();
                 self.variables(*body, &mut free);
-                let base: Env =
-                    free.iter().filter_map(|v| known.get(*v).map(|value| (*v, value.clone()))).collect();
+                let base: Env = free
+                    .iter()
+                    .filter_map(|v| known.get(*v).map(|value| (*v, value.clone())))
+                    .collect();
                 let words = (0..SAMPLED_INDEXES).map(|k| {
                     let mut here = base.clone();
                     here.insert(*bound, Value::Word(k));
@@ -861,11 +1007,17 @@ impl Terms {
         match op {
             "and" | "or" => {
                 let stop = u64::from(op == "or");
-                let hit = args.iter().any(|&a| self.value(a, known, pick).word() == stop);
+                let hit = args
+                    .iter()
+                    .any(|&a| self.value(a, known, pick).word() == stop);
                 return Value::Word(if hit { stop } else { 1 - stop });
             }
             "ite" => {
-                let taken = if self.value(args[0], known, pick).word() == 1 { args[1] } else { args[2] };
+                let taken = if self.value(args[0], known, pick).word() == 1 {
+                    args[1]
+                } else {
+                    args[2]
+                };
                 return self.value(taken, known, pick);
             }
             _ => {}

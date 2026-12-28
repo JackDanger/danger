@@ -82,7 +82,14 @@ pub enum Order {
     Gt,
 }
 
-pub const ORDERS: [Order; 6] = [Order::Eq, Order::Ne, Order::Le, Order::Ge, Order::Lt, Order::Gt];
+pub const ORDERS: [Order; 6] = [
+    Order::Eq,
+    Order::Ne,
+    Order::Le,
+    Order::Ge,
+    Order::Lt,
+    Order::Gt,
+];
 
 impl Order {
     pub fn negated(self) -> Self {
@@ -212,7 +219,12 @@ impl Fact {
         let who = order.into_iter().map(|k| who[k]).collect();
         any.sort();
         any.dedup();
-        Fact { said: None, who, cells, any }
+        Fact {
+            said: None,
+            who,
+            cells,
+            any,
+        }
     }
 }
 
@@ -257,8 +269,17 @@ pub struct View {
 impl View {
     /// The arrays that one term holds whole, by the name of the array itself.
     pub fn whole(&self) -> BTreeMap<&str, (T, Shape)> {
-        let words = |row: &Row| if let Cells::Words { words, .. } = row.cells { Some((words, row.shape)) } else { None };
-        self.arrays.iter().filter_map(|(path, row)| Some((path.strip_suffix("[]")?, words(row)?))).collect()
+        let words = |row: &Row| {
+            if let Cells::Words { words, .. } = row.cells {
+                Some((words, row.shape))
+            } else {
+                None
+            }
+        };
+        self.arrays
+            .iter()
+            .filter_map(|(path, row)| Some((path.strip_suffix("[]")?, words(row)?)))
+            .collect()
     }
 }
 
@@ -274,7 +295,10 @@ fn flatten(name: &str, v: &Val, (out, arrays): Found<'_>) {
         }
         Val::Enum { tag, cases, .. } => {
             out.insert(format!("{name} variant"), (*tag, Shape::Int(0, false)));
-            cases.iter().enumerate().for_each(|(k, v)| flatten(&format!("{name}.{k}"), v, (&mut *out, &mut *arrays)));
+            cases
+                .iter()
+                .enumerate()
+                .for_each(|(k, v)| flatten(&format!("{name}.{k}"), v, (&mut *out, &mut *arrays)));
         }
         Val::Pid { set, index } => {
             out.insert(format!("{name}.set"), (*set, Shape::Int(0, false)));
@@ -285,7 +309,16 @@ fn flatten(name: &str, v: &Val, (out, arrays): Found<'_>) {
                 Ty::Int(w, signed) => Shape::Int(*w, *signed),
                 _ => Shape::Bool,
             };
-            arrays.push((format!("{name}[]"), Row { cells: Cells::Words { words: *words, len: *len }, shape }));
+            arrays.push((
+                format!("{name}[]"),
+                Row {
+                    cells: Cells::Words {
+                        words: *words,
+                        len: *len,
+                    },
+                    shape,
+                },
+            ));
         }
         Val::Struct(_, fields) => {
             for (f, v) in fields {
@@ -318,8 +351,13 @@ fn flatten(name: &str, v: &Val, (out, arrays): Found<'_>) {
 fn maps(name: &str, v: &Val, out: &mut BTreeMap<String, T>) {
     match v {
         Val::Map(t) | Val::Set { map: t, .. } => drop(out.insert(name.to_owned(), *t)),
-        Val::Struct(_, fields) => fields.iter().for_each(|(f, v)| maps(&format!("{name}.{f}"), v, out)),
-        Val::Array(parts) | Val::Tuple(parts) => parts.iter().enumerate().for_each(|(k, v)| maps(&format!("{name}.{k}"), v, out)),
+        Val::Struct(_, fields) => fields
+            .iter()
+            .for_each(|(f, v)| maps(&format!("{name}.{f}"), v, out)),
+        Val::Array(parts) | Val::Tuple(parts) => parts
+            .iter()
+            .enumerate()
+            .for_each(|(k, v)| maps(&format!("{name}.{k}"), v, out)),
         Val::Option { inner, .. } => maps(name, inner, out),
         _ => {}
     }
@@ -330,7 +368,11 @@ pub fn watched(terms: &mut Terms, system: &System<'_>, state: &State) -> View {
     let mut out = view(terms, state);
     for (k, slot) in out.slots.iter_mut().enumerate() {
         for (name, t) in system.world.mail.about(&system.world, terms, state, k) {
-            let shape = if terms.sort(t) == super::term::BOOL { Shape::Bool } else { Shape::Int(64, false) };
+            let shape = if terms.sort(t) == super::term::BOOL {
+                Shape::Bool
+            } else {
+                Shape::Int(64, false)
+            };
             slot.locals.insert(name, (t, shape));
         }
     }
@@ -354,17 +396,33 @@ pub fn view(terms: &Terms, state: &State) -> View {
     let mut arrays: BTreeMap<String, Row> = found.into_iter().collect();
     let mut parts: BTreeMap<String, Vec<(usize, T, Shape)>> = BTreeMap::new();
     for (path, (t, shape)) in &globals {
-        let Some((base, rest)) = path.split_once('[') else { continue };
-        let Some((at, rest)) = rest.split_once(']') else { continue };
+        let Some((base, rest)) = path.split_once('[') else {
+            continue;
+        };
+        let Some((at, rest)) = rest.split_once(']') else {
+            continue;
+        };
         if let Ok(at) = at.parse() {
-            parts.entry(format!("{base}[]{rest}")).or_default().push((at, *t, *shape));
+            parts
+                .entry(format!("{base}[]{rest}"))
+                .or_default()
+                .push((at, *t, *shape));
         }
     }
     for (path, mut row) in parts {
         row.sort_by_key(|p| p.0);
-        let whole = row.iter().enumerate().all(|(k, p)| p.0 == k && p.2 == row[0].2);
+        let whole = row
+            .iter()
+            .enumerate()
+            .all(|(k, p)| p.0 == k && p.2 == row[0].2);
         if whole {
-            arrays.insert(path, Row { cells: Cells::Parts(row.iter().map(|p| p.1).collect()), shape: row[0].2 });
+            arrays.insert(
+                path,
+                Row {
+                    cells: Cells::Parts(row.iter().map(|p| p.1).collect()),
+                    shape: row[0].2,
+                },
+            );
         }
     }
     let slots = state
@@ -376,16 +434,37 @@ pub fn view(terms: &Terms, state: &State) -> View {
                 flatten(name, v, (&mut locals, &mut found));
             }
             sized(terms, &mut locals);
-            let whole = |(name, row): (String, Row)| if let Cells::Words { words, .. } = row.cells { Some((name, words)) } else { None };
-            SlotView { exists: s.exists, pc: s.pc, locals, arrays: found.into_iter().filter_map(whole).collect() }
+            let whole = |(name, row): (String, Row)| {
+                if let Cells::Words { words, .. } = row.cells {
+                    Some((name, words))
+                } else {
+                    None
+                }
+            };
+            SlotView {
+                exists: s.exists,
+                pc: s.pc,
+                locals,
+                arrays: found.into_iter().filter_map(whole).collect(),
+            }
         })
         .collect();
     let mut held = BTreeMap::new();
-    state.globals.iter().for_each(|(name, v)| maps(name, v, &mut held));
+    state
+        .globals
+        .iter()
+        .for_each(|(name, v)| maps(name, v, &mut held));
     for (k, slot) in state.slots.iter().enumerate() {
-        slot.locals.iter().for_each(|(name, v)| maps(&format!("{k}.{name}"), v, &mut held));
+        slot.locals
+            .iter()
+            .for_each(|(name, v)| maps(&format!("{k}.{name}"), v, &mut held));
     }
-    View { globals, arrays, slots, maps: held }
+    View {
+        globals,
+        arrays,
+        slots,
+        maps: held,
+    }
 }
 
 /// The message that a fact is read at, and the state whose network it is in.
@@ -409,18 +488,30 @@ pub fn unknown(terms: &Terms, state: &State, nexts: &[&State]) -> HashSet<T> {
             None if !name.contains(".unwrap") => drop(out.insert(var)),
             _ => {}
         };
-        now.globals.iter().for_each(|(k, l)| put(k, l.0, next.globals.get(k).map(|l| l.0)));
+        now.globals
+            .iter()
+            .for_each(|(k, l)| put(k, l.0, next.globals.get(k).map(|l| l.0)));
         let whole = next.whole();
-        now.whole().iter().for_each(|(k, l)| put(k, l.0, whole.get(k).map(|l| l.0)));
-        now.maps.iter().for_each(|(k, t)| put(k, *t, next.maps.get(k).copied()));
+        now.whole()
+            .iter()
+            .for_each(|(k, l)| put(k, l.0, whole.get(k).map(|l| l.0)));
+        now.maps
+            .iter()
+            .for_each(|(k, t)| put(k, *t, next.maps.get(k).copied()));
         for (a, b) in now.slots.iter().zip(&next.slots) {
-            a.locals.iter().for_each(|(k, l)| put(k, l.0, b.locals.get(k).map(|l| l.0)));
-            a.arrays.iter().for_each(|(k, t)| put(k, *t, b.arrays.get(k).copied()));
+            a.locals
+                .iter()
+                .for_each(|(k, l)| put(k, l.0, b.locals.get(k).map(|l| l.0)));
+            a.arrays
+                .iter()
+                .for_each(|(k, t)| put(k, *t, b.arrays.get(k).copied()));
         }
     }
     while !out.is_empty() {
         let before = out.len();
-        takes.retain(|(var, after)| !(out.contains(var) || reads(terms, *after, &out) && out.insert(*var)));
+        takes.retain(|(var, after)| {
+            !(out.contains(var) || reads(terms, *after, &out) && out.insert(*var))
+        });
         if out.len() == before {
             break;
         }
@@ -446,7 +537,9 @@ impl Reader<'_> {
     pub fn word(&self, terms: &mut Terms, w: &Word, wanted: Option<Shape>) -> Option<(T, Shape)> {
         Some(match w {
             Word::Global(name) => *self.view.globals.get(name)?,
-            Word::Local(role, name) => *self.view.slots[*self.picked.get(*role)?].locals.get(name)?,
+            Word::Local(role, name) => {
+                *self.view.slots[*self.picked.get(*role)?].locals.get(name)?
+            }
             Word::Cell(k) => (*self.cells.get(*k)?, Shape::Int(64, false)),
             Word::At(array, index) => {
                 let index = self.word(terms, index, Some(Shape::Int(64, false)))?.0;
@@ -466,7 +559,9 @@ impl Reader<'_> {
                 (t, row.shape)
             }
             Word::Number(n) => {
-                let Shape::Int(w, signed) = wanted? else { return None };
+                let Shape::Int(w, signed) = wanted? else {
+                    return None;
+                };
                 if w < 64 && *n >> w != 0 {
                     return None;
                 }
@@ -478,7 +573,14 @@ impl Reader<'_> {
             },
             Word::Part(k) => {
                 let t = *self.told?.key.get(*k)?;
-                (t, if terms.sort(t) == super::term::BOOL { Shape::Bool } else { Shape::Int(terms.width(t), self.signed(*k)?) })
+                (
+                    t,
+                    if terms.sort(t) == super::term::BOOL {
+                        Shape::Bool
+                    } else {
+                        Shape::Int(terms.width(t), self.signed(*k)?)
+                    },
+                )
             }
             Word::Copies => (self.held(terms, Seen::Waiting)?, Shape::Int(64, false)),
             Word::Taken => (self.held(terms, Seen::Received)?, Shape::Bool),
@@ -496,7 +598,11 @@ impl Reader<'_> {
             }
             Word::Sum(more, less) => {
                 let mut sum = None;
-                for (op, w) in more.iter().map(|w| ("bvadd", w)).chain(less.iter().map(|w| ("bvsub", w))) {
+                for (op, w) in more
+                    .iter()
+                    .map(|w| ("bvadd", w))
+                    .chain(less.iter().map(|w| ("bvsub", w)))
+                {
                     let t = self.word(terms, w, None)?.0;
                     let width = terms.width(t);
                     let before = sum.unwrap_or_else(|| terms.bv(width, 0));
@@ -518,12 +624,17 @@ impl Reader<'_> {
 
     fn held(&self, terms: &mut Terms, seen: Seen) -> Option<T> {
         let told = self.told?;
-        Some(terms.get(self.system.world.mail.map(told.state, seen, told.family), told.key))
+        Some(terms.get(
+            self.system.world.mail.map(told.state, seen, told.family),
+            told.key,
+        ))
     }
 
     fn signed(&self, part: usize) -> Option<bool> {
         let world = &self.system.world;
-        super::mail::words(world, &world.mail.families[self.told?.family]).get(part).map(|w| w.1)
+        super::mail::words(world, &world.mail.families[self.told?.family])
+            .get(part)
+            .map(|w| w.1)
     }
 
     /// What must be false of the message for the fact to say nothing about it.
@@ -537,7 +648,11 @@ impl Reader<'_> {
             terms.not(there)
         }];
         if let Some((part, wanted)) = said.flag {
-            out.push(if wanted { terms.not(key[part]) } else { key[part] });
+            out.push(if wanted {
+                terms.not(key[part])
+            } else {
+                key[part]
+            });
         }
         for slot in self.picked {
             let slot = &self.system.state.slots[*slot];
@@ -553,7 +668,13 @@ impl Reader<'_> {
         Some(out)
     }
 
-    fn pair(&self, terms: &mut Terms, a: &Word, b: &Word, wanted: Option<Shape>) -> Option<(T, T, Shape)> {
+    fn pair(
+        &self,
+        terms: &mut Terms,
+        a: &Word,
+        b: &Word,
+        wanted: Option<Shape>,
+    ) -> Option<(T, T, Shape)> {
         let first = self.word(terms, a, None);
         let second = self.word(terms, b, first.map(|f| f.1).or(wanted))?;
         let first = match first {
@@ -568,18 +689,30 @@ impl Reader<'_> {
             Atom::Here(role, at, here) => {
                 let at = terms.bv(16, *at);
                 let same = terms.eq(self.view.slots[*self.picked.get(*role)?].pc, at);
-                if *here { same } else { terms.not(same) }
+                if *here {
+                    same
+                } else {
+                    terms.not(same)
+                }
             }
             Atom::Is(w, wanted) => {
                 let (t, shape) = self.word(terms, w, None)?;
                 if shape != Shape::Bool {
                     return None;
                 }
-                if *wanted { t } else { terms.not(t) }
+                if *wanted {
+                    t
+                } else {
+                    terms.not(t)
+                }
             }
             Atom::Compare(op, a, b) => {
                 let (a, b, shape) = self.pair(terms, a, b, None)?;
-                let (lt, le) = if matches!(shape, Shape::Int(_, true)) { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
+                let (lt, le) = if matches!(shape, Shape::Int(_, true)) {
+                    ("bvslt", "bvsle")
+                } else {
+                    ("bvult", "bvule")
+                };
                 match op {
                     Order::Eq => terms.eq(a, b),
                     Order::Ne => {
@@ -594,7 +727,10 @@ impl Reader<'_> {
             }
             Atom::Total(name) => {
                 let now = self.view.globals.get(name)?.0;
-                let Val::Int { t: mut sum, .. } = self.system.init.globals.get(name)?.clone() else { return None };
+                let Val::Int { t: mut sum, .. } = self.system.init.globals.get(name)?.clone()
+                else {
+                    return None;
+                };
                 for slot in &self.view.slots {
                     if let Some((added, _)) = slot.locals.get(&tally(name)) {
                         sum = terms.bin("bvadd", sum, *added);
@@ -643,7 +779,9 @@ pub fn choices(system: &System<'_>, who: &[Who]) -> Vec<Vec<usize>> {
     for w in who {
         let options: Vec<usize> = match w {
             Who::Slot(k) => vec![*k],
-            Who::Any(set) => (0..system.state.slots.len()).filter(|k| system.state.slots[*k].set == *set).collect(),
+            Who::Any(set) => (0..system.state.slots.len())
+                .filter(|k| system.state.slots[*k].set == *set)
+                .collect(),
         };
         out = out
             .into_iter()
@@ -663,7 +801,13 @@ pub fn choices(system: &System<'_>, who: &[Who]) -> Vec<Vec<usize>> {
 pub fn cell_choices(count: usize, at: &[T]) -> Vec<Vec<T>> {
     let mut out = vec![Vec::new()];
     for _ in 0..count {
-        out = out.iter().flat_map(|c: &Vec<T>| at.iter().map(|t| c.iter().copied().chain([*t]).collect::<Vec<T>>())).collect();
+        out = out
+            .iter()
+            .flat_map(|c: &Vec<T>| {
+                at.iter()
+                    .map(|t| c.iter().copied().chain([*t]).collect::<Vec<T>>())
+            })
+            .collect();
     }
     out
 }
