@@ -450,6 +450,13 @@ impl Checker<'_> {
         ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
     {
         let from = self.cx.ty(value);
+        if let Some(from_fn) = self.cx.only_argument(LangItem::ExternFn, from)
+            && let Some(to_fn) = self.cx.only_argument(LangItem::ExternFn, to)
+            && !is_unsafe(self.cx.head(from_fn))
+            && is_unsafe(self.cx.head(to_fn))
+        {
+            return Some(self.cast_extern_fn(value, from_fn, to_fn, to));
+        }
         if !matches!(self.cx.head(from), Head::Function { .. } | Head::Closure(_)) {
             return None;
         }
@@ -458,6 +465,38 @@ impl Checker<'_> {
             Some(name) => Some(self.name_to_pointer(value, name, to, plain)),
             None => Some(self.to_pointer(value, to, plain)),
         }
+    }
+
+    fn cast_extern_fn(&mut self, value: Expr, from_fn: Ty, to_fn: Ty, to: Ty) -> Expr
+        requires { HasExpr self.old.cx value × HasTy self.old.cx from_fn × HasTy self.old.cx to_fn × HasTy self.old.cx to }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let span = self.cx.span(value);
+        let (head, parts) = self.cx.node(to_fn);
+        let Head::Function { binds, .. } = head else {
+            return value;
+        };
+        let (output, parameters) = (parts[0], self.parameters_in(parts));
+        let safe_to = self.function_of(binds, parameters.as_slice(), output);
+        if !self.cx.unify(from_fn, safe_to) {
+            return self.reject(
+                span,
+                Error::MismatchedTypes {
+                    expected: to,
+                    found: self.cx.ty(value),
+                },
+            );
+        }
+        let helper = base::ItemId::root("core")
+            .child("ffi")
+            .child("function")
+            .child("__extern_fn_cast");
+        if self.cx.items().find_known(helper).is_none() {
+            return self.reject(span, Error::MissingLangItem);
+        }
+        let callee = Callee::Item(helper, self.cx.add_types(&[from_fn, to_fn]));
+        let operands = self.cx.add_exprs(&[value]);
+        self.cx.add(ExprKind::Call(callee, operands), to, span)
     }
 
     /// A function's name or a closure is made into a pointer of the very type that is wanted. That may
@@ -580,6 +619,28 @@ impl Checker<'_> {
         let ty = self.cx.make(Head::Named(pointer), &[], &[signature]);
         let callee = Callee::Item(new, self.cx.add_types(&[signature]));
         let operands = self.cx.add_exprs(&[constant, marker]);
+        self.cx.add(ExprKind::Call(callee, operands), ty, span)
+    }
+
+    pub(crate) fn generic_extern_pointer(&mut self, span: Span, function: Expr) -> Expr
+        requires { HasExpr self.old.cx function }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let Some(pointer) = self.cx.lang(LangItem::ExternFn) else {
+            return self.reject(span, Error::MissingLangItem);
+        };
+        let helper = base::ItemId::root("core")
+            .child("ffi")
+            .child("function")
+            .child("__extern_fn_from_fn");
+        if self.cx.items().find_known(helper).is_none() {
+            return self.reject(span, Error::MissingLangItem);
+        }
+        let signature = self.cx.ty(function);
+        let borrowed = self.borrow(Access::Shared, function);
+        let ty = self.cx.make(Head::Named(pointer), &[], &[signature]);
+        let callee = Callee::Item(helper, self.cx.add_types(&[signature]));
+        let operands = self.cx.add_exprs(&[borrowed]);
         self.cx.add(ExprKind::Call(callee, operands), ty, span)
     }
 

@@ -27,27 +27,65 @@ pub struct ForeignCall {
     pub symbol: String,
 }
 
+#[derive(Clone, Debug)]
+pub enum ExternTarget {
+    Entry(ItemId),
+    Import(String),
+}
+
 pub struct Foreign {
     calls: HashMap<ItemId, ForeignCall>,
+    extern_statics: HashMap<ItemId, ExternTarget>,
 }
 
 impl Foreign {
     pub fn new(program: &Program, shims: Option<&Shims>) -> Result<Foreign, String> {
         let mut calls = HashMap::new();
+        let mut targets = HashMap::new();
         for crossing in crossings(program) {
+            if crossing.role == Role::Entry {
+                if program
+                    .functions
+                    .get(&crossing.function)
+                    .is_some_and(|(_, f)| f.generics.parameter_count == 0)
+                {
+                    targets.insert(crossing.function, ExternTarget::Entry(crossing.function));
+                }
+                continue;
+            }
             let symbol = match crossing.role {
                 Role::ShimImport => shim_symbol(&crossing, shims)?,
-                Role::Import => crossing.symbol.clone().ok_or_else(|| format!("{}: an import with no symbol", crossing.path))?,
+                Role::Import => {
+                    let sym = crossing.symbol.clone().ok_or_else(|| format!("{}: an import with no symbol", crossing.path))?;
+                    targets.insert(crossing.function, ExternTarget::Import(sym.clone()));
+                    sym
+                }
                 Role::CallOfPointer => String::new(),
                 _ => continue,
             };
             calls.insert(adapter_id(&crossing.path), ForeignCall { crossing, symbol });
         }
-        Ok(Foreign { calls })
+        let mut extern_statics = HashMap::new();
+        for (&static_id, (_, item)) in &program.statics {
+            if let Constant::Aggregate(_, 0, fields) = &item.initial
+                && fields.len() == 2
+                && matches!(fields[0], Constant::Scalar(crate::mir::Ty::Unit, 0))
+                && let Constant::Function(func_id, args) = &fields[1]
+                && args.is_empty()
+                && let Some(target) = targets.get(func_id)
+            {
+                extern_statics.insert(static_id, target.clone());
+            }
+        }
+        Ok(Foreign { calls, extern_statics })
     }
 
     pub fn call(&self, callee: ItemId) -> Option<&ForeignCall> {
         self.calls.get(&callee)
+    }
+
+    pub fn extern_static(&self, id: ItemId) -> Option<&ExternTarget> {
+        self.extern_statics.get(&id)
     }
 }
 

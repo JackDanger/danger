@@ -239,6 +239,7 @@ pub struct Module<'p> {
     pub features: Features,
     placement: placement::Placement,
     pub foreign: Option<Foreign>,
+    extern_symbols: BTreeSet<String>,
     frozen: HashMap<Concrete, bool>,
     pub layouts: Layouts,
     program: &'p Program,
@@ -274,6 +275,7 @@ impl<'p> Module<'p> {
             features: Features::plain(target),
             placement: placement::Placement::default(),
             foreign: None,
+            extern_symbols: BTreeSet::new(),
             frozen: HashMap::new(),
             layouts: Layouts::new(),
             program,
@@ -727,6 +729,13 @@ impl<'p> Module<'p> {
             sink(ModuleChunk::Text(line));
             sink(ModuleChunk::Text("\n"));
         }
+        for symbol in &self.extern_symbols {
+            let quoted = format!("@\"{symbol}\"");
+            if !self.declarations.iter().any(|d| d.contains(&quoted)) {
+                let line = format!("declare void {quoted}(...)\n");
+                sink(ModuleChunk::Text(&line));
+            }
+        }
         Ok(())
     }
 
@@ -1003,6 +1012,18 @@ impl<'p> Module<'p> {
     }
 
     fn static_for(&mut self, id: ItemId) -> String {
+        if let Some(target) = self.foreign.as_ref().and_then(|f| f.extern_static(id)).cloned() {
+            return match target {
+                crate::foreign::ExternTarget::Entry(func_id) => {
+                    let inst = self.instance(func_id, Vec::new());
+                    self.instance_name(inst)
+                }
+                crate::foreign::ExternTarget::Import(symbol) => {
+                    self.extern_symbols.insert(symbol.clone());
+                    format!("@\"{symbol}\"")
+                }
+            };
+        }
         let input = match id {
             INPUT_BYTES => Some(("@rattle_input_bytes", 1)),
             INPUT_BOUNDS => Some(("@rattle_input_bounds", 6)),
