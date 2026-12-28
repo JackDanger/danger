@@ -1709,6 +1709,7 @@ fn make_model_invocation(
         optimize: false,
         prove: false,
         strict: false,
+        functions: false,
     }
 }
 

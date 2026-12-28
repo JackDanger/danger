@@ -79,8 +79,8 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
             "--edition is for standalone .rs files. Cargo uses the edition in Cargo.toml.".into(),
         );
     }
-    if inv.output.is_some() && !compile {
-        return Err("--output applies only to build and run".into());
+    if inv.output.is_some() && !compile && !inv.functions {
+        return Err("--output applies only to build and run, and to `emit --functions`".into());
     }
     if (inv.target.is_some() || inv.verdict.is_some() || inv.trust_deps || inv.target_cpu.is_some())
         && !compile

@@ -223,6 +223,7 @@ fn danger_options(
             | "--synthesize-orderings"
             | "--prove"
             | "--strict"
+            | "--functions"
                 if inline.is_none() =>
             {
                 options.push(flag.into())

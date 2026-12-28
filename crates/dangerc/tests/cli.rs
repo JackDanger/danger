@@ -2942,3 +2942,20 @@ fn a_check_of_one_claim_judges_only_that_claim() {
     assert!(!ok && text.contains("danger prove FILE.dg --only CLAIM"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn emit_functions_writes_the_functions_alone() {
+    let dir = std::env::temp_dir().join(format!("danger-cli-emit-functions-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("m.dg"), "param N: u64 = 3;\nvariant fast;\nconst W: usize = 4;\nfn step(st: [u64; W]) -> [u64; W] { let mut o: [u64; W] = st; o[0] = st[1].saturating_add(N); o }\nshared x: u64 = 0;\nproc p { let a: [u64; W] = step([0; W]); store x = a[0]; }\ninvariant small: x <= N;\n").unwrap();
+    let out = start::danger().current_dir(&dir).args(["emit", "m.dg", "--functions", "-o", "f.rs"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = fs::read_to_string(dir.join("f.rs")).unwrap();
+    assert!(text.contains("pub const N: u64 = 3;") && text.contains("fn step") && text.contains("cfg!(feature = \"fast\")"), "{text}");
+    assert!(!text.contains("danger_rt") && !text.contains("proc ") && !text.contains("derive"), "{text}");
+    fs::write(dir.join("c.dg"), "fn pick() -> u64 { choose(0..3) }\nshared x: u64 = 0;\nproc p { store x = pick(); }\n").unwrap();
+    let out = start::danger().current_dir(&dir).args(["emit", "c.dg", "--functions"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success() && !text.contains("fn pick"), "a function that only a model can run is left out: {text}");
+    let _ = fs::remove_dir_all(&dir);
+}

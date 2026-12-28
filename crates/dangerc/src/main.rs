@@ -99,6 +99,8 @@ struct Invocation {
     optimize: bool,
     prove: bool,
     strict: bool,
+    /// `danger emit --functions`: the program's own Rust items alone.
+    functions: bool,
 }
 
 impl Invocation {
@@ -198,8 +200,10 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         optimize: false,
         prove: false,
         strict: false,
+        functions: false,
     };
     let mut only: Vec<String> = Vec::new();
+    let mut functions = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--explorer" => invocation.explorer = Some(Explorer::parse(&args.next().ok_or("--explorer takes prototype or mir")?)?),
@@ -207,6 +211,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--model" => invocation.model = Some(args.next().ok_or("--model takes a name")?),
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
             "--only" => only.push(args.next().ok_or("--only takes the name of a claim")?),
+            "--functions" => functions = true,
             "--trace" => {
                 invocation.trace = Some(PathBuf::from(args.next().ok_or("--trace takes the path of an observed trace file")?))
             }
@@ -275,6 +280,12 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         && (invocation.command != "check" || !(is_dg || is_cargo))
     {
         return Err("formal analysis options require `danger check` on a .dg model".into());
+    }
+    if functions {
+        if invocation.command != "emit" {
+            return Err("--functions goes with `danger emit FILE.dg`".into());
+        }
+        invocation.functions = true;
     }
     if !only.is_empty() {
         if invocation.command != "check" || !is_dg {
@@ -1190,6 +1201,17 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
             format!("experimental unwind program. The local frontend cannot lower this source.\n{message}")
         } else { message }
     };
+    if invocation.functions {
+        let text = gen::functions(&source.program).map_err(|why| format!("{}: {why}", source.display))?;
+        match &invocation.output {
+            Some(path) => {
+                std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                println!("{}", path.display());
+            }
+            None => print!("{text}"),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if invocation.command != "check" {
         let lock = home::lock(&source.crate_dir)?;
         source.generate(invocation.model.as_deref(), invocation.backend.unwrap_or(Backend::Rustc)).map_err(explained)?;
