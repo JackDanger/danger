@@ -73,7 +73,7 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     for proc in &program.procs {
         walk(&proc.body, &mut |s| {
             if let Some(op) = s.op() {
-                if let (Some(place), true) = (op.place(), op.is_weak()) {
+                if let (Some(place), true) = (op.place(), op.is_weak() && !program.in_order) {
                     symbols.weak.insert(place.name.clone());
                 }
             }

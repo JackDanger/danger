@@ -84,6 +84,11 @@ impl Location<'_> {
         if let Head::Receive { defers, timeout } = &self.head { Some((defers, *timeout)) } else { None }
     }
 
+    /// The shared operation that a process makes by stepping from here.
+    pub fn accesses(&self) -> Option<&Op> {
+        if let Head::Op(op, _) = &self.head { Some(op) } else { None }
+    }
+
     /// The lock that a process takes by stepping from here.
     pub fn awaits(&self) -> Option<&Guard> {
         self.guards.last().filter(|_| matches!(self.head, Head::Lock { .. }))

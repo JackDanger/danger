@@ -245,6 +245,12 @@ fn without_defer_take_the_head_before_testing_guards() {
 }
 
 #[test]
+fn an_aux_array_starts_from_a_function_of_the_index_like_a_shared_one() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\naux home: [u64; 3] = |k| k as u64;\nproc p { store x = 1; aux { home[0] = 7; } }");
+    assert!(model_rs.contains("home: std::array::from_fn(|__k| (| k | k as u64)(__k))"), "{model_rs}");
+}
+
+#[test]
 fn aux_code_is_erased_from_the_native_build_and_kept_in_the_model() {
     let (native_rs, model_rs) =
         compiles("shared x: u64 = 0;\naux seen: u64 = 0;\nproc p { store x = 1; aux { seen += 1; } aux let before = seen; }");

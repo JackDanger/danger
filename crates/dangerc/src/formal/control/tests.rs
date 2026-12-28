@@ -162,7 +162,14 @@ fn a_queue_with_a_free_number_of_producers_is_proved() {
     if !live_z3() {
         return;
     }
-    let queue = include_str!("../../../../../examples/mpmc_queue.dg");
+    // The search alone finds what the order of the positions needs. The rest has a saved proof.
+    let shipped = include_str!("../../../../../examples/mpmc_queue.dg");
+    let (before, rest) = shipped.split_once("lemma at_home").unwrap();
+    let (_, after) = rest.split_once("invariant positions_ordered").unwrap();
+    let queue = &format!("{before}invariant positions_ordered{}", after.replace("invariant [!publish_first] each_value_arrives: arrived;", ""));
+    let ghosts = ["arrived", "promised", "filled", "turn"];
+    let queue: &str = &queue.lines().filter(|l| !(l.contains("aux ") && ghosts.iter().any(|g| l.contains(g)))).collect::<Vec<_>>().join("\n");
+    assert!(!queue.contains("each_value_arrives:") && !queue.contains("[slot_of(pos)] = value; }") && !queue.contains("filled["), "{queue}");
     let kept = proof(queue);
     let scope = |name: &str| kept.params.iter().find(|p| p.0 == name).map(|p| p.1.clone());
     assert_eq!(scope("PRODUCERS"), Some(ParamScope::Every));
@@ -1605,8 +1612,8 @@ fn an_overflow_that_takes_turns_or_an_array_is_found_without_running_there() {
     let two = "shared turn: usize = 0;\nshared n: u32 = 0;\nproc p[i in 0..2] { loop {\nload turn until |t| t == i;\nfetch n += 3;\nstore turn = 1 - i; } }";
     assert!(settled(two, "overflow").contains("2 of `p` taking turns at"), "{}", settled(two, "overflow"));
     // The other one takes away what the first adds, or ends.
-    assert_eq!(settled(&turns.replace("store turn = 0;", "fetch n -= 1; store turn = 0;"), "overflow").contains("taking turns"), false);
-    assert_eq!(settled(&turns.replace("store turn = 0; }", "store turn = 0; break; }"), "overflow").contains("taking turns"), false);
+    assert!(!settled(&turns.replace("store turn = 0;", "fetch n -= 1; store turn = 0;"), "overflow").contains("taking turns"));
+    assert!(!settled(&turns.replace("store turn = 0; }", "store turn = 0; break; }"), "overflow").contains("taking turns"));
     let array = |at: &str, len: &str| format!("shared a: [u32; {len}] = [7; {len}];\nproc p {{ let mut k: usize = 0; loop {{\nfetch a[{at}] += 1;\nif k < 3 {{ k += 1; }} else {{ k = 0; }} }} }}");
     for (at, len) in [("4", "20"), ("k", "20"), ("k + 2", "6")] {
         let found = settled(&array(at, len), "overflow");
@@ -2286,3 +2293,79 @@ const CALLS: [(&str, &str, u64); 24] = [
     ("fn f(a: u8, b: u8) -> u64 { a.wrapping_sub(b) as u64 + a.wrapping_mul(b) as u64 }", "f(3, 5)", 269),
     ("fn f(a: [bool; 20]) -> u64 { let mut n = 0u64; for i in 0..20usize { if a[i] { n += 1; } } n }", "f([true; 20])", 20),
 ];
+
+/// Each proof of `claim` in `source`, and whether a race was ruled out for it.
+fn beyond_races(source: &str, claim: &str) -> (Vec<crate::formal::Certificate>, bool) {
+    let found = crate::formal::inductive("test", &model(source), &[]);
+    let calm = found.iter().any(|f| f.message.starts_with("no two processes make accesses weaker than `seqcst` that race"));
+    (found.into_iter().filter_map(|f| f.certificate).filter(|c| c.invariant == claim).collect(), calm)
+}
+
+const HANDED: &str = "param N: usize = 8; model { N = 2; }
+shared turn: usize = 0;
+shared data: u64 = 0;
+aux last: u64 = 0;
+proc p[i in 0..N] { loop {
+    load turn until |t| t == i;
+    let seen = load@relaxed data;
+    label held;
+    store@relaxed data = seen ^ 1;
+    aux { last = seen ^ 1; }
+    store turn = (i + 1) % N;
+} }
+invariant handed: forall a in 0..N { !p[a].at(held) || p[a].seen == last };";
+
+/// The payload is written with `relaxed`, and whose turn it is orders the writes.
+#[test]
+fn a_relaxed_word_that_no_two_processes_reach_at_once_keeps_its_value() {
+    if !live_z3() {
+        return;
+    }
+    let (proofs, calm) = beyond_races(HANDED, "handed");
+    assert!(calm && proofs.iter().any(|c| c.order == MemoryOrder::Weaker && c.params.iter().all(|p| p.1 == ParamScope::Every)), "{proofs:?}");
+}
+
+/// In each of these two accesses race, and in all but the last a machine breaks the claim.
+#[test]
+fn a_race_leaves_a_relaxed_word_without_a_value() {
+    if !live_z3() {
+        return;
+    }
+    let crossed = |weak: &str| format!("shared x: u8 = 0; shared y: u8 = 0; aux inside: u8 = 0;
+        proc p {{ store@{weak} x = 1; if load@{weak} y == 0 {{ aux {{ inside += 1; }} }} }}
+        proc q {{ store@{weak} y = 1; if load@{weak} x == 0 {{ aux {{ inside += 1; }} }} }}
+        invariant alone: inside <= 1;");
+    let passed = |weak: &str| format!("shared x: u8 = 0; shared y: u8 = 0; aux late: bool = false;
+        proc p {{ store@relaxed x = 1; store@{weak} y = 1; }}
+        proc q {{ if load@{weak} y == 1 {{ let v = load@relaxed x; aux {{ late = v == 0; }} }} }}
+        invariant alone: !late;");
+    let ordered = beyond_races(&passed("seqcst"), "alone");
+    assert!(ordered.1 && !ordered.0.is_empty(), "{ordered:?}");
+    for source in [crossed("relaxed"), crossed("release").replace("load@release", "load@acquire"), passed("relaxed"), passed("release").replace("load@release", "load@acquire")] {
+        let found = beyond_races(&source, "alone");
+        assert!(!found.1 && found.0.is_empty(), "{source}: {found:?}");
+    }
+    let other = HANDED.replace("until |t| t == i", "until |t| t == i || t == 1");
+    assert!(!beyond_races(&other, "handed").1);
+    // No two of `p` race, and `p` and `q` do.
+    let beside = "param N: usize = 2; shared x: u8 = 0; shared d: u8 = 0;
+        proc p[i in 0..N] { loop { if (cas x: 0 => 1).is_ok() { break; } } store@relaxed d = 1; store x = 0; }
+        proc q { loop { let v = load d; store@relaxed d = v ^ 1; } }
+        invariant low: d <= 1;";
+    let found = beyond_races(beside, "low");
+    assert!(!found.1 && found.0.is_empty(), "{found:?}");
+}
+
+/// Two elements of one array are two words.
+#[test]
+fn accesses_to_different_elements_do_not_race() {
+    if !live_z3() {
+        return;
+    }
+    let of = |index: &str| format!("param N: usize = 8; model {{ N = 2; }} shared mine: [u8; N] = [0; N];
+        proc p[i in 0..N] {{ store@relaxed mine[{index}] = 7; let v = load@relaxed mine[{index}]; label past; store@relaxed mine[{index}] = v; }}
+        invariant kept: forall a in 0..N {{ !p[a].at(past) || p[a].v == 7 }};");
+    let own = beyond_races(&of("i"), "kept");
+    assert!(own.1 && !own.0.is_empty(), "{own:?}");
+    assert!(!beyond_races(&of("i / 2"), "kept").1);
+}

@@ -6,6 +6,7 @@ mod counting;
 mod locking;
 mod naming;
 mod placing;
+mod racing;
 mod refining;
 mod searches;
 mod waiting;
@@ -914,4 +915,47 @@ fn locks_that_are_proved_free_of_deadlock_are_so_in_every_run() {
     let [proved, long, stuck] = tally.map(AtomicU64::into_inner);
     println!("locks: {count} programs, {proved} proved, {long} for every length of the array, {stuck} can deadlock");
     assert!(proved * 10 > count && long * 20 > count && stuck * 10 > count, "too few to mean anything: {proved}, {long}, {stuck} of {count}");
+}
+
+/// A program whose weak accesses are said not to race has no race in any interleaving, at 1, 2 and 3
+/// processes. `DANGER_SOUNDNESS_RACES` widens the search.
+#[test]
+fn accesses_that_are_proved_not_to_race_never_do() {
+    if !crate::formal::live_z3() {
+        return;
+    }
+    let count = setting("DANGER_SOUNDNESS_RACES", 24);
+    let first = setting("DANGER_SOUNDNESS_SEED", 9000);
+    let next = AtomicU64::new(first);
+    let found = [const { AtomicU64::new(0) }; 3];
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed >= first + count {
+                        return;
+                    }
+                    let program = racing::Racing::random(&mut Rng::new(seed));
+                    let source = program.source();
+                    let races: Vec<Option<bool>> = (1..=3).map(|n| program.races(n, 60_000)).collect();
+                    let Some(proofs) = control::calm(&parse(&source)) else { continue };
+                    let every = |c: &Certificate| c.params.iter().all(|(_, s)| *s == ParamScope::Every);
+                    let covered = |n: usize| !proofs.is_empty() && proofs.iter().all(|c| every(c) || n == 2);
+                    for (n, raced) in races.iter().enumerate() {
+                        assert!(!covered(n + 1) || *raced != Some(true), "seed {seed}: no race of {} processes is claimed, and an interleaving has one\n{source}\n{proofs:?}", n + 1);
+                    }
+                    let calm = !proofs.is_empty();
+                    let kind = if calm { 0 } else { usize::from(races.contains(&Some(true))) + 1 };
+                    if kind == 1 {
+                        println!("seed {seed}: not proved, and no run of up to 3 processes races: {races:?}\n{source}");
+                    }
+                    found[kind].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let [calm, open, racy] = found.map(AtomicU64::into_inner);
+    println!("{count} programs: {calm} proved free of races, {open} open, {racy} with a race");
+    assert!(calm > 0 && racy > 0, "the programs tell nothing apart");
 }

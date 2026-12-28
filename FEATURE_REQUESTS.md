@@ -206,8 +206,6 @@ Where one does not hold yet, the gap is a request below.
   `owe == 9 * (pend + pin) + intents` is a lemma made z3 give up; with increment-only ghosts
   (`owed += 19`, `repaid += 9`) `mops + owed <= credit + repaid` proves alone. Done when an
   unsigned subtraction guarded by a lemma's lower bound proves like the addition it replaces.
-- **Prove that `mpmc_queue` delivers.** Its saved proof covers the order of its positions for every
-  size, up to the first integer overflow. It says nothing yet about each value arriving once.
 - **Prove the other five claims of `postgres_fastpath`.** `check --prove` proves `slot_counts` and
   `strong_counts_calm`, and the rest spend their work. `strong_count_justified` indexes the two
   cells of `strong_held` with `p < BACKENDS`, so it needs `constraint BACKENDS <= 2`. With that

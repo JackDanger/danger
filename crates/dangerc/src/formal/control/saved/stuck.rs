@@ -407,6 +407,8 @@ pub fn explain(
         terms.declare(*t, &mut declared, &mut text);
         text.push_str(&format!("(assert {})\n", terms.text(*t)));
     }
+    // The step may leave out an array altogether, and its elements are asked for all the same.
+    arrays.values().for_each(|a| terms.declare(a.0, &mut declared, &mut text));
     z3.send(&text)?;
     let after: Vec<(Leaf, T)> = next.as_ref().map_or_else(Vec::new, |next| changed(system, &now, next));
     let mut asked: Vec<T> = leaves.iter().map(|l| l.t).collect();

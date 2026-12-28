@@ -224,8 +224,14 @@ Read the scope in the message before relying on a proof.
   A step that writes and then panics leaves its write for others to see. A claim
   that is false just then is proved only up to that panic.
 - An access weaker than `seqcst` outside a mutex returns an arbitrary value.
-  A proof that survives this holds under the weaker orderings. A claim that
-  reads such a word directly is refused.
+  A proof that survives this holds under the weaker orderings.
+- If a claim needs those values, the prover adds one of its own, `no_race`: no two processes
+  are ever about to access one such word, or one element of such an array, unless both read it. Then every
+  run is an interleaving, and each read returns the last write. That step is the DRF-SC theorem of RC11,
+  which is cited and not proved here. A second pair of `proc`s that shares such words gets `no_race_2`, and so on. Each claim then holds in the runs that the proof of
+  `no_race` covers too, and a saved proof lists `no_race` like the others. A program with a real race keeps
+  the first reading, and there a claim that reads such a word directly is refused. An index that
+  binds names of its own, a `recovery` and `#[model(havoc)]` also keep it.
 
 A run that breaks a claim at other values of the params than the model's
 breaks the claim, and the other claims are still tried. If the program is not
@@ -321,7 +327,7 @@ stay open beside a set that a claim or a step computes from the rest of the stat
 
 An array of locks has one claim to hold per lock. `lock g = bank[i]` reads `i` once, when it takes the
 lock. The engine names the holder of each lock in an array of up to 8 locks whose length is a literal.
-In a longer one `deadlock` may stay open. A claim reads the data as `bank[0]`, and a lemma asks
+In a longer one it follows one lock, which stands for any of them. A claim reads the data as `bank[0]`, and a lemma asks
 `locked(bank[0])`. `examples/bank.dg` proves transfers between any two accounts.
 In a saved fact, `transfer[a].__at_source` is the index that `lock source = bank[..]` read in process
 `a`. If the process has several locks named `source`, the second is `__at_source_2`.
@@ -368,7 +374,7 @@ and makes it smaller. So a claim that rests on two processes in turn needs no hi
 The proof may rest on the declared `invariant`s and `lemma`s. If a promise is left open, state what is true
 while the answer is due, such as who holds the ticket that is served. For `for i in RANGE` with a param, write
 the same range as the `proc` that the claim names. The prover declines `eventually always`, mailboxes, reads
-weaker than `seqcst`, a `recovery` and `#[may_panic]`. `danger check` still answers for the model's values.
+weaker than `seqcst` that may race, a `recovery` and `#[may_panic]`. `danger check` still answers for the model's values.
 
 ### Bounds on steps
 
@@ -380,7 +386,7 @@ proof adds a word that counts the steps since the oldest request without an answ
 The bound needs facts about where all processes are together. The prover reads them off small runs: the
 combinations of places that none reaches, and at each other one the most steps that any took to come there, also by
 the value of a word that takes few. It declines a set of more than a few processes or of any size, a mailbox, a
-read weaker than `seqcst`, a `recovery`, and predicates that can panic. `danger prove` then lists the
+read weaker than `seqcst` that may race, a `recovery`, and predicates that can panic. `danger prove` then lists the
 property as open.
 
 ### Messages

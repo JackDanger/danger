@@ -12,6 +12,7 @@ mod facts;
 mod infer;
 mod mail;
 mod pure;
+mod races;
 mod response;
 mod saved;
 mod sets;
@@ -77,7 +78,31 @@ pub(crate) fn proves_spec(name: String) {
 }
 
 /// The findings of `--prove`, given what the scalar engine found, and whether they come from here.
-pub(super) fn settle(
+///
+/// A program with accesses weaker than `seqcst` is read as it stands first. What that leaves open is
+/// tried with its words in one order, if no two such accesses race.
+pub(super) fn settle(module: &str, path: &Path, program: &Program, selected: &[String], scalar: Vec<Finding>, lowered: bool) -> (Vec<Finding>, bool) {
+    let saved = races::saved(Book::load(path).and_then(|b| b.select(selected)).as_ref());
+    let copied = |copy: Program| {
+        let (mut findings, by_control) = settle_as(module, path, &copy, selected, Vec::new(), true);
+        races::within(&copy, &mut findings);
+        races::explained(&mut findings);
+        (findings, by_control)
+    };
+    if let Some(copy) = saved.then(|| races::in_order(program, selected)).flatten() {
+        return copied(copy);
+    }
+    let found = settle_as(module, path, program, selected, scalar, lowered);
+    if found.0.iter().all(|f| f.subject.is_none() && f.severity != super::Severity::Error) {
+        return found;
+    }
+    match races::calm(program, selected).ok().map(copied) {
+        Some(better) if races::proved(&better.0).len() > races::proved(&found.0).len() => better,
+        _ => found,
+    }
+}
+
+fn settle_as(
     module: &str,
     path: &Path,
     program: &Program,
@@ -92,7 +117,7 @@ pub(super) fn settle(
     let book = Book::load(path);
     let seeds = book.as_ref().and_then(|b| b.select(selected));
     let job = Job { path, seeds: seeds.as_ref(), ..Job::new(module, program, selected, solver::scale(BUDGET)) };
-    let declared = !program.transitions.is_empty() || (!program.invariants.is_empty() && (failed || !ordered));
+    let declared = program.in_order || !program.transitions.is_empty() || (!program.invariants.is_empty() && (failed || !ordered));
     let mut all = match Attempts::new(&job) {
         Ok(all) => all,
         Err(halt) => {
@@ -159,7 +184,7 @@ fn join(program: &Program, known: &mut Vec<Finding>, more: Vec<Finding>) {
 fn settled(job: &Job<'_>, report: Result<Report, Halt>, scalar: Vec<Finding>, lowered: bool, failed: bool, ordered: bool) -> (Vec<Finding>, bool) {
     let (module, program) = (job.module, job.program);
     match report {
-        Ok(report) if report.proved => (report.findings, true),
+        Ok(report) if report.proved || program.in_order => (report.findings, report.proved),
         Ok(report) if failed && (!lowered || report.broken) || !ordered => (report.findings, false),
         Ok(report) if !failed => {
             let mut all = scalar;
@@ -1149,6 +1174,7 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
         let told = response::settle(&Job { seeds: kept.as_ref().or(job.seeds), ..*job }, &report.findings, &found);
         report.findings.extend(told);
     }
+    races::within(job.program, &mut report.findings);
     Ok(report)
 }
 
@@ -1157,6 +1183,7 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
 fn alongside(job: &Job<'_>) -> Vec<Finding> {
     let mut findings = Attempts::new(job).map_or_else(|_| Vec::new(), |mut all| beside::settle(&mut all, None));
     findings.extend(response::settle(job, &findings, &[]));
+    races::within(job.program, &mut findings);
     findings
 }
 
@@ -1469,6 +1496,16 @@ thread_local! {
     static BLIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The proofs that the weak accesses of `program` do not race, one for each two kinds of processes.
+/// Empty if some two may race, and nothing if it has no weak access.
+#[cfg(test)]
+pub(super) fn calm(program: &Program) -> Option<Vec<Certificate>> {
+    let copy = races::in_order(program, &[])?;
+    let (_, findings) = races::alone(&copy, &[])?;
+    let calm = races::ruled_out(&copy, &findings);
+    Some(findings.into_iter().filter_map(|f| f.certificate).filter(|_| calm).collect())
+}
+
 /// Whether the proofs of this thread go on with claims that a run breaks. [`infer::run`] asks on
 /// the thread that called [`prove`].
 #[cfg(test)]
@@ -1704,7 +1741,7 @@ fn report(
     }
     let weak = &system.world.weak;
     let orders = if weak.is_empty() {
-        "every shared access is seqcst or under a mutex, so the proof is in sequentially consistent order".to_owned()
+        "each access is read as seqcst or under a mutex, so the proof is in sequentially consistent order".to_owned()
     } else {
         format!(
             "sequential consistency covers the seqcst and mutex accesses; reads of {} may return any value, since some access to each is weaker than seqcst",

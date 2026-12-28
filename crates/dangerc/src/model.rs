@@ -195,7 +195,10 @@ pub fn generated(
         }
     }
     for a in &program.auxes {
-        writeln!(out, "            {}: {},", a.name, render(&a.init)).unwrap();
+        let init = render(&a.init);
+        let by_index = a.init.first().is_some_and(|t| t.is("|")) && a.ty.first().is_some_and(|t| t.is("["));
+        let value = if by_index { format!("std::array::from_fn(|__k| ({init})(__k))") } else { init };
+        writeln!(out, "            {}: {value},", a.name).unwrap();
     }
     if dormant {
         out.push_str("            __started: vec![false; pid::total()],\n");

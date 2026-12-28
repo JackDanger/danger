@@ -20,6 +20,10 @@
 //   + publish_first  publishing the sequence number before writing the item lets a consumer read
 //                    it torn
 //
+// `danger prove` shows for every CAP, PRODUCERS and PER_PRODUCER that each value taken is the one that was
+// put at its position, up to the first overflow of a position. It proves that no two processes are ever
+// about to access one slot where one writes, so the `relaxed` accesses there keep their values.
+//
 // The payload moves with `relaxed` accesses. In the correct order each write to a slot is ordered
 // before its read by the seqcst store and load of `sequence`, so the program is robust and the
 // checker's sequentially consistent exploration covers every behavior. The positions and sequence
@@ -61,8 +65,15 @@ shared slot: [u64; CAP] = |_| 0;
 
 aux completed_enqueues: u64 = 0;
 aux dequeues: u64 = 0;
+// Whether each value taken so far was the one that the producer of that position wrote.
+aux arrived: bool = true;
 aux in_queue: Vec<u64> = Vec::new();
 aux last_taken_from: Vec<u64> = vec![0; PRODUCERS];
+// What the producer that claimed each slot last is about to write there.
+aux promised: [u64; CAP] = [0; CAP];
+// The position that each slot is at, and whether its value is there.
+aux turn: [u64; CAP] = |k| k as u64;
+aux filled: [bool; CAP] = [false; CAP];
 
 proc producer[p in 0..PRODUCERS] {
     for n in 0..PER_PRODUCER {
@@ -72,17 +83,22 @@ proc producer[p in 0..PRODUCERS] {
             let seq = load sequence[slot_of(pos)];
             if seq == pos {
                 let claimed = cas enqueue_pos: pos => pos + 1;
-                if claimed.is_ok() { break; }
+                if claimed.is_ok() {
+                    aux { promised[slot_of(pos)] = value; }
+                    break;
+                }
             }
             pos = load enqueue_pos;
         }
         if publish_first {
             store sequence[slot_of(pos)] = pos + 1;
+            aux { filled[slot_of(pos)] = true; }
             aux { in_queue.push(value); completed_enqueues += 1; }
             store@relaxed slot[slot_of(pos)] = value;
         } else {
             store@relaxed slot[slot_of(pos)] = value;
             store sequence[slot_of(pos)] = pos + 1;
+            aux { filled[slot_of(pos)] = true; }
             aux { in_queue.push(value); completed_enqueues += 1; }
         }
     }
@@ -101,7 +117,9 @@ proc consumer {
                 let claimed = cas dequeue_pos: pos => pos + 1;
                 if claimed.is_ok() {
                     let value = load@relaxed slot[slot_of(pos)];
+                    aux { arrived = arrived && value == promised[slot_of(pos)]; }
                     store sequence[slot_of(pos)] = pos + CAP as u64;
+                    aux { filled[slot_of(pos)] = false; turn[slot_of(pos)] = pos + CAP as u64; }
                     result = Some(value);
                     break;
                 }
@@ -142,7 +160,30 @@ proc consumer {
     log!("consumer received {received} items, checksum {checksum}");
 }
 
+// Why each value arrives, for every size. A slot is at one position at a time, which its sequence number
+// tells, and it holds the promised value from the moment it is filled until it is taken. Each position is
+// claimed once and taken once, by the two `cas`.
+lemma at_home: forall k in 0..CAP { slot_of(turn[k]) == k };
+lemma sequences: forall k in 0..CAP { sequence[k] == turn[k] + filled[k] as u64 };
+lemma empty_ahead: forall k in 0..CAP { filled[k] || turn[k] < dequeue_pos + CAP as u64 };
+lemma full_behind: forall k in 0..CAP { !filled[k] || turn[k] < enqueue_pos && slot[k] == promised[k] };
+lemma behind: forall a in 0..PRODUCERS { producer[a].pos <= enqueue_pos };
+lemma claiming_an_empty_slot: forall a in 0..PRODUCERS {
+    !producer[a].at("let claimed = cas enqueue_pos: pos => pos + 1") || producer[a].pos < enqueue_pos || !filled[slot_of(producer[a].pos)] && turn[slot_of(producer[a].pos)] == producer[a].pos
+};
+lemma writing_alone: forall a in 0..PRODUCERS {
+    !(producer[a].at("store@relaxed slot[slot_of(pos)] = value", 2) || producer[a].at("store sequence[slot_of(pos)] = pos + 1", 2)) || producer[a].pos < enqueue_pos && !filled[slot_of(producer[a].pos)] && turn[slot_of(producer[a].pos)] == producer[a].pos && promised[slot_of(producer[a].pos)] == producer[a].value
+};
+lemma positions_differ: forall a in 0..PRODUCERS { forall b in 0..PRODUCERS {
+    a == b || !(producer[a].at("store@relaxed slot[slot_of(pos)] = value", 2) || producer[a].at("store sequence[slot_of(pos)] = pos + 1", 2)) || !(producer[b].at("store@relaxed slot[slot_of(pos)] = value", 2) || producer[b].at("store sequence[slot_of(pos)] = pos + 1", 2)) || producer[a].pos != producer[b].pos
+} };
+lemma written: forall a in 0..PRODUCERS { !producer[a].at("store sequence[slot_of(pos)] = pos + 1", 2) || slot[slot_of(producer[a].pos)] == producer[a].value };
+lemma looking: !consumer.at("let seq = load sequence[slot_of(pos)]") || consumer.pos == dequeue_pos;
+lemma taking_a_full_slot: !consumer.at("let claimed = cas dequeue_pos: pos => pos + 1") || dequeue_pos == consumer.pos && filled[slot_of(consumer.pos)] && turn[slot_of(consumer.pos)] == consumer.pos;
+lemma reading_alone: !(consumer.at("let value = load@relaxed slot[slot_of(pos)]") || consumer.at("store sequence[slot_of(pos)] = pos + CAP as u64")) || consumer.pos < dequeue_pos && filled[slot_of(consumer.pos)] && turn[slot_of(consumer.pos)] == consumer.pos;
 invariant positions_ordered: dequeue_pos <= enqueue_pos && enqueue_pos <= dequeue_pos + CAP as u64;
+
+invariant [!publish_first] each_value_arrives: arrived;
 
 transition positions_only_advance: old.enqueue_pos <= enqueue_pos && old.dequeue_pos <= dequeue_pos;
 

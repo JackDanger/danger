@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use danger_rt::claims::{Claims, Kind, Outcome, Status};
 
-use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
+use super::super::{alongside, entire, races, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::clause::general::{general, Reach, Set};
 use super::{beside, clause, package, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
@@ -297,7 +297,32 @@ fn answer(request: &Request) -> Result<Answer, String> {
     Ok(out)
 }
 
+/// Decides about the program as it stands, and then, if some claim has no proof, about its copy whose
+/// weak words are read in one order. A saved proof says which of the two it is of.
 fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {
+    let known = Book::load(&request.file).and_then(|b| b.select(&request.variants));
+    if let Some(copy) = races::saved(known.as_ref()).then(|| races::in_order(program, &request.variants)).flatten() {
+        return decide_as(request, module, &copy);
+    }
+    let plain = decide_as(request, module, program)?;
+    if request.check || plain.code == SETTLED || plain.code == BROKEN || plain.saved == Some("current") {
+        return Ok(plain);
+    }
+    let why = match races::calm(program, &request.variants) {
+        Ok(copy) => {
+            let ordered = decide_as(request, module, &copy)?;
+            if ordered.code == SETTLED || ordered.saved == Some("current") || races::ruled_out(&copy, &ordered.findings) {
+                return Ok(ordered);
+            }
+            ordered.findings.iter().find(|f| f.severity == Severity::Error).map(|f| f.message.clone())
+        }
+        Err(why) => why,
+    };
+    let notes = why.map(|why| format!("reads weaker than `seqcst` keep their values only where no two accesses race, and that is not proved: {why}"));
+    Ok(Answer { notes: plain.notes.iter().cloned().chain(notes).collect(), ..plain })
+}
+
+fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {
     let file = beside(&request.file);
     let book = Book::load(&request.file);
     let goals = stated(program);
