@@ -1015,7 +1015,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             }
         }
         let linked = |slot: usize, name: &str| {
-            name.starts_with("__") || system.linked[system.state.slots[slot].set].contains(name.split(['.', '[']).next().unwrap_or(name))
+            name.starts_with("__") || system.linked[system.state.slots[slot].set].contains(name.split(['.', '[', ' ']).next().unwrap_or(name))
         };
         let covers = covers(search, &now, vocabulary.kinds, &vocabulary.spans, &live, &linked);
         if search.seeks {

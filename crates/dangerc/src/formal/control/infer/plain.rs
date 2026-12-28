@@ -87,7 +87,7 @@ impl Guesses<'_> {
     /// The locals that some statement uses together with shared or aux state.
     pub(super) fn locals(&self, slot: usize) -> Words {
         let linked = &self.system.linked[self.system.state.slots[slot].set];
-        let wanted = |n: &str| !ghostly(n) && (self.private || n.starts_with("__") || linked.contains(n.split(['.', '[']).next().unwrap_or(n)));
+        let wanted = |n: &str| !ghostly(n) && (self.private || n.starts_with("__") || linked.contains(n.split(['.', '[', ' ']).next().unwrap_or(n)));
         let all = self.view.slots[slot].locals.iter().filter(|(n, _)| wanted(n));
         all.map(|(n, l)| (Word::Local(0, n.clone()), l.1)).collect()
     }

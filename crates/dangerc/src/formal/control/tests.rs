@@ -949,6 +949,39 @@ fn a_blind_proof_does_not_look_at_runs() {
     assert!(broken());
 }
 
+/// The variant of a local whose enum has fields is a word like any other, in the search and in a file.
+#[test]
+fn a_local_with_an_enum_that_has_fields_keeps_its_variant() {
+    if !live_z3() {
+        return;
+    }
+    let source = |start: &str, then: &str, bad: &str| {
+        format!(
+            "enum Mood {{ Idle, Busy {{ n: u8 }}, Gone }}\nenum Msg {{ Told {{ bad: bool }} }}\nshared x: u8 = 0;\n\
+             proc p {{ let mut state: Mood = {start}; loop {{ let v = load x; {then} send to q: Msg::Told {{ bad: {bad} }}; }} }}\n\
+             proc q mailbox<Msg> {{ loop {{ receive {{ Msg::Told {{ bad }} => {{ store x = 1; }} }} }} }}\n\
+             invariant c: forall Msg::Told {{ bad }} to q in sent {{ !bad }};"
+        )
+    };
+    let (busy, idle) = ("Mood::Busy { n: 3 }", "Mood::Idle");
+    for (start, then, bad) in [
+        (idle, "", "state != Mood::Idle"),
+        (busy, "", "state == Mood::Idle"),
+        (busy, "state = Mood::Busy { n: v };", "state == Mood::Idle"),
+        (busy, "if v == 1 { state = Mood::Gone; }", "state == Mood::Idle"),
+    ] {
+        assert!(proves_unseen(&source(start, then, bad)), "{start} {then} {bad}");
+    }
+    for (start, then, bad) in [
+        (idle, "", "state == Mood::Idle"),
+        (busy, "state = Mood::Idle;", "state == Mood::Idle"),
+        (busy, "if v == 1 { state = Mood::Idle; }", "state == Mood::Idle"),
+        (busy, "state = Mood::Busy { n: v };", "state != Mood::Busy { n: 3 }"),
+    ] {
+        assert!(!proves_unseen(&source(start, then, bad)), "{start} {then} {bad}");
+    }
+}
+
 /// Whether the claims are proved when no real run may refute them first.
 fn proves_unseen(source: &str) -> bool {
     let blind = super::blind(true);

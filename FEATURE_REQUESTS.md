@@ -178,9 +178,6 @@ Where one does not hold yet, the gap is a request below.
   and 66 s, on a busy machine. Done when a query encodes only the messages that its step sends or reads.
 - **Save facts about who sent a waiting message.** The search can use the sender of a message that waits
   in an `unordered` mailbox, but no claim can say it, so `danger prove` saves nothing for such a proof.
-- **Prove facts about locals that hold an `enum` with fields.** With `state: Mood` and
-  `Mood::Busy { n: u8 }`, a claim that a sent `bad: state != Mood::Idle` is false is `checked` and not
-  `proved`, although `state` never changes.
 - **Carry every settled claim to the next.** When all claims together are too much, each gets a part
   of the work, and one that needed no helper fact is assumed for those after it, proved again beside
   them. One that needed facts is not carried. Done when it is, with its facts, and `given` names it.
@@ -228,6 +225,9 @@ Where one does not hold yet, the gap is a request below.
 - **Guess facts about a process's own long arrays.** `let s: [u8; 20] = [0; 20]; store a = s[0];` never
   makes `a` other than 0, but the search tries no fact about an array of more than 16 elements, or of
   a length that a param gives, unless a claim names it.
+- **Guess the numbers that a program writes, beside mailboxes.** With `let k: u8 = 3;`, a claim that every
+  `Msg::Told { ok: k == 3 }` says `ok` stays open, because the guesses beside messages compare a local
+  with 0, 1 and the params only. Done when they also try the literals that the process gives it.
 - **Prove Paxos.** `examples/paxos.dg` with 23 lemmas about its messages spends the work limit at
   three acceptors and two proposers. It is stuck at the acceptor's handlers: the solver does not settle
   that `votes.iter().all(|(b, _, a)| *b <= acceptor[*a].promised)`, and that another value voted for at a

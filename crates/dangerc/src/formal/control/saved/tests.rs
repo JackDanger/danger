@@ -322,3 +322,28 @@ fn a_fact_that_no_text_states_says_what_it_is_about() {
     assert_eq!(text, None);
     assert_eq!(about, "which process sent a `Msg::A` that waits in the `unordered` mailbox of `sink`");
 }
+
+#[test]
+fn a_fact_names_the_variant_of_an_enum_with_fields() {
+    let source = "enum Mood { Idle, Busy { n: u8 }, Gone } shared x: u8 = 0; aux seen: bool = false; \
+        proc p { let state: Mood = Mood::Busy { n: 3 }; loop { let v = load x; aux { seen = seen || state == Mood::Idle; } } } invariant never: !seen;";
+    let program = model(source);
+    let mut terms = Terms::default();
+    let setup = Setup { program: &program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new() };
+    let system = build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
+    let text = |op, n| {
+        let fact = Clause::new(vec![Who::Slot(0)], Vec::new(), vec![Atom::Compare(op, Word::Local(0, "state variant".into()), Word::Number(n))]);
+        written::fact(&terms, &system, &written::Names::new(&system), &fact)
+    };
+    let all = [(Order::Ne, 0), (Order::Eq, 1), (Order::Ne, 2), (Order::Eq, 0), (Order::Ne, 1)].map(|(op, n)| text(op, n).unwrap());
+    assert_eq!(all[0], "p.state != Mood::Idle");
+    assert_eq!(all[1], "(p.state != Mood::Idle && p.state != Mood::Gone)");
+    assert_eq!(all[4], "(p.state == Mood::Idle || p.state == Mood::Gone)");
+    assert_eq!(text(Order::Eq, 3), None);
+    if live_z3() {
+        let later = all.map(|text| format!("!p.at(\"let v = load x\") || {text}"));
+        let fates = fates(source, &later.each_ref().map(String::as_str));
+        assert_eq!(fates[..3], ["proved"; 3], "{fates:?}");
+        assert!(!fates[3..].contains(&"proved"), "{fates:?}");
+    }
+}

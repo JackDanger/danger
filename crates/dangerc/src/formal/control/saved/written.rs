@@ -360,7 +360,8 @@ impl Writer<'_, '_> {
         })
     }
 
-    /// That the enum called `name`, whose variants have no fields, is the one numbered `n`, or is not.
+    /// That the enum called `name` is its variant numbered `n`, or is not. A variant with fields is what
+    /// none of the others is, if those have no fields.
     fn variant(&mut self, of: &Word, name: &str, op: Order, n: u64) -> Option<String> {
         let system = self.system;
         let mut path = name.split('.');
@@ -375,15 +376,27 @@ impl Writer<'_, '_> {
         }
         let Val::Enum { name: ty, .. } = v else { return None };
         let all = &system.world.enums[ty];
-        if all.iter().any(|(_, fields)| !fields.is_empty()) {
-            return None;
-        }
-        let (variant, _) = all.get(usize::try_from(n).ok()?)?;
+        let at = usize::try_from(n).ok()?;
+        let plain = |(_, (_, fields)): &(usize, &(String, _))| Vec::is_empty(fields);
+        let (says, variants) = if plain(&(at, all.get(at)?)) {
+            (op, vec![&all[at].0])
+        } else {
+            let others: Vec<_> = all.iter().enumerate().filter(|(k, _)| *k != at).collect();
+            if others.is_empty() || !others.iter().all(plain) {
+                return None;
+            }
+            (if op == Order::Eq { Order::Ne } else { Order::Eq }, others.into_iter().map(|(_, (variant, _))| variant).collect())
+        };
         let read = match of {
             Word::Local(role, _) => local(&self.names.process(self.terms, system, self.picked[*role], *role), name),
             _ => global(self.system, name),
         };
-        Some(format!("{read} {} {ty}::{variant}", order(op)))
+        let each: Vec<String> = variants.iter().map(|variant| format!("{read} {} {ty}::{variant}", order(says))).collect();
+        match (each.len(), op) {
+            (1, _) => each.into_iter().next(),
+            (_, Order::Eq) => Some(format!("({})", each.join(" && "))),
+            _ => Some(format!("({})", each.join(" || "))),
+        }
     }
 
     fn pair(&mut self, a: &Word, b: &Word, beside: Option<Shape>) -> Option<(String, String)> {
