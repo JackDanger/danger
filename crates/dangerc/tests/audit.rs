@@ -237,6 +237,16 @@ fn a_run_past_the_bound_can_notice_a_break_but_never_clears_one() {
 }
 
 /// The status that `--json` gives a break.
+/// The break lets three counters run that never ran, through more states than the first look takes.
+#[test]
+fn a_break_that_the_first_look_leaves_open_is_decided_by_the_second() {
+    let suite = Suite::new("second");
+    let model = "shared go: u8 = 0;\nshared c: [u8; 3] = [0; 3];\nproc p[i in 0..3] {\n    let g = load go;\n    if g > 0 { for n in 0..60u8 { store c[i] = n; } }\n}\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(model, &["--json"]);
+    assert_eq!(status(&text, "break_p_bound_g"), "unnoticed", "{text}");
+    assert!(!text.contains("\"undecided\""), "{text}");
+}
+
 fn status(text: &str, id: &str) -> String {
     let found = text.split(&format!("\"id\":\"{id}\"")).nth(1).and_then(|t| t.split("\"status\":\"").nth(1)).and_then(|t| t.split('"').next());
     found.unwrap_or_else(|| panic!("{id} is not in {text}")).to_string()

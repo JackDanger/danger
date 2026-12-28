@@ -79,7 +79,8 @@ line number, so it survives edits elsewhere in the file.
 - **unreceived**: only messages that nobody receives differ. No claim can name them.
 - **untested**: a comparison in a claim is turned around and the claim still holds, so nothing depends
   on that part of it. Remove the part, let the model reach what it is about, or accept the break.
-- **undecided**: the search stopped at its bound. The break is never counted as noticed.
+- **undecided**: the search stopped at its bound, and so did a second one with a bound sixteen times as
+  large. The break is never counted as noticed.
 - **refused**: the checker gives the broken program no pass, because its weak accesses race, a
   `leads_to` is never triggered or a process goes around forever between two steps.
 - **same**: the broken program shows nothing that the original does not.

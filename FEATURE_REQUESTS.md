@@ -86,9 +86,6 @@ Where one does not hold yet, the gap is a request below.
 - **Judge programs that use `relaxed`.** Both explorers refuse correct code that hands over
   `relaxed` data through a release and acquire pair. Done when the MIR explorer runs `relaxed` as
   the memory model defines it.
-- **Audit large models.** 52 of 62 breaks in `postgres_lmgr` and 50 of 62 in `postgres_group` stay
-  undecided within the memory bound. `postgres_releaseprocess` leaves 3 unless it gets
-  `--max-states 1600000`. Done when plain `danger audit` decides every example.
 - **Audit projects and unwinding models.** `danger audit` takes one `.dg` file. It refuses models that
   unwind, and does not break Rust code that only the MIR explorer checks.
 - **Let more passes of the MIR explorer stand.** `danger` refuses each one, as no released toolchain has

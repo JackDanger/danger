@@ -107,10 +107,14 @@ use std::sync::Mutex;
 param BACKENDS: u64 = 3;            // native run: three backends
 param ROUNDS: u64 = 8;              // native run: transactions per backend
 param DEADLOCK_TIMEOUT: u64 = 8;    // native run: deadlock_timeout, in wait polls
+param MODES: u64 = 8;               // native run and checker: every lock mode
 model { BACKENDS = 2; ROUNDS = 1; DEADLOCK_TIMEOUT = 2; 
     constraint BACKENDS < 3;
     constraint ROUNDS < 9;
     constraint DEADLOCK_TIMEOUT < 9; }   // the checker: two backends, one short transaction, every interleaving
+// Broken on purpose, once for each break, the program is explored many times. AccessShareLock and
+// ShareUpdateExclusiveLock, which conflicts with itself, are enough to grant, to share and to wait.
+model audit { BACKENDS = 2; ROUNDS = 1; DEADLOCK_TIMEOUT = 2; MODES = 2; }
 // An exhaustive pass needs the whole three-backend space (over 100M states here, which the
 // development laptop does not finish); it is a named model for `danger check --model
 // threeproc`, not part of the expectations. Exploration of that configuration (over 100M
@@ -138,6 +142,10 @@ variant leader_member;
 
 // ---- indexes ------------------------------------------------------------------------------
 const NONE: i64 = -1;
+
+fn mode_of(k: u64) -> u64 {
+    if MODES == 8 { k + 1 } else { [1, 4, 8][k as usize % 3] }
+}
 
 fn gi(l: u64, m: u64) -> usize { (l * 9 + m) as usize }           // LOCK counters, (lock, mode)
 fn hi(l: u64, p: u64) -> usize { (l * 3 + p) as usize }           // per (lock, backend) slots
@@ -360,7 +368,7 @@ proc backend[p in 0..BACKENDS] {
 
         // ---- first acquisition: LockAcquireExtended(l, m0) ----
         tx_lock = choose(0..2);
-        tx_m0 = choose(1..9);
+        tx_m0 = mode_of(choose(0..MODES));
         label acquire0;
         let mut died0: bool = false;     // pre-scan said immediate deadlock
         let mut queued0: bool = false;   // sleeping on the wait queue
@@ -528,7 +536,6 @@ proc backend[p in 0..BACKENDS] {
                     }
                     if detached {
                         got0 = true;
-                        fetch local_holds[li(tx_lock, p as u64, tx_m0)] += 1;
                     }
                     break;
                 }
@@ -543,11 +550,10 @@ proc backend[p in 0..BACKENDS] {
         }
 
         // ---- second acquisition: same object, re-entrant per lock.c:975 or an upgrade ----
-        let more: u64 = choose(0..2);
-        tx_got1 = more == 1;
+        tx_got1 = choose(0..2) == 1;
         let mut queued1: bool = false;
         if tx_got1 && !release_only0 {
-            tx_m1 = choose(1..9);
+            tx_m1 = mode_of(choose(0..MODES));
             label acquire1;
             let mut died1: bool = false;
             lock g = part {
@@ -701,7 +707,6 @@ proc backend[p in 0..BACKENDS] {
                         }
                         if detached1 {
                             got1 = true;
-                            fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;
                         }
                         break;
                     }
@@ -936,6 +941,32 @@ invariant local_holds_agree:
 // the lock on it may already be borrowed by other backends — what a strictly stronger "held
 // grants are pending" invariant would forbid, wrongly.
 
+// Each lock mode is granted once to each backend that holds it, however often that one asked.
+invariant granted_to_holders:
+    forall l in 0..2 {
+        forall m in 1..9 {
+            part.granted[gi(l, m)] == ((0..BACKENDS).filter(|p| (part.hold[hi(l, *p)] >> m) & 1 == 1).count() as u64)
+        }
+    };
+
+// A backend that is about to release everything has counted for itself each lock that it was
+// granted, and one that is done has left nothing behind.
+invariant counted_at_release:
+    forall p in 0..BACKENDS {
+        !backend[p as usize].at(tx_release) || (forall l in 0..2 {
+            forall m in 1..9 {
+                ((part.hold[hi(l, p)] >> m) & 1 == 1) == (local_holds[li(l, p, m)] > 0)
+            }
+        })
+    };
+
+invariant nothing_left:
+    forall p in 0..BACKENDS {
+        !backend[p as usize].done() || (forall l in 0..2 {
+            (part.hold[hi(l, p)] == 0) && (forall m in 1..9 { local_holds[li(l, p, m)] == 0 })
+        })
+    };
+
 invariant queue_settled:
     forall l in 0..2 {
         forall k in 0..(part.queue_len[l as usize]) {
@@ -983,3 +1014,6 @@ expect [leader_member] => pass;
 // shrink (one object, explicit labeled interleave) so BFS reaches the violating state orders
 // sooner. No expect row ships for it until that schedule is in hand.
 accept faithful_releaser_identity: "a bounded search of it on groupfind ends without a verdict after 200M states";
+
+accept break_backend_bound_ticks0: "a backend may sleep one poll more or less before it looks for a deadlock";
+accept break_backend_bound_ticks1: "a backend may sleep one poll more or less before it looks for a deadlock";

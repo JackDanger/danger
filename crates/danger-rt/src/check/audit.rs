@@ -865,6 +865,9 @@ type Told = (String, Vec<String>);
 /// bound is a number of states found from the size of one, so it is the same on every machine.
 const ORIGINAL_BYTES: usize = 3 << 29;
 const FRESH_BYTES: usize = 1 << 27;
+/// How many times as many new states a broken program may have at the second look, if the first left
+/// it undecided. The second looks are taken one by one, so each may fill what the first ones shared.
+const AGAIN: usize = 16;
 /// States of a quick audit, whose checker is built without optimization.
 const QUICK_STATES: usize = 2_000;
 /// Schedules followed past the bound of a search, the steps of one, the steps of all of them for
@@ -976,14 +979,17 @@ impl<'a, M: Audited> Search<'a, M> {
 
     /// Looks for a claim that fails far beyond what the search reached. Each dive follows one
     /// schedule, picked by a generator with a fixed seed, until nothing can move.
+    /// Follows schedules past the bound. Every other one keeps to a process for a while, so that one
+    /// can stand still in the middle of what a break took apart.
     fn dive(&self, dives: usize) -> Option<Answer<M::State>> {
         let base = self.original.states.len() as u32;
         let processes = self.original.processes;
         let asks = |id: u32| (0..processes).any(|pid| self.original.asks(id, pid, self.number));
         let broken = |id: u32| id >= base || (id as usize) < self.original.expanded && asks(id);
         let starts: Vec<usize> = (0..self.order.len()).filter(|&at| broken(self.order[at].0)).collect();
+        let wanted = dives;
         let dives = dives.min(starts.len());
-        let mut steps = DIVE_STEPS;
+        let mut steps = DIVE_STEPS / DIVES * wanted;
         for k in 0..dives {
             let start = starts[k * starts.len() / dives];
             let mut random = (u64::from(self.number) << 32 | k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -994,6 +1000,7 @@ impl<'a, M: Audited> Search<'a, M> {
                 ((random >> 11) % n as u64) as usize
             };
             let mut path: Vec<(M::State, usize)> = Vec::new();
+            let mut turn = below(processes);
             let mut state = self.state(self.order[start].0).clone();
             let noticed = |claim: &str, path: &[(M::State, usize)], last: Option<Shown>| {
                 let mut run = self.run(start);
@@ -1007,7 +1014,10 @@ impl<'a, M: Audited> Search<'a, M> {
             };
             while path.len() < DIVE_LENGTH && self.claims.within(&state) {
                 steps = steps.checked_sub(1)?;
-                let first = below(processes);
+                if k % 2 == 0 || below(16) == 0 {
+                    turn = below(processes);
+                }
+                let first = turn;
                 let mut next = None;
                 for pid in (0..processes).map(|k| (first + k) % processes) {
                     let mut ways = Vec::new();
@@ -1028,6 +1038,7 @@ impl<'a, M: Audited> Search<'a, M> {
                         }
                     }
                     if !ways.is_empty() {
+                        turn = pid;
                         next = Some((ways.swap_remove(below(ways.len())), pid));
                         break;
                     }
@@ -1801,7 +1812,7 @@ where
     }
 
     let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::breaks()).collect());
-    let answers = in_parallel(numbers.len(), || Claims::of::<M>(), |claims, k| {
+    let look = |claims: &Claims<M::State>, k: usize, limit: usize, dives: usize| {
         ON.with(|on| on.set(numbers[k]));
         if let Some(site) = M::weaker(numbers[k]) {
             ON.with(|on| on.set(0));
@@ -1811,24 +1822,31 @@ where
             original: &original,
             claims,
             number: numbers[k],
-            limit: options.fresh,
+            limit,
             fresh: Vec::new(),
             fresh_index: HashMap::new(),
             order: Vec::new(),
             place: HashMap::new(),
         };
         let answer = match M::claim(numbers[k]) {
-            Some("") => match search.answer(if options.quick { 0 } else { DIVES }) {
+            Some("") => match search.answer(dives) {
                 answer @ (Answer::Noticed { .. } | Answer::Undecided(_) | Answer::Unreached | Answer::Refused(_)) => answer,
                 _ => Answer::Untested,
             },
             Some(name) => original.with_claim(claims, name),
-            None => search.answer(if options.quick { 0 } else { DIVES }),
+            None => search.answer(dives),
         };
         crate::hb::take();
         ON.with(|on| on.set(0));
         answer
-    });
+    };
+    let mut answers = in_parallel(numbers.len(), || Claims::of::<M>(), |claims, k| look(claims, k, options.fresh, if options.quick { 0 } else { DIVES }));
+    if !options.quick {
+        let claims = Claims::of::<M>();
+        for (k, answer) in answers.iter_mut().enumerate().filter(|(_, answer)| matches!(answer, Answer::Undecided(_))) {
+            *answer = look(&claims, k, AGAIN * options.fresh, AGAIN * DIVES);
+        }
+    }
     let mut gaps = Vec::new();
     for (&number, answer) in numbers.iter().zip(answers) {
         let mut say = |status: &str, detail: &str, run: &[Shown]| {
