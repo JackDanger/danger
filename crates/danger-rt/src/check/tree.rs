@@ -391,7 +391,7 @@ mod tests {
     use super::*;
 
     fn row(seed: u64, width: usize) -> Vec<u64> {
-        (0..width as u64).map(|k| if (k * 7 + seed) % 11 == 0 { seed * 1000 + k } else { 0 }).collect()
+        (0..width as u64).map(|k| if (k * 7 + seed).is_multiple_of(11) { seed * 1000 + k } else { 0 }).collect()
     }
 
     #[test]

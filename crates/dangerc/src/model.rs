@@ -1666,32 +1666,6 @@ fn spec_code(spec: &Spec, refined: bool) -> Result<String> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod instance_range_tests {
-    use super::instance_range;
-    use crate::lexer::lex;
-
-    #[test]
-    fn casts_param_bounded_ends_and_keeps_literals_writable() {
-        // A param-bounded range: both ends cast to usize (Index on the proc Vec).
-        let toks = lex("0.. BACKENDS").unwrap();
-        assert_eq!(instance_range(&toks), "(0) as usize..(BACKENDS) as usize");
-
-        // A literal range takes the same shape; usize stays there.
-        let toks = lex("0.. 3").unwrap();
-        assert_eq!(instance_range(&toks), "(0) as usize..(3) as usize");
-
-        // A parenthesized expression end goes in whole.
-        let toks = lex("0.. (N * 2)").unwrap();
-        assert_eq!(instance_range(&toks), "(0) as usize..(( N * 2 )) as usize");
-
-        // Without a top-level `..` the range is rendered unchanged; callers that
-        // cannot form a range keep their text.
-        let toks = lex("ITEMS").unwrap();
-        assert_eq!(instance_range(&toks), "ITEMS");
-    }
-}
-
 /// What a model whose state writes as rows adds to its `Model` impl. See `danger_rt::check::rows`.
 const ROWS_IMPL: &str = "    type State = __State;\n\n    fn rows() -> Option<danger_rt::check::rows::Rows<__State>> {\n        Some(danger_rt::check::rows::Rows::of())\n    }\n\n";
 
@@ -1869,4 +1843,30 @@ fn rows_code(code: &str, message_types: &[String]) -> Option<String> {
     let locals: Vec<String> = procs.iter().map(|(p, l, f)| format!("    {p}: {l} {{ {} }},", names(f))).collect();
     writeln!(out, "danger_rt::model_rows!(__State, __Globals {{ {} }}, {{\n{}\n}});\n", names(&globals), locals.join("\n")).unwrap();
     Some(out)
+}
+
+#[cfg(test)]
+mod instance_range_tests {
+    use super::instance_range;
+    use crate::lexer::lex;
+
+    #[test]
+    fn casts_param_bounded_ends_and_keeps_literals_writable() {
+        // A param-bounded range: both ends cast to usize (Index on the proc Vec).
+        let toks = lex("0.. BACKENDS").unwrap();
+        assert_eq!(instance_range(&toks), "(0) as usize..(BACKENDS) as usize");
+
+        // A literal range takes the same shape; usize stays there.
+        let toks = lex("0.. 3").unwrap();
+        assert_eq!(instance_range(&toks), "(0) as usize..(3) as usize");
+
+        // A parenthesized expression end goes in whole.
+        let toks = lex("0.. (N * 2)").unwrap();
+        assert_eq!(instance_range(&toks), "(0) as usize..(( N * 2 )) as usize");
+
+        // Without a top-level `..` the range is rendered unchanged; callers that
+        // cannot form a range keep their text.
+        let toks = lex("ITEMS").unwrap();
+        assert_eq!(instance_range(&toks), "ITEMS");
+    }
 }

@@ -1269,6 +1269,9 @@ fn threads() -> usize {
         .clamp(1, 256)
 }
 
+/// What one thread found of the states from a first one on, each by its number.
+type Shared<S> = (usize, Sent<Vec<(usize, Expansion<S>)>>);
+
 /// Moves what a thread made to the thread that waits for it. See `Explorer::expand_from`.
 struct Sent<T>(T);
 unsafe impl<T> Send for Sent<T> {}
@@ -1698,7 +1701,7 @@ impl<M: Model> Explorer<M> {
         // This thread takes a share too, so the pool has one thread fewer.
         let pool = self.pool.get_or_init(|| pool::Pool::new(threads - 1));
         let next = std::sync::atomic::AtomicUsize::new(first);
-        let done: std::sync::Mutex<Vec<(usize, Sent<Vec<(usize, Expansion<M::State>)>>)>> = std::sync::Mutex::new(Vec::new());
+        let done: std::sync::Mutex<Vec<Shared<M::State>>> = std::sync::Mutex::new(Vec::new());
         let share = || {
             let invariants = judges.then(M::invariants);
             let mut mine = Vec::new();
