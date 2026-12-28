@@ -111,7 +111,7 @@ const ALONE: [(&str, u64); 11] = [
 /// The work limit of a rung that may take all the work that the claim has left.
 const REST: u64 = u64::MAX;
 /// The same for whether many guesses hold at once.
-const MANY: [(&str, u64); 3] = [(SMT, 400_000), (SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
+const MANY: [(&str, u64); 2] = [(SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
 const SHORT: usize = 5;
 /// Goes through the cases of a few clauses, and simplifies each case.
 const SPLIT: &str = "(check-sat-using (then simplify propagate-values solve-eqs (repeat (then split-clause simplify propagate-values solve-eqs) 4) smt))";
