@@ -325,7 +325,7 @@ fn a_run_at_other_params_keeps_a_searched_claim_open() {
 }
 
 #[test]
-fn a_run_that_the_explorer_does_not_reach_is_not_called_one() {
+fn a_run_too_deep_for_the_search_is_repeated_by_its_own_steps() {
     if !start::live_z3() {
         return;
     }
@@ -333,8 +333,8 @@ fn a_run_that_the_explorer_does_not_reach_is_not_called_one() {
     let words = ["a", "b", "c", "d", "e"];
     let deep: String = words.iter().map(|w| format!("shared {w}: u8 = 0;\nproc p{w} {{ loop {{ let v: u8 = load {w}; store {w} = v + 1; }} }}\n")).collect();
     let deep = p.run(&format!("{deep}invariant low: a < 40;\n"), &["check", "--json", "--prove", "--max-states", "30000"]);
-    assert_eq!((deep.code, deep.claim("low").as_str()), (2, "undecided unproved"), "{}", deep.text);
-    assert!(deep.text.contains("the prover names a run that breaks it, but the search did not reach it") && deep.text.contains("--max-states 10000000"), "{}", deep.text);
+    assert_eq!((deep.code, deep.claim("low").as_str()), (1, "broken broken"), "{}", deep.text);
+    assert!(deep.text.contains("a run reaches a state that violates it"), "{}", deep.text);
     let large = p.run("param N: u64 = 8;\nmodel { N = 2; }\nshared x: u64 = N;\nproc p { store x = 0; }\ninvariant low: x < 1000;\n", &["check", "--json", "--prove"]);
     assert_eq!((large.code, large.claim("low").as_str()), (2, "undecided unproved"), "{}", large.text);
     assert!(large.text.contains("is too large to run"), "{}", large.text);

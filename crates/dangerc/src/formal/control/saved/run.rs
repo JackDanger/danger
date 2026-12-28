@@ -22,6 +22,8 @@ pub struct Run {
     /// The value of each param.
     pub values: Vec<(String, u64)>,
     pub steps: Vec<String>,
+    /// The process that takes each step.
+    pub movers: Vec<String>,
     pub ends: Vec<String>,
 }
 
@@ -193,7 +195,7 @@ fn absent(terms: &Terms, t: T) -> bool {
 }
 
 fn retrace(terms: &Terms, system: &System<'_>, names: &Names, nodes: &[Node], end: usize, steps: &[(&Transition, Vec<Option<T>>)], env: &Env) -> Run {
-    let mut taken = Vec::new();
+    let (mut taken, mut movers) = (Vec::new(), Vec::new());
     let mut at = end;
     while let Some((before, k)) = nodes[at].from {
         let step = steps[k].0;
@@ -203,9 +205,11 @@ fn retrace(terms: &Terms, system: &System<'_>, names: &Names, nodes: &[Node], en
         let who = if shape.domain.is_some() { format!("{}[{index}]", shape.name) } else { shape.name.clone() };
         let l = &system.locations[slot.set][step.from];
         taken.push(format!("{who} at line {} (`{}`)", l.line, l.text));
+        movers.push(who);
         at = before;
     }
     taken.reverse();
+    movers.reverse();
     let mut known = env.clone();
     let mut none = |_: Sort| Value::Word(0);
     let ends = stuck::state(terms, system, names, &mut |t| {
@@ -213,5 +217,5 @@ fn retrace(terms: &Terms, system: &System<'_>, names: &Names, nodes: &[Node], en
         (!lacks).then(|| terms.word(t, &mut known, &mut none))
     });
     let values = system.params.iter().map(|(n, t, _)| (n.clone(), env.get(t).map_or(0, Value::word))).collect();
-    Run { values, steps: taken, ends }
+    Run { values, steps: taken, movers, ends }
 }

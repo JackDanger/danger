@@ -9,6 +9,7 @@
 mod eval;
 mod lower;
 mod parse;
+mod replay;
 mod value;
 
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ use danger_rt::audit::{Anything, Audited, Cell, Look, What};
 use danger_rt::{Invariant, LeadsTo, Model, Oracle, Refinement, Status, Transition};
 
 use eval::{plain, Flow, Loaded, Machine};
+pub use replay::replayed;
 use value::{Num, Value, UNIT};
 
 /// The type whose methods a generated checker gives the explorer.

@@ -213,11 +213,6 @@ Where one does not hold yet, the gap is a request below.
 - **Show more overflows that need billions of steps.** The engine follows one process that repeats a
   loop, in programs without arrays or weak orderings. Two processes that take turns, or a counter in
   an array, leave `overflow` unproved.
-- **Replay a run by its own steps, without a compiler.** Before the prover calls a run real, the
-  explorer searches 100,000 states at the run's params. The first time that compiles a checker, which
-  added 2.5 to 8 s to `danger prove` on a machine at load 40, and under 1 s after. A run that lies
-  deeper leaves the claim `unproved` though it is broken, as with five free counters and `a < 40`.
-  Done when an interpreter that shares nothing with the prover takes the run's own steps in 10 ms.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
   for them, because a proof joins an unlock to the step before it, and also a `send` where
   `crates/dangerc/src/moments.rs` finds that nobody can tell. Done when the proof counts.

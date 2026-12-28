@@ -22,6 +22,10 @@ pub struct Subject {
     pub elsewhere: bool,
     /// The values of the params in the run that the prover found, if it found one.
     pub run: Option<Vec<(String, u64)>>,
+    /// The processes that take the steps of that run, in order, if they are known.
+    pub movers: Vec<String>,
+    /// The program's own steps took that run, one by one.
+    pub taken: bool,
     /// The prover does not read the program, or ran out of work: it says nothing of the claim.
     pub declined: bool,
     pub next: String,
@@ -116,6 +120,14 @@ pub(crate) fn confirm(findings: &mut [Finding], source: &crate::Source, inv: &cr
     for finding in findings {
         let Some(about) = finding.subject.as_mut() else { continue };
         let Some(values) = about.run.clone() else { continue };
+        // The run's own steps are the shortest way to it, however deep it lies.
+        if !about.movers.is_empty() && crate::search::replays(source, inv, &values, &about.movers, &about.id) {
+            about.taken = true;
+            if about.elsewhere {
+                about.reason.push_str(", with other values of the params than the model's");
+            }
+            continue;
+        }
         let alone = values.iter().any(|(_, v)| *v > crate::search::LARGE).then(|| about.id.clone());
         let broken = known.entry((values.clone(), alone)).or_insert_with(|| {
             if inv.command == "check" && !about.elsewhere {
@@ -182,6 +194,8 @@ pub(crate) fn answers(findings: &[Finding], program: &Program, variants: &[Strin
         } else if let (Some(about), Severity::Error | Severity::Warning) = (&finding.subject, finding.severity) {
             let (status, reason) = if about.declined {
                 (Status::Unchecked, format!("the prover declined: {}", about.reason))
+            } else if about.taken && !about.elsewhere {
+                (Status::Broken { trace: None }, about.reason.clone())
             } else {
                 (Status::Unproved { stuck: about.stuck.clone(), elsewhere: about.elsewhere }, about.reason.clone())
             };
@@ -273,7 +287,7 @@ mod tests {
 
     #[test]
     fn a_failed_proof_carries_its_stuck_step_and_an_unnamed_finding_answers_nothing() {
-        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, run: None, declined: false, next: "n".into() };
+        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, next: "n".into() };
         let declined = Finding::warn("m", "induction", None, "long").about(Subject { declined: true, ..subject.clone() });
         let failed = Finding::error("m", "unbounded", Some(3), "long").about(subject);
         let all = answers(&[failed, Finding::pass("m", "scope", None, "x")], &program(""), &[]);

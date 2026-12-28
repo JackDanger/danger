@@ -262,6 +262,8 @@ fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, 
                 stuck,
                 elsewhere: false,
                 run: None,
+                movers: Vec::new(),
+                taken: false,
                 declined: false,
                 next: String::new(),
             };

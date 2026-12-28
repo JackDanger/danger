@@ -388,6 +388,72 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
     }
 }
 
+/// The checker of the program with these values of its params.
+fn checker(source: &str, values: &[(String, u64)]) -> String {
+    let mut program = parse(source);
+    let mut chosen = program.models.iter().find(|m| m.name.is_none()).cloned().unwrap_or(crate::ast::ModelConfig { name: None, values: Vec::new(), constraints: Vec::new(), line: 0 });
+    for (name, v) in values {
+        chosen.values.retain(|(n, _)| n != name);
+        chosen.values.push((name.clone(), crate::sugar::toks(&v.to_string(), 0)));
+    }
+    program.models = vec![chosen];
+    let constraints = program.apply_model(None).unwrap();
+    let (symbols, infos) = crate::sema::analyze(&program).unwrap();
+    crate::model::generated(&program, &symbols, &infos, &constraints, "random", None).unwrap()
+}
+
+#[test]
+fn a_run_that_the_interpreter_repeats_is_one_of_the_program() {
+    let count = setting("DANGER_SOUNDNESS_REPLAYS", 150);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let (mut named, mut repeated) = (0, 0);
+    for seed in first..first + count {
+        let program = Program::random(&mut Rng::new(seed), true);
+        if !program.starts_true() {
+            continue;
+        }
+        let source = program.source();
+        let found = control::findings(&parse(&source), 1_000_000);
+        for about in found.iter().filter_map(|f| f.subject.as_ref()).filter(|s| s.run.is_some() && !s.movers.is_empty()) {
+            named += 1;
+            let text = checker(&source, about.run.as_ref().unwrap());
+            for movers in [&about.movers[..], &about.movers[..about.movers.len() / 2]] {
+                let answer = crate::interpret::replayed(&text, &[], movers, &about.id);
+                let broken = !matches!(program.run(true, 60_000), Outcome::Holds { .. }) || program.run(false, 60_000) == Outcome::Broken;
+                assert!(answer != Ok(true) || broken, "seed {seed}: no run shows {about:?}\n{source}");
+                if movers.len() < about.movers.len() {
+                    continue;
+                }
+                repeated += u32::from(answer == Ok(true));
+                if answer != Ok(true) {
+                    println!("seed {seed}: {answer:?} {about:?}\n{source}");
+                }
+            }
+        }
+    }
+    println!("replays: {named} runs named, {repeated} repeated");
+    assert!(named > 5 && repeated * 10 >= named * 9, "the interpreter repeats only {repeated} of {named} runs");
+}
+
+/// Five counters that nothing bounds: no search from the first state gets as deep as the run.
+#[test]
+fn a_deep_run_is_repeated_by_its_own_steps() {
+    let mut source = String::new();
+    for name in ["a", "b", "c", "d", "e"] {
+        source += &format!("shared {name}: u8 = 0;\nproc p{name} {{ loop {{ let x = load {name}; if x < 200 {{ store {name} = x + 1; }} }} }}\n");
+    }
+    source += "invariant small: a < 40;\n";
+    let found = control::findings(&parse(&source), 60_000_000);
+    let about = found.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.id == "small").unwrap();
+    assert!(about.run.is_some() && about.movers.len() > 80, "{about:?}");
+    let text = checker(&source, &[]);
+    let begun = std::time::Instant::now();
+    assert_eq!(crate::interpret::replayed(&text, &[], &about.movers, "small"), Ok(true));
+    println!("{} steps in {:?}", about.movers.len(), begun.elapsed());
+    let last = about.movers.iter().rposition(|m| m == "pa").unwrap();
+    assert_eq!(crate::interpret::replayed(&text, &[], &about.movers[..last], "small"), Ok(false), "the last step of `pa` is what breaks it");
+}
+
 #[test]
 fn settled_builtin_claims_hold_in_every_run() {
     let count = setting("DANGER_SOUNDNESS_FAULTS", 40);

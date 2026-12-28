@@ -145,6 +145,8 @@ pub struct Failure {
     pub example: Option<String>,
     /// The values of the params in `example`, for a run that a walk took.
     pub values: Vec<(String, u64)>,
+    /// The processes that take the steps of that run, in order.
+    pub movers: Vec<String>,
     /// The step that the proof cannot rule out.
     pub stuck: Option<Stuck>,
 }
@@ -1356,7 +1358,7 @@ impl Search<'_, '_> {
                 let failure = match verdict {
                     Verdict::Unsat => None,
                     Verdict::Unknown => {
-                        Some(Failure { round: 0, real: false, reached: false, reason: format!("z3 gave up on it{}", self.during(step)), example: None, stuck: None, values: Vec::new() })
+                        Some(Failure { round: 0, real: false, reached: false, reason: format!("z3 gave up on it{}", self.during(step)), example: None, stuck: None, values: Vec::new(), movers: Vec::new() })
                     }
                     Verdict::Sat => {
                         let reason = match step {
@@ -1365,7 +1367,7 @@ impl Search<'_, '_> {
                             Some(_) if goal.step => format!("a step breaks it{}", self.during(step)),
                             Some(_) => format!("it is not inductive{}", self.during(step)),
                         };
-                        Some(Failure { round: 0, real, reached: real, reason, example: None, stuck: None, values: Vec::new() })
+                        Some(Failure { round: 0, real, reached: real, reason, example: None, stuck: None, values: Vec::new(), movers: Vec::new() })
                     }
                 };
                 if let Some(failure) = failure {

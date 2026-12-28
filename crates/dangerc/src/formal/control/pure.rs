@@ -303,7 +303,7 @@ fn concluded<'j>(job: &Job<'j>, asker: &Asker<'_, '_>, q: &Question, goal: Goal<
             let (real, values) = (asker.starts(&values), asker.named(&values));
             let reason = if real { "it is false for some params, whatever the program does" } else { "it is false for some params, though a panic or overflow at the start may keep any run from them" };
             let example = Some(shown(&values));
-            let failure = Failure { round: 0, real, reached: real, reason: reason.into(), example, values, stuck: None };
+            let failure = Failure { round: 0, real, reached: real, reason: reason.into(), example, values, movers: Vec::new(), stuck: None };
             outcome.failures.insert(0, failure);
         }
         Answer::Unknown(why) => return decided(false, None, undecided(job, &goal, &why), gaps),
@@ -322,5 +322,5 @@ fn undecided(job: &Job<'_>, goal: &Goal<'_>, why: &str) -> Finding {
     if goal.lemma {
         return finding;
     }
-    finding.about(Subject { kind: danger_rt::claims::Kind::Invariant, id: goal.name.to_owned(), reason, stuck: None, elsewhere: false, run: None, declined: false, next })
+    finding.about(Subject { kind: danger_rt::claims::Kind::Invariant, id: goal.name.to_owned(), reason, stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, next })
 }

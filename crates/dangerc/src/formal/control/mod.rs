@@ -496,6 +496,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         for (g, failure) in outcome.failures.iter_mut().filter(|(g, f)| self.job.reduce.is_some() && f.real && **g < self.goals.len() && !self.refuted.contains_key(g)) {
             if let Some(run) = infer::contradicted(&system, &mut terms, &goals[*g]) {
                 failure.example = Some(run.text());
+                failure.movers = run.movers.clone();
                 failure.values = run.values;
             }
         }
@@ -980,7 +981,7 @@ fn unsettled(job: &Job<'_>, goal: &Goal<'_>, reason: &str) -> Finding {
     if job.program.lemmas.iter().any(|l| l.name == goal.name) {
         return finding;
     }
-    finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, run: None, declined: false, next })
+    finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, next })
 }
 
 #[cfg(test)]
@@ -1132,6 +1133,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 if let Some((_, Fate::Failed { failure, .. })) = tried.fates.get_mut(k) {
                     failure.real = true;
                     failure.example = Some(state);
+                    failure.movers.clear();
                     failure.values = values;
                 }
             }
@@ -1200,6 +1202,8 @@ fn stuck_at(module: &str, goal: &Goal<'_>, f: &infer::Failure, elsewhere: bool, 
         stuck: f.example.clone(),
         elsewhere,
         run: f.real.then(|| f.values.clone()),
+        movers: f.movers.clone(),
+        taken: false,
         declined: false,
         next,
     })

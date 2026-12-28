@@ -312,7 +312,27 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
     if fact.is_none() && values.iter().all(same) {
         return explore(source, inv.model.clone());
     }
-    let model = "the prover's run".to_owned();
+    let there = with_values(source, inv, values, fact, alone);
+    explore(&there, Some(RUN.to_owned()))
+}
+
+/// Whether the program breaks the claim when these processes take the steps, at these values of the
+/// params. It takes those steps and no others, and compiles nothing. False says only that this did
+/// not show it.
+pub(crate) fn replays(source: &Source, inv: &Invocation, values: &[(String, u64)], movers: &[String], claim: &str) -> bool {
+    if values.iter().any(|(_, v)| *v > LARGE) || source.shows_its_state().is_err() {
+        return false;
+    }
+    let there = with_values(source, inv, values, None, None);
+    let checker = there.generated(Some(RUN), false, false).map(|generated| generated.checker);
+    checker.and_then(|checker| crate::interpret::replayed(&checker, &inv.variants, movers, claim)).unwrap_or(false)
+}
+
+/// The name of the model that holds the values of a run which the prover named.
+const RUN: &str = "the prover's run";
+
+/// The program with these values of the params in a model called [`RUN`].
+fn with_values(source: &Source, inv: &Invocation, values: &[(String, u64)], fact: Option<&Tokens>, alone: Option<&Invariant>) -> Source {
     let mut program = source.program.clone();
     if let Some(claim) = alone {
         program.invariants = vec![claim.clone()];
@@ -325,10 +345,10 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
         chosen.values.retain(|(n, _)| n != name);
         chosen.values.push((name.clone(), crate::sugar::toks(&v.to_string(), chosen.line)));
     }
-    chosen.name = Some(model.clone());
+    chosen.name = Some(RUN.to_owned());
     program.models.push(chosen);
     let key = format!("{}-run", source.key);
-    let there = Source {
+    Source {
         file: source.file.clone(),
         display: source.display.clone(),
         text: source.text.clone(),
@@ -340,8 +360,7 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
         home: source.home.clone(),
         show_timings: false,
         facts: crate::facts::Facts::default(),
-    };
-    explore(&there, Some(model))
+    }
 }
 
 /// Whether the size of a run, or of what `claim` goes through in one state, may grow with the param

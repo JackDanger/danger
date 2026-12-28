@@ -155,6 +155,7 @@ impl Search<'_, '_> {
                 let schedule = [Schedule::Uniform, Schedule::Bursts, Schedule::Ranks, Schedule::Ranks][dice.roll() as usize % 4];
                 let mut order: Vec<usize> = (0..system.state.slots.len()).collect();
                 dice.shuffle(&mut order);
+                let mut moved: Vec<usize> = Vec::new();
                 for _ in 0..LENGTH {
                     let known = vars.iter().zip(&state).filter(|(var, _)| var.is_some()).map(|(_, v)| v.clone());
                     let (k, fresh) = self.reached.insert(fixed.iter().map(|(_, v)| Some(v.clone())).chain(known));
@@ -168,7 +169,13 @@ impl Search<'_, '_> {
                                     example.push_str("\n        where reading the claim panics: an index is outside its array, or a value is missing");
                                 }
                                 let values = system.params.iter().map(|(name, t, _)| (name.clone(), here.get(*t).map_or(0, |v| v.word()))).collect();
-                                failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, stuck: None });
+                                let name = |slot: &usize| {
+                                    let slot = &system.state.slots[*slot];
+                                    let (shape, index) = (&system.world.procs[slot.set], terms.as_bv(slot.index).or_else(|| here.get(slot.index).map(|v| v.word())));
+                                    if shape.domain.is_some() { format!("{}[{}]", shape.name, index.unwrap_or(0)) } else { shape.name.clone() }
+                                };
+                                let movers = moved.iter().map(name).collect();
+                                failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, movers, stuck: None });
                             }
                         }
                     }
@@ -193,6 +200,7 @@ impl Search<'_, '_> {
                                 && step.when.iter().all(|t| terms.word(*t, &mut memo, &mut pick) == 1)
                                 && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut memo, &mut pick) == 1);
                             if runs {
+                                moved.push(slot);
                                 if matches!(schedule, Schedule::Bursts) {
                                     order[..=n].rotate_right(1);
                                 }
