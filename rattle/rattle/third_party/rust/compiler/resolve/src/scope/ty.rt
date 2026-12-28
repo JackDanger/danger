@@ -589,6 +589,147 @@ impl<'a> Scope<'a> {
         }
     }
 
+    pub(crate) fn unsized_ref_of(
+        &mut self,
+        types: &mut Inference,
+        span: Span,
+        target_ty: Ty,
+        lifetime: Lifetime,
+        access: Access,
+    ) -> Outcome<Option<Ty>>
+        requires { IsReady self.old types.old × Has types.old.table target_ty }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        if !self.settings().unsized_syntax
+            || !matches!(access, Access::Shared | Access::Unique)
+        {
+            return Ok(None);
+        }
+        let slice_marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+        let str_marker = ItemId::root("core").child("slice").child("__UnsizedStr");
+        match types.head(target_ty) {
+            Head::Named(id) if id == slice_marker => {
+                if let Some(&elem) = types.children(target_ty).first() {
+                    return Ok(Some(self.wide_reference(
+                        types,
+                        span,
+                        lifetime,
+                        access,
+                        Some(elem),
+                    )?));
+                }
+            }
+            Head::Named(id) if id == str_marker => {
+                return Ok(Some(self.wide_reference(
+                    types,
+                    span,
+                    lifetime,
+                    access,
+                    None,
+                )?));
+            }
+            _ => {}
+        }
+        let unsized_ref_id = crate::Definitions::unsized_ref_trait_id();
+        let family_name = if access == Access::Shared { "Ref" } else { "Mut" };
+        let Some(family) = self.items().as_family(unsized_ref_id.child(family_name)) else {
+            return Ok(None);
+        };
+        let bound = crate::terms::TraitBound::new(self.items(), types, unsized_ref_id, &[target_ty]);
+        let Ok(fact) = self.require_checked(types, bound) else {
+            return Ok(None);
+        };
+        if !self.is_body && !matches!(lifetime, Lifetime::HigherRanked { .. }) {
+            self.push_outlives(target_ty, lifetime);
+        }
+        let mut own = crate::terms::Arguments::new();
+        own.push(fact.witness);
+        own.lifetimes.push(lifetime);
+        Ok(Some(at(span, self.apply(types, fact, family, own))?))
+    }
+
+    pub(crate) fn unsized_ref_target_ty(
+        &mut self,
+        types: &mut Inference,
+        target: Type<'a>,
+    ) -> Option<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { HasAny types.new.table result }
+    {
+        if !self.settings().unsized_syntax || self.is_body {
+            return None;
+        }
+        let TypeKind::Path(path) = target.kind() else {
+            return None;
+        };
+        if crate::scope::is_self(target) {
+            return self.self_ty;
+        }
+        if path.qualifier().is_none()
+            && path.segments().len() == 2
+            && matches!(path.segments().element(0).arguments(), syntax::SegmentArguments::None)
+            && matches!(path.segments().element(1).arguments(), syntax::SegmentArguments::None)
+        {
+            let first_name = path.segments().element(0).name().as_str();
+            let member_name = path.segments().element(1).name().as_str();
+            if let Some(subject_ty) = self.local_type(types, first_name) {
+                let is_of_impl = self.parameter_named(first_name).is_none();
+                if let Ok((fact, index)) =
+                    self.associated_type(types, subject_ty, is_of_impl, member_name)
+                {
+                    return Some(self.normal_projection(types, fact, index));
+                }
+            }
+        }
+        if let Some(qual) = path.qualifier()
+            && let Some(q_trait) = qual.as_trait()
+            && path.segments().len() == 1
+            && let Ok(Target::Item(q_id)) = self.whole_path(q_trait, Namespace::Types)
+            && let Some(part) = self
+                .definitions
+                .part_named(q_id, path.segments().element(0).name().as_str())
+            && self.definitions.part_is_unsized_ref(q_id, part)
+            && let Ok(resolved) = self.ty(types, target)
+        {
+            return Some(resolved);
+        }
+        None
+    }
+
+    pub(crate) fn unsized_ref_of_written(
+        &mut self,
+        types: &mut Inference,
+        target: Type<'a>,
+        lifetime: Lifetime,
+        access: Access,
+    ) -> Outcome<Option<Ty>>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        let Some(target_ty) = self.unsized_ref_target_ty(types, target) else {
+            return Ok(None);
+        };
+        self.unsized_ref_of(types, target.span(), target_ty, lifetime, access)
+    }
+
+    pub(crate) fn is_unsized_ref_target(&mut self, types: &mut Inference, target: Type<'a>) -> bool
+        requires { IsReady self.old types.old }
+        ensures { Continues self.old self.new types.old types.new }
+    {
+        let Some(target_ty) = self.unsized_ref_target_ty(types, target) else {
+            return false;
+        };
+        let unsized_ref_id = crate::Definitions::unsized_ref_trait_id();
+        if self.items().find_known(unsized_ref_id).is_none() {
+            return false;
+        }
+        let bound = crate::terms::TraitBound::new(self.items(), types, unsized_ref_id, &[target_ty]);
+        self.require_checked(types, bound).is_ok()
+    }
+
     pub(crate) fn ref_family_of_path(
         &mut self,
         types: &mut Inference,
@@ -709,6 +850,9 @@ impl<'a> Scope<'a> {
 
         if let Some(own) = self.reference_to_own(types, lifetime, access, target)? {
             return done(own);
+        }
+        if let Some(applied) = self.unsized_ref_of_written(types, target, lifetime, access)? {
+            return done(applied);
         }
         if access == Access::Shared
             && let Some(applied) = self.ref_family_of_path(types, lifetime, target)?

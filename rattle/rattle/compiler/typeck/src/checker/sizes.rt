@@ -150,6 +150,99 @@ impl<'src> Checker<'src> {
         }
     }
 
+    pub(super) fn unsized_marker_of_wide(&mut self, ty: Ty) -> Option<Ty>
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        if let Some((_, elem)) = self.cx.as_slice(ty) {
+            let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+            if self.cx.items().find_known(marker).is_some() {
+                return Some(self.cx.make(Head::Named(marker), &[], &[elem]));
+            }
+        }
+        if self.lang_of(ty) == Some(LangItem::RefStr) {
+            let marker = ItemId::root("core").child("slice").child("__UnsizedStr");
+            if self.cx.items().find_known(marker).is_some() {
+                let u8_ty = self
+                    .cx
+                    .make(Head::Scalar(types::Scalar::Int(types::IntTy::U8)), &[], &[]);
+                return Some(self.cx.make(Head::Named(marker), &[], &[u8_ty]));
+            }
+        }
+        None
+    }
+
+    pub(super) fn unsized_ref_subject(&mut self, ty: Ty) -> Option<Ty>
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        let ty = match self.as_reference(ty) {
+            Some((_, inner)) => self.cx.resolve(inner),
+            None => self.cx.resolve(ty),
+        };
+        if self.cx.head(ty) != Head::Part(types::FAMILY_TYPE) {
+            return None;
+        }
+        let &apply_ty = self.cx.children(ty).first()?;
+        let Head::Apply(fam_idx) = self.cx.head(apply_ty) else {
+            return None;
+        };
+        let &witness = self.cx.children(apply_ty).first()?;
+        let unsized_ref = ItemId::root("core").child("slice").child("__UnsizedRef");
+        let ur_item = self.cx.items().find_known(unsized_ref)?;
+        let types::ItemKind::Trait(ur_tr) = ur_item.kind() else {
+            return None;
+        };
+        let &types::Part::Family(fam_id) = ur_tr.parts().get(fam_idx as usize)? else {
+            return None;
+        };
+        if fam_id != unsized_ref.child("Ref") && fam_id != unsized_ref.child("Mut") {
+            return None;
+        }
+        let (mut cur, mut path) = (witness, SmallVec::new());
+        while let Head::Part(idx) = self.cx.head(cur) {
+            path.push(idx);
+            cur = *self.cx.children(cur).first()?;
+        }
+        let Head::Parameter(param_idx) = self.cx.head(cur) else {
+            return None;
+        };
+        let own = self.cx.item(self.cx.own_id());
+        let types::Parameter::Witness(assumed) = *own.generics().parameters().get(param_idx as usize)?
+        else {
+            return None;
+        };
+        let mut own_args = SmallVec::new();
+        for i in 0..own.generics().parameters().len() {
+            own_args.push(self.cx.make(Head::Parameter(i as u32), &[], &[]));
+        }
+        let mut bound = self.cx.instantiate(own, assumed, own_args.as_slice());
+        let mut cur_witness = cur;
+        while let Some(part_idx) = path.pop() {
+            let Head::Bound { trait_id, .. } = self.cx.head(bound) else {
+                return None;
+            };
+            let tr_item = self.cx.items().find_known(trait_id)?;
+            let types::ItemKind::Trait(tr) = tr_item.kind() else {
+                return None;
+            };
+            let types::Part::Witness(sub_bound) = *tr.parts().get(part_idx as usize)? else {
+                return None;
+            };
+            let mut tr_args = SmallVec::from_slice(self.cx.children(bound));
+            tr_args.push(cur_witness);
+            cur_witness = self.cx.make(Head::Part(part_idx), &[], &[cur_witness]);
+            bound = self.cx.instantiate(tr_item, sub_bound, tr_args.as_slice());
+        }
+        let Head::Bound { trait_id, .. } = self.cx.head(bound) else {
+            return None;
+        };
+        if trait_id != unsized_ref {
+            return None;
+        }
+        self.cx.children(bound).first().copied()
+    }
+
     pub(super) fn as_shared(&mut self, reference: Ty) -> Ty
         requires { HasTy self.old.cx reference }
         ensures { Grows self.old.cx self.new.cx × HasTy self.new.cx result }

@@ -509,6 +509,95 @@ impl<'src> Checker<'src> {
         }
     }
 
+    fn wide_copy_lifetime(
+        &mut self,
+        site: Site<'src>,
+        function: &Item,
+        declared: &Signature,
+        first: Option<Expr>,
+    ) -> Option<Step>
+        requires { HasSite self.old.cx site × IfSome first (HasExpr self.old.cx) }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (Continues self.old.cx self.new.cx) }
+    {
+        if first.is_some()
+            || site.argument_count() != 2
+            || !self.cx.settings().unsized_syntax
+            || function.generics().maybe_sized().is_empty()
+        {
+            return None;
+        }
+        let table = function.table();
+        if !matches!(
+            table.head_at(declared.ty()),
+            Head::Function { is_unsafe: true, .. }
+        ) {
+            return None;
+        }
+        let children = table.children_at(declared.ty());
+        if children.len() != 3 {
+            return None;
+        }
+        let (ret, arg0, arg1) = (children[0], children[1], children[2]);
+        let (Head::Reference(acc0), Head::Reference(acc1), Head::Reference(acc_ret)) =
+            (table.head_at(arg0), table.head_at(arg1), table.head_at(ret))
+        else {
+            return None;
+        };
+        if acc1 != acc_ret || !matches!(acc0, Access::Shared | Access::Unique) {
+            return None;
+        }
+        let (Some(&ret_inner), Some(&arg1_inner)) =
+            (table.children_at(ret).first(), table.children_at(arg1).first())
+        else {
+            return None;
+        };
+        let (Head::Parameter(t_idx), Head::Parameter(t_idx2)) =
+            (table.head_at(ret_inner), table.head_at(arg1_inner))
+        else {
+            return None;
+        };
+        if t_idx != t_idx2 || !function.generics().maybe_sized().contains(&t_idx) {
+            return None;
+        }
+        if !self.param_bound_traits(function.id(), t_idx).is_empty() {
+            return None;
+        }
+        let is_wide_match = |ty: Ty| match acc1 {
+            Access::Shared => matches!(
+                self.lang_of(ty),
+                Some(LangItem::RefSlice | LangItem::RefStr)
+            ),
+            Access::Unique => {
+                self.lang_of(ty) == Some(LangItem::MutSlice) || self.cx.is_mut_str(ty)
+            }
+            _ => false,
+        };
+        let expected = site
+            .expected
+            .map(|t| self.cx.resolve(t))
+            .filter(|&t| is_wide_match(t))
+            .or_else(|| {
+                let ret_ty = self.cx.resolve(self.cx.frame().result);
+                is_wide_match(ret_ty).then_some(ret_ty)
+            })?;
+        let helper_name = if acc0 == Access::Unique {
+            "__copy_lifetime_wide_mut"
+        } else {
+            "__copy_lifetime_wide"
+        };
+        let helper_id = ItemId::root("core").child("slice").child(helper_name);
+        let helper_item = self.cx.items().find_known(helper_id)?;
+        let mut args = Vec::new();
+        for _ in 0..helper_item.generics().parameters().len() {
+            args.push(self.fresh());
+        }
+        if args.len() < 3 {
+            return None;
+        }
+        args[2] = expected;
+        self.call_item(site, helper_id, args.as_slice(), None)
+    }
+
     /// It is `None` unless the item is a function. `first` is the first argument, if that is checked already.
     #[inline]
     pub(super) fn call_item(
@@ -535,6 +624,9 @@ impl<'src> Checker<'src> {
         };
         self.refuse_naming(site.span, function);
         if let Some(step) = self.ufcs_opened_dyn(site, function, declared, types, first) {
+            return Some(step);
+        }
+        if let Some(step) = self.wide_copy_lifetime(site, function, declared, first) {
             return Some(step);
         }
         let written = self.cx.instance_as_written(id, types);

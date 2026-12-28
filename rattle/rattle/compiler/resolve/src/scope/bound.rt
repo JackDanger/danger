@@ -247,6 +247,9 @@ impl<'a> Scope<'a> {
         if let Some(deref_bound) = self.deref_unsized_bound(types, subject, path, lifetimes)? {
             return Ok(deref_bound);
         }
+        if let Some(ur_bound) = self.unsized_ref_bound(types, subject, path, lifetimes, false)? {
+            return Ok(ur_bound);
+        }
         let mut bound = self.open_bound(path, lifetimes, false)?;
         let inside = self.subject_inside_for_trait(types, subject, bound.item.id())?;
         if self.settings().unsized_syntax
@@ -470,6 +473,34 @@ impl<'a> Scope<'a> {
         let Ok(Target::Item(id)) = self.whole_path(path, Namespace::Types) else {
             return Ok(None);
         };
+        let refs = ItemId::root("core").child("convert").child("references");
+        if id == refs.child("AsRef")
+            && let SegmentArguments::Angle(written) = last_segment(path).arguments()
+            && written.len() == 1
+            && let GenericArgument::Type(arg) = written.element(0)
+            && self.is_unsized_ref_target(types, arg)
+        {
+            let target_id = refs.child("AsUnsized");
+            if self.items().find_known(target_id).is_some() {
+                let binder = self.open_binder(path.span(), lifetimes)?;
+                let inside = self.subject_inside(types, subject)?;
+                let arg_ty = self.ty(types, arg)?;
+                let mut arguments = Arguments::new();
+                arguments.extend(&[inside, arg_ty]);
+                let open = OpenBound {
+                    item: at(path.span(), self.item(target_id))?,
+                    is_form: true,
+                    path,
+                    binder,
+                    is_in_dyn: false,
+                    has_inner_bounds: false,
+                };
+                return Ok(Some(TraitBound {
+                    trait_id: target_id,
+                    ty: self.close_bound(types, open, &arguments)?,
+                }));
+            }
+        }
         let lang = self.items().find(id).and_then(|it| it.lang());
         if lang == Some(LangItem::Deref) {
             let segment = last_segment(path);
@@ -643,6 +674,93 @@ impl<'a> Scope<'a> {
         Ok(None)
     }
 
+    fn unsized_ref_bound(
+        &mut self,
+        types: &mut Inference,
+        subject: Subject<'a>,
+        path: Path<'a>,
+        lifetimes: Option<List<'a, Ident<'a>>>,
+        has_inner_bounds: bool,
+    ) -> Outcome<Option<TraitBound>>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (λ it. IfSome it (IsBound (items_of self.old) types.new.table)) }
+    {
+        if !self.settings().unsized_syntax || self.is_body {
+            return Ok(None);
+        }
+        if let Some(lts) = lifetimes
+            && !lts.is_empty()
+        {
+            return Ok(None);
+        }
+        if !matches!(last_segment(path).arguments(), SegmentArguments::None) {
+            return Ok(None);
+        }
+        let is_shadowed = self
+            .parameter_named(path.segments().element(0).name().as_str())
+            .is_some();
+        if is_shadowed {
+            return Ok(None);
+        }
+        let Ok(Target::Item(id)) = self.whole_path(path, Namespace::Types) else {
+            return Ok(None);
+        };
+        let Some(item) = self.items().find_known(id) else {
+            return Ok(None);
+        };
+        let lang = item.lang();
+        if self.definitions.is_unsized_ref_trait(id)
+            || matches!(lang, Some(LangItem::Drop | LangItem::Copy))
+            || crate::scope::sizes::is_sized(item)
+        {
+            return Ok(None);
+        }
+        let subj_opt = match subject {
+            Subject::Known(ty) if matches!(types.head(ty), Head::Part(_)) => Some(ty),
+            Subject::Written(_, written_subj) => {
+                let candidate = self.unsized_ref_target_ty(types, written_subj);
+                candidate.filter(|&ty| matches!(types.head(ty), Head::Part(_)))
+            }
+            _ => None,
+        };
+        let Some(subj_ty) = subj_opt else {
+            return Ok(None);
+        };
+        let unsized_ref_id = crate::Definitions::unsized_ref_trait_id();
+        if self.items().find_known(unsized_ref_id).is_none() {
+            return Ok(None);
+        }
+        let probe = TraitBound::new(self.items(), types, unsized_ref_id, &[subj_ty]);
+        if self.require_checked(types, probe).is_err() {
+            return Ok(None);
+        }
+        let mut open = self.open_bound(path, None, false)?;
+        open.has_inner_bounds = has_inner_bounds;
+        let lt = if self.is_body {
+            types::Lifetime::Inferred
+        } else {
+            self.binders.declare("__r");
+            types::Lifetime::HigherRanked { depth: 0, index: 0 }
+        };
+        if let Some(ref_ty) = self.unsized_ref_of(
+            types,
+            path.span(),
+            subj_ty,
+            lt,
+            types::Access::Shared,
+        )? {
+            let trait_id = open.item.id();
+            return Ok(Some(TraitBound {
+                trait_id,
+                ty: self.resolve(types, Task::Bound(open, ref_ty))?,
+            }));
+        }
+        self.close_binder(open.binder);
+        Ok(None)
+    }
+
     /// The same, but it passes over any `Name: Bound` among the arguments.
     pub(super) fn outer_bound(
         &mut self,
@@ -656,6 +774,9 @@ impl<'a> Scope<'a> {
         ensures keeps { Continues self.old self.new types.old types.new }
         ensures has { IfOk result (IsBound (items_of self.old) types.new.table) }
     {
+        if let Some(ur_bound) = self.unsized_ref_bound(types, subject, path, Some(lifetimes), true)? {
+            return Ok(ur_bound);
+        }
         let mut bound = self.open_bound(path, Some(lifetimes), false)?;
         bound.has_inner_bounds = true;
         let inside = self.subject_inside_for_trait(types, subject, bound.item.id())?;
@@ -898,27 +1019,53 @@ impl<'a> Scope<'a> {
                 }
             }
             if self.settings().unsized_syntax {
+                let trait_id = bindings.bound.item.id();
+                let uses_unsized_marker = self
+                    .definitions
+                    .part_named(trait_id, left.name().as_str())
+                    .is_some_and(|part| self.definitions.part_is_unsized_ref(trait_id, part))
+                    || self
+                        .items()
+                        .as_family(trait_id.child(&format!(
+                            "{}{}",
+                            left.name().as_str(),
+                            crate::headers::REF_FAMILY
+                        )))
+                        .is_some();
                 if let syntax::TypeKind::Slice(element) = ty.kind() {
                     let elem = self.ty(types, element)?;
-                    let lowered = self.wide_reference(
-                        types,
-                        ty.span(),
-                        types::Lifetime::Static,
-                        types::Access::Shared,
-                        Some(elem),
-                    )?;
+                    let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+                    let lowered = if uses_unsized_marker && self.items().find_known(marker).is_some()
+                    {
+                        types.make(Head::Named(marker), &[], &[elem])
+                    } else {
+                        self.wide_reference(
+                            types,
+                            ty.span(),
+                            types::Lifetime::Static,
+                            types::Access::Shared,
+                            Some(elem),
+                        )?
+                    };
                     let mut own = Arguments::new();
                     own.extend(&[lowered]);
                     return self.add_binding(types, bindings, left.name(), &own);
                 }
                 if self.is_str(ty) {
-                    let lowered = self.wide_reference(
-                        types,
-                        ty.span(),
-                        types::Lifetime::Static,
-                        types::Access::Shared,
-                        None,
-                    )?;
+                    let marker = ItemId::root("core").child("slice").child("__UnsizedStr");
+                    let lowered = if uses_unsized_marker && self.items().find_known(marker).is_some()
+                    {
+                        let u8_ty = types.leaf(Head::Scalar(types::Scalar::Int(types::IntTy::U8)));
+                        types.make(Head::Named(marker), &[], &[u8_ty])
+                    } else {
+                        self.wide_reference(
+                            types,
+                            ty.span(),
+                            types::Lifetime::Static,
+                            types::Access::Shared,
+                            None,
+                        )?
+                    };
                     let mut own = Arguments::new();
                     own.extend(&[lowered]);
                     return self.add_binding(types, bindings, left.name(), &own);
