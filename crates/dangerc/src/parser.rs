@@ -1113,7 +1113,7 @@ impl Parser {
     fn spec(&mut self, line: u32) -> Result<Spec> {
         let name = self.ident()?;
         self.expect("{")?;
-        let mut spec = Spec { name, vars: Vec::new(), actions: Vec::new(), invariants: Vec::new(), properties: Vec::new() };
+        let mut spec = Spec { name, vars: Vec::new(), actions: Vec::new(), invariants: Vec::new(), lemmas: Vec::new(), properties: Vec::new(), line };
         while !self.eat("}") {
             let at = self.line();
             match self.peek_text().as_str() {
@@ -1124,6 +1124,10 @@ impl Parser {
                 "invariant" => {
                     self.bump();
                     spec.invariants.push(self.named_predicate()?);
+                }
+                "lemma" => {
+                    self.bump();
+                    spec.lemmas.push(self.named_predicate()?);
                 }
                 "property" => {
                     self.bump();
@@ -1139,18 +1143,20 @@ impl Parser {
                     let name = self.ident()?;
                     self.expect("(")?;
                     let mut params = Vec::new();
+                    let mut types = Vec::new();
                     while !self.eat(")") {
                         let param = self.ident()?;
+                        types.push(if self.eat(":") { Some(self.until(&["in"])?) } else { None });
                         self.expect("in")?;
                         params.push((param, self.until(&[",", ")"])?));
                         self.eat(",");
                     }
                     let guard = if self.eat("when") { Some(quantify(&self.until(&["{"])?)?) } else { None };
                     let body = self.braced()?;
-                    spec.actions.push(Action { name, fair, params, guard, body });
+                    spec.actions.push(Action { name, fair, params, types, guard, body, line: at });
                 }
                 other => {
-                    return Err(Error::at(at, format!("expected `var`, `action`, `invariant` or `property` in a spec, found `{other}`")))
+                    return Err(Error::at(at, format!("expected `var`, `action`, `invariant`, `lemma` or `property` in a spec, found `{other}`")))
                 }
             }
         }

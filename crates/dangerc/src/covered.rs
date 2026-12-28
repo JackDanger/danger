@@ -165,7 +165,7 @@ fn uncovered(program: &Program) -> Option<String> {
 
 /// A spec of one number, whose actions neither promise to happen nor claim anything.
 fn spec(spec: &Spec) -> Option<String> {
-    let Spec { name, vars, actions, invariants, properties } = spec;
+    let Spec { name, vars, actions, invariants, properties, .. } = spec;
     let said = |what: &str| Some(format!("{what} `spec {name}`"));
     let mut names = Names::default();
     names.extend(vars.iter().map(|v| &v.name));
@@ -175,7 +175,7 @@ fn spec(spec: &Spec) -> Option<String> {
     if !invariants.is_empty() || !properties.is_empty() {
         return said("a claim in");
     }
-    actions.iter().find_map(|Action { name, fair, params, guard, body }| {
+    actions.iter().find_map(|Action { name, fair, params, guard, body, .. }| {
         if fair.is_some() {
             return Some(format!("the `fair` of `{name}`"));
         }

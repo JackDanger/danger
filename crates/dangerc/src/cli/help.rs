@@ -96,12 +96,15 @@ Usage: danger prove FILE.dg [OPTIONS]
   --try 'FACT'     Try a fact (repeatable). It is proved or reported, never assumed.
   --variant NAME   Prove this variant (repeatable). Each selection has its own facts.
   --model NAME     Use a named parameter set
+  --spec NAME      Prove the invariants of `spec NAME` by induction over its
+                   actions. A file with specs and no process proves its only one
   --check          Write nothing, and ask only whether the saved proof is current
   --fresh          Ignore the saved facts and search again
   --json           Print one JSON object
 
-The facts go to FILE.proof beside the model. Commit it. danger check --prove
-proves them again from the program, so a wrong fact never proves a false claim.
+The facts go to FILE.proof beside the model, or FILE.SPEC.proof for a spec.
+Commit it. danger check --prove proves them again from the program, so a wrong
+fact never proves a false claim. A `lemma` in a spec is a helper invariant.
 
   danger prove lock.dg
   danger prove lock.dg --try 'next >= serving'

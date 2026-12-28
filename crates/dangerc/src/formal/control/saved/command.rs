@@ -15,7 +15,7 @@ use crate::ast::{Only, Program};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FILE.dg [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--fresh] [--json]";
+const USAGE: &str = "usage: danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--fresh] [--json]";
 
 const SETTLED: u8 = 0;
 const BROKEN: u8 = 1;
@@ -29,9 +29,15 @@ struct Request {
     tries: Vec<Fact>,
     variants: Vec<String>,
     model: Option<String>,
+    spec: Option<String>,
     check: bool,
     fresh: bool,
     json: bool,
+}
+
+/// ` --spec NAME` when this command proves a spec.
+fn spec_flag() -> String {
+    super::SPEC.get().map_or_else(String::new, |s| format!(" --spec {s}"))
 }
 
 /// The command that tries `facts` together on the program at `path`.
@@ -39,7 +45,7 @@ pub fn try_line(path: &Path, variants: &[String], model: Option<&str>, facts: &[
     let variants: String = variants.iter().map(|v| format!(" --variant {v}")).chain(model.map(|m| format!(" --model {m}"))).collect();
     let path = if path.as_os_str().is_empty() { Path::new("FILE.dg") } else { path };
     let tries: String = facts.iter().map(|f| format!(" --try '{}'", f.replace('\'', "'\\''"))).collect();
-    format!("danger prove {}{variants}{tries}", path.display())
+    format!("danger prove {}{}{variants}{tries}", path.display(), spec_flag())
 }
 
 fn parse(args: &[OsString]) -> Result<Request, String> {
@@ -56,6 +62,7 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             }
             "--variant" => out.variants.push(value("a name")?),
             "--model" => out.model = Some(value("a name")?),
+            "--spec" => out.spec = Some(value("a name")?),
             "--check" => out.check = true,
             "--fresh" => out.fresh = true,
             "--json" => out.json = true,
@@ -139,7 +146,10 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
         Err(why) => (args.iter().any(|a| a == "--json"), Err(why)),
         Ok(request) => (request.json, answer(&request)),
     };
-    let answer = answer.unwrap_or_else(|why| Answer { code: INVALID, headline: why, ..Answer::default() });
+    let mut answer = answer.unwrap_or_else(|why| Answer { code: INVALID, headline: why, ..Answer::default() });
+    if let Some(spec) = super::SPEC.get() {
+        answer.in_words_of(spec);
+    }
     if json {
         println!("{}", answer.json());
     } else if answer.code == INVALID {
@@ -151,8 +161,15 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
 }
 
 fn answer(request: &Request) -> Result<Answer, String> {
-    let source = crate::Source::load(&request.file)?;
-    source.validate_case(&request.variants, request.model.as_deref(), None)?;
+    let mut source = crate::Source::load(&request.file)?;
+    source.validate_case(&request.variants, request.model.as_deref(), request.spec.as_deref())?;
+    let spec = crate::spec_proof::chosen(&source.program, request.spec.as_deref()).map_err(|why| format!("{}: {why}", source.display))?;
+    if let Some(spec) = spec.cloned() {
+        source.program = crate::spec_proof::lower(&source.program, &spec).map_err(|why| format!("{}: {why}", source.display))?;
+        source.stem = format!("{}_{}", source.stem, spec.name.to_lowercase());
+        source.crate_dir = source.home.work.join("danger").join(format!("{}-{}", source.stem, source.key));
+        let _ = super::SPEC.set(spec.name.clone());
+    }
     let locate = |e| crate::located(&source.display, &source.text, e);
     let mut program = source.program.for_build(Only::Model);
     program.apply_model(request.model.as_deref()).map_err(locate)?;
@@ -279,7 +296,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
 /// The command that brings the saved proof of the program at `path` up to date.
 pub fn again(path: &Path, variants: &[String]) -> String {
     let variants: String = variants.iter().map(|v| format!(" --variant {v}")).collect();
-    format!("danger prove {}{variants}", path.display())
+    format!("danger prove {}{}{variants}", path.display(), spec_flag())
 }
 
 fn unsettled(out: Answer, report: Report, headline: &str) -> Answer {
@@ -459,6 +476,34 @@ fn as_lemma(fact: &str) -> bool {
 }
 
 impl Answer {
+    /// The answer about a spec's lowered program, as the spec would say it.
+    fn in_words_of(&mut self, spec: &str) {
+        let tidy = |text: &mut String| *text = crate::spec_proof::tidy(text, spec);
+        tidy(&mut self.headline);
+        for f in &mut self.findings {
+            tidy(&mut f.message);
+            if let Some(about) = f.subject.as_mut() {
+                tidy(&mut about.reason);
+                tidy(&mut about.next);
+                if let Some(stuck) = about.stuck.as_mut() {
+                    tidy(stuck);
+                }
+            }
+        }
+        for (_, _, why) in &mut self.tries {
+            tidy(why);
+        }
+        for open in &mut self.open {
+            tidy(&mut open.why);
+        }
+        let file = "--prove";
+        if let Some(next) = self.next.as_mut() {
+            if next.starts_with("danger check ") && next.ends_with(file) {
+                *next = format!("{} --spec {spec}", next.trim_end_matches(file).trim_end());
+            }
+        }
+    }
+
     fn text(&self) -> String {
         let mut out = String::new();
         for (fact, result, why) in &self.tries {

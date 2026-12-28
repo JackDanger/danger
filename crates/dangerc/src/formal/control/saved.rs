@@ -138,9 +138,16 @@ pub struct Book {
     pub problems: Vec<(u32, String)>,
 }
 
-/// Where the facts for `source` are kept.
+/// The spec that this `danger prove` proves, set once by `--spec` (or by a file of one spec), for
+/// the name of its proof file and the commands it suggests.
+pub static SPEC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Where the facts for `source` are kept: `FILE.proof`, or `FILE.SPEC.proof` for a spec.
 pub fn beside(source: &Path) -> PathBuf {
-    source.with_extension("proof")
+    match SPEC.get() {
+        Some(spec) => source.with_extension(format!("{spec}.proof")),
+        None => source.with_extension("proof"),
+    }
 }
 
 impl Book {

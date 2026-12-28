@@ -1429,7 +1429,8 @@ fn spec_code(spec: &Spec) -> Result<String> {
         for (k, (param, domain)) in a.params.iter().enumerate() {
             writeln!(
                 out,
-                "        let __domain_{k}: Vec<_> = {{ {by_ref}({}).into_iter().map(|__x| __x.clone()).collect() }};\n        for {param} in __domain_{k} {{",
+                "        let __domain_{k}: Vec<{}> = {{ {by_ref}({}).into_iter().map(|__x| __x.clone()).collect() }};\n        for {param} in __domain_{k} {{",
+                a.types.get(k).and_then(|t| t.as_ref()).map_or("_".to_string(), |t| render(t)),
                 render(domain)
             )
             .unwrap();

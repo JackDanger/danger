@@ -39,6 +39,7 @@ mod parser;
 mod quick;
 mod search;
 mod sema;
+mod spec_proof;
 mod sugar;
 mod suite;
 mod symmetry;

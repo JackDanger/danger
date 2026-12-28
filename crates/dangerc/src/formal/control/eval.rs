@@ -336,6 +336,9 @@ pub struct Eval<'w> {
 }
 
 const UNROLL: usize = 512;
+/// The most iterations of a `for` over a literal range, which is unrolled: enough to walk an array
+/// of a few thousand words, such as a model's whole world, word by word.
+const FOR_UNROLL: i128 = 4096;
 /// How many values a choice may have whose integer type is not written.
 const UNTYPED: i128 = 32;
 
@@ -1208,6 +1211,7 @@ impl<'w> Eval<'w> {
                 return self.literals(op, x, y, need, line);
             }
             (a @ (Val::Lit(..) | Val::Lits(..)), b @ (Val::Lit(..) | Val::Lits(..))) => return self.each(op, a, b, line),
+            (a @ (Val::Lit(..) | Val::Lits(..)), Val::Int { t, .. }) if matches!(op, "<<" | ">>") => return self.shifted(op, a, t, line),
             (Val::Lits(all, need), Val::Int { signed, t }) if !matches!(op, "<<" | ">>") => {
                 let w = self.terms.width(t);
                 (Val::Int { signed, t: self.chosen(&all, need, w, signed, line)? }, Val::Int { signed, t })
@@ -1267,6 +1271,45 @@ impl<'w> Eval<'w> {
             return refuse(line, "a shift amount computed by a step that does not fit a 32-bit integer");
         }
         Ok(())
+    }
+
+    /// A literal shifted by a word: one literal for each amount the word may hold, so that the
+    /// result still takes the type of its use. An amount of 64 or more, or one that shifts bits
+    /// past `u64::MAX`, overflows in every type that this engine gives a literal.
+    fn shifted(&mut self, op: &str, a: Val, by: T, line: u32) -> Result<Val> {
+        let x = need(&a);
+        let options = self.options(a);
+        let width = self.terms.width(by);
+        let most: u64 = if width >= 7 { 64 } else { 1 << width };
+        let mut numbers = Vec::new();
+        let mut needs = x;
+        for k in 0..most {
+            let amount = self.terms.bv(width, k);
+            let is = self.terms.eq(by, amount);
+            for (p, n) in &options {
+                let v = if op == "<<" { n.checked_shl(k as u32) } else { n.checked_shr(k as u32) };
+                match v.filter(|v| *n >= 0 && (0..=i128::from(u64::MAX)).contains(v)) {
+                    Some(v) => {
+                        numbers.push((vec![*p, is], v));
+                        needs = needs.max(Need::step(op, *n, k as i128, v));
+                    }
+                    None => {
+                        let lost = self.terms.and(&[*p, is]);
+                        self.site(lost, line, Kind::Overflow);
+                    }
+                }
+            }
+        }
+        if most == 64 {
+            let limit = self.terms.bv(width, 64);
+            let small = self.terms.cmp("bvult", by, limit);
+            let large = self.terms.not(small);
+            self.site(large, line, Kind::Overflow);
+        }
+        if numbers.is_empty() {
+            return refuse(line, format!("`{op}` on these values"));
+        }
+        self.few(numbers, needs, line)
     }
 
     /// `op` on every pair of the literals that the operands may be.
@@ -2258,7 +2301,7 @@ impl<'w> Eval<'w> {
             }
         };
         let hi = hi + i128::from(inclusive);
-        if hi - lo > UNROLL as i128 {
+        if hi - lo > FOR_UNROLL {
             return refuse(line, format!("a `for` of {} iterations without an interleaving point", hi - lo));
         }
         let (stop, skip) = (self.stop, self.skip);

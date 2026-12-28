@@ -348,6 +348,51 @@ the same source gets the same verdict on a slow or busy one. A report of `undeci
 machine` comes from the 15-minute guard against a hung solver and says
 nothing about the claim.
 
+## Specs
+
+`danger prove FILE.dg --spec NAME` proves each invariant of `spec NAME` by
+induction over its actions, with the state symbolic: every initial state
+satisfies it, and from any state that satisfies the spec's invariants and
+lemmas, every action whose guard holds, at every value of its parameters,
+leads to a state that satisfies them again. The state is never explored,
+so the proof covers every value of the params. A file with specs and no
+process proves its only spec without `--spec`.
+
+```rust
+param N: u64 = 3;
+spec Two {
+    var x: u64 = 0;
+    var y: u64 = 0;
+    action up() when x < N { x += 1; y += 1; }
+    action down(k: u64 in 0..N) when x >= k { x -= k; y -= k; }
+    invariant le: y <= N;
+    lemma same: x == y;        // a helper invariant, proved with the others
+}
+```
+
+`le` alone is not inductive: from `x == 6, y == 7` (with `N == 7`) the
+action `up` breaks it. The search finds the helper `Two.x == Two.y` by
+itself, and a `lemma` in the spec, or `--try 'Two.x == Two.y'`, gives it.
+A fact names a variable as `SPEC.var`. When a fact or a claim is not
+inductive, the report names the action and the state before it, and the
+state it leaves:
+
+```text
+not_inductive: it may be true, but it is not inductive across the step of `up` at line 5
+    stuck at the step of up at line 5, whenever
+        Two.x == 6 && N == 7
+    which leaves
+        Two.x == 7 && Two.y == 7
+```
+
+A claim that a run breaks gets the run, action by action. The helper facts go
+to `FILE.SPEC.proof`. An action parameter takes the type written after its
+name, or the type of what bounds its domain, or `u64`; an empty range leaves
+the action disabled, as the explorer has it. Variables of any type the prover
+reads may be used, and arrays of a few thousand words and calls to the file's
+pure functions, whose loops over literal ranges are unrolled, go into the
+query. `property` claims of a spec stay with `danger check --spec NAME`.
+
 ## Saved facts
 
 `danger prove lock.dg` cuts the helper facts to a few that still prove every

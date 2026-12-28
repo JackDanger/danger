@@ -109,9 +109,9 @@ temporal    := expr "leads_to" expr
 fair        := "fair" ("weak" | "strong") action_path ";"
 action_path := IDENT ["[" expr "]"] ["." IDENT]
 
-spec        := "spec" IDENT "{" {mvar | action | invariant | property} "}"
+spec        := "spec" IDENT "{" {mvar | action | invariant | lemma | property} "}"
 action      := ["fair" ["strong"]] "action" IDENT "(" [binding {"," binding}] ")" ["when" expr] block
-binding     := IDENT "in" expr
+binding     := IDENT [":" type] "in" expr
 refines     := "refines" IDENT "{" IDENT ":" expr {"," IDENT ":" expr} [","] "}"
 monitor     := "monitor" IDENT "observes" type "{" {mvar | state} "}"
 

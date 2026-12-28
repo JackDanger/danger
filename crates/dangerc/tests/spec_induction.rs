@@ -1,0 +1,143 @@
+//! `danger prove` on a `spec`: each invariant by induction over the spec's actions, with its state
+//! symbolic, through the real command and a real Z3.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+const TWO: &str = "param N: u64 = 3;
+spec Two {
+    var x: u64 = 0;
+    var y: u64 = 0;
+    action up() when x < N { x += 1; y += 1; }
+    action down(k: u64 in 0..N) when x >= k { x -= k; y -= k; }
+    invariant le: y <= N;
+}
+";
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str, source: &str) -> Dir {
+        assert!(
+            Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()),
+            "install z3 and put it on PATH: without it this test checks nothing"
+        );
+        let dir = std::env::temp_dir().join(format!("danger-spec-{name}-{}", std::process::id()));
+        let _ = fs::create_dir(&dir);
+        fs::write(dir.join("m.dg"), source).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+        Dir(dir)
+    }
+
+    fn proof(&self, spec: &str) -> Option<String> {
+        fs::read_to_string(self.0.join(format!("m.{spec}.proof"))).ok()
+    }
+
+    fn run(&self, command: &str, args: &[&str]) -> (i32, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_danger")).current_dir(&self.0).args([command, "m.dg"]).args(args).output().unwrap();
+        (out.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    fn prove(&self, args: &[&str], code: i32) -> String {
+        let (got, text) = self.run("prove", args);
+        assert_eq!(got, code, "danger prove {args:?}\n{text}");
+        text
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        if let Ok(all) = fs::read_dir(&self.0) {
+            for entry in all.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+#[test]
+fn a_spec_invariant_is_proved_for_every_size_with_a_helper_fact_that_is_saved() {
+    let dir = Dir::new("helped", TWO);
+    let text = dir.prove(&[], 0);
+    assert!(text.contains("invariant `le`: proved for runs of every length and every N"), "{text}");
+    let saved = dir.proof("Two").expect("the proof of a spec is kept beside the file, under the spec's name");
+    assert!(saved.contains("fact Two.x == Two.y;"), "{saved}");
+    assert!(dir.proof("").is_none() && !dir.0.join("m.proof").exists());
+    let text = dir.prove(&["--check"], 0);
+    assert!(text.contains("is current"), "{text}");
+}
+
+#[test]
+fn a_fact_that_is_not_inductive_names_the_action_and_the_state_before_it() {
+    let dir = Dir::new("cti", TWO);
+    let text = dir.prove(&["--fresh", "--try", "Two.x < 7"], 0);
+    assert!(text.contains("not inductive across the step of `up`"), "{text}");
+    assert!(text.contains("Two.x == 6"), "the state before the action: {text}");
+    assert!(text.contains("which leaves\n        Two.x == 7 && Two.y == 7"), "the state after it: {text}");
+    assert!(!text.contains("spec_state") && !text.contains("locked("), "the lowering does not show: {text}");
+}
+
+#[test]
+fn a_broken_invariant_has_a_run_of_actions() {
+    let dir = Dir::new("broken", &TWO.replace("invariant le: y <= N;", "invariant le: y <= N;\n    invariant small: x <= 2;\n    lemma same: x == y;"));
+    let text = dir.prove(&["--fresh"], 1);
+    assert!(text.contains("lemma `same`: proved"), "{text}");
+    assert!(text.contains("invariant `le`: proved"), "{text}");
+    assert!(text.contains("`small` is not proved: a run reaches a state that violates it"), "{text}");
+    assert!(text.contains("1. up at line 5\n      2. up at line 5\n      3. up at line 5\n"), "{text}");
+    assert!(text.contains("Two.x == 3 && Two.y == 3"), "{text}");
+}
+
+#[test]
+fn an_action_with_an_empty_domain_is_disabled_and_does_not_panic() {
+    let dir = Dir::new("empty", TWO);
+    let text = dir.prove(&[], 0);
+    assert!(text.contains("pass: `panic`: proved"), "with N = 0 the domain of `down` is empty: {text}");
+}
+
+#[test]
+fn a_long_array_and_pure_functions_with_loops_go_into_the_induction() {
+    let source = "fn released(w: [u64; 1184], r: u64) -> [u64; 1184] {
+    let mut v: [u64; 1184] = w;
+    for x in 0..2u64 {
+        let h: usize = (32 + 4 * r + x) as usize;
+        if v[h] == 1 && v[(8 * x + 5) as usize] > 0 {
+            v[h] = 0;
+            v[(8 * x + 5) as usize] -= 1;
+            if v[(8 * x + 5) as usize] == 0 { v[(8 * x + 7) as usize] = 1; v[66] = v[66] | (1 << x); }
+        }
+    }
+    v
+}
+fn first() -> [u64; 1184] {
+    let mut v: [u64; 1184] = [0; 1184];
+    for x in 0..2usize { v[8 * x + 5] = 2; v[32 + x] = 1; v[36 + x] = 1; }
+    v
+}
+spec World {
+    var world: [u64; 1184] = first();
+    action release(r in 0..2) { world = released(world, r); }
+    invariant tombstones: (world[7] == 0 || world[5] == 0) && (world[15] == 0 || world[13] == 0);
+    invariant untouched: world[1000] == 0;
+    invariant dropped: world[66] <= 3;
+}
+";
+    let dir = Dir::new("world", source);
+    let text = dir.prove(&["--fresh"], 0);
+    assert!(text.contains("invariant `tombstones`: proved for runs of every length"), "{text}");
+    assert!(text.contains("invariant `untouched`: proved for runs of every length"), "{text}");
+    assert!(text.contains("invariant `dropped`: proved for runs of every length"), "a literal shifted by a word: {text}");
+}
+
+#[test]
+fn a_file_of_several_specs_names_the_one_to_prove() {
+    let dir = Dir::new("several", &format!("{TWO}spec One {{ var z: u8 = 0; action a() when z < 2 {{ z += 1; }} invariant z_small: z <= 2; }}\n"));
+    let (code, text) = dir.run("prove", &[]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("name the one to prove with --spec (Two, One)"), "{text}");
+    let text = dir.prove(&["--spec", "One"], 0);
+    assert!(text.contains("invariant `z_small`: proved"), "{text}");
+    assert!(dir.proof("One").is_some());
+}

@@ -298,8 +298,11 @@ pub struct Action {
     pub name: String,
     pub fair: Option<Fairness>,
     pub params: Vec<(String, Tokens)>,
+    /// The type written for each parameter, as in `action take(k: u64 in 0..N)`.
+    pub types: Vec<Option<Tokens>>,
     pub guard: Option<Tokens>,
     pub body: Tokens,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,7 +318,10 @@ pub struct Spec {
     pub vars: Vec<Var>,
     pub actions: Vec<Action>,
     pub invariants: Vec<Invariant>,
+    /// Helper invariants for `danger prove --spec`, which proves them with the invariants.
+    pub lemmas: Vec<Invariant>,
     pub properties: Vec<Property>,
+    pub line: u32,
 }
 
 /// `refines SPEC { var: EXPR, .. }`: maps the program's state to each of the spec's variables.
