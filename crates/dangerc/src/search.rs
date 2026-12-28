@@ -208,7 +208,7 @@ impl<'s> Checker<'s> {
 }
 
 /// Runs `cmd` to its end, or gives up and stops it after `time`.
-fn within(mut cmd: Command, time: Duration) -> std::io::Result<Option<ExploreOutput>> {
+pub(crate) fn within(mut cmd: Command, time: Duration) -> std::io::Result<Option<ExploreOutput>> {
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let all = |from: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {

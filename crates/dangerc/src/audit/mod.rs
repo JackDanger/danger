@@ -10,7 +10,7 @@ mod tests;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::ast::{Expectation, Only, Program, Property, StmtKind, Tokens, Verdict};
 use crate::lexer::render;
@@ -106,10 +106,19 @@ pub struct Audit {
     pub stale: Vec<(String, u32, String)>,
     pub build_seconds: f64,
     pub run_seconds: f64,
+    /// Whether the unoptimized checker took longer than building an optimized one does.
+    long: bool,
 }
 
-/// How the checker is built. A quick one compiles in a fraction of the time and runs slower, so it
-/// gives up on a model of more than a few thousand states.
+/// How long an unoptimized checker may run, which is about as long as the optimizer takes. That is a
+/// few times as long as the build without it took, and never less than this.
+const SOON: Duration = Duration::from_millis(1500);
+const OPTIMIZING: u32 = 3;
+/// A quick audit is bounded by its states.
+const UNBOUNDED: Duration = Duration::from_secs(600);
+
+/// How the checker is built. A quick one compiles in a fraction of the time and runs slower. What it
+/// answers is the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Build {
     Quick,
@@ -222,15 +231,17 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     if let Some(states) = request.states {
         options.extend(["--max-states".to_string(), states.to_string()]);
     }
-    let mut build = Build::Quick;
-    if request.states.is_none() {
-        let output = checker(source, &mut audit, &[], &[], build)?;
-        read(&output, &mut audit)?;
+    if request.quick {
+        options.push("--quick".to_string());
     }
-    if !request.quick && (request.states.is_some() || !audit.finished()) {
-        build = Build::Optimized;
-        let output = checker(source, &mut audit, &[], &options, build)?;
-        read(&output, &mut audit)?;
+    let hint = source.crate_dir.join(format!("audit-long-{}-{}", audit.variants.join("+"), audit.model.as_deref().unwrap_or_default()));
+    audit.long = !request.quick && hint.exists();
+    let output = checker(source, &mut audit, &[], &options)?;
+    read(&output, &mut audit)?;
+    if audit.long && Duration::from_secs_f64(audit.run_seconds) < SOON / 4 {
+        let _ = std::fs::remove_file(&hint);
+    } else if audit.long {
+        let _ = std::fs::write(&hint, "");
     }
     audit.accept(&source.program, request);
     if request.quick {
@@ -239,13 +250,13 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     }
     audit.name_apart(&source.text);
     let first = std::mem::take(&mut audit.suggestions);
-    confirm(source, &mut audit, first, &options, build);
+    confirm(source, &mut audit, first, &options);
     let mut spares = std::mem::take(&mut audit.spares);
     for spare in &mut spares {
         spare.breaks.retain(|k| !audit.suggestions.iter().any(|s| s.breaks.contains(k)));
     }
     spares.retain(|s| !s.breaks.is_empty());
-    confirm(source, &mut audit, spares, &options, build);
+    confirm(source, &mut audit, spares, &options);
     Ok(audit)
 }
 
@@ -310,15 +321,11 @@ impl Audit {
         }
     }
 
-    /// Whether a larger bound could not decide more.
-    fn finished(&self) -> bool {
-        self.stopped.as_ref().is_none_or(|(how, _, _)| how != "undecided") && self.cut.is_none() && !self.findings.iter().any(|f| f.status == Status::Undecided)
-    }
 }
 
 /// Checks the suggested claims as the source would state them, and keeps those that the original
 /// keeps and that a break they are meant for fails.
-fn confirm(source: &Source, audit: &mut Audit, mut claims: Vec<Suggestion>, options: &[String], build: Build) {
+fn confirm(source: &Source, audit: &mut Audit, mut claims: Vec<Suggestion>, options: &[String]) {
     let starts = |line: u32| source.text.lines().nth(line as usize - 1).unwrap_or_default().split_whitespace().next();
     claims.retain(|s| s.before.is_none_or(|line| !matches!(starts(line), Some("proc" | "machine" | "daemon" | "unfair" | "fn"))));
     let mut waiting = vec![claims];
@@ -329,8 +336,8 @@ fn confirm(source: &Source, audit: &mut Audit, mut claims: Vec<Suggestion>, opti
         let only: Vec<String> = claims.iter().flat_map(|s| &s.breaks).map(|k| (k + 1).to_string()).collect();
         let mut options = options.to_vec();
         options.extend(["--no-suggest".to_string(), "--only".to_string(), only.join(",")]);
-        let mut again = Audit { variants: audit.variants.clone(), model: audit.model.clone(), ..Audit::default() };
-        let run = checker(source, &mut again, &claims, &options, build).and_then(|output| read(&output, &mut again));
+        let mut again = Audit { variants: audit.variants.clone(), model: audit.model.clone(), long: audit.long, ..Audit::default() };
+        let run = checker(source, &mut again, &claims, &options).and_then(|output| read(&output, &mut again));
         audit.build_seconds += again.build_seconds;
         audit.run_seconds += again.run_seconds;
         let before = claims.len();
@@ -430,21 +437,40 @@ fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -
     Ok(target.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)))
 }
 
-/// Builds the checker and runs it.
-fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String], build: Build) -> Result<String, String> {
-    let started = Instant::now();
+/// Builds the checker and runs it. Most audits are over before an optimized checker would be built.
+fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String]) -> Result<String, String> {
+    let mut started = Instant::now();
     let text = lowered(source, audit, claims)?;
-    let binary = compiled(source, &audit.variants, &text, build)?;
-    audit.build_seconds += started.elapsed().as_secs_f64();
-    let started = Instant::now();
-    let quick = (build == Build::Quick).then_some("--quick");
-    let output = Command::new(&binary).args(quick).args(options).output().map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
-    audit.run_seconds += started.elapsed().as_secs_f64();
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() {
-        return Err(format!("the audit's checker stopped ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
+    let failed = |binary: &PathBuf, e: std::io::Error| format!("cannot run {}: {e}", binary.display());
+    let mut done = None;
+    if !audit.long {
+        let binary = compiled(source, &audit.variants, &text, Build::Quick)?;
+        let built = started.elapsed();
+        audit.build_seconds += built.as_secs_f64();
+        started = Instant::now();
+        let mut command = Command::new(&binary);
+        command.args(options);
+        let soon = if options.iter().any(|o| o == "--quick") { UNBOUNDED } else { SOON.max(built * OPTIMIZING) };
+        done = crate::search::within(command, soon).map_err(|e| failed(&binary, e))?;
+        audit.run_seconds += started.elapsed().as_secs_f64();
+        started = Instant::now();
     }
-    Ok(text)
+    let output = match done {
+        Some(output) => output,
+        None => {
+            audit.long = true;
+            let binary = compiled(source, &audit.variants, &text, Build::Optimized)?;
+            audit.build_seconds += started.elapsed().as_secs_f64();
+            started = Instant::now();
+            let output = Command::new(&binary).args(options).output().map_err(|e| failed(&binary, e))?.into();
+            audit.run_seconds += started.elapsed().as_secs_f64();
+            output
+        }
+    };
+    if output.exit_code != 0 {
+        return Err(format!("the audit's checker stopped ({}): {}", output.exit_code, output.stderr.trim()));
+    }
+    Ok(output.stdout)
 }
 
 /// Reads the checker's lines into the audit.
