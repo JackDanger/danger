@@ -340,6 +340,83 @@ impl<'a> Scope<'a> {
         ))
     }
 
+    pub(crate) fn resolve_custom_dst_elem(
+        &mut self,
+        types: &mut Inference,
+        id: ItemId,
+        args: &Arguments,
+        depth: usize,
+    ) -> Option<Ty>
+        requires ready { IsReady self.old types.old }
+        requires has { HasAll types.old.table args.now.terms }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfSome result (Has types.new.table) }
+    {
+        if depth > 8 {
+            return None;
+        }
+        let item = self.item(id).ok()?;
+        let alias_args;
+        let (target_id, target_args) = match item.kind() {
+            ItemKind::Type(_) => (id, args),
+            ItemKind::Alias(aliased_ty) => {
+                let Head::Named(next_id) = item.own_table().head_at(*aliased_ty) else {
+                    return None;
+                };
+                let next_ty =
+                    self.instantiate_for_custom_dst(types, item.own_table(), *aliased_ty, args);
+                alias_args = Arguments::of(types, next_ty);
+                (next_id, &alias_args)
+            }
+            _ => return None,
+        };
+        let target_item = self.item(target_id).ok()?;
+        let ItemKind::Type(def) = target_item.kind() else {
+            return None;
+        };
+        if def.is_enum() {
+            return None;
+        }
+        let variant = def.variants().first()?;
+        let marker = slice_marker_id();
+        let str_marker = str_marker_id();
+        for field in variant.fields() {
+            let fty = field.ty();
+            if !target_item.own_table().has(fty) {
+                continue;
+            }
+            let head = target_item.own_table().head_at(fty);
+            if head == Head::Named(marker) || head == Head::Named(str_marker) {
+                if let Some(&elem) = target_item.own_table().children_at(fty).first() {
+                    return Some(self.instantiate_for_custom_dst(
+                        types,
+                        target_item.own_table(),
+                        elem,
+                        target_args,
+                    ));
+                }
+            }
+            if let Head::Named(field_id) = head
+                && field_id != target_id
+                && matches!(self.custom_dst_elem_in_item(field_id, depth + 1), Ok(Some(_)))
+            {
+                let field_ty = self.instantiate_for_custom_dst(
+                    types,
+                    target_item.own_table(),
+                    fty,
+                    target_args,
+                );
+                let field_args = Arguments::of(types, field_ty);
+                if let Some(elem) =
+                    self.resolve_custom_dst_elem(types, field_id, &field_args, depth + 1)
+                {
+                    return Some(elem);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn custom_dst(&mut self, types: &mut Inference, written: Type<'a>) -> Option<(Ty, Ty)>
         requires { IsReady self.old types.old }
         ensures keeps { Continues self.old self.new types.old types.new }
@@ -362,20 +439,104 @@ impl<'a> Scope<'a> {
         };
         let id = self.item_named(path)?;
         let item = self.item(id).ok()?;
-        let (owner_id, elem_in_owner) = self.custom_dst_elem_in_item(id, 0).ok()??;
-        let owner_item = self.item(owner_id).ok()?;
-        let dst = self
-            .named_type(types, item, last_segment(path), Omitted::Defaults)
-            .ok()?;
-        let elem = if owner_id == id
-            || matches!(item.kind(), ItemKind::Alias(aliased_ty) if item.own_table().head_at(*aliased_ty) == Head::Named(owner_id))
-        {
+        if matches!(self.custom_dst_elem_in_item(id, 0), Ok(Some(_))) {
+            let dst = self
+                .named_type(types, item, last_segment(path), Omitted::Defaults)
+                .ok()?;
             let args = Arguments::of(types, dst);
-            self.instantiate_for_custom_dst(types, owner_item.own_table(), elem_in_owner, &args)
-        } else {
-            // Nested CustomDst (e.g. Tuple2VarULE -> MultiFieldsULE -> [u8]): instantiate concrete elem.
-            Arguments::new().apply(types, owner_item.own_table(), elem_in_owner)
+            let elem = self.resolve_custom_dst_elem(types, id, &args, 0)?;
+            return Some((dst, elem));
+        }
+        let ItemKind::Type(def) = item.kind() else {
+            return None;
         };
+        if !def.is_transparent() {
+            return None;
+        }
+        let tail_p = self.tail_dst_param(id, 0).ok()??;
+        let segment = last_segment(path);
+        let SegmentArguments::Angle(args) = segment.arguments() else {
+            return None;
+        };
+        let mut lt_args = Vec::new();
+        let mut term_args = Vec::new();
+        for index in 0..args.len() {
+            match args.element(index) {
+                GenericArgument::Lifetime(lt) => lt_args.push(lt),
+                other => term_args.push(other),
+            }
+        }
+        let &GenericArgument::Type(tail_written) = term_args.get(tail_p)? else {
+            return None;
+        };
+        let (elem, tail_arg_ty) = match tail_written.kind() {
+            TypeKind::Slice(inner) => {
+                let elem = self.ty(types, inner).ok()?;
+                let slice = self
+                    .wide_reference(types, tail_written.span(), Lifetime::Static, types::Access::Shared, Some(elem))
+                    .ok()?;
+                (elem, slice)
+            }
+            _ if self.is_str(tail_written) => {
+                let elem = types.leaf(Head::Scalar(Scalar::Int(types::IntTy::U8)));
+                let text = self
+                    .wide_reference(types, tail_written.span(), Lifetime::Static, types::Access::Shared, None)
+                    .ok()?;
+                (elem, text)
+            }
+            _ => match self.unsized_subst_of(tail_written) {
+                Some(crate::scope::UnsizedSubst::Slice(elem)) => {
+                    let slice = self
+                        .wide_reference(types, tail_written.span(), Lifetime::Static, types::Access::Shared, Some(elem))
+                        .ok()?;
+                    (elem, slice)
+                }
+                Some(crate::scope::UnsizedSubst::Str) => {
+                    let elem = types.leaf(Head::Scalar(Scalar::Int(types::IntTy::U8)));
+                    let text = self
+                        .wide_reference(types, tail_written.span(), Lifetime::Static, types::Access::Shared, None)
+                        .ok()?;
+                    (elem, text)
+                }
+                _ => return None,
+            },
+        };
+        let mut lifetimes = Vec::new();
+        let needed_lts = item.generics().lifetimes().len();
+        for index in 0..needed_lts {
+            if let Some(&lt) = lt_args.get(index) {
+                lifetimes.push(self.lifetime(lt).ok()?);
+            } else {
+                lifetimes.push(self.elided(written.span()).ok()?);
+            }
+        }
+        let mut terms = Vec::new();
+        let parameters = item.generics().parameters();
+        for index in 0..parameters.len() {
+            match &parameters[index] {
+                types::Parameter::Type(_) => {
+                    if index == tail_p {
+                        terms.push(tail_arg_ty);
+                    } else if let Some(&GenericArgument::Type(w)) = term_args.get(index) {
+                        terms.push(self.ty(types, w).ok()?);
+                    } else {
+                        return None;
+                    }
+                }
+                types::Parameter::Const(_) => {
+                    if let Some(&w) = term_args.get(index) {
+                        terms.push(
+                            self.const_argument(types, w, item.generics().const_type(index))
+                                .ok()?,
+                        );
+                    } else {
+                        return None;
+                    }
+                }
+                types::Parameter::Witness(_) => return None,
+            }
+        }
+        let dst = types.make(Head::Named(id), lifetimes.as_slice(), terms.as_slice());
         Some((dst, elem))
     }
 

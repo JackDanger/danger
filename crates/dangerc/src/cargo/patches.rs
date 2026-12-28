@@ -17,7 +17,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tendril", &["0.4.3", "0.5.1"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
-    ("zerotrie", &["0.2.3", "0.2.4", "0.2.5"]),
     ("zerovec", &["0.11.5", "0.11.6", "0.11.8", "0.11.9"]),
 ];
 
@@ -404,19 +403,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             };
         }
         "##.to_string();
-            }
-        }
-        "zerotrie" => {
-            if out.contains("impl Borrow<$name<[u8]>> for $name<&[u8]> {") {
-                out = out
-                    .replace(
-                        "        impl Borrow<$name<[u8]>> for $name<&[u8]> {\n            #[inline]\n            fn borrow(&self) -> &$name<[u8]> {\n                self.as_borrowed()\n            }\n        }\n",
-                        "",
-                    )
-                    .replace(
-                        "            pub fn from_bytes(trie: &[u8]) -> &Self {\n                Self::transparent_ref_from_store(trie)\n            }",
-                        "            pub fn from_bytes(trie: &[u8]) -> &Self {\n                let _ = trie;\n                unimplemented!(\"ZeroTrie<[u8]>::from_bytes requires DST unsized coercions\")\n            }",
-                    );
             }
         }
         "zerovec" => {
