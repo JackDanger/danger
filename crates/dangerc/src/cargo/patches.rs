@@ -25,7 +25,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_locale_core", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
-    ("icu_provider", &["2.1.1", "2.2.0", "2.3.1", "2.4.0"]),
     ("inventory", &["0.3.25"]),
     ("iri-string", &["0.7.10"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
@@ -34,7 +33,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
-    ("ppv-lite86", &["0.2.21"]),
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rayon", &["1.12.0"]),
     ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
@@ -44,7 +42,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("serde_with", &["3.17.0", "3.20.0", "3.24.0"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
-    ("time", &["0.3.45", "0.3.47", "0.3.55"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
     ("tokio-postgres", &["0.7.18"]),
     ("tokio-tungstenite", &["0.26.2"]),
@@ -581,20 +578,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     );
             }
         }
-        "icu_provider" => {
-            if out.contains("pub trait MaybeAsVarULE {\n    /// The [`VarULE`] type for this data struct, or `[()]`\n    /// if it cannot be represented as [`VarULE`].\n    type EncodedStruct: ?Sized + VarULE;\n}") {
-                out = out.replace(
-                    "    type EncodedStruct: ?Sized + VarULE;",
-                    "    type EncodedStruct: ?Sized;",
-                );
-            }
-            if out.contains("M::DataStruct: ZeroFrom<'static, <M::DataStruct as MaybeAsVarULE>::EncodedStruct>,") {
-                out = out.replace(
-                    "M::DataStruct: ZeroFrom<'static, <M::DataStruct as MaybeAsVarULE>::EncodedStruct>,",
-                    "M::DataStruct: ZeroFrom<'static, <M::DataStruct as MaybeAsVarULE>::EncodedStruct>,\n    <M::DataStruct as MaybeAsVarULE>::EncodedStruct: zerovec::ule::VarULE,",
-                );
-            }
-        }
         "inventory" => {
             if out.contains("macro_rules! __do_submit") {
                 if let Some(idx) = out.find("macro_rules! __do_submit") {
@@ -785,11 +768,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     );
             }
         }
-        "ppv-lite86" => {
-            if out.contains("pub mod x86_64;") && out.contains("use self::generic as arch;") {
-                out = "#![no_std]\nmod soft;\nmod types;\npub use self::types::*;\npub mod generic;\nuse self::generic as arch;\npub use self::arch::{vec128_storage, vec256_storage, vec512_storage};\n".to_string();
-            }
-        }
         "rand" => {
             if out.contains("<[T] as Fill>::fill(self, rng)") {
                 out = out.replace(
@@ -887,17 +865,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
             if out.contains("push_utf8(Tendril::from_slice(") {
                 out = out.replace("Tendril::from_slice(", "Tendril::<fmt::UTF8, A>::from_slice(");
-            }
-        }
-        "time" => {
-            if out.contains("validate_version!(VERSION);") {
-                out = out.replace("validate_version!(VERSION);", "debug_assert!(VERSION <= 2);");
-            }
-            if out.contains("fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        items.as_slice().into()\n    }") {
-                out = out.replace(
-                    "fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        items.as_slice().into()\n    }",
-                    "fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        Self::Compound(items.iter().map(|item| Self::from(item.clone())).collect::<alloc::vec::Vec<_>>().into_boxed_slice())\n    }",
-                );
             }
         }
         "tokio" => {
@@ -1347,7 +1314,7 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("UleError::parse::<Self>()", "UleError::parse::<u8>()")
                     .replace(
                         "unsafe impl VarULE for str {",
-                        "unsafe impl VarULE for &'static str {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> {\n        core::str::from_utf8(bytes).map_err(|_| UleError::parse::<u8>())?;\n        Ok(())\n    }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { (*self).as_bytes() }\n}\n\nunsafe impl VarULE for &'static [u8] {\n    #[inline]\n    fn validate_bytes(_bytes: &[u8]) -> Result<(), UleError> { Ok(()) }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { *self }\n}\n\nunsafe impl VarULE for str {",
+                        "unsafe impl VarULE for &'static str {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> {\n        core::str::from_utf8(bytes).map_err(|_| UleError::parse::<u8>())?;\n        Ok(())\n    }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { (*self).as_bytes() }\n}\n\nunsafe impl<T: ULE> VarULE for &'static [T] {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> { T::validate_bytes(bytes) }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { T::slice_as_bytes(self) }\n}\n\nunsafe impl VarULE for str {",
                     );
             }
             if out.contains("pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<")
