@@ -149,9 +149,6 @@ const OWN: &str = "own";
 /// The most work on a question without z3, about 20 ms, since what takes longer seldom ends, and how
 /// much of it counts as one unit of z3's.
 const MOST: u64 = 300_000;
-/// How many tries for nothing it takes to pause them, and how many questions a pause lasts at most.
-const PATIENCE: u32 = 3;
-const PAUSE: u32 = 50;
 /// The most work on what a question rests on, which is asked of few and saves much.
 const CORE: u64 = 10_000_000;
 const SCALE: u64 = 50;
@@ -266,29 +263,6 @@ pub struct Solver {
     pub alone: Alone,
     /// Whether to ask z3 everything.
     pub off: bool,
-    /// How it went without z3 lately, where only a counterexample counts and elsewhere.
-    luck: [Luck; 2],
-}
-
-/// Whether to try a question without z3. After a few tries in a row for nothing most are left out,
-/// until one is of use again.
-#[derive(Default)]
-struct Luck {
-    wasted: u32,
-    pause: u32,
-}
-
-impl Luck {
-    fn try_it(&mut self) -> bool {
-        let now = self.pause == 0;
-        self.pause = self.pause.saturating_sub(1);
-        now
-    }
-
-    fn went(&mut self, well: bool) {
-        self.wasted = if well { 0 } else { self.wasted + 1 };
-        self.pause = if self.wasted > PATIENCE { self.wasted.min(PAUSE) } else { 0 };
-    }
 }
 
 /// What counts without z3's word for it.
@@ -323,7 +297,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, fixed: false, own: own::Own::new(), alone: Alone::Shown, off: !own::wanted(), luck: Default::default() })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, fixed: false, own: own::Own::new(), alone: Alone::Shown, off: !own::wanted() })
     }
 
     /// Gives up at `guard` from here on.
@@ -523,8 +497,7 @@ impl Solver {
 
     /// The answer without z3, if there is one that counts here.
     fn by_itself(&mut self, meter: &Meter) -> Result<Option<Verdict>, Halt> {
-        let which = usize::from(self.alone == Alone::Shown);
-        if self.off || !self.luck[which].try_it() {
+        if self.off {
             return Ok(None);
         }
         let found = self.own.check(&self.script, MOST);
@@ -532,12 +505,8 @@ impl Solver {
         let verdict = match found {
             Some(true) if self.alone != Alone::None => Verdict::Sat,
             Some(false) if self.alone != Alone::Shown => Verdict::Unsat,
-            _ => {
-                self.luck[which].went(false);
-                return Ok(None);
-            }
+            _ => return Ok(None),
         };
-        self.luck[which].went(true);
         self.answered = OWN;
         Ok(Some(verdict))
     }
