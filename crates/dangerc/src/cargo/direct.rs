@@ -249,6 +249,18 @@ fn sources(root: &Path, entry: &Path, workspace: Option<&Path>) -> Result<Direct
                 link.display()
             ));
         }
+        // A plain checkout that links a module the library declares, as Rattle's
+        // own does (char.rt -> third_party), leaves it out of the pack, and the
+        // compiler then reports only a bare can't-read. Refuse here, with the fix.
+        if link.extension().is_some_and(|e| e == "rt") {
+            let target = std::fs::read_link(&link)
+                .map(|it| format!(" -> {}", it.display()))
+                .unwrap_or_default();
+            return Err(format!(
+                "{}{target} is a symlink, so the packed sources leave it out and the compiler can't read it. Use Bazel for linked Rattle sources, or check the crate through the compiler's own interface step on a dereferenced copy.",
+                link.display()
+            ));
+        }
     }
     Ok(DirectFiles {
         files: sources.files.into_iter().collect(),
