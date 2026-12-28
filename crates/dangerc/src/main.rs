@@ -343,6 +343,7 @@ enum Tier {
 }
 
 /// A parsed `.dg` file and where its generated crate lives.
+#[derive(Clone)]
 struct Source {
     file: PathBuf,
     display: String,
@@ -549,6 +550,15 @@ impl Source {
         self.generated(model, native, true)
     }
 
+    /// What rustc `said` when it refused the checker, told of the lines of the model.
+    fn explained(&self, model: Option<&str>, quick: &quick::Quick<'_>, said: &str) -> Option<String> {
+        let marked = quick.source.with_file_name("marked.rs");
+        let generated = self.marked(model, false).ok()?;
+        write_if_changed(&marked, &generated.checker).ok()?;
+        let output = quick.messages(&marked)?;
+        diagnose::explain(&self.display, &self.text, &generated.checker, &String::from_utf8_lossy(&output.stderr), said)
+    }
+
     fn checker_error(&self, dir: &Path) -> String {
         format!(
             "could not compile the checker for {}. See the Rust diagnostic above and the generated file {}.\n  \
@@ -593,13 +603,7 @@ impl Source {
                 return Ok(checker_cache::executable(&self.crate_dir, binary));
             }
             quick::Built::Refused(said) => {
-                let marked = self.crate_dir.join("src").join("marked.rs");
-                let explained = self.marked(None, false).ok().and_then(|generated| {
-                    write_if_changed(&marked, &generated.checker).ok()?;
-                    let output = quick.messages(&marked)?;
-                    diagnose::explain(&self.display, &self.text, &generated.checker, &String::from_utf8_lossy(&output.stderr), &said)
-                });
-                if let Some(explained) = explained {
+                if let Some(explained) = self.explained(None, &quick, &said) {
                     return Err(explained);
                 }
             }

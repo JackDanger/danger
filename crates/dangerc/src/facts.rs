@@ -13,7 +13,7 @@ use crate::lexer::{render, Kind, Token};
 use crate::{sugar, Invocation, Source};
 use danger_rt::claims;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Facts {
     conjuncts: Vec<Tokens>,
 }

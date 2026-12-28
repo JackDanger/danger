@@ -234,16 +234,13 @@ fn key(runtime: &Path, compiler: &Path) -> Option<String> {
     Some(sha256_bytes(&all)[..16].to_owned())
 }
 
-/// Builds these checkers side by side. None in place of any that only Cargo can build or explain.
-pub(crate) fn all(quick: &[Quick<'_>]) -> Vec<Option<(PathBuf, String)>> {
+/// Builds these checkers side by side.
+pub(crate) fn all(quick: &[Quick<'_>]) -> Vec<Built> {
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: Vec<std::sync::OnceLock<Option<(PathBuf, String)>>> = quick.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let done: Vec<std::sync::OnceLock<Built>> = quick.iter().map(|_| std::sync::OnceLock::new()).collect();
     let work = || {
         while let Some((k, one)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|k| Some((k, quick.get(k)?))) {
-            let _ = done[k].set(match one.build() {
-                Built::Checker(binary, said) => Some((binary, said)),
-                Built::Refused(_) | Built::Unknown => None,
-            });
+            let _ = done[k].set(one.build());
         }
     };
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)).min(quick.len());
@@ -252,5 +249,5 @@ pub(crate) fn all(quick: &[Quick<'_>]) -> Vec<Option<(PathBuf, String)>> {
         let _ = Runtime::of(first.runtime, first.shared);
     }
     std::thread::scope(|scope| (0..workers).for_each(|_| drop(scope.spawn(work))));
-    done.into_iter().map(|d| d.into_inner().flatten()).collect()
+    done.into_iter().map(|d| d.into_inner().unwrap_or(Built::Unknown)).collect()
 }

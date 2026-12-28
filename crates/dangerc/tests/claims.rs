@@ -788,3 +788,15 @@ fn a_brief_round_is_a_few_lines_and_names_what_is_open() {
     let refused = p.run("proc {", &["prove", "--brief"]);
     assert!(refused.code == 4 && refused.text.starts_with('{'), "{}", refused.text);
 }
+
+#[test]
+fn a_type_error_in_a_package_is_told_in_the_model_without_cargo() {
+    let p = Project::new("mistyped");
+    let good = "shared n: u32 = 0;\nproc p { store n = 1; }\ninvariant small: n <= 1;\nexpect [] => pass;\n";
+    p.package(&[("good", good), ("bad", &good.replace("store n = 1;", "let was: u32 = \"x\"; store n = was;"))]);
+    for args in [&["check"][..], &["test"]] {
+        let run = p.execute(args, &[]);
+        assert!(run.code != 0 && run.text.contains("src/bad.dg:2: mismatched types"), "{args:?}: {}", run.text);
+        assert!(!run.text.contains("check.rs") && !p.0.join("cache/danger-build/release").exists(), "{args:?}: {}", run.text);
+    }
+}

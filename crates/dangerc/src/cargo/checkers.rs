@@ -24,6 +24,8 @@ pub(crate) struct Batch {
 }
 
 struct Job {
+    source: Source,
+    model: Option<String>,
     /// The generated checker. Another run may write another over its file.
     text: String,
     features: Vec<String>,
@@ -32,6 +34,14 @@ struct Job {
     draft: Option<PathBuf>,
     /// Optimized by Cargo.
     binary: Option<PathBuf>,
+    /// Why the program does not compile, told of the lines of the model.
+    error: Option<String>,
+}
+
+impl Job {
+    fn needs_cargo(&self) -> bool {
+        self.draft.is_none() && self.error.is_none()
+    }
 }
 
 impl Batch {
@@ -77,11 +87,14 @@ impl Batch {
         self.jobs.insert(
             id.clone(),
             Job {
+                source: source.clone(),
+                model: model.map(str::to_owned),
                 text: generated.checker,
                 features,
                 weak: generated.weak,
                 draft: None,
                 binary: None,
+                error: None,
             },
         );
         Ok(id)
@@ -94,9 +107,16 @@ impl Batch {
         let started = Instant::now();
         let quick: Vec<Quick> = self.jobs.iter().zip(&sources).map(|((id, job), source)| self.quick(id, job, source, Made::Draft)).collect();
         let built = crate::quick::all(&quick);
-        let count = built.iter().flatten().count();
-        for ((id, job), built) in self.jobs.iter_mut().zip(built) {
-            if let Some((binary, said)) = built {
+        let count = built.iter().filter(|b| matches!(b, Built::Checker(..))).count();
+        let errors: Vec<Option<String>> = built
+            .iter()
+            .zip(&quick)
+            .zip(self.jobs.values())
+            .map(|((built, quick), job)| if let Built::Refused(said) = built { job.source.explained(job.model.as_deref(), quick, said) } else { None })
+            .collect();
+        for (((id, job), built), error) in self.jobs.iter_mut().zip(built).zip(errors) {
+            job.error = error;
+            if let Built::Checker(binary, said) = built {
                 eprint!("{said}");
                 job.draft = Some(crate::checker_cache::executable(&self.root.join(id), binary));
             }
@@ -131,7 +151,7 @@ impl Batch {
     }
 
     fn with_cargo(&mut self, inv: &Invocation) -> Result<(), String> {
-        let missing: Vec<String> = self.jobs.iter().filter(|(_, job)| job.draft.is_none()).map(|(id, _)| id.clone()).collect();
+        let missing: Vec<String> = self.jobs.iter().filter(|(_, job)| job.needs_cargo()).map(|(id, _)| id.clone()).collect();
         if missing.is_empty() {
             return Ok(());
         }
@@ -160,7 +180,7 @@ impl Batch {
             ])
             .arg(&manifest)
             .env("CARGO_TARGET_DIR", &self.target);
-        for (id, job) in self.jobs.iter().filter(|(_, job)| job.draft.is_none()) {
+        for (id, job) in self.jobs.iter().filter(|(_, job)| job.needs_cargo()) {
             for feature in &job.features {
                 cargo.arg("--features").arg(format!("{id}/{feature}"));
             }
@@ -211,7 +231,7 @@ impl Batch {
                 }
             }
         }
-        if !out.status.success() && self.jobs.values().all(|j| j.binary.is_some() || j.draft.is_some()) {
+        if !out.status.success() && self.jobs.values().all(|j| j.binary.is_some() || !j.needs_cargo()) {
             return Err(format!(
                 "Cargo failed after building local checkers ({}).",
                 out.status
@@ -229,6 +249,7 @@ impl Batch {
                 let failed = move || source.checker_error(&self.root.join(id));
                 Checker::drafted(source, &job.features, draft, Box::new(move || self.optimized(id).ok_or_else(failed)))
             }
+            (None, None) if job.error.is_some() => return Err(job.error.clone().unwrap_or_default()),
             (None, None) => return Err(source.checker_error(&self.root.join(id))),
         };
         Ok((checker, job.weak))
