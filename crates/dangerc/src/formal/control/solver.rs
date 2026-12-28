@@ -324,10 +324,25 @@ impl Solver {
         Ok(names.split_whitespace().map(|n| n.strip_prefix('h').and_then(|n| n.parse().ok())).collect())
     }
 
-    pub fn check(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+    /// Whether the script reads a long word by a division that is not a number, which the
+    /// [`DIVIDING`] ladder settles and the [`LADDER`] does not.
+    fn divides(&mut self) -> bool {
         self.whole = self.script.contains("(bvurem ").then(|| whole::read(&self.script));
-        let divides = matches!(&self.whole, Some(Some(w)) if w.divides);
-        self.climb(if divides { &DIVIDING } else { &LADDER }, meter)
+        matches!(&self.whole, Some(Some(w)) if w.divides)
+    }
+
+    pub fn check(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        let divides = self.divides();
+        let ladder: &[(&'static str, u64)] = if divides { &DIVIDING } else { &LADDER };
+        self.climb(ladder, meter)
+    }
+
+    /// The same question once more, with every rung's limit doubled, for one that [`Self::check`]
+    /// gave up on. Charged to `meter` like any other ask, so no attempt spends past its meter.
+    pub fn check_doubled(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        let ladder = if self.divides() { &DIVIDING[..] } else { &LADDER[..] };
+        let doubled: Vec<(&'static str, u64)> = ladder.iter().map(|&(command, most)| (command, most.saturating_mul(2))).collect();
+        self.climb(&doubled, meter)
     }
 
     /// Like [`Self::check`], where nothing was pushed since the last reset.
@@ -514,6 +529,47 @@ mod tests {
         }
         assert_eq!(Meter::new(9, Instant::now() - Duration::from_secs(1)).charge(1), Err(Halt::Clock));
         assert!(Halt::Clock.to_string().starts_with("undecided: ") && Halt::Work.to_string().starts_with("cannot prove: "));
+    }
+
+    /// A step ask whose first ladder gave up is asked once more with every rung doubled, and the
+    /// doubled ladder settles it. The formula is the pigeonhole of 12 pigeons in 11 holes: on the
+    /// pinned z3 its refutation counts about 15.3M units, past the last rung's 12M, so plain
+    /// `check` gives up and doubled limits have room. A meter that cannot pay for the asking
+    /// gives up too. The z3 answers the first run keeps, so the second run of this test is quick;
+    /// the first takes a while.
+    #[test]
+    fn an_ask_that_the_ladder_gave_up_on_is_settled_by_the_doubled_one() {
+        let (pigeons, holes) = (12, 11);
+        let mut script = String::new();
+        for i in 0..pigeons {
+            for j in 0..holes {
+                script.push_str(&format!("(declare-const p{i}_{j} Bool)\n"));
+            }
+        }
+        for i in 0..pigeons {
+            let at: Vec<String> = (0..holes).map(|j| format!("p{i}_{j}")).collect();
+            script.push_str(&format!("(assert (or {}))\n", at.join(" ")));
+        }
+        for j in 0..holes {
+            for a in 0..pigeons {
+                for b in a + 1..pigeons {
+                    script.push_str(&format!("(assert (not (and p{a}_{j} p{b}_{j})))\n"));
+                }
+            }
+        }
+        if crate::formal::z3::prepare().is_err() {
+            return;
+        }
+        let guard = Instant::now() + GUARD;
+        let meter = Meter::new(100_000_000, guard);
+        let Ok(mut z3) = Solver::start(guard) else { return };
+        z3.send(&script).unwrap();
+        assert_eq!(z3.check(&meter).unwrap(), Verdict::Unknown);
+        assert_eq!(z3.check_doubled(&meter).unwrap(), Verdict::Unsat);
+        assert!(meter.spent() >= 18_000_000, "the asking was charged to the meter, {}", meter.spent());
+        let Ok(mut again) = Solver::start(guard) else { return };
+        again.send(&script).unwrap();
+        assert_eq!(again.check_doubled(&Meter::new(1000, guard)), Err(Halt::Work));
     }
 
     /// Unsat cores must still be available after a reset.

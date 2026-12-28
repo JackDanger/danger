@@ -1324,7 +1324,18 @@ impl Search<'_, '_> {
                         self.assume(&mut z3, &settled, &mut declared)?;
                         told = true;
                     }
-                    let verdict = self.refute(&mut z3, &[t], &mut declared)?;
+                    let mut verdict = self.refute(&mut z3, &[t], &mut declared)?;
+                    if verdict == Verdict::Unknown && step.is_some() {
+                        // A step ask that the ladder gave up on is asked once more with every
+                        // rung doubled, while the meter pays for it, before the proof calls the
+                        // step one it could not rule out.
+                        z3.send(&format!("(push)\n(assert (or false (not {})))\n", self.terms.text(t)))?;
+                        verdict = match z3.check_doubled(self.meter) {
+                            Err(Halt::Work) => Verdict::Unknown,
+                            other => other?,
+                        };
+                        z3.send("(pop)\n")?;
+                    }
                     z3.send("(pop)\n")?;
                     real &= verdict == Verdict::Sat;
                     if real && !ends.is_empty() {
