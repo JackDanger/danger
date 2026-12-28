@@ -4,9 +4,11 @@
 //! Races small programs over the orderings that a compiler has to keep, and fails if a forbidden
 //! outcome shows.
 //!
-//! A row marked `allowed` is a control: it drops the ordering, so on weak hardware its outcome shows, and
-//! the run could have caught a missing barrier. With the argument `weak`, the run also fails when
-//! `mp relaxed` never shows, as it never does on x86-64 or under qemu.
+//! A row marked `allowed` drops an ordering that the program would need. The `plain` ones are controls: they
+//! use no atomic access, so on weak hardware their outcome shows, and the run could have caught a missing
+//! barrier. With the argument `weak`, the run also fails when `mp plain` never shows, as it never does on
+//! x86-64 or under qemu. The `relaxed` ones are no controls, since every atomic load is compiled as an
+//! acquiring one.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, mpsc};
@@ -149,6 +151,15 @@ fn disagree(s: &Shared, i: usize) -> bool {
     seen(s, 0, i) == 1 && seen(s, 1, i) == 0 && seen(s, 2, i) == 1 && seen(s, 3, i) == 0
 }
 
+/// Accesses that the compiler gives no ordering. They race, which only a control may do.
+fn put(cell: &AtomicU32) {
+    unsafe { cell.as_ptr().write_volatile(1) }
+}
+
+fn get(cell: &AtomicU32) -> u32 {
+    unsafe { cell.as_ptr().read_volatile() }
+}
+
 macro_rules! read {
     ($s:ident, $i:ident, $first:expr, $middle:expr, $second:expr) => {{
         let a = $first;
@@ -219,6 +230,12 @@ fn main() {
     let early: Body = |s, i| read!(s, i, y(s, i).load(Relaxed), {}, x(s, i).load(Relaxed));
 
     let rows: Vec<(&str, bool, Vec<Body>, fn(&Shared, usize) -> bool)> = vec![
+        ("mp plain", false, vec![
+            |s, i| { put(x(s, i)); put(y(s, i)); },
+            |s, i| read!(s, i, get(y(s, i)), {}, get(x(s, i))),
+        ], stale),
+        ("mp plain write, acquire", false, vec![|s, i| { put(x(s, i)); put(y(s, i)); }, take], stale),
+        ("mp release, plain read", false, vec![publish, |s, i| read!(s, i, get(y(s, i)), {}, get(x(s, i)))], stale),
         ("mp relaxed", false, vec![late, early], stale),
         ("mp release, relaxed read", false, vec![publish, early], stale),
         ("mp relaxed write, acquire", false, vec![late, take], stale),
@@ -245,6 +262,10 @@ fn main() {
             publish,
             |s, i| read!(s, i, y(s, i).compare_exchange(1, 2, Acquire, Acquire).unwrap_or(0), {}, x(s, i).load(Relaxed)),
         ], stale),
+        ("sb plain", false, vec![
+            |s, i| { put(x(s, i)); note(s, 0, i, get(y(s, i))); },
+            |s, i| { put(y(s, i)); note(s, 1, i, get(x(s, i))); },
+        ], both_missed),
         ("sb relaxed", false, vec![
             |s, i| { x(s, i).store(1, Relaxed); note(s, 0, i, y(s, i).load(Relaxed)); },
             |s, i| { y(s, i).store(1, Relaxed); note(s, 1, i, x(s, i).load(Relaxed)); },
@@ -292,7 +313,7 @@ fn main() {
         let verdict = match (forbidden, shown) {
             (true, 0) => "never, as it must be",
             (true, _) => "FORBIDDEN",
-            (false, _) if weak && name == "mp relaxed" && shown == 0 => "MISSING, so this run proves nothing",
+            (false, _) if weak && name == "mp plain" && shown == 0 => "MISSING, so this run proves nothing",
             (false, _) => "allowed",
         };
         right &= !verdict.starts_with(|c: char| c.is_uppercase());
