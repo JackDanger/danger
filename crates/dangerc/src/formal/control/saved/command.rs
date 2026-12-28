@@ -814,7 +814,9 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     if request.check || !request.tries.is_empty() {
         return Err("a proof by cases saves no facts, so it takes neither --check nor --try: state a fact as a `lemma` in the spec".into());
     }
-    let outcome = super::super::cases::prove(program, plan, spec)?;
+    // Overflows are a claim of their own, which `--only` may leave out.
+    let overflows = request.only.is_empty() || request.only.iter().any(|o| o == "overflow");
+    let outcome = super::super::cases::prove(program, plan, spec, overflows)?;
     let mut findings = Vec::new();
     let analysis = "z3-cases";
     let covered = outcome.covers.is_empty();
@@ -829,7 +831,28 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
         findings.push(Finding::error(module, analysis, None, format!("the split of `{action}` on {split} does not cover its steps: {why}")));
     }
     for cti in &outcome.panics {
-        findings.push(Finding::error(module, analysis, None, format!("a step may panic, from a state where every claim holds:\n{}", cti.text("    "))));
+        findings.push(Finding::error(module, analysis, None, format!("`panic` is not proved: a step may panic, from a state where every claim holds:\n{}", cti.text("    "))));
+    }
+    for cti in &outcome.overflows {
+        findings.push(Finding::error(module, analysis, None, format!("`overflow` is not proved: a step may overflow, from a state where every claim holds:\n{}", cti.text("    "))));
+    }
+    let gave_up = |what: &str, steps: &[String]| format!("`{what}` is not proved: z3 gave up on it across {} step{}: {}", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "));
+    if !outcome.unknown_panics.is_empty() {
+        findings.push(Finding::error(module, analysis, None, gave_up("panic", &outcome.unknown_panics)));
+    }
+    if !outcome.unknown_overflows.is_empty() {
+        findings.push(Finding::error(module, analysis, None, gave_up("overflow", &outcome.unknown_overflows)));
+    }
+    // From states where every claim holds, which is every reachable state once each claim is proved.
+    let all_proved = outcome.settled && outcome.claims.iter().all(|c| matches!(c.3, Fate::Proved)) && outcome.covers.is_empty();
+    let builtins_hold = |ctis: &[super::super::cases::Cti], unknown: &[String]| all_proved && ctis.is_empty() && unknown.is_empty();
+    let panic_proved = builtins_hold(&outcome.panics, &outcome.unknown_panics);
+    if panic_proved {
+        findings.push(Finding::pass(module, analysis, None, "`panic`: no step panics, for runs of every length, by cases (z3)".to_owned()));
+    }
+    let overflow_proved = overflows && builtins_hold(&outcome.overflows, &outcome.unknown_overflows);
+    if overflow_proved {
+        findings.push(Finding::pass(module, analysis, None, "`overflow`: no step overflows, for runs of every length, by cases (z3)".to_owned()));
     }
     let mut proved = 0;
     for (name, line, lemma, fate) in &outcome.claims {
@@ -857,9 +880,18 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
         findings.push(finding);
     }
     let all = outcome.claims.len();
-    let settled = proved == all && covered && outcome.panics.is_empty();
+    let settled = proved == all && covered && panic_proved && (overflow_proved || !overflows);
     let broken = outcome.claims.iter().any(|c| matches!(c.3, Fate::Initial(_)));
-    let headline = if settled { format!("proved by cases: {all} claims") } else { format!("not proved: {proved} of {all} claims by cases") };
+    // A spec's actions are processes that each take one lock and never wait inside it.
+    findings.push(Finding::pass(module, analysis, None, "`deadlock`: no state is stuck, since each step of a spec is one action under one lock that waits for nothing".to_owned()));
+    let open: Vec<&str> = [("`panic`", !panic_proved), ("`overflow`", overflows && !overflow_proved)].into_iter().filter(|o| o.1).map(|o| o.0).collect();
+    let headline = if settled {
+        format!("proved by cases: {all} claims, and that no step panics{}", if overflows { " or overflows" } else { "" })
+    } else if proved == all && covered {
+        format!("not proved: {}, though the {all} claims are proved by cases", open.join(" and "))
+    } else {
+        format!("not proved: {proved} of {all} claims by cases")
+    };
     let next = (!settled).then(|| "add a `lemma` to the spec that rules out each counterexample's state before, then run this again".to_owned());
     let _ = request;
     Ok(Answer { code: if settled { SETTLED } else if broken { BROKEN } else { UNDECIDED }, headline, findings, notes: outcome.notes, next, ..Answer::default() })

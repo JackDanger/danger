@@ -103,6 +103,14 @@ pub(crate) struct Outcome {
     pub covers: Vec<(String, String, Before)>,
     /// A panic that a step may reach: the case, the line, and the state.
     pub panics: Vec<Cti>,
+    /// An overflow that a step may reach, when overflows were asked about.
+    pub overflows: Vec<Cti>,
+    /// The steps where z3 gave up on whether a step panics, or overflows.
+    pub unknown_panics: Vec<String>,
+    pub unknown_overflows: Vec<String>,
+    /// Whether the panics and overflows were checked from states where every claim that is proved
+    /// holds, and no other: the last round broke no claim.
+    pub settled: bool,
     pub notes: Vec<String>,
 }
 
@@ -113,6 +121,10 @@ struct Answers {
     broken: Vec<(usize, Cti)>,
     unknown: Vec<usize>,
     panics: Vec<Cti>,
+    overflows: Vec<Cti>,
+    /// z3 gave up on whether the step panics, or overflows.
+    unknown_panic: bool,
+    unknown_overflow: bool,
     vacuous: bool,
     /// Every claim it would check has failed often enough already.
     skipped: bool,
@@ -120,7 +132,9 @@ struct Answers {
     millis: u128,
 }
 
-pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcome, String> {
+/// Proves the claims of `program` by the cases of `plan`, and that no step panics, and with
+/// `overflows` that none overflows either.
+pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str, overflows: bool) -> Result<Outcome, String> {
     let given = super::saved::ASSUMED.get().cloned().unwrap_or_default();
     let (extra, goals): (Vec<Goal<'_>>, Vec<Goal<'_>>) = super::stated(program).into_iter().partition(|g| given.iter().any(|n| n == g.name));
     let _ = EXTRA.set(extra.iter().map(|g| (g.name.to_owned(), g.line, g.expr.clone())).collect());
@@ -173,6 +187,9 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcom
     let mut alive: Vec<bool> = fates.iter().map(Option::is_none).collect();
     let mut rounds = 0;
     let mut panics = Vec::new();
+    let mut overflowed_ctis = Vec::new();
+    let (mut unknown_panics, mut unknown_overflows) = (Vec::new(), Vec::new());
+    let mut settled;
     let mut unknown: Vec<Vec<String>> = vec![Vec::new(); goals.len()];
     loop {
         rounds += 1;
@@ -200,6 +217,7 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcom
         let next = AtomicUsize::new(0);
         let found: Vec<AtomicUsize> = (0..goals.len() * actions.len()).map(|_| AtomicUsize::new(0)).collect();
         let panicked: Vec<AtomicUsize> = (0..actions.len()).map(|_| AtomicUsize::new(0)).collect();
+        let overflowed: Vec<AtomicUsize> = (0..actions.len()).map(|_| AtomicUsize::new(if overflows { 0 } else { CTIS })).collect();
         let results: Mutex<Vec<(usize, Answers)>> = Mutex::new(Vec::new());
         let failed: Mutex<Option<String>> = Mutex::new(None);
         let jobs = jobs().min(plan.cases.len()).max(1);
@@ -220,7 +238,7 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcom
                         }
                         let k = order[k];
                         let a = action_of[k];
-                        let caps = (&found[a * goals.len()..(a + 1) * goals.len()], &panicked[a]);
+                        let caps = (&found[a * goals.len()..(a + 1) * goals.len()], &panicked[a], &overflowed[a]);
                         match case(program, &base, plan, k, enabled[k].as_deref(), &goals, &alive, caps, spec, &mut z3) {
                             Ok(answers) => {
                                 if solver::tracing() {
@@ -232,7 +250,7 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcom
                                         if answers.vacuous {
                                             "ruled out by the claims".to_owned()
                                         } else {
-                                            format!("{} broken, {} unknown, {} panics", answers.broken.len(), answers.unknown.len(), answers.panics.len())
+                                            format!("{} broken, {} unknown, {} panics, {} overflows", answers.broken.len(), answers.unknown.len(), answers.panics.len(), answers.overflows.len())
                                         },
                                         answers.terms,
                                         answers.millis
@@ -257,6 +275,9 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcom
         let (mut built_cases, mut vacuous, mut skipped, mut most) = (0, 0, 0, 0);
         let mut broke = false;
         panics.clear();
+        overflowed_ctis.clear();
+        unknown_panics.clear();
+        unknown_overflows.clear();
         for u in &mut unknown {
             u.clear();
         }
@@ -270,6 +291,13 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcom
             }
             most = most.max(answers.terms);
             panics.extend(answers.panics.into_iter().take(CTIS.saturating_sub(panics.len())));
+            overflowed_ctis.extend(answers.overflows.into_iter().take(CTIS.saturating_sub(overflowed_ctis.len())));
+            if answers.unknown_panic {
+                unknown_panics.push(plan.cases[k].shown.clone());
+            }
+            if answers.unknown_overflow {
+                unknown_overflows.push(plan.cases[k].shown.clone());
+            }
             for (g, cti) in answers.broken {
                 if alive[g] {
                     match fates[g].get_or_insert_with(|| Fate::Broken(Vec::new())) {
@@ -288,6 +316,7 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcom
             plan.cases.len(),
             started.elapsed().as_secs_f64()
         ));
+        settled = !broke;
         if !broke {
             break;
         }
@@ -311,7 +340,7 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcom
             (goal.name.to_owned(), goal.line, goal.lemma, fate)
         })
         .collect();
-    Ok(Outcome { claims, covers, panics, notes })
+    Ok(Outcome { claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes })
 }
 
 /// The order in which to take cases: the actions in turn, and within an action a stride through its
@@ -371,13 +400,21 @@ fn assumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goal<
     Ok(out)
 }
 
+/// What a query of a case asks of the state after its step.
+#[derive(Clone, Copy)]
+enum Want {
+    Claim(usize),
+    NoPanic,
+    NoOverflow,
+}
+
 /// One case in one round.
 #[allow(clippy::too_many_arguments)]
-fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Option<&[Token]>, goals: &[Goal<'_>], alive: &[bool], (found, panicked): (&[AtomicUsize], &AtomicUsize), spec: &str, z3: &mut Solver) -> Result<Answers, String> {
+fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Option<&[Token]>, goals: &[Goal<'_>], alive: &[bool], (found, panicked, overflowed): (&[AtomicUsize], &AtomicUsize, &AtomicUsize), spec: &str, z3: &mut Solver) -> Result<Answers, String> {
     let started = Instant::now();
     let mut out = Answers::default();
     let label = format!("case {}", plan.cases[k].shown);
-    if (0..goals.len()).all(|g| !alive[g] || found[g].load(Ordering::Relaxed) >= CTIS) && panicked.load(Ordering::Relaxed) >= CTIS {
+    if (0..goals.len()).all(|g| !alive[g] || found[g].load(Ordering::Relaxed) >= CTIS) && panicked.load(Ordering::Relaxed) >= CTIS && overflowed.load(Ordering::Relaxed) >= CTIS {
         out.skipped = true;
         return Ok(out);
     }
@@ -428,19 +465,25 @@ fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Optio
                 size(&terms, &panics)
             );
         }
-        let mut wanted: Vec<(Option<usize>, T)> = Vec::new();
+        let mut wanted: Vec<(Want, T)> = Vec::new();
         // A claim with enough counterexamples already fails this round: the next asks again.
         let wanted_goal = |g: usize| alive[g] && found[g].load(Ordering::Relaxed) < CTIS;
         for (g, goal) in goals.iter().enumerate().filter(|(g, _)| wanted_goal(*g)) {
             let c = infer::claim(&system, &mut terms, (&t.next, Some(&system.state)), goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
             given.extend(c.overflows.iter().map(|s| terms.not(s.when)));
-            wanted.push((Some(g), c.holds));
+            wanted.push((Want::Claim(g), c.holds));
         }
         let panics: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Panic).map(|s| s.when).collect();
         if !panics.is_empty() && panicked.load(Ordering::Relaxed) < CTIS {
             let any = terms.or(&panics);
             let safe = terms.not(any);
-            wanted.push((None, safe));
+            wanted.push((Want::NoPanic, safe));
+        }
+        let overflows: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Overflow).map(|s| s.when).collect();
+        if !overflows.is_empty() && overflowed.load(Ordering::Relaxed) < CTIS {
+            let any = terms.or(&overflows);
+            let fits = terms.not(any);
+            wanted.push((Want::NoOverflow, fits));
         }
         let before = shown(&system, &mut terms, &system.state, spec);
         let mut after = shown(&system, &mut terms, &t.next, spec);
@@ -454,30 +497,45 @@ fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Optio
             continue;
         }
         for (g, w) in wanted {
-            match solver::labelled(&label, || witness(z3, &terms, &given, w, &words, before.len()))? {
+            let answer = solver::labelled(&label, || witness(z3, &terms, &given, w, &words, before.len()))?;
+            // Where z3 gives up on every site of a kind at once, it is asked of fewer at a time.
+            let answer = match (answer, g) {
+                (Some(Err(())), Want::NoPanic) if panics.len() > 1 => solver::labelled(&label, || parted(z3, &mut terms, &given, &panics, &words, before.len()))?,
+                (Some(Err(())), Want::NoOverflow) if overflows.len() > 1 => solver::labelled(&label, || parted(z3, &mut terms, &given, &overflows, &words, before.len()))?,
+                (answer, _) => answer,
+            };
+            match answer {
                 None => {}
-                Some(Err(())) => {
-                    if let Some(g) = g {
-                        out.unknown.push(g);
-                    }
-                }
+                Some(Err(())) => match g {
+                    Want::Claim(g) => out.unknown.push(g),
+                    Want::NoPanic => out.unknown_panic = true,
+                    Want::NoOverflow => out.unknown_overflow = true,
+                },
                 Some(Ok(values)) => {
                     let (pre, post) = values.split_at(before.len());
                     let wraps = post.last().is_some_and(|v| *v != 0);
                     let post = &post[..post.len() - 1];
                     let cti = Cti { step: shown_case.clone(), before: nonzero(&before, pre), changed: changes(&before, pre, post), wraps };
                     if solver::tracing() {
-                        let what = g.map_or_else(|| "a panic".to_owned(), |g| format!("`{}`", goals[g].name));
+                        let what = match g {
+                            Want::Claim(g) => format!("`{}`", goals[g].name),
+                            Want::NoPanic => "a panic".to_owned(),
+                            Want::NoOverflow => "an overflow".to_owned(),
+                        };
                         eprintln!("danger prove: counterexample to {what}:\n{}", cti.text("    "));
                     }
                     match g {
-                        Some(g) => {
+                        Want::Claim(g) => {
                             found[g].fetch_add(1, Ordering::Relaxed);
                             out.broken.push((g, cti));
                         }
-                        None => {
+                        Want::NoPanic => {
                             panicked.fetch_add(1, Ordering::Relaxed);
                             out.panics.push(cti);
+                        }
+                        Want::NoOverflow => {
+                            overflowed.fetch_add(1, Ordering::Relaxed);
+                            out.overflows.push(cti);
                         }
                     }
                 }
@@ -583,6 +641,36 @@ fn witness(z3: &mut Solver, terms: &Terms, given: &[T], holds: T, words: &[(Stri
             Ok(Some(Ok(values)))
         }
     }
+}
+
+/// The most queries that [`parted`] asks of one step.
+const PARTS: usize = 256;
+
+/// [`witness`] of no site of `sites`, asked of a group of them at a time, each group halved where z3
+/// gives up on it: None if no site can happen, a state where one does, or `Err` if z3 gave up on a
+/// site by itself or the queries ran out.
+fn parted(z3: &mut Solver, terms: &mut Terms, given: &[T], sites: &[T], words: &[(String, T)], zeroable: usize) -> Result<Option<Result<Vec<u64>, ()>>, String> {
+    let mut groups: Vec<&[T]> = sites.chunks(32).rev().collect();
+    let (mut asked, mut gave_up) = (0, false);
+    while let Some(group) = groups.pop() {
+        if asked >= PARTS {
+            return Ok(Some(Err(())));
+        }
+        asked += 1;
+        let any = terms.or(group);
+        let none = terms.not(any);
+        match witness(z3, terms, given, none, words, zeroable)? {
+            None => {}
+            Some(Ok(values)) => return Ok(Some(Ok(values))),
+            Some(Err(())) if group.len() > 1 => {
+                let (a, b) = group.split_at(group.len() / 2);
+                groups.push(b);
+                groups.push(a);
+            }
+            Some(Err(())) => gave_up = true,
+        }
+    }
+    Ok(gave_up.then_some(Err(())))
 }
 
 /// Each scalar of the spec's state in `state`, by the name that the spec gives it.

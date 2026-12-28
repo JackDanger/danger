@@ -483,6 +483,17 @@ so a proof holds whether or not a step overflows, and a counterexample says
 when it rests on an overflow. `DANGER_PROVE_JOBS` (2 by default) proves that
 many cases at once, and `DANGER_PROVE_TRACE` prints a line for each.
 
+A proof by cases also answers for the built-in claims. `panic` and `overflow`
+are proved when no step of any case can panic or overflow, from a state where
+the claims hold. That is every reachable state, and only once every claim is
+proved. Where z3 gives up on all the sites of a step at once, the sites are
+asked about 32 at a time, and each group is halved where it still gives up.
+`deadlock` holds by construction: each step is one action under one lock.
+`--only` without `overflow` leaves overflows out. A spec whose invariants are
+`true`, and whose actions may set any word, proves that a function is total:
+`proof_total.dg` proves that none of its 16 procedures panics or overflows, for
+every state and input, in 5 s.
+
 ### One claim
 
 `danger prove FILE.dg --only CLAIM` proves `CLAIM` alone, which may be a built-in

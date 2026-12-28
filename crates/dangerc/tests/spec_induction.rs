@@ -259,8 +259,10 @@ fn only_one_claim_is_proved_with_the_lemmas_it_assumes() {
     let text = alone.prove(&["--only", "le", "--assume", "same"], 0);
     assert!(text.contains("assumed `same`, which an earlier run of this file proved") && !text.contains("lemma `same`: proved"), "{text}");
     assert!(text.contains("invariant `le`: proved"), "{text}");
-    let text = dir.prove(&["--only", "overflow"], 0);
-    assert!(text.contains("`overflow` is proved") && !text.contains("__dg_only"), "a built-in claim alone: {text}");
+    let text = dir.prove(&["--only", "overflow"], 2);
+    assert!(text.contains("`overflow` is not proved: a step may overflow") && !text.contains("__dg_only"), "a built-in claim alone, from any state: {text}");
+    let text = dir.prove(&["--only", "overflow", "--assume", "le", "--assume", "same"], 0);
+    assert!(text.contains("`overflow`: no step overflows") && text.contains("`overflow` is proved"), "a built-in claim from the lemmas: {text}");
     let (code, text) = dir.run("prove", &["--only", "nope"]);
     assert_eq!(code, 4, "{text}");
     assert!(text.contains("no claim of m.dg has that name"), "{text}");
@@ -275,4 +277,23 @@ fn check_prove_and_test_prove_a_spec() {
     let (code, text) = dir.run("test", &[]);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("proved le"), "{text}");
+}
+
+#[test]
+fn a_proof_by_cases_proves_that_no_step_panics_or_overflows() {
+    let spec = |body: &str| format!("spec Tot {{\n    var a: [u64; 4] = [0; 4];\n    var last: u64 = 0;\n    action set(k in 0..4u64, v in 0..18446744073709551615u64) {{ a[k as usize] = v; }}\n    action use_it(k in 0..4u64) {{ {body} }}\n    invariant ran: true;\n}}\n");
+    let fine = Dir::new("total-fine", &spec("if a[k as usize] < 4 { last = a[a[k as usize] as usize] % 7 + 1; } else { if a[k as usize] < 1000 { last = a[k as usize] * 3; } }"));
+    let text = fine.prove(&["--cases"], 0);
+    assert!(text.contains("`panic`: no step panics, for runs of every length, by cases"), "{text}");
+    assert!(text.contains("`overflow`: no step overflows, for runs of every length, by cases"), "{text}");
+    assert!(text.contains("`deadlock`: no state is stuck"), "{text}");
+    let over = Dir::new("total-over", &spec("last = a[k as usize] + 1;"));
+    let text = over.prove(&["--cases"], 2);
+    assert!(text.contains("`overflow` is not proved: a step may overflow"), "{text}");
+    assert!(text.contains("not proved: `overflow`, though the 1 claims are proved by cases"), "{text}");
+    let index = Dir::new("total-index", &spec("last = a[a[k as usize] as usize];"));
+    let text = index.prove(&["--cases"], 2);
+    assert!(text.contains("`panic` is not proved: a step may panic"), "{text}");
+    let alone = index.prove(&["--cases", "--only", "ran"], 0);
+    assert!(!alone.contains("`overflow`"), "--only leaves overflows out: {alone}");
 }
