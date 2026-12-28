@@ -108,7 +108,7 @@ fn option(passthrough: &[String]) -> Option<String> {
 fn uncovered(program: &Program) -> Option<String> {
     let Program {
         rust_items, not_inlined, shared, auxes, params, variants, procs, invariants, transitions, lemmas, properties, fairness, specs, refinements, monitors,
-        models, expectations: _, acceptances: _, unwinds, placed: _, contracts, bindings, recoveries, invariant_scopes,
+        models, expectations: _, acceptances: _, unwinds, placed: _, fine: _, contracts, bindings, recoveries, invariant_scopes,
     } = &program.for_model();
     let named = |found: bool, what: &str| found.then(|| what.to_owned());
     named(*unwinds, "`#![panic(unwind)]`")
@@ -347,7 +347,7 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
             names.extend([guard]);
             until.as_ref().and_then(|u| stray(u, names)).and_then(|found| at(&found)).or_else(|| block(body, names))
         }
-        StmtKind::Send { target, message, apart: _ } => plain(target).or_else(|| plain(message)),
+        StmtKind::Send { target, message, when: _ } => plain(target).or_else(|| plain(message)),
         StmtKind::Receive { id: _, arms, defers, timeout } => {
             for ReceiveArm { pattern, from, guard, body, total: _, line } in arms {
                 names.extend(from);

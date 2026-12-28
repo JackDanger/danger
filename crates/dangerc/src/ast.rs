@@ -38,6 +38,8 @@ pub struct Program {
     /// [`crate::moments::place`] has decided where each `send` stands. What is proved of a program
     /// before that says nothing of its runs.
     pub placed: bool,
+    /// [`crate::moments::defer`] has made each release of a lock and each message a step of its own.
+    pub fine: bool,
     /// Rely-guarantee contracts (`requires` / `guarantees`).
     pub contracts: Vec<Contract>,
     /// Drift-resistant model-to-Rust bindings (`binds "path::item";`).
@@ -693,14 +695,24 @@ pub struct Stmt {
     pub kind: StmtKind,
 }
 
+/// When a `send` happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sending {
+    /// In the step that comes to it.
+    Joined,
+    /// It starts a step.
+    Apart,
+    /// After the step that comes to it, as `--fine` has it.
+    Deferred,
+}
+
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     Let { name: String, ty: Option<Tokens>, mutable: bool, aux: bool, rhs: Rhs },
     Assign { name: String, op: Op },
     OpStmt(Op),
     Lock { guard: String, lock: String, index: Option<Tokens>, until: Option<Tokens>, body: Vec<Stmt> },
-    /// `apart` says that it starts a step, instead of joining the one before it.
-    Send { target: Tokens, message: Tokens, apart: bool },
+    Send { target: Tokens, message: Tokens, when: Sending },
     Receive { id: usize, arms: Vec<ReceiveArm>, defers: Vec<Tokens>, timeout: Option<Timeout> },
     Goto(String),
     Aux(Tokens),
@@ -725,7 +737,7 @@ impl Stmt {
     /// loop around it. Otherwise the whole receive runs as one structured statement in its step.
     pub fn receive_needs_arm_lowering(&self) -> bool {
         matches!(self.kind, StmtKind::Receive { .. })
-            && self.children().iter().any(|b| b.iter().any(|s| s.contains_interleaving_point() || s.escapes(0)))
+            && self.children().iter().any(|b| b.iter().any(|s| s.needs_lowering()))
     }
 
     pub fn children(&self) -> Vec<&Vec<Stmt>> {
@@ -873,7 +885,12 @@ impl Stmt {
     }
 
     pub fn needs_lowering(&self) -> bool {
-        self.contains_interleaving_point() || self.escapes(0)
+        self.contains_interleaving_point() || self.escapes(0) || self.defers()
+    }
+
+    /// Whether a message that it sends waits until the step is over.
+    fn defers(&self) -> bool {
+        matches!(self.kind, StmtKind::Send { when: Sending::Deferred, .. }) || self.children().iter().any(|b| b.iter().any(Stmt::defers))
     }
 }
 

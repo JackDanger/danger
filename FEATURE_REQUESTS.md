@@ -217,11 +217,9 @@ Where one does not hold yet, the gap is a request below.
 - **Show more overflows that need billions of steps.** The engine follows one process that repeats a
   loop, in programs without arrays or weak orderings. Two processes that take turns, or a counter in
   an array, leave `overflow` unproved.
-- **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
-  for them, because a proof joins an unlock to the step before it, and also a `send` where
-  `crates/dangerc/src/moments.rs` finds that nobody can tell. Done when the proof counts.
 - **Prove that no transfer waits for ever in a long array of locks.** An array of up to 8 locks has a
-  known holder for each. In a longer one, or one whose length is a param, `deadlock` stays open.
+  known holder for each. In a longer one, or one whose length is a param, or where any number of
+  processes each take a step inside the lock, `deadlock` stays open.
 - **Unroll a loop from a stop inside it.** `loop { if i == 9 { store y = 1; } if i == 127 { break; } i += 1; }`
   is refused as "a loop that can repeat without an interleaving point": after the `store` the proof
   no longer knows that `i` is 9. A function that loops up to a param without a limit is refused too.

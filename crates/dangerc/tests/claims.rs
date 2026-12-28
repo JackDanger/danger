@@ -341,17 +341,25 @@ fn a_run_too_deep_for_the_search_is_repeated_by_its_own_steps() {
 }
 
 #[test]
-fn a_proof_of_coarse_steps_does_not_count_for_fine_ones() {
+fn a_proof_with_fine_steps_covers_the_moment_before_a_release_and_a_message() {
     if !start::live_z3() {
         return;
     }
     let p = Project::new("fine");
-    let source = "shared m: Mutex<u32> = 0;\nshared busy: u32 = 0;\nproc w[i in 0..2] { loop { lock g = m { store busy = 1; store busy = 0; } } }\ninvariant ok: busy <= 1;\n";
-    assert_eq!(p.run(source, &["check", "--json", "--prove"]).claim("ok"), "settled proved");
-    assert_eq!(p.run(source, &["check", "--json", "--prove", "--fine"]).claim("ok"), "settled checked");
-    let cut = p.run(source, &["check", "--json", "--prove", "--fine", "--max-states", "2"]);
-    assert_eq!(cut.claim("ok"), "undecided unchecked");
-    assert!(cut.text.contains("--fine tests that joining") && cut.text.contains(r#""next":"check again with --prove but without --fine, "#), "{}", cut.text);
+    let lock = "shared m: Mutex<u32> = 0;\nshared busy: u32 = 0;\nproc w[i in 0..2] { loop { lock g = m { store busy = 1; store busy = 0; } } }\ninvariant ok: busy <= 1;\n";
+    let send = "#[derive(Clone, Copy)]\nenum Msg { Go }\nshared x: u32 = 0;\naux most: u32 = 0;\n\
+                proc r mailbox<Msg> { receive { Msg::Go => { aux { most = 1; } } } }\n\
+                proc s { store x = 1; send to r: Msg::Go; }\ninvariant ok: most <= x;\n";
+    let array = "shared m: [Mutex<u32>; 2] = [0; 2];\nproc w[i in 0..2] { let k: usize = choose(0..2); lock g = m[k] { *g = 1; } }\ninvariant ok: m[0] <= 1;\n";
+    for source in [lock, send, array] {
+        for args in [&["check", "--json", "--prove"][..], &["check", "--json", "--prove", "--fine"], &["check", "--json", "--prove", "--fine", "--max-states", "2"]] {
+            let out = p.run(source, args);
+            assert_eq!(out.claim("ok"), "settled proved", "{args:?}\n{source}\n{}", out.text);
+        }
+    }
+    for (source, was, is) in [(lock, "busy <= 1", "busy < 1"), (send, "most <= x", "x <= most")] {
+        assert_eq!(p.run(&source.replace(was, is), &["check", "--json", "--prove", "--fine"]).claim("ok"), "broken broken");
+    }
 }
 
 #[test]

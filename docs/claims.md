@@ -26,9 +26,8 @@ the built-in ones that no declaration asks for: no `panic`, no `overflow`, no `d
 The scope of a settled claim is `every` for every value of the params, `model` for the model's
 values, `limited` for every value of the params within the limits that `reason` names, which includes the
 model's, or `constrained` for the states that the model's `constraint`s allow. A proof joins an unlock
-or a send to the step before it. `--fine` is there to test that joining, so with it a proof does not count
-for a model with locks or mailboxes: the search has to settle the claim, and otherwise `next` says to check
-again without `--fine`.
+or a send to the step before it, as the search does. `--fine` is there to test that joining: with it both
+wait until the step is over and are then steps of their own, for the proof as for the search.
 
 ## After a failure
 

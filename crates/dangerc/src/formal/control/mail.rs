@@ -88,6 +88,9 @@ pub struct Choice {
     pub key: Vec<T>,
 }
 
+/// What becomes of a message: its family, its key and when it is this one.
+type Take<'t, 'w> = &'t mut dyn FnMut(&mut Eval<'w>, usize, &[T], T);
+
 /// The variables of a fresh value, by their position in the key.
 fn raw(world: &World, v: &Val, ty: &Ty, at: &mut usize, out: &mut Vec<(usize, T)>) {
     let mut word = |t: T| {
@@ -128,6 +131,12 @@ fn slot(seen: Seen, family: usize) -> String {
 }
 
 impl Mail {
+    /// Whether the `send` may send a message of this family.
+    pub fn takes(&self, program: &Program, s: &crate::ast::Stmt, family: usize) -> bool {
+        let f = &self.families[family];
+        may_send(program, s, f.to, f.variant.map(|_| f.path.as_str()))
+    }
+
     pub fn of(program: &Program, world: &World, facts: &[&Tokens]) -> Result<Self> {
         let mut out = Self::default();
         for (to, proc) in program.procs.iter().enumerate() {
@@ -562,7 +571,7 @@ fn kept(world: &World, asked: &Asked, f: &Family) -> Vec<usize> {
     out
 }
 
-impl Eval<'_> {
+impl<'w> Eval<'w> {
     /// Appends the words of `v`, with zeros in every part that its variant does not use.
     pub fn flatten(&mut self, v: &Val, ty: &Ty, out: &mut Vec<T>, line: u32) -> Result<()> {
         let world = self.world;
@@ -773,6 +782,11 @@ impl Eval<'_> {
     }
 
     pub fn send(&mut self, target: &[Token], message: &[Token], line: u32) -> Result<()> {
+        self.addressed(target, message, line, &mut |e, family, key, when| e.deliver(family, key, when))
+    }
+
+    /// Hands each kind of message that this may be to `take`, with its key and when it is this one.
+    pub fn addressed(&mut self, target: &[Token], message: &[Token], line: u32, take: Take<'_, 'w>) -> Result<()> {
         let world = self.world;
         let Some(me) = self.me.map(|me| &self.state.slots[me]) else { return refuse(line, "`send` outside a process") };
         let (mine, my_index) = (me.set, me.index);
@@ -835,7 +849,7 @@ impl Eval<'_> {
                 self.flatten(v, ty, &mut key, line)?;
             }
             reached.push(when);
-            self.deliver(k, &key, when);
+            take(self, k, &key, when);
         }
         if let Some(refusal) = refused.filter(|_| reached.is_empty()) {
             return Err(refusal);
@@ -851,7 +865,7 @@ impl Eval<'_> {
         Ok(())
     }
 
-    fn deliver(&mut self, family: usize, key: &[T], when: T) {
+    pub fn deliver(&mut self, family: usize, key: &[T], when: T) {
         let world = self.world;
         let mail = &world.mail;
         let copies = match mail.families[family].copies.as_slice() {
@@ -1339,13 +1353,17 @@ fn member(tokens: &[Token]) -> bool {
 fn sends(program: &Program, proc: usize, to: usize, path: Option<&str>) -> bool {
     let mut found = false;
     crate::ast::walk(&program.procs[proc].body, &mut |s| {
-        let crate::ast::StmtKind::Send { target, message, .. } = &s.kind else { return };
-        let named = target.first().and_then(|t| program.procs.iter().position(|p| p.name == t.text && if p.index.is_some() { member(target) } else { target.len() == 1 }));
-        let enumerated = message.len() > 2 && message[1].is("::");
-        let this = path.is_none_or(|path| !enumerated || format!("{}::{}", message[0].text, message[2].text) == path);
-        found |= this && named.is_none_or(|n| n == to);
+        found |= may_send(program, s, to, path);
     });
     found
+}
+
+fn may_send(program: &Program, s: &crate::ast::Stmt, to: usize, path: Option<&str>) -> bool {
+    let crate::ast::StmtKind::Send { target, message, .. } = &s.kind else { return false };
+    let named = target.first().and_then(|t| program.procs.iter().position(|p| p.name == t.text && if p.index.is_some() { member(target) } else { target.len() == 1 }));
+    let enumerated = message.len() > 2 && message[1].is("::");
+    let this = path.is_none_or(|path| !enumerated || format!("{}::{}", message[0].text, message[2].text) == path);
+    this && named.is_none_or(|n| n == to)
 }
 
 fn set_of(world: &World, end: &End, line: u32) -> Result<usize> {

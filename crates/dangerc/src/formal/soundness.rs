@@ -36,6 +36,13 @@ fn parse(source: &str) -> crate::ast::Program {
     parser::parse(lexer::lex(source).unwrap()).unwrap_or_else(|e| panic!("{e:?}\n{source}")).for_build(crate::ast::Only::Model)
 }
 
+/// The program whose steps `check --fine` takes.
+fn split(source: &str) -> crate::ast::Program {
+    let mut program = parser::parse(lexer::lex(source).unwrap()).unwrap_or_else(|e| panic!("{e:?}\n{source}")).for_search();
+    crate::moments::defer(&mut program);
+    program
+}
+
 /// Counts the proofs among `count` programs. `proves` says whether one covers runs whose
 /// arithmetic wraps.
 fn sweep(name: &str, count: u64, workers: usize, proves: impl Fn(&crate::ast::Program) -> Option<bool> + Sync) -> u64 {
@@ -83,7 +90,7 @@ fn message_proofs_hold_in_every_run() {
     let count = setting("DANGER_SOUNDNESS_MESSAGES", 48);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 2_000_000);
-    let (mut broken, mut holding, mut accepted) = (0, 0, 0);
+    let (mut broken, mut holding, mut accepted, mut fine) = (0, 0, 0, 0);
     for seed in first..first + count {
         let program = messages::Program::random(&mut Rng::new(seed), seed % 8 != 0);
         if !program.starts_true() {
@@ -94,13 +101,15 @@ fn message_proofs_hold_in_every_run() {
         if outcome == messages::Outcome::Broken {
             broken += 1;
             assert!(!control::proves_blind(&parse(&source), budget), "messages, seed {seed}: proved, and a run breaks it\n{source}");
+            assert!(!control::proves_blind(&split(&source), budget), "messages, seed {seed}: proved with fine steps, and a run breaks it\n{source}");
         } else if seed % 8 == 0 {
             holding += 1;
             accepted += u64::from(control::proves(&parse(&source), budget).is_some());
+            fine += u64::from(control::proves(&split(&source), budget).is_some());
         }
     }
-    println!("messages: {count} programs, {broken} broken claims refused, {accepted} of {holding} others proved");
-    assert!(broken * 3 > count && accepted * 10 > holding, "too few to mean anything: {broken} broken, {accepted} of {holding} proved");
+    println!("messages: {count} programs, {broken} broken claims refused, {accepted} of {holding} others proved, {fine} with fine steps");
+    assert!(broken * 3 > count && accepted * 10 > holding && fine * 10 > holding, "too few to mean anything: {broken} broken, {accepted} of {holding} proved");
 }
 
 #[test]
@@ -582,7 +591,8 @@ fn sets_and_messages_mean_the_same_in_every_place() {
     assert!(proved * 20 > count && lies > 0, "too few to mean anything: {proved}, {lies} of {count}");
 }
 
-/// A process may take a lock at once when another releases it, before that one goes on.
+/// A process may take a lock at once when another releases it, before that one goes on. With fine
+/// steps a release waits until the step is over, which no claim can tell from the moment before it.
 #[test]
 fn proofs_hold_right_after_a_release() {
     right_after_a_release(regions::Program::source);
@@ -597,7 +607,7 @@ fn right_after_a_release(written: fn(&regions::Program) -> String) {
     let count = setting("DANGER_SOUNDNESS_REGIONS", 80);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 3_000_000);
-    let (mut proved, mut lies, mut hidden) = (0, 0, 0);
+    let (mut proved, mut fine, mut lies, mut hidden) = (0, 0, 0, 0);
     for seed in first..first + count {
         let program = regions::Program::random(&mut Rng::new(seed));
         let source = written(&program);
@@ -605,19 +615,21 @@ fn right_after_a_release(written: fn(&regions::Program) -> String) {
         lies += seen.broken.iter().filter(|b| **b).count() as u64;
         hidden += seen.broken.iter().zip(&coarse.broken).filter(|(fine, coarse)| **fine && !**coarse).count() as u64;
         let blind = control::blind(seed % 4 != 0);
-        let answers = control::answered(&parse(&source), budget);
+        let answers = [control::answered(&parse(&source), budget), control::answered(&split(&source), budget)];
         drop(blind);
-        let answers = answers.unwrap_or_else(|why| {
-            assert!(why.contains("work limit"), "seed {seed}: {why}\n{source}");
-            Vec::new()
-        });
-        for (k, _) in answers.iter().enumerate().filter(|(_, a)| a.is_some()) {
-            proved += 1;
-            assert!(!seen.broken[k], "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}");
+        for (answers, proved) in answers.into_iter().zip([&mut proved, &mut fine]) {
+            let answers = answers.unwrap_or_else(|why| {
+                assert!(why.contains("work limit"), "seed {seed}: {why}\n{source}");
+                Vec::new()
+            });
+            for (k, _) in answers.iter().enumerate().filter(|(_, a)| a.is_some()) {
+                *proved += 1;
+                assert!(!seen.broken[k], "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}");
+            }
         }
     }
-    println!("regions: {count} programs, {proved} claims proved, {lies} are false, {hidden} of them only right after a release");
-    assert!(proved * 10 > count && hidden * 20 > count, "too few to mean anything: {proved}, {hidden} of {count}");
+    println!("regions: {count} programs, {proved} claims proved, {fine} with fine steps, {lies} are false, {hidden} of them only right after a release");
+    assert!(proved * 10 > count && fine * 10 > count && hidden * 20 > count, "too few to mean anything: {proved}, {hidden} of {count}");
 }
 
 /// A proof knows a network only at the messages that a step names, so a panic, an overflow or a

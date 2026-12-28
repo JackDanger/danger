@@ -16,7 +16,7 @@
 //! them. A `transition` and a refinement speak of steps, so with one of these both take the same.
 use std::collections::BTreeSet;
 
-use crate::ast::{Program, Rhs, Stmt, StmtKind};
+use crate::ast::{Program, Rhs, Sending, Stmt, StmtKind};
 use crate::lexer::{Kind, Token};
 
 /// Functions that code after a `send` may call without any risk of a panic.
@@ -117,6 +117,20 @@ pub fn place(program: &mut Program, lemmas: Lemmas) {
     program.lemmas.extend(aside);
 }
 
+/// Makes the steps those of `--fine` for the prover: what joined a step happens when the step is over.
+pub fn defer(program: &mut Program) {
+    program.fine = true;
+    for proc in &mut program.procs {
+        let marked = crate::ast::walk_mut(&mut proc.body, &mut |s| {
+            if let StmtKind::Send { when: when @ Sending::Joined, .. } = &mut s.kind {
+                *when = Sending::Deferred;
+            }
+            Ok(())
+        });
+        marked.expect("marking cannot fail");
+    }
+}
+
 /// Whether `place` made some step.
 pub fn placed(program: &Program) -> bool {
     let mut found = false;
@@ -176,8 +190,8 @@ impl Placer {
             does = before;
             if begins {
                 let pause = Stmt { line: s.line, source: s.source.clone(), kind: StmtKind::Pause };
-                if let StmtKind::Send { apart, .. } = &mut s.kind {
-                    *apart = true;
+                if let StmtKind::Send { when, .. } = &mut s.kind {
+                    *when = Sending::Apart;
                 }
                 placed.push(s);
                 from.push(Doing::default());

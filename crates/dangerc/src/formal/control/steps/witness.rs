@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::eval::{Eval, State, Val, World};
 use super::super::term::{Terms, T};
+use super::late::Late;
 use super::{element, held, Head, Location, Locks, Term};
 use crate::ast::{FetchOp, Op, Program, SharedKind};
 
@@ -86,14 +87,15 @@ pub fn count_name(count: usize, set: usize) -> String {
 /// variants decide has one side.
 pub type Graph = BTreeMap<u64, BTreeSet<u64>>;
 
-pub fn graph(world: &World, terms: &mut Terms, locations: &[Location<'_>]) -> Graph {
+pub fn graph(world: &World, terms: &mut Terms, locations: &[Location<'_>], late: &Late<'_>) -> Graph {
     let (mut out, mut open) = (Graph::new(), vec![0]);
     while let Some(from) = open.pop() {
         if from == locations.len() || out.contains_key(&(from as u64)) {
             continue;
         }
-        let (mut ends, mut seen, mut inner) = (BTreeSet::new(), BTreeSet::new(), vec![from]);
-        while let Some(at) = inner.pop() {
+        let (mut ends, mut seen, mut inner) = (BTreeSet::new(), BTreeSet::new(), vec![(from, Vec::new())]);
+        while let Some((at, mut left)) = inner.pop() {
+            left.extend(late.defers(&locations[at]));
             let next = match &locations[at].term {
                 Term::Open => vec![],
                 Term::Done => vec![locations.len()],
@@ -109,9 +111,9 @@ pub fn graph(world: &World, terms: &mut Terms, locations: &[Location<'_>]) -> Gr
             };
             for to in next {
                 if to == locations.len() || locations[to].boundary {
-                    ends.insert(to as u64);
-                } else if seen.insert(to) {
-                    inner.push(to);
+                    ends.extend(late.end(Some(to).filter(|to| *to < locations.len()), &left).map(|at| at.unwrap_or(locations.len()) as u64));
+                } else if late.begins(&left) && seen.insert((to, left.clone())) {
+                    inner.push((to, left.clone()));
                 }
             }
         }

@@ -3,10 +3,13 @@
 //!
 //! The locations and their order are those of the model that the explorer runs (`model.rs`).
 
-pub(super) mod witness;
+mod late;
+pub mod witness;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use self::late::{Effect, Late, Left, Lists};
 use self::witness::{Graph, Witnesses};
 use super::eval::{Guard, parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, MISTYPED, UNWRITTEN};
 use super::mail::{Arrival, Mail};
@@ -29,6 +32,9 @@ const REPEATS: usize = 1024;
 enum Code<'a> {
     Stmt(&'a Stmt),
     Unlock(Guard),
+    /// An effect that waits until the step is over, and the effect itself, with how many come after it.
+    Defer(usize),
+    Perform(usize, usize),
     Start { var: String, from: Tokens, to: Tokens, line: u32 },
     Next { var: String, line: u32 },
     /// Runs the arm that takes the message, in the same step.
@@ -86,6 +92,8 @@ struct Builder<'a> {
     guards: Vec<Guard>,
     arms: Vec<(usize, &'a ReceiveArm)>,
     loops: Vec<Loop>,
+    fine: bool,
+    late: Late<'a>,
 }
 
 impl<'a> Builder<'a> {
@@ -123,8 +131,21 @@ impl<'a> Builder<'a> {
     fn unlock_beyond(&mut self, at: usize, keep: usize) {
         for k in (keep..self.guards.len()).rev() {
             let guard = self.guards[k].clone();
+            self.unlock(at, guard);
+        }
+    }
+
+    fn unlock(&mut self, at: usize, guard: Guard) {
+        if self.fine {
+            self.defer(at, Effect::Unlock(guard));
+        } else {
             self.at[at].code.push(Code::Unlock(guard));
         }
+    }
+
+    fn defer(&mut self, at: usize, effect: Effect<'a>) {
+        self.at[at].code.push(Code::Defer(self.late.sites.len()));
+        self.late.sites.push(effect);
     }
 
     fn lower(&mut self, stmts: &'a [Stmt], mut cur: usize) -> Result<usize> {
@@ -150,7 +171,7 @@ impl<'a> Builder<'a> {
                     let acquired = self.step(cur, s, Head::Lock { until: until.as_ref() });
                     let last = self.lower(body, acquired)?;
                     self.guards.pop();
-                    self.at[last].code.push(Code::Unlock(guard));
+                    self.unlock(last, guard);
                     cur = last;
                 }
                 StmtKind::If { cond, then, otherwise } => {
@@ -203,6 +224,7 @@ impl<'a> Builder<'a> {
                     cur = exit;
                 }
                 StmtKind::Block(body) => cur = self.lower(body, cur)?,
+                StmtKind::Send { .. } => self.defer(cur, Effect::Send(s)),
                 StmtKind::Break | StmtKind::Continue => {
                     let Some(target) = self.loops.last() else { return refuse(s.line, "`break` outside a loop") };
                     let to = if matches!(s.kind, StmtKind::Break) { target.exit } else { target.again };
@@ -375,6 +397,17 @@ fn at<X>(line: u32) -> impl FnOnce(crate::diag::Error) -> Result<X> {
 }
 
 pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
+    if !setup.program.fine {
+        return Ok(assemble(setup, terms, None)?.0);
+    }
+    let (_, lates) = assemble(setup, &mut Terms::default(), None)?;
+    let lists: Vec<Lists> = lates.into_iter().map(|late| late.found.map(RefCell::into_inner).unwrap_or_default()).collect();
+    Ok(assemble(setup, terms, Some(&lists))?.0)
+}
+
+/// Without `lists`, the program of `--fine` stands for no run yet: its steps only show which lists they
+/// leave behind.
+fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -> Result<(System<'a>, Vec<Late<'a>>)> {
     let program = setup.program;
     if program.unwinds {
         return refuse(1, "`#![panic(unwind)]`: a caught panic");
@@ -407,7 +440,7 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     }
     let stated = shape.len();
 
-    let mut locations = Vec::new();
+    let (mut locations, mut lates) = (Vec::new(), Vec::new());
     for proc in &program.procs {
         if proc.dormant {
             return refuse(proc.line, format!("the dormant process `{}`", proc.name));
@@ -415,11 +448,15 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         if proc.may_panic {
             return refuse(proc.line, format!("`#[may_panic]` on `{}`", proc.name));
         }
-        let mut b = Builder::default();
+        let mut b = Builder { fine: program.fine, ..Builder::default() };
         let entry = b.add(proc.line, "start", Head::None, true);
         let end = b.lower(&proc.body, entry)?;
         if matches!(b.at[end].term, Term::Open) {
             b.at[end].term = Term::Done;
+        }
+        match lists {
+            Some(lists) => late::place(&mut b.late, &mut b.at, &lists[locations.len()], proc.line)?,
+            None => b.late.found = Some(RefCell::default()),
         }
         let mut labels: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for (k, l) in b.at.iter().enumerate() {
@@ -439,18 +476,20 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
                 None => (e.terms.bv(64, 0), e.terms.bv(64, 1)),
             }
         };
+        let places = positions(&b.at, &labels);
         let count = terms.as_bv(lo).zip(terms.as_bv(hi)).map(|(lo, hi)| hi.saturating_sub(lo));
         world.procs.push(ProcShape {
             name: proc.name.clone(),
             symbolic: count.is_none_or(|n| n > EXPLICIT),
             lo,
             hi,
-            places: positions(&b.at, &labels),
+            places,
             domain: proc.index.as_ref().map(|(_, lo, hi)| format!("{}..{}", crate::lexer::pretty(lo), crate::lexer::pretty(hi))),
-            labels,
+            labels: labels.into_iter().map(|(name, at)| (name, at.iter().flat_map(|k| b.late.before(*k).chain([*k])).collect())).collect(),
             done: b.at.len() as u64,
         });
         locations.push(b.at);
+        lates.push(b.late);
     }
     if let Some(most) = setup.most {
         for (proc, set) in program.procs.iter().zip(&world.procs).filter(|(_, set)| set.symbolic) {
@@ -487,9 +526,15 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         };
         info.hoisted.iter().map(|h| (h.name.clone(), ty(h))).collect()
     };
-    let types: Vec<BTreeMap<String, Ty>> = infos.iter().enumerate().map(typed).collect();
+    let mut types: Vec<BTreeMap<String, Ty>> = infos.iter().enumerate().map(typed).collect();
     world.mail = Mail::of(&live, &world, &setup.facts)?;
     world.sets = Sets::of(&live, &world, terms);
+    let mut linked = linked(program);
+    for ((late, types), linked) in lates.iter().zip(&mut types).zip(&mut linked) {
+        let kept = late.locals(program, &world)?;
+        linked.extend(kept.keys().cloned());
+        types.extend(kept);
+    }
 
     let mut writers: BTreeMap<String, (bool, bool)> = BTreeMap::new();
     for (k, proc) in live.procs.iter().enumerate() {
@@ -520,7 +565,7 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
             world.tallied.insert(name.clone(), t);
         }
     }
-    let graphs: Vec<Graph> = locations.iter().map(|all| witness::graph(&world, terms, all)).collect();
+    let graphs: Vec<Graph> = locations.iter().zip(&lates).map(|(all, late)| witness::graph(&world, terms, all, late)).collect();
     let mut witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms) } else { Witnesses::default() };
     if setup.asked.iter().any(|t| t.iter().any(|t| t.is("count"))) {
         let any = arbitrary(program, &world, terms, &types, &tallied, &init)?;
@@ -564,6 +609,7 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
                 let run = Run {
                     world: &world,
                     locations: &locations[mover.set],
+                    late: &lates[mover.set],
                     types: &types[mover.set],
                     tallied: &tallied,
                     witnesses: &witnesses,
@@ -582,8 +628,7 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     }
     let indexes = program.procs.iter().filter_map(|p| p.index.as_ref()).map(|(var, _, _)| var.clone()).collect();
     let daemons = program.procs.iter().map(|p| p.daemon).collect();
-    let linked = linked(program);
-    Ok(System {
+    let system = System {
         world,
         locations,
         state,
@@ -610,7 +655,8 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         watched: watched(program),
         unread: unread(program),
         indexes,
-    })
+    };
+    Ok((system, lates))
 }
 
 /// `program` without the statements that the chosen variants never reach.
@@ -1149,6 +1195,15 @@ impl Locks {
 }
 
 /// Takes the lock that `guard` names, or frees it.
+/// Releases the lock, and forgets which one of an array it was.
+fn release(e: &mut Eval<'_>, guard: &Guard) -> Result<()> {
+    give(e, guard, false, 0)?;
+    match &guard.at {
+        Some(at) => e.set_local(at, Val::lit(0), 0),
+        None => Ok(()),
+    }
+}
+
 fn give(e: &mut Eval<'_>, guard: &Guard, taken: bool, line: u32) -> Result<()> {
     let to = e.terms.bool(taken);
     let at = e.place_of(guard, line)?;
@@ -1249,6 +1304,7 @@ fn blank(e: &mut Eval<'_>, v: &Val, name: &str) -> Val {
 struct Run<'r, 'a> {
     world: &'r World,
     locations: &'r [Location<'a>],
+    late: &'r Late<'a>,
     types: &'r BTreeMap<String, Ty>,
     tallied: &'r [String],
     witnesses: &'r Witnesses,
@@ -1260,6 +1316,8 @@ struct Path {
     at: usize,
     when: Vec<T>,
     state: State,
+    /// The effects that wait until the step is over.
+    late: Vec<Left>,
     /// For each location, how often the path got there, and after how many branches that depend on
     /// the state it first did.
     visits: BTreeMap<usize, (usize, usize)>,
@@ -1290,7 +1348,7 @@ impl Run<'_, '_> {
             }
             _ => e.terms.bool(false),
         };
-        let mut pending = vec![Path { at: from, when, state: std::mem::take(&mut e.state), visits: BTreeMap::new() }];
+        let mut pending = vec![Path { at: from, when, state: std::mem::take(&mut e.state), late: Vec::new(), visits: BTreeMap::new() }];
         let mut ended: Vec<(Vec<T>, State)> = Vec::new();
         let mut seen = 0;
         while let Some(mut path) = pending.pop() {
@@ -1310,26 +1368,31 @@ impl Run<'_, '_> {
             e.path.clone_from(&path.when);
             self.enter(&mut e, l)?;
             for code in &l.code {
-                self.code(&mut e, code)?;
+                self.code(&mut e, code, &mut path.late)?;
             }
-            let mut arrive = |e: &mut Eval<'_>, to: usize, when: Vec<T>, state: State, visits: BTreeMap<usize, (usize, usize)>| {
+            let left = path.late;
+            let mut arrive = |e: &mut Eval<'_>, to: usize, when: Vec<T>, state: State, visits: BTreeMap<usize, (usize, usize)>| -> Result<()> {
                 if to == self.locations.len() || self.locations[to].boundary {
                     let mut state = state;
+                    let no = e.terms.bool(false);
+                    let next = Some(to).filter(|to| *to < self.locations.len());
+                    let to = self.late.ends(no, &mut state.slots[self.slot].locals, next, &left, l.line)?.unwrap_or(self.locations.len());
                     state.slots[self.slot].pc = e.terms.bv(16, to as u64);
                     ended.push((when, state));
                 } else {
-                    pending.push(Path { at: to, when, state, visits });
+                    pending.push(Path { at: to, when, state, late: left.clone(), visits });
                 }
+                Ok(())
             };
             match &l.term {
                 Term::Open => return refuse(l.line, "a path with no end"),
                 Term::Done => {
                     let state = std::mem::take(&mut e.state);
-                    arrive(&mut e, self.locations.len(), path.when, state, path.visits);
+                    arrive(&mut e, self.locations.len(), path.when, state, path.visits)?;
                 }
                 Term::Goto(to) => {
                     let state = std::mem::take(&mut e.state);
-                    arrive(&mut e, *to, path.when, state, path.visits);
+                    arrive(&mut e, *to, path.when, state, path.visits)?;
                 }
                 Term::Branch(cond, yes, no) => {
                     let v = e.tokens(cond, l.line)?;
@@ -1344,7 +1407,7 @@ impl Run<'_, '_> {
                         if e.terms.as_bool(cond).is_none() {
                             when.push(cond);
                         }
-                        arrive(&mut e, to, when, state.clone(), path.visits.clone());
+                        arrive(&mut e, to, when, state.clone(), path.visits.clone())?;
                     }
                 }
             }
@@ -1591,16 +1654,15 @@ impl Run<'_, '_> {
         })
     }
 
-    fn code(&self, e: &mut Eval<'_>, code: &Code<'_>) -> Result<()> {
+    fn code(&self, e: &mut Eval<'_>, code: &Code<'_>, late: &mut Vec<Left>) -> Result<()> {
         match code {
-            Code::Stmt(s) => e.structured(s, true, self.types),
-            Code::Unlock(guard) => {
-                give(e, guard, false, 0)?;
-                match &guard.at {
-                    Some(at) => e.set_local(at, Val::lit(0), 0),
-                    None => Ok(()),
-                }
+            Code::Defer(effect) => {
+                late.push(self.late.defer(e, *effect)?);
+                Ok(())
             }
+            Code::Perform(effect, left) => self.late.perform(e, self.slot, *effect, *left),
+            Code::Stmt(s) => e.structured(s, true, self.types),
+            Code::Unlock(guard) => release(e, guard),
             Code::Dispatch { arms, timeout, line } => e.dispatch(arms, *timeout, *line, self.types),
             Code::Pick { id, arms, line } => {
                 let Some(incoming) = e.incoming.clone() else { return refuse(*line, "a `receive` inside a step") };

@@ -94,21 +94,10 @@ pub(super) fn covers(proof: &Certificate, program: &Program) -> String {
     out
 }
 
-/// Withdraws the proofs that take for granted what `--fine` is there to test: that an unlock or a send
-/// can be part of the step before it. No claim can read a lock's owner or a mailbox, so none is known
-/// to tell the two step sizes apart, but a proof for the larger steps is no evidence of that.
-pub(crate) fn coarse_only(claims: &mut [Claim], program: &Program) {
-    let locks = program.shared.iter().any(|s| matches!(s.kind, SharedKind::Mutex { .. }));
-    if !locks && program.procs.iter().all(|p| p.mailbox.is_none()) {
-        return;
-    }
-    for claim in claims.iter_mut().filter(|c| matches!(c.status, Status::Proved { .. })) {
-        claim.status = Status::Unchecked;
-        claim.reason = "proved for the default steps, which join an unlock or a send to the step before it. --fine tests that joining, so a \
-                        proof that takes it for granted does not count here"
-            .into();
-        claim.next = "check again with --prove but without --fine, where this proof counts".into();
-    }
+/// Whether the scalar engines follow the steps of `program`: they join a release of a lock and a message
+/// to the step before it, which is what `--fine` is there to test.
+pub(crate) fn follows_steps(program: &Program) -> bool {
+    !program.fine || !program.shared.iter().any(|s| matches!(s.kind, SharedKind::Mutex { .. })) && program.procs.iter().all(|p| p.mailbox.is_none())
 }
 
 /// Runs what the prover calls a run, with the explorer, which shares none of the prover's code for a

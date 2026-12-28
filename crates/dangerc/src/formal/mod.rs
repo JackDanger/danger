@@ -389,7 +389,11 @@ impl Analysis {
         for (name, source, of_spec) in &chosen {
             let (name, source) = (*name, of_spec.as_ref().unwrap_or(source));
             let locate = |err| crate::located(&source.display, &source.text, err);
-            let mut program = source.program.for_build(crate::ast::Only::Model);
+            let split = inv.prove && inv.fine && inv.spec.is_none();
+            let mut program = if split { source.program.for_search() } else { source.program.for_build(crate::ast::Only::Model) };
+            if split {
+                crate::moments::defer(&mut program);
+            }
             program.apply_model(inv.model.as_deref()).map_err(locate)?;
             if inv.prove {
                 crate::sema::analyze(&program).map_err(locate)?;
@@ -485,8 +489,6 @@ impl Analysis {
             if inv.spec.is_some() {
                 // The explorer types an action's parameters by itself, so it answers for the built-in claims.
                 module.claims.retain(|c| c.kind == danger_rt::claims::Kind::Invariant);
-            } else if inv.fine {
-                claims::coarse_only(&mut module.claims, &program);
             }
             if inv.variants.is_empty() && inv.spec.is_none() {
                 parsed.push((name.to_owned(), program));

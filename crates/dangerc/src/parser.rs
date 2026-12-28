@@ -1622,7 +1622,7 @@ impl Parser {
                 let (mut temps, target) = hoister.hoist(&target)?;
                 let (more, message) = hoister.hoist(&message)?;
                 temps.extend(more);
-                temps.push(stmt(0, "", StmtKind::Send { target, message, apart: false }));
+                temps.push(stmt(0, "", StmtKind::Send { target, message, when: crate::ast::Sending::Joined }));
                 Ok(temps)
             }
             "send" if self.tokens.get(self.at + 1).is_some_and(|t| t.kind != Kind::Punct || t.is("(")) => {

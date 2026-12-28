@@ -1204,12 +1204,12 @@ impl Lowerer<'_> {
             }
             StmtKind::Assign { name, op } => format!("{name} = {};", self.op_expr(op)),
             StmtKind::OpStmt(op) => format!("let _ = {};", self.op_expr(op)),
-            StmtKind::Send { target, message, apart } => format!(
+            StmtKind::Send { target, message, when } => format!(
                 "{{ let (__to, __message) = __addressed({}, {}); {}{}{{ __deliver(__net, __to, __me, __message, __o); }} }}",
                 gen::target(target, &self.symbols.procs),
                 render(message),
                 if self.remembers.0 { "if __remembers_sent(&__message) { __net.note_sent(__to, __me, &__message); } " } else { "" },
-                if *apart { "" } else { "if danger_rt::fine() { __L.__pending.push(danger_rt::Pending::Send(__to, __message)); } else " }
+                if *when == crate::ast::Sending::Apart { "" } else { "if danger_rt::fine() { __L.__pending.push(danger_rt::Pending::Send(__to, __message)); } else " }
             ),
             StmtKind::Start { proc, member } => format!(
                 "{{ let __pid = {}; assert!(!__g.__started[__pid], \"{} was started twice\"); __g.__started[__pid] = true; }}",
