@@ -14,9 +14,10 @@ use super::super::cover::{positions, Cover, LONG};
 use super::super::facts::{choices, view, Arith, Atom, Cells, Fact, Leaves, Order, Shape, View, Who, Word};
 use super::super::solver::{number, Halt, Solver, Verdict};
 use super::super::steps::System;
-use super::super::term::{Known as _, Memo, Numbered, Set, Terms, Value, T};
+use super::super::term::{Memo, Set, Terms, Value, T};
 use super::plain::spans;
 use super::relevance::{Kinds, Live};
+use super::rows::Rows;
 use super::{all_instances, shown, Case, Search, PAIRED, WORKERS};
 
 /// The queries answered at once, whatever the number of workers.
@@ -235,11 +236,28 @@ enum Test {
     Compare(Order, usize, usize),
 }
 
-/// Truth values of a family's atoms at one choice of processes and cell.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Bits {
-    holds: Box<[u64]>,
-    known: Box<[u64]>,
+/// Truth values of a family's atoms at one choice of processes and cell: which hold, and then
+/// which are known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bits(Box<[u64]>);
+
+#[derive(Clone, Copy)]
+pub(super) struct Sight<'b>(pub &'b [u64]);
+
+impl<'b> Sight<'b> {
+    fn holds(self) -> &'b [u64] {
+        &self.0[..self.0.len() / 2]
+    }
+
+    fn known(self) -> &'b [u64] {
+        &self.0[self.0.len() / 2..]
+    }
+}
+
+impl Bits {
+    fn sight(&self) -> Sight<'_> {
+        Sight(&self.0)
+    }
 }
 
 impl Vocabulary<'_> {
@@ -262,10 +280,9 @@ struct Family {
     tests: Vec<Test>,
     /// What a literal costs, when the atom is false and when it is true at the excluded state.
     costs: Vec<[u32; 2]>,
-    real: Vec<Bits>,
+    real: Rows,
     /// How many of those a run reaches. The rest are allowed only for want of a cheap clause.
     reached: usize,
-    seen: HashSet<Bits, Numbered>,
     /// The rows that ruled out some clause: those most likely to rule out the next.
     telling: Vec<usize>,
 }
@@ -315,9 +332,8 @@ impl Family {
             kinds: Vec::new(),
             tests: Vec::new(),
             costs: Vec::new(),
-            real: Vec::new(),
+            real: Rows::default(),
             reached: 0,
-            seen: HashSet::default(),
             telling: Vec::new(),
         };
         let few = view.globals.len() <= PAIRED;
@@ -498,7 +514,8 @@ impl Family {
             });
         }
         let size = self.tests.len().div_ceil(64);
-        let (mut holds, mut known) = (vec![0u64; size], vec![0u64; size]);
+        let mut both = vec![0u64; 2 * size].into_boxed_slice();
+        let (holds, known) = both.split_at_mut(size);
         for (n, test) in self.tests.iter().enumerate() {
             let value = match *test {
                 Test::Here(role, at) => slots[role].0.map(|here| here == at),
@@ -510,7 +527,7 @@ impl Family {
                 holds[n / 64] |= u64::from(value) << (n % 64);
             }
         }
-        Some(Bits { holds: holds.into(), known: known.into() })
+        Some(Bits(both))
     }
 
     fn cells(&self, point: &Point) -> Vec<u64> {
@@ -556,41 +573,44 @@ impl Family {
     /// only in words that no atom here depends on, so each choice of the others is looked at once.
     fn learn(&mut self, points: &[Point]) {
         let sources = self.sources();
-        let mut met: HashSet<Vec<Option<u64>>, Numbered> = HashSet::default();
-        let mut key = Vec::new();
+        let mut met = Rows::default();
+        let mut key: Vec<u64> = Vec::new();
         for point in points {
             let cells = self.cells(point);
             for picked in &self.picks {
                 let Some(slots) = picked.iter().map(|k| point.slots[*k].as_ref()).collect::<Option<Vec<&Spot>>>() else { continue };
                 for cell in &cells {
                     key.clear();
-                    key.extend(slots.iter().map(|s| s.0));
-                    key.extend(sources.iter().map(|read| match *read {
+                    let words = slots.iter().map(|s| s.0).chain(sources.iter().map(|read| match *read {
                         Read::Global(k) => point.globals[k],
                         Read::Local(role, k) => slots[role].1[k],
                         Read::Element(k) => point.arrays[k].1.get(cell).copied(),
                         Read::Cell | Read::Number(_) | Read::Op(..) => Some(*cell),
                     }));
-                    if met.contains(&key) {
+                    // Each word, or zero for none, and then which of them there are.
+                    let count = slots.len() + sources.len();
+                    key.resize(count + count.div_ceil(64), 0);
+                    for (n, word) in words.enumerate() {
+                        key[n] = word.unwrap_or(0);
+                        key[count + n / 64] |= u64::from(word.is_some()) << (n % 64);
+                    }
+                    if !met.insert(&key) {
                         continue;
                     }
-                    met.insert(key.clone());
                     let Some(sight) = self.bits(point, picked, *cell) else { continue };
-                    if self.seen.insert(sight.clone()) {
-                        self.real.push(sight);
-                    }
+                    self.real.insert(&sight.0);
                 }
             }
         }
     }
 
-    fn denied(&self, cube: &Cube, sight: &Bits) -> bool {
-        cube.iter().all(|(n, v)| bit(&sight.known, *n) && bit(&sight.holds, *n) == *v)
+    fn denied(&self, cube: &Cube, sight: Sight<'_>) -> bool {
+        cube.iter().all(|(n, v)| bit(sight.known(), *n) && bit(sight.holds(), *n) == *v)
     }
 
     /// Whether a clause that denies `cube` may be false at `sight`.
-    fn wrong(&self, cube: &Cube, sight: &Bits) -> bool {
-        cube.iter().all(|(n, v)| !bit(&sight.known, *n) || bit(&sight.holds, *n) == *v)
+    fn wrong(&self, cube: &Cube, sight: Sight<'_>) -> bool {
+        cube.iter().all(|(n, v)| !bit(sight.known(), *n) || bit(sight.holds(), *n) == *v)
     }
 
     fn fact(&self, cube: &Cube, view: &View) -> Fact {
@@ -641,21 +661,21 @@ fn enter(all: &mut Choices, most: u32, cost: u32, atoms: Vec<usize>) {
 /// The atoms in which each row differs from the excluded state: a clause needs one from each.
 struct Table<'t> {
     family: &'t Family,
-    sight: &'t Bits,
+    sight: Sight<'t>,
     size: usize,
     rows: Vec<u64>,
 }
 
 impl Table<'_> {
-    fn new<'t>(family: &'t Family, sight: &'t Bits) -> Table<'t> {
-        let mut out = Table { family, sight, size: sight.known.len(), rows: Vec::new() };
+    fn new<'t>(family: &'t Family, sight: Sight<'t>) -> Table<'t> {
+        let mut out = Table { family, sight, size: sight.known().len(), rows: Vec::new() };
         family.telling.iter().for_each(|k| out.add(*k));
         out
     }
 
     fn add(&mut self, row: usize) {
-        let row = &self.family.real[row];
-        self.rows.extend((0..self.size).map(|w| (row.holds[w] ^ self.sight.holds[w]) & self.sight.known[w] & row.known[w]));
+        let (row, sight) = (self.family.real.get(row), self.sight);
+        self.rows.extend((0..self.size).map(|w| (row.holds()[w] ^ sight.holds()[w]) & sight.known()[w] & row.known()[w]));
     }
 
     /// Cheap cubes of `depth` choices that no reached state is in, and the rows this took.
@@ -664,7 +684,7 @@ impl Table<'_> {
             let mut found: Vec<(u32, Cube)> = self.more(&self.all(), depth, most).into_iter().map(|(cost, atoms)| (cost, self.cube(&atoms))).collect();
             let before = told.len();
             found.retain(|(_, cube)| {
-                let wrong = self.family.real.iter().enumerate().filter(|(_, row)| self.family.wrong(cube, row)).map(|(k, _)| k);
+                let wrong = self.family.real.iter().enumerate().filter(|(_, row)| self.family.wrong(cube, *row)).map(|(k, _)| k);
                 let wrong: Vec<usize> = wrong.take(TOLD).collect();
                 let fine = wrong.is_empty();
                 told.extend(wrong);
@@ -681,7 +701,7 @@ impl Table<'_> {
     }
 
     fn cost(&self, n: usize) -> u32 {
-        self.family.costs[n][usize::from(bit(&self.sight.holds, n))]
+        self.family.costs[n][usize::from(bit(self.sight.holds(), n))]
     }
 
     /// The cheapest few of the atoms in `any`.
@@ -702,7 +722,7 @@ impl Table<'_> {
 
     /// The atoms that every row in `rows` without `except` differs in.
     fn shared(&self, rows: &[u32], except: Option<usize>, out: &mut [u64]) -> bool {
-        out.copy_from_slice(&self.sight.known);
+        out.copy_from_slice(self.sight.known());
         for r in rows {
             let row = &self.rows[*r as usize * self.size..][..self.size];
             if except.is_some_and(|n| bit(row, n)) {
@@ -735,7 +755,7 @@ impl Table<'_> {
             return out;
         }
         for n in 0..self.family.tests.len() {
-            if !bit(&self.sight.known, n) || limit(&out, most) <= self.cost(n) + 1 {
+            if !bit(self.sight.known(), n) || limit(&out, most) <= self.cost(n) + 1 {
                 continue;
             }
             if self.shared(rows, Some(n), &mut any) {
@@ -781,7 +801,7 @@ impl Table<'_> {
     }
 
     fn cube(&self, atoms: &[usize]) -> Cube {
-        let mut out: Cube = atoms.iter().map(|n| (*n, bit(&self.sight.holds, *n))).collect();
+        let mut out: Cube = atoms.iter().map(|n| (*n, bit(self.sight.holds(), *n))).collect();
         out.sort_unstable();
         out.dedup();
         out
@@ -842,11 +862,12 @@ fn covers(search: &mut Search<'_, '_>, now: &View, kinds: &Kinds, spans: &[Word]
             .filter(|k| system.state.slots[*k].set == cover.set)
             .map(|k| (now.slots[k].exists, now.slots[k].pc, now.slots[k].locals[&cover.local].0))
             .collect();
-        let mut seen = |search: &mut Search<'_, '_>, away: &[u64]| {
+        let mut seen = |search: &Search<'_, '_>, away: &[u64]| {
             let (mut said, mut outside) = (0, BTreeSet::new());
-            let mut reached = std::mem::take(&mut search.reached);
-            let true_there = reached.iter_mut().all(|env| {
-                let mut value = |t: T| search.terms.word(t, env, &mut pick);
+            let mut memo = Memo::new(search.terms.len());
+            let true_there = search.reached.iter().all(|row| {
+                row.show(&mut memo);
+                let mut value = |t: T| search.terms.word(t, &mut memo, &mut pick);
                 let (from, to) = (value(from), value(to));
                 let mine = holders.iter().map(|(e, pc, l)| (value(*e), value(*pc), value(*l))).filter(|(e, pc, _)| *e == 1 && !away.contains(pc));
                 let (held, other): (Vec<_>, Vec<_>) = mine.partition(|h| (from..to).contains(&h.2));
@@ -854,7 +875,6 @@ fn covers(search: &mut Search<'_, '_>, now: &View, kinds: &Kinds, spans: &[Word]
                 said += to.saturating_sub(from);
                 (from..to).all(|n| held.iter().any(|h| h.2 == n))
             });
-            search.reached = reached;
             (true_there && said > 0).then_some((said, outside))
         };
         let Some((said, outside)) = seen(search, &cover.away) else { continue };
@@ -1030,9 +1050,8 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         let at: Vec<T> = (0..SEEN).map(|k| search.terms.bv(64, k)).collect();
         let seen = layout(&mut search.terms, system, &now, &now, &at);
         let mut memo = Memo::new(search.terms.len());
-        let points = std::mem::take(&mut search.reached).into_iter().map(|env| {
-            memo.clear();
-            env.into_iter().for_each(|(t, v)| memo.put(t, v));
+        let points = std::mem::take(&mut search.reached).into_iter().map(|row| {
+            row.show(&mut memo);
             let values: Vec<u64> = seen.asked.iter().map(|(t, _)| search.terms.word(*t, &mut memo, &mut Value::zero)).collect();
             seen.point(&search.terms, &values, &live)
         });
@@ -1043,6 +1062,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                 scope.spawn(|| loop {
                     let Some(family) = left.lock().unwrap().next() else { return };
                     family.learn(&points);
+                    family.real.shrink();
                     family.reached = family.real.len();
                 });
             }
@@ -1220,7 +1240,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
     fn excluded(&self, point: &Point) -> bool {
         self.clauses.iter().filter(|c| !c.cube.is_empty()).any(|c| {
             let family = &self.families[c.family];
-            c.alive && family.sights(point).iter().any(|s| family.denied(&c.cube, s))
+            c.alive && family.sights(point).iter().any(|s| family.denied(&c.cube, s.sight()))
         })
     }
 
@@ -1262,7 +1282,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             for (k, family) in self.families.iter().enumerate() {
                 let scope = family.who.len() as u32 + u32::from(family.cell.is_some());
                 for sight in &sights[k] {
-                    let mut table = Table::new(family, sight);
+                    let mut table = Table::new(family, sight.sight());
                     let mut more = Vec::new();
                     let cubes = table.solve(depth, (self.most + 1).saturating_sub(scope), &mut more);
                     work += (table.rows.len() + family.real.len() * (1 + more.len() / TOLD)) as u64 / 8;
@@ -1312,7 +1332,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                 continue;
             }
             let broken = self.steps.iter().filter(|(before, after)| {
-                of.sights(after).iter().any(|s| of.denied(&cube, s)) && !of.sights(before).iter().any(|s| of.denied(&cube, s))
+                of.sights(after).iter().any(|s| of.denied(&cube, s.sight())) && !of.sights(before).iter().any(|s| of.denied(&cube, s.sight()))
             });
             choices.push((broken.count(), n, Clause { family, cube, fact, alive: true, parent, depth, failed: 0 }));
         }
@@ -1407,13 +1427,11 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         for (k, family) in self.families.iter_mut().enumerate() {
             for sight in family.sights(point) {
                 for clause in self.clauses.iter_mut().filter(|c| c.alive && c.family == k) {
-                    if family.wrong(&clause.cube, &sight) {
+                    if family.wrong(&clause.cube, sight.sight()) {
                         clause.alive = false;
                             }
                 }
-                if family.seen.insert(sight.clone()) {
-                    family.real.push(sight);
-                }
+                family.real.insert(&sight.0);
             }
         }
     }
@@ -1422,14 +1440,14 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
     /// reached state is in the way.
     fn widened(&self, family: usize, cube: &Cube) -> Vec<Cube> {
         let of = &self.families[family];
-        let real = &of.real[..of.reached];
+        let real = || of.real.iter().take(of.reached);
         let mut out = vec![cube.clone()];
         for (n, _) in cube.iter().filter(|(n, held)| *held && matches!(of.tests[*n], Test::Here(..))) {
             let Test::Here(role, _) = of.tests[*n] else { continue };
             let elsewhere = (0..of.tests.len()).filter(|m| m != n && matches!(of.tests[*m], Test::Here(r, _) if r == role));
             let moved = |c: &Cube, m: usize| -> Cube { c.iter().map(|a| if a.0 == *n { (m, true) } else { *a }).collect() };
-            let stood = |m: &usize| real.iter().any(|row| bit(&row.known, *m) && bit(&row.holds, *m));
-            let free = |c: &Cube| !real.iter().any(|row| of.wrong(c, row));
+            let stood = |m: &usize| real().any(|row| bit(row.known(), *m) && bit(row.holds(), *m));
+            let free = |c: &Cube| !real().any(|row| of.wrong(c, row));
             let more: Vec<usize> = elsewhere.filter(stood).filter(|m| out.iter().all(|c| free(&moved(c, *m)))).collect();
             let wider: Vec<Cube> = more.iter().flat_map(|m| out.iter().map(|c| moved(c, *m))).collect();
             out.extend(wider);
@@ -1502,10 +1520,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                 break;
             }
             for family in &mut self.families {
-                let extra = family.real.split_off(family.reached);
-                for row in &extra {
-                    family.seen.remove(row);
-                }
+                family.real.truncate(family.reached);
                 family.telling.retain(|k| *k < family.reached);
             }
             self.proving.clone_from(&self.wanted);

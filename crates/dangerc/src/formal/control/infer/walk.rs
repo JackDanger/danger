@@ -7,7 +7,7 @@ use super::super::eval::{Reading, State};
 use super::super::facts::{reads, unknown, view, Row, View};
 use super::super::solver::Halt;
 use super::super::steps::Transition;
-use super::super::term::{Env, Known, Memo, Numbered, Scalar, Sort, Value, T};
+use super::super::term::{Flat, Known, Memo, Numbered, Scalar, Sort, Value, T};
 use super::{messages, words, Failure, Keys, Search};
 
 const LENGTH: usize = 240;
@@ -151,25 +151,21 @@ impl Search<'_, '_> {
                 let mut order: Vec<usize> = (0..system.state.slots.len()).collect();
                 dice.shuffle(&mut order);
                 for _ in 0..LENGTH {
-                    memo.clear();
-                    let mut env = Env::default();
                     let known = vars.iter().zip(&state).filter_map(|(var, v)| Some(((*var)?, v.clone()?)));
-                    for (t, v) in fixed.iter().cloned().chain(known) {
-                        memo.put(t, v.clone());
-                        env.insert(t, v);
-                    }
+                    let here = Flat::new(fixed.iter().cloned().chain(known));
+                    here.show(&mut memo);
                     if seen.insert(state.clone()) {
                         for (g, t, unreadable) in &claims {
                             if !failures.contains_key(g) && terms.word(*t, &mut memo, &mut |s| dice.pick(s)) == 0 {
-                                let mut example = self.shown(&env);
+                                let mut example = self.shown(&here.env());
                                 if terms.word(*unreadable, &mut memo, &mut |s| dice.pick(s)) == 1 {
                                     example.push_str("\n        where reading the claim panics: an index is outside its array, or a value is missing");
                                 }
-                                let values = system.params.iter().map(|(name, t, _)| (name.clone(), env.get(t).map_or(0, Value::word))).collect();
+                                let values = system.params.iter().map(|(name, t, _)| (name.clone(), here.get(*t).map_or(0, Value::word))).collect();
                                 failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, stuck: None });
                             }
                         }
-                        self.reached.push(env);
+                        self.reached.push(here);
                     }
                     let turn = dice.roll() % 16;
                     if matches!(schedule, Schedule::Uniform) || turn == 0 {

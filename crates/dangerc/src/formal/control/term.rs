@@ -880,6 +880,39 @@ pub type Set = HashSet<T, Numbered>;
 pub type Map<V> = HashMap<T, V, Numbered>;
 pub type Env = Map<Value>;
 
+/// The values of one state among many, by term. Many are kept, so each is small and quick to make.
+#[derive(Clone)]
+pub struct Flat(Box<[(T, Value)]>);
+
+impl Flat {
+    /// The last value given for a term counts.
+    pub fn new(values: impl Iterator<Item = (T, Value)>) -> Self {
+        let mut all: Vec<(T, Value)> = values.collect();
+        all.sort_by_key(|(t, _)| *t);
+        all.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                std::mem::swap(later, earlier);
+            }
+            same
+        });
+        Flat(all.into())
+    }
+
+    pub fn get(&self, t: T) -> Option<&Value> {
+        self.0.binary_search_by_key(&t, |(t, _)| *t).ok().map(|k| &self.0[k].1)
+    }
+
+    pub fn env(&self) -> Env {
+        self.0.iter().cloned().collect()
+    }
+
+    pub fn show(&self, memo: &mut Memo) {
+        memo.clear();
+        self.0.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
+    }
+}
+
 /// What an evaluation knows of each term.
 pub trait Known {
     fn get(&self, t: T) -> Option<Value>;

@@ -686,14 +686,15 @@ impl Search<'_, '_> {
                 Sort::Map(_) => unreachable!("[`super::super::beside`] answers for such programs"),
             }
         };
-        for env in &self.reached {
+        for row in &self.reached {
+            let env = row.env();
             let mut now = env.clone();
             let whole = system.world.procs.iter().enumerate().filter(|(_, p)| p.symbolic).all(|(set, shape)| {
                 let mut end = |t: T| self.terms.word(t, &mut now, &mut pick);
                 let shown = system.state.slots.iter().filter(|s| s.set == set).count() as u64;
                 end(shape.hi).saturating_sub(end(shape.lo)) <= shown
             });
-            self.fails(env, whole, &mut reached, &mut pick);
+            self.fails(&env, whole, &mut reached, &mut pick);
         }
         reached
     }

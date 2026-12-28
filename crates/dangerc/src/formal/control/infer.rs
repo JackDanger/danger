@@ -13,6 +13,7 @@ mod messages;
 mod plain;
 mod pump;
 mod relevance;
+mod rows;
 mod walk;
 
 pub use ask::parts;
@@ -33,7 +34,7 @@ use super::saved;
 use super::solver::{number, Ask, Halt, Meter, Solver, Verdict};
 use super::steps::{System, Transition};
 use super::syntax::{expression, Expr, ExprKind, Result as Parsed};
-use super::term::{Env, Known, Map, Memo, Scalar, Set, Sort, Terms, Value, T};
+use super::term::{Env, Flat, Known, Map, Memo, Scalar, Set, Sort, Terms, Value, T};
 use crate::ast::Tokens;
 use crate::lexer::Token;
 use crate::messages::{Asked, How};
@@ -360,7 +361,7 @@ pub struct Search<'s, 'a> {
     /// matter even where the program no longer reads them.
     seeks: bool,
     /// States of small real runs.
-    reached: Vec<Env>,
+    reached: Vec<Flat>,
     /// One arbitrary message of each kind.
     generic: Keys,
     /// The words that a walk cannot follow.
@@ -624,7 +625,7 @@ impl Search<'_, '_> {
 
     /// Whether `fact` rules out a single value of a word that counts. The next value would only ask for
     /// the next such fact.
-    fn excludes_one(&self, fact: &Fact, reached: &[Env]) -> bool {
+    fn excludes_one(&self, fact: &Fact, reached: &[Flat]) -> bool {
         let now = view(&self.terms, &self.system.state);
         let counts = |w: &Word| {
             let leaf = match w {
@@ -633,7 +634,7 @@ impl Search<'_, '_> {
                 Word::Param(_) | Word::Cell(_) | Word::Number(_) => return false,
                 _ => return true,
             };
-            let values: BTreeSet<u64> = leaf.iter().flat_map(|l| reached.iter().filter_map(|env| env.get(&l.0).map(Value::word))).collect();
+            let values: BTreeSet<u64> = leaf.iter().flat_map(|l| reached.iter().filter_map(|env| env.get(l.0).map(Value::word))).collect();
             values.len() > KINDS
         };
         fact.any.iter().any(|atom| match atom {
@@ -643,7 +644,7 @@ impl Search<'_, '_> {
     }
 
     /// Whether the fact that `text` writes has a meaning and is true in every state of `reached`.
-    fn outlives(&mut self, text: &str, reached: &[Env]) -> Result<bool, Halt> {
+    fn outlives(&mut self, text: &str, reached: &[Flat]) -> Result<bool, Halt> {
         let Ok(fact) = saved::Fact::parse(text) else { return Ok(false) };
         let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, lemma: false, helper: true };
         let system = self.system;
@@ -658,8 +659,7 @@ impl Search<'_, '_> {
         let holds = self.terms.and(&all);
         let mut memo = Memo::new(self.terms.len());
         for env in reached {
-            memo.clear();
-            env.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
+            env.show(&mut memo);
             if self.terms.word(holds, &mut memo, &mut Value::zero) == 0 {
                 return Ok(false);
             }
@@ -1534,9 +1534,8 @@ impl Search<'_, '_> {
         let mut memo = Memo::new(self.terms.len());
         let mut pick = Value::zero;
         for env in &self.reached {
-            memo.clear();
-            env.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
-            let places: Vec<u64> = system.state.slots.iter().map(|s| env.get(&s.pc).map_or(0, Value::word)).collect();
+            env.show(&mut memo);
+            let places: Vec<u64> = system.state.slots.iter().map(|s| env.get(s.pc).map_or(0, Value::word)).collect();
             let mut apply = |checks: Option<&Vec<Check>>| {
                 for fact in checks.into_iter().flatten() {
                     let here = fact.also.is_none_or(|(slot, at)| places[slot] == at);
@@ -1551,7 +1550,7 @@ impl Search<'_, '_> {
             }
             for ((family, seen), checks) in &said {
                 let map = system.world.mail.map(&system.state, *seen, *family);
-                let Some(Value::Table(rows, _)) = env.get(&map) else { continue };
+                let Some(Value::Table(rows, _)) = env.get(map) else { continue };
                 for row in rows.keys().take(ENTRIES) {
                     let mark = memo.mark();
                     let key = &self.generic[&group(*family)][0];
