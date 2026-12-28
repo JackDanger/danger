@@ -65,6 +65,7 @@ fn agrees(name: &str, text: &str) -> Vec<Finding> {
 
     let mut again = Audit { variants: audit.variants.clone(), model: audit.model.clone(), ..Audit::default() };
     let text = lowered(&source, &mut again, &[]).unwrap();
+    interpreted(name, &text, &compiled(&source, &audit.variants, &text, Build::Quick).unwrap(), &audit.variants, &[&["--quick", "--no-suggest"], &["--max-states", "20000", "--no-suggest"]]);
     let text = text
         .replace(
             "danger_rt::audit::broken(number)",
@@ -91,8 +92,51 @@ fn agrees(name: &str, text: &str) -> Vec<Finding> {
     audit.findings
 }
 
+/// Holds what the interpreter says of a checker against what the compiled one says, line by line.
+fn interpreted(name: &str, checker: &str, binary: &Path, variants: &[String], runs: &[&[&str]]) {
+    for options in runs {
+        let output = Command::new(binary).args(*options).output().unwrap();
+        let compiled = String::from_utf8(output.stdout).unwrap();
+        let said = crate::interpret::answers(checker, variants, options).unwrap_or_else(|why| panic!("{name}: the interpreter gave up: {why}"));
+        for (k, (ours, theirs)) in said.lines().zip(compiled.lines()).enumerate() {
+            assert_eq!(ours, theirs, "{name} {options:?}, line {k}");
+        }
+        assert_eq!(said.lines().count(), compiled.lines().count(), "{name} {options:?}");
+    }
+}
+
 fn example(name: &str) -> String {
     std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(name)).unwrap()
+}
+
+/// Builds a checker for every example, so only for a change of the interpreter or of the generated code.
+#[test]
+#[ignore = "takes a minute"]
+fn the_interpreter_agrees_with_every_example() {
+    let dir = Dir::new("interpreted");
+    let mut compared = 0;
+    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        if path.extension().is_none_or(|e| e != "dg") {
+            continue;
+        }
+        let source = source(&dir.0, &name, &std::fs::read_to_string(&path).unwrap());
+        if source.program.unwinds || passes(&source.program).is_none() {
+            continue;
+        }
+        let (variants, model) = case(&source).unwrap();
+        let mut audit = Audit { variants, model, ..Audit::default() };
+        let Ok(text) = lowered(&source, &mut audit, &[]) else { continue };
+        if let Err(why) = crate::interpret::answers(&text, &audit.variants, &["--quick", "--no-suggest"]) {
+            println!("{name}: {why}");
+            continue;
+        }
+        let binary = compiled(&source, &audit.variants, &text, Build::Quick).unwrap();
+        interpreted(&name, &text, &binary, &audit.variants, &[&["--quick", "--no-suggest"]]);
+        compared += 1;
+    }
+    assert!(compared > 10, "only {compared} examples");
 }
 
 #[test]

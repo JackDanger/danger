@@ -162,6 +162,30 @@ fn danger_test_says_when_claims_are_weak_and_stays_quiet_when_they_are_not() {
 }
 
 #[test]
+fn danger_test_audits_a_new_model_without_building_its_broken_programs() {
+    let suite = Suite::new("interpreted");
+    std::fs::write(suite.0.join("m.dg"), format!("{COUNTER}expect [] => pass;\n")).unwrap();
+    let (code, text) = suite.run(&["test", "m.dg"]);
+    assert!(code == 0 && text.contains("weak claims: 2 of 3 ways to break this program go unnoticed"), "{text}");
+    let built = |dir: &Path| {
+        let (mut open, mut found) = (vec![dir.to_path_buf()], Vec::new());
+        while let Some(dir) = open.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => open.push(entry.path()),
+                    _ if entry.file_name().to_string_lossy().contains("-audit-") => found.push(entry.path()),
+                    _ => {}
+                }
+            }
+        }
+        found
+    };
+    assert_eq!(built(&suite.0), Vec::<PathBuf>::new());
+    suite.run(&["audit", "m.dg"]);
+    assert_ne!(built(&suite.0), Vec::<PathBuf>::new(), "the test would not see a build");
+}
+
+#[test]
 fn the_command_line_is_checked() {
     let suite = Suite::new("usage");
     for (args, said) in [

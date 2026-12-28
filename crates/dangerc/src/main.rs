@@ -21,6 +21,7 @@ mod home;
 mod helpers;
 mod inline;
 mod interleave;
+mod interpret;
 mod lexer;
 mod messages;
 mod model;
@@ -294,7 +295,14 @@ fn main() -> ExitCode {
     stop_with_the_reader();
     // Every checker this run starts ends when it does (danger_rt::lifeline).
     danger_rt::lifeline::hold();
-    match drive() {
+    let mut args = std::env::args_os().skip(1);
+    let done = if args.next().is_some_and(|command| command == interpret::COMMAND) {
+        let rest: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+        interpret::main(&rest).map(|()| ExitCode::SUCCESS)
+    } else {
+        drive()
+    };
+    match done {
         Ok(code) => code,
         Err(message) => {
             cli::report::error(&message);

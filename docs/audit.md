@@ -27,6 +27,10 @@ away: read it as an example, and claim what is wrong about that state.
 finds a gap. The notice does not change its exit code. The quick audit covers models of up to 2,000
 states. It does not run for the models of a Cargo package or with `--explorer mir`.
 
+That audit reads the generated checker instead of compiling it, so a small model costs no `rustc`. It
+runs the same generated code on the same explorer, and gives up on whatever it does not know, or after a
+second. Then the checker is compiled as for `danger audit`, whose answers never rest on the interpreter.
+
 Breaks multiply the states to search. When the default `model` block is too large for an audit, give
 the file a smaller one named `audit`. Audits use it, and nothing else does:
 

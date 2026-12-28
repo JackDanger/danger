@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::*;
-use crate::lexer::{render, Token};
+use crate::lexer::{pretty, render, Token};
 use crate::sema::{free_identifiers, Hoisted, ProcInfo, Symbols};
 use crate::sugar::toks;
 
@@ -155,7 +155,10 @@ fn turn_assertions(body: &mut [Stmt], proc: &str, state: &dyn Fn(&str) -> bool, 
                     let shown = render(cond).replace(" . ", ".").replace("* ", "*");
                     found.push(Turn { proc: proc.to_string(), place, line, what: format!("{how} in `assert!({shown})`") });
                 }
+                // Without a message of its own it would print the condition with the breaks in it.
+                let shown = (!turns.is_empty() && parts.len() == 1).then(|| format!(", \"{{}}\", {:?}", format!("assertion failed: {}", pretty(cond))));
                 turn(&mut asked, turns);
+                asked.extend(shown.into_iter().flat_map(|text| toks(&text, line)));
                 tokens.splice(at + 3..at + 3 + length, asked);
             }
         }

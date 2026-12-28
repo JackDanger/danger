@@ -263,14 +263,17 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     if request.quick {
         options.push("--quick".to_string());
     }
-    let hint = source.crate_dir.join(format!("audit-long-{}-{}", audit.variants.join("+"), audit.model.as_deref().unwrap_or_default()));
-    audit.long = !request.quick && hint.exists();
+    let long = hint(source, &audit, "long");
+    audit.long = !request.quick && long.exists();
     let output = checker(source, &mut audit, &[], &options, None)?;
     read(&output, &mut audit)?;
     if audit.long && Duration::from_secs_f64(audit.run_seconds) < SOON / 4 {
-        let _ = std::fs::remove_file(&hint);
+        let _ = std::fs::remove_file(&long);
     } else if audit.long {
-        let _ = std::fs::write(&hint, "");
+        let _ = std::fs::write(&long, "");
+    }
+    if request.quick && audit.cut.is_none() && audit.states < SMALL {
+        let _ = std::fs::remove_file(hint(source, &audit, "slow"));
     }
     audit.accept(&source.program, request);
     if request.quick {
@@ -502,6 +505,42 @@ fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -
     Ok(target.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)))
 }
 
+/// Remembers what a case took, so that the next run of it starts right.
+fn hint(source: &Source, audit: &Audit, what: &str) -> PathBuf {
+    source.crate_dir.join(format!("audit-{what}-{}-{}", audit.variants.join("+"), audit.model.as_deref().unwrap_or_default()))
+}
+
+/// A model of fewer states is worth interpreting again.
+const SMALL: usize = 500;
+
+/// How long the interpreter may take. It answers for most small models in a tenth of this, and a
+/// compiled checker of the others is there after about as long.
+const INTERPRETING: Duration = Duration::from_millis(1000);
+
+/// What the checker prints, without building it, if the interpreter knows all of it and is done soon.
+/// It runs in a process of its own, which can be stopped and may end in any way.
+fn interpreted(source: &Source, audit: &Audit, checker: &str, options: &[String]) -> Option<String> {
+    let slow = hint(source, audit, "slow");
+    if cfg!(test) || slow.exists() {
+        return None;
+    }
+    let file = source.crate_dir.join("audit-quick").join("src").join("check.rs");
+    std::fs::create_dir_all(file.parent()?).ok()?;
+    write_if_changed(&file, checker).ok()?;
+    let mut command = Command::new(std::env::current_exe().ok()?);
+    command.arg(crate::interpret::COMMAND).arg(&file).arg(audit.variants.join(",")).args(options);
+    // The audit starts threads of its own.
+    command.env("RUST_MIN_STACK", crate::interpret::STACK.to_string());
+    match crate::search::within(command, INTERPRETING).ok()? {
+        Some(output) => (output.exit_code == 0).then_some(output.stdout),
+        None => {
+            // Only a hint: the next run of the model builds its checker at once.
+            let _ = std::fs::write(&slow, "");
+            None
+        }
+    }
+}
+
 /// Builds the checker and runs it. Most audits are over before an optimized checker would be built.
 fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String], only: Option<(&[String], bool)>) -> Result<String, String> {
     let mut started = Instant::now();
@@ -513,6 +552,12 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
         options.extend((!suggest).then(|| "--no-suggest".to_string()));
     }
     let options = &options;
+    if options.iter().any(|o| o == "--quick") {
+        if let Some(said) = interpreted(source, audit, &text, options) {
+            audit.run_seconds += started.elapsed().as_secs_f64();
+            return Ok(said);
+        }
+    }
     let failed = |binary: &PathBuf, e: std::io::Error| format!("cannot run {}: {e}", binary.display());
     let mut done = None;
     if !audit.long {

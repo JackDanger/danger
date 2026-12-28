@@ -1,0 +1,469 @@
+//! Runs a generated checker without `rustc`: reads its Rust, and runs that on the runtime's own explorer.
+//!
+//! It uses the lowering that the compiled checker uses, and nothing of the prover, so that a run it
+//! takes is evidence of its own. It knows only the Rust that `crate::model` and `crate::audit` write
+//! and that small models use. Whatever it does not know, or cannot be sure to do as `rustc` does, ends
+//! it with a reason, and then the checker is compiled. The tests of `crate::audit` hold every answer against a
+//! compiled checker's.
+
+mod eval;
+mod lower;
+mod parse;
+mod value;
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock};
+
+use danger_rt::audit::{Anything, Audited, Cell, Look, What};
+use danger_rt::{Invariant, LeadsTo, Model, Oracle, Refinement, Status, Transition};
+
+use eval::{plain, Flow, Loaded, Machine};
+use value::{Num, Value, UNIT};
+
+/// The type whose methods a generated checker gives the explorer.
+const MODEL: &str = "__TheModel";
+
+/// Reads the source of a checker that is built with these features.
+fn load(checker: &str, features: &[String]) -> Result<Loaded, String> {
+    let tokens = crate::lexer::lex(checker).map_err(|e| e.message)?;
+    let items = parse::Parser::new(tokens).file()?;
+    Loaded::new(lower::Program::new(items, features)?)
+}
+
+static PROGRAM: RwLock<Option<&'static Loaded>> = RwLock::new(None);
+static GAVE_UP: Mutex<Option<String>> = Mutex::new(None);
+/// Whether this process does nothing else, so that giving up may end it.
+static ALONE: AtomicBool = AtomicBool::new(false);
+
+/// How a process that gives up exits.
+pub const UNSURE: i32 = 3;
+/// The command that runs a checker this way, which `danger` starts itself with.
+pub const COMMAND: &str = "interpret-checker";
+
+/// `danger interpret-checker FILE FEATURES OPTIONS..`: prints what the audit's checker in `FILE` prints.
+pub fn main(args: &[String]) -> Result<(), String> {
+    let [file, features, options @ ..] = args else { return Err(format!("{COMMAND} runs the file of a checker: danger {COMMAND} FILE FEATURES")) };
+    ALONE.store(true, Ordering::Relaxed);
+    let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let features: Vec<String> = features.split(',').filter(|f| !f.is_empty()).map(str::to_string).collect();
+    match load(&text, &features) {
+        Ok(loaded) => deep(|| run(loaded, options, &mut |line| println!("{line}"))),
+        Err(why) => give_up(&why),
+    }
+    Ok(())
+}
+
+/// What a thread of the interpreter may put on its stack: a program may nest its calls deep.
+pub const STACK: usize = 64 << 20;
+
+fn deep<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, run).expect("a thread starts");
+        thread.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    })
+}
+
+fn run(loaded: Loaded, options: &[String], out: &mut dyn FnMut(String)) {
+    *PROGRAM.write().unwrap_or_else(PoisonError::into_inner) = Some(Box::leak(Box::new(loaded)));
+    danger_rt::audit::answers::<Interpreted>(options.iter().cloned(), out);
+}
+
+/// What `main` prints, from this process, or why the interpreter gives up.
+#[cfg(test)]
+pub fn answers(checker: &str, features: &[String], options: &[&str]) -> Result<String, String> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let loaded = load(checker, features)?;
+    let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+    let before = std::panic::take_hook();
+    let mut out = String::new();
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(loaded, &options, &mut |line| out.extend([line.as_str(), "\n"]))));
+    std::panic::set_hook(before);
+    match GAVE_UP.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        Some(why) => Err(why),
+        None => ran.map(|()| out).map_err(|_| "a panic of the interpreter".to_string()),
+    }
+}
+
+fn give_up(why: &str) -> ! {
+    if ALONE.load(Ordering::Relaxed) {
+        eprintln!("{why}");
+        std::process::exit(UNSURE);
+    }
+    GAVE_UP.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(|| why.to_string());
+    panic!("the interpreter gave up: {why}")
+}
+
+fn program() -> &'static Loaded {
+    PROGRAM.read().unwrap_or_else(PoisonError::into_inner).unwrap_or_else(|| give_up("no program is loaded"))
+}
+
+/// What a run of the program gives, or a stop where the interpreter itself panics. The bound on the
+/// length of a step goes through as the panic it is.
+fn guarded<T>(run: impl FnOnce() -> eval::Run<T>) -> eval::Run<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|payload| {
+        if payload.is::<&str>() || payload.is::<String>() {
+            return Err(Flow::Stop("a panic of the interpreter".into()));
+        }
+        std::panic::resume_unwind(payload)
+    })
+}
+
+/// What a run of the program gave. A panic of the program becomes one of this process, with the same message.
+fn settled<T>(run: eval::Run<T>) -> T {
+    match run {
+        Ok(value) => value,
+        Err(Flow::Panic(message)) => panic!("{message}"),
+        Err(Flow::Stop(why)) => give_up(&why),
+        Err(_) => give_up("a jump out of a function"),
+    }
+}
+
+/// Calls a method of the model. The state is the first argument if there is one.
+fn asked(loaded: &Loaded, name: &str, state: Option<&Value>, rest: Vec<Value>) -> eval::Run<Option<Value>> {
+    let Some(routine) = loaded.program.method(MODEL, name) else { return Ok(None) };
+    guarded(|| {
+        let mut machine = Machine::new(loaded, None);
+        let mut args: Vec<Value> = state.map(|s| Value::Ref(machine.keep(s.clone()))).into_iter().collect();
+        args.extend(rest);
+        let value = machine.call(routine, args)?;
+        machine.own(value).map(Some)
+    })
+}
+
+fn call(name: &str, state: Option<&Value>, rest: Vec<Value>) -> Option<Value> {
+    settled(asked(program(), name, state, rest))
+}
+
+fn wanted(name: &str, state: Option<&Value>, rest: Vec<Value>) -> Value {
+    call(name, state, rest).unwrap_or_else(|| give_up(&format!("the checker has no `{name}`")))
+}
+
+fn truth(value: Value) -> bool {
+    if let Value::Bool(b) = value { b } else { give_up("an answer that is no truth value") }
+}
+
+fn text(value: &Value) -> String {
+    if let Value::Text(t) = value { t.to_string() } else { give_up("a name that is no text") }
+}
+
+fn number(value: &Value) -> i128 {
+    if let Value::Int(n, _) = value { *n } else { give_up("an answer that is no number") }
+}
+
+/// The one value in an option.
+fn inner(value: &Value) -> Option<&Value> {
+    value.parts().first()
+}
+
+/// A name that lives as long as this process does, once for each text.
+fn lasting(text: &str) -> &'static str {
+    static NAMES: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    let names = names.get_or_insert_with(HashMap::new);
+    if let Some(name) = names.get(text) {
+        return name;
+    }
+    let name: &'static str = String::from(text).leak();
+    names.insert(text.to_string(), name);
+    name
+}
+
+/// What a closure of the program says of these states.
+fn told(loaded: &Loaded, closure: &Value, states: &[&Value]) -> eval::Run<Value> {
+    guarded(|| {
+        let mut machine = Machine::new(loaded, None);
+        let args = states.iter().map(|s| Value::Ref(machine.keep((*s).clone()))).collect();
+        let value = machine.apply(closure, args)?;
+        machine.own(value)
+    })
+}
+
+fn holds(closure: &Value, states: &[&Value]) -> bool {
+    truth(settled(told(program(), closure, states)))
+}
+
+fn claims(name: &str) -> Vec<(String, Vec<Value>)> {
+    let Some(all) = call(name, None, Vec::new()) else { return Vec::new() };
+    all.parts().iter().map(|claim| (text(&claim.parts()[0]), claim.parts()[1..].to_vec())).collect()
+}
+
+fn invariants(name: &str) -> Vec<Invariant<Value>> {
+    let made = |(name, mut parts): (String, Vec<Value>)| {
+        let closure = parts.remove(0);
+        Invariant { name, holds: Box::new(move |s: &Value| holds(&closure, &[s])) }
+    };
+    claims(name).into_iter().map(made).collect()
+}
+
+fn pid(pid: usize) -> Vec<Value> {
+    vec![Value::usize(pid)]
+}
+
+/// Runs one step, and puts the state it leads to in place of `state`.
+fn stepped(loaded: &Loaded, state: &mut Value, process: usize, oracle: &mut Oracle) -> eval::Run<Status> {
+    let Some(step) = loaded.program.method(MODEL, "step") else { return Err(Flow::Stop("a checker without steps".into())) };
+    let mut machine = Machine::new(loaded, Some(oracle));
+    let place = machine.keep(std::mem::replace(state, UNIT));
+    let status = guarded(|| machine.call(step, vec![Value::Ref(place), Value::usize(process), Value::Outside]))?;
+    *state = std::mem::replace(&mut machine.slots[0], UNIT);
+    match status {
+        Value::Data(def, 0, _) if def.name == "Status" => Ok(Status::Ran),
+        Value::Data(def, 1, _) if def.name == "Status" => Ok(Status::Blocked),
+        Value::Data(def, 2, _) if def.name == "Status" => Ok(Status::BlockedOnLock),
+        Value::Data(def, 3, _) if def.name == "Status" => Ok(Status::Done),
+        _ => Err(Flow::Stop("a step without a status".into())),
+    }
+}
+
+/// What `danger_rt::RefinementOf` is, for functions of the program.
+struct Refined {
+    name: String,
+    map: Value,
+    init: Value,
+    next: Value,
+}
+
+impl Refined {
+    fn mapped(&self, state: &Value) -> Value {
+        settled(told(program(), &self.map, &[state]))
+    }
+}
+
+impl Refinement<Value> for Refined {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn check_init(&self, s: &Value) -> Result<(), String> {
+        let a = self.mapped(s);
+        if holds(&self.init, &[&a]) { Ok(()) } else { Err(format!("the initial state maps to {a:?}, which the abstract Init rejects")) }
+    }
+
+    fn check_step(&self, from: &Value, to: &Value) -> Result<(), String> {
+        let (a, b) = (self.mapped(from), self.mapped(to));
+        if a == b || holds(&self.next, &[&a, &b]) {
+            Ok(())
+        } else {
+            Err(format!("the step maps {a:?} -> {b:?}, which is neither a stutter nor an abstract Next step"))
+        }
+    }
+}
+
+/// The program that is loaded, as the explorer sees it.
+struct Interpreted;
+
+impl Model for Interpreted {
+    type State = Value;
+
+    fn init() -> Value {
+        wanted("init", None, Vec::new())
+    }
+
+    fn processes(s: &Value) -> usize {
+        number(&wanted("processes", Some(s), Vec::new())) as usize
+    }
+
+    fn process_name(k: usize) -> String {
+        text(&wanted("process_name", None, pid(k)))
+    }
+
+    fn is_daemon(k: usize) -> bool {
+        truth(wanted("is_daemon", None, pid(k)))
+    }
+
+    fn is_fair(k: usize) -> bool {
+        truth(wanted("is_fair", None, pid(k)))
+    }
+
+    fn is_strong(k: usize) -> bool {
+        call("is_strong", None, pid(k)).is_some_and(truth)
+    }
+
+    fn is_done(s: &Value, k: usize) -> bool {
+        truth(wanted("is_done", Some(s), pid(k)))
+    }
+
+    fn step(s: &mut Value, k: usize, oracle: &mut Oracle) -> Status {
+        settled(stepped(program(), s, k, oracle))
+    }
+
+    fn location(s: &Value, k: usize) -> String {
+        text(&wanted("location", Some(s), pid(k)))
+    }
+
+    fn describe(s: &Value) -> Vec<(String, String)> {
+        wanted("describe", Some(s), Vec::new()).parts().iter().map(|one| (text(&one.parts()[0]), text(&one.parts()[1]))).collect()
+    }
+
+    fn invariants() -> Vec<Invariant<Value>> {
+        invariants("invariants")
+    }
+
+    fn properties() -> Vec<LeadsTo<Value>> {
+        let made = |(name, mut parts): (String, Vec<Value>)| {
+            let (within, q, p) = (parts.remove(2), parts.remove(1), parts.remove(0));
+            let within = match within.parts().first() {
+                Some(Value::Int(most, _)) => usize::try_from(*most).ok(),
+                _ => None,
+            };
+            LeadsTo { name, p: Box::new(move |s: &Value| holds(&p, &[s])), q: Box::new(move |s: &Value| holds(&q, &[s])), within }
+        };
+        claims("properties").into_iter().map(made).collect()
+    }
+
+    fn refinements() -> Vec<Box<dyn Refinement<Value>>> {
+        let made = |(name, mut parts): (String, Vec<Value>)| {
+            if let [map, init, next] = &parts[..] {
+                return Box::new(Refined { name, map: map.clone(), init: init.clone(), next: next.clone() }) as Box<dyn Refinement<Value>>;
+            }
+            let closure = parts.remove(0);
+            let transition = Transition { name, holds: Box::new(move |a: &Value, b: &Value| holds(&closure, &[a, b])) };
+            Box::new(transition)
+        };
+        claims("refinements").into_iter().map(made).collect()
+    }
+
+    fn persistence() -> Vec<Invariant<Value>> {
+        invariants("persistence")
+    }
+
+    fn constraints() -> Vec<Invariant<Value>> {
+        invariants("constraints")
+    }
+
+    fn leaked(s: &Value) -> Option<String> {
+        call("leaked", Some(s), Vec::new()).and_then(|v| inner(&v).map(text))
+    }
+
+    fn mir_decides() -> bool {
+        call("mir_decides", None, Vec::new()).is_some_and(truth)
+    }
+
+    fn weak_orderings() -> bool {
+        call("weak_orderings", None, Vec::new()).is_some_and(truth)
+    }
+}
+
+/// Runs a method that hashes parts of the state, and hashes them.
+fn hashed<H: Hasher>(name: &str, s: &Value, rest: Vec<Value>, h: &mut H) -> Value {
+    let loaded = program();
+    let Some(routine) = loaded.program.method(MODEL, name) else { give_up(&format!("the checker has no `{name}`")) };
+    let mut machine = Machine::new(loaded, None);
+    let mut args = vec![Value::Ref(machine.keep(s.clone()))];
+    args.extend(rest);
+    args.push(Value::Outside);
+    let value = settled(guarded(|| machine.call(routine, args)));
+    machine.hashed.iter().for_each(|v| v.hash(h));
+    value
+}
+
+/// Everything that a method says of the values that a claim could name.
+fn named(name: &str, s: &Value) -> Vec<eval::Named> {
+    let loaded = program();
+    let Some(routine) = loaded.program.method(MODEL, name) else { give_up(&format!("the checker has no `{name}`")) };
+    let mut machine = Machine::new(loaded, None);
+    machine.names_cells = name == "cells";
+    let mut args = vec![Value::Ref(machine.keep(s.clone()))];
+    args.extend((name == "values").then_some(Value::Outside));
+    settled(guarded(|| machine.call(routine, args)));
+    machine.cells
+}
+
+/// How `values` writes a value.
+fn look(value: &Value) -> i64 {
+    match plain(value) {
+        Some((_, n)) => n,
+        None if matches!(value, Value::Int(..)) => give_up("a number whose type is not known"),
+        None => (&Look(value)).look(),
+    }
+}
+
+impl Audited for Interpreted {
+    fn breaks() -> u32 {
+        number(&wanted("breaks", None, Vec::new())) as u32
+    }
+
+    fn claim(k: u32) -> Option<&'static str> {
+        inner(&wanted("claim", None, vec![Value::Int(k.into(), Num::U32)])).map(|v| lasting(&text(v)))
+    }
+
+    fn weaker(k: u32) -> Option<u64> {
+        inner(&wanted("weaker", None, vec![Value::Int(k.into(), Num::U32)])).map(|v| number(v) as u64)
+    }
+
+    fn view<H: Hasher>(s: &Value, k: usize, h: &mut H) -> Option<()> {
+        inner(&hashed("view", s, pid(k), h)).map(|_| ())
+    }
+
+    fn place<H: Hasher>(s: &Value, k: usize, h: &mut H) {
+        hashed("place", s, pid(k), h);
+    }
+
+    fn retry(s: &Value, k: usize) -> u32 {
+        number(&wanted("retry", Some(s), pid(k))) as u32
+    }
+
+    fn memory<H: Hasher>(s: &Value, h: &mut H) {
+        hashed("memory", s, Vec::new(), h);
+    }
+
+    fn mail<H: Hasher>(s: &Value, h: &mut H) {
+        hashed("mail", s, Vec::new(), h);
+    }
+
+    fn labels(s: &Value, k: usize) -> u64 {
+        number(&wanted("labels", Some(s), pid(k))) as u64
+    }
+
+    fn bytes(s: &Value) -> usize {
+        std::mem::size_of_val(s) + s.parts().iter().map(Self::bytes).sum::<usize>()
+    }
+
+    fn label_names(k: usize) -> Vec<&'static str> {
+        wanted("label_names", None, pid(k)).parts().iter().map(|v| lasting(&text(v))).collect()
+    }
+
+    fn cells(s: &Value) -> Vec<Cell> {
+        let made = |cell: eval::Named| {
+            let some = |v: &Value| inner(v).map(|v| v.parts().iter().map(|n| number(n) as usize).collect::<Vec<_>>());
+            let member = |v: &Value| some(v).map(|v| (v[0], v[1]));
+            let (nameable, parts) = (cell.nameable, &cell.parts);
+            if let [expr, of, _, of_member] = &parts[..] {
+                return Cell { nameable, expr: text(expr), of: text(of), ty: "bool", coded: false, member: member(of_member), element: None, what: What::Local };
+            }
+            let [expr, value, of_member, element, what] = &parts[..] else { give_up("a cell that is not known") };
+            let what = match &*text(what) {
+                "Shared" => What::Shared,
+                "Aux" => What::Aux,
+                "Local" => What::Local,
+                "Label" => What::Label,
+                "Done" => What::Done,
+                _ => give_up("a cell of a kind that is not known"),
+            };
+            let plain = plain(value);
+            Cell {
+                nameable,
+                expr: text(expr),
+                of: text(expr),
+                ty: plain.map_or("a value", |(ty, _)| ty),
+                coded: plain.is_none(),
+                member: member(of_member),
+                element: inner(element).map(|n| number(n) as usize),
+                what,
+            }
+        };
+        named("cells", s).into_iter().map(made).collect()
+    }
+
+    fn values(s: &Value, out: &mut Vec<i64>) {
+        out.extend(named("values", s).iter().map(|cell| look(&cell.parts[if cell.parts.len() == 4 { 2 } else { 1 }])));
+    }
+
+    fn params() -> Vec<(&'static str, &'static str, i64)> {
+        // Only a suggested claim names a param, and a compiled checker suggests those.
+        Vec::new()
+    }
+}

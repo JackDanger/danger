@@ -181,7 +181,7 @@ impl Number for Look<'_, bool> {
 /// What the generated checker tells the audit about its states.
 pub trait Audited: Model {
     /// How many breaks the checker holds.
-    const BREAKS: u32;
+    fn breaks() -> u32;
     /// For a break of a claim, the claim's name, which is empty for an assertion.
     fn claim(number: u32) -> Option<&'static str>;
     /// For a break that makes one operation `relaxed`, the site of that.
@@ -1710,10 +1710,8 @@ struct Options {
 }
 
 impl Options {
-    fn from_args() -> Self {
-        crate::lifeline::follow();
+    fn read(mut args: impl Iterator<Item = String>) -> Self {
         let mut options = Options { states: 400_000, fresh: 100_000, wide: false, quick: false, only: None, suggest: true };
-        let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             let mut number = || args.next().and_then(|v| v.parse().ok()).unwrap_or(1);
             match arg.as_str() {
@@ -1735,23 +1733,31 @@ fn field(text: &str) -> String {
     text.replace(['\t', '\n', '\r'], " ")
 }
 
-fn print_run(number: u32, run: &[Shown]) {
+fn say_run(number: u32, run: &[Shown], out: &mut dyn FnMut(String)) {
     for step in run {
-        println!("step\t{number}\t{}\t{}\t{}", field(&step.who), field(&step.from), field(&step.changes.join("; ")));
+        out(format!("step\t{number}\t{}\t{}\t{}", field(&step.who), field(&step.from), field(&step.changes.join("; "))));
     }
 }
 
-/// Audits the model and prints one tab-separated line for each fact, for `danger audit` to read.
+/// Audits the model as the command line says, for `danger audit` to read.
 pub fn run<M: Audited>()
+where
+    M::State: Send + Sync,
+{
+    crate::lifeline::follow();
+    answers::<M>(std::env::args().skip(1), &mut |line| println!("{line}"));
+}
+
+/// Audits the model and says one tab-separated line for each fact.
+pub fn answers<M: Audited>(args: impl Iterator<Item = String>, out: &mut dyn FnMut(String))
 where
     M::State: Send + Sync,
 {
     super::silence_panics();
     super::SPLITS_LOCKS.store(true, Ordering::Relaxed);
-    if M::properties().iter().any(|p| p.within.is_some()) {
-        super::count_steps();
-    }
-    let mut options = Options::from_args();
+    // A bound counts the small steps, and the interpreter's process may audit more than one model.
+    super::FINE.store(M::properties().iter().any(|p| p.within.is_some()), Ordering::Relaxed);
+    let mut options = Options::read(args);
     let bytes = M::bytes(&M::init()) + 64;
     let asked = options.states;
     let room = if options.wide { 4 } else { 1 };
@@ -1761,9 +1767,9 @@ where
         Ok(original) => original,
         Err(failure) => {
             match failure {
-                Failure::Broken { claim, why } => println!("original\tbroken\t{}\t{}", field(&claim), field(&why)),
-                Failure::Refused(why) => println!("original\trefused\t\t{}", field(&why)),
-                Failure::Unfinished(why) => println!("original\tundecided\t\t{}", field(&why)),
+                Failure::Broken { claim, why } => out(format!("original\tbroken\t{}\t{}", field(&claim), field(&why))),
+                Failure::Refused(why) => out(format!("original\trefused\t\t{}", field(&why))),
+                Failure::Unfinished(why) => out(format!("original\tundecided\t\t{}", field(&why))),
             }
             return;
         }
@@ -1775,26 +1781,26 @@ where
                 original.seen.possible = possible;
             }
             Ok(Err(Stop::Broken(claim))) => {
-                println!("original\tbroken\t{}\ta run breaks it", field(&claim));
+                out(format!("original\tbroken\t{}\ta run breaks it", field(&claim)));
                 return;
             }
             Ok(Err(Stop::Vacuous(why))) => {
-                println!("original\tvacuous\t\t{}", field(&why));
+                out(format!("original\tvacuous\t\t{}", field(&why)));
                 return;
             }
             Err(why) => {
-                println!("original\tundecided\t\t{}", field(&why));
+                out(format!("original\tundecided\t\t{}", field(&why)));
                 return;
             }
         }
     }
     let bound = if options.states < asked { "memory" } else { "states" };
-    println!("original\tpass\t{}\t{}", original.states.len(), if original.complete() { "complete" } else { bound });
+    out(format!("original\tpass\t{}\t{}", original.states.len(), if original.complete() { "complete" } else { bound }));
     if options.quick && !original.complete() {
         return;
     }
 
-    let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::BREAKS).collect());
+    let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::breaks()).collect());
     let answers = in_parallel(numbers.len(), || Claims::of::<M>(), |claims, k| {
         ON.with(|on| on.set(numbers[k]));
         if let Some(site) = M::weaker(numbers[k]) {
@@ -1825,9 +1831,9 @@ where
     });
     let mut gaps = Vec::new();
     for (&number, answer) in numbers.iter().zip(answers) {
-        let say = |status: &str, detail: &str, run: &[Shown]| {
-            println!("break\t{number}\t{status}\t{}", field(detail));
-            print_run(number, run);
+        let mut say = |status: &str, detail: &str, run: &[Shown]| {
+            out(format!("break\t{number}\t{status}\t{}", field(detail)));
+            say_run(number, run, out);
         };
         match answer {
             Answer::Noticed { claim, run } => say("noticed", &claim, &run),
@@ -1849,12 +1855,12 @@ where
         }
     }
     for (number, gap) in gaps.iter().filter(|(_, gap)| !gap.hint.is_empty()) {
-        println!("hint\t{number}\t{}", field(&gap.hint));
+        out(format!("hint\t{number}\t{}", field(&gap.hint)));
     }
     if options.suggest && !gaps.is_empty() {
         for claim in suggest::claims::<M>(&original, &gaps) {
             let numbers: Vec<String> = claim.breaks.iter().map(u32::to_string).collect();
-            println!("{}\t{}\t{}\t{}\t{}", claim.turn, claim.kind, numbers.join(","), field(&claim.name), field(&claim.expr));
+            out(format!("{}\t{}\t{}\t{}\t{}", claim.turn, claim.kind, numbers.join(","), field(&claim.name), field(&claim.expr)));
         }
     }
 }
