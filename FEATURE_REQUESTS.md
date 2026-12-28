@@ -141,8 +141,16 @@ Where one does not hold yet, the gap is a request below.
   is an open table of 8 B slots kept under 5/8 full. Done when a state costs under 48 B, as LTSmin's
   compact tree does with 8 B leaves and root numbers that are the index themselves.
 - **Expand while the search commits.** The threads expand a round of 256 states each, then wait while
-  this thread decides each step in order (`Explorer::search`), so 8 threads run pl.dg 2.3x faster than
-  one, not 8x. Done when expansion of the next round overlaps the commit of this one.
+  this thread decides each step in order (`Explorer::search`). newengine merge to 2M states takes 34.9 s
+  on 1 thread, 18.8 on 2 and 12.4 on 4 (load 9 to 17 on 8 cores). Done when the next round is expanded
+  while this one is decided (the tree's tables read by the threads as it grows, which a stale read
+  survives, as `finish` looks again), and 8 threads run 6x faster than one on a quiet machine.
+- **Pass a state's array by reference to a helper that only reads it.** A spec's helpers take
+  `w: [u64; WN]` by value, so each call copies the state (4.4 KB on newengine): `can_turn` copies it
+  for `running`, `up` and `can_fault` for every candidate step, and `memcpy` is a third of the time.
+  Rewritten by hand to take `&[u64; WN]` (and the guard to read `&self.w`), the checker runs 13% faster
+  on merge to 1M states (14.1 -> 12.2 s user); by reference alone, 5%. Done when the generated Rust passes
+  an array parameter that is never assigned by reference, and calls pass `&`.
 - **Keep the tree under a memory budget.** `DANGER_STATE_MEMORY_MB` turns the tree off, and when the
   machine runs short (`memory::has_room_for`: a quarter of it or of the control group must stay free) the
   tree stops growing; the log is then made whole again from the tree, and the search goes back to

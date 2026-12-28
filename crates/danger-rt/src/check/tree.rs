@@ -162,6 +162,13 @@ impl Shard {
     }
 }
 
+/// Whether two leaves hold the same words: in line, as a call to `bcmp` for 128 bytes costs more.
+#[inline]
+fn same_leaf(a: &[u64], b: &[u64]) -> bool {
+    let (a, b): (&[u64; LEAF], &[u64; LEAF]) = (a.try_into().expect("a leaf"), b.try_into().expect("a leaf"));
+    a.iter().zip(b).fold(0, |differ, (x, y)| differ | (x ^ y)) == 0
+}
+
 #[inline]
 fn mix(x: u64) -> u64 {
     let x = (x ^ (x >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
@@ -392,7 +399,7 @@ impl Tree {
             };
             if let Some(old) = old {
                 let words = &old.padded[at * LEAF..(at + 1) * LEAF];
-                if words == block {
+                if same_leaf(words, block) {
                     numbers.push(old.numbers[at]);
                     continue;
                 }

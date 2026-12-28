@@ -1398,91 +1398,92 @@ fn expand<M: Model>(
     };
     for pid in first..hand.processes {
         let (mut choice, prefix) = start.take().unwrap_or((0, Vec::new()));
-        let mut steps = Steps::<M>::new(state, pid, choice, prefix);
-        loop {
-            if events.len() >= WIDE {
-                match steps.rest() {
-                    Some(prefix) => return (events, Some(Rest { pid, choice, prefix })),
-                    None => break,
+        // A spec makes every step of an action at once. They are read where they lie, as a step
+        // whose tree the tree already has, and whose invariants hold, needs no state of its own.
+        let all = match catch_unwind(AssertUnwindSafe(|| M::steps(state, pid))) {
+            Ok(Some(all)) => Ok(all),
+            Ok(None) => Err(None),
+            // As `step` would have: it panics before its first choice.
+            Err(payload) if payload.is::<StepLimit>() => Err(Some(What::StepLimit)),
+            Err(_) => {
+                let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default();
+                Err(Some(What::Panic { message, choices: Vec::new() }))
+            }
+        };
+        match all {
+            Ok(all) => {
+                let sender = if M::is_strong(pid) { STRONG_PROCESS } else { NO_SENDER };
+                if all.is_empty() && choice == 0 {
+                    if events.len() >= WIDE {
+                        return (events, Some(Rest { pid, choice, prefix: Vec::new() }));
+                    }
+                    events.push(Event { pid, choice, race: crate::hb::take(), what: What::Stopped(Status::Blocked) });
+                }
+                for next in all.iter().skip(choice) {
+                    if events.len() >= WIDE {
+                        return (events, Some(Rest { pid, choice, prefix: Vec::new() }));
+                    }
+                    let race = crate::hb::take();
+                    let what = What::Ran(ran::<M>(std::borrow::Cow::Borrowed(next), (sender, false), from, hand, invariants, &mut words));
+                    events.push(Event { pid, choice, race, what });
+                    choice += 1;
                 }
             }
-            let Some(stepped) = steps.next() else { break };
-            let race = crate::hb::take();
-            let what = match stepped {
-                Ok(Step::Ran(Successor { state: next, sender, spurious })) => {
-                    let raw = hand.raw.then(|| Box::new(next.clone()));
-                    let next = if hand.symmetry.is_none() { next } else { hand.symmetry.canonical::<M>(next).0 };
-                    let (shape, prints) = match hand.rows {
-                        None => (None, fingerprint_pair(&next)),
-                        Some((rows, tree)) => {
-                            words.clear();
-                            rows.encode(&next, &mut words);
-                            match tree.shape(&words, from) {
-                                Some((shape, prints)) => (Some(shape), prints),
-                                None => (None, tree::prints(&words, tree.leaves())),
-                            }
-                        }
-                    };
-                    let judged = invariants.map(|all| judge(all, &next));
-                    let next = (hand.states || judged.is_none() || shape.is_none()).then(|| Box::new(next));
-                    What::Ran(Ran { next, raw, judged, prints, shape, sender, spurious })
+            Err(Some(what)) => {
+                if choice == 0 {
+                    events.push(Event { pid, choice, race: crate::hb::take(), what });
                 }
-                Ok(Step::Stopped(status)) => What::Stopped(status),
-                Err(StepError::StepLimit) => What::StepLimit,
-                Err(StepError::Panic { message, choices }) => What::Panic { message, choices },
-            };
-            events.push(Event { pid, choice, race, what });
-            choice += 1;
+            }
+            Err(None) => {
+                let mut steps = Successors::<M> { state, pid, prefix: Some(prefix) };
+                loop {
+                    if events.len() >= WIDE {
+                        match steps.prefix.take() {
+                            Some(prefix) => return (events, Some(Rest { pid, choice, prefix })),
+                            None => break,
+                        }
+                    }
+                    let Some(stepped) = steps.next() else { break };
+                    let race = crate::hb::take();
+                    let what = match stepped {
+                        Ok(Step::Ran(Successor { state: next, sender, spurious })) => {
+                            What::Ran(ran::<M>(std::borrow::Cow::Owned(next), (sender, spurious), from, hand, invariants, &mut words))
+                        }
+                        Ok(Step::Stopped(status)) => What::Stopped(status),
+                        Err(StepError::StepLimit) => What::StepLimit,
+                        Err(StepError::Panic { message, choices }) => What::Panic { message, choices },
+                    };
+                    events.push(Event { pid, choice, race, what });
+                    choice += 1;
+                }
+            }
         }
     }
     (events, None)
 }
 
-/// The steps of one process of a state, one at a time or from `Model::steps`, which gives the
-/// same steps in the same order.
-enum Steps<'a, M: Model + 'a> {
-    One(Successors<'a, M>),
-    All(std::iter::Skip<std::vec::IntoIter<Result<Step<M::State>, StepError>>>),
-}
-
-impl<'a, M: Model + 'a> Steps<'a, M> {
-    /// From the step numbered `choice`, whose choices are `prefix`.
-    fn new(state: &'a M::State, pid: usize, choice: usize, prefix: Vec<usize>) -> Self {
-        let all = match catch_unwind(AssertUnwindSafe(|| M::steps(state, pid))) {
-            Ok(None) => return Steps::One(Successors { state, pid, prefix: Some(prefix) }),
-            Ok(Some(all)) if all.is_empty() => vec![Ok(Step::Stopped(Status::Blocked))],
-            Ok(Some(all)) => {
-                let sender = if M::is_strong(pid) { STRONG_PROCESS } else { NO_SENDER };
-                all.into_iter().map(|state| Ok(Step::Ran(Successor { state, sender, spurious: false }))).collect()
+/// What a step that ran hands on: its tree as far as the tree has it, its fingerprints, what the
+/// invariants say of it, and its state only where the search will need it.
+fn ran<M: Model>(
+    next: std::borrow::Cow<'_, M::State>, (sender, spurious): (u16, bool), from: Option<(&tree::Read, (u64, u64))>, hand: &Hand<'_, M::State>,
+    invariants: Option<&[Invariant<M::State>]>, words: &mut Vec<u64>,
+) -> Ran<M::State> {
+    let raw = hand.raw.then(|| Box::new(next.clone().into_owned()));
+    let next = if hand.symmetry.is_none() { next } else { std::borrow::Cow::Owned(hand.symmetry.canonical::<M>(next.into_owned()).0) };
+    let (shape, prints) = match hand.rows {
+        None => (None, fingerprint_pair(&*next)),
+        Some((rows, tree)) => {
+            words.clear();
+            rows.encode(&next, words);
+            match tree.shape(words, from) {
+                Some((shape, prints)) => (Some(shape), prints),
+                None => (None, tree::prints(words, tree.leaves())),
             }
-            // As `step` would have: it panics before its first choice.
-            Err(payload) if payload.is::<StepLimit>() => vec![Err(StepError::StepLimit)],
-            Err(_) => {
-                let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default();
-                vec![Err(StepError::Panic { message, choices: Vec::new() })]
-            }
-        };
-        Steps::All(all.into_iter().skip(choice))
-    }
-
-    /// The choices of the next step, if there is one.
-    fn rest(&mut self) -> Option<Vec<usize>> {
-        match self {
-            Steps::One(one) => one.prefix.take(),
-            Steps::All(all) => (all.len() > 0).then(Vec::new),
         }
-    }
-}
-
-impl<'a, M: Model + 'a> Iterator for Steps<'a, M> {
-    type Item = Result<Step<M::State>, StepError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Steps::One(one) => one.next(),
-            Steps::All(all) => all.next(),
-        }
-    }
+    };
+    let judged = invariants.map(|all| judge(all, &next));
+    let next = (hand.states || judged.is_none() || shape.is_none()).then(|| Box::new(next.into_owned()));
+    Ran { next, raw, judged, prints, shape, sender, spurious }
 }
 
 pub(crate) fn successors<'a, M: Model + 'a>(
