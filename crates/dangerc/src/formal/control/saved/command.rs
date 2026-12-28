@@ -413,7 +413,7 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     if !report.proved {
         return stale(format!("{} no longer proves every claim", file.display()), report.findings);
     }
-    if let Some((fact, fate)) = report.fates.iter().find(|(_, fate)| !matches!(fate, Fate::Proved)) {
+    if let Some((fact, fate)) = report.fates.iter().find(|(_, fate)| !matches!(fate, Fate::Proved { .. })) {
         let why = if let Fate::Refused(why) = fate { format!(", since {why}") } else { String::new() };
         return stale(format!("{}:{}: this fact no longer holds: {}{why}", file.display(), fact.line, fact.text), Vec::new());
     }
@@ -482,14 +482,18 @@ fn tried(report: &Report) -> Vec<(String, &'static str, String)> {
     report.fates.iter().filter(|(f, _)| f.tried).map(|(fact, fate)| judged(fact, fate, report)).collect()
 }
 
+const UNNEEDED: &str = ". The proof does not need it";
+
 fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, String) {
     let (result, why) = match fate {
-        Fate::Proved if !report.proved => ("holds", "it holds in every run".to_owned()),
-        Fate::Proved => {
-            if report.facts.as_ref().is_some_and(|all| used(all, &fact.text)) {
-                ("completes", "it holds in every run and completes the proof".to_owned())
+        Fate::Proved { scope } => {
+            let holds = format!("it holds in every run{}", scope.strip_prefix(super::super::PROVED).unwrap_or_default());
+            if !report.proved {
+                ("holds", holds)
+            } else if report.facts.as_ref().is_some_and(|all| used(all, &fact.text)) {
+                ("completes", format!("{holds}. It completes the proof"))
             } else {
-                ("holds", "it holds in every run, and the proof does not need it".to_owned())
+                ("holds", format!("{holds}{UNNEEDED}"))
             }
         }
         Fate::Refused(why) => ("refused", format!("it says nothing about this program: {why}")),
@@ -524,9 +528,10 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
     };
     out.saved = Some("current");
     for (fact, result, why) in out.tries.iter_mut().filter(|t| t.1 == "holds") {
-        *why = "it holds in every run, and the proof does not need it".to_owned();
+        let holds = why.strip_suffix(UNNEEDED).unwrap_or(why).to_owned();
+        *why = format!("{holds}{UNNEEDED}");
         if used(&facts, fact) {
-            (*result, *why) = ("completes", "it holds in every run and, with what the search found, completes the proof".to_owned());
+            (*result, *why) = ("completes", format!("{holds}. With what the search found, it completes the proof"));
         }
     }
     let mut blocks = Vec::new();

@@ -1341,7 +1341,7 @@ fn a_claim_may_count_the_processes_at_a_position() {
     ];
     let program = model(&source("9", stays, "x <= N as u64"));
     let helped = super::helped(&program, BUDGET, &facts, true).unwrap();
-    assert_eq!((helped.proved, helped.facts), (true, vec![true, true, false]), "an access names the statement that keeps its result");
+    assert_eq!((helped.proved, helped.facts.iter().map(Option::is_some).collect::<Vec<_>>()), (true, vec![true, true, false]), "an access names the statement that keeps its result");
     let few = |n: u8| format!("(0..N).filter(|i| p[*i].at(past)).count() <= {n}");
     for n in [1, 2] {
         assert!(!proves(&source("9", stays, &few(n)), &[]), "{n}");

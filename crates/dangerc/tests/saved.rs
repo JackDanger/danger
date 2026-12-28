@@ -187,6 +187,16 @@ fn a_fact_says_who_sent_a_message_that_waits() {
     }
 }
 
+/// The claim holds even where arithmetic wraps, and the fact only as long as none does.
+#[test]
+fn a_fact_that_the_proof_leaves_out_says_how_far_it_holds() {
+    let source = "shared x: u8 = 0;\nshared y: u8 = 1;\nproc p[i in 0..2] {\n    fetch y -= 1;\n    let mut v: u8 = load x;\n}\ninvariant claim: x <= y;\n";
+    let text = Dir::new("reach", source).run("prove", &["--try", "y < 2"]).1;
+    let claim = text.lines().find(|l| l.contains("`claim`: proved for runs of every length")).expect(&text);
+    assert!(!claim.contains("up to the first"), "{text}");
+    assert!(text.contains("it holds in every run, up to the first integer overflow, which it does not rule out at line 4"), "{text}");
+}
+
 /// Both solvers have to say the same of every question. A script stands in for the other one.
 #[cfg(unix)]
 #[test]

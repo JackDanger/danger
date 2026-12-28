@@ -205,12 +205,12 @@ fn facts_of_unknown_worth_prove_nothing_false() {
             claims += 1;
             assert!(program.run(helped.wraps, 60_000) != Outcome::Broken, "seed {seed}: proved, and a run breaks it\n{given:#?}\n{source}");
         }
-        assert!(!helped.facts[others.len()], "seed {seed}: `false` is proved\n{source}");
+        assert!(helped.facts[others.len()].is_none(), "seed {seed}: `false` is proved\n{source}");
         for ((text, other), proved) in others.iter().zip(&helped.facts) {
-            let broken = !other.starts_true() || other.run(helped.wraps, 60_000) == Outcome::Broken;
-            facts += u64::from(*proved);
+            let broken = !other.starts_true() || other.run(proved.unwrap_or(helped.wraps), 60_000) == Outcome::Broken;
+            facts += u64::from(proved.is_some());
             lies += u64::from(broken);
-            assert!(!(*proved && broken), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
+            assert!(!(proved.is_some() && broken), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
         }
     }
     println!("facts: {count} programs, {claims} claims and {facts} facts proved, {lies} false facts turned down");
@@ -242,12 +242,12 @@ fn facts_about_messages_prove_nothing_false() {
             claims += 1;
             assert!(program.run(60_000) != messages::Outcome::Broken, "seed {seed}: proved, and a run breaks it\n{given:#?}\n{source}");
         }
-        assert!(!helped.facts[others.len()], "seed {seed}: `false` is proved\n{source}");
+        assert!(helped.facts[others.len()].is_none(), "seed {seed}: `false` is proved\n{source}");
         for ((text, other), proved) in others.iter().zip(&helped.facts) {
             let broken = !other.starts_true() || other.run(60_000) == messages::Outcome::Broken;
-            facts += u64::from(*proved);
+            facts += u64::from(proved.is_some());
             lies += u64::from(broken);
-            assert!(!(*proved && broken), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
+            assert!(!(proved.is_some() && broken), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
         }
     }
     println!("facts about messages: {count} programs, {claims} claims and {facts} facts proved, {lies} false facts turned down");

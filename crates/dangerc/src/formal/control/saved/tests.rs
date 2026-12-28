@@ -29,7 +29,7 @@ fn given(source: &str, seeds: &Seeds) -> Result<Report, String> {
 fn fates(source: &str, texts: &[&str]) -> Vec<&'static str> {
     let report = given(source, &facts(texts)).unwrap();
     let name = |fate: &Fate| match fate {
-        Fate::Proved => "proved",
+        Fate::Proved { .. } => "proved",
         Fate::Failed { .. } => "failed",
         Fate::Refused(_) => "refused",
     };

@@ -256,7 +256,8 @@ struct Offer {
 /// What became of a fact that the proof started from.
 #[derive(Clone)]
 enum Fate {
-    Proved,
+    /// In the runs that [`scope`] names.
+    Proved { scope: String },
     Failed { failure: Box<infer::Failure>, run: Option<saved::run::Run> },
     /// It says nothing about this program.
     Refused(String),
@@ -551,12 +552,13 @@ impl<'t, 'j> Attempts<'t, 'j> {
             }
         }
         let failed = outcome.failures.clone();
+        let proved = Fate::Proved { scope: scope(program, &system, &outcome, overflow) };
         let mut fates = Vec::new();
         for (fact, place) in seeds.iter().flat_map(|s| &s.facts).zip(places) {
             let fate = match place {
                 Err(why) => Fate::Refused(why),
                 Ok(g) => match outcome.failures.remove(&g) {
-                    None => Fate::Proved,
+                    None => proved.clone(),
                     Some(failure) => {
                         let run = if self.job.reduce.is_some() { infer::contradicted(&system, &mut terms, &goals[g]) } else { None };
                         Fate::Failed { failure: Box::new(failure), run }
@@ -565,7 +567,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             };
             fates.push((fact.clone(), fate));
         }
-        let given = fates.iter().filter(|(_, f)| matches!(f, Fate::Proved)).count();
+        let given = fates.iter().filter(|(_, f)| matches!(f, Fate::Proved { .. })).count();
         let known = if matches!(&plan.source, Source::Given(facts) if facts.is_empty()) { format!("{given} saved helper facts proved again") } else { format!("{} helper facts found{}", outcome.helpers.len() + given, if self.job.reduce.is_some() { "" } else { ", which `danger prove` can cut to a few and save" }) };
         let written = outcome.facts.take().unwrap_or_default();
         let read = |facts: &[String]| facts.iter().filter_map(|f| Fact::parse(f).ok()).take(MOST_FACTS).collect::<Vec<Fact>>();
@@ -680,7 +682,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 Err(_) => continue,
             };
             let done = tried.missed == 0;
-            let lost = |t: &Tried| (t.missed, t.fates.iter().filter(|(_, f)| !matches!(f, Fate::Proved)).count());
+            let lost = |t: &Tried| (t.missed, t.fates.iter().filter(|(_, f)| !matches!(f, Fate::Proved { .. })).count());
             if best.as_ref().is_none_or(|(b, _)| lost(&tried) < lost(b)) {
                 best = Some((tried, held));
             }
@@ -1081,7 +1083,7 @@ fn outdated(job: &Job<'_>, fates: &[(Fact, Fate)], more: &str) -> Option<Finding
         return None;
     }
     let file = saved::beside(job.path);
-    let hold = fates.iter().filter(|(_, f)| matches!(f, Fate::Proved)).count();
+    let hold = fates.iter().filter(|(_, f)| matches!(f, Fate::Proved { .. })).count();
     let text = format!("{} is out of date: {hold} of its {} facts still hold{more}. Run `{}`", file.display(), fates.len(), command::again(job.path, job.selected));
     Some(Finding::warn(job.module, "saved-proof", None, text))
 }
@@ -1402,8 +1404,8 @@ pub(super) fn proves(program: &Program, budget: u64) -> Option<bool> {
 pub(super) struct Helped {
     pub proved: bool,
     pub wraps: bool,
-    /// Whether each given fact was proved.
-    pub facts: Vec<bool>,
+    /// For each given fact that was proved, whether that covers runs whose arithmetic wraps.
+    pub facts: Vec<Option<bool>>,
     /// The facts that the proof would save.
     pub saved: Vec<String>,
 }
@@ -1416,7 +1418,7 @@ pub(super) fn helped(program: &Program, budget: u64, facts: &[String], search: b
     let search = if search { Effort::Quick } else { Effort::None };
     let report = prove(&Job { seeds: Some(&seeds), search, reduce: Some(REDUCING), ..Job::new("test", program, &[], budget) }).ok()?;
     let wraps = report.findings.iter().find_map(|f| f.certificate.as_ref()).is_some_and(|c| c.arithmetic == Arithmetic::Wraps);
-    let proved = |text: &String| report.fates.iter().any(|(f, fate)| f.text == *text && matches!(fate, Fate::Proved));
+    let proved = |text: &String| report.fates.iter().filter(|(f, _)| f.text == *text).find_map(|(_, fate)| if let Fate::Proved { scope } = fate { Some(!scope.contains(UNTIL)) } else { None });
     Some(Helped {
         proved: report.proved,
         wraps,
@@ -1500,7 +1502,7 @@ pub(super) fn covers(program: &Program, budget: u64, texts: &[String], given: bo
     let report = prove(&Job { seeds: given.then_some(&seeds), ..Job::new("test", program, &[], budget) }).ok()?;
     let proved = |(inv, text): (&crate::ast::Invariant, &String)| {
         let claim = report.findings.iter().filter_map(|f| f.certificate.as_ref()).find(|c| c.invariant == inv.name);
-        let fact = || report.fates.iter().any(|(f, fate)| f.text == Fact::parse(text).unwrap().text && matches!(fate, Fate::Proved));
+        let fact = || report.fates.iter().any(|(f, fate)| f.text == Fact::parse(text).unwrap().text && matches!(fate, Fate::Proved { .. }));
         match claim {
             Some(proof) => Some(proof.params.iter().any(|(_, scope)| matches!(scope, ParamScope::Only(_)))),
             None => fact().then_some(!report.held.is_empty()),
@@ -1530,8 +1532,13 @@ fn listed(lines: &BTreeSet<u32>) -> String {
     format!("line{} {}", if all.len() == 1 { "" } else { "s" }, all.join(", "))
 }
 
+/// How every scope begins.
+const PROVED: &str = "proved for runs of every length";
+/// How one goes on if its runs stop at an overflow.
+const UNTIL: &str = ", up to the first integer overflow";
+
 fn scope(program: &Program, system: &steps::System<'_>, outcome: &infer::Outcome, overflow: Overflow) -> String {
-    let mut out = String::from("proved for runs of every length");
+    let mut out = String::from(PROVED);
     let free: Vec<&str> = system.params.iter().map(|(n, _, _)| n.as_str()).collect();
     if !free.is_empty() {
         out.push_str(&format!(" and every {}", free.join(", ")));
@@ -1555,7 +1562,7 @@ fn scope(program: &Program, system: &steps::System<'_>, outcome: &infer::Outcome
     }
     if overflow == Overflow::Excluded {
         if let Some(lines) = open.get(&Kind::Overflow) {
-            out.push_str(&format!(", up to the first integer overflow, which it does not rule out at {}", listed(lines)));
+            out.push_str(&format!("{UNTIL}, which it does not rule out at {}", listed(lines)));
         }
     }
     if let Some(lines) = open.get(&Kind::Panic) {
