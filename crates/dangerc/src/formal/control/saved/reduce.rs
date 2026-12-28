@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use super::super::eval::Kind;
 use super::super::facts::Fact;
 use super::super::infer::{parts, Case, Search};
-use super::super::solver::{Halt, Meter, Solver, Verdict};
+use super::super::solver::{Alone, Halt, Meter, Solver, Verdict};
 use super::super::term::{Set, T};
 use super::clause::merged;
 use super::stuck::shrink;
@@ -73,7 +73,7 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     }
     let wanted: BTreeSet<Item> = claims.iter().map(|g| Item::Goal(*g)).collect();
     let every: BTreeSet<Item> = text.keys().copied().chain(wanted.iter().copied()).collect();
-    let mut z3 = search.solver()?;
+    let mut z3 = search.guide(Alone::Any)?;
     let ranges = text.keys().filter_map(|i| if let Item::Fact(k) = i { written::ranges(&search.terms, search.system, names, &kept.pool[*k]) } else { None });
     let mut all: Vec<String> = text.values().cloned().chain(ranges).collect::<BTreeSet<_>>().into_iter().collect();
     all.sort_by_key(String::len);
@@ -185,7 +185,7 @@ fn grown<'k>(search: &Search<'_, '_>, z3: &mut Solver, kept: &'k Kept<'k>, from:
             }
             let Some(mut need) = batch.pop_front() else { break };
             let used = match known(search, &need, from, &Cost { needed, text }) {
-                Some(used) => Some(if let Core::Of(core) = core(search, z3, kept.meter, &need, &used)? { core } else { used }),
+                Some(used) => Some(if let Core::Of(core) = core(search, z3, kept.meter, &need, &used, &Cost { needed, text })? { core } else { used }),
                 None => support(search, z3, kept.meter, &need, from, &Cost { needed, text })?,
             };
             let Some(used) = used else {
@@ -310,7 +310,7 @@ fn ahead(search: &Search<'_, '_>, meter: &Meter, all: Vec<(&Need<'_>, BTreeSet<I
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| -> Result<(), Halt> {
-                let mut z3 = search.solver()?;
+                let mut z3 = search.guide(Alone::Any)?;
                 loop {
                     let n = next.fetch_add(1, Relaxed);
                     let Some((need, among)) = all.get(n).filter(|_| n < end.load(Relaxed)) else { break };
@@ -338,9 +338,11 @@ enum Core {
 }
 
 /// Those of `among` that the solver says it used to prove `need`.
-fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>) -> Result<Core, Halt> {
+fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Core, Halt> {
     let terms = &search.terms;
-    let from = assumed(search, need, among);
+    let mut from = assumed(search, need, among);
+    // A core keeps the first ones where it can.
+    from.sort_by_key(|(i, _)| cost.of(*i));
     let hold = need.owner.is_some();
     let (mut declared, mut text) = (Set::default(), String::from("(set-option :produce-unsat-cores true)\n(set-option :smt.core.minimize true)\n"));
     for t in need.base.iter().chain(from.iter().map(|(_, t)| t)).chain(&need.shown) {
@@ -369,7 +371,7 @@ fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>
 /// other steps need already comes first, then the one that is shortest to read.
 fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<BTreeSet<Item>>, Halt> {
     if !search.system.world.mail.families.is_empty() {
-        match core(search, z3, meter, need, among)? {
+        match core(search, z3, meter, need, among, cost)? {
             Core::Of(used) => return Ok(Some(used)),
             Core::Fails => return Ok(None),
             Core::Unsaid => {}
@@ -436,7 +438,9 @@ struct Cost<'c> {
 }
 
 impl Cost<'_> {
-    fn of(&self, item: Item) -> (bool, usize, Item) {
-        (!self.needed.contains(&item), self.text.get(&item).map_or(0, String::len), item)
+    /// Of two that are as short, one that says what something is tells more than what it is not.
+    fn of(&self, item: Item) -> (bool, usize, bool, Item) {
+        let text = self.text.get(&item).map_or("", String::as_str);
+        (!self.needed.contains(&item), text.len(), text.contains(" != "), item)
     }
 }

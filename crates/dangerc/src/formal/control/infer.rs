@@ -35,7 +35,7 @@ use super::saved::run::{self, Run};
 use super::saved::stuck::{self, Stuck};
 use super::saved::written::{self, Names};
 use super::saved;
-use super::solver::{number, Ask, Halt, Meter, Solver, Verdict};
+use super::solver::{Alone, number, Ask, Halt, Meter, Solver, Verdict};
 use super::steps::{System, Transition};
 use super::syntax::{expression, Expr, ExprKind, Result as Parsed};
 use super::term::{Env, Known, Map, Memo, Scalar, Set, Sort, Terms, Value, T};
@@ -1246,7 +1246,16 @@ impl Search<'_, '_> {
 
     pub fn solver(&self) -> Result<Solver, Halt> {
         let spare = self.solvers.lock().unwrap().pop();
-        spare.map_or_else(|| Solver::start(self.meter.guard()), Ok)
+        let mut z3 = spare.map_or_else(|| Solver::start(self.meter.guard()), Ok)?;
+        z3.alone = Alone::Shown;
+        Ok(z3)
+    }
+
+    /// One whose answers only choose what to look at next. No verdict may rest on them.
+    pub fn guide(&self, alone: Alone) -> Result<Solver, Halt> {
+        let mut z3 = self.solver()?;
+        z3.alone = alone;
+        Ok(z3)
     }
 
     fn hypotheses(&self, case: &Case, given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
@@ -1286,14 +1295,38 @@ impl Search<'_, '_> {
     }
 
     fn refute(&self, z3: &mut Solver, any: &[T], declared: &mut Set) -> Result<Verdict, Halt> {
+        self.doubt(z3, any, declared)?;
+        z3.check(self.meter)
+    }
+
+    /// Says in a scope of its own that one of `any` is false.
+    fn doubt(&self, z3: &mut Solver, any: &[T], declared: &mut Set) -> Result<(), Halt> {
         let mut text = String::new();
         for t in any {
             self.terms.declare(*t, declared, &mut text);
         }
         z3.send(&text)?;
         let parts: Vec<String> = any.iter().map(|t| format!("(not {})", self.terms.text(*t))).collect();
-        z3.send(&format!("(push)\n(assert (or false {}))\n", parts.join(" ")))?;
-        z3.check(self.meter)
+        z3.send(&format!("(push)\n(assert (or false {}))\n", parts.join(" ")))
+    }
+
+    /// Those of `goals` that z3 agrees follow, asked about all at once. They share what was assumed.
+    fn together(&self, z3: &mut Solver, case: &Case, goals: &[usize], declared: &mut Set) -> Result<BTreeSet<usize>, Halt> {
+        let mut held: Vec<(usize, T)> = Vec::new();
+        for (g, t) in goals.iter().filter_map(|g| Some((*g, case.claims[*g]?))) {
+            self.doubt(z3, &[t], declared)?;
+            if z3.seems(self.meter)? == Some(Verdict::Unsat) {
+                held.push((g, t));
+            }
+            z3.send("(pop)\n")?;
+        }
+        if held.len() < 2 {
+            return Ok(BTreeSet::new());
+        }
+        self.doubt(z3, &held.iter().map(|h| h.1).collect::<Vec<T>>(), declared)?;
+        let verdict = z3.check_once(self.meter)?;
+        z3.send("(pop)\n")?;
+        Ok(if verdict == Verdict::Unsat { held.into_iter().map(|h| h.0).collect() } else { BTreeSet::new() })
     }
 
     /// The facts among `wanted` that `hypotheses` do not imply.
@@ -1375,6 +1408,8 @@ impl Search<'_, '_> {
         }
         let mut all: Vec<&Case> = [start].into_iter().chain(cases).collect();
         let mut active = standing(alive, covers);
+        // Once nothing more falls, z3 has to agree about every step.
+        let mut guided = true;
         loop {
             let next = AtomicUsize::new(0);
             let shared: &[bool] = &active;
@@ -1384,7 +1419,7 @@ impl Search<'_, '_> {
                 let workers: Vec<_> = (0..WORKERS.min(all.len()))
                     .map(|_| {
                         scope.spawn(|| {
-                            let mut z3 = this.solver()?;
+                            let mut z3 = if guided { this.guide(Alone::Any) } else { this.solver() }?;
                             let mut lost = BTreeSet::new();
                             while let Some(case) = all.get(next.fetch_add(1, Relaxed)) {
                                 let mut wanted = this.wanted(case, shared);
@@ -1406,8 +1441,12 @@ impl Search<'_, '_> {
             for part in found {
                 lost.extend(part?);
             }
-            if lost.is_empty() {
+            if lost.is_empty() && !std::mem::take(&mut guided) {
                 return Ok(());
+            }
+            if lost.is_empty() {
+                all = [start].into_iter().chain(cases).collect();
+                continue;
             }
             for &k in &lost {
                 alive[k] = false;
@@ -1454,7 +1493,10 @@ impl Search<'_, '_> {
             let mut ready = false;
             let settled = self.after(case, alive, proving, true);
             let mut told = false;
-            for g in self.order(case) {
+            let order = self.order(case);
+            // The claims that were asked about at once, and those of them that hold.
+            let (mut grouped, mut sure) = (BTreeSet::new(), BTreeSet::new());
+            for &g in &order {
                 let goal = &self.goals[g];
                 let Some(t) = case.claims[g] else { continue };
                 if !proving[g] || goal.given || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
@@ -1481,6 +1523,16 @@ impl Search<'_, '_> {
                     if !told && self.covers[g].is_none() {
                         self.assume(&mut z3, &settled, &mut declared)?;
                         told = true;
+                    }
+                    if grouped.insert(g) {
+                        let open = |h: &usize| proving[*h] && !out.contains_key(h) && case.claims[*h].is_some_and(|t| self.terms.as_bool(t) != Some(true));
+                        let like = |h: &usize| case.lens(*h).is_none() && self.covers[*h].is_none() == self.covers[g].is_none();
+                        let all: Vec<usize> = order.iter().copied().filter(|h| open(h) && like(h)).collect();
+                        sure.extend(self.together(&mut z3, case, &all, &mut declared)?);
+                        grouped.extend(all);
+                    }
+                    if sure.contains(&g) {
+                        continue;
                     }
                     let mut verdict = self.refute(&mut z3, &[t], &mut declared)?;
                     if verdict == Verdict::Unknown && step.is_some() {

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use super::super::term::Set;
-use super::super::solver::{Halt, Meter, Solver, Verdict};
+use super::super::solver::{Alone, Halt, Meter, Solver, Verdict};
 use super::ask::Question;
 use super::{Case, Kind, Search, Site};
 
@@ -64,6 +64,19 @@ impl Search<'_, '_> {
         let failed: Vec<AtomicUsize> = self.goals.iter().map(|_| AtomicUsize::new(usize::MAX)).collect();
         // The first place at which the check may end.
         let end = AtomicUsize::new(usize::MAX);
+        // Which claims are asked about at once depends on where each fails, so that comes first.
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| -> Result<(), Halt> {
+                    let mut z3 = self.guide(Alone::Any)?;
+                    while let Some(errand) = errands.get(next.fetch_add(1, Relaxed)) {
+                        self.glance(&mut z3, checked, errand, &failed, &meter)?;
+                    }
+                    Ok(())
+                });
+            }
+        });
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -143,13 +156,38 @@ impl Search<'_, '_> {
         }
     }
 
+    /// Finds the claims that have a counterexample in one case, without z3.
+    fn glance(&self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, failed: &[AtomicUsize], meter: &Meter) -> Result<(), Halt> {
+        let Checked { all, alive, proving, .. } = *checked;
+        let case = all[errand.place];
+        let Some(&g) = errand.goals.first().filter(|g| case.lens(**g).is_none()) else { return Ok(()) };
+        z3.reset()?;
+        let mut declared = Set::default();
+        self.assume(z3, &self.against(case, g, alive, proving, &BTreeSet::new()), &mut declared)?;
+        let mut told = false;
+        for &g in &errand.goals {
+            let Some(claim) = case.claims[g].filter(|_| failed[g].load(Relaxed) >= errand.place) else { continue };
+            if self.covers[g].is_none() && !std::mem::replace(&mut told, true) {
+                self.assume(z3, &self.after(case, alive, proving, true), &mut declared)?;
+            }
+            self.doubt(z3, &[claim], &mut declared)?;
+            if z3.seems(meter)? == Some(Verdict::Sat) {
+                failed[g].fetch_min(errand.place, Relaxed);
+            }
+            z3.send("(pop)\n")?;
+        }
+        Ok(())
+    }
+
     fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize)) -> Result<(), Halt> {
         let Checked { all, alive, proving, first } = *checked;
         let case = all[errand.place];
         let mut declared = Set::default();
         let (mut ready, mut told) = (false, false);
-        for &g in &errand.goals {
-            let Some(claim) = case.claims[g].filter(|_| failed[g].load(Relaxed) >= errand.place) else { continue };
+        let open: Vec<usize> = errand.goals.iter().copied().filter(|g| failed[*g].load(Relaxed) >= errand.place).collect();
+        let (mut grouped, mut sure) = (BTreeSet::new(), BTreeSet::new());
+        for &g in &open {
+            let Some(claim) = case.claims[g] else { continue };
             let verdict = if case.lens(g).is_some() {
                 let others = self.against(case, g, alive, proving, &BTreeSet::new());
                 self.focused(z3, case, g, &others)?.0
@@ -161,6 +199,14 @@ impl Search<'_, '_> {
                 }
                 if self.covers[g].is_none() && !std::mem::replace(&mut told, true) {
                     self.assume(z3, &self.after(case, alive, proving, true), &mut declared)?;
+                }
+                if grouped.insert(g) {
+                    let like: Vec<usize> = open.iter().copied().filter(|h| self.covers[*h].is_none() == self.covers[g].is_none()).collect();
+                    sure.extend(self.together(z3, case, &like, &mut declared)?);
+                    grouped.extend(like);
+                }
+                if sure.contains(&g) {
+                    continue;
                 }
                 let verdict = self.refute(z3, &[claim], &mut declared)?;
                 z3.send("(pop)\n")?;

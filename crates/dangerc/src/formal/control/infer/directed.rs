@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use super::super::cover::{positions, Cover, LONG};
 use super::super::facts::{choices, view, Arith, Atom, Cells, Fact, Leaves, Order, Shape, View, Who, Word};
-use super::super::solver::{number, Halt, Solver, Verdict};
+use super::super::solver::{Alone, number, Halt, Solver, Verdict};
 use super::super::steps::System;
 use super::super::term::{Memo, Set, Terms, Value, T};
 use super::plain::spans;
@@ -1273,7 +1273,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             let workers: Vec<_> = (0..WORKERS.min(queries.len()))
                 .map(|_| {
                     scope.spawn(move || {
-                        let mut z3 = this.search.solver()?;
+                        let mut z3 = this.search.guide(Alone::None)?;
                         let mut out = Vec::new();
                         loop {
                             let n = next.fetch_add(1, Relaxed);

@@ -1,0 +1,560 @@
+//! Answers most questions without z3: they are short, and over truth values and words of fixed size.
+//!
+//! A counterexample from here is one, since it was tried on the question as it was read. That there
+//! is none is only this module's word for it. So it may choose what a search looks at next, and
+//! nothing that is reported may rest on it: see [`super::Alone`].
+//!
+//! An answer depends on nothing but the text of the question.
+
+mod bits;
+mod dag;
+mod sat;
+
+use bits::Bits;
+use dag::{Dag, Map, Op, FALSE, N, TRUE};
+use sat::Lit;
+
+/// How often what a question states outright is put in place of what it equals.
+const ROUNDS: usize = 12;
+/// The longest words to divide by one that is not known. In bits, longer ones seldom come to an end.
+const DIVIDED: u32 = 16;
+/// The most terms in what stands for an unknown.
+const LARGE: usize = 200;
+/// How deep one line may nest. Terms have names, so lines are flat.
+const DEEP: usize = 100;
+/// The longest word.
+const WIDE: u32 = 128;
+
+/// What an array is named by, and the sizes of its indexes and its elements.
+type Array = (u128, u32, u32);
+
+pub(super) struct Own {
+    dag: Dag,
+    names: Map<String, N>,
+    arrays: Map<String, Array>,
+    /// How many unknowns there are.
+    unknown: u128,
+    /// What each scope asserts, and the number `n` of an assertion named `h{n}`.
+    scopes: Vec<Vec<(N, Option<usize>)>>,
+    /// How much of the script was read.
+    read: usize,
+    /// How many scopes there were when an assertion could not be read.
+    lost: Option<usize>,
+    model: Option<Model>,
+    /// The work since it was last asked for.
+    work: u64,
+}
+
+/// A value for each unknown that has one. Any other is zero.
+#[derive(Default)]
+struct Model {
+    words: Map<N, u128>,
+    arrays: Map<(u128, u128), u128>,
+}
+
+/// Why nothing can be said. z3 is asked instead.
+struct Lost;
+
+struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+/// Whether to answer without z3 at all. `DANGER_PROVE_OWN=off` asks z3 everything.
+pub(super) fn wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var("DANGER_PROVE_OWN").as_deref() != Ok("off"))
+}
+
+impl Own {
+    pub fn new() -> Self {
+        Own { dag: Dag::new(), names: Map::default(), arrays: Map::default(), unknown: 0, scopes: vec![Vec::new()], read: 0, lost: None, model: None, work: 0 }
+    }
+
+    pub fn work(&mut self) -> u64 {
+        std::mem::take(&mut self.work)
+    }
+
+    /// Reads what `script` has beyond what was read of it before.
+    fn listen(&mut self, script: &str) {
+        let mut reader = Reader { text: script, at: self.read };
+        while let Some(token) = reader.next() {
+            let from = reader.at;
+            if token != "(" || self.command(&mut reader).is_err() {
+                reader.at = from;
+                reader.skip();
+            }
+        }
+        self.read = script.len();
+    }
+
+    fn command(&mut self, reader: &mut Reader<'_>) -> Result<(), Lost> {
+        match reader.word()? {
+            "assert" => {
+                let said = reader.assertion(self);
+                if said.is_err() {
+                    self.lost.get_or_insert(self.scopes.len());
+                }
+                self.scopes.last_mut().ok_or(Lost)?.push(said?);
+            }
+            "define-fun" => {
+                let name = reader.word()?;
+                self.names.remove(name);
+                self.arrays.remove(name);
+                reader.expect("(")?;
+                reader.expect(")")?;
+                reader.width()?;
+                let term = reader.term(self, 0)?;
+                self.names.insert(name.to_owned(), term);
+            }
+            "declare-const" => {
+                let name = reader.word()?;
+                self.names.remove(name);
+                self.arrays.remove(name);
+                self.unknown += 1;
+                let from = reader.at;
+                if let Ok(width) = reader.width() {
+                    let var = self.dag.var(width, self.unknown);
+                    self.names.insert(name.to_owned(), var);
+                } else {
+                    reader.at = from;
+                    reader.expect("(")?;
+                    reader.expect("Array")?;
+                    let (index, element) = (reader.width()?, reader.width()?);
+                    reader.expect(")")?;
+                    self.arrays.insert(name.to_owned(), (self.unknown, index, element));
+                }
+            }
+            "push" => self.scopes.push(Vec::new()),
+            "pop" => {
+                self.scopes.pop();
+                self.lost = self.lost.filter(|depth| *depth <= self.scopes.len());
+            }
+            "set-option" | "set-logic" => return Err(Lost),
+            _ => {
+                self.lost = Some(0);
+                return Err(Lost);
+            }
+        }
+        reader.expect(")")
+    }
+
+    /// Whether something satisfies all that `script` asserts. None if that is not known after `most`
+    /// work.
+    pub fn check(&mut self, script: &str, most: u64) -> Option<bool> {
+        self.listen(script);
+        self.model = None;
+        if self.lost.is_some() {
+            return None;
+        }
+        let asked: Vec<N> = self.scopes.iter().flatten().map(|(n, _)| *n).collect();
+        let len = self.dag.len();
+        let found = self.search(&asked, most);
+        self.dag.cut(len);
+        let Some(model) = found? else { return Some(false) };
+        let holds = self.values(&model, &asked).iter().all(|v| *v == 1);
+        debug_assert!(holds, "a model does not satisfy the question that it is for:\n{script}");
+        self.model = holds.then_some(model);
+        holds.then_some(true)
+    }
+
+    fn search(&mut self, asked: &[N], most: u64) -> Option<Option<Model>> {
+        let mut said = Vec::new();
+        let left = settled(&mut self.dag, asked.to_vec(), &mut [], &mut said);
+        self.work += self.dag.len() as u64;
+        if left.contains(&FALSE) {
+            return Some(None);
+        }
+        if self.dag.below(&left, |_| false).into_iter().any(|n| divided(&self.dag, n)) {
+            return None;
+        }
+        let mut bits = Bits::new(&self.dag);
+        left.iter().for_each(|n| bits.assert(*n));
+        bits.agree();
+        let answer = bits.sat.solve(&[], most);
+        self.work += bits.sat.work + bits.sat.vars() as u64;
+        if answer?.is_err() {
+            return Some(None);
+        }
+        let read = |n: N| bits.found(n).map(|all| all.iter().enumerate().map(|(k, l)| u128::from(bits.sat.is_true(*l)) << k).sum::<u128>());
+        let mut model = Model::default();
+        for n in 0..self.dag.len() as N {
+            if self.dag.at(n).op == Op::Var {
+                model.words.extend(read(n).map(|v| (n, v)));
+            }
+        }
+        for (array, reads) in &bits.reads {
+            model.arrays.extend(reads.iter().filter_map(|(at, n)| Some(((*array, read(*at)?), read(*n)?))));
+        }
+        // What a word was put in place of has its value.
+        for (var, is) in said.iter().rev() {
+            let value = self.values(&model, &[*is])[0];
+            model.words.insert(*var, value);
+        }
+        Some(Some(model))
+    }
+
+    /// The numbers of a few named assertions that no assignment satisfies together with those that
+    /// have no name. None if that is not known after `most` work. Each try to do without one more takes
+    /// `each_most` at most.
+    pub fn core(&mut self, most: u64, each_most: u64) -> Option<Vec<usize>> {
+        let all = || self.scopes.iter().flatten();
+        let plain: Vec<N> = all().filter(|(_, name)| name.is_none()).map(|(n, _)| *n).collect();
+        let (mut named, names): (Vec<N>, Vec<usize>) = all().filter_map(|(n, name)| Some((*n, (*name)?))).unzip();
+        let len = self.dag.len();
+        let left = settled(&mut self.dag, plain, &mut named, &mut Vec::new());
+        let mut bits = Bits::new(&self.dag);
+        left.iter().for_each(|n| bits.assert(*n));
+        let each: Vec<Lit> = named.iter().map(|n| bits.truth(*n)).collect();
+        bits.agree();
+        let mut core = bits.sat.solve(&each, most).and_then(Result::err);
+        // The first ones stay, which are the simplest.
+        for without in each.iter().rev() {
+            let Some(all) = core.as_ref().filter(|c| c.contains(without)) else { continue };
+            let fewer: Vec<Lit> = each.iter().copied().filter(|l| l != without && all.contains(l)).collect();
+            if let Some(Err(blamed)) = bits.sat.solve(&fewer, each_most) {
+                core = Some(blamed);
+            }
+        }
+        self.work += bits.sat.work + bits.sat.vars() as u64;
+        self.dag.cut(len);
+        let core = core?;
+        let mut out: Vec<usize> = core.iter().filter_map(|l| Some(names[each.iter().position(|e| e == l)?])).collect();
+        out.sort_unstable();
+        Some(out)
+    }
+
+    /// What each of `terms` is in the last model, as z3 writes it. None if one cannot be read.
+    pub fn told(&mut self, terms: &[String]) -> Option<Vec<String>> {
+        let len = self.dag.len();
+        let read: Result<Vec<N>, Lost> = terms.iter().map(|t| Reader { text: t, at: 0 }.term(self, 0)).collect();
+        let out = read.ok().zip(self.model.as_ref()).map(|(all, model)| {
+            let values = self.values(model, &all);
+            all.iter().zip(values).map(|(n, v)| written(self.dag.width(*n), v)).collect()
+        });
+        self.dag.cut(len);
+        out
+    }
+
+    fn values(&self, model: &Model, all: &[N]) -> Vec<u128> {
+        let mut known: Map<N, u128> = Map::default();
+        for n in self.dag.below(all, |_| false) {
+            let node = self.dag.at(n);
+            let args: Vec<u128> = node.args.iter().map(|a| known[a]).collect();
+            let value = match node.op {
+                Op::Var => model.words.get(&n).copied(),
+                Op::Read => model.arrays.get(&(node.num, args[0])).copied(),
+                _ => Some(self.dag.value(node.op, node.width.max(1), node.num, &args, &node.args)),
+            };
+            known.insert(n, value.unwrap_or(0));
+        }
+        all.iter().map(|n| known[n]).collect()
+    }
+
+    fn apply(&mut self, op: &str, at: &[u32], args: &[N]) -> Result<N, Lost> {
+        let dag = &mut self.dag;
+        let width = args.first().map_or(0, |a| dag.width(*a));
+        let same = args.iter().all(|a| dag.width(*a) == width);
+        Ok(match (op, args) {
+            ("not", [a]) if width == 0 => dag.not(*a),
+            ("and", _) if same && width == 0 => dag.and(args),
+            ("or", _) if same && width == 0 => dag.or(args),
+            ("=>", [a, b]) if same && width == 0 => {
+                let not = dag.not(*a);
+                dag.or(&[not, *b])
+            }
+            ("=", [a, b]) if same => dag.eq(*a, *b),
+            ("distinct", [a, b]) if same => {
+                let eq = dag.eq(*a, *b);
+                dag.not(eq)
+            }
+            ("ite", [c, a, b]) if width == 0 && dag.width(*a) == dag.width(*b) => dag.ite(*c, *a, *b),
+            _ if width == 0 => return Err(Lost),
+            ("bvult", [a, b]) | ("bvugt", [b, a]) if same => dag.less(*a, *b),
+            ("bvuge", [a, b]) | ("bvule", [b, a]) if same => {
+                let less = dag.less(*a, *b);
+                dag.not(less)
+            }
+            ("bvslt", [a, b]) | ("bvsgt", [b, a]) if same => {
+                let [a, b] = [dag.raised(*a), dag.raised(*b)];
+                dag.less(a, b)
+            }
+            ("bvsge", [a, b]) | ("bvsle", [b, a]) if same => {
+                let [a, b] = [dag.raised(*a), dag.raised(*b)];
+                let less = dag.less(a, b);
+                dag.not(less)
+            }
+            ("bvadd", _) if same => dag.add(args),
+            ("bvsub", [a, b]) if same => {
+                let minus = dag.neg(*b);
+                dag.add(&[*a, minus])
+            }
+            ("bvneg", [a]) => dag.neg(*a),
+            ("bvnot", [_]) => dag.other(Op::Flip, width, 0, args),
+            ("bvmul", [_, _]) if same => dag.other(Op::Mul, width, 0, args),
+            ("bvudiv", [_, _]) if same => dag.other(Op::Div, width, 0, args),
+            ("bvurem", [_, _]) if same => dag.other(Op::Rem, width, 0, args),
+            ("bvand", [_, _]) if same => dag.other(Op::Both, width, 0, args),
+            ("bvxor", [_, _]) if same => dag.other(Op::Xor, width, 0, args),
+            ("bvor", [a, b]) if same => {
+                let none = [dag.other(Op::Flip, width, 0, &[*a]), dag.other(Op::Flip, width, 0, &[*b])];
+                let none = dag.other(Op::Both, width, 0, &none);
+                dag.other(Op::Flip, width, 0, &[none])
+            }
+            ("concat", [_, b]) if width + dag.width(*b) <= WIDE => dag.other(Op::Concat, width + dag.width(*b), 0, args),
+            _ => match (op, at, args) {
+                ("zero_extend", [more], [_]) if width.saturating_add(*more) <= WIDE => dag.other(Op::Widen, width + more, 0, args),
+                ("extract", [high, low], [_]) if low <= high && *high < width => dag.other(Op::Extract, high - low + 1, u128::from(*low), args),
+                _ => return Err(Lost),
+            },
+        })
+    }
+}
+
+fn written(width: u32, value: u128) -> String {
+    match width {
+        0 => (value == 1).to_string(),
+        _ if width.is_multiple_of(4) => format!("#x{value:0digits$x}", digits = width as usize / 4),
+        _ => format!("#b{value:0digits$b}", digits = width as usize),
+    }
+}
+
+/// What is left of `asked` once everything it states outright is put in place of what it equals, in
+/// `named` too. `said` gets each unknown that is gone, and what it equals.
+fn settled(dag: &mut Dag, mut asked: Vec<N>, named: &mut [N], said: &mut Vec<(N, N)>) -> Vec<N> {
+    for _ in 0..ROUNDS {
+        let whole = dag.and(&asked);
+        if whole == FALSE {
+            return vec![FALSE];
+        }
+        let units: Vec<N> = match dag.at(whole).op {
+            Op::And => dag.at(whole).args.to_vec(),
+            _ => vec![whole],
+        };
+        let mut to: Map<N, N> = Map::default();
+        let mut rest = Vec::with_capacity(units.len());
+        for a in units.into_iter().filter(|a| *a != TRUE) {
+            match valued(dag, a).filter(|(var, _)| !to.contains_key(var)) {
+                Some((var, is)) => {
+                    to.insert(var, is);
+                    said.push((var, is));
+                }
+                None => rest.push(a),
+            }
+        }
+        // The unknowns in what stands for others. None of them may be replaced in the same round.
+        let mut within: Map<N, ()> = Map::default();
+        let mut kept = Vec::with_capacity(rest.len());
+        'next: for a in rest {
+            for (var, is) in equated(dag, a) {
+                if to.contains_key(&var) || within.contains_key(&var) {
+                    continue;
+                }
+                let below = dag.below(&[is], |_| false);
+                let vars: Vec<N> = below.iter().copied().filter(|n| dag.at(*n).op == Op::Var).collect();
+                if below.len() <= LARGE && !vars.iter().any(|v| *v == var || to.contains_key(v)) {
+                    within.extend(vars.into_iter().map(|v| (v, ())));
+                    to.insert(var, is);
+                    said.push((var, is));
+                    continue 'next;
+                }
+            }
+            kept.push(a);
+        }
+        let gone = to.len();
+        // What is asserted holds wherever else it stands.
+        for &a in &kept {
+            let node = dag.at(a);
+            let (n, is) = if node.op == Op::Not { (node.args[0], FALSE) } else { (a, TRUE) };
+            to.entry(n).or_insert(is);
+        }
+        let mut next = Vec::with_capacity(kept.len());
+        for &a in &kept {
+            let node = dag.at(a);
+            let (n, not) = if node.op == Op::Not { (node.args[0], true) } else { (a, false) };
+            // It keeps its own form, over what its parts became.
+            let args = dag.at(n).args.clone();
+            let term = if args.is_empty() { to.get(&n).copied().filter(|is| dag.num(*is).is_some()).unwrap_or(n) } else { replaced(dag, &args, &mut to, |dag, args| dag.over(n, args)) };
+            next.push(if not { dag.not(term) } else { term });
+        }
+        for n in named.iter_mut() {
+            *n = replaced(dag, &[*n], &mut to, |_, args| args[0]);
+        }
+        let same = gone == 0 && next == kept;
+        asked = next;
+        if same {
+            break;
+        }
+    }
+    asked
+}
+
+/// Whether `n` is what [`DIVIDED`] rules out.
+fn divided(dag: &Dag, n: N) -> bool {
+    let node = dag.at(n);
+    matches!(node.op, Op::Div | Op::Rem) && node.width > DIVIDED && dag.num(node.args[1]).is_none()
+}
+
+/// The unknown that an assertion gives a value, and which.
+fn valued(dag: &Dag, a: N) -> Option<(N, N)> {
+    let node = dag.at(a);
+    let var = |n: N| dag.at(n).op == Op::Var;
+    match (node.op, &node.args[..]) {
+        (Op::Var, _) => Some((a, TRUE)),
+        (Op::Not, &[b]) if var(b) => Some((b, FALSE)),
+        (Op::Eq, &[p, q]) if var(p) && dag.num(q).is_some() => Some((p, q)),
+        (Op::Eq, &[p, q]) if var(q) && dag.num(p).is_some() => Some((q, p)),
+        _ => None,
+    }
+}
+
+/// The unknowns that an assertion says are the same as something else.
+fn equated(dag: &mut Dag, a: N) -> Vec<(N, N)> {
+    let node = dag.at(a);
+    let &[p, q] = &node.args[..] else { return Vec::new() };
+    match node.op {
+        Op::Eq if dag.width(p) > 0 => dag.solved(p, q),
+        Op::Eq => [(p, q), (q, p)].into_iter().filter(|(n, _)| dag.at(*n).op == Op::Var).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// What `make` gives for `all` with every term in `to` replaced. `to` gets the terms this makes.
+fn replaced(dag: &mut Dag, all: &[N], to: &mut Map<N, N>, make: impl Fn(&mut Dag, &[N]) -> N) -> N {
+    let now = |to: &Map<N, N>, n: N| to.get(&n).copied().unwrap_or(n);
+    for n in dag.below(all, |n| to.contains_key(&n)) {
+        let old = dag.at(n).args.clone();
+        let new: Vec<N> = old.iter().map(|a| now(to, *a)).collect();
+        let term = if new[..] == old[..] { n } else { dag.over(n, &new) };
+        to.insert(n, term);
+    }
+    let new: Vec<N> = all.iter().map(|a| now(to, *a)).collect();
+    make(dag, &new)
+}
+
+impl<'a> Reader<'a> {
+    fn next(&mut self) -> Option<&'a str> {
+        let bytes = self.text.as_bytes();
+        while bytes.get(self.at).is_some_and(u8::is_ascii_whitespace) {
+            self.at += 1;
+        }
+        let from = self.at;
+        let first = bytes.get(from)?;
+        self.at += 1;
+        if !matches!(first, b'(' | b')') {
+            while bytes.get(self.at).is_some_and(|b| !matches!(b, b'(' | b')') && !b.is_ascii_whitespace()) {
+                self.at += 1;
+            }
+        }
+        self.text.get(from..self.at)
+    }
+
+    fn word(&mut self) -> Result<&'a str, Lost> {
+        self.next().ok_or(Lost)
+    }
+
+    fn number<T: std::str::FromStr>(&mut self) -> Result<T, Lost> {
+        self.word()?.parse().map_err(|_| Lost)
+    }
+
+    fn expect(&mut self, token: &str) -> Result<(), Lost> {
+        if self.word()? == token { Ok(()) } else { Err(Lost) }
+    }
+
+    /// Reads on to the end of what stands in brackets here.
+    fn skip(&mut self) {
+        let mut open = 1;
+        while open > 0 {
+            match self.next() {
+                Some("(") => open += 1,
+                Some(")") => open -= 1,
+                Some(_) => {}
+                None => return,
+            }
+        }
+    }
+
+    /// The size of the words of a sort, and 0 for truth values.
+    fn width(&mut self) -> Result<u32, Lost> {
+        match self.word()? {
+            "Bool" => return Ok(0),
+            "(" => self.expect("_")?,
+            _ => return Err(Lost),
+        }
+        self.expect("BitVec")?;
+        let width = self.number()?;
+        self.expect(")")?;
+        if (1..=WIDE).contains(&width) { Ok(width) } else { Err(Lost) }
+    }
+
+    fn assertion(&mut self, own: &mut Own) -> Result<(N, Option<usize>), Lost> {
+        let from = self.at;
+        let mut name = None;
+        let term = if self.word()? == "(" && self.word()? == "!" {
+            let term = self.term(own, 0)?;
+            self.expect(":named")?;
+            name = Some(self.word()?.strip_prefix('h').and_then(|n| n.parse().ok()).ok_or(Lost)?);
+            self.expect(")")?;
+            term
+        } else {
+            self.at = from;
+            self.term(own, 0)?
+        };
+        if own.dag.width(term) == 0 { Ok((term, name)) } else { Err(Lost) }
+    }
+
+    fn term(&mut self, own: &mut Own, depth: usize) -> Result<N, Lost> {
+        let token = self.word()?;
+        match token {
+            "true" => return Ok(TRUE),
+            "false" => return Ok(FALSE),
+            "(" if depth < DEEP => {}
+            _ if token.starts_with('#') => {
+                let (digits, each) = token.strip_prefix("#x").map(|d| (d, 4)).or(token.strip_prefix("#b").map(|d| (d, 1))).ok_or(Lost)?;
+                let width = digits.len() as u32 * each;
+                let value = u128::from_str_radix(digits, 1 << each).map_err(|_| Lost)?;
+                return if width <= WIDE { Ok(own.dag.word(width, value)) } else { Err(Lost) };
+            }
+            _ => return own.names.get(token).copied().ok_or(Lost),
+        }
+        let mut op = self.word()?;
+        let mut at: Vec<u32> = Vec::new();
+        match op {
+            "_" => {
+                let value = self.word()?.strip_prefix("bv").and_then(|n| n.parse().ok()).ok_or(Lost)?;
+                let width = self.number()?;
+                self.expect(")")?;
+                return if (1..=WIDE).contains(&width) { Ok(own.dag.word(width, value)) } else { Err(Lost) };
+            }
+            "select" => {
+                let (array, index, element) = *own.arrays.get(self.word()?).ok_or(Lost)?;
+                let place = self.term(own, depth + 1)?;
+                self.expect(")")?;
+                return if own.dag.width(place) == index && element > 0 { Ok(own.dag.other(Op::Read, element, array, &[place])) } else { Err(Lost) };
+            }
+            "(" => {
+                self.expect("_")?;
+                op = self.word()?;
+                loop {
+                    match self.word()? {
+                        ")" => break,
+                        n => at.push(n.parse().map_err(|_| Lost)?),
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut args = Vec::new();
+        loop {
+            let from = self.at;
+            if self.word()? == ")" {
+                return own.apply(op, &at, &args);
+            }
+            self.at = from;
+            args.push(self.term(own, depth + 1)?);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

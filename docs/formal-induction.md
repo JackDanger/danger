@@ -401,6 +401,11 @@ nothing about the claim. `DANGER_PROVE_WORK=N` sets the work of one claim
 that reads only params (100,000,000 by default), and every other limit grows
 with it; the last command a claim tries may take all the work it has left.
 
+Danger answers most questions of a search itself, without z3 (`solver/own.rs`). A counterexample
+counts once it was tried on the question. That there is none only decides what the search looks at
+next: z3 confirms every fact and claim before it is reported as proved. `DANGER_PROVE_OWN=off` asks z3
+everything.
+
 `DANGER_PROVE_DUMP=DIR` writes each query that z3 does not decide, or that
 kills it, to `DIR/CLAIM-KIND-PID-N.smt2`, with the commands tried and their
 work limits in comments at the top. `z3 -smt2 FILE` runs it again.

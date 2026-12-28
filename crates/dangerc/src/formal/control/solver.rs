@@ -2,6 +2,7 @@
 //! failure. Searches are limited in units of work, which Z3 counts alike on every machine.
 
 mod answers;
+mod own;
 pub mod second;
 mod talk;
 mod tiring;
@@ -144,6 +145,16 @@ const EXPANDED: &str = "(check-sat-using (then (using-params simplify :expand_se
 /// blasts every whole array.
 const BIT_BLAST: &str = "(check-sat-using (then (using-params simplify :expand_select_store true :expand_select_ite true) propagate-values solve-eqs (using-params simplify :expand_select_store true :expand_select_ite true) bit-blast sat))";
 const INTEGERS: &str = "integers";
+const OWN: &str = "own";
+/// The most work on a question without z3, about 20 ms, since what takes longer seldom ends, and how
+/// much of it counts as one unit of z3's.
+const MOST: u64 = 300_000;
+/// How many tries for nothing it takes to pause them, and how many questions a pause lasts at most.
+const PATIENCE: u32 = 3;
+const PAUSE: u32 = 50;
+/// The most work on what a question rests on, which is asked of few and saves much.
+const CORE: u64 = 10_000_000;
+const SCALE: u64 = 50;
 /// What it may take to try a model of the integers on the words.
 const TRIAL: u64 = 300_000;
 /// A hang guard, far beyond what the work limit allows on a slow machine. Only [`Halt::Clock`]
@@ -250,6 +261,46 @@ pub struct Solver {
     integers: Option<Box<Solver>>,
     /// Whether the last model stands in a scope of its own.
     fixed: bool,
+    /// Answers without z3 what it can.
+    own: own::Own,
+    pub alone: Alone,
+    /// Whether to ask z3 everything.
+    pub off: bool,
+    /// How it went without z3 lately, where only a counterexample counts and elsewhere.
+    luck: [Luck; 2],
+}
+
+/// Whether to try a question without z3. After a few tries in a row for nothing most are left out,
+/// until one is of use again.
+#[derive(Default)]
+struct Luck {
+    wasted: u32,
+    pause: u32,
+}
+
+impl Luck {
+    fn try_it(&mut self) -> bool {
+        let now = self.pause == 0;
+        self.pause = self.pause.saturating_sub(1);
+        now
+    }
+
+    fn went(&mut self, well: bool) {
+        self.wasted = if well { 0 } else { self.wasted + 1 };
+        self.pause = if self.wasted > PATIENCE { self.wasted.min(PAUSE) } else { 0 };
+    }
+}
+
+/// What counts without z3's word for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Alone {
+    /// Only a counterexample, since it was tried on the question.
+    Shown,
+    /// Any answer: it only chooses what a search looks at next.
+    Any,
+    /// Only that there is no counterexample, for a search that learns from them, and learns less from
+    /// others than from those of z3. It too may only choose what to look at next.
+    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,7 +323,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, fixed: false })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, fixed: false, own: own::Own::new(), alone: Alone::Shown, off: !own::wanted(), luck: Default::default() })
     }
 
     /// Gives up at `guard` from here on.
@@ -296,6 +347,7 @@ impl Solver {
     pub fn reset(&mut self) -> Result<(), Halt> {
         self.fixed = false;
         self.talk.reset();
+        self.own = own::Own::new();
         self.script.clear();
         self.whole = None;
         self.counted = 0;
@@ -350,6 +402,20 @@ impl Solver {
     /// The numbers `n` of the assertions named `h{n}` that the last answer, `unsat`, rests on. None
     /// if it came from a tactic that does not say.
     pub fn core(&mut self) -> Result<Option<Vec<usize>>, Halt> {
+        if self.answered == OWN {
+            let core = self.own.core(CORE, MOST);
+            self.written += self.own.work() / SCALE;
+            if core.is_some() {
+                return Ok(core);
+            }
+            // Without a core, a proof keeps every fact, and each of them has to be proved again.
+            let (command, most) = LADDER[0];
+            match self.ask(&Meter::new(REST, self.guard), command, most)? {
+                Verdict::Unsat => self.answered = command,
+                Verdict::Unknown => return Ok(None),
+                Verdict::Sat => return Err(Halt::Failed("z3 has a counterexample where there was said to be none".into())),
+            }
+        }
         if self.answered == INTEGERS {
             return self.integers.as_mut().map_or(Ok(None), |z3| z3.core());
         }
@@ -405,6 +471,9 @@ impl Solver {
 
     fn climb(&mut self, ladder: &[(&'static str, u64)], meter: &Meter) -> Result<Verdict, Halt> {
         meter.charge(std::mem::take(&mut self.written))?;
+        if let Some(verdict) = self.by_itself(meter)? {
+            return Ok(verdict);
+        }
         for (k, &(command, most)) in ladder.iter().enumerate() {
             let asked = if command == INTEGERS { self.integers(meter, most) } else { self.ask(meter, command, most) };
             let verdict = match asked {
@@ -437,6 +506,40 @@ impl Solver {
         dump(&self.script, ladder, "unknown after every command");
         self.send("(set-option :rlimit 0)\n")?;
         Ok(Verdict::Unknown)
+    }
+
+    /// The answer without z3, if there is one. It may only choose what to ask next.
+    pub fn seems(&mut self, meter: &Meter) -> Result<Option<Verdict>, Halt> {
+        let alone = std::mem::replace(&mut self.alone, Alone::Any);
+        let found = self.by_itself(meter);
+        self.alone = alone;
+        found
+    }
+
+    /// Like [`Self::check`], but gives up as soon as z3 does not see the answer at once.
+    pub fn check_once(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        self.climb(&LADDER[..1], meter)
+    }
+
+    /// The answer without z3, if there is one that counts here.
+    fn by_itself(&mut self, meter: &Meter) -> Result<Option<Verdict>, Halt> {
+        let which = usize::from(self.alone == Alone::Shown);
+        if self.off || !self.luck[which].try_it() {
+            return Ok(None);
+        }
+        let found = self.own.check(&self.script, MOST);
+        meter.charge(self.own.work() / SCALE)?;
+        let verdict = match found {
+            Some(true) if self.alone != Alone::None => Verdict::Sat,
+            Some(false) if self.alone != Alone::Shown => Verdict::Unsat,
+            _ => {
+                self.luck[which].went(false);
+                return Ok(None);
+            }
+        };
+        self.luck[which].went(true);
+        self.answered = OWN;
+        Ok(Some(verdict))
     }
 
     fn ask(&mut self, meter: &Meter, command: &str, most: u64) -> Result<Verdict, Halt> {
@@ -498,6 +601,23 @@ impl Solver {
     pub fn values(&mut self, terms: &[String]) -> Result<Vec<String>, Halt> {
         if terms.is_empty() {
             return Ok(Vec::new());
+        }
+        if self.answered == OWN {
+            if let Some(told) = self.own.told(terms) {
+                return Ok(told);
+            }
+            // z3 finds a counterexample too, if not the same.
+            let meter = Meter::new(REST, self.guard);
+            let verdict = LADDER.iter().find_map(|&(command, most)| match self.ask(&meter, command, most) {
+                Ok(Verdict::Unknown) if command != INTEGERS => None,
+                _ if command == INTEGERS => None,
+                said => Some(said),
+            });
+            match verdict {
+                Some(Ok(Verdict::Sat)) => self.answered = LADDER[0].0,
+                Some(Err(halt)) => return Err(halt),
+                _ => return Err(Halt::Failed("z3 does not find the counterexample that there is".into())),
+            }
         }
         self.write(&format!("(get-value ({}))\n(echo \"end\")\n", terms.join(" ")))?;
         self.talk.values(self.guard, terms.len())
@@ -726,6 +846,7 @@ mod tests {
         let ask = |z3: &mut Solver, n: u32| {
             z3.reset().unwrap();
             z3.talk.forget_answers();
+            z3.off = true;
             z3.send(&words(n)).unwrap();
             let verdict = z3.check(&meter).unwrap();
             let names: Vec<String> = (0..5).map(|k| format!("w{k}")).collect();

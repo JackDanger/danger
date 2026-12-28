@@ -1,0 +1,283 @@
+//! Says what terms mean in clauses over their bits.
+
+use super::dag::{Args, Dag, Map, Op, N};
+use super::sat::{Lit, Sat};
+
+const YES: Lit = 0;
+const NO: Lit = 1;
+
+/// The bits of each term, the lowest first. Only those of the terms that a question asks for are
+/// ever made.
+pub struct Bits<'d> {
+    dag: &'d Dag,
+    pub sat: Sat,
+    /// Where the bits of each term start.
+    at: Vec<Option<u32>>,
+    bits: Vec<Lit>,
+    ands: Map<(Lit, Lit), Lit>,
+    xors: Map<(Lit, Lit), Lit>,
+    /// The index and the value of each read, by array.
+    pub reads: Map<u128, Vec<(N, N)>>,
+}
+
+impl<'d> Bits<'d> {
+    pub fn new(dag: &'d Dag) -> Self {
+        let mut sat = Sat::new();
+        let yes = sat.var();
+        sat.add(&[yes]);
+        Bits { dag, sat, at: vec![None; dag.len()], bits: Vec::new(), ands: Map::default(), xors: Map::default(), reads: Map::default() }
+    }
+
+    /// The bits of a term, if they were made.
+    pub fn found(&self, n: N) -> Option<&[Lit]> {
+        let from = self.at[n as usize]? as usize;
+        Some(&self.bits[from..from + self.dag.width(n).max(1) as usize])
+    }
+
+    pub fn truth(&mut self, n: N) -> Lit {
+        self.of(n)[0]
+    }
+
+    /// Says that `n` holds.
+    pub fn assert(&mut self, n: N) {
+        let node = self.dag.at(n);
+        let all = self.dag.at(*node.args.first().unwrap_or(&n));
+        let clause: Vec<Lit> = match (node.op, all.op) {
+            (Op::Not, Op::And) => all.args.iter().map(|a| self.truth(*a) ^ 1).collect(),
+            _ => vec![self.truth(n)],
+        };
+        self.sat.add(&clause);
+    }
+
+    /// Says that every array has one value at each index.
+    pub fn agree(&mut self) {
+        let mut all: Vec<(u128, Vec<(N, N)>)> = std::mem::take(&mut self.reads).into_iter().collect();
+        all.sort_unstable();
+        for (_, reads) in &all {
+            for (k, (i, v)) in reads.iter().enumerate() {
+                for (j, w) in &reads[..k] {
+                    let (i, j, v, w) = (self.of(*i), self.of(*j), self.of(*v), self.of(*w));
+                    let same = self.same(&i, &j);
+                    for (&v, &w) in v.iter().zip(&w) {
+                        self.sat.add(&[same ^ 1, v ^ 1, w]);
+                        self.sat.add(&[same ^ 1, v, w ^ 1]);
+                    }
+                }
+            }
+        }
+        self.reads = all.into_iter().collect();
+    }
+
+    fn of(&mut self, n: N) -> Vec<Lit> {
+        for n in self.dag.needed(&[n], |n| self.at[n as usize].is_some(), |n| Args::of(&self.parts(n))) {
+            self.make(n);
+        }
+        self.found(n).unwrap_or_default().to_vec()
+    }
+
+    /// The terms that the bits of `n` are made of. A sum takes away what is negative, which needs no
+    /// bits of its own.
+    fn parts(&self, n: N) -> Vec<N> {
+        let node = self.dag.at(n);
+        let bare = |a: &N| if node.op == Op::Add && self.negative(*a) { self.dag.at(*a).args[0] } else { *a };
+        node.args.iter().map(bare).collect()
+    }
+
+    fn negative(&self, n: N) -> bool {
+        self.dag.at(n).op == Op::Neg
+    }
+
+    /// Makes the bits of a term whose parts have theirs.
+    fn make(&mut self, n: N) {
+        let node = self.dag.at(n);
+        let args: Vec<Vec<Lit>> = self.parts(n).iter().map(|a| self.found(*a).unwrap_or_default().to_vec()).collect();
+        let width = node.width.max(1) as usize;
+        let flipped = |k: usize| -> Vec<Lit> { args[k].iter().map(|l| l ^ 1).collect() };
+        let pairs = || args[0].iter().copied().zip(args[1].iter().copied());
+        let out: Vec<Lit> = match node.op {
+            Op::Const => (0..width).map(|k| if (node.num >> k) & 1 == 1 { YES } else { NO }).collect(),
+            Op::Var => (0..width).map(|_| self.sat.var()).collect(),
+            Op::Read => {
+                self.reads.entry(node.num).or_default().push((node.args[0], n));
+                (0..width).map(|_| self.sat.var()).collect()
+            }
+            Op::Not => vec![args[0][0] ^ 1],
+            Op::And => vec![self.all(args.iter().map(|a| a[0]).collect())],
+            Op::Eq => vec![self.same(&args[0], &args[1])],
+            Op::Less => vec![self.less(&args[0], &args[1])],
+            Op::Ite => args[1].iter().zip(&args[2]).map(|(a, b)| self.choice(args[0][0], *a, *b)).collect(),
+            Op::Add => {
+                // What is added comes first, so that the sum starts from it.
+                let mut order: Vec<usize> = (0..args.len()).collect();
+                order.sort_by_key(|k| self.negative(node.args[*k]));
+                let mut sum = vec![NO; width];
+                for k in order {
+                    sum = if self.negative(node.args[k]) { self.sum(&sum, &flipped(k), YES) } else { self.sum(&sum, &args[k], NO) };
+                }
+                sum
+            }
+            Op::Neg => self.sum(&flipped(0), &vec![NO; width], YES),
+            Op::Mul => self.product(&args[0], &args[1]),
+            Op::Div => self.divide(&args[0], &args[1]).0,
+            Op::Rem => self.divide(&args[0], &args[1]).1,
+            Op::Flip => flipped(0),
+            Op::Both => pairs().map(|(a, b)| self.both(a, b)).collect(),
+            Op::Xor => pairs().map(|(a, b)| self.differ(a, b)).collect(),
+            Op::Widen => args[0].iter().copied().chain(std::iter::repeat(NO)).take(width).collect(),
+            Op::Extract => args[0][node.num as usize..][..width].to_vec(),
+            Op::Concat => args[1].iter().chain(&args[0]).copied().collect(),
+        };
+        self.at[n as usize] = Some(self.bits.len() as u32);
+        self.bits.extend(&out);
+    }
+
+    fn all(&mut self, mut lits: Vec<Lit>) -> Lit {
+        lits.retain(|l| *l != YES);
+        lits.sort_unstable();
+        lits.dedup();
+        if lits.first() == Some(&NO) || lits.windows(2).any(|w| w[0] ^ 1 == w[1]) {
+            return NO;
+        }
+        let pair = match lits[..] {
+            [] => return YES,
+            [l] => return l,
+            [a, b] => Some((a, b)),
+            _ => None,
+        };
+        if let Some(out) = pair.and_then(|p| self.ands.get(&p)) {
+            return *out;
+        }
+        let out = self.sat.var();
+        lits.iter().for_each(|l| self.sat.add(&[out ^ 1, *l]));
+        let clause: Vec<Lit> = lits.iter().map(|l| l ^ 1).chain([out]).collect();
+        self.sat.add(&clause);
+        self.ands.extend(pair.map(|p| (p, out)));
+        out
+    }
+
+    fn both(&mut self, a: Lit, b: Lit) -> Lit {
+        self.all(vec![a, b])
+    }
+
+    fn either(&mut self, a: Lit, b: Lit) -> Lit {
+        self.both(a ^ 1, b ^ 1) ^ 1
+    }
+
+    fn differ(&mut self, a: Lit, b: Lit) -> Lit {
+        let sign = (a ^ b) & 1;
+        let (a, b) = ((a & !1).min(b & !1), (a & !1).max(b & !1));
+        if a == b {
+            return NO ^ sign;
+        }
+        if a == YES {
+            return b ^ 1 ^ sign;
+        }
+        if let Some(out) = self.xors.get(&(a, b)) {
+            return out ^ sign;
+        }
+        let out = self.sat.var();
+        for (x, y) in [(a, b), (a ^ 1, b ^ 1)] {
+            self.sat.add(&[out ^ 1, x, y]);
+            self.sat.add(&[out, x, y ^ 1]);
+        }
+        self.xors.insert((a, b), out);
+        out ^ sign
+    }
+
+    fn choice(&mut self, c: Lit, a: Lit, b: Lit) -> Lit {
+        match (a, b) {
+            _ if c == YES || a == b => a,
+            _ if c == NO => b,
+            _ if a == b ^ 1 => self.differ(c, b),
+            (YES, _) => self.either(c, b),
+            (NO, _) => self.both(c ^ 1, b),
+            (_, YES) => self.either(c ^ 1, a),
+            (_, NO) => self.both(c, a),
+            _ => {
+                let out = self.sat.var();
+                for (c, x) in [(c, a), (c ^ 1, b)] {
+                    self.sat.add(&[c ^ 1, x ^ 1, out]);
+                    self.sat.add(&[c ^ 1, x, out ^ 1]);
+                }
+                // These follow, but only once `c` is known.
+                self.sat.add(&[a ^ 1, b ^ 1, out]);
+                self.sat.add(&[a, b, out ^ 1]);
+                out
+            }
+        }
+    }
+
+    /// What at least two of three say.
+    fn most(&mut self, a: Lit, b: Lit, c: Lit) -> Lit {
+        let mut all = [a, b, c];
+        all.sort_unstable();
+        let [x, y, z] = all;
+        match x {
+            YES => return self.either(y, z),
+            NO => return self.both(y, z),
+            _ if x == y || y == z => return y,
+            _ if x ^ 1 == y => return z,
+            _ if y ^ 1 == z => return x,
+            _ => {}
+        }
+        let out = self.sat.var();
+        for (p, q) in [(x, y), (x, z), (y, z)] {
+            self.sat.add(&[p ^ 1, q ^ 1, out]);
+            self.sat.add(&[p, q, out ^ 1]);
+        }
+        out
+    }
+
+    fn same(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
+        let each = a.iter().zip(b).map(|(a, b)| self.differ(*a, *b) ^ 1).collect();
+        self.all(each)
+    }
+
+    /// Whether `a` is below `b`: the higher bits decide, and where they agree the lower ones.
+    fn less(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
+        a.iter().zip(b).fold(NO, |lower, (a, b)| self.most(a ^ 1, *b, lower))
+    }
+
+    fn sum(&mut self, a: &[Lit], b: &[Lit], mut carry: Lit) -> Vec<Lit> {
+        let mut out = Vec::with_capacity(a.len());
+        for (k, (&a, &b)) in a.iter().zip(b).enumerate() {
+            let half = self.differ(a, b);
+            out.push(self.differ(half, carry));
+            if k + 1 < out.capacity() {
+                carry = self.most(a, b, carry);
+            }
+        }
+        out
+    }
+
+    fn product(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+        let open = |all: &[Lit]| all.iter().filter(|l| **l != NO).count();
+        let (a, b) = if open(a) <= open(b) { (a, b) } else { (b, a) };
+        let mut out = vec![NO; a.len()];
+        for (k, &by) in a.iter().enumerate().filter(|(_, l)| **l != NO) {
+            let part: Vec<Lit> = b[..b.len() - k].iter().map(|l| self.both(by, *l)).collect();
+            let high = self.sum(&out[k..], &part, NO);
+            out[k..].copy_from_slice(&high);
+        }
+        out
+    }
+
+    /// The quotient and the remainder, by long division. A division by zero comes out as SMT-LIB
+    /// defines it: all ones, and `a`.
+    fn divide(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
+        let wide: Vec<Lit> = b.iter().copied().chain([NO]).collect();
+        let minus: Vec<Lit> = wide.iter().map(|l| l ^ 1).collect();
+        let mut left = vec![NO; wide.len()];
+        let mut out = vec![NO; a.len()];
+        for k in (0..a.len()).rev() {
+            left.rotate_right(1);
+            left[0] = a[k];
+            let below = self.less(&left, &wide);
+            let rest = self.sum(&left, &minus, YES);
+            left = left.iter().zip(&rest).map(|(l, r)| self.choice(below, *l, *r)).collect();
+            out[k] = below ^ 1;
+        }
+        left.pop();
+        (out, left)
+    }
+}
