@@ -1575,7 +1575,7 @@ impl<'src> Checker<'src> {
             return false;
         }
         let pointee = match self.cx.as_reference(ty) {
-            Some((Access::Shared, p)) => Some(p),
+            Some((Access::Shared | Access::Unique, p)) => Some(p),
             _ => match self.cx.head(ty) {
                 Head::Named(nid)
                     if dyn_form(self.cx.items(), nid).is_some()
@@ -1678,13 +1678,14 @@ impl<'src> Checker<'src> {
             return value;
         };
         let maybe_sized = self.cx.item(id).generics().maybe_sized();
-        if maybe_sized.is_empty() {
+        let is_lib_ref = maybe_sized.is_empty() && self.cx.item(id).is_in_library();
+        if maybe_sized.is_empty() && !is_lib_ref {
             return value;
         }
         let (expected_kind, pointee) = match self.as_reference(expected) {
             Some((Access::Shared, p)) => (0u8, p),
             Some((Access::Unique, p)) => (1u8, p),
-            _ => match self.head(expected) {
+            _ if !is_lib_ref => match self.head(expected) {
                 Head::Named(nid)
                     if dyn_form(self.cx.items(), nid).is_some()
                         && !self.cx.children(expected).is_empty() =>
@@ -1700,6 +1701,7 @@ impl<'src> Checker<'src> {
                 }
                 _ => return value,
             },
+            _ => return value,
         };
         if !matches!(self.head(pointee), Head::Unknown(_)) {
             return value;
@@ -1707,12 +1709,25 @@ impl<'src> Checker<'src> {
         let pointee_resolved = self.cx.resolve(pointee);
         let mut matched_param: Option<u32> = None;
         let args = self.cx.types(run);
-        for &p_idx in maybe_sized {
-            if let Some(&arg) = args.get(p_idx as usize)
-                && self.cx.resolve(arg) == pointee_resolved
-            {
-                matched_param = Some(p_idx);
-                break;
+        if !is_lib_ref {
+            for &p_idx in maybe_sized {
+                if let Some(&arg) = args.get(p_idx as usize)
+                    && self.cx.resolve(arg) == pointee_resolved
+                {
+                    matched_param = Some(p_idx);
+                    break;
+                }
+            }
+        } else {
+            let params = self.cx.item(id).generics().parameters();
+            for index in 0..params.len() {
+                if matches!(params[index], types::Parameter::Type(_))
+                    && let Some(&arg) = args.get(index)
+                    && self.cx.resolve(arg) == pointee_resolved
+                {
+                    matched_param = Some(index as u32);
+                    break;
+                }
             }
         }
         let Some(p_idx) = matched_param else {
@@ -1726,7 +1741,12 @@ impl<'src> Checker<'src> {
             self.cx.resolve(part) == pointee_resolved
         });
 
-        if expected_kind == 0
+        if is_lib_ref && result_mentions_param {
+            return value;
+        }
+
+        if !is_lib_ref
+            && expected_kind == 0
             && !result_mentions_param
             && matches!(given_lang, Some(LangItem::RefStr | LangItem::RefSlice))
             && self.wide_satisfies_param_bounds(id, p_idx, given)
@@ -1747,7 +1767,14 @@ impl<'src> Checker<'src> {
                 _ => return value,
             },
             1 => match given_lang {
-                Some(LangItem::MutDyn) => (LangItem::OpenMut, false, self.cx.child(given, 0), value),
+                Some(LangItem::MutDyn) => {
+                    let obj = self.cx.child(given, 0);
+                    let target = match self.wide_type(LangItem::MutDyn, obj) {
+                        Some(wide) => self.coerce(value, wide),
+                        None => value,
+                    };
+                    (LangItem::OpenMut, false, obj, target)
+                }
                 _ => return value,
             },
             2 => match given_lang {
@@ -1765,6 +1792,13 @@ impl<'src> Checker<'src> {
 
         let object = self.cx.resolve(object);
         if self.cx.head(object) != Head::Dyn {
+            return value;
+        }
+
+        if is_lib_ref
+            && (self.param_bound_traits(id, p_idx).is_empty()
+                || !self.dyn_satisfies_param_bounds(id, p_idx, object))
+        {
             return value;
         }
 

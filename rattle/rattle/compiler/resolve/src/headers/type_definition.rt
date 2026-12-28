@@ -102,12 +102,20 @@ fn outline_without_stage<'a>(
     let (mut table, generics) = scope.export(types);
     let mut variants = Vec::new();
     if scope.settings().unsized_syntax
-        && generics.lifetimes().is_empty()
         && !is_union(entry)
         && let WrittenType::Struct(written_struct) = source
-        && let Some(dst_variant) = transparent_slice_outline(&mut scope, types, written_struct, &mut table)?
     {
-        variants.push(dst_variant);
+        if generics.lifetimes().is_empty()
+            && let Some(dst_variant) =
+                transparent_slice_outline(&mut scope, types, written_struct, &mut table)?
+        {
+            variants.push(dst_variant);
+        } else if !generics.maybe_sized().is_empty()
+            && let Some(tail_variant) =
+                tail_dst_outline(&mut scope, types, written_struct, generics.maybe_sized(), &mut table)?
+        {
+            variants.push(tail_variant);
+        }
     }
     let mut it = definition(&mut scope, entry, ProofView::Plain, variants)?;
     // Its derived impls assume these, and come before its fields.
@@ -116,6 +124,73 @@ fn outline_without_stage<'a>(
         it.set_bounds(other_bounds(&mut scope, types, &written, &keys, &mut table)?);
     }
     finish_type(definitions.items(), entry, table, generics, it)
+}
+
+fn tail_dst_outline<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Struct<'a>,
+    maybe_sized: &[u32],
+    table: &mut Interner,
+) -> Outcome<Option<Variant>>
+    requires { IsReady scope.old types.old }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures grows { IfOk result (λ _. Grows table.old.table table.new.table) }
+{
+    let (form, list) = match written.fields() {
+        Fields::Tuple(list) => (Form::Tuple, list),
+        Fields::Named(list) => (Form::Braces, list),
+        Fields::Unit => return Ok(None),
+    };
+    let mut last_real = None;
+    for index in 0..list.len() {
+        if let FieldKind::Real { name, ty, .. } = list.element(index).kind() {
+            last_real = Some((index, name, ty));
+        }
+    }
+    let Some((index, name, field_ty)) = last_real else {
+        return Ok(None);
+    };
+    let resolved = match scope.ty(types, field_ty) {
+        Ok(ty) => ty,
+        Err((span, err @ (Error::Unavailable | Error::Awaits(_)))) => return Err((span, err)),
+        Err(_) => return Ok(None),
+    };
+    let interned = intern(types, resolved, table);
+    let mut matches_tail = false;
+    for &p_idx in maybe_sized {
+        match scope.field_ends_in_param(table.table(), interned, p_idx, 0) {
+            Ok(true) => {
+                matches_tail = true;
+                break;
+            }
+            Ok(false) => {}
+            Err(err @ (Error::Unavailable | Error::Awaits(_))) => {
+                return Err((field_ty.span(), err));
+            }
+            Err(_) => {}
+        }
+    }
+    if !matches_tail {
+        return Ok(None);
+    }
+    let field_name = match name {
+        Some(ident) => Name::new(ident.as_str()),
+        None => Name::new(&index.to_string()),
+    };
+    let field = Field::new(
+        field_name,
+        checked::to_u32(index),
+        Visibility::Public,
+        false,
+        interned,
+    );
+    Ok(Some(Variant::new(
+        Name::new(written.name().as_str()),
+        form,
+        vec![field],
+        false,
+    )))
 }
 
 /// Resolves a single `[Elem]` field on a `#[repr(transparent)]` struct during `type_outline`

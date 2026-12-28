@@ -59,6 +59,9 @@ impl Checker<'_> {
         if let Some(dst) = self.coerce_custom_dst(plain, to) {
             return dst;
         }
+        if let Some(tail) = self.coerce_tail_dst(plain, to) {
+            return tail;
+        }
         if let Some(thin) = self.convert_pointer(plain, to) {
             return thin;
         }
@@ -250,6 +253,146 @@ impl Checker<'_> {
         let callee = Callee::Item(id, self.cx.add_types(type_args));
         let operands = self.cx.add_exprs(&[arg]);
         Some(self.cx.add(ExprKind::Call(callee, operands), result_ty, span))
+    }
+
+    pub(super) fn call_core_tail(
+        &mut self,
+        span: Span,
+        name: &str,
+        type_args: &[Ty],
+        args: &[Expr],
+        result_ty: Ty,
+    ) -> Option<Expr>
+        requires { HasTy self.old.cx result_ty }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let id = ItemId::root("core").child("object").child("tail").child(name);
+        self.cx.items().find_known(id)?;
+        let callee = Callee::Item(id, self.cx.add_types(type_args));
+        let operands = self.cx.add_exprs(args);
+        Some(self.cx.add(ExprKind::Call(callee, operands), result_ty, span))
+    }
+
+    fn coerce_tail_dst(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        let (to_mut, to_d, to_s) = self.cx.as_tail_dst_ref(to)?;
+        if let Some((from_mut, from_d, from_s)) = self.cx.as_tail_dst_ref(from) {
+            if !from_mut && to_mut {
+                return None;
+            }
+            if !self.cx.may_unify(from_d, to_d) || !self.cx.may_unify(from_s, to_s) {
+                return None;
+            }
+            self.expect(span, from_d, to_d);
+            self.expect(span, from_s, to_s);
+            if from_mut && to_mut {
+                return Some(expr);
+            }
+            if from_mut && !to_mut {
+                return self.call_core_tail(
+                    span,
+                    "__tail_dst_mut_into_ref",
+                    &[to_d, to_s],
+                    &[expr],
+                    to,
+                );
+            }
+            return Some(expr);
+        }
+        if !to_mut
+            && let Some((_, pointee)) = self.cx.as_reference(from)
+            && let Some((false, from_d, from_s)) = self.cx.as_tail_dst_ref(pointee)
+            && self.cx.may_unify(from_d, to_d)
+            && self.cx.may_unify(from_s, to_s)
+        {
+            self.expect(span, from_d, to_d);
+            self.expect(span, from_s, to_s);
+            return Some(self.pointee(expr, pointee));
+        }
+        let (from_access, pointee) = self.cx.as_reference(from)?;
+        let from_mut = from_access == Access::Unique;
+        if to_mut && !from_mut {
+            return None;
+        }
+        let to_d_res = self.cx.resolve(to_d);
+        if self.cx.head(to_d_res) != Head::Dyn {
+            return None;
+        }
+        let pointee_res = self.cx.resolve(pointee);
+        let to_s_res = self.cx.resolve(to_s);
+        let (Head::Named(uid), Head::Named(sid)) = (self.cx.head(pointee_res), self.cx.head(to_s_res)) else {
+            return None;
+        };
+        if uid != sid {
+            return None;
+        }
+        let u_children = SmallVec::from_slice(self.cx.children(pointee_res));
+        let s_children = SmallVec::from_slice(self.cx.children(to_s_res));
+        if u_children.len() != s_children.len() {
+            return None;
+        }
+        let item = self.cx.item(uid);
+        let params = item.generics().parameters();
+        let mut tail_p = None;
+        for index in 0..params.len() {
+            if matches!(params[index], types::Parameter::Type(_))
+                && index < s_children.len()
+                && (self.cx.resolve(s_children.as_slice()[index]) == to_d_res
+                    || self.cx.head(self.cx.resolve(s_children.as_slice()[index])) == Head::Dyn)
+            {
+                tail_p = Some(index);
+                break;
+            }
+        }
+        let tail_p = tail_p?;
+        let concrete_t = u_children.as_slice()[tail_p];
+        for index in 0..params.len() {
+            if index != tail_p
+                && matches!(params[index], types::Parameter::Type(_) | types::Parameter::Const(_))
+                && index < u_children.len()
+            {
+                if !self.cx.may_unify(u_children.as_slice()[index], s_children.as_slice()[index]) {
+                    return None;
+                }
+                self.expect(span, u_children.as_slice()[index], s_children.as_slice()[index]);
+            }
+        }
+        let table_id = self.cx.lang(LangItem::Table)?;
+        let table_ty = self.cx.make(Head::Named(table_id), &[], &[concrete_t, to_d_res]);
+        let witnesses = self.dyn_witnesses(span, concrete_t, to_d_res);
+        let table = self.cx.add(ExprKind::Table(witnesses), table_ty, span);
+        if to_mut {
+            let src = if self.cx.kind(expr).is_place() {
+                let derefed = self.pointee(expr, pointee_res);
+                self.borrow(Access::Unique, derefed)
+            } else {
+                expr
+            };
+            self.call_core_tail(
+                span,
+                "__tail_dst_mut_from_sized",
+                &[to_d_res, to_s_res, pointee_res, concrete_t],
+                &[src, table],
+                to,
+            )
+        } else {
+            let src = if from_mut {
+                let derefed = self.pointee(expr, pointee_res);
+                self.borrow(Access::Shared, derefed)
+            } else {
+                expr
+            };
+            self.call_core_tail(
+                span,
+                "__tail_dst_ref_from_sized",
+                &[to_d_res, to_s_res, pointee_res, concrete_t],
+                &[src, table],
+                to,
+            )
+        }
     }
 
     /// Coercions and reborrows for `CustomDstRef` / `CustomDstMut`.

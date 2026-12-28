@@ -460,6 +460,176 @@ impl<'src> Checker<'src> {
                             has_private = true;
                         }
                     }
+                    if let Some((is_mut, dyn_ty, struct_ty)) = self.cx.as_tail_dst_ref(ty)
+                        && let Head::Named(dst_id) = self.cx.head(struct_ty)
+                    {
+                        let (dst_item, dst_def) = self.cx.definition(dst_id);
+                        if let Some(variant) = dst_def.variants().first()
+                            && let Some((index, field)) = field_named(variant, name.as_str())
+                        {
+                            if self.can_name(dst_item, field) {
+                                let field_ty = self.instantiate_field(span, dst_item, field, struct_ty);
+                                let last_index = (variant.fields().len() - 1) as u32;
+                                if index < last_index {
+                                    let prefix_ref = if is_mut {
+                                        let borrowed = self.borrow(types::Access::Unique, base);
+                                        let ref_ty = self.cx.make(
+                                            Head::Reference(types::Access::Unique),
+                                            &[types::Lifetime::Inferred],
+                                            &[struct_ty],
+                                        );
+                                        self.call_core_tail(
+                                            span,
+                                            "__tail_dst_mut_as_prefix_mut",
+                                            &[dyn_ty, struct_ty],
+                                            &[borrowed],
+                                            ref_ty,
+                                        )
+                                    } else {
+                                        let ref_ty = self.cx.make(
+                                            Head::Reference(types::Access::Shared),
+                                            &[types::Lifetime::Inferred],
+                                            &[struct_ty],
+                                        );
+                                        self.call_core_tail(
+                                            span,
+                                            "__tail_dst_ref_as_prefix",
+                                            &[dyn_ty, struct_ty],
+                                            &[base],
+                                            ref_ty,
+                                        )
+                                    };
+                                    if let Some(pref) = prefix_ref {
+                                        let derefed = self.cx.add(ExprKind::Deref(pref), struct_ty, span);
+                                        return self.cx.add(ExprKind::Field(derefed, index), field_ty, span);
+                                    }
+                                } else {
+                                    let usize_ty = self.scalar(types::Scalar::Int(types::IntTy::Usize));
+                                    let zero = self.cx.add(ExprKind::Constant(0), usize_ty, span);
+                                    let ptr_ty = self.cx.make(
+                                        Head::Pointer { is_mutable: false },
+                                        &[],
+                                        &[struct_ty],
+                                    );
+                                    let null_ptr = self.cx.add(ExprKind::Cast(zero), ptr_ty, span);
+                                    let deref_null = self.cx.add(ExprKind::Deref(null_ptr), struct_ty, span);
+                                    let field_place = self.cx.add(ExprKind::Field(deref_null, index), field_ty, span);
+                                    let field_ptr_ty = self.cx.make(
+                                        Head::Pointer { is_mutable: false },
+                                        &[],
+                                        &[field_ty],
+                                    );
+                                    let field_addr = self.cx.add(ExprKind::Address(field_place), field_ptr_ty, span);
+                                    let offset_id = base::ItemId::root("core").child("operations").child("field_offset");
+                                    let offset_callee = crate::Callee::Item(offset_id, self.cx.add_types(&[field_ty]));
+                                    let offset_args = self.cx.add_exprs(&[field_addr]);
+                                    let offset_expr = self.cx.add(
+                                        ExprKind::Call(offset_callee, offset_args),
+                                        usize_ty,
+                                        span,
+                                    );
+                                    let field_ty_res = self.cx.resolve(field_ty);
+                                    let dyn_ty_res = self.cx.resolve(dyn_ty);
+                                    if field_ty_res == dyn_ty_res || self.cx.head(field_ty_res) == Head::Dyn {
+                                        if is_mut {
+                                            if let Some(wide_ty) = self.wide_type(LangItem::MutDyn, dyn_ty_res) {
+                                                let borrowed = self.borrow(types::Access::Unique, base);
+                                                if let Some(res) = self.call_core_tail(
+                                                    span,
+                                                    "__tail_dst_mut_tail_dyn",
+                                                    &[dyn_ty_res, struct_ty],
+                                                    &[borrowed, offset_expr],
+                                                    wide_ty,
+                                                ) {
+                                                    return res;
+                                                }
+                                            }
+                                        } else if let Some(wide_ty) = self.wide_type(LangItem::RefDyn, dyn_ty_res) {
+                                            if let Some(res) = self.call_core_tail(
+                                                span,
+                                                "__tail_dst_ref_tail_dyn",
+                                                &[dyn_ty_res, struct_ty],
+                                                &[base, offset_expr],
+                                                wide_ty,
+                                            ) {
+                                                return res;
+                                            }
+                                        }
+                                    } else if let Head::Named(fid) = self.cx.head(field_ty_res) {
+                                        if let Some(ref_form) = self.cx.scope().tail_reference_of(fid) {
+                                            let lend_id = base::ItemId::root("core")
+                                                .child("object")
+                                                .child("tail")
+                                                .child("LendCell");
+                                            if self.cx.items().find_known(lend_id).is_some() {
+                                                let cell_ty = self.cx.make(Head::Named(fid), &[], &[dyn_ty_res]);
+                                                let witness = self.require_trait(
+                                                    span,
+                                                    lend_id,
+                                                    &[cell_ty, dyn_ty_res],
+                                                );
+                                                let ref_form_ty = self.cx.make(
+                                                    Head::Named(ref_form),
+                                                    &[types::Lifetime::Inferred],
+                                                    &[dyn_ty_res],
+                                                );
+                                                let base_ref = if is_mut {
+                                                    let shared = self.as_shared(ty);
+                                                    self.coerce(base, shared)
+                                                } else {
+                                                    base
+                                                };
+                                                if let Some(res) = self.call_core_tail(
+                                                    span,
+                                                    "__tail_dst_ref_tail_cell",
+                                                    &[dyn_ty_res, struct_ty, cell_ty, witness],
+                                                    &[base_ref, offset_expr],
+                                                    ref_form_ty,
+                                                ) {
+                                                    return res;
+                                                }
+                                            }
+                                        } else {
+                                            let tail_mod = base::ItemId::root("core").child("object").child("tail");
+                                            if is_mut {
+                                                let sub_ty = self.cx.make(
+                                                    Head::Named(tail_mod.child("TailDstMut")),
+                                                    &[types::Lifetime::Inferred],
+                                                    &[dyn_ty_res, field_ty_res],
+                                                );
+                                                let borrowed = self.borrow(types::Access::Unique, base);
+                                                if let Some(res) = self.call_core_tail(
+                                                    span,
+                                                    "__tail_dst_mut_tail_sub",
+                                                    &[dyn_ty_res, struct_ty, field_ty_res],
+                                                    &[borrowed, offset_expr],
+                                                    sub_ty,
+                                                ) {
+                                                    return res;
+                                                }
+                                            } else {
+                                                let sub_ty = self.cx.make(
+                                                    Head::Named(tail_mod.child("TailDstRef")),
+                                                    &[types::Lifetime::Inferred],
+                                                    &[dyn_ty_res, field_ty_res],
+                                                );
+                                                if let Some(res) = self.call_core_tail(
+                                                    span,
+                                                    "__tail_dst_ref_tail_sub",
+                                                    &[dyn_ty_res, struct_ty, field_ty_res],
+                                                    &[base, offset_expr],
+                                                    sub_ty,
+                                                ) {
+                                                    return res;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            has_private = true;
+                        }
+                    }
                     let (item, definition) = self.cx.definition(id);
                     // A future has no variant.
                     if !definition.is_enum()

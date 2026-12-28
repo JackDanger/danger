@@ -397,6 +397,26 @@ impl<'a, 's> Collector<'a, 's> {
                             foreign: None,
                         });
                     }
+                } else if (self.extension == Extension::Rs || self.is_rs_root)
+                    && let Some(param_name) = unsized_tail_ref_param(it)
+                {
+                    let twin_path = self.fresh_path(module, &impl_name(it));
+                    self.found.unsized_twins.push((
+                        twin_path.id(),
+                        param_name.to_string(),
+                        UnsizedTwin::TailDyn,
+                        None,
+                    ));
+                    self.declare(Declared {
+                        item,
+                        origin,
+                        kind: Kind::of(&written),
+                        path: twin_path,
+                        visibility: Visibility::Public,
+                        home,
+                        file,
+                        foreign: None,
+                    });
                 }
                 return Ok(());
             }
@@ -888,6 +908,124 @@ fn namespaces_of(fields: Fields<'_>) -> &'static [Namespace] {
         Fields::Named(_) => &[Namespace::Types],
         Fields::Unit | Fields::Tuple(_) => &NAMESPACES,
     }
+}
+
+fn unsized_tail_ref_param<'s>(written: syntax::Impl<'s>) -> Option<&'s str> {
+    let trait_path = written.trait_path()?;
+    let syntax::TypeKind::Reference { target, .. } = written.self_type().kind() else {
+        return None;
+    };
+    let syntax::TypeKind::Path(path) = target.kind() else {
+        return None;
+    };
+    if path.as_ident().is_some() {
+        return None;
+    }
+    let segs = path.segments();
+    let last = segs.element(segs.len() - 1);
+    let syntax::SegmentArguments::Angle(args) = last.arguments() else {
+        return None;
+    };
+    let mut candidate: Option<&'s str> = None;
+    for index in 0..args.len() {
+        if let syntax::GenericArgument::Type(arg_ty) = args.element(index)
+            && let syntax::TypeKind::Path(arg_path) = arg_ty.kind()
+            && let Some(ident) = arg_path.as_ident()
+        {
+            let name = ident.as_str();
+            if has_question_sized_param(written, name) && !path_mentions_ident(trait_path, name) {
+                candidate = Some(name);
+            }
+        }
+    }
+    candidate
+}
+
+fn path_mentions_ident(path: syntax::Path<'_>, name: &str) -> bool {
+    let segs = path.segments();
+    for s_idx in 0..segs.len() {
+        let seg = segs.element(s_idx);
+        if seg.name().as_str() == name {
+            return true;
+        }
+        if let syntax::SegmentArguments::Angle(args) = seg.arguments() {
+            for a_idx in 0..args.len() {
+                if let syntax::GenericArgument::Type(arg_ty) = args.element(a_idx)
+                    && type_mentions_ident(arg_ty, name)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn type_mentions_ident(ty: syntax::Type<'_>, name: &str) -> bool {
+    match ty.kind() {
+        syntax::TypeKind::Path(p) => path_mentions_ident(p, name),
+        syntax::TypeKind::Reference { target, .. } | syntax::TypeKind::Pointer { target, .. } => {
+            type_mentions_ident(target, name)
+        }
+        syntax::TypeKind::Slice(elem) | syntax::TypeKind::Array { element: elem, .. } => {
+            type_mentions_ident(elem, name)
+        }
+        syntax::TypeKind::Tuple(elems) => {
+            for i in 0..elems.len() {
+                if type_mentions_ident(elems.element(i), name) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn has_question_sized_param(written: syntax::Impl<'_>, param: &str) -> bool {
+    let generics = written.generics();
+    for index in 0..generics.len() {
+        let generic = generics.element(index);
+        if generic.name().as_str() != param {
+            continue;
+        }
+        let syntax::GenericKind::Type { bounds, default } = generic.kind() else {
+            return false;
+        };
+        if default.is_some() {
+            return false;
+        }
+        for b_idx in 0..bounds.len() {
+            if let syntax::Bound::Trait { is_optional: true, path, .. } = bounds.element(b_idx)
+                && matches!(path.as_ident(), Some(id) if id.as_str() == "Sized")
+            {
+                return true;
+            }
+        }
+    }
+    let where_clause = written.predicates();
+    for index in 0..where_clause.len() {
+        let syntax::Predicate::Bounded {
+            subject: syntax::GenericArgument::Type(ty),
+            bounds,
+            ..
+        } = where_clause.element(index)
+        else {
+            continue;
+        };
+        if let syntax::TypeKind::Path(subj_path) = ty.kind()
+            && matches!(subj_path.as_ident(), Some(id) if id.as_str() == param)
+        {
+            for b_idx in 0..bounds.len() {
+                if let syntax::Bound::Trait { is_optional: true, path, .. } = bounds.element(b_idx)
+                    && matches!(path.as_ident(), Some(id) if id.as_str() == "Sized")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn unsized_ref_param<'s>(written: syntax::Impl<'s>) -> Option<(&'s str, Option<&'s str>)> {

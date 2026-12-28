@@ -402,6 +402,182 @@ impl<'a> Scope<'a> {
         result
     }
 
+    pub(crate) fn tail_dst_param(&self, id: ItemId, depth: usize) -> Result<Option<usize>, Error> {
+        if depth > 8 {
+            return Ok(None);
+        }
+        if self.definitions().forms.find(id, Shape::TailReference).is_some() {
+            return Ok(None);
+        }
+        let item = match self.item(id) {
+            Ok(it) => it,
+            Err(err @ (Error::Unavailable | Error::Awaits(_))) => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        let ItemKind::Type(def) = item.kind() else {
+            return Ok(None);
+        };
+        if def.is_enum() {
+            return Ok(None);
+        }
+        let maybe_sized = item.generics().maybe_sized();
+        if maybe_sized.is_empty() {
+            return Ok(None);
+        }
+        let Some(variant) = def.variants().first() else {
+            return Ok(None);
+        };
+        let Some(last_field) = variant.fields().last() else {
+            return Ok(None);
+        };
+        let fty = last_field.ty();
+        let table = item.own_table();
+        if !table.has(fty) {
+            return Ok(None);
+        }
+        for &p_idx in maybe_sized {
+            if self.field_ends_in_param(table, fty, p_idx, depth)? {
+                return Ok(Some(p_idx as usize));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn field_ends_in_param(
+        &self,
+        table: &types::Table,
+        ty: Ty,
+        p_idx: u32,
+        depth: usize,
+    ) -> Result<bool, Error> {
+        if !table.has(ty) {
+            return Ok(false);
+        }
+        match table.head_at(ty) {
+            Head::Parameter(idx) => Ok(idx == p_idx),
+            Head::Named(fid) => {
+                let children = table.children_at(ty);
+                if self.definitions().forms.find(fid, Shape::TailReference).is_some() {
+                    if let Some(&arg0) = children.first() {
+                        return self.field_ends_in_param(table, arg0, p_idx, depth + 1);
+                    }
+                }
+                if let Some(sub_p) = self.tail_dst_param(fid, depth + 1)?
+                    && let Some(&arg) = children.get(sub_p)
+                {
+                    return self.field_ends_in_param(table, arg, p_idx, depth + 1);
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn tail_dst(
+        &mut self,
+        types: &mut Inference,
+        written: Type<'a>,
+        default_lt: Lifetime,
+    ) -> Outcome<Option<(Ty, Ty)>>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(None);
+        }
+        if self.has_unsized_self
+            && is_self(written)
+            && let Some(shared) = self.self_ty
+            && types.head(shared) == Head::Named(tail_dst_ref_id())
+        {
+            let children = types.children(shared);
+            if children.len() == 2 {
+                return Ok(Some((children[0], children[1])));
+            }
+        }
+        let TypeKind::Path(path) = written.kind() else {
+            return Ok(None);
+        };
+        let Some(id) = self.item_named(path) else {
+            return Ok(None);
+        };
+        let Some(tail_p) = at(written.span(), self.tail_dst_param(id, 0))? else {
+            return Ok(None);
+        };
+        let item = at(written.span(), self.item(id))?;
+        let segment = last_segment(path);
+        let SegmentArguments::Angle(args) = segment.arguments() else {
+            return Ok(None);
+        };
+        let mut lt_args = Vec::new();
+        let mut term_args = Vec::new();
+        for index in 0..args.len() {
+            match args.element(index) {
+                GenericArgument::Lifetime(lt) => lt_args.push(lt),
+                other => term_args.push(other),
+            }
+        }
+        let Some(GenericArgument::Type(tail_written)) = term_args.get(tail_p).copied() else {
+            return Ok(None);
+        };
+        let (dyn_ty, struct_dyn_ty) = match tail_written.kind() {
+            TypeKind::Dyn(bounds) => {
+                let d = self.resolve(types, crate::scope::written::Task::Dyn(bounds, default_lt))?;
+                let sd = if types.head(d) == Head::Dyn {
+                    let b = base::SmallVec::from_slice(types.children(d));
+                    types.make(Head::Dyn, &[Lifetime::Static], b.as_slice())
+                } else {
+                    d
+                };
+                (d, sd)
+            }
+            _ => match self.unsized_subst_of(tail_written) {
+                Some(crate::scope::UnsizedSubst::TailDyn(d, sd)) => (d, sd),
+                _ => return Ok(None),
+            },
+        };
+        let mut lifetimes = Vec::new();
+        let needed_lts = item.generics().lifetimes().len();
+        for index in 0..needed_lts {
+            if let Some(&lt) = lt_args.get(index) {
+                lifetimes.push(self.lifetime(lt)?);
+            } else {
+                lifetimes.push(self.elided(written.span())?);
+            }
+        }
+        let mut terms = Vec::new();
+        let parameters = item.generics().parameters();
+        for index in 0..parameters.len() {
+            match &parameters[index] {
+                types::Parameter::Type(_) => {
+                    if index == tail_p {
+                        terms.push(struct_dyn_ty);
+                    } else if let Some(&GenericArgument::Type(w)) = term_args.get(index) {
+                        terms.push(self.ty(types, w)?);
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                types::Parameter::Const(_) => {
+                    if let Some(&w) = term_args.get(index) {
+                        terms.push(self.const_argument(types, w, item.generics().const_type(index))?);
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                types::Parameter::Witness(bound) => {
+                    if let Head::Bound { trait_id, .. } = item.own_table().head_at(*bound) {
+                        terms.push(types.make(Head::BuiltIn(trait_id), &[], &[struct_dyn_ty]));
+                    } else {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let struct_ty = types.make(Head::Named(id), lifetimes.as_slice(), terms.as_slice());
+        Ok(Some((dyn_ty, struct_ty)))
+    }
+
     pub(crate) fn tailed(&mut self, written: Type<'a>) -> Option<Tailed<'a>>
         ensures { Stays self.old self.new }
     {
@@ -658,6 +834,14 @@ pub(crate) fn custom_dst_const_ptr_id() -> ItemId {
 
 pub(crate) fn custom_dst_mut_ptr_id() -> ItemId {
     ItemId::root("core").child("slice").child("CustomDstMutPtr")
+}
+
+pub(crate) fn tail_dst_ref_id() -> ItemId {
+    ItemId::root("core").child("object").child("tail").child("TailDstRef")
+}
+
+pub(crate) fn tail_dst_mut_id() -> ItemId {
+    ItemId::root("core").child("object").child("tail").child("TailDstMut")
 }
 
 /// Whether an alias's type is an unsized slice `[T]`.
