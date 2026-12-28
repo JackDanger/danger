@@ -641,6 +641,53 @@ mod tests {
         assert_eq!((used.check(&meter).unwrap(), used.counted), first);
     }
 
+    /// The same for a process that was told the same settings, and so has this conversation too:
+    /// verdict, work, core and model are those of a new one, whatever it was asked before.
+    #[test]
+    fn a_process_that_forgot_answers_as_a_new_one_does() {
+        let meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
+        let salt = std::process::id();
+        // A setting that no other test tells z3, so that none of them takes the process.
+        let start = "(set-option :produce-unsat-cores true)\n(set-option :smt.random_seed 0)\n";
+        let words = |n: u32| {
+            let mut text = start.to_owned();
+            text.push_str("(declare-const a (Array (_ BitVec 16) (_ BitVec 16)))\n");
+            for k in 0..5 {
+                text.push_str(&format!("(declare-const w{k} (_ BitVec 16))\n"));
+            }
+            for k in 0..5 {
+                let c = (salt.wrapping_mul(31) ^ (n * 2_654_435)).wrapping_mul(k + 3) & 0xffff;
+                text.push_str(&format!("(assert (! (bvult (bvmul w{k} (select a w{})) (bvadd w{} #x{c:04x})) :named h{k}))\n", (k + 1) % 5, (k + 2) % 5));
+            }
+            if n % 2 == 1 {
+                text.push_str("(assert (! (bvult w1 w0) :named h5))\n(assert (! (bvult w0 w1) :named h6))\n");
+            }
+            text
+        };
+        let ask = |z3: &mut Solver, n: u32| {
+            z3.reset().unwrap();
+            z3.talk.forget_answers();
+            z3.send(&words(n)).unwrap();
+            let verdict = z3.check(&meter).unwrap();
+            let names: Vec<String> = (0..5).map(|k| format!("w{k}")).collect();
+            let said = match verdict {
+                Verdict::Sat => z3.values(&names).unwrap(),
+                _ => vec![format!("{:?}", z3.core().unwrap())],
+            };
+            (verdict, z3.counted, said)
+        };
+        let Ok(mut one) = Solver::start(meter.guard()) else { return };
+        let mut again = 0;
+        for n in 0..12 {
+            let known = ask(&mut one, n);
+            again += usize::from(one.talk.reused());
+            let mut new = Solver::start(meter.guard()).unwrap();
+            assert_eq!(ask(&mut new, n), known, "question {n}");
+            assert!(!new.talk.reused());
+        }
+        assert_eq!(again, 11);
+    }
+
     /// Random formulas over words of one width, half that width, and arrays.
     struct Maker {
         dice: u64,

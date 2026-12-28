@@ -31,6 +31,8 @@ pub(super) struct Talk {
     owed: Vec<Answer>,
     /// Whether z3 had to be asked since nothing was kept.
     pub missed: bool,
+    /// Whether the last question went to the process.
+    put: bool,
     /// Held while the process works on a question.
     turn: Option<Turn>,
 }
@@ -69,6 +71,13 @@ struct Process {
     /// None once nothing more will be said.
     input: Option<ChildStdin>,
     lines: Receiver<String>,
+    started: Instant,
+    /// How many conversations it had before this one.
+    reused: usize,
+    /// Every setting it was told, in order, but for the work limit that each question sets itself.
+    settings: String,
+    /// Whether everything it was asked is answered, and each answer was read to its end.
+    idle: bool,
     /// Dropped once the child is reaped.
     _watched: danger_rt::lifeline::Watched,
 }
@@ -80,7 +89,57 @@ impl Drop for Process {
     }
 }
 
+/// Processes that forgot what they were asked, oldest first.
+static SPARE: Mutex<Vec<Process>> = Mutex::new(Vec::new());
+const SPARES: usize = 16;
+/// How often a process begins again, and after how much text at most: one that was told much keeps
+/// more memory than a new one takes.
+const REUSED: usize = 1000;
+const LITTLE: usize = 1 << 18;
+const FORGOT: &str = "forgot";
+
+/// The settings in `text` that outlast a `(reset)`.
+fn settings(text: &str) -> String {
+    text.lines().filter(|l| l.starts_with("(set-option ") && !l.starts_with("(set-option :rlimit ")).collect()
+}
+
 impl Process {
+    /// A process that answers a conversation that begins with `text` as a new one does. A `(reset)`
+    /// takes half the time of a start, and restarts z3's count of work too. Only settings
+    /// such as `:produce-unsat-cores` outlast it, so a spare one must have been told the same.
+    fn take(options: &[String], text: &str, guard: Instant) -> Result<Process, String> {
+        let wanted = settings(text);
+        loop {
+            let spare = {
+                let mut all = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
+                // It ends by itself this long after its start, which must not cut this one short.
+                let fits = |p: &Process| p.settings == wanted && p.started + hang_guard() >= guard;
+                all.iter().rposition(fits).map(|n| all.remove(n))
+            };
+            let Some(mut spare) = spare else { return Process::start(options) };
+            if spare.lines.recv_timeout(guard.saturating_duration_since(Instant::now())).is_ok_and(|l| l == FORGOT) {
+                spare.reused += 1;
+                return Ok(spare);
+            }
+        }
+    }
+
+    /// Lets another conversation have the process once it forgot this one, of `sent` bytes.
+    fn spare(mut self, sent: usize) {
+        if !self.idle || self.reused >= REUSED || sent > LITTLE {
+            return;
+        }
+        let Some(input) = &mut self.input else { return };
+        if input.write_all(format!("(reset)\n(echo \"{FORGOT}\")\n").as_bytes()).and_then(|()| input.flush()).is_err() {
+            return;
+        }
+        let mut all = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
+        all.push(self);
+        let oldest = (all.len() > SPARES).then(|| all.remove(0));
+        drop(all);
+        drop(oldest);
+    }
+
     fn start(options: &[String]) -> Result<Process, String> {
         let failed = |e| format!("cannot run `z3`: {e}. Install it and put it on PATH");
         let mut child = crate::formal::z3::command().args(options).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
@@ -95,7 +154,7 @@ impl Process {
                 }
             }
         });
-        Ok(Process { child, input, lines, _watched: watched })
+        Ok(Process { child, input, lines, started: Instant::now(), reused: 0, settings: String::new(), idle: true, _watched: watched })
     }
 }
 
@@ -109,14 +168,15 @@ impl Talk {
         let named = crate::formal::z3::program().and_then(|z3| answers::name(&z3, &options));
         let process = if named.is_some() { None } else { Some(Process::start(&options)?) };
         let z3 = named.unwrap_or_default();
-        Ok(Talk { process, options, key: z3.clone(), z3, text: String::new(), sent: 0, asked: 0, known: VecDeque::new(), expected: None, heard: Vec::new(), owed: Vec::new(), missed: false, turn: None })
+        Ok(Talk { process, options, key: z3.clone(), z3, text: String::new(), sent: 0, asked: 0, known: VecDeque::new(), expected: None, heard: Vec::new(), owed: Vec::new(), missed: false, put: false, turn: None })
     }
 
-    /// Begins again with another process. Z3 has a `(reset)`, but settings such as
-    /// `:produce-unsat-cores` outlast it, so an answer would depend on what the process was asked
-    /// before, and so on which worker asked. A process starts in about a millisecond.
+    /// Begins again with a process that answers as a new one does, so that no answer depends on what
+    /// was asked before, and so on which worker asked.
     pub fn reset(&mut self) {
-        self.process = None;
+        if let Some(process) = self.process.take() {
+            process.spare(self.sent);
+        }
         self.turn = None;
         self.text.clear();
         (self.sent, self.asked) = (0, 0);
@@ -124,6 +184,12 @@ impl Talk {
         self.known.clear();
         self.owed.clear();
         self.heard.clear();
+    }
+
+    /// Whether another conversation had the process before.
+    #[cfg(test)]
+    pub fn reused(&self) -> bool {
+        self.process.as_ref().is_some_and(|p| p.reused > 0)
     }
 
     /// Asks z3 everything from here on.
@@ -147,6 +213,7 @@ impl Talk {
         self.asked = self.text.len();
         self.heard.clear();
         self.known.clear();
+        self.put = false;
         let used = if self.z3.is_empty() { Use::Off } else { answers::wanted() };
         self.expected = if used == Use::Off { None } else { answers::find(&self.key) };
         if used == Use::On {
@@ -159,10 +226,15 @@ impl Talk {
         self.missed |= used == Use::On;
         let process = match &mut self.process {
             Some(process) => process,
-            none => none.insert(Process::start(&self.options)?),
+            none => none.insert(Process::take(&self.options, &self.text, guard)?),
         };
         self.turn = Some(Turn::take());
         let rest = &self.text[self.sent..];
+        process.idle = false;
+        self.put = true;
+        if process.reused == 0 || self.sent > 0 {
+            process.settings.push_str(&settings(rest));
+        }
         let input = process.input.as_mut().ok_or_else(|| "z3 was told that nothing follows".to_owned())?;
         input.write_all(rest.as_bytes()).and_then(|()| input.flush()).map_err(|e| stopped(guard, &e.to_string()))?;
         self.sent = self.text.len();
@@ -234,6 +306,9 @@ impl Talk {
 
     /// Says that the answer was read to its end and understood. Only such an answer is kept.
     pub fn understood(&mut self) -> Result<(), Halt> {
+        if let (true, Some(process)) = (std::mem::take(&mut self.put), &mut self.process) {
+            process.idle = true;
+        }
         if self.heard.is_empty() || self.z3.is_empty() {
             return Ok(());
         }

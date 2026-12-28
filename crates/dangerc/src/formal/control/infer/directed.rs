@@ -23,6 +23,11 @@ use super::{all_instances, shown, Case, Search, PAIRED, WORKERS};
 
 /// The queries answered at once, whatever the number of workers.
 const BATCH: usize = 8;
+/// What it takes z3 to begin a conversation, about 3 ms, which its own count leaves out: it fills
+/// tables of 24 MB. Uncharged, a search that asks many small questions runs for minutes on work
+/// that is worth seconds. The first [`FREE`] cost nothing, which is more than most searches ask.
+const BEGINNING: u64 = 30_000;
+const FREE: usize = 2000;
 /// A clause has at most two atoms more than this.
 const DEEPEST: usize = 4;
 /// The clauses considered against one state, and those of them that the solver tries.
@@ -948,6 +953,8 @@ pub struct Directed<'d, 's, 'a> {
     again: HashMap<(Item, usize), usize>,
     /// The facts dropped at this cost.
     gone: HashSet<Fact>,
+    /// The questions asked so far.
+    begun: AtomicUsize,
     /// What a clause may cost, and how far from a claim it may be.
     most: u32,
     deepest: usize,
@@ -1097,6 +1104,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             refused: HashSet::default(),
             again: HashMap::default(),
             gone: HashSet::default(),
+            begun: AtomicUsize::new(0),
             most: 0,
             deepest: 0,
         })
@@ -1138,25 +1146,39 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         out
     }
 
-    fn answer(&self, z3: &mut Solver, query: &Query) -> Result<Answer, Halt> {
+    /// Charges a question. What all of them cost does not depend on which worker asks first.
+    fn begin(&self) -> Result<(), Halt> {
+        let paid = self.begun.fetch_add(1, Relaxed) >= FREE;
+        self.search.meter.charge(if paid { BEGINNING } else { 0 })
+    }
+
+    /// Whether a step can break what is to be shown.
+    fn verdict(&self, z3: &mut Solver, query: &Query, declared: &mut Set) -> Result<Verdict, Halt> {
         let search = &*self.search;
         z3.reset()?;
-        let mut declared = Set::default();
         z3.send("(set-option :produce-unsat-cores true)\n")?;
-        search.assume(z3, &query.given, &mut declared)?;
+        search.assume(z3, &query.given, declared)?;
         let mut named = String::new();
         for (n, (_, t)) in query.assumed.iter().enumerate() {
-            search.terms.declare(*t, &mut declared, &mut named);
+            search.terms.declare(*t, declared, &mut named);
             named.push_str(&format!("(assert (! {} :named h{n}))\n", search.terms.text(*t)));
         }
         z3.send(&named)?;
         let stage = &self.stages[query.case];
         let mut text = String::new();
         for (t, _) in stage.before.asked.iter().chain(&stage.after.asked) {
-            search.terms.declare(*t, &mut declared, &mut text);
+            search.terms.declare(*t, declared, &mut text);
         }
         z3.send(&text)?;
-        Ok(match search.refute(z3, &query.shown, &mut declared)? {
+        search.refute(z3, &query.shown, declared)
+    }
+
+    fn answer(&self, z3: &mut Solver, query: &Query) -> Result<Answer, Halt> {
+        let (search, stage) = (&*self.search, &self.stages[query.case]);
+        self.begin()?;
+        let mut declared = Set::default();
+        let verdict = self.verdict(z3, query, &mut declared)?;
+        Ok(match verdict {
             Verdict::Unsat => Answer::Holds(z3.core()?.map(|used| used.into_iter().filter_map(|n| query.assumed.get(n)).map(|a| a.0).collect())),
             Verdict::Unknown => Answer::Unknown,
             Verdict::Sat => {
@@ -1218,9 +1240,35 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
 
     /// Answers in the order of the queries, which no answer influences.
     fn answers(&self, queries: &[Query]) -> Result<Vec<Answer>, Halt> {
+        self.each(queries, &|z3, query| self.answer(z3, query))
+    }
+
+    /// How many of the queries have no proof, or `most` if there are more. Batches are of one size
+    /// whatever the number of workers, so that the work is too.
+    fn unproved(&self, queries: &[Query], most: usize) -> Result<usize, Halt> {
+        let mut out = 0;
+        for some in queries.chunks(BATCH) {
+            if out >= most {
+                return Ok(most);
+            }
+            let verdicts = self.each(some, &|z3, query| {
+                self.begin()?;
+                let verdict = self.verdict(z3, query, &mut Set::default())?;
+                if verdict == Verdict::Unsat {
+                    // The clause that is chosen is asked about again, and then for this.
+                    z3.core()?;
+                }
+                Ok(verdict)
+            })?;
+            out += verdicts.iter().filter(|v| **v != Verdict::Unsat).count();
+        }
+        Ok(out.min(most))
+    }
+
+    fn each<A: Send>(&self, queries: &[Query], ask: &(dyn Fn(&mut Solver, &Query) -> Result<A, Halt> + Sync)) -> Result<Vec<A>, Halt> {
         let next = AtomicUsize::new(0);
         let this = self;
-        let found: Vec<Result<Vec<(usize, Answer)>, Halt>> = std::thread::scope(|scope| {
+        let found: Vec<Result<Vec<(usize, A)>, Halt>> = std::thread::scope(|scope| {
             let next = &next;
             let workers: Vec<_> = (0..WORKERS.min(queries.len()))
                 .map(|_| {
@@ -1230,7 +1278,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                         loop {
                             let n = next.fetch_add(1, Relaxed);
                             let Some(query) = queries.get(n) else { break };
-                            out.push((n, this.answer(&mut z3, query)?));
+                            out.push((n, ask(&mut z3, query)?));
                         }
                         this.search.solvers.lock().unwrap().push(z3);
                         Ok(out)
@@ -1368,7 +1416,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             self.clauses.push(clause);
             let k = self.clauses.len() - 1;
             let queries: Vec<Query> = (0..self.cases.len()).filter_map(|case| self.query(Item::Clause(k), case)).collect();
-            let broken = self.answers(&queries)?.iter().filter(|a| !matches!(a, Answer::Holds(_))).count();
+            let broken = self.unproved(&queries, best.as_ref().map_or(usize::MAX, |b| b.0))?;
             self.cached.retain(|(_, c, _), _| *c < k);
             let Some(clause) = self.clauses.pop() else { break };
             if best.as_ref().is_none_or(|b| (broken, n) < (b.0, b.1)) {
@@ -1522,7 +1570,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                 let mut left = [0, 0];
                 for (n, item) in [Item::Goal(g), Item::Clause(k)].into_iter().enumerate() {
                     let queries: Vec<Query> = every.iter().filter_map(|case| self.query(item, *case)).collect();
-                    left[n] = self.answers(&queries)?.iter().filter(|a| !matches!(a, Answer::Holds(_))).count();
+                    left[n] = self.unproved(&queries, usize::MAX)?;
                 }
                 self.cached.retain(|(_, c, _), _| *c < k);
                 self.clauses.pop();
