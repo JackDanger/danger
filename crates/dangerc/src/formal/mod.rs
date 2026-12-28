@@ -105,6 +105,8 @@ pub enum Engine {
     Locations,
     /// `control`: process positions, locals and parameters.
     Control,
+    /// The explorer: every state of a copy whose loops may stop at any turn.
+    Search,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +175,11 @@ impl Certificate {
     }
 }
 
+/// Whether some access is weaker than `seqcst`, so that a run need not be an interleaving.
+pub(crate) fn reads_weakly(program: &Program) -> bool {
+    memory_order(&program.for_build(crate::ast::Only::Model)) == MemoryOrder::Weaker
+}
+
 fn memory_order(program: &Program) -> MemoryOrder {
     match crate::sema::analyze(program) {
         Ok((symbols, _)) if symbols.weak.is_empty() && symbols.havoc.is_empty() => MemoryOrder::SequentiallyConsistent,
@@ -196,6 +203,17 @@ pub struct Finding {
 impl Finding {
     pub fn pass(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
         Self { module: module.to_owned(), analysis, severity: Severity::Pass, line, message: message.into(), certificate: None, subject: None }
+    }
+
+    /// What a search of every state settled, for every value of the params in `free`.
+    pub(crate) fn searched(module: &str, claim: &danger_rt::claims::Claim, free: &[String], program: &Program, variants: &[String]) -> Self {
+        let mut proof = Certificate { kind: claim.kind, ..Certificate::at_model_values(&claim.id, Engine::Search, Arithmetic::Wraps, program, variants) };
+        for (_, scope) in proof.params.iter_mut().filter(|(name, _)| free.contains(name)) {
+            *scope = ParamScope::Every;
+        }
+        let declared = program.invariants.iter().chain(&program.transitions).find(|c| c.name == claim.id);
+        let line = declared.and_then(|c| c.expr.first()).map(|t| t.line);
+        Self::pass(module, "search", line, format!("{} `{}`: {}", claim.kind.slug(), claim.id, claim.reason)).certified(proof)
     }
 
     fn certified(mut self, certificate: Certificate) -> Self {

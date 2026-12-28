@@ -295,6 +295,16 @@ impl Report {
         self.order.iter().filter_map(|id| Some((self.claims.answers(id).first()?.kind, id.as_str())))
     }
 
+    /// The claims that hold in every state at the model's values.
+    pub(crate) fn exhausted(&self) -> impl Iterator<Item = (Kind, &str)> {
+        self.ids().filter(|(_, id)| self.claims.settled(id) == Some(Scope::Model))
+    }
+
+    /// Whether some claim holds for no more than the model's values.
+    pub(crate) fn could_reach_further(&self) -> bool {
+        self.ids().any(|(kind, id)| crate::search::lasting(kind) && self.claims.settled(id).is_none_or(|scope| scope <= Scope::Model))
+    }
+
     /// The answer that `expect .. => proved CLAIM given ..;` asks about.
     pub(crate) fn proofs(&self, id: &str) -> impl Iterator<Item = &BTreeSet<String>> {
         self.claims.answers(id).iter().filter_map(|c| match &c.status {
@@ -445,7 +455,10 @@ impl Report {
                     let limits = limits.map(|(_, all)| format!(" where {}", all.split(", ").next().unwrap_or(all)));
                     format!("proved, {}{}{given}", if limits.is_some() { runs(Scope::Every) } else { runs(*scope) }, limits.unwrap_or_default())
                 }
-                (Status::Checked { scope }, _) => format!("checked, {}", runs(*scope)),
+                (Status::Checked { scope }, _) => match claim.reason.split_once(crate::formal::claims::FOR).filter(|_| *scope > Scope::Model) {
+                    Some((_, params)) => format!("checked, every value of {params}"),
+                    None => format!("checked, {}", runs(*scope)),
+                },
                 (status, _) => status.slug().to_owned(),
             };
             let line = format!("  {mark:<8}  {:<width$}  {what}{}", claim.id, self.place(claim.line));

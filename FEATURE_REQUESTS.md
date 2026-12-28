@@ -55,6 +55,9 @@ Where one does not hold yet, the gap is a request below.
   refuses it as a value "whose type is not known"; rustc infers `m: u64`. `x & !255` written in place works
   in both. Done when both take the type from the use, as rustc does.
 
+- **Print the lanes of a vector.** `{:?}` of `core::arch` vectors such as `uint8x16_t` and `__m128i` prints
+  only the type's name (`simd_debug` in `library/std/src/fmt/values.rt`), where Rust prints the lanes, as in
+  `uint8x8_t(1, 2, ..)`. Done when both print the same text.
 - **Every crate builds unchanged.** `crates/dangerc/src/cargo/patches.rs` edits the source of
   listed third-party crates so that they build. Each patch marks a Rust feature Danger lacks. Done
   when that table is empty.
@@ -206,12 +209,6 @@ Where one does not hold yet, the gap is a request below.
   `owe == 9 * (pend + pin) + intents` is a lemma made z3 give up; with increment-only ghosts
   (`owed += 19`, `repaid += 9`) `mops + owed <= credit + repaid` proves alone. Done when an
   unsigned subtraction guarded by a lemma's lower bound proves like the addition it replaces.
-- **Prove the other five claims of `postgres_fastpath`.** `check --prove` proves `slot_counts` and
-  `strong_counts_calm`, and the rest spend their work. `strong_count_justified` indexes the two
-  cells of `strong_held` with `p < BACKENDS`, so it needs `constraint BACKENDS <= 2`. With that
-  it still spent its work. What it lacks is likely, not tried, that a backend between raising the
-  count and dropping it has its partition in `strong_held`.
-  Done when a query encodes only what its claim depends on and the example has a saved proof.
 - **Check a saved proof about messages in seconds.** `danger prove --check` took 25 s for
   `examples/two_phase_commit.dg` and 52 s for `examples/termination.dg`, where the full search took 84 s
   and 66 s, on a busy machine. Done when a query encodes only the messages that its step sends or reads.

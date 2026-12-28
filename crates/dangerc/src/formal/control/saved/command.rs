@@ -10,7 +10,7 @@ use danger_rt::claims::{Claims, Kind, Outcome, Status};
 
 use super::super::{alongside, entire, races, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::clause::general::{general, Reach, Set};
-use super::{beside, clause, package, sorted, write, Block, Book, ByClaim, Fact, Seeds};
+use super::{beside, clause, package, searched, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
 use super::super::solver::second::{self, Replayed, Second};
 use crate::cli::brief;
@@ -266,13 +266,23 @@ fn answer(request: &Request) -> Result<Answer, String> {
     if second.is_some() {
         second::record();
     }
-    let out = decide(request, &source.stem, &program)?;
+    let run = crate::Invocation { command: "prove".into(), file: request.file.clone(), variants: request.variants.clone(), model: request.model.clone(), ..crate::Invocation::default() };
+    let whole = request.only.is_empty() && request.tries.is_empty() && spec.is_none();
+    let saved = !request.fresh && searched(&request.file, &request.variants);
+    let mut found = if whole && saved { by_search(request, &source, &run, &program)? } else { None };
+    if found.is_none() {
+        let out = decide(request, &source.stem, &program)?;
+        if whole && !saved && !request.check && out.code == UNDECIDED {
+            found = by_search(request, &source, &run, &program)?;
+        }
+        found.get_or_insert(out);
+    }
+    let out = found.expect("one of the two answered");
     ledger.record(&program, request, &out);
     let mut out = narrowed(request, out);
     if let Some(second) = second.filter(|_| out.code == SETTLED) {
         agreed(&mut out, &second);
     }
-    let run = crate::Invocation { command: "prove".into(), file: request.file.clone(), variants: request.variants.clone(), model: request.model.clone(), ..crate::Invocation::default() };
     claims::confirm(&mut out.findings, &source, &run);
     for (fact, result, why) in out.tries.iter_mut().filter(|t| t.1 == "false") {
         let values = out.runs.get(fact).cloned().unwrap_or_default();
@@ -295,6 +305,41 @@ fn answer(request: &Request) -> Result<Answer, String> {
         }
     }
     Ok(out)
+}
+
+/// Settles every claim by a search of all states of a copy whose loops may stop at any turn, or nothing
+/// if that settles too little. The search is the proof, so a file that names it lists no fact.
+fn by_search(request: &Request, source: &crate::Source, run: &crate::Invocation, program: &Program) -> Result<Option<Answer>, String> {
+    let case = crate::cli::report::Case::selected(run);
+    let Some(reached) = crate::search::beyond(source, run, &case) else { return Ok(None) };
+    let goals: Vec<&String> = program.invariants.iter().chain(&program.transitions).map(|c| &c.name).collect();
+    if goals.is_empty() || !program.properties.iter().all(|p| !matches!(p.formula, Temporal::Within { .. })) || !goals.iter().all(|g| reached.claims.iter().any(|c| c.id == **g)) {
+        return Ok(None);
+    }
+    let held: Vec<String> = program.params.iter().map(|p| p.name.clone()).filter(|p| !reached.free.contains(p)).collect();
+    let mut out = Answer { saved: Some("current"), ..Answer::default() };
+    let findings = reached.claims.iter().map(|c| Finding::searched(&source.stem, c, &reached.free, program, &request.variants)).collect();
+    concluded(request, &mut out, program, findings);
+    let blocks: Vec<Block> = goals
+        .iter()
+        .map(|g| Block { variants: super::sorted(&request.variants), claim: (*g).clone(), held: held.clone(), given: Vec::new(), facts: Vec::new(), solver: Some(super::SEARCH.into()) })
+        .collect();
+    let book = Book::load(&request.file).unwrap_or_default();
+    if !request.check {
+        keep(request, &mut out, book, blocks)?;
+        return Ok(Some(out));
+    }
+    let known = book.select(&request.variants).unwrap_or_default();
+    let same = book.problems.is_empty() && known.held.iter().eq(held.iter().collect::<BTreeSet<_>>()) && known.claims.keys().eq(goals.into_iter().collect::<BTreeSet<_>>()) && known.facts.is_empty();
+    if out.code == SETTLED {
+        out.headline = format!("{} is current", beside(&request.file).display());
+    }
+    if !same {
+        (out.code, out.saved) = (UNDECIDED, Some("stale"));
+        out.headline = format!("{} does not list the claims and params of this program", beside(&request.file).display());
+        out.next = Some(again(&request.file, &request.variants));
+    }
+    Ok(Some(out))
 }
 
 /// Decides about the program as it stands, and then, if some claim has no proof, about its copy whose

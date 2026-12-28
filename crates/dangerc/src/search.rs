@@ -347,7 +347,12 @@ fn with_values(source: &Source, inv: &Invocation, values: &[(String, u64)], fact
     }
     chosen.name = Some(RUN.to_owned());
     program.models.push(chosen);
-    let key = format!("{}-run", source.key);
+    beside(source, program, "run")
+}
+
+/// The source of a `program` that this command made from `source`.
+fn beside(source: &Source, program: Program, what: &str) -> Source {
+    let key = format!("{}-{what}", source.key);
     Source {
         file: source.file.clone(),
         display: source.display.clone(),
@@ -420,9 +425,17 @@ pub(crate) fn with_proof(
         say(&early);
         return Ok(early);
     }
-    let proofs = prove()?;
+    let look = || beyond(checker.source, inv, case).map(|reached| reached.claims).unwrap_or_default();
+    let saved = on && crate::formal::control::searched(&inv.file, &inv.variants);
     let report = early.report.as_mut().expect("the search answered");
+    let mut further = if saved { look() } else { Vec::new() };
+    report.proved(&further);
+    let proofs = if further.is_empty() || report.could_reach_further() { prove()? } else { Vec::new() };
     report.proved(&proofs);
+    if on && !saved && report.could_reach_further() {
+        further = look();
+        report.proved(&further);
+    }
     let enough = !on || !cut || most.is_some_and(|most| most <= first) || report.needs_no_search();
     if enough {
         say(&early);
@@ -431,8 +444,49 @@ pub(crate) fn with_proof(
     let mut rest = checker.explore(inv, case, show, Some(most.unwrap_or(REST)))?;
     if let Some(report) = &mut rest.report {
         report.proved(&proofs);
+        report.proved(&further);
     }
     Ok(rest)
+}
+
+/// The bound of the search that covers every number of turns of a loop.
+const TURNS: usize = 4_000_000;
+
+/// Whether what holds of a copy whose loops may go round for ever holds of the program too.
+pub(crate) fn lasting(kind: Kind) -> bool {
+    matches!(kind, Kind::Invariant | Kind::Transition | Kind::Panic | Kind::Deadlock | Kind::Leak)
+}
+
+/// What a search of a copy whose loops may stop at any turn found out.
+pub(crate) struct Reached {
+    /// Each claim that holds, with the reason.
+    pub(crate) claims: Vec<Claim>,
+    /// The params that it covers every value of.
+    pub(crate) free: Vec<String>,
+}
+
+/// The claims that hold for every value of the params that only say how often a loop turns, from one
+/// search of a copy whose loops may stop at any turn. Nothing if the search does not end, or if no param
+/// is one of those.
+pub(crate) fn beyond(source: &Source, inv: &Invocation, case: &Case) -> Option<Reached> {
+    if inv.trace.is_some() || case.spec.is_some() {
+        return None;
+    }
+    let copy = crate::endless::endless(&source.program)?;
+    if crate::formal::reads_weakly(&source.program) {
+        return None;
+    }
+    let there = beside(source, copy.program, "endless");
+    let limit = bound(inv).map_or(TURNS, |most| most.min(TURNS));
+    let output = Checker::new(&there, case.model.as_deref(), &inv.variants).explore(inv, case, Show::Nothing, Some(limit)).ok()?;
+    let report = output.report.filter(|report| !report.stopped_at_bound())?;
+    let every = source.program.params.iter().all(|p| copy.free.contains(&p.name));
+    let scope = if every { Scope::Every } else { Scope::Limited };
+    let states = report.states().unwrap_or_default();
+    let reason = format!("it holds in each of the {states} states of a copy whose loops may stop at any turn{}{}", crate::formal::claims::FOR, copy.free.join(", "));
+    let held = report.exhausted().filter(|(kind, _)| lasting(*kind));
+    let claims = held.map(|(kind, id)| answer(kind, id, Status::Checked { scope }, &reason, "")).collect();
+    Some(Reached { claims, free: copy.free })
 }
 
 fn relay_text(text: &str) {

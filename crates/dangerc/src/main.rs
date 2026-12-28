@@ -12,6 +12,7 @@ mod cone;
 mod daemon;
 mod diag;
 mod diagnose;
+mod endless;
 mod demo;
 mod formal;
 mod gen;

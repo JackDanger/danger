@@ -65,6 +65,9 @@ pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]
     Ok(Status::Proved { scope, given })
 }
 
+/// What comes before the params in the reason of a claim that a search settled for every value of them.
+pub(crate) const FOR: &str = ", for every value of ";
+
 /// What comes before the limits on the params in the reason of a claim.
 pub(crate) const WHERE: &str = ", for every value of the params where ";
 

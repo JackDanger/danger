@@ -139,6 +139,14 @@ pub fn solver() -> String {
     format!("z3 {}", crate::formal::z3::Z3_REQUIRED_VERSION)
 }
 
+/// What a file names in place of a solver when a search of every state settled the claims.
+pub const SEARCH: &str = "every state";
+
+/// Whether the saved proof of the program at `path` is a search of every state.
+pub fn searched(path: &Path, variants: &[String]) -> bool {
+    Book::load(path).and_then(|book| book.select(variants)).is_some_and(|seeds| seeds.by_search())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Book {
     pub blocks: Vec<Block>,
@@ -314,6 +322,10 @@ pub struct Seeds {
 }
 
 impl Seeds {
+    pub fn by_search(&self) -> bool {
+        self.solvers.iter().eq([SEARCH])
+    }
+
     /// The same facts with each merged one split, or nothing if none is merged.
     pub fn split(&self) -> Option<Seeds> {
         let mut out = Seeds { facts: Vec::new(), ..self.clone() };

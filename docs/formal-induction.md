@@ -599,6 +599,19 @@ says that the proof keeps `CAP` at the model's value. `given overflow;` says
 that the proof stops at the first overflow. `solver "z3 5.5.0";` names the solver that checked the
 proofs below it, and `--check` warns when it runs another one.
 
+### Search every state instead
+
+Some params say only how often a loop turns, as `ROUNDS` in `round += 1; if round > ROUNDS { break; }`.
+Where nothing but such conditions reads the counter, `danger prove` and `danger check --prove` also search a
+copy of the program that leaves the counter out and may stop the loop at any turn. Every run with any `ROUNDS`
+is a run of the copy. If the search ends, each invariant, transition, `panic`, `deadlock` and `leak` that holds
+in all its states is `checked, every value of ROUNDS`. The other params keep the model's values. A property
+that needs the loop to end and an `overflow` do not carry over, and keep the answer for the model.
+
+This settles a small number of processes with large steps, where induction needs many facts. `danger prove`
+turns to it when induction leaves a claim open, and saves `solver "every state";` with `hold` for the params
+that kept their values. `--check` then searches again and compares.
+
 After an edit run `danger prove lock.dg` again. It starts from every fact that
 still holds and prints which ones it added and removed.
 

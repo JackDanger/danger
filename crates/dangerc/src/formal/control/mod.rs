@@ -20,6 +20,7 @@ mod sizes;
 mod solver;
 mod steps;
 mod syntax;
+pub(crate) use saved::searched;
 pub(crate) use syntax::quoted;
 mod term;
 #[cfg(test)]

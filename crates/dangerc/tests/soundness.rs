@@ -71,7 +71,8 @@ fn proofs_hold_in_the_checker() {
                 continue;
             }
             assert!(!report.contains("invariant `claim` violated"), "seed {seed}\n{report}\n{source}");
-            if report.contains("RESULT: REFUSED") {
+            // The checker gives up on a process that turns for ever without touching shared state.
+            if report.contains("RESULT: REFUSED") || report.contains("local transitions in one step") {
                 refused += 1;
                 continue;
             }
@@ -421,5 +422,61 @@ fn the_bitwise_not_of_a_literal_is_read_alike_by_check_and_prove() {
             compared += 1;
         }
         assert!(compared >= 2, "{source}");
+    }
+}
+
+/// Statements of a loop that turns `ROUNDS` times, in one of the ways a program counts.
+fn turning(rng: &mut Rng) -> String {
+    let mut pick = |all: &[&str]| all[rng.below(all.len())].to_owned();
+    let step = |pick: &mut dyn FnMut(&[&str]) -> String| pick(&["store x = 1;", "store x = 2;", "store y = 1;", "let a = load x; store y = a;", "let b = load y; if b == 1 { store x = 3; }", "if r % 2 == 0 { store x = 4; }", "if r > 1 { store x = 4; }", "if r == 2 { store y = 5; }", "store y = r;"]);
+    let (one, two) = (step(&mut pick), step(&mut pick));
+    match pick(&["loop", "while", "for", "last"]).as_str() {
+        "loop" => format!("let mut r: u8 = 0; loop {{ r += 1; if r > ROUNDS {{ break; }} {one} {two} }}"),
+        "while" => format!("let mut r: u8 = 0; while r < ROUNDS {{ {one} r += 1; {two} }}"),
+        "for" => format!("for r in 0..ROUNDS {{ {one} {two} }}"),
+        _ => format!("let mut r: u8 = 0; loop {{ {one} if r >= ROUNDS {{ break; }} r += 1; {two} }}"),
+    }
+}
+
+/// What a search says of every number of turns holds at each number that is tried.
+#[test]
+fn what_holds_for_every_number_of_turns_holds_for_each() {
+    let dir = std::env::temp_dir().join(format!("danger_turns_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let path = dir.join("turns.dg");
+    std::fs::write(dir.join("turns.proof"), "solver \"every state\";\nproof claim {\n}\n").unwrap();
+    let (mut covered, mut open, mut agreed) = (0, 0, 0);
+    let wanted = setting("DANGER_SOUNDNESS_CHECKS", 4);
+    for seed in setting("DANGER_SOUNDNESS_SEED", 1).. {
+        if covered >= wanted {
+            break;
+        }
+        let rng = &mut Rng::new(seed);
+        let all = ["x != 3", "x != 4", "x != 4", "y != 5", "x != 4 || y != 1"];
+        let claim = format!("invariant claim: {};\n", all[rng.below(all.len())]);
+        let source = |rounds: u8, (p, q): (&str, &str)| format!("param ROUNDS: u8 = {rounds};\nshared x: u8 = 0;\nshared y: u8 = 0;\nproc p {{\n    {p}\n}}\nproc q {{\n    {q}\n}}\n{claim}");
+        let (p, q) = (turning(rng), turning(rng));
+        std::fs::write(&path, source(1, (&p, &q))).unwrap();
+        // The file asks for the search, which the prover would otherwise come before.
+        let out = start::prover().arg("prove").arg(&path).arg("--check").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !text.contains("whose loops may stop at any turn") {
+            open += 1;
+            assert!(open < 40 * (covered + 1), "nothing is covered\n{text}\n{}", source(1, (&p, &q)));
+            continue;
+        }
+        covered += 1;
+        for rounds in [0, 2, 3, 5] {
+            std::fs::write(&path, source(rounds, (&p, &q))).unwrap();
+            let out = start::prover().arg("check").arg(&path).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(!text.lines().any(|l| l.contains("BROKEN") && l.contains(" claim ")), "seed {seed}: the claim breaks at ROUNDS = {rounds}\n{text}\n{}", source(rounds, (&p, &q)));
+            agreed += 1;
+        }
+    }
+    println!("{covered} programs covered every number of turns and {open} did not, {agreed} runs agree");
+    for name in ["turns.dg", "turns.proof", "Cargo.toml"] {
+        std::fs::remove_file(dir.join(name)).unwrap();
     }
 }

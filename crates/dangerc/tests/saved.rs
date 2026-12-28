@@ -422,6 +422,41 @@ fn the_proofs_beside_the_examples_are_current() {
     }
 }
 
+/// Induction needs to know what `a` held at each place of `p`, and a search of all states does not.
+const TURNS: &str = "param ROUNDS: u32 = 2;
+param STEP: u8 = 1;
+shared a: [u8; 2] = [0, 0];
+proc p[i in 0..2] {
+    let mut round: u32 = 0;
+    loop {
+        round += 1;
+        if round > ROUNDS { break; }
+        fetch a[i] += STEP;
+        label up;
+        fetch a[i] -= STEP;
+    }
+}
+invariant low: a[0] <= 1 && a[1] <= 1;
+";
+
+#[test]
+fn a_search_of_every_state_covers_every_number_of_turns_and_is_saved() {
+    let dir = Dir::new("turns", TURNS);
+    let (_, text) = dir.run("check", &["--prove"]);
+    assert!(text.contains("low") && text.contains("every value of"), "{text}");
+    dir.write("m.proof", "solver \"every state\";\nproof low {\n    hold STEP;\n}\n");
+    let text = dir.prove(&["--check"], 0);
+    assert!(text.contains("states of a copy whose loops may stop at any turn, for every value of ROUNDS") && text.contains("is current"), "{text}");
+    let (_, text) = dir.run("check", &["--prove"]);
+    assert!(text.contains("low       checked, every value of ROUNDS"), "{text}");
+    dir.write("m.proof", "solver \"every state\";\nproof low {\n}\n");
+    let text = dir.prove(&["--check"], 2);
+    assert!(text.contains("does not list the claims and params"), "{text}");
+    dir.write("m.proof", "solver \"every state\";\nproof low {\n    hold STEP;\n}\n");
+    dir.write("m.dg", &TURNS.replace("a[1] <= 1", "a[1] < 1"));
+    dir.prove(&["--check"], 2);
+}
+
 const DEADLOCK: &str = "shared x: Mutex<u8> = 1;
 shared y: Mutex<u8> = 1;
 proc p { lock a = x { lock b = y { *a = 1; } } }
