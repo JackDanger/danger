@@ -10,7 +10,6 @@ use super::metadata::Package;
 
 /// Every patched package, with the versions whose source its patches match.
 const PATCHED: &[(&str, &[&str])] = &[
-    ("aes", &["0.8.4"]),
     ("anymap3", &["1.1.0"]),
     ("bytemuck", &["1.25.2"]),
     ("cmov", &["0.5.4"]),
@@ -49,7 +48,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("rusqlite", &["0.31.0", "0.32.1", "0.41.1"]),
     ("rustfft", &["6.4.1"]),
     ("serde_with", &["3.17.0", "3.20.0", "3.24.0"]),
-    ("sha1", &["0.10.6", "0.10.7"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("time", &["0.3.45", "0.3.47", "0.3.55"]),
@@ -321,14 +319,6 @@ fn rewrite_hcl_edit(text: String) -> String {
 
 fn patch_blocks(package: &str, mut out: String) -> String {
     match package {
-        "aes" => {
-            if out.contains("mod autodetect;\n        mod ni;\n        pub use autodetect::*;") {
-                out = out.replace(
-                    "    } else if #[cfg(all(\n        any(target_arch = \"x86\", target_arch = \"x86_64\"),\n        not(aes_force_soft)\n    ))] {\n        mod autodetect;\n        mod ni;\n        pub use autodetect::*;",
-                    "    } else if #[cfg(any())] {\n        mod autodetect;\n        mod ni;\n        pub use autodetect::*;",
-                );
-            }
-        }
         "bytemuck" => {
             if out.contains("pub unsafe trait TransparentWrapper<Inner: ?Sized>") {
                 out = out.replace(
@@ -1031,14 +1021,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         "serde_with" => {
             if out.contains("$m!(Slice<$T>);") && out.contains("foreach_seq!") {
                 out = out.replace("            $m!(Slice<$T>);", "");
-            }
-        }
-        "sha1" => {
-            if out.contains("mod x86;\n        use x86::compress as compress_inner;") {
-                out = out.replace(
-                    "} else if #[cfg(any(target_arch = \"x86\", target_arch = \"x86_64\"))] {",
-                    "} else if #[cfg(any())] {",
-                );
             }
         }
         "tendril" => {

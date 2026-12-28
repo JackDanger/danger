@@ -101,6 +101,8 @@ run time for `is_x86_feature_detected!` and `is_aarch64_feature_detected!`.
 | `_mm_testz_si128` | `sse4.1` | `llvm.x86.sse41.ptestz` |
 | `_mm_clmulepi64_si128` | `pclmulqdq` | `llvm.x86.pclmulqdq` |
 | `_mm_sha256rnds2_epu32`, `_mm_sha256msg1_epu32`, `_mm_sha256msg2_epu32` | `sha` | `llvm.x86.sha256rnds2`, `llvm.x86.sha256msg1`, `llvm.x86.sha256msg2` |
+| `_mm_sha1rnds4_epu32`, `_mm_sha1nexte_epu32`, `_mm_sha1msg1_epu32`, `_mm_sha1msg2_epu32` | `sha` | `llvm.x86.sha1rnds4`, `llvm.x86.sha1nexte`, `llvm.x86.sha1msg1`, `llvm.x86.sha1msg2` |
+| `_mm_aesenc_si128`, `_mm_aesenclast_si128`, `_mm_aesdec_si128`, `_mm_aesdeclast_si128`, `_mm_aesimc_si128`, `_mm_aeskeygenassist_si128` | `aes` | `llvm.x86.aesni.aesenc`, `aesenclast`, `aesdec`, `aesdeclast`, `aesimc`, `aeskeygenassist` |
 | `_mm256_zeroupper` | `avx` | `llvm.x86.avx.vzeroupper` |
 | `_mm256_loadu_pd`, `_mm256_storeu_pd` | `avx` | IR: `<4 x double>`, `align 1` |
 | `_mm256_set1_pd`, `_mm256_add_pd` | `avx` | IR: a splat, `fadd` |
