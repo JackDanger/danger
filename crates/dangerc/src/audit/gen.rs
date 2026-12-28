@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use super::breaks::{retries, ASK};
+use super::breaks::{later, retries, ASK, TURNED};
 use crate::ast::*;
 use crate::lexer::render;
 use crate::sema::ProcInfo;
@@ -145,8 +145,10 @@ fn labels(proc: &Proc) -> Vec<String> {
 }
 
 /// The `Audited` implementation and the `main` of an audit's checker.
-pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, words: &HashSet<String>) -> String {
-    let mut out = format!("fn {ASK}(number: u32) -> bool {{ danger_rt::audit::broken(number) }}\n\nimpl danger_rt::audit::Audited for __TheModel {{\n    const BREAKS: u32 = {breaks};\n\n");
+pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, claims: &[(usize, String)], words: &HashSet<String>) -> String {
+    let mut out = format!("fn {ASK}(number: u32) -> bool {{ danger_rt::audit::broken(number) }}\nfn {TURNED}(number: u32) -> bool {{ danger_rt::audit::turned(number) }}\n{}\nimpl danger_rt::audit::Audited for __TheModel {{\n    const BREAKS: u32 = {breaks};\n\n", later(claims));
+    let names: String = claims.iter().map(|(number, name)| format!("{number} => Some(\"{name}\"), ")).collect();
+    writeln!(out, "    fn claim(number: u32) -> Option<&'static str> {{ match number {{ {names}_ => None }} }}\n").unwrap();
     let per_process = |otherwise: &str, body: &dyn Fn(usize) -> String| -> String {
         let mut text = String::new();
         for (k, proc) in program.procs.iter().enumerate() {

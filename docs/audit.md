@@ -50,6 +50,9 @@ Each break stands for a mistake that real concurrent code contains.
 | `reorder` | Two neighboring shared operations change places |
 | `early` | A publishing store moves ahead of the stores it publishes |
 | `bound`, `short` | A comparison is off by one, or a loop ends one round early |
+| `equal`, `either` | `==` and `!=`, or `&&` and `\|\|`, are exchanged in a condition |
+| `arm` | A case of a `match` is taken for the `_` case, or a case or a received message does nothing |
+| `turned` | A comparison in an invariant, a transition or an `assert!` is turned around. The program stays as it is |
 
 An id is `break_PROCESS_KIND_PLACE`, with a number when there are several. It does not contain a
 line number, so it survives edits elsewhere in the file.
@@ -67,6 +70,8 @@ line number, so it survives edits elsewhere in the file.
   for good. No claim about every run can notice this. Make what is lost certain and claim it with a
   `property`, or accept the break.
 - **unreceived**: only messages that nobody receives differ. No claim can name them.
+- **untested**: a comparison in a claim is turned around and the claim still holds, so nothing depends
+  on that part of it. Remove the part, let the model reach what it is about, or accept the break.
 - **undecided**: the search stopped at its bound. The break is never counted as noticed.
 - **refused**: the checker gives the broken program no pass, because its weak accesses race, a
   `leads_to` is never triggered or a process goes around forever between two steps.

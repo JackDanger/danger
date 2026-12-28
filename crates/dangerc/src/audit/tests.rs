@@ -70,6 +70,7 @@ fn agrees(name: &str, text: &str) -> Vec<Finding> {
             "danger_rt::audit::broken(number)",
             "{ static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); number == *ON.get_or_init(|| std::env::var(\"DANGER_BREAK\").unwrap().parse().unwrap()) }",
         )
+        .replace("danger_rt::audit::turned(number)", "__danger_broken(number)")
         .replace("danger_rt::audit::run::<__TheModel>();", &format!("danger_rt::check::<__TheModel>(\"{name}\", danger_rt::Options::from_args())"));
     let dir = source.crate_dir.join("ordinary");
     std::fs::create_dir_all(&dir).unwrap();
@@ -81,7 +82,7 @@ fn agrees(name: &str, text: &str) -> Vec<Finding> {
         let expected: &[&str] = match finding.status {
             Status::Noticed => &["fail", "refused"],
             Status::Refused => &["refused", "fail", "pass"],
-            Status::Same | Status::Fewer | Status::Unreceived | Status::Unread | Status::Unnoticed | Status::Unreached => &["pass"],
+            Status::Same | Status::Fewer | Status::Unreceived | Status::Unread | Status::Unnoticed | Status::Untested | Status::Unreached => &["pass"],
             Status::Undecided => continue,
         };
         let verdict = verdict_of(&binary, number);
@@ -158,6 +159,52 @@ fn what_a_block_kept_is_no_difference_once_it_has_ended() {
     assert_ne!(status(&format!("{}invariant early: p[0].k <= 2;\n", walk(""))), Status::Same);
 }
 
+const DECISIONS: &str = "
+#[derive(Clone, Copy)]
+enum Note { Hi(u8), Bye }
+shared x: u8 = 0;
+shared y: u8 = 0;
+shared m: Mutex<u8> = 0;
+proc a {
+    store x = 1;
+    let r: u8 = load y;
+    if r == 1 && r <= 1 { store y = 2; }
+    send to b: Note::Hi(r);
+    lock g = m until *g >= 1 { *g += 1; }
+    aux { assert!(r <= 1, \"small\"); }
+}
+proc b mailbox<Note> {
+    lock g = m { *g = 1; }
+    receive {
+        Note::Hi(n) => {
+            let k: u8 = n;
+            match k { 0 => { store x = 5; } 1 => {} _ => { store x = 7; } }
+        }
+        Note::Bye => {}
+    }
+}
+invariant top: x <= 7 && (y != 3 || *m >= 1);
+transition grows: x >= old.x || y == 0;
+expect [] => pass;
+";
+
+#[test]
+fn an_audit_agrees_with_a_check_about_decisions_and_claims() {
+    let found = agrees("decisions", DECISIONS);
+    let status = |id: &str| found.iter().find(|f| f.made.id == id).unwrap_or_else(|| panic!("{id}: {found:?}")).status.clone();
+    for (id, expected) in [
+        ("break_a_equal_r", Status::Unnoticed),
+        ("break_a_either_r", Status::Unnoticed),
+        ("break_b_arm_Hi", Status::Unnoticed),
+        ("break_top_turned_x", Status::Noticed),
+        ("break_top_turned_y", Status::Noticed),
+        ("break_top_turned_m", Status::Untested),
+        ("break_a_turned_r", Status::Noticed),
+    ] {
+        assert_eq!(status(id), expected, "{id}");
+    }
+}
+
 #[test]
 fn every_kind_of_break_is_made_where_the_program_allows_it() {
     let made = breaks_of(LOCKED);
@@ -170,6 +217,14 @@ fn every_kind_of_break_is_made_where_the_program_allows_it() {
     for kind in ["_reorder_", "_drop_", "_unchecked_", "_split_", "_short_"] {
         assert!(made.iter().any(|m| m.contains(kind)), "{kind} is not in {made:?}");
     }
+}
+
+#[test]
+fn a_comparison_beside_bit_operations_is_turned_as_a_whole() {
+    let found = agrees("bits", "shared a: u8 = 1;\nshared b: u8 = 2;\nproc p { store a = 3; let v = load a; if v | 4 == 7 { store b = 1; } }\ninvariant some: a | b == 3 && [a, b].iter().all(|x| x | 0 != 0);\nexpect [] => pass;\n");
+    let status = |id: &str| found.iter().find(|f| f.made.id == id).unwrap_or_else(|| panic!("{id}: {found:?}")).status.clone();
+    assert_eq!(status("break_p_equal_v"), Status::Unnoticed);
+    assert_eq!(status("break_some_turned_a"), Status::Noticed);
 }
 
 #[test]

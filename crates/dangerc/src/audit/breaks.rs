@@ -10,6 +10,11 @@ use crate::sugar::toks;
 
 /// The function a broken program asks whether a break is on. Its number is the argument.
 pub const ASK: &str = "__danger_broken";
+/// The same for a break of a claim, which no step asks about.
+pub const TURNED: &str = "__danger_turned";
+/// Starts the name of the number of a break of an assertion, which is known once every break of the
+/// program has one.
+const LATER: &str = "__DANGER_LATER_";
 /// Written in a lock's `until`: the region runs without the lock.
 pub const UNLOCKED: &str = "__danger_unlocked";
 /// Written in a lock's `until`: the region works on a copy it read earlier.
@@ -28,6 +33,9 @@ pub struct Break {
 pub struct Broken {
     pub program: Program,
     pub breaks: Vec<Break>,
+    /// The breaks that turn around a comparison in a claim, each with the claim's name. An
+    /// assertion has none.
+    pub claims: Vec<(usize, String)>,
     /// Operations written with an ordering that could be weakened.
     pub orderings: usize,
 }
@@ -57,8 +65,9 @@ struct Cutter<'a> {
     orderings: usize,
 }
 
-/// The program with every break in it, all off. `infos` gains the locals the breaks need.
-pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[String]) -> Broken {
+/// The program with every break in it, all off. `infos` gains the locals the breaks need. The breaks
+/// of claims come after those of the program, whose numbers do not depend on what is claimed.
+pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[String], claims: bool) -> Broken {
     let mut broken = program.clone();
     let mut cutter = Cutter {
         symbols,
@@ -74,9 +83,16 @@ pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[S
         types: Vec::new(),
         orderings: 0,
     };
+    let mut turned = Vec::new();
+    let shared: BTreeSet<&str> = symbols.atomics.keys().chain(symbols.mutexes.keys()).chain(symbols.auxes.keys()).map(String::as_str).collect();
+    for (proc, info) in broken.procs.iter_mut().zip(infos.iter()).filter(|_| claims) {
+        let index = proc.index.as_ref().map(|(v, _, _)| v.as_str());
+        let state = |name: &str| shared.contains(name) || info.hoisted.iter().any(|h| h.name == name && index != Some(name));
+        turn_assertions(&mut proc.body, &proc.name, &state, &mut turned);
+    }
     for (proc, info) in broken.procs.iter_mut().zip(infos) {
         cutter.proc.clone_from(&proc.name);
-        cutter.locals = info.hoisted.iter().map(|h| h.name.clone()).collect();
+        cutter.locals = info.hoisted.iter().map(|h| h.name.clone()).chain(info.real_locals.iter().cloned()).collect();
         cutter.set_by.clear();
         walk(&proc.body, &mut |s| {
             if let (Some(name), Some(op)) = (bound(s), s.op()) {
@@ -88,7 +104,145 @@ pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[S
         proc.body = cutter.block(&proc.body);
         info.hoisted.append(&mut cutter.extra);
     }
-    Broken { program: broken, breaks: cutter.breaks, orderings: cutter.orderings }
+    let mut found = Vec::new();
+    for turn in turned {
+        cutter.proc = turn.proc;
+        found.push((cutter.new_break("turned", &turn.place, turn.line, turn.what), String::new()));
+    }
+    let procs: BTreeSet<&str> = program.procs.iter().map(|p| p.name.as_str()).collect();
+    let state = |name: &str| shared.contains(name) || procs.contains(name);
+    let rules = broken.invariants.iter_mut().map(|i| (&i.name, &mut i.expr)).chain(broken.transitions.iter_mut().map(|t| (&t.name, &mut t.expr)));
+    for (name, expr) in rules.filter(|_| claims) {
+        cutter.proc.clone_from(name);
+        let line = expr.first().map_or(0, |t| t.line);
+        let mut asked = Vec::new();
+        for (at, place, how) in comparisons(expr, &state) {
+            let number = cutter.new_break("turned", &place, line, format!("{how} in the claim `{name}`"));
+            asked.push((at, format!("{TURNED}({number})")));
+            found.push((number, name.clone()));
+        }
+        turn(expr, asked);
+    }
+    Broken { program: broken, breaks: cutter.breaks, claims: found, orderings: cutter.orderings }
+}
+
+/// The constants that the breaks of assertions name.
+pub fn later(claims: &[(usize, String)]) -> String {
+    let numbers = claims.iter().filter(|(_, name)| name.is_empty()).enumerate();
+    numbers.map(|(k, (number, _))| format!("const {LATER}{k}: u32 = {number};\n")).collect()
+}
+
+/// A comparison in an assertion that a break turns around.
+struct Turn {
+    proc: String,
+    place: String,
+    line: u32,
+    what: String,
+}
+
+fn turn_assertions(body: &mut [Stmt], proc: &str, state: &dyn Fn(&str) -> bool, found: &mut Vec<Turn>) {
+    for s in body {
+        let line = s.line;
+        if let StmtKind::Aux(tokens) | StmtKind::Rust(tokens) = &mut s.kind {
+            let starts: Vec<usize> = (0..tokens.len()).filter(|&i| tokens[i].is("assert") && tokens.get(i + 1).is_some_and(|t| t.is("!"))).collect();
+            for at in starts.into_iter().rev() {
+                let end = crate::rename::group_end(tokens, at + 2);
+                let parts = crate::sugar::split_top(&tokens[at + 3..end.max(at + 4) - 1], ",");
+                let Some(cond) = parts.first() else { continue };
+                let (mut asked, mut turns, length) = (cond.clone(), Vec::new(), cond.len());
+                for (at, place, how) in comparisons(cond, state) {
+                    turns.push((at, format!("{ASK}({LATER}{})", found.len())));
+                    let shown = render(cond).replace(" . ", ".").replace("* ", "*");
+                    found.push(Turn { proc: proc.to_string(), place, line, what: format!("{how} in `assert!({shown})`") });
+                }
+                turn(&mut asked, turns);
+                tokens.splice(at + 3..at + 3 + length, asked);
+            }
+        }
+        s.children_mut().into_iter().for_each(|child| turn_assertions(child, proc, state, found));
+    }
+}
+
+/// Makes each of these comparisons depend on a break: the answer is the opposite when that is on.
+fn turn(tokens: &mut Tokens, mut found: Vec<(usize, String)>) {
+    while let Some((at, ask)) = found.pop() {
+        let (left, right) = sides(tokens, at);
+        let line = tokens[at].line;
+        tokens.splice(right.end..right.end, toks(&format!(") != {ask})"), line));
+        tokens.splice(left.start..left.start, toks("((", line));
+        found.iter_mut().filter(|(other, _)| *other >= left.start).for_each(|(other, _)| *other += 2);
+    }
+}
+
+/// What stands on either side of the comparison at `at`.
+fn sides(tokens: &[Token], at: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let bars = closures(tokens);
+    let stops = |i: usize| bars.contains(&i) || matches!(tokens[i].text.as_str(), "&&" | "||" | "," | ";" | "=>" | "=" | "return" | "if" | "in" | "{" | "}");
+    let edge = |step: &mut dyn Iterator<Item = usize>, open: [&str; 3], close: [&str; 3]| {
+        let (mut depth, mut last) = (0, at);
+        for i in step {
+            let t = tokens[i].text.as_str();
+            if close.contains(&t) {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 && stops(i) {
+                break;
+            }
+            depth += i32::from(open.contains(&t));
+            last = i;
+        }
+        last
+    };
+    let (open, close) = (["(", "[", "{"], [")", "]", "}"]);
+    let left = edge(&mut (0..at).rev(), close, open);
+    let right = edge(&mut (at + 1..tokens.len()), open, close);
+    (left..at, at + 1..right + 1)
+}
+
+/// The bars around the parameters of closures. Any other is an operator.
+fn closures(tokens: &[Token]) -> BTreeSet<usize> {
+    let mut bars = BTreeSet::new();
+    let starts = |i: usize| i == 0 || matches!(tokens[i - 1].text.as_str(), "(" | "," | "=" | "{" | ";" | "=>" | "move" | "return" | "&&" | "||");
+    for i in (0..tokens.len()).filter(|&i| tokens[i].is("|")) {
+        if !bars.contains(&i) && starts(i) {
+            bars.extend(std::iter::once(i).chain((i + 1..tokens.len()).find(|&j| tokens[j].is("|"))));
+        }
+    }
+    bars
+}
+
+/// Whether the `<` or `>` at `at` belongs to a type.
+fn generic(tokens: &[Token], at: usize) -> bool {
+    let before = |k: usize| at.checked_sub(k).map_or("", |i| tokens[i].text.as_str());
+    let camel = |t: &str| t.starts_with(|c: char| c.is_ascii_uppercase()) && t.contains(|c: char| c.is_ascii_lowercase());
+    before(1) == "::" || camel(before(1))
+}
+
+/// The comparisons that name some state, each with its place, that state and what turning it around
+/// does.
+fn comparisons(tokens: &[Token], state: &dyn Fn(&str) -> bool) -> Vec<(usize, String, String)> {
+    let types = tokens.iter().enumerate().any(|(i, t)| t.is("<") && generic(tokens, i));
+    let opposite = |t: &Token| {
+        Some(match t.text.as_str() {
+            "==" => "!=",
+            "!=" => "==",
+            "<=" => ">",
+            ">=" => "<",
+            "<" if !types => ">=",
+            ">" if !types => "<=",
+            _ => return None,
+        })
+    };
+    let one = |(at, t): (usize, &Token)| {
+        let to = opposite(t)?;
+        let (left, right) = sides(tokens, at);
+        let named = |side: std::ops::Range<usize>| free_identifiers(&tokens[side]).into_iter().find(|t| state(&t.text)).map(|t| t.text.clone());
+        let place = named(left).or_else(|| named(right))?;
+        Some((at, place, format!("`{}` becomes `{to}`", t.text)))
+    };
+    tokens.iter().enumerate().filter_map(one).collect()
 }
 
 pub fn asks(cond: &[Token]) -> bool {
@@ -207,6 +361,15 @@ pub fn looked_at(guard: &str, body: &[Stmt]) -> BTreeSet<String> {
     if found.contains("") { BTreeSet::from([String::new()]) } else { found }
 }
 
+/// What a pattern matches, for the name of a break: the last part of its path.
+fn case_name(pattern: &[Token]) -> String {
+    let path = pattern.iter().take_while(|t| t.is_ident() || t.is("::")).filter(|t| t.is_ident()).last();
+    if matches!(pattern, [any] if any.is("_")) {
+        return "rest".to_string();
+    }
+    path.or(pattern.first()).map_or(String::new(), |t| t.text.clone())
+}
+
 /// Whether a region does anything with the lock's value but replace the whole of it.
 fn reads(guard: &str, body: &[Stmt]) -> bool {
     let mut any = false;
@@ -219,26 +382,35 @@ fn reads(guard: &str, body: &[Stmt]) -> bool {
     any
 }
 
-/// The tokens with one comparison moved by one, for each comparison there is.
-fn off_by_one(tokens: &[Token]) -> Vec<(Tokens, String)> {
+/// The tokens with one part of the decision changed, for each part there is: a comparison moved by
+/// one or turned around, or an `&&` or `||` that becomes the other. Each has its kind.
+fn decided_otherwise(tokens: &[Token]) -> Vec<(&'static str, Tokens, String)> {
     let mut all = Vec::new();
-    if tokens.iter().any(|t| t.is("let") || t.is("=>") || t.is("|") || t.is("||") && tokens[0].is("||")) {
+    if tokens.iter().any(|t| t.is("let") || t.is("=>") || t.is("||") && tokens[0].is("||")) || !closures(tokens).is_empty() {
         return all;
     }
     for (i, t) in tokens.iter().enumerate() {
-        let Some(before) = i.checked_sub(1).map(|j| &tokens[j]) else { continue };
-        let generic = before.is("::") || before.text.starts_with(|c: char| c.is_ascii_uppercase()) && before.text.contains(|c: char| c.is_ascii_lowercase());
-        let to = match t.text.as_str() {
-            "<" if generic => return Vec::new(),
-            "<" => "<=",
-            ">" => ">=",
-            "<=" => "<",
-            ">=" => ">",
+        if i == 0 || tokens[i - 1].text.starts_with("__dg_choice") {
+            continue;
+        }
+        if t.is("||") && matches!(tokens[i - 1].text.as_str(), "(" | "," | "=") {
+            return Vec::new();
+        }
+        let (kind, to) = match t.text.as_str() {
+            "<" if generic(tokens, i) => return Vec::new(),
+            "<" => ("bound", "<="),
+            ">" => ("bound", ">="),
+            "<=" => ("bound", "<"),
+            ">=" => ("bound", ">"),
+            "==" => ("equal", "!="),
+            "!=" => ("equal", "=="),
+            "&&" => ("either", "||"),
+            "||" => ("either", "&&"),
             _ => continue,
         };
         let mut moved = tokens.to_vec();
         moved[i].text = to.to_string();
-        all.push((moved, format!("`{}` becomes `{to}`", t.text)));
+        all.push((kind, moved, format!("`{}` becomes `{to}`", t.text)));
     }
     all
 }
@@ -498,6 +670,15 @@ impl Cutter<'_> {
     fn inside(&mut self, s: &Stmt) -> Stmt {
         let mut next = s.clone();
         let line = s.line;
+        if let Some(Op::Load { place, until: Some((name, cond)), .. }) = next.op_mut() {
+            let place = place.name.clone();
+            let added = self.locals.insert(name.clone());
+            self.bounds_at(cond, line, &place);
+            if added {
+                self.locals.remove(name);
+            }
+            return next;
+        }
         match &mut next.kind {
             StmtKind::If { cond, then, otherwise } => {
                 let fixed = self.fixed(cond);
@@ -543,10 +724,52 @@ impl Cutter<'_> {
                     tokens.extend(value.into_iter().chain(end));
                 }
             }
-            StmtKind::Lock { guard, lock, body, .. } => {
+            StmtKind::Lock { guard, lock, until, body, .. } => {
                 self.guards.push((guard.clone(), lock.clone()));
+                if let Some(until) = until {
+                    self.bounds(until, line);
+                }
                 *body = self.block(body);
                 self.guards.pop();
+            }
+            StmtKind::Match { arms, .. } => {
+                let rest = arms.iter().position(|(head, _)| matches!(&head[..], [any] if any.is("_")));
+                for (k, (head, body)) in arms.iter_mut().enumerate() {
+                    *body = self.block(body);
+                    let (pattern, mut guard) = crate::rename::arm_parts(head);
+                    let shown = self.shown(&pattern);
+                    if let Some(guard) = &mut guard {
+                        self.bounds(guard, line);
+                    }
+                    let falls = rest.is_some_and(|rest| k < rest);
+                    let mut asked = None;
+                    if falls || !body.is_empty() {
+                        let what = if falls { "is taken for `_`" } else { "does nothing" };
+                        let number = self.new_break("arm", &case_name(&pattern), line, format!("the case `{shown}` {what}"));
+                        if falls { asked = Some(number) } else { *body = Self::nothing(number, line, std::mem::take(body)) }
+                    }
+                    let guards: Vec<String> = asked.map(|n| format!("!{ASK}({n})")).into_iter().chain(guard.map(|g| format!("({})", render(&g)))).collect();
+                    if !guards.is_empty() {
+                        *head = pattern;
+                        head.extend(toks(&format!("if {}", guards.join(" && ")), line));
+                    }
+                }
+            }
+            StmtKind::Receive { arms, timeout, .. } => {
+                for arm in arms.iter_mut() {
+                    arm.body = self.block(&arm.body);
+                    if let Some(guard) = &mut arm.guard {
+                        self.bounds(guard, arm.line);
+                    }
+                    if !arm.body.is_empty() {
+                        let shown = self.shown(&arm.pattern);
+                        let number = self.new_break("arm", &case_name(&arm.pattern), arm.line, format!("the message `{shown}` is received and does nothing"));
+                        arm.body = Self::nothing(number, arm.line, std::mem::take(&mut arm.body));
+                    }
+                }
+                if let Some(timeout) = timeout {
+                    timeout.body = self.block(&timeout.body);
+                }
             }
             _ => {
                 for child in next.children_mut() {
@@ -588,15 +811,25 @@ impl Cutter<'_> {
         }
     }
 
+    /// The body, or nothing at all with the break on.
+    fn nothing(number: usize, line: u32, body: Vec<Stmt>) -> Vec<Stmt> {
+        vec![statement(line, "", StmtKind::If { cond: Self::ask(number, line), then: Vec::new(), otherwise: Some(body) })]
+    }
+
     fn bounds(&mut self, tokens: &mut Tokens, line: u32) {
+        let place = self.place_of(tokens);
+        self.bounds_at(tokens, line, &place);
+    }
+
+    fn bounds_at(&mut self, tokens: &mut Tokens, line: u32, place: &str) {
         if !free_identifiers(tokens).iter().any(|t| self.locals.contains(&t.text) || self.lock_of(&t.text).is_some()) {
             return;
         }
         let original = render(tokens);
-        let (shown, place) = (self.shown(tokens), self.place_of(tokens));
+        let shown = self.shown(tokens);
         let mut text = original.clone();
-        for (moved, how) in off_by_one(tokens) {
-            let number = self.new_break("bound", &place, line, format!("{how} in `{shown}`"));
+        for (kind, moved, how) in decided_otherwise(tokens) {
+            let number = self.new_break(kind, place, line, format!("{how} in `{shown}`"));
             text = format!("if {ASK}({number}) {{ {} }} else {{ {text} }}", render(&moved));
         }
         if text != original {

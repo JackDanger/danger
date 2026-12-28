@@ -42,6 +42,8 @@ pub enum Status {
     Unread,
     /// No claim notices it, though a process, the end or the progress of the program differs.
     Unnoticed,
+    /// A comparison in a claim is turned around, and the claim still holds.
+    Untested,
     Undecided,
     /// The model never runs the statement.
     Unreached,
@@ -50,7 +52,7 @@ pub enum Status {
 impl Status {
     /// Whether no claim notices the break, and it is not one that makes no difference.
     fn is_gap(&self) -> bool {
-        matches!(self, Status::Unnoticed | Status::Unread | Status::Fewer | Status::Unreceived)
+        matches!(self, Status::Unnoticed | Status::Unread | Status::Fewer | Status::Unreceived | Status::Untested)
     }
 }
 
@@ -379,7 +381,7 @@ fn lowered(source: &Source, audit: &mut Audit, claims: &[Suggestion]) -> Result<
     let mut program = helpers::with_sources(&program, &source.file).map_err(at)?.for_build(Only::Model);
     let constraints = program.apply_model(audit.model.as_deref()).map_err(at)?;
     let (symbols, mut infos) = sema::analyze(&program).map_err(at)?;
-    let broken = breaks::all(&program, &symbols, &mut infos, &audit.variants);
+    let broken = breaks::all(&program, &symbols, &mut infos, &audit.variants, claims.is_empty());
     audit.orderings = broken.orderings;
     audit.findings = broken
         .breaks
@@ -387,7 +389,7 @@ fn lowered(source: &Source, audit: &mut Audit, claims: &[Suggestion]) -> Result<
         .map(|made| Finding { made: made.clone(), status: Status::Undecided, detail: String::new(), run: Vec::new(), hint: String::new(), accepted: None })
         .collect();
     let words = lexer::lex(&source.text).map_err(at)?.into_iter().map(|t| t.text).collect();
-    let code = gen::code(&program, &infos, broken.breaks.len(), &words);
+    let code = gen::code(&program, &infos, broken.breaks.len(), &broken.claims, &words);
     crate::model::generated(&broken.program, &symbols, &infos, &constraints, &source.stem, Some(&code)).map_err(at)
 }
 
@@ -476,6 +478,7 @@ fn read(output: &str, audit: &mut Audit) -> Result<(), String> {
                     "unreceived" => Status::Unreceived,
                     "unread" => Status::Unread,
                     "unnoticed" => Status::Unnoticed,
+                    "untested" => Status::Untested,
                     "unreached" => Status::Unreached,
                     _ => Status::Undecided,
                 };

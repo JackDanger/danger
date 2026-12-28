@@ -70,6 +70,9 @@ fn next(request: &Request, audit: &Audit, k: usize) -> String {
     if matches!(finding.status, Status::Fewer | Status::Unreceived) {
         return format!("no claim about every run can notice this: make what is lost certain and state it as a `property`, or write `accept {}: \"REASON\";`", finding.made.id);
     }
+    if finding.status == Status::Untested {
+        return format!("give the model values or a process that put the comparison to the test, or leave it out of the claim, or write `accept {}: \"REASON\";`", finding.made.id);
+    }
     match audit.suggestions.iter().find(|s| s.breaks.contains(&k)) {
         Some(suggestion) => format!("add `{}`{}, which holds here and fails with this break", suggestion.line, place(suggestion)),
         None if !finding.hint.is_empty() => finding.hint.clone(),
@@ -191,6 +194,13 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
             told.extend(its);
         }
     }
+    let its: Vec<usize> = gaps.iter().copied().filter(|&k| audit.findings[k].status == Status::Untested).collect();
+    if !its.is_empty() {
+        println!("\nA claim still holds with one of its comparisons turned around, so no run tests that comparison:");
+        its.iter().for_each(|&k| println!("  {}  {file}:{}: {}", audit.findings[k].made.id, audit.findings[k].made.line, audit.findings[k].made.what));
+        println!("  next: {}", next(request, audit, its[0]));
+        told.extend(its);
+    }
     for &k in gaps.iter().filter(|k| !told.contains(k)) {
         println!("\nNo claim notices this break:");
         gap(request, &audit.findings[k]);
@@ -236,13 +246,14 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     if audit.stopped.is_none() {
         let accepted = audit.findings.iter().filter(|f| f.accepted.is_some()).count();
         println!(
-            "\n{} breaks of {} states: {} noticed, {} unnoticed, {} unnoticed that no process reads, {} that only lose behavior or messages, {} undecided, {}{} refused by the checker, {} make no difference, {} never run",
+            "\n{} breaks of {} states: {} noticed, {} unnoticed, {} unnoticed that no process reads, {} that only lose behavior or messages, {} in claims that no run tests, {} undecided, {}{} refused by the checker, {} make no difference, {} never run",
             audit.findings.len(),
             audit.states,
             count(audit, Status::Noticed),
             count(audit, Status::Unnoticed),
             count(audit, Status::Unread),
             count(audit, Status::Fewer) + count(audit, Status::Unreceived),
+            count(audit, Status::Untested),
             count(audit, Status::Undecided),
             if accepted > 0 { format!("{accepted} accepted, ") } else { String::new() },
             count(audit, Status::Refused),
@@ -294,6 +305,7 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
                 Status::Unreceived => "unreceived",
                 Status::Unread => "unread",
                 Status::Unnoticed => "unnoticed",
+                Status::Untested => "untested",
                 Status::Undecided => "undecided",
                 Status::Unreached => "unreached",
             };

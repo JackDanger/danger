@@ -81,6 +81,11 @@ pub fn broken(number: u32) -> bool {
     on == number
 }
 
+/// Whether the break `number` of a claim is on. No step asks, so it is not recorded.
+pub fn turned(number: u32) -> bool {
+    ON.with(Slot::get) == number
+}
+
 /// A value of the state that a claim can name.
 #[derive(Clone, Debug)]
 pub struct Cell {
@@ -162,6 +167,8 @@ impl Number for Look<'_, bool> {
 pub trait Audited: Model {
     /// How many breaks the checker holds.
     const BREAKS: u32;
+    /// For a break of a claim, the claim's name, which is empty for an assertion.
+    fn claim(number: u32) -> Option<&'static str>;
     /// Everything the process can see of itself: where it stands and its locals, but for those that
     /// a loop it is still in will set again.
     /// `None` inside a broken statement, where the original has no such position.
@@ -702,6 +709,30 @@ impl<S: Clone + Eq + Hash> Original<S> {
         Ok(all)
     }
 
+    /// Whether the claim of that name, which a break has changed, still holds.
+    fn with_claim<M: Audited<State = S>>(&self, claims: &Claims<S>, name: &str) -> Answer<S> {
+        let noticed = || Answer::Noticed { claim: name.to_string(), run: Vec::new() };
+        for claim in claims.invariants.iter().filter(|i| i.name == name) {
+            if !self.states.iter().all(|s| matches!(quietly(|| (claim.holds)(s)), Ok(true))) {
+                return noticed();
+            }
+        }
+        for claim in claims.steps.iter().filter(|s| s.name() == name) {
+            if !matches!(quietly(|| claim.check_init(&self.states[0])), Ok(Ok(()))) {
+                return noticed();
+            }
+            for id in 0..self.expanded as u32 {
+                for link in (0..self.processes).flat_map(|pid| self.links(id, pid)) {
+                    let (from, to) = (&self.states[id as usize], &self.states[link.to as usize]);
+                    if !matches!(quietly(|| claim.check_step(from, to)), Ok(Ok(()))) {
+                        return noticed();
+                    }
+                }
+            }
+        }
+        if self.complete() { Answer::Untested } else { Answer::Undecided(TOO_MANY.into()) }
+    }
+
     fn complete(&self) -> bool {
         self.expanded == self.states.len()
     }
@@ -747,6 +778,8 @@ enum Answer<S> {
     Unread(Gap<S>),
     Undecided(String),
     Unreached,
+    /// A claim with a comparison turned around still holds.
+    Untested,
 }
 
 struct Gap<S> {
@@ -1704,7 +1737,14 @@ where
             order: Vec::new(),
             place: HashMap::new(),
         };
-        let answer = search.answer(if options.quick { 0 } else { DIVES });
+        let answer = match M::claim(numbers[k]) {
+            Some("") => match search.answer(if options.quick { 0 } else { DIVES }) {
+                answer @ (Answer::Noticed { .. } | Answer::Undecided(_) | Answer::Unreached | Answer::Refused(_)) => answer,
+                _ => Answer::Untested,
+            },
+            Some(name) => original.with_claim::<M>(claims, name),
+            None => search.answer(if options.quick { 0 } else { DIVES }),
+        };
         crate::hb::take();
         ON.with(|on| on.set(0));
         answer
@@ -1723,6 +1763,7 @@ where
             Answer::Unreceived => say("unreceived", "it ends with other messages waiting, and nobody receives them", &[]),
             Answer::Undecided(why) => say("undecided", &why, &[]),
             Answer::Unreached => say("unreached", "", &[]),
+            Answer::Untested => say("untested", "the claim holds either way", &[]),
             Answer::Unnoticed(gap) => {
                 say("unnoticed", &gap.differs, &gap.run);
                 gaps.push((number, gap));

@@ -45,8 +45,8 @@ place of `--brief`.
 - **Declare all shared data `shared`.** Files, the environment and a dependency's globals are invisible
   to the checker.
 - **Add a `variant` with a bug in it,** and `expect [bug] => violates CLAIM;`. A claim that has never
-  failed may be saying nothing. `danger audit` moves each comparison by one and breaks each lock, but
-  write a variant for any other decision that matters.
+  failed may be saying nothing. `danger audit` breaks each lock, wait, condition and case, but write
+  a variant for any other decision that matters.
 - **Never weaken a claim to get a pass.** To leave a gap on purpose, write `accept CLAIM: "REASON";` and
   tell your user.
 - **Report the scope.** `the model's values` means only the sizes you checked. `given overflow` means

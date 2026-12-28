@@ -91,8 +91,6 @@ Where one does not hold yet, the gap is a request below.
   the memory model defines it.
 - **Try weaker orderings in `danger audit`.** It breaks everything except memory orderings, and only
   says that it skipped them.
-- **Change more of a decision in `danger audit`.** It moves `<`, `<=`, `>` and `>=` by one, and leaves out an
-  `if`. It does not turn `==` into `!=` or `&&` into `||`, or change a `match` or a condition in a claim.
 - **Audit large models.** 52 of 62 breaks in `postgres_lmgr` and 50 of 62 in `postgres_group` stay
   undecided within the memory bound. `postgres_releaseprocess` leaves 3 unless it gets
   `--max-states 1600000`. Done when plain `danger audit` decides every example.
