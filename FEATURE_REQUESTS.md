@@ -285,8 +285,16 @@ Where one does not hold yet, the gap is a request below.
   spec's `lemma` names no claim, since the explorer does not judge lemmas, and `split on` is left out
   there. Done when a lemma can be expected, and `check --prove` proves a split spec by its cases.
 - **Prove a spec whose action runs a whole protocol step.** A spec over the SharedMergeTree world
-  (`[u64; 1184]`) whose action is `world = turn(world, 0)`, through six step functions of
-  `[u64; 128]` to `[u64; 529]`, did not finish in 15 minutes: with the world symbolic, every branch on
-  a slot's procedure and part is live. Actions that call `begin`, `crash_family` and a release loop over
-  the same world prove in 10 s. Done when such a query is split by the branches that a lemma decides,
-  or the slots' words are given by lemmas that the search proposes.
+  (`[u64; 1320]`, PartLifecycleS6 of `lc/ind/pi.dg`) has an action `world = turn(world, s)`, which
+  runs six step functions. With the world symbolic, one step built 5.1M terms in 6-11 s, 4.9M of them
+  in the `for k in 0..WORLD` copy that reads through every store of the step. `split on` the slot's
+  status, procedure, part and replica makes the words that the step reads literal, so a case builds
+  79K terms in 3 s. But the spec then has 4747 cases. On a busy box with two jobs they go at 2-16 a
+  minute, and a case with a counterexample takes 30-85 s of minimization on top of that, so round 1
+  takes hours. Done when such a round finishes in minutes, for example by building one step for
+  all values of a split and asking the solver once per case.
+- **Prove a spec's built-in claims.** In `proof_objects.dg` (spec ObjectLife), `--only panic`,
+  `--only overflow` and `--only deadlock` with all 18 of its claims assumed still end "the search for
+  helper facts spent its work limit", after 6-17 s and 22 MB, and they name no site that stays
+  open. Done when a spec's built-ins prove from its lemmas, or the report names the step and the
+  site that are left.
