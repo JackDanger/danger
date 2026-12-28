@@ -61,8 +61,11 @@ Where one does not hold yet, the gap is a request below.
   listed third-party crates so that they build. Each patch marks a Rust feature Danger lacks. Done
   when that table is empty.
 - **Unwinding on every back end.** `panic = "unwind"` works with LLVM only. The others refuse it.
-- **`panic!("text")` carries a `&str`.** With the LLVM back end its payload is a `String`, so a
-  `downcast_ref::<&str>()` that works under cargo finds nothing.
+- **A panic of the library's core carries its text.** `unwrap()` and `expect(..)` on `None`, an index out
+  of range and an overflow unwind with `()` as the payload (`report` in `core/src/panicking.rt`), where
+  Rust's is a `&str` or a `String`. Done when `unwind_payloads.rs` covers each, and prints what rustc's build does.
+- **Unwind out of a sort.** A `sort_by` whose comparator panics under `catch_unwind` ends the LLVM build in
+  `Illegal instruction` (`tools/mir-llvm/tests/programs/unwind_std_sort_by.rs`). Rust catches it.
 
 ### Every architecture
 
