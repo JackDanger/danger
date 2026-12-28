@@ -93,6 +93,13 @@ source, where a review sees it.
 An acceptance speaks for the default case, where it must still be needed. A run of a `variant` or a
 named `model` never calls it stale, and `--spec` does not read it.
 
+Needed is also per tier. A claim the search settles can stay open under `--prove` — the induction
+steps wrap unbounded arithmetic, so `overflow` stays open however far the search is from reaching
+it — and a saved `.proof` that lists the claim in a proof's `given` keeps the acceptance alive for
+exactly that tier instead: the plain run reads the proof beside the model and does not call the
+acceptance stale while that proof is there. Retire the acceptance by deleting its line, not by
+settling the claim this run already settles.
+
 `danger audit` reads two more ids: a break that no claim notices, and a `variant` that no `expect`
 line runs. See [Auditing claims](audit.md#accepting-a-gap).
 

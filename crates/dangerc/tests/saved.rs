@@ -474,3 +474,27 @@ fn a_folder_proves_each_of_its_models_and_checks_each_saved_proof() {
         fs::remove_file(dir.0.join(name)).unwrap();
     }
 }
+
+/// An acceptance the saved proof rests on keeps its lease in the plain tier: the prove tier still
+/// has the claim open (the induction steps wrap unbounded arithmetic), so the proof's `given` is
+/// what the acceptance is needed for. Without the saved proof the acceptance is stale again.
+#[test]
+fn an_acceptance_a_saved_proof_cites_lives_in_the_prove_tier() {
+    let source = "shared a: u8 = 0;\nshared b: u8 = 0;\nproc p {\n    let mut r: u8 = 0;\n    loop {\n        if r == 2 { break; }\n        fetch a += 1;\n        fetch b += 1;\n        r += 1;\n    }\n}\ninvariant lag: b <= a;\n";
+    let dir = Dir::new("lease", &format!("{source}accept overflow: \"the loops are literal-bounded; the induction's wrap steps cannot happen\";\n"));
+    dir.prove(&[], 2);
+    let saved = dir.proof().unwrap();
+    assert!(saved.contains("given overflow;"), "{saved}");
+
+    // The bounded loop's plain search settles every claim, and the saved proof's `given overflow`
+    // keeps the acceptance alive for exactly the prove tier: no stale error here.
+    let leased = dir.run("check", &["--json"]);
+    assert_ne!(leased.0, 4, "the saved proof must keep the acceptance: {}", leased.1);
+    assert!(leased.1.contains(r#""accepted":"the loops are literal-bounded; the induction's wrap steps cannot happen""#), "{}", leased.1);
+
+    // Without the proof beside the model the same run calls the acceptance stale.
+    fs::remove_file(dir.0.join("m.proof")).unwrap();
+    let stale = dir.run("check", &["--json"]);
+    assert_eq!(stale.0, 4, "{}", stale.1);
+    assert!(stale.1.contains(r#""stale_acceptances":["overflow"]"#), "{}", stale.1);
+}

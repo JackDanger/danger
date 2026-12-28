@@ -322,11 +322,51 @@ impl Report {
         }
     }
 
-    /// Accepted claims that this run settles.
+    /// Accepted claims that this run settles, unless a saved `.proof` beside the model still cites
+    /// the claim as its proof's `given`: then the acceptance belongs to the prove tier — that
+    /// proof rests on the claim however far this search is from reaching it — and this run does
+    /// not call it stale.
     fn stale(&self) -> Vec<&str> {
         let accepted = |id: &&String| self.claims.answers(id).iter().any(|c| c.accepted.is_some());
-        let ids = self.order.iter().filter(|_| self.default).filter(accepted);
-        ids.filter(|id| self.claims.settled(id).is_some()).map(String::as_str).collect()
+        let settled = |id: &&String| self.claims.settled(id).is_some();
+        let leased = self.proof_givens();
+        let on_the_document = |id: &&String| leased.as_ref().is_some_and(|givens| givens.contains(id.as_str()));
+        self.order
+            .iter()
+            .filter(|_| self.default)
+            .filter(accepted)
+            .filter(|id| settled(id))
+            .filter(|id| !(self.proving || on_the_document(id)))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The claims that a saved `.proof` beside this model lists as its proofs' `given`, when one
+    /// is there: `proof limit { .. given overflow; .. }` keeps `overflow` open on the prove tier —
+    /// the saved certificate's own list of what it does not settle.
+    fn proof_givens(&self) -> Option<BTreeSet<String>> {
+        let path = std::path::Path::new(&self.file).with_extension("proof");
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut out = BTreeSet::new();
+        let mut reading = false;
+        for token in text.split_whitespace() {
+            let word = token.trim_end_matches(';').trim_matches(|c| c == '{' || c == '}');
+            match word {
+                "given" => reading = true,
+                "fact" | "proof" if reading => reading = false,
+                _ if reading => {
+                    if word != "{" {
+                        out.insert(word.to_owned());
+                    }
+                    reading = false;
+                }
+                _ => {}
+            }
+            if token.ends_with(';') {
+                reading = false;
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// Whether all that keeps the claims open is a left side that no run reached.
