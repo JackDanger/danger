@@ -37,7 +37,7 @@ fn reduced(report: &str, full: &str) -> String {
 
 fn open(all: &Json) -> Fields {
     let mut out = Fields::default();
-    out.copy(all, &["version", "command", "input", "file", "status", "outcome", "verdict", "exit_code", "passed", "failed"]);
+    out.copy(all, &["version", "command", "input", "file", "variants", "spec", "status", "outcome", "verdict", "exit_code", "passed", "failed"]);
     for name in ["skipped", "deferred"] {
         if !matches!(all.get(name), Json::Number(0.0)) {
             out.copy(all, &[name]);

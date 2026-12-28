@@ -248,8 +248,6 @@ Where one does not hold yet, the gap is a request below.
   it knows which attempts spend all of their work. A repeated recheck takes 0.1 CPU-seconds for
   `mpmc_queue.dg` and 3 for `gzippy_ring.dg`. Done when finding takes under 10 s and checking under 1 s
   on an idle machine.
-- **Prove a whole package.** `danger prove` takes one file, so CI needs a loop to run `--check` on
-  every `.proof` in a project.
 - **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too
   much, go four at a time. The attempts before that still take all claims at once and share one
   budget. Done when claims over disjoint state never share an attempt.

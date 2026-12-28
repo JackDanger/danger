@@ -133,25 +133,32 @@ fn discover_models(package_dir: &Path, first_only: bool) -> Result<Vec<(String, 
     let mut models = Vec::new();
     for (name, path) in dg_modules(package_dir)? {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let tokens = tokens::Tokens::lex(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut i = 0;
-        while i < tokens.len() {
-            if matches!(tokens.kind(i), Some(tokens::Kind::Open(_))) {
-                i = tokens.partner[i] + 1;
-                continue;
-            }
-            if matches!(tokens.spelling(i), "proc" | "process" | "model" | "expect" | "invariant" | "property" | "spec" | "monitor")
-                && matches!(tokens.kind(i + 1), Some(tokens::Kind::Ident | tokens::Kind::Open(b'{') | tokens::Kind::Punct(b'+')))
-                && (i == 0 || !matches!(tokens.spelling(i - 1), "fn" | "mod" | "struct" | "enum" | "union" | "type" | "trait" | "impl" | "use"))
-            {
-                models.push((name, path));
-                if first_only { return Ok(models) }
-                break;
-            }
-            i += 1;
+        if is_model(&text).map_err(|e| format!("{}: {e}", path.display()))? {
+            models.push((name, path));
+            if first_only { return Ok(models) }
         }
     }
     Ok(models)
+}
+
+/// Whether the text of a .dg file declares something for a checker.
+pub fn is_model(text: &str) -> Result<bool, String> {
+    let tokens = tokens::Tokens::lex(text).map_err(|e| e.to_string())?;
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(tokens.kind(i), Some(tokens::Kind::Open(_))) {
+            i = tokens.partner[i] + 1;
+            continue;
+        }
+        if matches!(tokens.spelling(i), "proc" | "process" | "model" | "expect" | "invariant" | "property" | "spec" | "monitor")
+            && matches!(tokens.kind(i + 1), Some(tokens::Kind::Ident | tokens::Kind::Open(b'{') | tokens::Kind::Punct(b'+')))
+            && (i == 0 || !matches!(tokens.spelling(i - 1), "fn" | "mod" | "struct" | "enum" | "union" | "type" | "trait" | "impl" | "use"))
+        {
+            return Ok(true);
+        }
+        i += 1;
+    }
+    Ok(false)
 }
 
 /// Rewrites a crate root so `main()` calls `crate::<module>::__dg_model_main()` instead of its

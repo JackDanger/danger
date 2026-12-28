@@ -95,6 +95,10 @@ refuses the model, 4 the input is not valid. See docs/audit.md.";
 const PROVE: &str = "Prove a .dg model by induction and save the helper facts the proof needs.
 
 Usage: danger prove FILE.dg [OPTIONS]
+       danger prove FOLDER [--check] [--fresh] [--json | --brief]
+
+A folder or package means every model in it, and each variant and spec that has
+a saved proof. With --check it means every saved proof.
 
   --try 'FACT'     Try a fact (repeatable). It is proved or reported, never assumed.
   --variant NAME   Prove this variant (repeatable). Each selection has its own facts.
@@ -112,7 +116,7 @@ fact never proves a false claim. A `lemma` in a spec is a helper invariant.
 
   danger prove lock.dg
   danger prove lock.dg --try 'next >= serving'
-  danger prove lock.dg --check                    In CI
+  danger prove . --check                          In CI
 
 Exits 0 if every claim is settled, 1 if a real run breaks one, 2 if a claim
 or fact is not proved or a proof holds only up to an overflow or panic, 3 if

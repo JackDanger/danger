@@ -354,3 +354,32 @@ fn the_names_that_generated_code_once_used_are_free() {
     let (code, text) = dir.run("check", &[]);
     assert_eq!(code, 0, "{text}");
 }
+
+/// One command keeps every saved proof of a package current.
+#[test]
+fn a_folder_proves_each_of_its_models_and_checks_each_saved_proof() {
+    let dir = Dir::new("folder", PETERSON);
+    let ask = |args: &[&str]| {
+        let out = start::prover().current_dir(&dir.0).args(["prove", "."]).args(args).output().unwrap();
+        (out.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (code, text) = ask(&["--check"]);
+    assert!(code == 4 && text.contains("has no saved proof to check"), "{text}");
+    dir.write("plain.dg", "pub fn f() {}\n");
+    let varied = LAG.replace("invariant", "variant slow;\ninvariant").replace("shared b: u8", "shared b: u16").replace("shared a: u8", "shared a: u16");
+    dir.write("lag.dg", &varied);
+    dir.write("lag.proof", "proof [slow] lag { fact a == 9; }\n");
+    let (code, text) = ask(&[]);
+    assert!(code == 2 && text.contains("m.dg: every invariant is proved\n") && text.contains("lag.dg: every claim has a proof") && text.contains("lag.dg --variant slow: ") && !text.contains("plain.dg"), "{text}");
+    let (code, text) = ask(&["--check"]);
+    assert!(code == 0 && text.contains("3 of 3 saved proofs are current"), "{text}");
+    dir.write("gone.proof", "proof x { fact 1 == 1; }\n");
+    dir.write("m.proof", "proof mutual_exclusion { fact turn == 0; }\n");
+    let (code, json) = ask(&["--check", "--json"]);
+    assert!(code == 2 && json.contains("\"file\":\"gone.proof\",\"variants\":[],\"spec\":null,\"status\":\"undecided\"") && json.contains("2 of 4 saved proofs are current") && json.contains("next\":\"danger prove m.dg\""), "{json}");
+    let (code, text) = ask(&["--try", "turn == 0"]);
+    assert!(code == 4 && text.contains("danger prove FOLDER"), "{text}");
+    for name in ["plain.dg", "lag.dg", "lag.proof", "gone.proof"] {
+        fs::remove_file(dir.0.join(name)).unwrap();
+    }
+}

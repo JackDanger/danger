@@ -212,6 +212,8 @@ Read the scope in the message before relying on a proof.
   and keeps what holds for every size.
 - `up to the first integer overflow` leaves overflow unproved at the lines
   it lists. `up to the first panic` does the same for panics.
+  An overflow in evaluating any claim counts too, so a claim may be false in the very state in which
+  another one overflows.
   A step that writes and then panics leaves its write for others to see. A claim
   that is false just then is proved only up to that panic.
 - An access weaker than `seqcst` outside a mutex returns an arbitrary value.
@@ -481,7 +483,7 @@ exit code unless a declared claim rests on it. Take two `u8` counters `a` and `b
 turn, and the claim `b <= a`. It holds only up to the first overflow. `danger prove` saves
 that proof, names the claim and `overflow` in an `open:` line and exits 2, since
 [a proof reaches no further than what it rests on](claims.md). `--check` exits
-0 and prints the same `open:` line. Run `--check` in CI to keep the file
+0 and prints the same `open:` line. Run `danger prove . --check` in CI to keep every file
 current and `danger check --prove` to decide the claims. In `--json`, `saved`
 answers the second question and `open` lists what the first still lacks. A `property`, a
 `refines` and any other claim that no proof here speaks of is named as `not_checked`, and `next` is the

@@ -7,6 +7,7 @@
 mod clause;
 pub use self::clause::merged;
 pub mod command;
+mod package;
 pub mod reduce;
 pub mod run;
 pub mod stuck;
@@ -161,15 +162,19 @@ impl Book {
     /// The book beside `source`, or nothing if there is none.
     pub fn load(source: &Path) -> Option<Book> {
         let path = beside(source);
-        let unreadable = |why: String| Some(Book { blocks: Vec::new(), problems: vec![(1, why)] });
-        match std::fs::metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        path.exists().then(|| Book::read(&path))
+    }
+
+    /// The book at `path`. One that cannot be read holds nothing but the reason.
+    fn read(path: &Path) -> Book {
+        let unreadable = |why: String| Book { blocks: Vec::new(), problems: vec![(1, why)] };
+        match std::fs::metadata(path) {
             Ok(m) if m.is_file() && m.len() <= MOST_BYTES => {}
             Ok(_) => return unreadable("it is not a file of at most a megabyte".into()),
             Err(e) => return unreadable(e.to_string()),
         }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Some(Book::parse(&text)),
+        match std::fs::read_to_string(path) {
+            Ok(text) => Book::parse(&text),
             Err(e) => unreadable(e.to_string()),
         }
     }

@@ -10,23 +10,23 @@ use danger_rt::claims::{Claims, Kind, Outcome, Status};
 
 use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::clause::general::{general, Reach, Set};
-use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds};
+use super::{beside, clause, package, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
 use crate::cli::brief;
 use crate::ast::{Only, Program};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--fresh] [--json | --brief]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--json | --brief], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--fresh] [--json | --brief]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
 
-const SETTLED: u8 = 0;
-const BROKEN: u8 = 1;
-const UNDECIDED: u8 = 2;
-const REFUSED: u8 = 3;
-const INVALID: u8 = 4;
+pub const SETTLED: u8 = 0;
+pub const BROKEN: u8 = 1;
+pub const UNDECIDED: u8 = 2;
+pub const REFUSED: u8 = 3;
+pub const INVALID: u8 = 4;
 
 #[derive(Default)]
 struct Request {
@@ -53,6 +53,16 @@ pub fn try_line(path: &Path, variants: &[String], model: Option<&str>, facts: &[
     let path = if path.as_os_str().is_empty() { Path::new("FILE.dg") } else { path };
     let tries: String = facts.iter().map(|f| format!(" --try '{}'", f.replace('\'', "'\\''"))).collect();
     format!("danger prove {}{}{variants}{tries}", path.display(), spec_flag())
+}
+
+/// The request for every model of a folder, if the arguments are one.
+fn every(args: &[OsString]) -> Option<package::Request> {
+    let has = |name: &str| args.iter().any(|a| a == name);
+    let (options, paths): (Vec<_>, Vec<_>) = args.iter().partition(|a| a.as_encoded_bytes().starts_with(b"-"));
+    let known = options.iter().all(|o| ["--check", "--fresh", "--json", "--brief"].iter().any(|k| *o == k));
+    let [path] = paths[..] else { return None };
+    let folder = package::folder(Path::new(path)).filter(|_| known && !(has("--check") && has("--fresh")))?;
+    Some(package::Request { folder, check: has("--check"), fresh: has("--fresh"), json: has("--json") || has("--brief") })
 }
 
 fn parse(args: &[OsString]) -> Result<Request, String> {
@@ -162,6 +172,9 @@ fn listed(claims: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
 }
 
 pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
+    if let Some(all) = every(args) {
+        return Ok(package::run(&all));
+    }
     let (json, answer) = match parse(args) {
         Err(why) => (args.iter().filter_map(|a| a.to_str()).any(brief::asks_for_json), Err(why)),
         Ok(request) => (request.json, answer(&request)),
