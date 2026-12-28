@@ -125,6 +125,9 @@ Where one does not hold yet, the gap is a request below.
 - **Store what a lock guards in one statement.** `lock g = m { store x = *g; }` ends in `cannot find value
   g in this scope`, though the program is valid. `let v: u8 = *g; store x = v;` works. Done when the
   first form checks, builds and proves as the second does.
+- **Repeat a step with `for _ in`.** `proc p { for _ in 0u64..5 { fetch n += 1; } }` ends in Rust's
+  `expected identifier, found reserved identifier `_``, though the program is valid, as the loop variable
+  lives across the step. `for i in` works. Done when both check alike.
 - **Refuse a file that a step writes and another reads.** `check/again.rs` takes steps again and compares
   the ends. If `proc p { set(3); .. }` stands before `proc q { let n = count(); .. }` over one file, the
   first sample has written the 3 already, every later read agrees, and the model passes. Done when
