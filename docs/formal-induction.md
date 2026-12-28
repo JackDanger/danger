@@ -434,6 +434,9 @@ proof exclusion {
 }
 ```
 
+What holds for each process of a set, or for each two of them, is saved once, as
+`forall a in 0..N { .. }`, wherever that form proves the claims too.
+
 The file is only a hint. Each fact is proved from the program like a claim,
 or dropped. A wrong, stale or hostile file can cost time or leave a claim
 unproved. It never proves a false one. `check` never writes the file.

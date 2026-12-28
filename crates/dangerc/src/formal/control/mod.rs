@@ -201,6 +201,7 @@ fn relates_weak(program: &Program, lowered: bool) -> bool {
 }
 
 /// One request to prove the claims of a program.
+#[derive(Clone)]
 struct Job<'j> {
     module: &'j str,
     path: &'j Path,

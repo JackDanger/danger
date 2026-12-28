@@ -3,6 +3,8 @@
 //! The engine finds `!p.at(x) || c` and `!p.at(y) || c` apart. A reader wants
 //! `!(p.at(x) || p.at(y)) || c`, and after an edit each part should still stand on its own.
 
+pub mod general;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Clause {
     /// Each quantified name with its domain.

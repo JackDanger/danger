@@ -244,9 +244,6 @@ Where one does not hold yet, the gap is a request below.
 - **Prove protocols for any number of nodes.** With mailboxes the size of every process set stays at
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.
-- **Write a saved fact once for every process.** With a fixed set such as `w[i in 0..2]`,
-  `danger prove` saves `!w[0].at(..) || ..` and the same line for `w[1]`. A suggestion already says
-  `forall c in 0..2`. Done when a saved fact does too, wherever the general form also proves.
 - **Suggest facts about sums, remainders and a process's own number.** When `danger prove` ends in
   `--try 'FACT'`, it is often because the reason is `n % 2 == 0`, `sent - taken <= 4` or
   `turn == i as u8`. Done when following `next:` closes `WINDOW` and `EVENS` in

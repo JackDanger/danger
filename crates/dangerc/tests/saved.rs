@@ -84,7 +84,7 @@ fn a_proof_is_saved_rechecked_and_kept_current() {
     let first = dir.prove(&[], 0);
     assert!(first.contains("wrote m.proof") && first.contains("  + mutual_exclusion: "), "{first}");
     let saved = dir.proof().unwrap();
-    assert!(saved.matches("    fact ").count() <= 8, "{saved}");
+    assert!(saved.matches("    fact ").count() <= 5 && saved.contains("fact forall a in 0..2 { ") && !saved.contains("worker[0]"), "{saved}");
     assert!(!saved.contains("pass") && !saved.contains("true;"), "{saved}");
     assert!(dir.prove(&["--check"], 0).contains("m.proof is current"));
     assert!(dir.prove(&[], 0).contains("m.proof is unchanged"));

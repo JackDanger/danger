@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use danger_rt::claims::{Claims, Kind, Outcome, Status};
 
 use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
+use super::clause::general::{general, Reach, Set};
 use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
 use crate::cli::brief;
@@ -290,7 +291,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
             out.tries = tried(&report);
             out.runs = report.fates.iter().filter_map(|(fact, fate)| Some((fact.text.clone(), contradicting(fate)?))).collect();
             if report.proved {
-                return settle(request, out, report, book, program);
+                return settle(request, &job, out, report, book);
             }
             if out.tries.iter().all(|t| t.1 == "holds") {
                 break;
@@ -310,7 +311,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
                 out.tries = tried(&report);
             }
             if report.proved {
-                return settle(request, out, report, book, program);
+                return settle(request, &job, out, report, book);
             }
             for (_, result, _) in out.tries.iter_mut().filter(|t| t.1 == "holds") {
                 *result = "insufficient";
@@ -441,7 +442,8 @@ fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, S
 }
 
 /// Saves the facts of a proof that succeeded.
-fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>, program: &Program) -> Result<Answer, String> {
+fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, book: Option<Book>) -> Result<Answer, String> {
+    let program = job.program;
     let on = rests(program, &request.variants, &report.findings).on;
     concluded(request, &mut out, program, report.findings);
     let Some(facts) = report.facts else {
@@ -467,9 +469,44 @@ fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>
             blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine, solver: Some(super::solver()) });
         }
     }
+    let blocks = in_general(request, job, blocks);
     out.facts = blocks.iter().map(|b| (b.claim.clone(), b.facts.iter().map(|f| f.text.clone()).collect())).collect();
     keep(request, &mut out, book.unwrap_or_default(), blocks)?;
     Ok(out)
+}
+
+/// The same proofs with facts about each process of a set written once, if they still prove the claims.
+fn in_general(request: &Request, job: &Job<'_>, blocks: Vec<Block>) -> Vec<Block> {
+    let joined = |tokens: &crate::ast::Tokens| tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+    let ranges = job.program.procs.iter().filter_map(|p| Some((&p.name, p.index.as_ref()?)));
+    let sets: Vec<Set> = ranges.filter(|(_, (_, from, _))| joined(from) == "0").map(|(name, (_, _, end))| Set { name: name.clone(), end: joined(end) }).collect();
+    let element = |ty: &crate::ast::Tokens| ty.iter().find(|t| t.is_ident()).map(|t| t.text.clone());
+    let types: BTreeMap<String, String> = job.program.shared.iter().filter_map(|s| Some((s.name.clone(), element(&s.ty)?))).collect();
+    let mut last = None;
+    for reach in [Reach::Further, Reach::Same] {
+        let mut changed = false;
+        let written: Vec<Block> = blocks
+            .iter()
+            .map(|b| {
+                let facts: Vec<String> = b.facts.iter().map(|f| f.text.clone()).collect();
+                let general = general(&facts, &sets, &types, reach).and_then(|all| all.iter().map(|f| Fact::parse(f).ok()).collect::<Option<Vec<_>>>());
+                changed |= general.is_some();
+                Block { facts: general.unwrap_or_else(|| b.facts.clone()), ..b.clone() }
+            })
+            .collect();
+        let texts: Vec<Vec<String>> = written.iter().map(|b| b.facts.iter().map(|f| f.text.clone()).collect()).collect();
+        if !changed || last.as_ref() == Some(&texts) {
+            continue;
+        }
+        let book = Book { blocks: written.clone(), problems: Vec::new() };
+        let seeds = book.select(&request.variants);
+        let again = Job { seeds: seeds.as_ref(), reduce: None, search: Effort::None, ..job.clone() };
+        if checked(request, &again, Some(&book)).saved == Some("current") {
+            return written;
+        }
+        last = Some(texts);
+    }
+    blocks
 }
 
 fn keep(request: &Request, out: &mut Answer, mut book: Book, blocks: Vec<Block>) -> Result<(), String> {
