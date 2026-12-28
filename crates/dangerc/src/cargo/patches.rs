@@ -20,7 +20,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("iri-string", &["0.7.10"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
     ("ndarray", &["0.17.2"]),
-    ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
     ("rayon", &["1.12.0"]),
@@ -926,31 +925,6 @@ struct CrateRewrite {
 }
 
 const CRATE_REWRITES: &[CrateRewrite] = &[
-    CrateRewrite {
-        package: "notify",
-        markers: &[
-            "Box<RefCell<dyn ScanEventHandler>>",
-            "Box<RefCell<dyn EventHandler>>",
-        ],
-        replacements: &[
-            (
-                "scan_emitter: Option<Box<RefCell<dyn ScanEventHandler>>>,",
-                "scan_emitter: Option<RefCell<Box<dyn ScanEventHandler>>>,",
-            ),
-            (
-                "let intermediate: Box<RefCell<dyn ScanEventHandler>> =\n                        Box::new(RefCell::new(v));",
-                "let intermediate: RefCell<Box<dyn ScanEventHandler>> =\n                        RefCell::new(Box::new(v));",
-            ),
-            (
-                "Box<RefCell<dyn EventHandler>>,",
-                "RefCell<Box<dyn EventHandler>>,",
-            ),
-            (
-                "Self(Box::new(RefCell::new(event_handler)))",
-                "Self(RefCell::new(Box::new(event_handler)))",
-            ),
-        ],
-    },
     CrateRewrite {
         package: "tar",
         markers: &["Archive<dyn Read", "ArchiveInner<dyn Read", "io::copy(&mut file.take"],
