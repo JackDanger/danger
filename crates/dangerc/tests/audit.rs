@@ -390,8 +390,7 @@ invariant bounded: clamp(A) <= 10;\ninvariant exact: A > 10 || clamp(A) == A;\n\
 /// Each mutant of a named function is proved where it stands, and only for the claims that call it.
 #[test]
 fn each_mutant_of_a_function_is_killed_survives_or_is_reached_by_no_claim() {
-    if Command::new("z3").arg("--version").output().is_err() {
-        eprintln!("skipped: z3 is not on PATH");
+    if !start::live_z3() {
         return;
     }
     let suite = Suite::new("mutate");

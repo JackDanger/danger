@@ -146,7 +146,7 @@ fn token(text: &[char], at: usize) -> Option<usize> {
 fn moved(digits: &str, by: i8) -> Option<String> {
     let trimmed = digits.trim_start_matches('0');
     let mut out: Vec<u8> = if trimmed.is_empty() { vec![b'0'] } else { trimmed.bytes().collect() };
-    if by < 0 && out == [b'0'] {
+    if by < 0 && out == *b"0" {
         return None;
     }
     let mut k = out.len();
