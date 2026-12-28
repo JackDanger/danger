@@ -1270,9 +1270,11 @@ Deferred from rattle-mpe, with reasons (not incorporated yet):
 
 - `rattle/tools/arm64-port/` (2125 files), the A64 backend (`bootstrap/backend-a64`) and the
   ~915 *modified* upstream files (incl. 1310 new backend proof/spec files under
-  `compiler/backend/`): adoption is a compiler-integration project, and 76 files are true
+  `compiler/backend/`): adoption is a compiler-integration project, and 77 files are true
   three-way conflicts with this fork's own modifications (codegen, ABI/FFI, optimization
-  passes, refinement/threads proofs). Tracked as the Phase-3 verified-ARM64 work; not a copy-paste.
+  passes, refinement/threads proofs; blob-verified 2026-12-28 — an independent Sonnet
+  review caught our first-published count of 76 as a path-mapping artefact).
+  Tracked as the Phase-3 verified-ARM64 work; not a copy-paste.
 - `rattle/tools/{rattle-mac,release,cargo,python}/` (macOS installer/CI plumbing).
 - `rattle/tools/rattle-wasm/` (WebAssembly support marked experimental and not verified upstream).
 - `rattle/tools/variant-b-llvm/` (experimental alternative LLVM backend; compare with this
