@@ -74,6 +74,12 @@ Where one does not hold yet, the gap is a request below.
   object recurses until the stack ends (`tests/dialect/upcasts`), `TypeId` and `type_name` give a stand-in
   (`dyn_ids`, `type_names`), and `boxed_number`, `objects`, `unions` and `first_programs/bank` do not compile.
   Done when a script compares each program with its `expected.txt` under `qemu-aarch64` and all agree.
+- **Install a native aarch64 Rattle.** The toolchain in `~/.danger/toolchain/aarch64-unknown-linux-gnu`
+  (0.1.28, git_rev 2ba2d2ab) is an x86-64 static binary that this aarch64 machine runs under qemu. A
+  native build from `dev/aarch64-native.sh` (stage 1 and stage 2, about 20 and 33 minutes on 8 cores under
+  qemu) was started in a worktree at 48f2ad83c and left with a partial `build/aarch64-seed/tree` (1.7 GB),
+  not installed. Done when the native toolchain is installed, the MIR explorer agrees with `--explorer
+  local` on the examples, and the time `danger check` saves through it is measured.
 - **Finish RISC-V.** `--target riscv64` builds with the LLVM back end and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
@@ -134,16 +140,20 @@ Where one does not hold yet, the gap is a request below.
   `model.dg --spec Engine --model merge` (one fault) has 20,182,085 states, 9 minutes on 4 threads of a
   busy machine; statemin `sm.dg` passes 4M. `--symmetry` also turns off the threads' invariant checks
   (`expand_from`). Done when stubborn sets and relabeling are built in and those finish in a minute.
-- **Keep fewer bytes for each state.** The tree store holds each state as hash-consed 16-word leaves:
-  pl.dg `--model insert` takes 168 MB at 1M states (168 B a state, against 85 B for the replay log it
-  replaced, which was 2.4x slower), and newengine merge 2.5 GB at 20M (124 B, of 556-word states). The discovery log still has 41 B records and bucket heads beside the
-  tree's root index. Done when the log keeps only parent, choice and process and a state costs under 64 B.
+- **Keep fewer bytes for each state.** A state costs a 16 B record (parent, process, choice), its
+  share of the tree of hash-consed 16-word leaves, and 4 B of root with its index: the progress line
+  says how much of each. newengine merge (556-word states) peaks at 1.41 GB RSS for 20,182,085 states
+  (70 B), and pl.dg `--model insert` at 270 MB for 3M (90 B; tree 39-58 B, index 20-27 B). The index
+  is an open table of 8 B slots kept under 5/8 full. Done when a state costs under 48 B, as LTSmin's
+  compact tree does with 8 B leaves and root numbers that are the index themselves.
 - **Expand while the search commits.** The threads expand a round of 256 states each, then wait while
   this thread decides each step in order (`Explorer::search`), so 8 threads run pl.dg 2.3x faster than
   one, not 8x. Done when expansion of the next round overlaps the commit of this one.
-- **Keep the tree under a memory budget.** `DANGER_STATE_MEMORY_MB` (and a full machine, through
-  `memory::has_room_for`) turns the tree off, and the search goes back to replaying states from the root,
-  about 2.4x slower. Done when the tree spills to disk as the discovery log does.
+- **Keep the tree under a memory budget.** `DANGER_STATE_MEMORY_MB` turns the tree off, and when the
+  machine runs short (`memory::has_room_for`: a quarter of it or of the control group must stay free) the
+  tree stops growing; the log is then made whole again from the tree, and the search goes back to
+  finding states by fingerprints and replaying them from the root, which on newengine drop went from
+  about 20,000 states a second to under 1,000. Done when the tree spills to disk as the log does.
 - **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
 - **Check a spec's variants.** `danger check --spec S --variant V` on a file with only specs is
@@ -151,8 +161,10 @@ Where one does not hold yet, the gap is a request below.
   `check` takes it.
 - **Take `--model` after the other options.** Reported: `--model` after `--no-liveness` or `--max-states`
   fails with "unsupported option --model for this input". Not reproduced with this commit's `danger`:
-  `check pl.dg --max-states 10 --no-liveness --model pin` runs; maybe only the pinned fd6935f1 binary.
-  Done when a test holds every order of the model options.
+  `check pl.dg --max-states 10 --no-liveness --model pin` runs, as does `--no-liveness --spec Engine
+  --model merge0` on newengine `ne.dg`. The same words do come for an option that does not exist
+  (`--invariant`, shape-mod `lc/res/pq_safe`), with a hint about Cargo projects that does not fit a `.dg`
+  file. Done when a test holds every order of the model options and an unknown one is called unknown.
 - **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims
   does not finish in 2M states. Done when it finishes in minutes: the liveness benchmark beside the safety ones.
 - **Name a spec's claims in `expect`.** `expect [] => violates safe` is "unknown rule" for a spec's

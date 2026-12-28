@@ -166,11 +166,12 @@ pub(crate) mod words {
     }
 
     #[inline(never)]
-    pub fn progress(name: &str, states: usize, frontier: usize, line: bool) {
+    pub fn progress(name: &str, states: usize, frontier: usize, (log, tree, index): (usize, usize, usize), line: bool) {
         if line {
             eprint!("\r\x1b[2K  Checking {name}  •  {states} states");
         } else {
-            println!("  {states} states, {frontier} in the frontier");
+            let per = |bytes: usize| bytes / states.max(1);
+            println!("  {states} states, {frontier} in the frontier, {} bytes a state kept (log {}, tree {}, index {})", per(log + tree + index), per(log), per(tree), per(index));
         }
     }
 
@@ -1633,7 +1634,7 @@ impl<M: Model> Explorer<M> {
     }
 
     /// Keeps the packed row of the state just admitted, or else the state itself among the recent ones.
-    fn keep(&mut self, state: Option<Box<M::State>>, root: Option<u32>, step: (usize, usize, usize), cursor: usize) -> io::Result<()> {
+    fn keep(&mut self, state: Option<Box<M::State>>, root: Option<u32>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
         if let (Some(kept), Some(root)) = (&mut self.rows, root) {
             let id = kept.roots.len();
             if id + 1 == self.history.len() && kept.roots.try_reserve(1).is_ok() && kept.index.add(root, id, &kept.roots, kept.tree.may_take()) {
@@ -1641,12 +1642,23 @@ impl<M: Model> Explorer<M> {
                 return Ok(());
             }
         }
+        // From here on the log finds states by their fingerprints.
+        self.fatten(Some(prints))?;
         let state = state.unwrap_or_else(|| self.stepped(step.0, step.1, step.2));
         self.remember(*state, cursor)
     }
 
-    /// Expands the states from `first` on that are ready to: as many as the threads share well, read
-    /// from their rows, or else `first` alone.
+    /// Gives a lean discovery log the fingerprints of each state, summed from its tree, once a state
+    /// has no tree; `last` is the fingerprints of the newest state when it has none.
+    #[inline(never)]
+    fn fatten(&mut self, last: Option<(u64, u64)>) -> io::Result<()> {
+        let (Some(kept), true) = (&self.rows, self.history.is_lean()) else { return Ok(()) };
+        self.history.fatten(|id| match kept.roots.get(id) {
+            Some(&root) => kept.tree.read(root).unwrap_or_else(|| replay_diverged()).prints(),
+            None => last.expect("only the newest state has no tree"),
+        })
+    }
+
     /// Where the round of states to expand from `first` on ends: as many as the threads share well,
     /// of those whose trees are kept, or else `first` alone.
     fn batch_end(&self, first: usize, threads: usize) -> usize {
@@ -1681,15 +1693,20 @@ impl<M: Model> Explorer<M> {
             let (events, rest) = expand::<M>(&state, None, &hand, None, None);
             return Ok(vec![(first, Expansion { state: Some(Box::new((*state).clone())), events, rest })]);
         };
-        let mut prints = Vec::with_capacity(end - first);
-        for id in first..end {
-            let record = self.history.record(id)?;
-            prints.push((record.hash, record.hash2));
+        // A lean log has no fingerprints, and a state's are summed again from its leaves.
+        let mut prints = Vec::new();
+        if !self.history.is_lean() {
+            prints.reserve(end - first);
+            for id in first..end {
+                let record = self.history.record(id)?;
+                prints.push((record.hash, record.hash2));
+            }
         }
         let one = |id: usize, invariants: Option<&[Invariant<M::State>]>| -> (usize, Expansion<M::State>) {
             let read = kept.tree.read(kept.roots[id]).unwrap_or_else(|| replay_diverged());
             let state = Box::new(kept.rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
-            let (events, rest) = expand::<M>(&state, Some((&read, prints[id - first])), &hand, invariants, None);
+            let from = prints.get(id - first).copied().unwrap_or_else(|| read.prints());
+            let (events, rest) = expand::<M>(&state, Some((&read, from)), &hand, invariants, None);
             // A wide state goes on from where its thread stopped, so the search needs it.
             let state = (hand.here || rest.is_some()).then_some(state);
             (id, Expansion { state, events, rest })
@@ -1720,6 +1737,13 @@ impl<M: Model> Explorer<M> {
         let mut shares = done.into_inner().unwrap_or_else(|e| e.into_inner());
         shares.sort_unstable_by_key(|(from, _)| *from);
         Ok(shares.into_iter().flat_map(|(_, expansions)| expansions.0).collect())
+    }
+
+    /// The memory that the search keeps of the states it has seen: the discovery log, the tree, and
+    /// the roots with their index.
+    fn kept_bytes(&self) -> (usize, usize, usize) {
+        let (tree, index) = self.rows.as_ref().map_or((0, 0), |kept| (kept.tree.bytes(), kept.index.bytes() + kept.roots.capacity() * 4));
+        (self.history.bytes(), tree, index)
     }
 
     /// The state of a step that the search kept only as its tree.
@@ -2042,6 +2066,9 @@ impl<M: Model> Explorer<M> {
             let (shape, _) = kept.tree.shape(&words, None)?;
             kept.tree.finish(shape)
         });
+        if init_root.is_some() {
+            self.history.lean();
+        }
         self.admit(init_fp, init_fp2, ROOT, 0, 0)?;
         if let Err(why) = self.record_properties(&init) {
             self.unanswered(&why, 0, None)?;
@@ -2069,7 +2096,7 @@ impl<M: Model> Explorer<M> {
             return Ok(Verdict::Fail);
         }
 
-        self.keep(Some(Box::new(init)), init_root, (0, 0, 0), 0)?;
+        self.keep(Some(Box::new(init)), init_root, (0, 0, 0), (init_fp, init_fp2), 0)?;
         let begun = Instant::now();
         let mut cursor = 0;
         let mut transitions: u64 = 0;
@@ -2179,6 +2206,9 @@ impl<M: Model> Explorer<M> {
                         }
                         // While every state has a root, the roots alone say which state this is, and the
                         // discovery log, which may be on disk, is not read.
+                        if root.is_none() {
+                            self.fatten(None)?;
+                        }
                         let whole = self.rows.as_ref().filter(|kept| kept.roots.len() == self.history.len());
                         let known = if let (Some(kept), Some(root)) = (whole, root) {
                             kept.index.find(root, &kept.roots)
@@ -2221,7 +2251,7 @@ impl<M: Model> Explorer<M> {
                                     return Ok(Verdict::Fail);
                                 }
                                 if self.history.len().is_multiple_of(1_000_000) {
-                                    words::progress(&self.name, self.history.len(), self.history.len() - cursor, show_progress);
+                                    words::progress(&self.name, self.history.len(), self.history.len() - cursor, self.kept_bytes(), show_progress);
                                 }
                                 id
                             }
@@ -2234,7 +2264,7 @@ impl<M: Model> Explorer<M> {
                             }
                         }
                         if known.is_none() {
-                            self.keep(next, root, (current, pid, choice), cursor)?;
+                            self.keep(next, root, (current, pid, choice), (fp, fp2), cursor)?;
                             if !options.allow_slow_storage
                                 && self.history.spilled_records() > 0
                                 && (options.slow_storage)(self.history.reading(), begun)

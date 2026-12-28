@@ -18,16 +18,94 @@ pub(super) const LEAF: usize = 16;
 /// No number: missing from the tree so far.
 const NONE: u32 = u32::MAX;
 
-/// A table from a key's hash to the number of what it names. A slot holds the number plus one in
-/// its low half and the hash's high half above it; zero is empty.
-struct Table {
-    slots: Vec<u64>,
+/// How many words a chunk of [`Chunks`] holds: 8 MiB, a whole number of leaves.
+const CHUNK: usize = 1 << 20;
+
+/// Words kept in chunks that never move, so that adding to them never copies what is there or asks
+/// for as much room again.
+struct Chunks {
+    chunks: Vec<Vec<u64>>,
     len: usize,
+}
+
+impl Chunks {
+    fn new() -> Self {
+        Chunks { chunks: Vec::new(), len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The `n` words from `at`, where `n` divides `CHUNK` and `at` is a multiple of it.
+    #[inline]
+    fn get(&self, at: usize, n: usize) -> Option<&[u64]> {
+        self.chunks.get(at / CHUNK)?.get(at % CHUNK..at % CHUNK + n)
+    }
+
+    /// Adds `words`, which do not cross a chunk's end; false when there is no room.
+    fn push(&mut self, words: &[u64], may_take: fn(u64) -> bool) -> bool {
+        if self.len.is_multiple_of(CHUNK) {
+            let mut chunk = Vec::new();
+            if !may_take(CHUNK as u64 * 8) || chunk.try_reserve_exact(CHUNK).is_err() || self.chunks.try_reserve(1).is_err() {
+                return false;
+            }
+            self.chunks.push(chunk);
+        }
+        self.chunks.last_mut().expect("a chunk with room").extend_from_slice(words);
+        self.len += words.len();
+        true
+    }
+
+    fn bytes(&self) -> usize {
+        self.chunks.len() * CHUNK * 8
+    }
+}
+
+/// How many parts a table is cut into, by the top bits of the hash. Each part grows on its own, so
+/// a table never asks for twice its size at once.
+const SHARDS: usize = 64;
+
+/// A table from a key's hash to the number of what it names, in `SHARDS` parts.
+struct Table {
+    shards: Vec<Shard>,
 }
 
 impl Table {
     fn new() -> Self {
-        Table { slots: vec![0; 1 << 12], len: 0 }
+        Table { shards: (0..SHARDS).map(|_| Shard::new()).collect() }
+    }
+
+    #[inline]
+    fn shard(hash: u64) -> usize {
+        (hash >> 58) as usize
+    }
+
+    #[inline]
+    fn find(&self, hash: u64, same: impl Fn(u32) -> bool) -> Option<u32> {
+        self.shards[Self::shard(hash)].find(hash, same)
+    }
+
+    /// Adds a number that `find` did not find, if there is room.
+    fn add(&mut self, hash: u64, number: u32, hash_of: impl Fn(u32) -> u64, may_take: fn(u64) -> bool) -> bool {
+        self.shards[Self::shard(hash)].add(hash, number, hash_of, may_take)
+    }
+
+    fn bytes(&self) -> usize {
+        self.shards.iter().map(|shard| shard.slots.capacity() * 8).sum()
+    }
+}
+
+/// A part of a table. A slot holds the number plus one in its low half and the hash's high half
+/// above it; zero is empty.
+struct Shard {
+    slots: Vec<u64>,
+    len: usize,
+}
+
+impl Shard {
+    fn new() -> Self {
+        Shard { slots: vec![0; 64], len: 0 }
     }
 
     #[inline]
@@ -155,6 +233,14 @@ impl Read {
     pub fn words(&self) -> &[u64] {
         &self.padded[1..1 + self.padded[0] as usize]
     }
+
+    /// The fingerprints of the row, as `prints` gives them.
+    pub fn prints(&self) -> (u64, u64) {
+        self.padded.chunks(LEAF).enumerate().fold((0, 0), |(a, b), (at, block)| {
+            let (x, y) = leaf_prints(at, block);
+            (a.wrapping_add(x), b.wrapping_add(y))
+        })
+    }
 }
 
 /// The state whose root is a given one, for the states that `roots` names.
@@ -165,6 +251,10 @@ pub(super) struct Index {
 impl Index {
     pub fn new() -> Self {
         Index { table: Table::new() }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.table.bytes()
     }
 
     #[inline]
@@ -182,9 +272,9 @@ impl Index {
 pub(super) struct Tree {
     /// How many leaves a tree has: a power of two.
     leaves: usize,
-    blocks: Vec<u64>,
+    blocks: Chunks,
     block_table: Table,
-    nodes: Vec<u64>,
+    nodes: Chunks,
     node_table: Table,
     may_take: fn(u64) -> bool,
 }
@@ -193,7 +283,12 @@ impl Tree {
     /// A tree for rows a little wider than `width`, or more where its leaves come to a power of two.
     pub fn new(width: usize, may_take: fn(u64) -> bool) -> Self {
         let leaves = (width + width / 8 + 2).div_ceil(LEAF).next_power_of_two().max(2);
-        Tree { leaves, blocks: Vec::new(), block_table: Table::new(), nodes: Vec::new(), node_table: Table::new(), may_take }
+        Tree { leaves, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), may_take }
+    }
+
+    /// The memory that the leaves, the nodes and their tables take.
+    pub fn bytes(&self) -> usize {
+        self.blocks.bytes() + self.block_table.bytes() + self.nodes.bytes() + self.node_table.bytes()
     }
 
     /// The most words a row may have: one says how many follow.
@@ -203,7 +298,12 @@ impl Tree {
 
     #[inline]
     fn block(&self, number: u32) -> &[u64] {
-        &self.blocks[number as usize * LEAF..(number as usize + 1) * LEAF]
+        self.blocks.get(number as usize * LEAF, LEAF).expect("a kept block")
+    }
+
+    #[inline]
+    fn node(&self, number: u32) -> Option<u64> {
+        Some(self.nodes.get(number as usize, 1)?[0])
     }
 
     #[inline]
@@ -214,7 +314,7 @@ impl Tree {
     #[inline]
     fn find_node(&self, left: u32, right: u32) -> Option<u32> {
         let pair = (left as u64) << 32 | right as u64;
-        self.node_table.find(hash_pair(left, right), |n| self.nodes[n as usize] == pair)
+        self.node_table.find(hash_pair(left, right), |n| self.node(n) == Some(pair))
     }
 
     fn add_block(&mut self, block: &[u64]) -> Option<u32> {
@@ -222,18 +322,15 @@ impl Tree {
             return Some(found);
         }
         let number = u32::try_from(self.blocks.len() / LEAF).ok().filter(|&n| n != NONE)?;
-        if self.blocks.len() == self.blocks.capacity() {
-            let more = self.blocks.len().max(1 << 16);
-            if !(self.may_take)(more as u64 * 8) || self.blocks.try_reserve_exact(more).is_err() {
-                return None;
-            }
+        // Kept before the table names it, so that it never names a missing block.
+        if !self.blocks.push(block, self.may_take) {
+            return None;
         }
         let (blocks, table) = (&self.blocks, &mut self.block_table);
-        let hash_of = |n: u32| hash_block(&blocks[n as usize * LEAF..(n as usize + 1) * LEAF]);
+        let hash_of = |n: u32| hash_block(blocks.get(n as usize * LEAF, LEAF).expect("a kept block"));
         if !table.add(hash_block(block), number, hash_of, self.may_take) {
             return None;
         }
-        self.blocks.extend_from_slice(block);
         Some(number)
     }
 
@@ -242,21 +339,17 @@ impl Tree {
             return Some(found);
         }
         let number = u32::try_from(self.nodes.len()).ok().filter(|&n| n != NONE)?;
-        if self.nodes.len() == self.nodes.capacity() {
-            let more = self.nodes.len().max(1 << 16);
-            if !(self.may_take)(more as u64 * 8) || self.nodes.try_reserve_exact(more).is_err() {
-                return None;
-            }
+        if !self.nodes.push(&[(left as u64) << 32 | right as u64], self.may_take) {
+            return None;
         }
         let (nodes, table) = (&self.nodes, &mut self.node_table);
         let hash_of = |n: u32| {
-            let pair = nodes[n as usize];
+            let pair = nodes.get(n as usize, 1).expect("a kept node")[0];
             hash_pair((pair >> 32) as u32, pair as u32)
         };
         if !table.add(hash_pair(left, right), number, hash_of, self.may_take) {
             return None;
         }
-        self.nodes.push((left as u64) << 32 | right as u64);
         Some(number)
     }
 
@@ -370,7 +463,7 @@ impl Tree {
             let below = top - 2 * width;
             for j in 0..width {
                 let number = numbers[top + j] as usize;
-                let &pair = self.nodes.get(number)?;
+                let pair = self.node(number as u32)?;
                 numbers[below + 2 * j] = (pair >> 32) as u32;
                 numbers[below + 2 * j + 1] = pair as u32;
             }
@@ -379,7 +472,7 @@ impl Tree {
         }
         let mut padded = Vec::with_capacity(self.leaves * LEAF);
         for &number in &numbers[..self.leaves] {
-            padded.extend_from_slice(self.blocks.get(number as usize * LEAF..(number as usize + 1) * LEAF)?);
+            padded.extend_from_slice(self.blocks.get(number as usize * LEAF, LEAF)?);
         }
         usize::try_from(padded[0]).ok().filter(|&n| n <= self.capacity())?;
         Some(Read { padded, numbers })

@@ -185,7 +185,10 @@ equal nodes are stored once, so two states are equal exactly when their roots ar
 changes a few words adds a few nodes. The fingerprint is a sum over leaves, so a step's is the
 parent's with its changed leaves taken out and put back. A table from root to state number answers
 "seen before?" without the discovery log, and a state to expand is read back from its root instead
-of replayed. Threads (`DANGER_CHECK_THREADS`, one per core by default) take 256 states each per
+of replayed. The log then keeps 16 bytes a state, the parent, process and choice, in chunks that never
+move, and the tree keeps its leaves and nodes in 8 MiB chunks and its tables in 64 parts, so nothing
+asks for twice its size at once. If the tree runs out of room, the log gets each state's
+fingerprints back from its tree and the search goes on as below. Threads (`DANGER_CHECK_THREADS`, one per core by default) take 256 states each per
 round. They step them, cut the rows and check the invariants, and this thread then decides each step
 in breadth-first order, so state numbers, counts and traces are the same for any number of threads.
 A spec's action makes all of its steps at once (`Model::steps`), so the

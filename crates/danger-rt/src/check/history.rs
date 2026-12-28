@@ -136,6 +136,57 @@ pub(super) struct History {
     directory: PathBuf,
     limit: u64,
     reserve: u64,
+    /// The records of a search that finds its states by their trees, see `History::lean`.
+    lean: Option<Slims>,
+}
+
+/// A record without fingerprints or a link: the process in the top byte of the parent's number,
+/// and the choice.
+#[derive(Clone, Copy)]
+struct Slim {
+    parent: u64,
+    choice: u64,
+}
+
+/// How many slim records a chunk holds. Chunks never move, so the log never needs twice its size
+/// to grow.
+const SLIM_CHUNK: usize = 1 << 16;
+const SLIM_PARENT: u64 = (1 << 56) - 1;
+
+#[derive(Default)]
+struct Slims {
+    chunks: Vec<Vec<Slim>>,
+    len: usize,
+}
+
+impl Slim {
+    fn record(self) -> Record {
+        let parent = self.parent & SLIM_PARENT;
+        let parent = if parent == SLIM_PARENT { ROOT } else { parent as usize };
+        Record { hash: 0, hash2: 0, link: ROOT, parent, choice: self.choice as usize, pid: (self.parent >> 56) as u8 }
+    }
+}
+
+impl Slims {
+    fn get(&self, id: usize) -> Record {
+        self.chunks[id / SLIM_CHUNK][id % SLIM_CHUNK].record()
+    }
+
+    fn push(&mut self, parent: usize, pid: usize, choice: usize) -> io::Result<()> {
+        let parent = if parent == ROOT { SLIM_PARENT } else { parent as u64 };
+        if parent > SLIM_PARENT || pid > u8::MAX as usize {
+            return Err(io::Error::other("state IDs no longer fit a slim record"));
+        }
+        if self.len.is_multiple_of(SLIM_CHUNK) {
+            let mut chunk = Vec::new();
+            chunk.try_reserve_exact(SLIM_CHUNK).map_err(io::Error::other)?;
+            self.chunks.try_reserve(1).map_err(io::Error::other)?;
+            self.chunks.push(chunk);
+        }
+        self.chunks.last_mut().expect("a chunk with room").push(Slim { parent: parent | (pid as u64) << 56, choice: choice as u64 });
+        self.len += 1;
+        Ok(())
+    }
 }
 
 fn mib(name: &str, default: u64) -> io::Result<u64> {
@@ -196,6 +247,7 @@ impl History {
             heads: vec![Bucket::EMPTY; block.min(1024)],
             previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32, may_take: |_| false, reading: Cell::default(),
             disk: None, graph_bytes: 0, rows: None, rows_disabled: limit == 0, directory, limit, reserve: 4096 * MIB as u64,
+            lean: None,
         }
     }
 
@@ -210,8 +262,47 @@ impl History {
         self.snapshot_bytes
     }
 
+    /// The memory that the records in memory and the bucket heads take.
+    pub fn bytes(&self) -> usize {
+        let slim = self.lean.as_ref().map_or(0, |lean| lean.chunks.len() * SLIM_CHUNK * size_of::<Slim>());
+        (self.previous.capacity() + self.current.capacity()) * size_of::<Record>() + self.heads.capacity() * size_of::<Bucket>() + slim
+    }
+
+    /// Keeps only each record's parent, process and choice, for a search that finds a state by its
+    /// tree and not by its fingerprints: 16 bytes a state, with no buckets. `find` is then not to be
+    /// asked until `fatten` gives the fingerprints back.
+    pub fn lean(&mut self) {
+        if self.len() == 0 {
+            self.lean = Some(Slims::default());
+        }
+    }
+
+    pub fn is_lean(&self) -> bool {
+        self.lean.is_some()
+    }
+
+    /// Makes a lean log whole again, with each state's fingerprints from `prints`.
+    pub fn fatten(&mut self, mut prints: impl FnMut(usize) -> (u64, u64)) -> io::Result<()> {
+        let Some(mut lean) = self.lean.take() else { return Ok(()) };
+        let mut id = 0;
+        // Each chunk goes as soon as it is copied, so the log never takes both forms whole.
+        lean.chunks.reverse();
+        while let Some(chunk) = lean.chunks.pop() {
+            for slim in chunk {
+                let record = slim.record();
+                let (hash, hash2) = prints(id);
+                self.push(hash, hash2, record.parent, record.pid as usize, record.choice)?;
+                id += 1;
+            }
+        }
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
-        self.spilled + self.previous.len() + self.current.len()
+        match &self.lean {
+            Some(lean) => lean.len,
+            None => self.spilled + self.previous.len() + self.current.len(),
+        }
     }
 
     /// How many discovery records live in the state file, not in memory.
@@ -221,6 +312,9 @@ impl History {
 
     #[inline]
     pub fn record(&self, id: usize) -> io::Result<Record> {
+        if let Some(lean) = &self.lean {
+            return Ok(lean.get(id));
+        }
         if id >= self.spilled {
             let offset = id - self.spilled;
             if offset < self.previous.len() {
@@ -261,6 +355,7 @@ impl History {
 
     #[inline]
     pub fn find(&self, hash: u64, hash2: u64, mut equal: impl FnMut(usize) -> io::Result<bool>) -> io::Result<Option<usize>> {
+        assert!(self.lean.is_none(), "a lean discovery log has no fingerprints to find a state by");
         let bucket = self.heads[hash as usize & (self.heads.len() - 1)];
         let required = Bucket::mask(hash);
         if bucket.bits & required != required {
@@ -305,6 +400,10 @@ impl History {
 
     pub fn push(&mut self, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
         let id = self.len();
+        if let Some(lean) = &mut self.lean {
+            lean.push(parent, pid, choice)?;
+            return Ok(id);
+        }
         if id == ROOT {
             return Err(io::Error::other("state IDs no longer fit the host address width"));
         }
@@ -576,6 +675,34 @@ mod tests {
             assert!(snapshot >= cache, "{bytes}");
             assert_eq!(buckets * head + block * 2 * record + snapshot, bytes, "{bytes}");
         }
+    }
+
+    #[test]
+    fn a_lean_log_keeps_the_moves_and_fattens_into_one_that_finds() -> io::Result<()> {
+        let hash = |i: usize| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let n = SLIM_CHUNK + 10;
+        // Blocks that hold the whole log once it is fat, as there is no disk to spill to.
+        let mut log = History::with_settings(1 << 17, PathBuf::new(), 0);
+        log.lean();
+        assert!(log.is_lean());
+        for i in 0..n {
+            assert_eq!(log.push(0, 0, if i == 0 { ROOT } else { i / 2 }, i % 64, i * 3)?, i);
+        }
+        assert_eq!(log.len(), n);
+        let record = log.record(n - 1)?;
+        assert_eq!((record.parent, record.pid as usize, record.choice), ((n - 1) / 2, (n - 1) % 64, (n - 1) * 3));
+        assert_eq!(log.record(0)?.parent, ROOT);
+        let lean = log.moves(n - 1)?;
+        assert_eq!(size_of::<Slim>(), 16);
+        assert!(log.bytes() <= n.div_ceil(SLIM_CHUNK) * SLIM_CHUNK * 16 + 1024 * size_of::<Bucket>(), "no buckets to grow and no doubling");
+        log.fatten(|id| (hash(id), !hash(id)))?;
+        assert!(!log.is_lean());
+        assert_eq!(log.len(), n);
+        assert_eq!(log.moves(n - 1)?, lean);
+        for id in [0, 1, SLIM_CHUNK - 1, SLIM_CHUNK, n - 1] {
+            assert_eq!(log.find(hash(id), !hash(id), |_| Ok(true))?, Some(id));
+        }
+        Ok(())
     }
 
     #[test]
