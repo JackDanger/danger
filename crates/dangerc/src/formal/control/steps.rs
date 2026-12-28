@@ -658,26 +658,11 @@ fn stepped(program: &Program) -> Vec<BTreeSet<String>> {
 }
 
 fn positions(all: &[Location<'_>], labels: &BTreeMap<String, Vec<u64>>) -> Vec<Position> {
-    let names: Vec<(u64, String, Option<String>)> = all
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.boundary)
-        .map(|(k, l)| {
-            let text = if matches!(l.head, Head::Lock { .. }) { l.text.split(" {").next().unwrap_or(&l.text) } else { &l.text };
-            let label = l.label.clone().filter(|name| labels[name].len() == 1);
-            (k as u64, text.trim_end_matches([';', ' ']).to_owned(), label)
-        })
-        .collect();
-    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-    names
-        .iter()
-        .map(|(at, statement, label)| {
-            let nth = seen.entry(statement).or_default();
-            *nth += 1;
-            let several = names.iter().filter(|(_, s, _)| s == statement).count() > 1;
-            Position { at: *at, label: label.clone(), statement: statement.clone(), nth: several.then_some(*nth) }
-        })
-        .collect()
+    let here: Vec<(usize, &Location<'_>)> = all.iter().enumerate().filter(|(_, l)| l.boundary).collect();
+    let names: Vec<&str> = here.iter().map(|(_, l)| crate::positions::name(&l.text, matches!(l.head, Head::Lock { .. }))).collect();
+    let numbers = crate::positions::numbered(&names);
+    let label = |l: &Location<'_>| l.label.clone().filter(|name| labels[name].len() == 1);
+    here.iter().zip(&names).zip(numbers).map(|(((k, l), statement), nth)| Position { at: *k as u64, label: label(l), statement: (*statement).to_owned(), nth }).collect()
 }
 
 const ASSIGNS: [&str; 9] = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];

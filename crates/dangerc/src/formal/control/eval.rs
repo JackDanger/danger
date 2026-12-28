@@ -2552,8 +2552,7 @@ impl<'w> Eval<'w> {
         Ok(Val::Int { signed: of_sign, t: sum })
     }
 
-    /// `p.at("STATEMENT")`, `p.at("STATEMENT", NTH)` and `p.added(WORD)`, which only facts use. An
-    /// access also stands for the statements that keep what it returns.
+    /// `p.at("STATEMENT")`, `p.at("STATEMENT", NTH)`, and `p.added(WORD)`, which only facts use.
     fn stands(&mut self, on: &Val, name: &str, args: &[Expr], line: u32) -> Result<Val> {
         let k = match on {
             Val::Proc(k) => *k,
@@ -2579,12 +2578,8 @@ impl<'w> Eval<'w> {
             ("at", [ExprKind::Text(text), ExprKind::Int(n, _)]) => (text, usize::try_from(*n).ok()),
             _ => return refuse(line, format!("`.{name}(..)` with these arguments")),
         };
-        let wanted = crate::lexer::lex(statement).map_or_else(|_| statement.clone(), |t| crate::lexer::pretty(&t));
-        let whole = shape.places.iter().any(|p| p.statement == wanted);
-        let access = ["fetch ", "load ", "swap ", "cas "].iter().any(|op| wanted.starts_with(op));
-        let read = |p: &Place| !whole && access && p.statement.strip_suffix(wanted.as_str()).is_some_and(|before| before.ends_with("= "));
-        let same = shape.places.iter().filter(|p| p.statement == wanted || read(p));
-        let at: Vec<u64> = same.filter(|p| nth.is_none() || p.nth == nth || (p.nth.is_none() && nth == Some(1))).map(|p| p.at).collect();
+        let (names, numbers): (Vec<&str>, Vec<Option<usize>>) = shape.places.iter().map(|p| (p.statement.as_str(), p.nth)).unzip();
+        let at: Vec<u64> = crate::positions::meant(&names, &numbers, statement, nth).into_iter().map(|k| shape.places[k].at).collect();
         if at.is_empty() {
             let known: Vec<String> = shape.places.iter().map(|p| format!("`{}`", p.statement)).collect();
             return refuse(line, format!("the position \"{statement}\", which `{}` does not have. It stops at {}", shape.name, known.join(", ")));

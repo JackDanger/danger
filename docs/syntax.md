@@ -96,7 +96,7 @@ that a model has no such state. Declare what changes `shared`.
 | `announce EXPR;` | no | Feeds every `monitor` that observes `EXPR`'s type |
 | `ghost { .. }` / `ghost let x: T = e;` | no | Erased natively; may read real state, never write it |
 | `assert e;` | no | |
-| `label NAME;` | yes | Names a point for `proc[i].at(NAME)` |
+| `label NAME;` | yes | Names a point for `proc[i].at(NAME)`. A claim can also name a point by the statement that comes next, as in `proc[i].at("store x = 1")`, or `.at("store x = 1", 2)` for the second of several alike |
 | `if`, `while`, `loop`, `for x: T in LO..HI`, `match`, `break`, `continue`, `return`, any Rattle statement | | |
 
 **Interleaving and model state**

@@ -202,6 +202,32 @@ fn a_proof_within_a_constraint_on_a_param_says_so_and_only_where_it_needs_it() {
 }
 
 #[test]
+fn a_claim_names_a_position_by_its_statement() {
+    let p = Project::new("position");
+    let source = |claims: &str| {
+        format!(
+            "shared x: u8 = 0;\nshared m: Mutex<u8> = 0;\nproc w {{ store x = 1; lock g = m {{ *g = 1; }} let t = load x; store x = 1; }}\n\
+             proc q {{ store x = 1; }}\n{claims}"
+        )
+    };
+    let good = "invariant first: !w.at(\"store x = 1\", 1) || !w.at(\"store x = 1\", 2);\n\
+                invariant read: !w[0].at(\"load x\") || *m == 1;\ninvariant locked: !w[0].at(\"lock g = m\") || x == 1;\n\
+                property ends: eventually w.at(\"store x = 1\", 2);\n";
+    let run = p.run(&source(good), &["check"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    let bad = p.run(&source("invariant never: !w.at(\"store x = 1\", 2);"), &["check"]);
+    assert!(bad.code == 1 && bad.text.contains("never"), "{}", bad.text);
+    for (claim, why) in [
+        ("w.at(\"store x = 2\")", "`w` does not stop before a statement `store x = 2`"),
+        ("w.at(\"store x = 1\", 3)", "number 3"),
+        ("q.at(\"load x\")", "`q` does not stop before a statement `load x`"),
+    ] {
+        let run = p.run(&source(&format!("invariant wrong: !{claim};")), &["check"]);
+        assert!(run.code == 4 && run.text.contains("m.dg:5") && run.text.contains(why) && run.text.contains("`store x = 1`"), "{claim}\n{}", run.text);
+    }
+}
+
+#[test]
 fn an_acceptance_excuses_a_gap_and_goes_stale_with_it() {
     let p = Project::new("accept");
     let accepts: String = ["small", "panic", "overflow", "deadlock", "leak"].map(|id| format!("accept {id}: \"why {id}\";\n")).concat();

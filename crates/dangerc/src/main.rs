@@ -36,6 +36,7 @@ mod repeat_payload;
 mod single_slot;
 mod ops;
 mod parser;
+mod positions;
 mod quick;
 mod search;
 mod sema;

@@ -420,7 +420,7 @@ or dropped. A wrong, stale or hostile file can cost time or leave a claim
 unproved. It never proves a false one. `check` never writes the file.
 
 A fact is one predicate in the syntax of a `lemma`, without `let`, `if` or
-calls that choose. It can also say:
+calls that choose. A claim in the file can name a position the same way. A fact can also say:
 
 | Form | Meaning |
 |---|---|

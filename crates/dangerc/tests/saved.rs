@@ -225,6 +225,8 @@ fn a_suggested_fact_gets_one_word_for_an_answer() {
     assert!(escaped.contains("next: danger prove m.dg --try 'n != 5' --try '"), "{escaped}");
     let wrong = dir.prove(&["--try", "n < 4"], 2);
     assert!(wrong.contains("false: this run contradicts it") && wrong.contains("n == 4"), "{wrong}");
+    let placed = dir.prove(&["--try", "!p[1].at(\"fetch n += 2\") || n < 4"], 2);
+    assert!(placed.contains("false: this run contradicts it"), "{placed}");
     let idle = dir.prove(&["--try", "n >= 0"], 2);
     assert!(idle.contains("insufficient: ") && idle.contains("next: "), "{idle}");
     assert!(dir.prove(&["--try", "missing == 1"], 2).contains("refused: "));

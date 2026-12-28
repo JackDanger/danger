@@ -6,6 +6,7 @@ use crate::diag::{Error, Result};
 use crate::gen;
 use crate::lexer::{line_mark, render, Token};
 use crate::messages::{Remembered, Seen};
+use crate::positions::Points;
 use crate::rename::{arm_parts, binders};
 use crate::sema::{free_identifiers, Hoisted, ProcInfo, Symbols};
 
@@ -24,6 +25,8 @@ struct Block {
     describe: String,
     boundary: bool,
     head: String,
+    /// Whether the step from here takes a lock.
+    locks: bool,
     label: Option<String>,
     /// Whether only a broken program of an audit runs it.
     broken: bool,
@@ -121,7 +124,9 @@ pub fn generated(
     let remembered = Remembered::of(program, &symbols.message_types);
     let remembers = (remembered.any(Seen::Sent), remembered.any(Seen::Received));
     let helpers = remembered.code(program);
-    let program = &crate::messages::expand(program);
+    let mut program = crate::messages::expand(program);
+    let points = Points::take(&mut program);
+    let program = &program;
     let tracked = symbols.weak_orderings();
     let mut out = String::from(gen::LINT_ALLOWS);
     // See `quick.rs`: the same search, already compiled in the runtime.
@@ -251,7 +256,11 @@ pub fn generated(
         out.push_str(&spec_code(spec)?);
     }
 
-    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers)).collect::<Result<Vec<_>>>()?;
+    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers, &points)).collect::<Result<Vec<_>>>()?;
+    let (steps, stops): (Vec<String>, Vec<Vec<String>>) = steps.into_iter().unzip();
+    if audit.is_none() {
+        points.check(&program.procs.iter().map(|p| p.name.as_str()).zip(stops).collect::<Vec<_>>())?;
+    }
     out.extend(steps.iter().map(String::as_str));
 
     out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct __State {\n    pub g: __Globals,\n");
@@ -305,7 +314,7 @@ pub fn generated(
     Ok(out)
 }
 
-fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembers: (bool, bool)) -> Result<String> {
+fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembers: (bool, bool), points: &Points) -> Result<(String, Vec<String>)> {
     let mut lowerer =
         Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new(), broken: 0, audit, retry: None, remembers };
     let entry = lowerer.new_block(proc.line, "start".into(), true);
@@ -332,18 +341,22 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     writeln!(out, "    pub fn started(&self) -> bool {{ self.pc != {entry} }}").unwrap();
     out.push_str("    pub fn panicked(&self) -> bool { false }\n");
 
-    let mut labels: Vec<(&str, Vec<usize>)> = Vec::new();
+    let mut methods: Vec<(String, Vec<usize>)> = Vec::new();
     for (id, b) in lowerer.blocks.iter().enumerate() {
         if let Some(l) = &b.label {
-            match labels.iter_mut().find(|(name, _)| name == l) {
+            let method = format!("at_{l}");
+            match methods.iter_mut().find(|(name, _)| *name == method) {
                 Some((_, ids)) => ids.push(id),
-                None => labels.push((l, vec![id])),
+                None => methods.push((method, vec![id])),
             }
         }
     }
-    for (label, ids) in &labels {
-        let pcs: Vec<String> = ids.iter().map(|i| format!("self.pc == {i}")).collect();
-        writeln!(out, "    pub fn at_{label}(&self) -> bool {{ {} }}", pcs.join(" || ")).unwrap();
+    let stops: Vec<(usize, String)> = lowerer.blocks.iter().enumerate().filter(|(_, b)| b.boundary).map(|(id, b)| (id, crate::positions::name(&b.describe, b.locks).to_owned())).collect();
+    let (ids, stops): (Vec<usize>, Vec<String>) = stops.into_iter().unzip();
+    methods.extend(points.methods(&stops).into_iter().map(|(name, at)| (name, at.into_iter().map(|k| ids[k]).collect())));
+    for (method, ids) in &methods {
+        let pcs = if ids.is_empty() { "false".to_owned() } else { ids.iter().map(|i| format!("self.pc == {i}")).collect::<Vec<_>>().join(" || ") };
+        writeln!(out, "    pub fn {method}(&self) -> bool {{ {pcs} }}").unwrap();
     }
     out.push_str("}\n\n");
     if proc.index.is_none() {
@@ -353,7 +366,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
         // name. The labels have to be reachable through the set for those references to
         // compile; the set carries them through to its single instance. Indexed procs keep
         // refusing a bare `p.at(...)`: without an index there is no single instance to name.
-        let methods: Vec<String> = labels.iter().map(|(label, _)| format!("at_{label}")).chain(["started".into(), "done".into(), "panicked".into()]).collect();
+        let methods: Vec<String> = methods.into_iter().map(|(name, _)| name).chain(["started".into(), "done".into(), "panicked".into()]).collect();
         let signatures: String = methods.iter().map(|m| format!("    fn {m}(&self) -> bool;\n")).collect();
         let bodies: String = methods.iter().map(|m| format!("    fn {m}(&self) -> bool {{ self.first().unwrap().{m}() }}\n")).collect();
         writeln!(out, "pub trait {n}_Labels {{\n{signatures}}}\n\nimpl {n}_Labels for Vec<__{n}Locals> {{\n{bodies}}}\n\n").unwrap();
@@ -439,7 +452,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
         }
     }
     out.push_str("    __status\n}\n\n");
-    Ok(out.replace("__dg_choose (", "__o.choose_range ("))
+    Ok((out.replace("__dg_choose (", "__o.choose_range ("), stops))
 }
 
 fn empty_value(ty: &str) -> &'static str {
@@ -484,6 +497,7 @@ impl Lowerer<'_> {
             boundary,
             head: String::new(),
             label: None,
+            locks: false,
             broken: self.broken > 0,
             retry: self.retry.clone(),
             guards: self.guards.clone(),
@@ -792,6 +806,7 @@ impl Lowerer<'_> {
                         Ok(_) => String::new(),
                         Err(_) => format!(" if {number} < 64 {{ __step_acquired |= 1u64 << {number}; }}"),
                     };
+                    let first = self.blocks.len();
                     let free = matches!(hold, Hold::Ignored | Hold::Torn(..));
                     let head = if free { condition } else { format!(
                         "if __g.{lock}__owner{at}.is_some() {{ break 'run __Status::BlockedOnLock; }} {condition}__g.{lock}__owner{at} = Some(__me);{hb}{noted}"
@@ -812,6 +827,7 @@ impl Lowerer<'_> {
                         self.guards.push(held.clone());
                         self.boundary(cur, s, head)
                     };
+                    self.blocks[first..].iter_mut().for_each(|b| b.locks = true);
                     let last = self.lower(body, acquired)?;
                     self.guards.pop();
                     let unlock = self.unlock(&held);

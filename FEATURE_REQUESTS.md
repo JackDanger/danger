@@ -233,8 +233,6 @@ Where one does not hold yet, the gap is a request below.
   processes between two counters. The search for the declared claims uses only the counts that a claim
   or a fact names, so another waits for
   `--try '(0..N).filter(|i| p[*i].at("STATEMENT")).count() as u64 == WORD'`.
-- **Refute a fact that names a position.** A run that breaks `p[a].at("STATEMENT")` is reported as
-  `not_confirmed`, because the explorer reads labels only. Done when the replay reads both.
 - **Decide pure claims that multiply.** A claim about params alone is one query, but Z3 stalls where two
   64-bit params are multiplied: `A.wrapping_mul(B) != 9223372036854775783` for factors below 2^32 ends
   undecided at the work limit. Done when such a claim is split by the high bits of a param, or goes to
