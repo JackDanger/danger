@@ -675,7 +675,15 @@ fn builtin_claims_hold_beside_sets_and_messages() {
         parsed.apply_model(None).unwrap();
         control::findings(&parsed, budget).into_iter().filter_map(|f| f.certificate).collect::<Vec<_>>()
     };
-    for seed in first..first + count {
+    let mut count = count;
+    for seed in first..first + 6 * count {
+        let met = proved.iter().chain(&broken).all(|n: &u64| *n > 0);
+        if seed >= first + count {
+            if met {
+                break;
+            }
+            count += 1;
+        }
         let mut rng = Rng::new(seed);
         let mut program = messages::Program::random(&mut rng, seed % 2 == 0);
         for _ in 0..if seed % 3 == 0 { 0 } else { 12 } {

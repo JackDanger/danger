@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use super::super::eval::{ProcShape, Val};
 use super::super::facts::{choices, view, Arith, Atom, End, Fact, Order, Said, Shape, View, Who, Word, OWN};
-use super::super::mail::{readings, scalars, words, Family, Seen, Side, BEHIND, HEADER};
+use super::super::mail::{readings, scalars, words, Seen, Side, BEHIND, HEADER};
 use super::super::steps::witness::ghostly;
 use super::super::steps::System;
 use super::super::term::{signed, Scalar, Terms};
@@ -169,7 +169,7 @@ pub fn under(when: &[String], body: Option<&str>) -> String {
 }
 
 /// Whether a process has the word `name` from the network, and not from its own code.
-fn of_network(name: &str) -> bool {
+pub fn of_network(name: &str) -> bool {
     let words = Seen::ALL.iter().map(|s| s.word()).chain([BEHIND]);
     words.into_iter().any(|s| name.strip_prefix("__").and_then(|n| n.strip_prefix(s)).is_some_and(|n| n.starts_with('(')))
 }
@@ -215,7 +215,7 @@ impl Writer<'_, '_> {
 
     /// The message of the fact, with every part that it names. As a pattern it leaves out the rest,
     /// and as a value it has none to leave out.
-    fn message(&self, said: &Said, seen: Seen, pattern: bool) -> Option<String> {
+    fn message(&self, said: &Said, pattern: bool) -> Option<String> {
         let world = &self.system.world;
         let f = &world.mail.families[said.family];
         let mut fields = Vec::new();
@@ -248,11 +248,7 @@ impl Writer<'_, '_> {
         };
         if !pattern || self.parts.contains(&2) || matches!(said.end, End::Sender) && !self.picked.is_empty() {
             let [set] = self.sender(said)?[..] else { return None };
-            if seen == Seen::Sent || f.signed {
-                out.push_str(&format!(" from {}", end(set, 2)));
-            } else if pattern || world.procs[set].domain.is_some() {
-                return None;
-            }
+            out.push_str(&format!(" from {}", end(set, 2)));
         }
         out.push_str(&format!(" to {}", end(f.to, 0)));
         Some(out)
@@ -290,7 +286,7 @@ impl Writer<'_, '_> {
         let ends = match (t.keep.as_slice(), who) {
             ([], None) => format!("to {to}"),
             ([0], Some(who)) => format!("to {who}"),
-            ([1, 2], Some(who)) if t.seen == Seen::Sent || f.signed => format!("from {who} to {to}"),
+            ([1, 2], Some(who)) => format!("from {who} to {to}"),
             _ => return None,
         };
         Some(format!("{}({} {ends})", t.seen.word(), f.path))
@@ -368,10 +364,9 @@ impl Writer<'_, '_> {
             Word::Copies | Word::Taken => {
                 let said = self.fact.said.as_ref()?;
                 let all = words(&system.world, &system.world.mail.families[said.family]).len();
-                let from = said.seen == Seen::Sent || system.world.mail.families[said.family].signed;
-                self.parts.extend((0..all).filter(|k| *k != 1 && (*k != 2 || from)));
+                self.parts.extend((0..all).filter(|k| *k != 1));
                 let seen = if *w == Word::Copies { Seen::Waiting } else { Seen::Received };
-                format!("{}({})", seen.word(), self.message(said, seen, false)?)
+                format!("{}({})", seen.word(), self.message(said, false)?)
             }
             Word::Wide(w, width) | Word::Sized(w, width) => format!("({} as u{width})", self.word(w, None)?),
             Word::Sum(more, less) => {
@@ -453,10 +448,6 @@ fn order(op: Order) -> &'static str {
 /// What a fact without a source text is about.
 pub fn subject(system: &System<'_>, fact: &Fact) -> String {
     let world = &system.world;
-    let unordered = |f: &Family| format!("which process sent a `{}` that waits in the `unordered` mailbox of `{}`", f.path, world.procs[f.to].name);
-    if let Some(f) = fact.said.as_ref().filter(|s| s.seen != Seen::Sent).map(|s| &world.mail.families[s.family]).filter(|f| !f.signed) {
-        return unordered(f);
-    }
     let words = fact.any.iter().flat_map(|a| match a {
         Atom::Is(w, _) => vec![w],
         Atom::Compare(_, a, b) => vec![a, b],
@@ -466,9 +457,6 @@ pub fn subject(system: &System<'_>, fact: &Fact) -> String {
         let k = (0..world.mail.tracked.len()).find(|k| world.mail.beside(world, *k) == *name || world.mail.name(world, *k) == *name);
         if let Some(t) = k.map(|k| &world.mail.tracked[k]) {
             let f = &world.mail.families[t.family];
-            if t.seen != Seen::Sent && !f.signed && t.keep.contains(&2) {
-                return unordered(f);
-            }
             return format!("how many `{}` the network holds for some processes only", f.path);
         }
         if let Some(of) = name.strip_suffix(VARIANT) {
@@ -563,7 +551,7 @@ fn texts(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Opti
     });
     let mut body = under(&when, body.as_deref());
     if let Some(said) = &fact.said {
-        body = format!("forall {} in {} {{ {body} }}", w.message(said, said.seen, true)?, said.seen.word());
+        body = format!("forall {} in {} {{ {body} }}", w.message(said, true)?, said.seen.word());
     }
     let (own, shared): (Vec<_>, Vec<_>) = fact.cells.iter().enumerate().partition(|(_, array)| array.starts_with(OWN));
     let over = |mut out: String, arrays: Vec<(usize, &String)>| {

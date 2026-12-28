@@ -324,7 +324,7 @@ fn boxes<'p>(program: &'p Program, asked: &Asked) -> Vec<(&'p Proc, &'p Mailbox)
         .collect()
 }
 
-fn check_one(program: &Program, asked: &Asked) -> Result<()> {
+fn check_one(program: &Program, asked: &Asked, explored: bool) -> Result<()> {
     let fail = |what: String| Err(Error::at(asked.line, what));
     for end in [&asked.from, &asked.to].into_iter().flatten() {
         let Some(proc) = program.procs.iter().find(|p| p.name == end.name) else {
@@ -351,9 +351,9 @@ fn check_one(program: &Program, asked: &Asked) -> Result<()> {
         if earlier.type_name() != asked.type_name() {
             return fail(format!("`{}` and `{}` are not kinds of one message type", asked.path, earlier.path));
         }
-        check_one(program, &earlier)?;
+        check_one(program, &earlier, explored)?;
     }
-    if asked.from.is_some() && asked.seen != Seen::Sent {
+    if explored && asked.from.is_some() && asked.seen != Seen::Sent {
         if let Some((proc, _)) = found.iter().find(|(_, m)| m.unordered) {
             return fail(format!(
                 "`{}(..)` cannot ask who sent a message to `{}`: an `unordered` mailbox does not say. Ask `sent(..)`, or carry the sender in the message",
@@ -386,9 +386,10 @@ fn check_one(program: &Program, asked: &Asked) -> Result<()> {
     Ok(())
 }
 
-/// Whether every message that `tokens` names is one that `program` could send.
+/// Whether every message that the fact `tokens` names is one that `program` could send. Only the
+/// prover reads a fact, and it knows who sent each message, also in an `unordered` mailbox.
 pub fn fits(program: &Program, tokens: &[Token]) -> Result<()> {
-    asked(tokens).iter().try_for_each(|a| check_one(program, a))
+    asked(tokens).iter().try_for_each(|a| check_one(program, a, false))
 }
 
 pub fn claims(program: &Program) -> Vec<&Tokens> {
@@ -401,7 +402,7 @@ pub fn claims(program: &Program) -> Vec<&Tokens> {
 
 pub fn check(program: &Program) -> Result<()> {
     for tokens in claims(program) {
-        fits(program, tokens)?;
+        asked(tokens).iter().try_for_each(|a| check_one(program, a, true))?;
     }
     let constraints = program.models.iter().flat_map(|m| &m.constraints);
     let maps = program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e));

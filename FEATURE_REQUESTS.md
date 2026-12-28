@@ -172,8 +172,6 @@ Where one does not hold yet, the gap is a request below.
 - **Check a saved proof about messages in seconds.** `danger prove --check` took 25 s for
   `examples/two_phase_commit.dg` and 52 s for `examples/termination.dg`, where the full search took 84 s
   and 66 s, on a busy machine. Done when a query encodes only the messages that its step sends or reads.
-- **Save facts about who sent a waiting message.** The search can use the sender of a message that waits
-  in an `unordered` mailbox, but no claim can say it, so `danger prove` saves nothing for such a proof.
 - **Name a removed place alike in `check` and `prove`.** `danger check` rejects `x.at("LOCATION")` in a lemma once its
   reduction removes that place, and `danger prove` accepts it. Done when both accept it.
 - **Take `.mine` in the AnTT half.** `danger check stale_generation.dg --prove` refuses the file, because the

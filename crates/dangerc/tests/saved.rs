@@ -168,6 +168,25 @@ fn a_long_array_of_a_process_is_read_off_the_runs() {
     Dir::new("half-filled", &filled("1")).prove(&[], 1);
 }
 
+/// An `unordered` mailbox does not say who sent a message, so a claim cannot ask. A fact can.
+#[test]
+fn a_fact_says_who_sent_a_message_that_waits() {
+    for kind in ["", "(unordered)"] {
+        let source = format!(
+            "enum M {{ A }}\nshared turn: u64 = 0;\nproc q[w in 0..2] {{\n    send to sink: M::A;\n    store turn = 1;\n}}\n\
+             proc sink mailbox<M>{kind} {{\n    loop {{ receive {{ M::A => {{}} }} }}\n}}\ninvariant few: waiting(M::A to sink) <= 2;\n"
+        );
+        let dir = Dir::new(if kind.is_empty() { "sender" } else { "sender-unordered" }, &source);
+        let text = dir.prove(&[], 0);
+        assert!(text.contains("waiting(M::A from q[a] to sink) == 0"), "{text}");
+        dir.prove(&["--check"], 0);
+        let claimed = source.replace("waiting(M::A to sink) <= 2", "forall w in 0..2 { waiting(M::A from q[w] to sink) <= 1 }");
+        let (code, text) = Dir::new("sender-claimed", &claimed).run("prove", &[]);
+        assert_eq!(code == 0, kind.is_empty(), "{text}");
+        assert!(kind.is_empty() || text.contains("cannot ask who sent a message"), "{text}");
+    }
+}
+
 /// Both solvers have to say the same of every question. A script stands in for the other one.
 #[cfg(unix)]
 #[test]

@@ -264,7 +264,8 @@ invariant one: waiting(Msg::Vote { yes: true, .. } to coordinator) <= 1;
 - `forall M in sent { BODY }`, and `exists`, or `in received` or `in waiting`, go through every such
   message. Here `M` is a pattern, as in a `receive` arm, and `from voter[k]` binds `k`.
 - An `unordered` mailbox forgets who sent a message, so `received` and `waiting` refuse `from` for
-  it. `sent` accepts it.
+  it. `sent` accepts it, and so does a [saved fact](formal-induction.md#saved-facts), since the prover
+  knows the sender.
 
 The explorer keeps the messages that `sent` and `received` ask about in each state, which can add
 states. A `waiting` adds none.

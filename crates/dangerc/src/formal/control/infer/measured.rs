@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::super::facts::{reads, view, watched, Arith, Atom, Cells, Fact, Order, Reader, Row, Shape, SlotView, Who, Word, OWN};
-use super::super::saved::written::hidden;
+use super::super::saved::written::{hidden, of_network};
 use super::super::solver::Halt;
 use super::super::term::{Memo, Value, T};
 use super::Search;
@@ -183,7 +183,7 @@ impl Search<'_, '_> {
         for (who, slots) in parts {
             let slot = slots[0].unwrap_or(0);
             let (set, own) = (system.state.slots[slot].set, &seen.slots[slot]);
-            let kept = |n: &str, t: T| simple(n) && (!n.starts_with("__") || t == system.state.slots[slot].index) && !reads(&self.terms, t, &self.unknown);
+            let kept = |n: &str, t: T| simple(n) && (!n.starts_with("__") || of_network(n) || t == system.state.slots[slot].index) && !reads(&self.terms, t, &self.unknown);
             let locals: Vec<Column> = own.locals.iter().filter(|(n, l)| kept(n, l.0)).filter_map(|(n, l)| column(Word::Local(0, n.clone()), l.1, false)).collect();
             let cells = seen.arrays.iter().flat_map(|(array, row)| {
                 let indexes = locals.iter().filter(|c| c.width == 64);

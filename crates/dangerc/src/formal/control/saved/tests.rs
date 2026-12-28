@@ -332,7 +332,7 @@ fn an_edited_statement_keeps_its_facts() {
 }
 
 #[test]
-fn a_fact_that_no_text_states_says_what_it_is_about() {
+fn a_fact_names_the_sender_of_a_message_that_waits() {
     let stated = |kind: &str| {
         let source = format!("#[derive(Clone, Copy)]\nenum Msg {{ A }}\nproc sink daemon mailbox<Msg>{kind} {{ loop {{ receive {{ Msg::A => {{}} }} }} }}\nproc p[i in 0..2] {{ send to sink: Msg::A; }}\ninvariant few: waiting(Msg::A to sink) <= 2;");
         let program = model(&source);
@@ -341,12 +341,11 @@ fn a_fact_that_no_text_states_says_what_it_is_about() {
         let system = build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
         let count = Word::Local(0, "__waiting(Msg::A to sink) by sender set, sender".into());
         let fact = Clause::new(vec![Who::Slot(1)], Vec::new(), vec![Atom::Compare(Order::Eq, count, Word::Number(0))]);
-        (written::fact(&terms, &system, &written::Names::new(&system), &fact), written::subject(&system, &fact))
+        written::fact(&terms, &system, &written::Names::new(&system), &fact)
     };
-    assert_eq!(stated("").0.as_deref(), Some("waiting(Msg::A from p[0] to sink) == 0"));
-    let (text, about) = stated("(unordered)");
-    assert_eq!(text, None);
-    assert_eq!(about, "which process sent a `Msg::A` that waits in the `unordered` mailbox of `sink`");
+    for kind in ["", "(unordered)", "(lossy)"] {
+        assert_eq!(stated(kind).as_deref(), Some("waiting(Msg::A from p[0] to sink) == 0"), "{kind}");
+    }
 }
 
 #[test]

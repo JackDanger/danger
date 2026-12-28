@@ -745,13 +745,11 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// Tries the facts that small runs show, all at once, with a count of the processes at each place.
     fn measured(&mut self, pinned: &[String], seeds: Option<&Seeds>) -> Result<Option<Tried>, Halt> {
         let Job { program, selected, .. } = *self.job;
-        if program.procs.iter().any(|p| p.mailbox.is_some()) {
-            return Ok(None);
-        }
+        let mailboxes = program.procs.iter().any(|p| p.mailbox.is_some());
         let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new(), ordered: self.ordered }, &mut Terms::default())?;
         let counts: Vec<crate::ast::Tokens> = saved::written::counts(&system).iter().take(COUNTED).filter_map(|t| Fact::parse(t).ok()).map(|f| f.expr).collect();
         let sources = [(counts, false), (Vec::new(), true)];
-        for (counts, all) in sources {
+        for (counts, all) in sources.into_iter().filter(|(_, all)| *all || !mailboxes) {
             self.counts = counts;
             let plan = Plan { source: Source::Measured { all }, reduce: self.job.reduce.map(|most| most.min(CUTTING)), say: Say::Names };
             let left = self.left;
