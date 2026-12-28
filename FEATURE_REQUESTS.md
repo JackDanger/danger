@@ -83,9 +83,6 @@ Where one does not hold yet, the gap is a request below.
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.
-- **Judge programs that use `relaxed`.** Both explorers refuse correct code that hands over
-  `relaxed` data through a release and acquire pair. Done when the MIR explorer runs `relaxed` as
-  the memory model defines it.
 - **Refuse a local that is read after its block.** `proc p { { let x: u8 = load a; } store a = x; }` passes
   `danger check`, which reads the last value of `x`, while `danger build` says that `x` is not in scope. No
   program that builds is judged wrongly. Done when `check`, `test`, `audit` and `prove` give the build's answer.
@@ -97,7 +94,7 @@ Where one does not hold yet, the gap is a request below.
 - **Let more passes of the MIR explorer stand.** `danger` refuses each one, as no released toolchain has
   passed the comparison in `crates/dangerc/tests/mir_agrees.rs`. After that, `crates/dangerc/src/covered.rs`
   lists what stands: not `param`, functions, monitors, `lemma`, other types than `u8`, liveness or `fetch` beside a
-  lock or a mailbox, orderings of mixed strength, or unwinding, which has no other checker. Done when the random
+  lock or a mailbox, `seqcst` beside a weaker ordering, or unwinding, which has no other checker. Done when the random
   programs have each of them, 2,000 fresh ones end without a wrong pass, and the list names them.
 - **Store what a lock guards in one statement.** `lock g = m { store x = *g; }` ends in `cannot find value
   g in this scope`, though the program is valid. `let v: u8 = *g; store x = v;` works. Done when the

@@ -1,6 +1,8 @@
 //! Compares the MIR explorer with an exhaustive run of random programs that has every moment a claim
 //! speaks of. It needs a Rattle toolchain, so it runs only when asked:
 //! `DANGER_TOOLCHAIN=.. cargo test --release --test mir_agrees -- --ignored`.
+#[path = "support/axioms.rs"]
+mod axioms;
 #[path = "support/start.rs"]
 mod start;
 #[path = "support/messages.rs"]
@@ -23,7 +25,7 @@ fn setting(name: &str, default: u64) -> u64 {
 }
 
 /// What the random programs are about.
-const KINDS: [&str; 4] = ["regions", "messages", "liveness and specs", "acquire and release"];
+const KINDS: [&str; 5] = ["regions", "messages", "liveness and specs", "acquire and release", "relaxed"];
 
 /// The exit code and the output of a check that explores a bounded number of states.
 fn checked(file: &Path, target: &Path, explorer: &str, mode: &[&str]) -> (Option<i32>, String) {
@@ -44,7 +46,8 @@ fn checked(file: &Path, target: &Path, explorer: &str, mode: &[&str]) -> (Option
 fn chosen(kind: usize, seed: u64) -> Option<(String, bool, String)> {
     let mut rng = programs::Rng::new(seed);
     if kind > 1 {
-        let (program, fails) = (0..50).find_map(|_| orders::Program::random(&mut rng, 1_500).filter(|(p, _)| p.is_weak() == (kind == 3)))?;
+        let strength = [orders::Strength::SeqCst, orders::Strength::Ordered, orders::Strength::Relaxed][kind - 2];
+        let (program, fails) = (0..50).find_map(|_| orders::Program::of(strength, &mut rng, 1_500))?;
         return Some((program.source(), fails, program.kind().to_owned()));
     }
     let (source, fails, needs) = if kind == 0 {
@@ -89,9 +92,9 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
     let named: Option<Vec<u64>> = std::env::var("DANGER_MIR_SEEDS").ok().map(|s| s.split(',').map(|s| s.trim().parse().unwrap()).collect());
     let seeds = named.unwrap_or_else(|| (first..first + count).collect());
     let next = AtomicU64::new(0);
-    let tallies: [[Tally; 2]; 4] = Default::default();
+    let tallies: [[Tally; 2]; 5] = Default::default();
     let explorer = std::env::var("DANGER_COMPARED").unwrap_or_else(|_| "mir".to_owned());
-    let kinds: Vec<usize> = std::env::var("DANGER_MIR_KINDS").map_or_else(|_| (0..4).collect(), |s| s.split(',').map(|s| s.parse().unwrap()).collect());
+    let kinds: Vec<usize> = std::env::var("DANGER_MIR_KINDS").map_or_else(|_| (0..5).collect(), |s| s.split(',').map(|s| s.parse().unwrap()).collect());
     let (wrong, refusals) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(std::collections::BTreeMap::new()));
     std::thread::scope(|scope| {
         for _ in 0..3 {
@@ -202,4 +205,92 @@ fn one_run_of_the_mir_explorer_finds_every_claim_that_breaks() {
     }
     assert!(says("holds", "OPEN"), "{text}");
     assert_eq!(text.matches("Counterexample:").count(), 3, "{text}");
+}
+
+/// Tests of weak memory with answers that C++20 without load buffering gives. Each has the bodies of its
+/// processes, an outcome when all have ended, and whether some run has it.
+const LITMUS: &[(&str, &[&str], &str, bool)] = &[
+    ("message passing", &["store@relaxed x = 1; store@release y = 1;", "a = load@acquire y; b = load@relaxed x;"], "p1[0].a == 1 && p1[0].b == 0", false),
+    ("message passing, relaxed store", &["store@relaxed x = 1; store@relaxed y = 1;", "a = load@acquire y; b = load@relaxed x;"], "p1[0].a == 1 && p1[0].b == 0", true),
+    ("message passing, relaxed load", &["store@relaxed x = 1; store@release y = 1;", "a = load@relaxed y; b = load@relaxed x;"], "p1[0].a == 1 && p1[0].b == 0", true),
+    ("store buffering", &["store@relaxed x = 1; a = load@relaxed y;", "store@relaxed y = 1; a = load@relaxed x;"], "p0[0].a == 0 && p1[0].a == 0", true),
+    ("store buffering, release and acquire", &["store@release x = 1; a = load@acquire y;", "store@release y = 1; a = load@acquire x;"], "p0[0].a == 0 && p1[0].a == 0", true),
+    ("load buffering", &["a = load@relaxed x; store@relaxed y = 1;", "a = load@relaxed y; store@relaxed x = 1;"], "p0[0].a == 1 && p1[0].a == 1", false),
+    ("two reads of one word", &["store@relaxed x = 1;", "a = load@relaxed x; b = load@relaxed x;"], "p1[0].a == 1 && p1[0].b == 0", false),
+    ("a read behind the same process's write", &["store@relaxed x = 1; a = load@relaxed x;", "store@relaxed x = 2;"], "p0[0].a == 0", false),
+    ("two readers in opposite orders", &["store@relaxed x = 1;", "store@relaxed x = 2;", "a = load@relaxed x; b = load@relaxed x;", "a = load@relaxed x; b = load@relaxed x;"], "p2[0].a == 1 && p2[0].b == 2 && p3[0].a == 2 && p3[0].b == 1", false),
+    ("independent reads of independent writes", &["store@release x = 1;", "store@release y = 1;", "a = load@acquire x; b = load@acquire y;", "a = load@acquire y; b = load@acquire x;"], "p2[0].a == 1 && p2[0].b == 0 && p3[0].a == 1 && p3[0].b == 0", true),
+    ("two writes each", &["store@relaxed x = 1; store@relaxed y = 2;", "store@relaxed y = 1; store@relaxed x = 2;"], "x == 1 && y == 1", true),
+    ("a read passed on", &["store@relaxed x = 1;", "a = load@relaxed x; store@release y = 1;", "a = load@acquire y; b = load@relaxed x;"], "p1[0].a == 1 && p2[0].a == 1 && p2[0].b == 0", false),
+    ("a read passed on, relaxed", &["store@relaxed x = 1;", "a = load@relaxed x; store@relaxed y = 1;", "a = load@acquire y; b = load@relaxed x;"], "p1[0].a == 1 && p2[0].a == 1 && p2[0].b == 0", true),
+    ("a write behind an acquire", &["store@relaxed x = 2; store@release y = 1;", "a = load@acquire y; store@relaxed x = 1;"], "p1[0].a == 1 && x == 2", false),
+    ("a write behind a relaxed load", &["store@relaxed x = 2; store@release y = 1;", "a = load@relaxed y; store@relaxed x = 1;"], "p1[0].a == 1 && x == 2", true),
+    ("an update between", &["store@relaxed x = 1; store@release y = 1;", "a = fetch@relaxed y += 1;", "a = load@acquire y; b = load@relaxed x;"], "p1[0].a == 1 && p2[0].a == 2 && p2[0].b == 0", false),
+    ("a store between", &["store@relaxed x = 1; store@release y = 1;", "a = load@acquire y; store@relaxed y = 2;", "a = load@acquire y; b = load@relaxed x;"], "p1[0].a == 1 && p2[0].a == 2 && p2[0].b == 0", true),
+    ("a later store of the same process", &["store@relaxed x = 1; store@release y = 1; store@relaxed y = 2;", "a = load@acquire y; b = load@relaxed x;"], "p1[0].a == 2 && p1[0].b == 0", true),
+];
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn the_mir_explorer_gives_the_known_answers_about_weak_memory() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_litmus");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut wrong = Vec::new();
+    for (n, (name, procs, outcome, happens)) in LITMUS.iter().enumerate() {
+        let mut source = String::from("shared x: u8 = 0;\nshared y: u8 = 0;\n");
+        for (p, body) in procs.iter().enumerate() {
+            source.push_str(&format!("proc p{p} {{ let mut a: u8 = 0; let mut b: u8 = 0; {body} }}\n"));
+        }
+        let done: Vec<String> = (0..procs.len()).map(|p| format!("p{p}[0].done()")).collect();
+        source.push_str(&format!("invariant never: !({} && {outcome});\n", done.join(" && ")));
+        let file = folder.join(format!("l{n}.dg"));
+        std::fs::write(&file, &source).unwrap();
+        let (_, text) = checked(&file, &folder.join("cache"), "mir", &[]);
+        let found = text.contains("INVARIANT VIOLATED: `never`");
+        let passed = text.contains("No failure was found, but") || text.contains("RESULT: PASS");
+        if found != *happens || found == passed {
+            wrong.push(format!("{name}: {}\n{text}", if *happens { "some run has it" } else { "no run has it" }));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Runs litmus tests that state every outcome, and compares those that some run has with those that the
+/// axioms allow.
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn the_mir_explorer_finds_just_the_outcomes_that_the_axioms_allow() {
+    let count = setting("DANGER_MIR_LITMUS", 60);
+    let first = setting("DANGER_SOUNDNESS_SEED", 1);
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_axioms");
+    std::fs::create_dir_all(&folder).unwrap();
+    let next = AtomicU64::new(first);
+    let (wrong, outcomes) = (std::sync::Mutex::new(Vec::new()), [AtomicU64::new(0), AtomicU64::new(0)]);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= first + count {
+                    return;
+                }
+                let mix = if seed.is_multiple_of(2) { axioms::Mix::Weak } else { axioms::Mix::Apart };
+                let (source, allowed) = axioms::Litmus::random(&mut programs::Rng::new(seed), mix).source();
+                let file = folder.join(format!("x{seed}.dg"));
+                std::fs::write(&file, &source).unwrap();
+                let (_, text) = checked(&file, &folder.join("cache"), "mir", &[]);
+                let ended = text.contains("RESULT: FAIL") || text.contains("No failure was found, but") || text.contains("RESULT: PASS");
+                for (k, allowed) in allowed.into_iter().enumerate() {
+                    let found = text.lines().any(|l| l.split_whitespace().take(2).eq(["BROKEN", &format!("o{k}")]));
+                    outcomes[usize::from(found)].fetch_add(1, Ordering::Relaxed);
+                    if found != allowed || !ended {
+                        let said = if allowed { "allowed but not found" } else { "found but not allowed" };
+                        wrong.lock().unwrap().push(format!("seed {seed}, o{k}: {said}\n{source}{}", if ended { "" } else { &text }));
+                    }
+                }
+            });
+        }
+    });
+    println!("outcomes: {} never, {} in some run", outcomes[0].load(Ordering::Relaxed), outcomes[1].load(Ordering::Relaxed));
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{} disagree\n{}", wrong.len(), wrong.join("\n"));
 }

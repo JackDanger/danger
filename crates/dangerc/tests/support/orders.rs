@@ -1,7 +1,7 @@
 //! Random programs of plain operations on two words, each with its own exhaustive run. Some use
-//! acquire and release alone, and their run has every order of writes and every old value that
-//! release and acquire allow. The others are sequentially consistent. They ask for liveness under
-//! each kind of fairness, or refine a `spec`.
+//! acquire and release alone, or relaxed operations beside them, and their run has every order of
+//! writes and every old value that those allow. The others are sequentially consistent. They ask for
+//! liveness under each kind of fairness, or refine a `spec`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
@@ -41,6 +41,36 @@ enum Update {
     Fetch(char, u8),
 }
 
+/// How weak the operations of a program are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Strength {
+    SeqCst,
+    /// Every read acquires and every write releases.
+    Ordered,
+    /// Each operation is any of `@relaxed`, `@acquire`, `@release` and `@acqrel` that it can be.
+    Relaxed,
+}
+
+/// Whether an operation acquires what it reads, and releases what it writes.
+#[derive(Clone, Copy, Debug)]
+struct Order {
+    acquires: bool,
+    releases: bool,
+}
+
+const BOTH: Order = Order { acquires: true, releases: true };
+
+impl Order {
+    fn word(self) -> &'static str {
+        match (self.acquires, self.releases) {
+            (true, true) => "@acqrel",
+            (true, false) => "@acquire",
+            (false, true) => "@release",
+            (false, false) => "@relaxed",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Stmt {
     Set(usize, Expr),
@@ -49,11 +79,12 @@ enum Stmt {
     AuxAssert(Cond),
     Assert(Cond),
     Label,
-    Load(usize, usize),
-    Until(usize, usize, u8),
-    Store(usize, Expr),
-    Update(usize, usize, Update),
-    Cas(usize, u8, u8),
+    Load(usize, usize, Order),
+    Until(usize, usize, u8, Order),
+    Store(usize, Expr, Order),
+    Update(usize, usize, Update, Order),
+    /// The last says whether it acquires when it fails.
+    Cas(usize, u8, u8, Order, bool),
     If(Cond, Vec<Stmt>, Vec<Stmt>),
     Loop(Vec<Stmt>, Option<Cond>),
 }
@@ -62,11 +93,12 @@ enum Stmt {
 enum Code {
     Start,
     Label,
-    Load(usize, usize),
-    Until(usize, usize, u8),
-    Store(usize, Expr),
-    Update(usize, usize, Update),
-    Cas(usize, u8, u8),
+    Load(usize, usize, Order),
+    Until(usize, usize, u8, Order),
+    Store(usize, Expr, Order),
+    Update(usize, usize, Update, Order),
+    /// The last says whether it acquires when it fails.
+    Cas(usize, u8, u8, Order, bool),
     Set(usize, Expr),
     Choose(usize, u8),
     Aux(Expr),
@@ -108,7 +140,7 @@ enum Claim {
 #[derive(Clone, Debug)]
 pub struct Program {
     procs: Vec<(Vec<Stmt>, Fair)>,
-    weak: bool,
+    strength: Strength,
     claim: Claim,
 }
 
@@ -180,12 +212,19 @@ impl State {
     }
 
     /// Puts a write after the one at `at`.
-    fn put(&mut self, me: usize, w: usize, at: usize, value: u8, follows: bool) {
+    fn put(&mut self, me: usize, w: usize, at: usize, value: u8, follows: bool, releases: bool) {
         for seen in self.seen.iter_mut().chain(&mut self.passed_on).chain(self.words.iter_mut().flatten().map(|m| &mut m.seen)) {
             seen[w] += usize::from(seen[w] > at);
         }
         self.seen[me][w] = at + 1;
-        self.words[w].insert(at + 1, Written { value, seen: self.seen[me], follows });
+        let mut seen = if releases { self.seen[me] } else { [0; 2] };
+        if follows {
+            for (one, before) in seen.iter_mut().zip(self.words[w][at].seen) {
+                *one = before.max(*one);
+            }
+        }
+        seen[w] = at + 1;
+        self.words[w].insert(at + 1, Written { value, seen, follows });
     }
 
     /// Drops every write that nobody can read or write behind any more.
@@ -209,7 +248,7 @@ impl State {
         next.at[me] += 1;
         let from = |w: usize| if weak { self.seen[me][w]..self.words[w].len() } else { self.words[w].len() - 1..self.words[w].len() };
         let is_free = |w: usize, at: usize| self.words[w].get(at + 1).is_none_or(|m| !m.follows);
-        let mut read = |w: usize, k: Option<usize>, fits: &dyn Fn(u8) -> bool, update: &mut dyn FnMut(u8) -> Option<u8>| {
+        let mut read = |w: usize, k: Option<usize>, order: Order, fits: &dyn Fn(u8) -> bool, update: &mut dyn FnMut(u8) -> Option<u8>| {
             for at in from(w) {
                 let value = self.words[w][at].value;
                 let written = update(value);
@@ -217,9 +256,12 @@ impl State {
                     continue;
                 }
                 let mut one = next.clone();
-                one.acquire(me, w, at);
+                one.seen[me][w] = one.seen[me][w].max(at);
+                if order.acquires {
+                    one.acquire(me, w, at);
+                }
                 if let Some(new) = written {
-                    one.put(me, w, at, new, true);
+                    one.put(me, w, at, new, true, order.releases);
                 }
                 if let Some(k) = k {
                     one.own[me][k] = value;
@@ -228,10 +270,10 @@ impl State {
             }
         };
         match *first {
-            Code::Load(k, w) => read(w, Some(k), &|_| true, &mut |_| None),
-            Code::Until(k, w, n) => read(w, Some(k), &|v| v == n, &mut |_| None),
-            Code::Update(k, w, Update::Swap(e)) => read(w, Some(k), &|_| true, &mut |_| Some(self.value(me, e))),
-            Code::Update(k, w, Update::Fetch(op, n)) => {
+            Code::Load(k, w, order) => read(w, Some(k), order, &|_| true, &mut |_| None),
+            Code::Until(k, w, n, order) => read(w, Some(k), order, &|v| v == n, &mut |_| None),
+            Code::Update(k, w, Update::Swap(e), order) => read(w, Some(k), order, &|_| true, &mut |_| Some(self.value(me, e))),
+            Code::Update(k, w, Update::Fetch(op, n), order) => {
                 let updated = |v: u8| match op {
                     '&' => Some(v & n),
                     '|' => Some(v | n),
@@ -240,13 +282,16 @@ impl State {
                     _ => v.checked_sub(n),
                 };
                 *panics |= from(w).any(|at| is_free(w, at) && updated(self.words[w][at].value).is_none());
-                read(w, Some(k), &|v| updated(v).is_some(), &mut |v| updated(v));
+                read(w, Some(k), order, &|v| updated(v).is_some(), &mut |v| updated(v));
             }
-            Code::Cas(w, old, new) => read(w, None, &|_| true, &mut |v| (v == old).then_some(new)),
-            Code::Store(w, e) => {
+            Code::Cas(w, old, new, order, acquires) => {
+                read(w, None, order, &|v| v == old, &mut |_| Some(new));
+                read(w, None, Order { acquires, releases: false }, &|v| v != old, &mut |_| None);
+            }
+            Code::Store(w, e, order) => {
                 for at in from(w).filter(|at| is_free(w, *at)) {
                     let mut one = next.clone();
-                    one.put(me, w, at, self.value(me, e), false);
+                    one.put(me, w, at, self.value(me, e), false, order.releases);
                     out.push(one);
                 }
             }
@@ -304,11 +349,11 @@ fn compile(stmts: &[Stmt], code: &mut Vec<Code>) {
             Stmt::AuxAssert(c) => code.push(Code::AuxAssert(*c)),
             Stmt::Assert(c) => code.push(Code::Assert(*c)),
             Stmt::Label => code.push(Code::Label),
-            Stmt::Load(k, w) => code.push(Code::Load(*k, *w)),
-            Stmt::Until(k, w, n) => code.push(Code::Until(*k, *w, *n)),
-            Stmt::Store(w, e) => code.push(Code::Store(*w, *e)),
-            Stmt::Update(k, w, u) => code.push(Code::Update(*k, *w, *u)),
-            Stmt::Cas(w, old, new) => code.push(Code::Cas(*w, *old, *new)),
+            Stmt::Load(k, w, order) => code.push(Code::Load(*k, *w, *order)),
+            Stmt::Until(k, w, n, order) => code.push(Code::Until(*k, *w, *n, *order)),
+            Stmt::Store(w, e, order) => code.push(Code::Store(*w, *e, *order)),
+            Stmt::Update(k, w, u, order) => code.push(Code::Update(*k, *w, *u, *order)),
+            Stmt::Cas(w, old, new, order, acquires) => code.push(Code::Cas(*w, *old, *new, *order, *acquires)),
             Stmt::If(c, then, otherwise) => {
                 let test = code.len();
                 code.push(Code::Jump(0));
@@ -330,7 +375,7 @@ fn compile(stmts: &[Stmt], code: &mut Vec<Code>) {
 
 struct Maker<'r> {
     rng: &'r mut Rng,
-    weak: bool,
+    strength: Strength,
 }
 
 impl Maker<'_> {
@@ -358,15 +403,22 @@ impl Maker<'_> {
         Name::Own(self.rng.below(2))
     }
 
+    fn order(&mut self, reads: bool, writes: bool) -> Order {
+        if self.strength != Strength::Relaxed {
+            return BOTH;
+        }
+        Order { acquires: reads && self.rng.chance(50), releases: writes && self.rng.chance(50) }
+    }
+
     fn operation(&mut self) -> Stmt {
         let (k, w) = (self.rng.below(2), self.rng.below(2));
         match self.rng.below(20) {
-            0..=6 => Stmt::Load(k, w),
-            7..=13 => Stmt::Store(w, self.expr()),
-            14 => Stmt::Until(k, w, self.number()),
-            15 | 16 => Stmt::Update(k, w, Update::Fetch(self.rng.pick(&['&', '|', '^', '+', '-']), 1 + self.rng.below(3) as u8)),
-            17 => Stmt::Update(k, w, Update::Swap(self.expr())),
-            _ => Stmt::Cas(w, self.number(), self.number()),
+            0..=6 => Stmt::Load(k, w, self.order(true, false)),
+            7..=13 => Stmt::Store(w, self.expr(), self.order(false, true)),
+            14 => Stmt::Until(k, w, self.number(), self.order(true, false)),
+            15 | 16 => Stmt::Update(k, w, Update::Fetch(self.rng.pick(&['&', '|', '^', '+', '-']), 1 + self.rng.below(3) as u8), self.order(true, true)),
+            17 => Stmt::Update(k, w, Update::Swap(self.expr()), self.order(true, true)),
+            _ => Stmt::Cas(w, self.number(), self.number(), self.order(true, true), self.order(true, false).acquires),
         }
     }
 
@@ -394,8 +446,8 @@ impl Maker<'_> {
                 let otherwise = if self.rng.chance(40) { self.body(depth - 1, 2) } else { Vec::new() };
                 Stmt::If(self.cond(own), self.body(depth - 1, 2), otherwise)
             }
-            33..=46 if self.weak => Stmt::Aux(Expr::Now(self.now())),
-            33..=54 if depth > 1 && !self.weak => {
+            33..=46 if self.strength != Strength::SeqCst => Stmt::Aux(Expr::Now(self.now())),
+            33..=54 if depth > 1 && self.strength == Strength::SeqCst => {
                 let mut body = vec![self.operation()];
                 body.extend(self.body(depth - 1, 2));
                 let own = self.own();
@@ -423,7 +475,7 @@ impl Maker<'_> {
     }
 
     fn claim(&mut self, procs: usize) -> Claim {
-        if self.weak {
+        if self.strength != Strength::SeqCst {
             return Claim::Always(self.any(procs, 4));
         }
         match self.rng.below(10) {
@@ -446,17 +498,25 @@ impl Program {
     /// `most` states. Where it can, it takes a claim that only an old value, or only a process that
     /// need not move, breaks. Of those with old values, it prefers one that holds if `aux` code passes
     /// on what a process has seen.
+    #[allow(dead_code)]
     pub fn random(rng: &mut Rng, most: usize) -> Option<(Self, bool)> {
-        let weak = rng.chance(40);
+        let strength = if rng.chance(40) { Strength::Ordered } else { Strength::SeqCst };
+        Self::of(strength, rng, most)
+    }
+
+    pub fn of(strength: Strength, rng: &mut Rng, most: usize) -> Option<(Self, bool)> {
+        let weak = strength != Strength::SeqCst;
         let procs = 2 + usize::from(rng.chance(if weak { 35 } else { 20 }));
-        let mut maker = Maker { rng, weak };
-        let mut program = Program { procs: Vec::new(), weak, claim: Claim::Always(vec![]) };
+        let mut maker = Maker { rng, strength };
+        let mut program = Program { procs: Vec::new(), strength, claim: Claim::Always(vec![]) };
         for _ in 0..procs {
             let body = maker.body(2, if procs == 3 { 3 } else { 4 });
             let fair = if weak { Fair::Weak } else { maker.rng.pick(&[Fair::Weak, Fair::Weak, Fair::Weak, Fair::Strong, Fair::Not]) };
             program.procs.push((body, fair));
         }
-        if weak && maker.rng.chance(60) {
+        if strength == Strength::Relaxed && maker.rng.chance(50) {
+            program.hand_over(&mut maker);
+        } else if weak && maker.rng.chance(60) {
             program.look_back(&mut maker);
         }
         let graph = program.graph(weak, false, most)?;
@@ -464,7 +524,11 @@ impl Program {
             program.claim = maker.claim(procs);
             return (!program.is_vacuous(&graph)).then_some((program, true));
         }
-        let plain = if weak { program.graph(false, false, most) } else { None };
+        let plain = match strength {
+            Strength::SeqCst => None,
+            Strength::Relaxed => program.ordered().graph(true, false, most),
+            Strength::Ordered => program.graph(false, false, most),
+        };
         let passing = if weak { program.graph(true, true, most) } else { None };
         let narrow = maker.rng.chance(60);
         let mut found: [Option<Claim>; 4] = [None, None, None, None];
@@ -482,7 +546,8 @@ impl Program {
             found[if by_aux { 0 } else if close { 1 } else { 2 + usize::from(!fails) }].get_or_insert(program.claim.clone());
         }
         let [by_aux, close, broken, held] = found;
-        let order = if narrow { [by_aux, close, broken, held] } else { [held, by_aux, close, broken] };
+        let [first, second] = if strength == Strength::Relaxed { [close, by_aux] } else { [by_aux, close] };
+        let order = if narrow { [first, second, broken, held] } else { [held, first, second, broken] };
         program.claim = order.into_iter().flatten().next()?;
         let fails = program.fails(&graph, |p| program.procs[p].1);
         Some((program, fails))
@@ -494,12 +559,12 @@ impl Program {
         let (w, n) = (maker.rng.below(2), 1 + maker.rng.below(2) as u8);
         let writer = maker.rng.below(self.procs.len());
         let reader = (writer + 1 + maker.rng.below(self.procs.len() - 1)) % self.procs.len();
-        let mut write = vec![Stmt::Store(w, Expr::Num(n))];
+        let mut write = vec![Stmt::Store(w, Expr::Num(n), maker.order(false, true))];
         if maker.rng.chance(70) {
             write.push(Stmt::Aux(if maker.rng.chance(50) { Expr::Num(n) } else { Expr::Now(Name::Word(w)) }));
         }
-        let mut read = vec![Stmt::Load(0, 1 - w), Stmt::Aux(Expr::Now(Name::Word(w)))];
-        read.push(if maker.rng.chance(80) { Stmt::Load(1, w) } else { Stmt::Update(1, w, Update::Swap(Expr::Num(n))) });
+        let mut read = vec![Stmt::Load(0, 1 - w, maker.order(true, false)), Stmt::Aux(Expr::Now(Name::Word(w)))];
+        read.push(if maker.rng.chance(80) { Stmt::Load(1, w, maker.order(true, false)) } else { Stmt::Update(1, w, Update::Swap(Expr::Num(n)), maker.order(true, true)) });
         for (p, part) in [(writer, write), (reader, read)] {
             let body = &mut self.procs[p].0;
             body.truncate(2);
@@ -508,14 +573,53 @@ impl Program {
         }
     }
 
-    pub fn is_weak(&self) -> bool {
-        self.weak
+    /// Has one process write a word and then the other, and a process that saw the second load the
+    /// first, sometimes through a third process or an update.
+    fn hand_over(&mut self, maker: &mut Maker<'_>) {
+        let (w, n) = (maker.rng.below(2), 1 + maker.rng.below(2) as u8);
+        let count = self.procs.len();
+        let writer = maker.rng.below(count);
+        let reader = (writer + 1 + maker.rng.below(count - 1)) % count;
+        let mut parts = vec![
+            (writer, vec![Stmt::Store(w, Expr::Num(n), maker.order(false, true)), Stmt::Store(1 - w, Expr::Num(1), maker.order(false, true))]),
+            (reader, vec![Stmt::Load(0, 1 - w, maker.order(true, false)), Stmt::Load(1, w, maker.order(true, false))]),
+        ];
+        if count == 3 {
+            let update = Stmt::Update(0, 1 - w, Update::Fetch('+', 1), maker.order(true, true));
+            let copy = vec![Stmt::Load(0, 1 - w, maker.order(true, false)), Stmt::Store(1 - w, Expr::Num(2), maker.order(false, true))];
+            parts.push((3 - writer - reader, if maker.rng.chance(50) { vec![update] } else { copy }));
+        }
+        for (p, part) in parts {
+            let body = &mut self.procs[p].0;
+            body.truncate(1);
+            let at = if maker.rng.chance(50) { 0 } else { body.len() };
+            body.splice(at..at, part);
+        }
+    }
+
+    /// The same with every read acquiring and every write releasing.
+    fn ordered(&self) -> Program {
+        fn each(body: &mut [Stmt]) {
+            for s in body {
+                match s {
+                    Stmt::Load(.., order) | Stmt::Until(.., order) | Stmt::Store(.., order) | Stmt::Update(.., order) => *order = BOTH,
+                    Stmt::Cas(.., order, acquires) => (*order, *acquires) = (BOTH, true),
+                    Stmt::If(_, then, otherwise) => [then, otherwise].into_iter().for_each(|body| each(body)),
+                    Stmt::Loop(body, _) => each(body),
+                    _ => {}
+                }
+            }
+        }
+        let mut same = self.clone();
+        same.procs.iter_mut().for_each(|(body, _)| each(body));
+        same
     }
 
     /// What decides the claim.
     pub fn kind(&self) -> &'static str {
         match self.claim {
-            _ if self.weak => "acquire and release",
+            _ if self.strength == Strength::Ordered => "acquire and release",
+            _ if self.strength == Strength::Relaxed => "relaxed operations",
             Claim::Always(_) => "an invariant",
             Claim::LeadsTo(..) => "leads_to",
             Claim::AlwaysEventually(_) => "always eventually",
@@ -653,7 +757,10 @@ impl Program {
 
     fn stmts(&self, stmts: &[Stmt], pad: usize, out: &mut String) {
         let gap = "    ".repeat(pad);
-        let [load, store, both] = if self.weak { ["@acquire", "@release", "@acqrel"] } else { [""; 3] };
+        let said = |order: &Order, reads: bool, writes: bool| match self.strength {
+            Strength::SeqCst => "",
+            _ => Order { acquires: order.acquires && reads, releases: order.releases && writes }.word(),
+        };
         for s in stmts {
             match s {
                 Stmt::Set(k, e) => writeln!(out, "{gap}{} = {};", LOCALS[*k], expr(*e)),
@@ -662,12 +769,15 @@ impl Program {
                 Stmt::AuxAssert(c) => writeln!(out, "{gap}aux {{ assert!({}); }}", cond(*c)),
                 Stmt::Assert(c) => writeln!(out, "{gap}assert!({});", cond(*c)),
                 Stmt::Label => writeln!(out, "{gap}label l{};", out.len()),
-                Stmt::Load(k, w) => writeln!(out, "{gap}{} = load{load} {};", LOCALS[*k], WORDS[*w]),
-                Stmt::Until(k, w, n) => writeln!(out, "{gap}{} = load{load} {} until |v| v == {n};", LOCALS[*k], WORDS[*w]),
-                Stmt::Store(w, e) => writeln!(out, "{gap}store{store} {} = {};", WORDS[*w], expr(*e)),
-                Stmt::Update(k, w, Update::Swap(e)) => writeln!(out, "{gap}{} = swap{both} {} = {};", LOCALS[*k], WORDS[*w], expr(*e)),
-                Stmt::Update(k, w, Update::Fetch(op, n)) => writeln!(out, "{gap}{} = fetch{both} {} {op}= {n};", LOCALS[*k], WORDS[*w]),
-                Stmt::Cas(w, old, new) => writeln!(out, "{gap}cas{both} {}: {old} => {new};", WORDS[*w]),
+                Stmt::Load(k, w, o) => writeln!(out, "{gap}{} = load{} {};", LOCALS[*k], said(o, true, false), WORDS[*w]),
+                Stmt::Until(k, w, n, o) => writeln!(out, "{gap}{} = load{} {} until |v| v == {n};", LOCALS[*k], said(o, true, false), WORDS[*w]),
+                Stmt::Store(w, e, o) => writeln!(out, "{gap}store{} {} = {};", said(o, false, true), WORDS[*w], expr(*e)),
+                Stmt::Update(k, w, Update::Swap(e), o) => writeln!(out, "{gap}{} = swap{} {} = {};", LOCALS[*k], said(o, true, true), WORDS[*w], expr(*e)),
+                Stmt::Update(k, w, Update::Fetch(op, n), o) => writeln!(out, "{gap}{} = fetch{} {} {op}= {n};", LOCALS[*k], said(o, true, true), WORDS[*w]),
+                Stmt::Cas(w, old, new, o, acquires) => {
+                    let failure = if self.strength != Strength::Relaxed { "" } else if *acquires { "/acquire" } else { "/relaxed" };
+                    writeln!(out, "{gap}cas{}{failure} {}: {old} => {new};", said(o, true, true), WORDS[*w])
+                }
                 Stmt::If(c, then, otherwise) => {
                     writeln!(out, "{gap}if {} {{", cond(*c)).unwrap();
                     self.stmts(then, pad + 1, out);

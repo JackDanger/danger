@@ -185,7 +185,7 @@ pub(crate) mod words {
         say!("  No violation is reachable under sequential consistency, but a pass needs every race to be between two seqcst accesses.");
         say!("  Use a stronger ordering on one of the two accesses, or mark the location #[model(havoc)].");
         if mir_decides {
-            say!("  This model orders its weak accesses with acquire and release only, which `--explorer mir` can explore: add it to get a verdict.");
+            say!("  `--explorer mir` can explore what the weak accesses of this model allow: add it to get a verdict.");
         }
     }
 

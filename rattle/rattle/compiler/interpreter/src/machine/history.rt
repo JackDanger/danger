@@ -70,9 +70,43 @@ pub(crate) struct Message {
     pub(crate) bytes: Vec<Byte>,
     /// What a reader acquires.
     pub(crate) view: View,
+    /// The accesses that read this without acquiring its access: whoever has seen one of them
+    /// reads no older message. Each thread has at most its first.
+    pub(crate) seen: Vec<AccessId>,
     /// Whether it read the message before it, so that nothing can come between.
     pub(crate) is_update: bool,
 }
+
+impl Message {
+    /// Whether whoever has seen this much may read nothing older.
+    pub(crate) fn is_known(&self, view: &View) -> bool {
+        view.contains(self.access) || self.seen.iter().any(|reader| view.contains(*reader))
+    }
+}
+
+/// What a thread's fences turn into views. Only a program with fences needs it.
+#[derive(Clone, Default, Drop)]
+pub(crate) struct Fences {
+    /// What its next acquire fence acquires: what the messages that it read relaxed hold.
+    pub(crate) pending: View,
+    /// What it had seen at its last release fence, which each of its relaxed writes passes on.
+    pub(crate) released: View,
+}
+
+/// How the program wrote an atomic operation, where that is weaker than MIR's, in which every read
+/// acquires and every write releases.
+#[derive(Clone, Copy)]
+pub(crate) struct Written {
+    pub(crate) acquires: bool,
+    pub(crate) releases: bool,
+    /// Whether a compare-exchange that fails acquires.
+    pub(crate) acquires_failing: bool,
+    /// Whether a `SeqCst` read acquires all that is published. In C++ it acquires only what the write
+    /// that it reads passes on, though it reads no older write than one that is published.
+    pub(crate) acquires_published: bool,
+}
+
+pub(crate) const STRONG: Written = Written { acquires: true, releases: true, acquires_failing: true, acquires_published: true };
 
 #[derive(Clone, Drop)]
 pub(crate) struct Atomic {
@@ -163,7 +197,7 @@ fn kept(messages: &[Message], views: &[&View], takes_latest: bool) -> usize {
     for view in views {
         let seen = messages
             .iter()
-            .position(|message| view.contains(message.access))
+            .position(|message| message.is_known(view))
             .unwrap_or(last);
         keep = keep.max(seen);
     }
@@ -175,7 +209,7 @@ fn is_settled(atomic: &Atomic, min_view: &View) -> bool {
         return false;
     }
     match atomic.messages.first() {
-        Some(only) => min_view.contains(only.access) && min_view.includes(&only.view),
+        Some(only) => min_view.includes(&only.view),
         None => false,
     }
 }
@@ -265,6 +299,11 @@ impl Lines {
 pub(crate) struct History {
     /// What the running thread has seen.
     view: View,
+    /// The running thread's, if `tracks_fences`.
+    pub(crate) fences: Fences,
+    pub(crate) tracks_fences: bool,
+    /// How the program wrote the operation that runs now.
+    pub(crate) written: Written,
     /// Every thread sees all that happened before the first spawn, so none of that is recorded.
     pub(crate) has_spawned: bool,
     pub(crate) lines: Lines,
@@ -284,8 +323,8 @@ pub(crate) struct History {
     /// Whether a thread's accesses to what only it has ever touched go unrecorded: none of them
     /// races, and each would tell apart states that are the same.
     pub(crate) skips_own: bool,
-    /// Whether a thread touched what another allocated, or an atomic operation was not `SeqCst`, so
-    /// that what was skipped may matter.
+    /// Whether a thread touched what another allocated, an atomic operation was not `SeqCst`, or a
+    /// fence ran that is not tracked, so that what was skipped may matter.
     pub(crate) has_crossed: bool,
 }
 
@@ -309,6 +348,9 @@ impl History {
     pub(crate) fn new() -> Self {
         History {
             view: View::default(),
+            fences: Fences::default(),
+            tracks_fences: false,
+            written: STRONG,
             has_spawned: false,
             lines: Lines::new(),
             fenced: View::default(),
@@ -336,6 +378,28 @@ impl History {
     /// A thread lends its view at the start of its turn, and takes it back at the end.
     pub(crate) fn swap_view(&mut self, view: &mut View) {
         mem::swap(&mut self.view, view);
+    }
+
+    pub(crate) fn swap_fences(&mut self, fences: &mut Fences) {
+        mem::swap(&mut self.fences, fences);
+    }
+
+    /// Runs one of the fences of `core::sync::atomic`. A search that does not track them has to
+    /// start again.
+    pub(crate) fn fence(&mut self, acquires: bool, releases: bool, is_total: bool) {
+        if !self.tracks_fences {
+            self.has_crossed = true;
+        }
+        if acquires {
+            let pending = mem::take(&mut self.fences.pending);
+            self.view.join(&pending);
+        }
+        if is_total {
+            self.after_fence();
+        }
+        if releases {
+            self.fences.released = self.view();
+        }
     }
 
     pub(crate) fn view(&self) -> View {
@@ -370,7 +434,11 @@ impl History {
                 .find(|atomic| atomic.addresses == location.addresses)
             && let Some(latest) = atomic.messages.first()
         {
-            self.view.join(&latest.view);
+            if self.written.acquires {
+                self.view.join(&latest.view);
+            } else if self.tracks_fences {
+                self.fences.pending.join(&latest.view);
+            }
         }
     }
 
@@ -514,6 +582,7 @@ impl History {
             access: AccessId::default(),
             bytes: current.to_vec(),
             view: View::default(),
+            seen: Vec::new(),
             is_update: false
         }]
     }

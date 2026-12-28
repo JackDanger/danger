@@ -1415,7 +1415,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     }
     out.push_str("            _ => false,\n        }\n    }\n\n");
     if symbols.weak_orderings() {
-        let decides = crate::relaxed::places(program).is_empty();
+        let decides = crate::covered::covers(program);
         writeln!(out, "    fn weak_orderings() -> bool {{ true }}\n\n    fn mir_decides() -> bool {{ {decides} }}\n").unwrap();
     }
     out.push_str("    fn refinements() -> Vec<Box<dyn __Refinement<__State>>> {\n        vec![\n");

@@ -19,7 +19,8 @@ use crate::denotation::frame::{Frame, ScopeKind};
 use crate::denotation::live::live;
 use crate::language::bytes::{Byte, Range};
 use crate::language::value::{BlockId, Pointer, Provenance, Symbol, Value};
-use crate::machine::history::Atomic;
+use crate::machine::ATOMICS;
+use crate::machine::history::{Atomic, Fences, Message};
 use crate::machine::lazy_statics::{FIRST_STATIC, start_of};
 use crate::machine::memory::{Block, BlockKind, CHUNK, Name, Part};
 use crate::machine::view::{AccessId, ThreadId, View};
@@ -194,9 +195,15 @@ impl<'t, 'a> Canon<'t, 'a> {
                     note(&mut held, id.thread, id.count);
                 }
                 for atomic in line.atomics.iter() {
-                    for message in atomic.messages.iter() {
-                        note(&mut held, message.access.thread, message.access.count);
+                    for (age, message) in atomic.messages.iter().enumerate() {
                         note_view(&mut cuts, &message.view);
+                        if age + 1 == atomic.messages.len() {
+                            continue;
+                        }
+                        note(&mut held, message.access.thread, message.access.count);
+                        for reader in message.seen.iter() {
+                            note(&mut held, reader.thread, reader.count);
+                        }
                     }
                 }
             }
@@ -247,7 +254,7 @@ impl<'t, 'a> Canon<'t, 'a> {
     /// Whether the atomic's one message says only what memory holds, as if nobody had written it.
     fn is_blank(&self, atomic: &Atomic) -> bool {
         match atomic.messages.as_slice() {
-            [only] => only.access.count == 0 && self.holds_none(&only.view),
+            [only] => self.holds_none(&only.view),
             _ => false,
         }
     }
@@ -256,6 +263,37 @@ impl<'t, 'a> Canon<'t, 'a> {
         let run = self.run(access.thread, access.count);
         self.word(access.thread as u64);
         self.word(run);
+    }
+
+    /// What a thread must have seen to read nothing older than the message. Nothing is older than
+    /// the oldest.
+    fn newness(&mut self, message: &Message, is_oldest: bool) {
+        if is_oldest {
+            self.word(0);
+            return;
+        }
+        let mut seen: Vec<(u64, u64)> = message
+            .seen
+            .iter()
+            .chain([&message.access])
+            .map(|access| (access.thread as u64, self.run(access.thread, access.count)))
+            .collect();
+        seen.sort_unstable();
+        self.word(seen.len() as u64);
+        for (thread, run) in seen {
+            self.word(thread);
+            self.word(run);
+        }
+    }
+
+    pub(crate) fn fences(&mut self, fences: &Fences, view: &View) {
+        if view.includes(&fences.pending) {
+            self.word(0);
+        } else {
+            self.word(1);
+            self.view(&fences.pending);
+        }
+        self.view(&fences.released);
     }
 
     pub(crate) fn view(&mut self, view: &View) {
@@ -491,7 +529,8 @@ impl<'t, 'a> Canon<'t, 'a> {
     }
 
     /// A local that nothing reads again is left out, and so is where the last call's result went
-    /// unless the frame `is_calling`. Where it `can_unwind`, a call may end without a result.
+    /// unless the frame `is_calling`. Where it `can_unwind`, a call may end without a result. The
+    /// machine reads the orderings that an atomic operation was given while that runs.
     pub(crate) fn frame(&mut self, frame: &Frame<'_>, is_calling: bool, can_unwind: bool) {
         let start = self.words.len();
         self.word(frame.id().to_bits());
@@ -526,7 +565,11 @@ impl<'t, 'a> Canon<'t, 'a> {
             self.word(scope.rest.byte_len() as u64);
         }
         self.word(frame.context.locals.len() as u64);
-        let live = self.live(frame, is_calling && !can_unwind);
+        let live = if frame.name().starts_with(ATOMICS) {
+            Arc::new(vec![true; frame.context.locals.len()])
+        } else {
+            self.live(frame, is_calling && !can_unwind)
+        };
         for (variable, is_live) in frame.context.locals.iter().zip(live.iter()) {
             match &variable.value {
                 Some(value) if *is_live => self.value(value),
@@ -918,8 +961,8 @@ impl<'t, 'a> Canon<'t, 'a> {
                     continue;
                 };
                 self.word(atomic.messages.len() as u64);
-                for message in atomic.messages.iter() {
-                    self.access(message.access);
+                for (age, message) in atomic.messages.iter().enumerate() {
+                    self.newness(message, age + 1 == atomic.messages.len());
                     self.bytes(&message.bytes, Byte::Uninit);
                     self.view(&message.view);
                     self.word(message.is_update as u64);

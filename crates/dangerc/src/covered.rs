@@ -19,7 +19,7 @@ use std::path::Path;
 
 /// The line in which the explorer says how it runs a model. Its number changes with every change to
 /// the steps of a model, to what its claims see or to what its operations may do.
-const VERSION: &str = "- this explorer runs models by version 3 of Danger's rules";
+const VERSION: &str = "- this explorer runs models by version 4 of Danger's rules";
 
 /// Why a pass is withheld, how that comes about, and what to do instead.
 pub(crate) struct Withheld {
@@ -102,6 +102,11 @@ fn option(passthrough: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether a pass over the program stands, given a toolchain that was compared.
+pub(crate) fn covers(program: &Program) -> bool {
+    uncovered(program).is_none()
 }
 
 /// What the model has that no random program does, in the words of its source.
@@ -189,7 +194,7 @@ fn spec(spec: &Spec) -> Option<String> {
 }
 
 /// What no random program has together: a lock or a mailbox beside anything that the programs of
-/// plain operations are for, and an ordering beside another strength or a claim about whole runs.
+/// plain operations are for, and an ordering beside `seqcst` or a claim about whole runs.
 fn together(program: &Program) -> Option<String> {
     let (mut blocks, mut weak, mut strong, mut more) = (program.procs.iter().any(|p| p.mailbox.is_some()), None, false, None);
     for p in &program.procs {
@@ -208,6 +213,7 @@ fn together(program: &Program) -> Option<String> {
                     more.get_or_insert_with(|| said("read-modify-write"));
                 }
                 Op::Load { order, .. } | Op::Store { order, .. } | Op::Swap { order, .. } | Op::Fetch { order, .. } | Op::Cas { success: order, .. } => {
+                    strong |= matches!(op, Op::Cas { failure: Ordering::SeqCst, .. });
                     weak.get_or_insert_with(|| said(&format!("@{}", order.word())));
                 }
                 Op::Fence | Op::Choose(_) => {}
@@ -327,17 +333,17 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
         StmtKind::Let { name, ty: _, mutable: _, aux: _, rhs: _ } => at(&format!("this `let {name}`")),
         StmtKind::Assign { name: _, op: Op::Choose(range) } => plain(range),
         StmtKind::Assign { name: _, op } | StmtKind::OpStmt(op) => match op {
-            Op::Load { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::Acquire, until: None } => None,
-            Op::Load { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::Acquire, until: Some((name, cond)) } => {
+            Op::Load { place: Place { name: _, index: None }, order: _, until: None } => None,
+            Op::Load { place: Place { name: _, index: None }, order: _, until: Some((name, cond)) } => {
                 let mut names = names.clone();
                 names.extend([name]);
                 stray(cond, &names).and_then(|found| at(&found))
             }
-            Op::Store { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::Release, value } => plain(value),
-            Op::Swap { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::AcqRel, value }
-            | Op::Fetch { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::AcqRel, kind: _, value } => plain(value),
+            Op::Store { place: Place { name: _, index: None }, order: _, value }
+            | Op::Swap { place: Place { name: _, index: None }, order: _, value }
+            | Op::Fetch { place: Place { name: _, index: None }, order: _, kind: _, value } => plain(value),
             Op::Cas { place: Place { name: _, index: None }, success, failure, weak: false, old, new }
-                if matches!((success, failure), (Ordering::SeqCst, Ordering::SeqCst) | (Ordering::AcqRel, Ordering::Acquire)) =>
+                if (*success == Ordering::SeqCst) == (*failure == Ordering::SeqCst) =>
             {
                 plain(old).or_else(|| plain(new))
             }
@@ -514,6 +520,7 @@ mod tests {
             (every, "property c: eventually always (x == 0 || g == 1);"),
             (every, "spec S { var v: u8 = 0; action s(w in 0..3) when v <= 1 { v = w; } }\nrefines S { v: x }"),
             (ordered, "invariant c: x != 3;"),
+            ("a = load@relaxed x until |v| v == 0; a = swap@release x = 1; a = fetch@relaxed x += 1; cas@acquire/relaxed x: 0 => a; store@relaxed x = 2;", ""),
         ] {
             assert_eq!(plain("", body, more), None, "{body}{more}");
         }
@@ -522,9 +529,9 @@ mod tests {
             ("", ordered, "property c: eventually x == 1;", "the liveness property `c` beside a weak ordering"),
             ("unfair", ordered, "", "`unfair` of `p` beside a weak ordering"),
             ("", "store@release x = 1; a = load x;", "", "a `@release` at line 5 beside a sequentially consistent operation"),
-            ("", "a = load@relaxed x;", "", "`load@relaxed x`"),
+            ("", "store@relaxed x = 1; a = load x;", "", "a `@relaxed` at line 5 beside a sequentially consistent operation"),
+            ("", "cas@relaxed/seqcst x: 0 => 1;", "", "a `@relaxed` at line 5 beside a sequentially consistent operation"),
             ("", "cas_weak x: 0 => 1;", "", "`cas_weak x`"),
-            ("", "a = fetch@release x += 1;", "", "`fetch@release x`"),
             ("", "a = 1;", "property c for i in 0..1: eventually p[i].done();", "the `for` of `c`"),
             ("", "a = 1;", "spec S { var v: u8 = 0; action go() { v = 1; } }\nrefines S { v: x + 1 }", "what `refines S` maps"),
         ] {

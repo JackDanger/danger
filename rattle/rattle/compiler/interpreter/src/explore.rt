@@ -208,6 +208,17 @@ const ROOT: usize = usize::MAX;
 const PAST_FAILURE: usize = 20_000;
 const MOST_FAILURES: usize = 32;
 
+/// What of a run's history a search keeps. Each leaves out what it can see to be needed, and then
+/// the search starts again with the next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// Only accesses to what several threads touch, while every atomic operation is `SeqCst`.
+    Shared,
+    Accesses,
+    /// Also what fences need.
+    Everything,
+}
+
 /// What separates two failures in a report.
 const NEXT_FAILURE: &str = "\nANOTHER FAILURE\n";
 
@@ -286,7 +297,7 @@ struct Explorer<'p> {
     por_pruned: u64,
     /// Whether a thread's accesses to what no other thread touches are left out of the history, and
     /// whether some run turned out to have another touch it.
-    skips_own: bool,
+    kept: Kept,
     has_crossed: bool,
     /// The words that some run touched by an atomic operation, and by a plain access. No word is
     /// both, or else `has_crossed`, as the order of the atomic operations is not kept.
@@ -336,27 +347,41 @@ impl Program {
     /// first left out of the history. If a thread touches what another allocated, the runs are
     /// explored again with all of it.
     pub fn explore(&self, entry: ItemId, options: &Options, exploration: &Exploration) -> Explored {
-        if exploration.replay.is_none() && (exploration.ignores_main || exploration.reduces) {
-            let (explored, has_crossed) = self.explored(entry, options, exploration, true, usize::MAX);
-            if !has_crossed {
-                return explored;
-            }
-            if explored.verdict == Verdict::Fail {
-                let most = (explored.states as usize).saturating_mul(4).max(PAST_FAILURE);
-                let (more, _) = self.explored(entry, options, exploration, false, most);
-                return if more.verdict == Verdict::Fail { more } else { explored };
-            }
+        let first = if exploration.replay.is_some() {
+            Kept::Everything
+        } else if exploration.ignores_main || exploration.reduces {
+            Kept::Shared
+        } else {
+            Kept::Accesses
+        };
+        let mut kept = first;
+        let mut found: Option<Explored> = None;
+        loop {
+            let most = match &found {
+                Some(known) => (known.states as usize).saturating_mul(4).max(PAST_FAILURE),
+                None => usize::MAX,
+            };
+            let (explored, has_crossed) = self.explored(entry, options, exploration, kept, most);
+            let explored = match found {
+                Some(known) if explored.verdict != Verdict::Fail => known,
+                _ => explored,
+            };
+            kept = match kept {
+                Kept::Shared if has_crossed => Kept::Accesses,
+                Kept::Accesses if has_crossed => Kept::Everything,
+                _ => return explored,
+            };
+            found = if explored.verdict == Verdict::Fail { Some(explored) } else { None };
         }
-        self.explored(entry, options, exploration, false, usize::MAX).0
     }
 
-    /// Explores, giving up at `most` states, and says whether what `skips_own` rests on fell.
+    /// Explores, giving up at `most` states, and says whether what it did not keep may matter.
     fn explored(
         &self,
         entry: ItemId,
         options: &Options,
         exploration: &Exploration,
-        skips_own: bool,
+        kept: Kept,
         most: usize,
     ) -> (Explored, bool) {
         let mut explorer = Explorer {
@@ -384,7 +409,7 @@ impl Program {
             digests: Digests::default(),
             graph: (!exploration.properties.is_empty() || !exploration.persistence.is_empty())
                 .then(|| Graph::new(exploration.properties.len(), exploration.persistence.len())),
-            skips_own,
+            kept,
             has_crossed: false,
             atomic_words: HashSet::new(),
             plain_words: HashSet::new(),
@@ -437,7 +462,8 @@ impl<'p> Explorer<'p> {
         let steps = self.options.limits.max_interpreted_steps;
         let mut machine = Machine::new(self.program, self.options, steps);
         self.digests.forget_types();
-        machine.skip_own(self.skips_own);
+        machine.skip_own(self.kept == Kept::Shared);
+        machine.track_fences(self.kept == Kept::Everything);
         if self.exploration.is_profiled {
             machine.start_profile();
         }
@@ -622,7 +648,7 @@ impl<'p> Explorer<'p> {
                 (&mut self.plain_words, &self.atomic_words)
             };
             these.insert(word);
-            self.has_crossed |= others.contains(&word);
+            self.has_crossed |= self.kept == Kept::Shared && others.contains(&word);
         }
         for (name, count) in machine.take_profile() {
             let total = self.profile.entry(name).or_insert(0);
@@ -1199,7 +1225,7 @@ impl<'p> Explorer<'p> {
             ));
         }
         if exploration.ignores_main || self.reduction != Reduction::None {
-            lines.push(String::from("this explorer runs models by version 3 of Danger's rules"));
+            lines.push(String::from("this explorer runs models by version 4 of Danger's rules"));
         }
         if self.por_pruned > 0 {
             lines.push(format!(

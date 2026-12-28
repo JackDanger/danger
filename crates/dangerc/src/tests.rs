@@ -1719,20 +1719,6 @@ fn an_arm_never_binds_the_name_of_a_let() {
 }
 
 #[test]
-fn only_accesses_that_mir_strengthens_need_the_local_checker() {
-    let places = |body: &str| {
-        let text = format!("shared x: u64 = 0; shared y: u64 = 0; proc p {{ {body} }}");
-        let program = crate::parser::parse(crate::lexer::lex(&text).unwrap()).unwrap();
-        crate::relaxed::places(&program).into_iter().collect::<Vec<_>>().join(" ")
-    };
-    assert_eq!(places("store@release x = 1; let v = load@acquire y; fetch@acqrel x += v; fence;"), "");
-    assert_eq!(places("store@relaxed x = 1; let v = load@acquire y;"), "x");
-    assert_eq!(places("if true { let v = load@relaxed y; }"), "y");
-    assert_eq!(places("fetch@acquire x += 1; let r = cas@release y: 0 => 1;"), "x y");
-    assert_eq!(places("let r = cas@acqrel y: 0 => 1;"), "");
-}
-
-#[test]
 fn processes_that_can_learn_their_index_are_not_interchangeable() {
     let relabels = |body: &str, rest: &str| {
         let text = format!(

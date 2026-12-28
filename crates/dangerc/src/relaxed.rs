@@ -1,49 +1,18 @@
-//! Rattle's machine has no relaxed mode: it runs a `relaxed` access as acquire or release, and each
-//! half of a read-modify-write as both. The MIR explorer therefore finds real failures in a program
-//! that uses them, but its pass may rest on an order the hardware does not keep.
+//! What a pass of the MIR explorer says about weak orderings.
 //!
-//! A pass stands only when the local checker shows the program robust: then every behavior is
-//! sequentially consistent and the orderings make no difference. A race that involves a release or
-//! acquire access instead is not enough, because the behaviors it opens can hold relaxed races
-//! that no sequentially consistent run shows.
+//! The explorer runs each operation as weak as the program wrote it. `covered` has the models whose
+//! pass stands. No random program was in Rust, so a Rust program with a relaxed ordering is refused a
+//! pass.
 
-use crate::ast::{walk, Op, Ordering, Program, Tokens};
+use crate::ast::Tokens;
 use crate::backend::ExploreOutput;
 use crate::cli::report::{Case, Outcome};
 use crate::covered::Withheld;
-use crate::{cargo, search, Invocation, Source};
-use std::collections::BTreeSet;
+use crate::{Invocation, Source};
 use std::path::{Path, PathBuf};
 
 /// What stands before the way out of a refusal.
 pub(crate) const NEXT: &str = "Next: ";
-
-fn both(order: Ordering) -> bool {
-    order.acquires() && order.releases()
-}
-
-/// Whether MIR gives the operation an order it was not written with.
-fn strengthened(op: &Op) -> bool {
-    match op {
-        Op::Load { order, .. } | Op::Store { order, .. } => *order == Ordering::Relaxed,
-        Op::Swap { order, .. } | Op::Fetch { order, .. } => !both(*order),
-        Op::Cas { success, failure, .. } => !both(*success) || *failure == Ordering::Relaxed,
-        Op::Fence | Op::Choose(_) => false,
-    }
-}
-
-/// The shared items some operation in a process accesses in a way MIR strengthens.
-pub(crate) fn places(program: &Program) -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    for proc in &program.procs {
-        walk(&proc.body, &mut |s| {
-            if let Some(op) = s.op().filter(|op| strengthened(op)) {
-                found.extend(op.place().map(|place| place.name.clone()));
-            }
-        });
-    }
-    found
-}
 
 const UPDATES: &[&str] = &["fetch", "swap", "cas", "cas_weak"];
 
@@ -82,7 +51,7 @@ fn in_rust(tokens: &Tokens) -> bool {
 fn refuse(output: &mut ExploreOutput, why: &str) {
     withhold(output, &Withheld {
         why: why.to_owned(),
-        how: "The MIR explorer runs `relaxed` as acquire or release, so the order this pass relied on may not exist on the hardware.",
+        how: "The MIR explorer was compared on models alone, so it may not run every order that these allow. A failure that it finds is real.",
         next: "write acquire on loads, release on stores and acqrel on updates, and check again".to_owned(),
     });
 }
@@ -102,49 +71,13 @@ fn passed(inv: &Invocation, output: &ExploreOutput) -> bool {
     !inv.scripted_replay() && Outcome::read(output).status == "pass"
 }
 
-/// Keeps a model's pass only if the explorer was compared on everything in the model, and the local
-/// checker shows that its weak accesses make no difference.
+/// Keeps a model's pass only if the explorer was compared on everything in the model.
 pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Source, case: &Case) {
     if !passed(inv, output) {
         return;
     }
     if let Some(withheld) = crate::covered::withheld(output, &source.program, &source.file, &source.text, case.spec.is_some(), inv) {
-        return withhold(output, &withheld);
-    }
-    if case.spec.is_some() {
-        return;
-    }
-    let places = places(&source.program);
-    let rust = source.program.rust_items.iter().any(|item| !item.inlined && in_rust(&item.body));
-    if places.is_empty() && !rust {
-        return;
-    }
-    let what = if places.is_empty() {
-        "a Rust function in it uses relaxed orderings".to_string()
-    } else {
-        let names: Vec<String> = places.iter().map(|p| format!("`{p}`")).collect();
-        format!("it uses accesses weaker than acquire and release on {}", names.join(", "))
-    };
-    if let Some(reason) = cargo::models::reason(&source.program) {
-        return refuse(output, &format!("{what}, and the local checker cannot rule out a race on them because {reason}"));
-    }
-    match (rust, robust(inv, source, case)) {
-        (false, Ok(true)) => output.stdout.push_str(
-            "  The local checker finds the program robust, so running `relaxed` as acquire or release changes no behavior.\n",
-        ),
-        (false, Err(message)) => refuse(output, &format!("{what}, and the local checker could not rule out a race: {message}")),
-        _ => refuse(output, &what),
-    }
-}
-
-fn robust(inv: &Invocation, source: &Source, case: &Case) -> Result<bool, String> {
-    let mut local = inv.clone();
-    local.passthrough = vec!["--no-liveness".into()];
-    let output = search::Checker::new(source, case.model.as_deref(), &case.variants).explore(&local, case, search::Show::Nothing, None)?;
-    match Outcome::read(&output).status {
-        "pass" => Ok(true),
-        "refused" | "fail" => Ok(false),
-        other => Err(format!("its run ended {other}")),
+        withhold(output, &withheld);
     }
 }
 

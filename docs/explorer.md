@@ -677,7 +677,7 @@ A failure that the MIR explorer reports is a real run. A pass is only as good as
     through a `&mut` and invariants, also about what was `sent`, `received` or is `waiting`;
   - `load`, `load .. until`, `store`, `swap`, `fetch` and `cas`, with an invariant, a liveness property under
     each kind of fairness, or a `refines` of a one-number `spec`;
-  - the same operations with acquire and release alone, and an invariant.
+  - the same operations with any mixture of `relaxed`, `acquire`, `release` and `acqrel`, and an invariant.
 
   A mixture of these, a `fn`, another type, a `lemma`, a `monitor` or an explorer option other than `--fine`
   and `--max-states` is refused by name. `crates/dangerc/src/covered.rs` has the list.
@@ -698,21 +698,33 @@ separate `aux` code from the operation that it belongs to.
 
 ## Relaxed accesses
 
-Rattle's machine has no relaxed mode. It runs `relaxed` as acquire or release, and does the same
-for the weaker half of `fetch@acquire` or `cas@release`. A failure it finds is real, but hardware
-may allow failures it cannot see. `danger` therefore changes a `PASS` over such accesses to
-`REFUSED`, with exit 3, unless the local checker shows the model robust and the comparison above covers it. A robust model behaves
-the same under every ordering.
+The MIR explorer runs each atomic operation of a program as weak as it was written, though the MIR that a
+build compiles has every read acquire and every write release. It takes the ordering from the call of
+`core::sync::atomic`, and leaves the standard library's own operations as strong as the library's proofs
+have them.
 
-The rule covers the whole model, even if only its release and acquire accesses race. Those races
-can reach states that no sequentially consistent run has, and the relaxed accesses can race there.
+- **A relaxed read** keeps its process from reading an older value of that word, and passes on nothing else.
+  Whoever learns of the read, as through a later release, cannot read an older value either.
+- **A relaxed write** passes on only what its process had seen at its last release fence. A
+  read-modify-write also passes on what the write that it took did, so a chain of them hands over what
+  the first released. A plain relaxed store, even by the same process, does not.
+- **An acquire fence** acquires what the relaxed reads before it found.
+- **A failed `cas`** has its own ordering, as in `cas@acqrel/relaxed`.
+- **No load buffering:** no process reads what depends on its own later write. C++ without load buffering
+  (RC11), with C++20's release sequences, gives the same answers.
+- **A `seqcst` operation** passes over no write that an earlier one has made or could have seen. It acquires
+  only what the write that it reads passes on.
 
-For Rust and Rattle programs there is no local check to consult, so a `PASS` is refused when the
-program's own sources use a weaker ordering. Dependencies are not scanned. A model inside a
-package keeps its `PASS`, with a note if the package's Rust uses a weaker ordering that the model
-might call.
+`the_mir_explorer_gives_the_known_answers_about_weak_memory` in `crates/dangerc/tests/mir_agrees.rs` checks
+the usual litmus tests, and `the_mir_explorer_finds_just_the_outcomes_that_the_axioms_allow` holds every
+outcome of random ones against the axioms of RC11. A pass stands as
+[above](#passes-the-mir-explorer-cannot-give), which leaves out `seqcst` operations beside weaker ones: there
+C++ may order the `seqcst` operations in a way in which they did not run, so the explorer can miss a failure.
+No random program is in Rust, so a `PASS` over a Rust or Rattle program that uses a relaxed ordering is
+refused, and so is one over a model that may call such code of its package.
 
-To get a verdict, write acquire on loads, release on stores and acqrel on updates.
+The local checker runs sequentially consistent steps only. It gives a program with weak orderings a verdict
+if it is robust, and otherwise names the race and `--explorer mir`.
 
 ## Explorer speedups and readable counterexamples
 

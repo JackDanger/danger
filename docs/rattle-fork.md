@@ -107,7 +107,7 @@ lists what it lacks. Each gap that matters to Danger, and what the fork does abo
 |---|---|---|
 | Speed from LLVM's optimizer | Its own O3 code generator; generics may run through witness tables unless specialized | Unmeasured. F2's gate compares against rustc, and a miss sends the native build to the LLVM fallback in [roadmap.md](roadmap.md) for release builds. |
 | Many targets (AArch64, macOS, Windows, embedded) | x86-64 Linux only | Inherited. ARM is where weak memory orderings cost the most, so adding it is also when `Relaxed` and acquire/release become worth modeling. |
-| `Relaxed` atomics | Strengthened to acquire/release | Five orderings in the grammar, modeled by the checker and emitted exactly by LLVM ([syntax-v3.md](syntax-v3.md)). |
+| `Relaxed` atomics | Strengthened to acquire/release | Five orderings in the grammar, modeled by both explorers and emitted exactly by LLVM ([syntax-v3.md](syntax-v3.md)). |
 | Unwinding, `catch_unwind`, destructors on panic | Panics abort | Matches Danger's model, where a panic is an assertion failure and ends the run. |
 | Run-time overflow and bounds checks | Proof obligations in plain Rattle; run-time checks in the Rust dialect | Process bodies are written in the Rust dialect until Danger's steps carry contracts. |
 | Compile-time errors for types that are too large or recursive | Some abort at run time in generic code | Inherited. The checker reports such an abort as an assertion failure, but only within the model's bounds. |
@@ -136,9 +136,10 @@ These need answers before F1, because they shape the grammar.
   - This is the one place the fork touches `compiler/lower`.
 
 **Memory orderings are in the grammar.** [syntax-v3.md](syntax-v3.md#atomics-and-memory-orderings)
-gives Danger five orderings, with `seqcst` as the default. The checker models them: it first tests
-whether the program is robust, and explores Rattle's view semantics otherwise. The dev back end
-runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each ordering exactly.
+gives Danger five orderings, with `seqcst` as the default. Both explorers run
+each as written, over a history of the writes to each atomic
+([explorer.md](explorer.md#relaxed-accesses)). The dev back end runs `relaxed` as acquire/release,
+which only narrows behavior. LLVM emits each ordering exactly.
 
 ## Milestones
 

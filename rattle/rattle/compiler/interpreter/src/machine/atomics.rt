@@ -17,7 +17,6 @@ use crate::machine::world::{Sleeper, World};
 use crate::outcome::Fault;
 use mir::{BinaryOp, Ordering, Ty};
 
-/// Every atomic read acquires, and every atomic write releases.
 #[derive(Drop)]
 #[partial]
 pub(crate) enum AtomicOp {
@@ -76,7 +75,7 @@ fn choose_age(messages: &[Message], view: &View, choices: &mut Choices) -> usize
 {
     let seen = messages
         .iter()
-        .position(|message| view.contains(message.access));
+        .position(|message| message.is_known(view));
     let oldest = seen.unwrap_or(messages.len() - 1);
     if choices.takes_latest() {
         return 0;
@@ -184,7 +183,7 @@ impl World {
                 return Ok(current);
             }
             if self.choices.takes_latest() || self.history.is_guarded || skips_order {
-                if order == Ordering::SeqCst {
+                if order == Ordering::SeqCst && self.history.written.acquires_published {
                     self.history.learn_fenced();
                 }
                 self.history.learn_latest(location);
@@ -194,7 +193,7 @@ impl World {
             }
         }
 
-        // A `SeqCst` access passes over nothing that has been published, and a read acquires it.
+        // A `SeqCst` access passes over nothing that has been published.
         let mut view = self.history.view();
         if order == Ordering::SeqCst {
             view.join(&self.history.fenced);
@@ -211,15 +210,26 @@ impl World {
         let mut messages = self.history.take_messages(location, &current);
         let age = if self.history.is_judging || self.history.is_guarded || skips_order { 0 } else { choose_age_for(op, &messages, &view, &mut self.choices) };
         let found = messages[age].bytes.clone();
+        let written = op.written(&found)?;
+        let how = self.history.written;
+        let acquires = if written.is_none() && op.may_write() { how.acquires_failing } else { how.acquires };
         if op.reads() {
-            view.join(&messages[age].view);
-            self.history.learn(&view);
+            if acquires {
+                if order == Ordering::SeqCst && how.acquires_published {
+                    self.history.learn_fenced();
+                }
+                self.history.learn(&messages[age].view);
+            } else if self.history.tracks_fences {
+                self.history.fences.pending.join(&messages[age].view);
+            }
         }
 
-        let written = op.written(&found)?;
         self.is_own(location.block);
         let recorded = self.record_atomic(location, written.is_some(), skips_order)?;
         let access = if self.history.is_guarded { AccessId::default() } else { recorded };
+        if op.reads() && !messages[age].is_known(&self.history.view()) {
+            messages[age].seen.push(recorded);
+        }
         if let Some(bytes) = written {
             // Memory always holds a location's latest message.
             if age == 0 {
@@ -228,12 +238,17 @@ impl World {
             if order == Ordering::SeqCst {
                 self.history.publish();
             }
+            let mut passed_on = if how.releases { self.history.view() } else { self.history.fences.released.clone() };
+            if op.reads() {
+                passed_on.join(&messages[age].view);
+            }
             messages.insert(
                 age,
                 Message {
                     access,
                     bytes,
-                    view: self.history.view(),
+                    view: passed_on,
+                    seen: Vec::new(),
                     is_update: op.reads(),
                 },
             );
