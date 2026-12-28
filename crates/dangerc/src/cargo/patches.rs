@@ -63,7 +63,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tract-hir", &["0.23.8"]),
     ("tract-linalg", &["0.23.8"]),
     ("tract-nnef", &["0.23.8"]),
-    ("tract-onnx", &["0.23.8"]),
     ("unicode-bidi", &["0.3.18"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
@@ -2227,28 +2226,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "tract-hir",
         markers: &["tract_core::dyn_clone::clone_box(it.as_ref())"],
         replacements: &[("tract_core::dyn_clone::clone_box(it.as_ref())", "it.clone()")],
-    },
-    CrateRewrite {
-        package: "tract-onnx",
-        markers: &["pub trait AttrTVecType<'a>: 'a + Sized {"],
-        replacements: &[
-            (
-                "-> TractResult<Option<TVec<Self>>>",
-                "-> TractResult<Option<Vec<Self>>>",
-            ),
-            (
-                "        T::get_attr_opt_slice(node, name)?.and_ok(Into::into)",
-                "        Ok(T::get_attr_opt_slice(node, name)?.map(|s| s.to_vec()))",
-            ),
-            (
-                "    pub fn get_attr_opt_tvec<'a, T>(&'a self, name: &str) -> TractResult<Option<TVec<T>>>\n    where\n        T: AttrTVecType<'a>,\n    {\n        T::get_attr_opt_tvec(self, name)\n    }",
-                "    pub fn get_attr_opt_tvec<'a, T>(&'a self, name: &str) -> TractResult<Option<TVec<T>>>\n    where\n        T: AttrTVecType<'a>,\n    {\n        Ok(T::get_attr_opt_tvec(self, name)?.map(TVec::from_vec))\n    }",
-            ),
-            (
-                "check_int(node, name, int, true)",
-                "check_int::<Self>(node, name, int, true)",
-            ),
-        ],
     },
 ];
 
