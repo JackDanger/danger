@@ -1660,3 +1660,32 @@ invariant c: {claim};"
     }
     refused(&source("let (a, b): (u64, u8) = (v, 300); if b == 0 { store y = 0; }", "y == 0"), 3, "does not fit a 8-bit integer");
 }
+
+/// A shift moves by what a run knows, and overflows where that reaches the width.
+#[test]
+fn a_shift_moves_by_a_variable() {
+    if !live_z3() {
+        return;
+    }
+    let source = |step: &str, claim: &str| {
+        format!("shared x: u64 = 0; shared y: u64 = 0; shared k: u32 = 0;\nproc a {{ store k = 3; }}\nproc p {{ let v = load k; let w: u64 = 5; {step} }}\ninvariant c: {claim};")
+    };
+    for (step, claim) in [
+        ("store x = 1 << v;", "x == 0 || x == 1 || x == 8"),
+        ("store x = w << v;", "x == 0 || x == 5 || x == 40"),
+        ("store x = (1 << v) - 1;", "x == 0 || x == 7"),
+        ("fetch x |= 1 << v;", "x == 0 || x == 1 || x == 8"),
+        ("store x = !!(1 << v);", "x == 0 || x == 1 || x == 8"),
+        ("store x = (1 << (v + 28)) as u64;", "x != 2147483648"),
+        ("if w & (1 << v) != 0 { store x = 1; }", "x <= 1 && (x & (1 << k)) <= 1"),
+        ("store x = 1; store y = 40 >> v;", "y == 0 || y == 40 || y == 5"),
+    ] {
+        assert!(proves(&source(step, claim), &[]), "{step} {claim}");
+        assert!(!proves(&source(step, "x == 0 && y == 0"), &[]), "{step}");
+    }
+    let overflows = |step: &str| settled(&source(step, "k <= 3"), "overflow") != "whole";
+    assert!(!overflows("store x = 1 << (v + 60);"));
+    assert!(overflows("store x = 1 << (v + 61);"));
+    assert!(!overflows("store x = (1 << (v + 28)) as u64;"));
+    assert!(overflows("store x = (1 << (v + 29)) as u64;"));
+}

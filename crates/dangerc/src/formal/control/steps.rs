@@ -8,7 +8,7 @@ pub(super) mod witness;
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::witness::{Graph, Witnesses};
-use super::eval::{Guard, parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, UNWRITTEN};
+use super::eval::{Guard, parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, MISTYPED, UNWRITTEN};
 use super::mail::{Arrival, Mail};
 use super::saved::written::standing;
 use super::sets::Sets;
@@ -1415,7 +1415,7 @@ impl Run<'_, '_> {
             None => None,
         };
         let weak = self.world.weak.contains(&place.name);
-        let operand = |e: &mut Eval<'_>, tokens: &Tokens| e.tokens(tokens, line);
+        let operand = |e: &mut Eval<'_>, tokens: &Tokens, like: &Val| e.beside(&super::syntax::expression(tokens, line)?, Some(like), false);
         if weak {
             return self.unordered(e, op, place, line, when);
         }
@@ -1447,17 +1447,17 @@ impl Run<'_, '_> {
                 Ok(current)
             }
             Op::Store { value, .. } => {
-                let v = operand(e, value)?;
+                let v = operand(e, value, &current)?;
                 write(e, v)?;
                 Ok(Val::Unit)
             }
             Op::Swap { value, .. } => {
-                let v = operand(e, value)?;
+                let v = operand(e, value, &current)?;
                 write(e, v)?;
                 Ok(current)
             }
             Op::Fetch { kind, value, .. } => {
-                let v = operand(e, value)?;
+                let v = operand(e, value, &current)?;
                 let v = like(e, &current, v, line)?;
                 let symbol = match kind {
                     FetchOp::Add => "+",
@@ -1478,7 +1478,7 @@ impl Run<'_, '_> {
                 Ok(current)
             }
             Op::Cas { weak, old, new, .. } => {
-                let (old, new) = (operand(e, old)?, operand(e, new)?);
+                let (old, new) = (operand(e, old, &current)?, operand(e, new, &current)?);
                 let old = like(e, &current, old, line)?;
                 let mut hit = e.equal(current.clone(), old.clone(), line)?;
                 if *weak {
@@ -1634,6 +1634,7 @@ fn like(e: &mut Eval<'_>, current: &Val, v: Val, line: u32) -> Result<Val> {
         }
         (_, Val::Opaque(what)) => refuse(line, what),
         (_, v) if vague(&v) => refuse(line, UNWRITTEN),
+        (_, v) if e.mistyped(current, &v) => refuse(line, MISTYPED),
         (_, v) => Ok(v),
     }
 }

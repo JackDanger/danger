@@ -31,7 +31,7 @@ pub enum Ty {
 /// How many values of a range a claim about a reached state is tried at.
 const SEEN: u64 = 8;
 const INEXACT: &str = "a quantifier over a range whose bounds are not literals, or over a set with a symbolic size, where its value has to be exact";
-const MISTYPED: &str = "a value whose integer type is not the one declared for where it goes: annotate its `let`";
+pub const MISTYPED: &str = "a value whose integer type is not the one declared for where it goes: annotate its `let`";
 pub const UNWRITTEN: &str = "a value whose integer type is not written: annotate its `let`";
 
 #[derive(Clone, Debug)]
@@ -696,7 +696,7 @@ impl<'w> Eval<'w> {
     }
 
     /// Whether `v` is an integer of another type than `like`, which the program cannot mean.
-    fn mistyped(&self, like: &Val, v: &Val) -> bool {
+    pub(super) fn mistyped(&self, like: &Val, v: &Val) -> bool {
         match (like, v) {
             (Val::Int { signed, t }, Val::Int { signed: other, t: u }) => signed != other || self.terms.width(*t) != self.terms.width(*u),
             (Val::Int { signed, t }, Val::Lit(n, need)) => {
@@ -1705,6 +1705,15 @@ impl<'w> Eval<'w> {
                 };
                 Ok(Val::Words { elem: (**elem).clone(), len, words: self.terms.constant_array(item) })
             }
+            (ExprKind::Binary(op, x, y), Ty::Int(..)) if slides(e) && !COMPARES.contains(&op.as_str()) => {
+                let a = self.typed(x, ty)?;
+                let b = if matches!(op.as_str(), "<<" | ">>") { self.amount_of(y)? } else { self.typed(y, ty)? };
+                self.binary(op, a, b, e.line)
+            }
+            (ExprKind::Unary('!', inner), Ty::Int(..)) if slides(inner) => {
+                let v = self.typed(inner, ty)?;
+                self.flipped(v, e.line)
+            }
             (ExprKind::Tuple(parts), Ty::Tuple(types)) if parts.len() == types.len() && !parts.is_empty() => {
                 Ok(Val::Tuple(parts.iter().zip(types).map(|(e, ty)| self.typed(e, ty)).collect::<Result<_>>()?))
             }
@@ -1898,17 +1907,8 @@ impl<'w> Eval<'w> {
                 self.positive = self.positive.map(|p| !p);
                 let v = self.expr(inner);
                 self.positive = self.positive.map(|p| !p);
-                match v? {
-                    Val::Bool(t) => Ok(Val::Bool(self.terms.not(t))),
-                    Val::Lit(n, need) => Ok(Val::Lit(-n - 1, need)),
-                    Val::Int { signed, t } => {
-                        let w = self.terms.width(t);
-                        let ones = self.terms.bv(w, u64::MAX);
-                        Ok(Val::Int { signed, t: self.terms.bin("bvxor", t, ones) })
-                    }
-                    Val::Opaque(what) => refuse(line, what),
-                    _ => refuse(line, "`!` on this value"),
-                }
+                let v = v?;
+                self.flipped(v, line)
             }
             ExprKind::Unary(_, inner) => match self.expr(inner)? {
                 Val::Lit(n, need) => Ok(Val::Lit(-n, Need { minus: true, ..need })),
@@ -1931,8 +1931,9 @@ impl<'w> Eval<'w> {
                 let b = self.truth(b, line)?;
                 Ok(Val::Bool(if op == "&&" { self.terms.and(&[a, b]) } else { self.terms.or(&[a, b]) }))
             }
+            ExprKind::Binary(..) if slides(e) && loose(e) && !compares(e) => refuse(line, "a literal moved by a number that is not one, where nothing says its integer type: write it, as in `1u64 << k`"),
             ExprKind::Binary(op, x, y) => {
-                let (a, b) = self.unsigned(|s| Ok((s.used(x)?, s.used(y)?)))?;
+                let (a, b) = self.unsigned(|s| s.operands(op, x, y))?;
                 let untyped = matches!((&a, &b), (Val::Lit(..), Val::Lit(..)));
                 let out = self.binary(op, a, b, line)?;
                 match out {
@@ -1948,7 +1949,11 @@ impl<'w> Eval<'w> {
                         return refuse(line, format!("a write to the reference `{name}` and not to what it refers to"));
                     }
                 }
-                let v = self.expr(value)?;
+                let slid = slides(value).then(|| self.expr(target)).transpose()?;
+                let v = match &slid {
+                    Some(old) if !matches!(op.as_str(), "<<" | ">>") => self.beside(value, Some(old), false)?,
+                    _ => self.beside(value, None, true)?,
+                };
                 let v = if op.is_empty() {
                     v
                 } else {
@@ -1959,7 +1964,7 @@ impl<'w> Eval<'w> {
                 Ok(Val::Unit)
             }
             ExprKind::Cast(e, ty) => {
-                let v = self.expr(e)?;
+                let v = if slides(e) { self.beside(e, None, true)? } else { self.expr(e)? };
                 let v = self.number(v, line)?;
                 let to = parse_ty(ty);
                 // `3000000000 as u64` is a `u64` from the start, but in `(1 << 40) as u64` the shift is on `i32`.
@@ -2103,6 +2108,58 @@ impl<'w> Eval<'w> {
                 Ok(Val::Never)
             }
             ExprKind::Macro(name, body) => self.macro_call(name, body, line),
+        }
+    }
+
+    fn flipped(&mut self, v: Val, line: u32) -> Result<Val> {
+        match v {
+            Val::Bool(t) => Ok(Val::Bool(self.terms.not(t))),
+            Val::Lit(n, need) => Ok(Val::Lit(-n - 1, need)),
+            Val::Int { signed, t } => {
+                let w = self.terms.width(t);
+                let ones = self.terms.bv(w, u64::MAX);
+                Ok(Val::Int { signed, t: self.terms.bin("bvxor", t, ones) })
+            }
+            Val::Opaque(what) => refuse(line, what),
+            _ => refuse(line, "`!` on this value"),
+        }
+    }
+
+    /// The operands of `op`. A literal that is moved by what only a run knows has the type of the other
+    /// operand, and `i32` where that is made of such literals too.
+    fn operands(&mut self, op: &str, x: &Expr, y: &Expr) -> Result<(Val, Val)> {
+        if matches!(op, "<<" | ">>") {
+            return Ok((self.used(x)?, self.amount_of(y)?));
+        }
+        let free = loose(x) && loose(y);
+        if slides(y) && !loose(x) {
+            let a = self.used(x)?;
+            let b = self.beside(y, Some(&a), free)?;
+            return Ok((a, b));
+        }
+        if slides(x) || slides(y) {
+            let b = if loose(y) { self.beside(y, None, free)? } else { self.used(y)? };
+            let a = self.beside(x, Some(&b), free)?;
+            return Ok((a, b));
+        }
+        Ok((self.used(x)?, self.used(y)?))
+    }
+
+    fn amount_of(&mut self, e: &Expr) -> Result<Val> {
+        self.unsigned(|s| s.beside(e, None, true))
+    }
+
+    /// The value of `e`, which has the type of `like`, or `i32` if it is `free` of anything that says
+    /// another.
+    pub fn beside(&mut self, e: &Expr, like: Option<&Val>, free: bool) -> Result<Val> {
+        match like {
+            _ if !slides(e) => self.used(e),
+            Some(Val::Int { signed, t }) => {
+                let ty = Ty::Int(self.terms.width(*t), *signed);
+                self.typed(e, &ty)
+            }
+            _ if free && loose(e) => self.typed(e, &Ty::Int(32, true)),
+            _ => self.used(e),
         }
     }
 
@@ -3137,6 +3194,34 @@ pub(super) fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             arms.iter().for_each(|(_, _, e)| visit(e, f));
         }
         _ => {}
+    }
+}
+
+const COMPARES: [&str; 8] = ["==", "!=", "<", "<=", ">", ">=", "&&", "||"];
+
+fn compares(e: &Expr) -> bool {
+    matches!(&*e.kind, ExprKind::Binary(op, ..) if COMPARES.contains(&op.as_str()))
+}
+
+/// Whether nothing in `e` says what integer type it has.
+fn loose(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::Int(_, ty) => ty.is_none(),
+        ExprKind::Unary('!' | '-', e) => loose(e),
+        ExprKind::Binary(op, a, _) if matches!(op.as_str(), "<<" | ">>") => loose(a),
+        ExprKind::Binary(op, a, b) => !COMPARES.contains(&op.as_str()) && loose(a) && loose(b),
+        _ => false,
+    }
+}
+
+/// Whether an operand in `e` is a literal, moved by a number that is not one: only the type of the
+/// whole says how wide it is.
+fn slides(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::Unary('!' | '-', e) => slides(e),
+        ExprKind::Binary(op, a, b) if matches!(op.as_str(), "<<" | ">>") => slides(a) || loose(a) && !loose(b),
+        ExprKind::Binary(op, a, b) => !COMPARES.contains(&op.as_str()) && (slides(a) || slides(b)),
+        _ => false,
     }
 }
 

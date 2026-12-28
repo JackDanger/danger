@@ -331,5 +331,3 @@ Where one does not hold yet, the gap is a request below.
 - **Fold a decision called with constants.** A pure function called with literal arguments inside
   a step is encoded again in every query; computing it once before the loop made the same proof
   several times faster (not measured exactly). Done when such a call folds to its value.
-- **Shift by a variable.** `x << k` with `k` a local is refused, though the explorer runs it.
-  Done when a shift by a value proved below the width lowers to a bit-vector shift.
