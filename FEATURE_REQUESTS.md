@@ -65,10 +65,10 @@ Where one does not hold yet, the gap is a request below.
 
 ### Every architecture
 
-- **Share more stack slots in the ARM64 back end.** `backend/arm64/src/homes.rt` shares them among
-  variables of more than 64 bytes. The compiler's frames still average 2.2 KB and reach 158 KB. Variables
-  that `promote` left out of a register, and those of a coroutine, still have slots of their own. Done when
-  `tools/stack-depth` bounds the ARM64 compiler too.
+- **Bound every recursion of the compiler.** Some passes of the front end recurse once for each level that
+  the source nests, so a deep enough source ends the compiler for lack of stack. They are the last lines of
+  `compiler/cli/tests/recursion/arm64.txt`, and `library.txt` lacks them. Done when each is a loop or has a
+  limit that an error names, and `tools/stack-depth` passes for x86-64 again.
 - **Run on real ARM hardware.** AArch64 output has run only under `qemu`, which orders memory as
   x86-64 does, so no test has seen ARM's weaker ordering (`docs/power.md`).
 - **More targets.** Only x86-64 and AArch64 are supported. Name what a new target must supply, then

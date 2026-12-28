@@ -1,7 +1,9 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! `stack_depth CRATE BYTES LIST MIR.. -- OBJECT..` checks that a program's stack is bounded.
+//! With `--arm64` in place of the objects, it is the program that the ARM64 back end links.
 //!
 //! `README.md` says what that means.
 
@@ -14,10 +16,11 @@ mod frames;
 mod graph;
 mod owned;
 
+use arm64_macos::stack::Linked;
 use base::ItemId;
 use codegen::Unit;
 use depth::{Cycle, Measured};
-use frames::Frames;
+use frames::{Baseline, Frames};
 use graph::Error;
 use limits::CompilationConfig;
 use mir_library::Foreign;
@@ -28,7 +31,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: stack_depth CRATE BYTES LIST MIR.. -- OBJECT..";
+const USAGE: &str = "usage: stack_depth CRATE BYTES LIST MIR.. (-- OBJECT.. | --arm64)";
 
 #[unconfined]
 fn main() -> ExitCode {
@@ -65,10 +68,15 @@ fn run(words: &[String]) -> Result<(), String> {
     let text = String::from_utf8(read(list)?).map_err(|_| damaged(list))?;
 
     let (mut units, mut objects, mut are_objects) = (Vec::new(), Vec::new(), false);
+    let mut is_arm64 = false;
     let (pool, mut limits) = (Pool::new(1), CompilationConfig::default());
     for path in files {
         if path.as_str() == "--" {
             are_objects = true;
+            continue;
+        }
+        if path.as_str() == "--arm64" {
+            is_arm64 = true;
             continue;
         }
         let file = read(path)?;
@@ -90,7 +98,13 @@ fn run(words: &[String]) -> Result<(), String> {
     }
 
     let main = ItemId::root(name).child("main");
-    check(&units, limits, &Frames::new(&objects), main, &text, limit)
+    if is_arm64 {
+        let linked = Linked::new(&units, main, limits)
+            .ok_or("error: the ARM64 back end doesn't optimize this program")?;
+        return check(&linked.units, limits, &Frames::Arm64(&linked), main, &text, limit);
+    }
+    let frames = Frames::Baseline(Baseline::new(&objects));
+    check(&units, limits, &frames, main, &text, limit)
 }
 
 fn limits_and_contents(file: &[u8]) -> Option<(CompilationConfig, &[u8])> {
@@ -103,7 +117,7 @@ fn limits_and_contents(file: &[u8]) -> Option<(CompilationConfig, &[u8])> {
 fn check<'a>(
     units: &'a [Unit],
     limits: CompilationConfig,
-    frames: &Frames,
+    frames: &Frames<'_>,
     main: ItemId,
     list: &'a str,
     limit: u64,
@@ -126,7 +140,7 @@ fn damaged(path: &str) -> String {
 fn explain(error: Error) -> String {
     let reason = match error {
         Error::MissingFunction => String::from("a function has no MIR and isn't foreign"),
-        Error::UnknownFrame => String::from("a function has no unoptimized code in the objects"),
+        Error::UnknownFrame => String::from("the frame of a function isn't known"),
         Error::BadType(error) => format!("a type or an impl can't be worked out ({error:?})"),
         Error::Unsupported => String::from("the MIR opens a `dyn`"),
         Error::TooManyInstances => String::from("there are too many instances"),
@@ -161,16 +175,16 @@ fn report(
     limit: u64,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
-    for cycle in &measured.cycles {
+    for (cycle, bytes) in &measured.cycles {
         if !turns.contains_key(cycle) {
             errors.push(format!(
-                "error: make this recursion a loop, or list it with its bound: {}",
+                "error: make this recursion a loop, or list it with its bound: {} ({bytes} bytes a turn)",
                 cycle.join(" ")
             ));
         }
     }
     for cycle in turns.keys() {
-        if !measured.cycles.contains(cycle) {
+        if !measured.cycles.contains_key(cycle) {
             errors.push(format!(
                 "error: remove this line of the list, which is no cycle: {}",
                 cycle.join(" ")

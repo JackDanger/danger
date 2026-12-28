@@ -1,9 +1,10 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! The call graph of a program's instances.
 
-use crate::frames::{self, Frames};
+use crate::frames::Frames;
 use crate::owned;
 use base::ItemId;
 use codegen::{Named, Unit};
@@ -13,11 +14,19 @@ use mir::{
     Body, Constant, Declaration, FunctionRef, GenericArg, Generics, List, PackedFunction, Rvalue,
     Statement, Static,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-/// The module of `Scope::defer`. A pointer counts as called where this module makes it, and not
-/// where it calls it.
+/// The module of `Scope::defer`. A pointer to one of its functions counts as called where it is made,
+/// and no pointer counts as called by this module. The optimizer may move either into another function.
 const DEFERRED: &str = "std::thread::scoped::deferred::";
+
+/// What a new thread runs. Only the spawn gets a pointer to one of these, and it calls it on a new stack.
+const ENTRIES: [&str; 4] = [
+    "std::thread::run",
+    "std::thread::run_detached",
+    "std::thread::run_owing",
+    "std::thread::scoped::run",
+];
 
 /// Added to that module's frames, for the calls that really lead to a deferred closure.
 const DEFERRED_BYTES: u64 = 4096;
@@ -50,7 +59,7 @@ impl From<layout::Error> for Error {
 pub fn build<'a>(
     units: &'a [Unit],
     limits: CompilationConfig,
-    frames: &Frames,
+    frames: &Frames<'_>,
     main: ItemId,
 ) -> Result<Vec<Node<'a>>, Error> {
     let (mut functions, mut items) = (HashMap::new(), ItemMap::new(limits));
@@ -63,7 +72,19 @@ pub fn build<'a>(
         }
     }
 
-    let (mut search, mut types) = (Search::new(), Types::new(&items));
+    let (mut deferred, mut entries) = (HashSet::new(), HashSet::new());
+    for it in functions.values() {
+        let name = it.name().as_str();
+        if name.starts_with(DEFERRED) {
+            deferred.insert(it.id());
+        }
+        if ENTRIES.contains(&plain_name(name)) {
+            entries.insert(it.id());
+        }
+    }
+
+    let mut search = Search::new(deferred, entries);
+    let mut types = Types::new(&items);
     search.node(Key::Instance(main, Vec::new()));
     for unit in units {
         for it in unit.declarations() {
@@ -120,16 +141,20 @@ struct Search<'a> {
     /// These two have what was visited so far. A witness comes with its trait.
     dyns: Vec<(ItemId, Concrete)>,
     dyn_calls: Vec<(usize, DynCall)>,
+    deferred: HashSet<ItemId>,
+    entries: HashSet<ItemId>,
 }
 
 impl<'a> Search<'a> {
-    fn new() -> Self {
+    fn new(deferred: HashSet<ItemId>, entries: HashSet<ItemId>) -> Self {
         Search {
             nodes: Vec::new(),
             positions: HashMap::new(),
             pending: Vec::new(),
             dyns: Vec::new(),
             dyn_calls: Vec::new(),
+            deferred,
+            entries,
         }
     }
 
@@ -171,42 +196,33 @@ impl<'a> Search<'a> {
         position: usize,
         it: &'a Named<PackedFunction>,
         arguments: &[Concrete],
-        frames: &Frames,
+        frames: &Frames<'_>,
         types: &mut Types<'_>,
     ) -> Result<(), Error> {
         let function = it.item().get();
         let environment = owned::instantiate(types, &function.generics, arguments)?;
 
-        let mut bytes = frames.fixed_bytes(it.id(), function.parameters.len())?;
-        for ty in function.parameters.chain(function.variables) {
-            bytes = bytes.saturating_add(frames::open_bytes(ty, &environment, types)?);
-        }
+        let mut bytes = frames.bytes(it.id(), &function, arguments, &environment, types)?;
 
-        let defers = it.name().as_str().starts_with(DEFERRED);
-        if defers {
-            bytes = bytes.saturating_add(DEFERRED_BYTES);
-        }
+        let defers = self.deferred.contains(&it.id());
 
         let mut bodies = vec![function.body];
         while let Some(body) = bodies.pop() {
             for statement in body {
-                if let Statement::WithStorage(_, ty, _) = &statement {
-                    let own = frames::open_bytes(*ty, &environment, types)?;
-                    bytes = bytes.saturating_add(own);
-                }
                 self.visit_statement(
                     position,
                     defers,
                     statement,
                     &environment,
                     types,
+                    &mut bytes,
                     &mut bodies,
                 )?;
             }
         }
 
         if let Some(node) = self.nodes.get_mut(position) {
-            node.name = it.name().as_str();
+            node.name = plain_name(it.name().as_str());
             node.frame_bytes = bytes;
         }
         Ok(())
@@ -219,6 +235,7 @@ impl<'a> Search<'a> {
         statement: Statement<'b>,
         environment: &Environment,
         types: &mut Types<'_>,
+        bytes: &mut u64,
         inner: &mut Vec<Body<'b>>,
     ) -> Result<(), Error> {
         match statement {
@@ -230,8 +247,15 @@ impl<'a> Search<'a> {
             }
             Statement::Assign(_, Rvalue::FunctionPointer(function)) => {
                 let function = resolve(function, environment, types)?;
-                if defers {
+                if let Key::Instance(id, _) = &function
+                    && self.deferred.contains(id)
+                {
+                    *bytes = bytes.saturating_add(DEFERRED_BYTES);
                     self.call(position, function);
+                } else if let Key::Instance(id, _) = &function
+                    && self.entries.contains(id)
+                {
+                    self.node(function);
                 } else {
                     self.point_to(Key::Pointed, function);
                 }
@@ -242,21 +266,8 @@ impl<'a> Search<'a> {
             Statement::Assign(_, Rvalue::TablePointer(term)) => {
                 self.node(Key::Dyn(environment.lookup(term)?));
             }
-            Statement::WithStorage(_, _, body) | Statement::Block(body) | Statement::Loop(body) => {
-                inner.push(body);
-            }
-            Statement::Cond(_, on_true, on_false) => {
-                inner.push(on_true);
-                inner.push(on_false);
-            }
-            Statement::Switch(_, arms, otherwise) => {
-                for arm in arms {
-                    inner.push(arm.body);
-                }
-                inner.push(otherwise);
-            }
             Statement::WithWitness(..) => return Err(Error::Unsupported),
-            _ => {}
+            statement => push_bodies(statement, inner),
         }
         Ok(())
     }
@@ -331,6 +342,31 @@ impl<'a> Search<'a> {
         }
         self.dyns.push((it.trait_id, value));
         Ok(())
+    }
+}
+
+/// The name without the hash that tells apart the copies that the optimizer makes of a function.
+fn plain_name(name: &str) -> &str {
+    name.split('#').next().unwrap_or(name)
+}
+
+/// Adds the bodies that the statement holds.
+pub fn push_bodies<'b>(statement: Statement<'b>, inner: &mut Vec<Body<'b>>) {
+    match statement {
+        Statement::WithStorage(_, _, body) | Statement::Block(body) | Statement::Loop(body) => {
+            inner.push(body);
+        }
+        Statement::Cond(_, on_true, on_false) => {
+            inner.push(on_true);
+            inner.push(on_false);
+        }
+        Statement::Switch(_, arms, otherwise) => {
+            for arm in arms {
+                inner.push(arm.body);
+            }
+            inner.push(otherwise);
+        }
+        _ => {}
     }
 }
 

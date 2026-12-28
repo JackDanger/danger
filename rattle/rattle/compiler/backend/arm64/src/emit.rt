@@ -7,7 +7,7 @@
 use crate::arm64::*;
 use crate::buf::*;
 use crate::data::Interner;
-use crate::homes::{LARGEST_PROMOTED, Large, share};
+use crate::homes::{DEEPEST_BODY, LARGEST_PROMOTED, Wanted, is_shallow, share};
 use crate::ops::*;
 use crate::runtime::{is_word_type, rt_key};
 use base::ItemId;
@@ -2720,6 +2720,9 @@ pub fn compile_function(
     short_branches: bool,
     relocatable: bool,
 ) -> Result<CodeBuf, String> {
+    if !is_shallow(&func.body) {
+        return Err(format!("error: a function nests more than {DEEPEST_BODY} blocks"));
+    }
     let env = types
         .instantiate(&func.generics, generic_args)
         .map_err(|_| String::from("arm64: function instantiate failed"))?;
@@ -2754,9 +2757,12 @@ pub fn compile_function(
             is_word: is_word_type(types, c),
         });
     }
-    // Code that a coroutine resumes can start inside any body, so its variables share nothing.
-    let shares = !matches!(func.entry, Entry::Resume(..));
-    let mut large: Vec<Large> = Vec::new();
+    let tag = match &func.entry {
+        Entry::Resume(_, local, _) => Some(*local),
+        _ => None,
+    };
+    let given = |local: Local| (local as usize) < param_count || Some(local) == tag;
+    let mut large: Vec<Wanted> = Vec::new();
     for vty in func.variables.clone() {
         let c = env
             .resolve(vty)
@@ -2766,8 +2772,8 @@ pub fn compile_function(
             .map_err(|_| String::from("arm64: local layout failed"))?;
         let sz = l.size();
         let al = l.align().max(8).min(16);
-        if shares && sz > LARGEST_PROMOTED {
-            large.push(Large { local: homes.len() as Local, size: sz, align: al });
+        if sz > LARGEST_PROMOTED {
+            large.push(Wanted { local: homes.len() as Local, size: sz, align: al });
         } else {
             cursor = align_up(cursor.wrapping_add(sz.max(8)), al);
         }
@@ -2779,8 +2785,9 @@ pub fn compile_function(
             is_word: is_word_type(types, c),
         });
     }
+    let small_end = cursor;
     if !large.is_empty() {
-        let (depths, deepest) = share(&func.body, &large, homes.len(), cursor);
+        let (depths, deepest) = share(&func.body, &large, homes.len(), cursor, given);
         for (v, depth) in large.iter().zip(depths) {
             if let Some(home) = homes.get_mut(v.local as usize) {
                 home.depth = depth;
@@ -2831,6 +2838,7 @@ pub fn compile_function(
 
     ctx.b.emit(stp_pre(FP, LR, SP, -2));
     ctx.b.emit(mov_sp(FP, SP));
+    let opened = ctx.b.words.len();
     ctx.b.sub_const(SP, SP, frame_total);
     ctx.b.frame = frame_total;
     let entry = ctx.b.words.len();
@@ -2890,6 +2898,29 @@ pub fn compile_function(
     ctx.emit_body(&func.body, cursor)?;
     let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
     ctx.b.promote(entry, &ranges);
+
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut small: Vec<Wanted> = Vec::new();
+    for (i, h) in ctx.homes.iter().enumerate() {
+        if h.depth <= small_end {
+            slots.push(Slot { depth: h.depth, size: h.size, moved: h.depth });
+            small.push(Wanted { local: i as Local, size: h.size.max(8), align: h.align });
+        }
+    }
+    if let Some(used) = ctx.b.used(&slots, small_end) {
+        let mut kept = used.iter();
+        small.retain(|_| kept.next().copied().unwrap_or(true));
+        let mut kept = used.iter();
+        slots.retain(|_| kept.next().copied().unwrap_or(true));
+        let (moved, deepest) = share(&func.body, &small, ctx.homes.len(), 64, given);
+        for (slot, depth) in slots.iter_mut().zip(moved) {
+            slot.moved = depth;
+        }
+        let freed = small_end.saturating_sub(deepest) & !15;
+        if freed > 0 {
+            ctx.b.pack(opened, &slots, small_end, freed);
+        }
+    }
     ctx.b.simplify_copies();
     ctx.b.resolve_labels();
     Ok(ctx.b)

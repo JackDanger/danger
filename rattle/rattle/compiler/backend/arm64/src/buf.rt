@@ -7,7 +7,10 @@
 use crate::arm64::*;
 
 mod copies;
+mod pack;
 mod promote;
+
+pub use pack::Slot;
 
 /// A symbolic item in the linked Mach-O image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,6 +89,28 @@ enum BranchKind {
     Adr(u32),
 }
 
+/// `rd = FP - depth`, from the word `at` on.
+#[derive(Clone, Copy)]
+struct Address {
+    at: usize,
+    rd: u32,
+    depth: u64,
+}
+
+/// Appends `rd = rn - n` for an `n` below 2^24.
+fn push_sub(words: &mut Vec<u32>, rd: u32, rn: u32, n: u64) {
+    let hi = (n >> 12) as u32;
+    let lo = (n & 0xFFF) as u32;
+    if hi == 0 {
+        words.push(sub_imm(rd, rn, lo));
+        return;
+    }
+    words.push(sub_imm12(rd, rn, hi));
+    if lo != 0 {
+        words.push(sub_imm(rd, rd, lo));
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BranchPatch {
     word_idx: usize,
@@ -109,7 +134,7 @@ pub struct CodeBuf {
     /// A label can have other incoming edges. Never forward across one.
     after_label: usize,
     // Frame addresses materialized by the emitter may be used indirectly.
-    escaped: Vec<u64>,
+    escaped: Vec<Address>,
     variable_sp: bool,
 }
 
@@ -363,7 +388,7 @@ impl CodeBuf {
     pub fn sub_const(&mut self, rd: u32, rn: u32, n: u64) {
         if self.frame != 0 {
             if rn == FP {
-                self.escaped.push(n);
+                self.escaped.push(Address { at: self.words.len(), rd, depth: n });
             } else if rd == SP && rn == SP {
                 self.variable_sp = true;
             }
@@ -372,15 +397,8 @@ impl CodeBuf {
             if rd != rn {
                 self.emit(mov_sp(rd, rn));
             }
-        } else if n < 4096 {
-            self.emit(sub_imm(rd, rn, n as u32));
         } else if n < 0x100_0000 {
-            let hi = (n >> 12) as u32;
-            let lo = (n & 0xFFF) as u32;
-            self.emit(sub_imm12(rd, rn, hi));
-            if lo != 0 {
-                self.emit(sub_imm(rd, rd, lo));
-            }
+            push_sub(&mut self.words, rd, rn, n);
         } else {
             self.load_imm(X15, n);
             self.emit(sub_sp_reg(rd, rn, X15));

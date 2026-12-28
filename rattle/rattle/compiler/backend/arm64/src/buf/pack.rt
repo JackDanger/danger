@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Moves the frame's small slots closer together once `promote` has emptied most of them.
+use super::promote::access;
+use super::{CodeBuf, push_sub};
+use crate::arm64::*;
+
+/// The saved registers and the return pointer are above this depth, and stay there.
+pub const FIXED: u64 = 64;
+
+/// The largest frame whose size the prologue subtracts with immediates.
+const LARGEST: u64 = 0xFF_0000;
+
+/// A slot ends at `depth`, and `moved` is where it ends after `pack`.
+#[derive(Clone, Copy)]
+pub struct Slot {
+    pub depth: u64,
+    pub size: u64,
+    pub moved: u64,
+}
+
+#[derive(Drop)]
+struct Moves<'s> {
+    /// For each eight bytes past `FIXED`, the slot that has them.
+    owners: Vec<usize>,
+    slots: &'s [Slot],
+    /// The slots end here. What is deeper moves up by `freed`.
+    end: u64,
+    freed: u64,
+}
+
+fn lane(depth: u64) -> usize {
+    (depth.wrapping_sub(FIXED).wrapping_sub(1) >> 3) as usize
+}
+
+fn owners(slots: &[Slot], end: u64) -> Vec<usize> {
+    let mut owners = vec![usize::MAX; lane(end).wrapping_add(1)];
+    for (i, slot) in slots.iter().enumerate() {
+        let mut at = slot.depth.wrapping_sub(slot.size.max(8)).wrapping_add(1);
+        while at <= slot.depth {
+            if let Some(owner) = owners.get_mut(lane(at)) {
+                *owner = i;
+            }
+            at = at.wrapping_add(8);
+        }
+        if let Some(owner) = owners.get_mut(lane(slot.depth)) {
+            *owner = i;
+        }
+    }
+    owners
+}
+
+impl<'s> Moves<'s> {
+    fn of(&self, depth: u64) -> u64 {
+        if depth <= FIXED {
+            return depth;
+        }
+        if depth > self.end {
+            return depth.wrapping_sub(self.freed);
+        }
+        match self.owners.get(lane(depth)).and_then(|&i| self.slots.get(i)) {
+            Some(slot) => slot.moved.wrapping_sub(slot.depth.wrapping_sub(depth)),
+            None => depth,
+        }
+    }
+}
+
+impl CodeBuf {
+    /// Which of the slots the code still uses, or `None` if the frame can't be packed. The slots are
+    /// apart, and lie between `FIXED` and `end`.
+    #[partial]
+    pub fn used(&self, slots: &[Slot], end: u64) -> Option<Vec<bool>> {
+        if self.variable_sp || self.frame == 0 || self.frame > LARGEST || end <= FIXED {
+            return None;
+        }
+        let owners = owners(slots, end);
+        let mut used = vec![false; slots.len()];
+        let mut mark = |depth: u64| {
+            if depth > FIXED && depth <= end {
+                if let Some(it) = owners.get(lane(depth)).and_then(|&i| used.get_mut(i)) {
+                    *it = true;
+                }
+            }
+        };
+        for &word in &self.words {
+            if let Some((depth, _, _)) = access(word, self.frame) {
+                mark(depth);
+            }
+        }
+        for address in &self.escaped {
+            mark(address.depth);
+        }
+        Some(used)
+    }
+
+    /// Gives each used slot its new place, and the frame `freed` bytes less. `opened` is the word that
+    /// takes the frame from SP, after the check of the limit that starts the function.
+    #[partial]
+    pub fn pack(&mut self, opened: usize, slots: &[Slot], end: u64, freed: u64) {
+        let moves = Moves { owners: owners(slots, end), slots, end, freed };
+        let frame = self.frame.wrapping_sub(freed);
+        let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
+        let mut out: Vec<u32> = Vec::with_capacity(self.words.len());
+        let mut addresses: usize = 0;
+        // The words of a longer instruction sequence that `out` has already replaced.
+        let mut replaced: usize = 0;
+        for (pc, &word) in self.words.iter().enumerate() {
+            now.push(out.len());
+            if replaced > 0 {
+                replaced = replaced.wrapping_sub(1);
+                continue;
+            }
+            let mut old = Vec::new();
+            if pc == 0 {
+                push_sub(&mut old, X9, SP, self.frame.wrapping_add(16));
+                push_sub(&mut out, X9, SP, frame.wrapping_add(16));
+            } else if pc == opened {
+                push_sub(&mut old, SP, SP, self.frame);
+                push_sub(&mut out, SP, SP, frame);
+            } else if let Some(&address) = self.escaped.get(addresses).filter(|a| a.at == pc) {
+                addresses = addresses.wrapping_add(1);
+                push_sub(&mut old, address.rd, FP, address.depth);
+                push_sub(&mut out, address.rd, FP, moves.of(address.depth));
+            }
+            if !old.is_empty() {
+                replaced = old.len().wrapping_sub(1);
+                continue;
+            }
+            let Some((depth, load, width)) = access(word, self.frame) else {
+                out.push(word);
+                continue;
+            };
+            let depth = moves.of(depth);
+            let rt = word & 31;
+            let w = Width::from_bytes(1u64 << width);
+            let up = frame.wrapping_sub(depth);
+            let unaligned = up & w.bytes().wrapping_sub(1) != 0;
+            if depth <= 256 {
+                let off = 0i64.wrapping_sub(depth as i64);
+                out.push(if load { ldur(w, rt, FP, off) } else { stur(w, rt, FP, off) });
+            } else if unaligned || (up >> width) >= 4096 {
+                // `load_at` and `store_at` may change X15 too.
+                push_sub(&mut out, X15, FP, depth);
+                out.push(if load { ldr_uoff(w, rt, X15, 0) } else { str_uoff(w, rt, X15, 0) });
+            } else {
+                let up = (up >> width) as u32;
+                out.push(if load { ldr_uoff(w, rt, SP, up) } else { str_uoff(w, rt, SP, up) });
+            }
+        }
+        now.push(out.len());
+        self.reindex(&now);
+        self.words = out;
+        self.frame = frame;
+    }
+}

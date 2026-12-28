@@ -1,13 +1,16 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
-//! An upper bound on the stack that one call takes, in the unoptimized backend's code.
+//! An upper bound on the stack that one call takes: in the unoptimized x86-64 backend's code, or in the code
+//! that the ARM64 one links.
 
-use crate::graph::Error;
+use crate::graph::{self, Error};
 use crate::owned;
+use arm64_macos::stack::Linked;
 use base::ItemId;
-use layout::{Environment, Types, View};
-use mir::Ty;
+use layout::{Concrete, Environment, Types, View};
+use mir::{Function, Statement, Ty};
 use object::{Contents, Object, Symbol};
 use std::collections::{HashMap, HashSet};
 
@@ -25,13 +28,47 @@ const PROLOGUE: [u8; 12] = [
     0x48, 0x89, 0x6C, 0x24, 0xF8, 0x48, 0x8D, 0x6C, 0x24, 0xF8, 0x48, 0x8D,
 ];
 
+/// Whose code the stack is measured for.
 #[derive(Drop)]
-pub struct Frames {
+pub enum Frames<'l> {
+    Baseline(Baseline),
+    Arm64(&'l Linked),
+}
+
+impl<'l> Frames<'l> {
+    pub fn is_foreign(&self, id: ItemId) -> bool {
+        match self {
+            Frames::Baseline(it) => it.foreign.contains(&id),
+            Frames::Arm64(it) => it.is_foreign(id),
+        }
+    }
+
+    /// The bytes that a call of the instance takes.
+    pub fn bytes(
+        &self,
+        id: ItemId,
+        function: &Function<'_>,
+        arguments: &[Concrete],
+        environment: &Environment,
+        types: &mut Types<'_>,
+    ) -> Result<u64, Error> {
+        match self {
+            Frames::Baseline(it) => it.bytes(id, function, environment, types),
+            Frames::Arm64(it) => it
+                .frame_bytes(types, function, arguments)
+                .map_err(|_| Error::UnknownFrame),
+        }
+    }
+}
+
+/// The unoptimized backend's code, by the frames that its objects open.
+#[derive(Drop)]
+pub struct Baseline {
     fixed: HashMap<ItemId, u64>,
     foreign: HashSet<ItemId>,
 }
 
-impl Frames {
+impl Baseline {
     pub fn new(objects: &[Object]) -> Self {
         let (mut fixed, mut foreign) = (HashMap::new(), HashSet::new());
 
@@ -56,15 +93,38 @@ impl Frames {
                 }
             }
         }
-        Frames { fixed, foreign }
+        Baseline { fixed, foreign }
     }
 
-    pub fn is_foreign(&self, id: ItemId) -> bool {
-        self.foreign.contains(&id)
+    fn bytes(
+        &self,
+        id: ItemId,
+        function: &Function<'_>,
+        environment: &Environment,
+        types: &mut Types<'_>,
+    ) -> Result<u64, Error> {
+        let mut bytes = self.fixed_bytes(id, function.parameters.len())?;
+        for ty in function.parameters.clone().chain(function.variables.clone()) {
+            bytes = bytes.saturating_add(open_bytes(ty, environment, types)?);
+        }
+
+        let mut bodies = vec![function.body.clone()];
+        while let Some(body) = bodies.pop() {
+            for statement in body {
+                match statement {
+                    Statement::WithStorage(_, ty, inner) => {
+                        bytes = bytes.saturating_add(open_bytes(ty, environment, types)?);
+                        bodies.push(inner);
+                    }
+                    statement => graph::push_bodies(statement, &mut bodies),
+                }
+            }
+        }
+        Ok(bytes)
     }
 
     /// The bytes that every call of the function takes, whatever its generic arguments.
-    pub fn fixed_bytes(&self, id: ItemId, parameters: usize) -> Result<u64, Error> {
+    fn fixed_bytes(&self, id: ItemId, parameters: usize) -> Result<u64, Error> {
         let own = *self.fixed.get(&id).ok_or(Error::UnknownFrame)?;
         let passed = PARAMETER_BYTES.saturating_mul(parameters as u64);
         Ok(own.saturating_add(passed).saturating_add(CALL_BYTES))
@@ -72,7 +132,7 @@ impl Frames {
 }
 
 /// The bytes that a local or storage takes if it is below the fixed frame. A scalar never is.
-pub fn open_bytes(ty: Ty, environment: &Environment, types: &mut Types<'_>) -> Result<u64, Error> {
+fn open_bytes(ty: Ty, environment: &Environment, types: &mut Types<'_>) -> Result<u64, Error> {
     let Ty::Term(term) = ty else {
         return Ok(0);
     };
