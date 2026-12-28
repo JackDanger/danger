@@ -815,6 +815,7 @@ pub(crate) fn trait_needs_mut_slice(definitions: &Definitions, trait_id: ItemId)
     for &m_id in tr.methods() {
         if let Some(m_item) = items.find(m_id)
             && let ItemKind::Function(sig) = m_item.kind()
+            && !sig.has_body()
             && sig.receiver() == Some(types::Receiver::Reference(Access::Unique))
         {
             return true;
@@ -845,7 +846,7 @@ fn is_promotable_written_members(
     let ItemKind::Trait(tr) = trait_item.kind() else {
         return false;
     };
-    if !tr.constants().is_empty() || !tr.final_methods().is_empty() {
+    if !tr.final_methods().is_empty() {
         return false;
     }
     let members = written.members();
@@ -853,6 +854,7 @@ fn is_promotable_written_members(
     for index in 0..members.len() {
         match members.element(index).kind() {
             Written::TypeAlias { generics, .. } if generics.is_empty() => continue,
+            Written::Const { .. } => continue,
             Written::Function(func) => {
                 written_fns += 1;
                 let (has_shared_recv, first_pattern) = match func.parameters().get(0) {
@@ -869,20 +871,33 @@ fn is_promotable_written_members(
                     }
                     _ => (false, 0usize),
                 };
-                if let Some(result) = func.result()
-                    && mentions_self_type(result, true)
-                    && !(has_shared_recv && is_shared_ref_to_self(result))
-                {
-                    return false;
+                if let Some(result) = func.result() {
+                    if first_pattern == 0 {
+                        if is_bare_or_ref_self(result) {
+                            return false;
+                        }
+                    } else if mentions_self_type(result, true)
+                        && !(has_shared_recv && is_shared_ref_to_self(result))
+                    {
+                        return false;
+                    }
                 }
                 for p_idx in first_pattern..func.parameters().len() {
                     if let syntax::Parameter::Pattern { ty: Some(param_ty), .. } =
                         func.parameters().element(p_idx)
-                        && !(first_pattern == 1 && is_shared_ref_to_self(param_ty))
-                        && (references_unsized_self(param_ty, written.self_type())
-                            || mentions_self_type(param_ty, false))
                     {
-                        return false;
+                        if first_pattern == 0 {
+                            if is_bare_or_ref_self(param_ty)
+                                || references_unsized_self(param_ty, written.self_type())
+                            {
+                                return false;
+                            }
+                        } else if !(first_pattern == 1 && is_shared_ref_to_self(param_ty))
+                            && (references_unsized_self(param_ty, written.self_type())
+                                || mentions_self_type(param_ty, false))
+                        {
+                            return false;
+                        }
                     }
                 }
             }
@@ -996,7 +1011,7 @@ fn is_promotable_supertraits(
             }
             return false;
         }
-        if !super_tr.final_methods().is_empty() || !super_tr.constants().is_empty() {
+        if !super_tr.final_methods().is_empty() {
             return false;
         }
         if has_unpromoted_unsized_impl(definitions, types, super_id, self_ty) {
@@ -1082,19 +1097,50 @@ fn push_self_supertraits(items: &Items, trait_item: &Item, stack: &mut Vec<ItemI
     true
 }
 
+fn is_bare_or_ref_self(ty: syntax::Type<'_>) -> bool {
+    match ty.kind() {
+        syntax::TypeKind::Reference { target, .. } => crate::scope::is_self(target),
+        _ => crate::scope::is_self(ty),
+    }
+}
+
 fn is_promotable_trait_method(m_item: &Item, allow_mut: bool) -> bool {
     let ItemKind::Function(sig) = m_item.kind() else {
         return false;
     };
     let ok_recv = match sig.receiver() {
+        None => true,
         Some(types::Receiver::Reference(Access::Shared)) => true,
-        Some(types::Receiver::Reference(Access::Unique)) => allow_mut,
+        Some(types::Receiver::Reference(Access::Unique)) => allow_mut || sig.has_body(),
         _ => false,
     };
     if !ok_recv {
         return false;
     }
+    if sig.receiver().is_none() {
+        return !method_has_bare_self_param(m_item.own_table(), sig.ty());
+    }
     !method_mentions_self_param(m_item.own_table(), sig.ty())
+}
+
+fn method_has_bare_self_param(table: &Table, fn_ty: Ty) -> bool {
+    if !table.has(fn_ty) {
+        return true;
+    }
+    for &child in table.children_at(fn_ty) {
+        if !table.has(child) {
+            continue;
+        }
+        if table.head_at(child) == Head::Parameter(0) {
+            return true;
+        }
+        if matches!(table.head_at(child), Head::Reference(_))
+            && matches!(table.children_at(child), &[inner] if table.has(inner) && table.head_at(inner) == Head::Parameter(0))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_table_shared_ref_to_self(table: &Table, ty: Ty) -> bool {

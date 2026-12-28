@@ -195,9 +195,31 @@ fn types_agree(
     ensures { Continues solver.now inference.old inference.new }
 {
     let parameters = own_parameters(inference, in_impl);
+    let mut trait_params = parameters.as_slice().to_vec();
+    let inherited = owner.generics().parameters().len();
+    let impl_params = in_impl.generics().parameters();
+    for index in inherited..impl_params.len() {
+        if in_impl.generics().is_unwritten(index)
+            && let Parameter::Witness(bound) = impl_params[index]
+        {
+            let mut sub_goals = inference.take_goals();
+            let inst = inference.instantiate(
+                in_impl.table(),
+                bound,
+                trait_params.as_slice(),
+                &mut sub_goals,
+            );
+            if solver.solve_fully(inference, sub_goals) {
+                let query = open_assoc_parts(inference, inst, index);
+                if let Some(witness) = solver.other_witness(inference, query) {
+                    trait_params[index] = witness;
+                }
+            }
+        }
+    }
 
     let mut goals = inference.take_goals();
-    let arguments = arguments_in_trait(inference, owner, header, parameters.as_slice(), &mut goals);
+    let arguments = arguments_in_trait(inference, owner, header, trait_params.as_slice(), &mut goals);
 
     let mut pairs = SmallVec::new();
     for &(a, b) in written {
@@ -209,17 +231,134 @@ fn types_agree(
         );
         pairs.push((
             from_trait,
-            inference.instantiate(in_impl.table(), b, parameters.as_slice(), &mut goals),
+            inference.instantiate(in_impl.table(), b, trait_params.as_slice(), &mut goals),
         ));
     }
 
     let is_solved = solver.solve_fully(inference, goals);
     for &(a, b) in pairs.as_slice() {
-        if !is_solved || !(are_equal(inference, a, b) || inference.has_error(b)) {
+        if !is_solved
+            || !(are_equal(inference, a, b)
+                || are_equal_allowing_slice_ptr(solver.items(), inference, a, b)
+                || inference.has_error(b))
+        {
             return false;
         }
     }
     true
+}
+
+fn open_assoc_parts(inference: &mut Inference, bound: Ty, param_index: usize) -> Ty
+    requires { Has inference.old.table bound }
+    ensures { Grows inference.old.table inference.new.table × Has inference.new.table result }
+{
+    let bound = inference.resolve(bound);
+    let head = inference.head(bound);
+    let Head::Bound { .. } = head else {
+        return bound;
+    };
+    let lifetimes = SmallVec::from_slice(inference.lifetimes(bound));
+    let children = SmallVec::from_slice(inference.children(bound));
+    let mut changed = false;
+    let mut next = SmallVec::new();
+    for &child in children.as_slice() {
+        let resolved = inference.resolve(child);
+        if matches!(inference.head(resolved), Head::Binding(_)) {
+            let value = inference.children(resolved).first().copied();
+            if let Some(v) = value {
+                let vr = inference.resolve(v);
+                if matches!(inference.head(vr), Head::Part(_))
+                    && inference.children(vr).first().is_some_and(|&w| {
+                        matches!(
+                            inference.head(inference.resolve(w)),
+                            Head::Parameter(i) if i as usize == param_index
+                        )
+                    })
+                {
+                    let fresh = inference.fresh(types::UnknownKind::Any);
+                    next.push(inference.make(inference.head(resolved), &[], &[fresh]));
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        next.push(child);
+    }
+    if changed {
+        inference.make(head, lifetimes.as_slice(), next.as_slice())
+    } else {
+        bound
+    }
+}
+
+fn are_equal_allowing_slice_ptr(items: &Items, inference: &Inference, a: Ty, b: Ty) -> bool
+    requires { Has inference.now.table a × Has inference.now.table b }
+{
+    let a = inference.resolve(a);
+    let b = inference.resolve(b);
+    if are_equal(inference, a, b) {
+        return true;
+    }
+    if let Some((ea, eb)) = slice_ptr_pair(items, inference, a, b)
+        .or_else(|| slice_ptr_pair(items, inference, b, a))
+    {
+        return match (ea, eb) {
+            (Some(x), Some(y)) => are_equal_allowing_slice_ptr(items, inference, x, y),
+            (None, None) => true,
+            _ => false,
+        };
+    }
+    if inference.head(a) != inference.head(b) {
+        return false;
+    }
+    let ca = inference.children(a);
+    let cb = inference.children(b);
+    if ca.len() != cb.len() {
+        return false;
+    }
+    for index in 0..ca.len() {
+        if !are_equal_allowing_slice_ptr(items, inference, ca[index], cb[index]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn slice_ptr_pair(
+    items: &Items,
+    inference: &Inference,
+    ptr_ty: Ty,
+    wide_ty: Ty,
+) -> Option<(Option<Ty>, Option<Ty>)>
+    requires { Has inference.now.table ptr_ty × Has inference.now.table wide_ty }
+{
+    let Head::Pointer { is_mutable } = inference.head(ptr_ty) else {
+        return None;
+    };
+    let &[target] = inference.children(ptr_ty) else {
+        return None;
+    };
+    let target = inference.resolve(target);
+    let Head::Named(target_id) = inference.head(target) else {
+        return None;
+    };
+    let Head::Named(wide_id) = inference.head(wide_ty) else {
+        return None;
+    };
+    let ptr_mod = ItemId::root("core").child("ptr");
+    let expected_name = match (items.find(target_id).and_then(|it| it.lang()), is_mutable) {
+        (Some(types::LangItem::RefSlice | types::LangItem::MutSlice), true) => "MutSlicePtr",
+        (Some(types::LangItem::RefSlice | types::LangItem::MutSlice), false) => "ConstSlicePtr",
+        (Some(types::LangItem::RefStr), true) => "MutStrPtr",
+        (Some(types::LangItem::RefStr), false) => "ConstStrPtr",
+        _ => return None,
+    };
+    if wide_id != ptr_mod.child(expected_name) {
+        return None;
+    }
+    let ea = inference.children(target).first().copied();
+    let eb = inference.children(wide_ty).first().copied();
+    Some((ea, eb))
 }
 
 /// What the trait's member takes, given the parameters of the impl's.
