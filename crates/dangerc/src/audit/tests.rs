@@ -151,6 +151,14 @@ fn an_audit_agrees_with_a_check_about_nested_locks() {
 }
 
 #[test]
+fn what_a_block_kept_is_no_difference_once_it_has_ended() {
+    let walk = |after: &str| format!("shared m: Mutex<u8> = 0;\nshared x: u8 = 0;\nproc p {{ lock g = m {{ if *g != 0 {{ for k in 0..2u8 {{ if *g == k + 1 {{ store x = k; }} }} }} }} {after} store x = 0; }}\nproc q {{ load x; }}\nexpect [] => pass;\n");
+    let status = |text: &str| agrees("walk", text).into_iter().find(|f| f.made.id == "break_p_unguarded_m_2").unwrap().status;
+    assert_eq!(status(&walk("")), Status::Same);
+    assert_ne!(status(&format!("{}invariant early: p[0].k <= 2;\n", walk(""))), Status::Same);
+}
+
+#[test]
 fn every_kind_of_break_is_made_where_the_program_allows_it() {
     let made = breaks_of(LOCKED);
     for id in ["break_worker_unlocked_m", "break_worker_held_m", "break_worker_split_ready", "break_worker_drop_ready", "break_last_nowait_ready", "break_last_nowait_m"] {

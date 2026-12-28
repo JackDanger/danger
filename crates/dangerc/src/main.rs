@@ -41,6 +41,7 @@ mod ops;
 mod parser;
 mod positions;
 mod quick;
+mod scopes;
 mod search;
 mod sema;
 mod spec_proof;

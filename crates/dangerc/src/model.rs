@@ -90,6 +90,8 @@ struct Lowerer<'a> {
     retry: Option<Retry>,
     /// Whether a claim reads the messages ever sent, and those ever received.
     remembers: (bool, bool),
+    /// The locals to forget when the block that declares them ends.
+    forgettable: BTreeSet<String>,
 }
 
 /// Each atomic location and each lock gets a number, for the happens-before tracker.
@@ -256,7 +258,8 @@ pub fn generated(
         out.push_str(&spec_code(spec, program.refinements.iter().any(|r| r.spec == spec.name))?);
     }
 
-    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers, &points)).collect::<Result<Vec<_>>>()?;
+    let claimed = crate::scopes::claimed(program, constraints);
+    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers, &points, &claimed)).collect::<Result<Vec<_>>>()?;
     let (steps, stops): (Vec<String>, Vec<Vec<String>>) = steps.into_iter().unzip();
     if audit.is_none() {
         points.check(&program.procs.iter().map(|p| p.name.as_str()).zip(stops).collect::<Vec<_>>())?;
@@ -323,9 +326,10 @@ pub fn generated(
     Ok(out)
 }
 
-fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembers: (bool, bool), points: &Points) -> Result<(String, Vec<String>)> {
+fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembers: (bool, bool), points: &Points, claimed: &BTreeSet<String>) -> Result<(String, Vec<String>)> {
+    let forgettable = crate::scopes::forgettable(&proc.body, claimed);
     let mut lowerer =
-        Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new(), broken: 0, audit, retry: None, remembers };
+        Lowerer { forgettable, symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new(), broken: 0, audit, retry: None, remembers };
     let entry = lowerer.new_block(proc.line, "start".into(), true);
     let end = lowerer.lower(&proc.body, entry)?;
     lowerer.blocks[end].term = Term::Done;
@@ -812,6 +816,29 @@ impl Lowerer<'_> {
         resets
     }
 
+    /// Resets the locals that are declared inside `s`, for where that has ended.
+    fn forget(&self, s: &Stmt) -> String {
+        let names = crate::scopes::inside(s);
+        let mut resets = String::new();
+        let own = |h: &&Hoisted| {
+            let name = h.name.strip_prefix("__end_").unwrap_or(&h.name);
+            self.forgettable.contains(name) && names.contains(name)
+        };
+        for h in self.hoisted.iter().filter(own) {
+            write!(resets, "{} = {}; ", h.name, empty_value(&h.ty)).unwrap();
+        }
+        resets
+    }
+
+    /// Forgets the locals that are declared inside `s` in each of the blocks that follow it.
+    fn ends(&mut self, s: &Stmt, blocks: &[usize]) {
+        let forget = self.forget(s);
+        if !forget.is_empty() {
+            blocks.iter().for_each(|&b| self.blocks[b].code.push(forget.clone()));
+        }
+    }
+
+    /// Lowers `stmts` from block `cur` on, and returns the block that they end in.
     fn lower(&mut self, stmts: &[Stmt], mut cur: usize) -> Result<usize> {
         let mut stmts = stmts.iter().peekable();
         while let Some(s) = stmts.next() {
@@ -887,6 +914,7 @@ impl Lowerer<'_> {
                     self.guards.pop();
                     let unlock = self.unlock(&held);
                     self.blocks[last].code.push(unlock);
+                    self.ends(s, &[last]);
                     cur = last;
                 }
                 StmtKind::If { cond, then, otherwise } => {
@@ -902,6 +930,9 @@ impl Lowerer<'_> {
                     self.goto(t_end, join);
                     let e_end = self.lower(otherwise.as_deref().unwrap_or(&[]), e)?;
                     self.goto(e_end, join);
+                    if broken == 0 {
+                        self.ends(s, &[join]);
+                    }
                     cur = join;
                 }
                 StmtKind::While { .. } | StmtKind::Loop { .. } if self.audit && self.retry.is_none() && crate::audit::breaks::retries(s).is_some() => {
@@ -916,6 +947,7 @@ impl Lowerer<'_> {
                 StmtKind::While { cond, body } => {
                     let (head, inside, exit) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
+                    self.ends(s, &[head, exit]);
                     self.blocks[head].term = Term::Branch(render(cond), inside, exit);
                     self.loops.push(Loop { exit, again: head, locks_outside: self.guards.len(), matches_outside: self.matches.len() });
                     let end = self.lower(body, inside)?;
@@ -926,6 +958,7 @@ impl Lowerer<'_> {
                 StmtKind::Loop { body } => {
                     let (head, exit) = (self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
+                    self.ends(s, &[head, exit]);
                     self.loops.push(Loop { exit, again: head, locks_outside: self.guards.len(), matches_outside: self.matches.len() });
                     let end = self.lower(body, head)?;
                     self.loops.pop();
@@ -943,6 +976,10 @@ impl Lowerer<'_> {
                     let (head, inside, step, exit) =
                         (self.plain(s.line), self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
+                    for child in body {
+                        self.ends(child, &[step]);
+                    }
+                    self.ends(s, &[exit]);
                     self.blocks[head].term = Term::Branch(format!("{var} < __end_{var}"), inside, exit);
                     self.blocks[step].code.push(format!("{var} += 1;"));
                     self.blocks[step].term = Term::Goto(head);
@@ -989,6 +1026,7 @@ impl Lowerer<'_> {
                         }
                         None => self.goto(test, join),
                     }
+                    self.ends(s, &[join]);
                     cur = join;
                 }
                 StmtKind::Receive { arms, defers, timeout, .. } => {
@@ -1054,9 +1092,13 @@ impl Lowerer<'_> {
                     if arms.is_empty() {
                         self.goto(cur, join);
                     }
+                    self.ends(s, &[join]);
                     cur = join;
                 }
-                StmtKind::Block(body) => cur = self.lower(body, cur)?,
+                StmtKind::Block(body) => {
+                    cur = self.lower(body, cur)?;
+                    self.ends(s, &[cur]);
+                }
                 StmtKind::Break | StmtKind::Continue => {
                     let target = self.loops.last().expect("sema checks loop nesting");
                     let (to, keep) = (if matches!(s.kind, StmtKind::Break) { target.exit } else { target.again }, target.locks_outside);
@@ -1073,6 +1115,9 @@ impl Lowerer<'_> {
                     let forget = self.matches.join(" ");
                     self.unlock_beyond(cur, 0);
                     self.blocks[cur].code.push(forget);
+                    for s in &self.proc.body {
+                        self.ends(s, &[cur]);
+                    }
                     if matches!(self.blocks[cur].term, Term::Open) {
                         self.blocks[cur].term = Term::Done;
                     }
