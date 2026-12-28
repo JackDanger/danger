@@ -30,15 +30,22 @@ pub(crate) fn emit(report: &str) {
 /// `report` without the parts that are settled. A report that cannot be read stays whole.
 fn reduced(report: &str, full: &str) -> String {
     let Ok(all) = Json::parse(report) else { return report.to_owned() };
+    let mut out = open(&all);
+    out.put("full", quoted(full));
+    out.object()
+}
+
+fn open(all: &Json) -> Fields {
     let mut out = Fields::default();
-    out.copy(&all, &["version", "command", "input", "file", "status", "outcome", "verdict", "exit_code", "passed", "failed"]);
+    out.copy(all, &["version", "command", "input", "file", "status", "outcome", "verdict", "exit_code", "passed", "failed"]);
     for name in ["skipped", "deferred"] {
         if !matches!(all.get(name), Json::Number(0.0)) {
-            out.copy(&all, &[name]);
+            out.copy(all, &[name]);
         }
     }
-    out.copy(&all, &["error", "message", "wrote", "vacuous", "not_checked", "notes", "stale_acceptances", "original"]);
-    out.claims(&all);
+    out.copy(all, &["error", "message", "wrote", "vacuous", "not_checked", "notes", "stale_acceptances", "original"]);
+    out.some("models", all.get("models").array().iter().map(|model| open(model).object()).collect());
+    out.claims(all);
     let cases = all.get("results").array();
     out.some("cases", cases.iter().filter(|c| matches!(c.get("matched"), Json::Bool(false)) || unmatched(c)).map(case).collect());
     let breaks = all.get("breaks").array();
@@ -47,14 +54,13 @@ fn reduced(report: &str, full: &str) -> String {
         out.some("breaks", breaks.iter().filter(|b| todo(b)).map(|b| pick(b, &["id", "line", "break", "status", "next"])).collect());
     }
     let left = |m: &&Json| !matches!(m.get("outcome").text(), "killed" | "equivalent" | "invalid");
-    out.copy(&all, &["score", "totals"]);
+    out.copy(all, &["score", "totals"]);
     out.some("mutants", all.get("mutants").array().iter().filter(left).map(|m| pick(m, &["site", "line", "outcome", "claims", "reason"])).collect());
     out.some("tries", all.get("tries").array().iter().map(whole).collect());
     let unproved = all.get("unproved").array();
     out.some("unproved", unproved.iter().map(|u| pick(u, &["claim", "reason"])).collect());
-    out.copy(&all, &["suggested", "audit", "next"]);
-    out.put("full", quoted(full));
-    out.object()
+    out.copy(all, &["suggested", "audit", "next"]);
+    out
 }
 
 /// A case without an `expect` line counts by its exit code.

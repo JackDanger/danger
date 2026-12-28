@@ -58,6 +58,7 @@ Use danger --version to see the installed version and platform.";
 const AUDIT: &str = "Break a .dg model on purpose and report each break no claim notices.
 
 Usage: danger audit FILE.dg [OPTIONS]
+       danger audit PACKAGE [OPTIONS]    Each .dg model of a Cargo package
 
 Each break mirrors a real concurrency bug: an atomic update split in two,
 a lock left out, two operations swapped, a missing store, wait or check,

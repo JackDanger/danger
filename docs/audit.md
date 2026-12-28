@@ -31,6 +31,10 @@ That audit reads the generated checker instead of compiling it, so a small model
 runs the same generated code on the same explorer, and gives up on whatever it does not know, or after a
 second. Then the checker is compiled as for `danger audit`, whose answers never rest on the interpreter.
 
+`danger audit PACKAGE` takes the directory or the `Cargo.toml` of a Cargo package and audits each `.dg`
+model under its `src/`. `--variant` and `--model` choose the one model that has them. The exit code is
+that of the model to look at first: one that breaks a claim, then an error, a gap, a refusal.
+
 Breaks multiply the states to search. When the default `model` block is too large for an audit, give
 the file a smaller one named `audit`. Audits use it, and nothing else does:
 
@@ -190,4 +194,4 @@ otherwise.
 | 4 | The input is not valid, a tool is missing or an acceptance is stale |
 
 `--json` prints the same facts as one object, with whole runs. `breaks` lists every break with its
-`status`, `run`, `claim` and `next`.
+`status`, `run`, `claim` and `next`. For a package `models` lists one such object for each model.

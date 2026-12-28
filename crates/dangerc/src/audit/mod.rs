@@ -8,7 +8,7 @@ pub mod report;
 mod tests;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
@@ -157,6 +157,8 @@ enum Build {
 #[derive(Debug, Default, Clone)]
 pub struct Request {
     pub file: PathBuf,
+    /// The package whose models are audited, one after the other. Then `file` is one of them.
+    pub package: Option<PathBuf>,
     pub json: bool,
     pub verbose: bool,
     pub variants: Vec<String>,
@@ -194,10 +196,13 @@ fn request(args: &[OsString]) -> Result<Request, String> {
             file => files.push(PathBuf::from(file)),
         }
     }
-    let [file] = &files[..] else { return Err(format!("`danger audit` takes one .dg file. {USAGE}")) };
-    if file.extension().is_none_or(|e| e != "dg") {
-        return Err(format!("{} is not a .dg file. {USAGE}", file.display()));
+    let [file] = &files[..] else { return Err(format!("`danger audit` takes one .dg file or one Cargo package. {USAGE}")) };
+    let named = file.file_name().is_some_and(|name| name == "Cargo.toml");
+    let package = if named { Some(file.parent().unwrap_or(Path::new(""))) } else { file.join("Cargo.toml").is_file().then_some(file.as_path()) };
+    if package.is_none() && file.extension().is_none_or(|e| e != "dg") {
+        return Err(format!("{} is neither a .dg file nor a Cargo package. {USAGE}", file.display()));
     }
+    request.package = package.map(Path::to_path_buf);
     request.file.clone_from(file);
     Ok(request)
 }
@@ -208,18 +213,40 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
         return mutate::run(args);
     }
     let json = args.iter().filter_map(|a| a.to_str()).any(crate::cli::brief::asks_for_json);
-    let audited = request(args).and_then(|request| {
-        let source = Source::load(&request.file)?;
-        let audit = audit(&source, &request)?;
-        Ok((request, audit))
+    let audited = request(args).and_then(|request| match &request.package {
+        Some(package) => Ok(report::print_all(package, &of_package(package, &request)?)),
+        None => Ok(report::print(&request, &of_file(&request)?)),
     });
-    match audited {
-        Ok((request, audit)) => Ok(report::print(&request, &audit)),
-        Err(message) => {
-            report::error(json, &message);
-            Ok(ExitCode::from(4))
-        }
+    audited.or_else(|message| {
+        report::error(json, &message);
+        Ok(ExitCode::from(4))
+    })
+}
+
+fn of_file(request: &Request) -> Result<Audit, String> {
+    audit(&Source::load(&request.file)?, request)
+}
+
+/// A model of a package, and what its audit says or why there is none.
+type Audited = (Request, Result<Audit, String>);
+
+/// Audits each model of a package that has the case asked for.
+fn of_package(package: &Path, request: &Request) -> Result<Vec<Audited>, String> {
+    let package = if package.as_os_str().is_empty() { Path::new(".") } else { package };
+    let mut models = crate::cargo::model_modules(package)?;
+    if models.is_empty() {
+        return Err(format!("{} has no .dg models under src/", package.display()));
     }
+    if !request.variants.is_empty() || request.model.is_some() {
+        let chosen = crate::Invocation { variants: request.variants.clone(), model: request.model.clone(), ..crate::Invocation::default() };
+        models = crate::cargo::models::select(&chosen, models)?;
+    }
+    let one = |(_, file): (String, PathBuf)| {
+        let request = Request { file, ..request.clone() };
+        let audit = of_file(&request);
+        (request, audit)
+    };
+    Ok(models.into_iter().map(one).collect())
 }
 
 /// The model block that a file writes for audits, when its default one is too large for them.
@@ -250,8 +277,8 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     }
     source.validate_case(&variants, model.as_deref(), None)?;
     let mut audit = Audit { variants, model, remarks: remarks(&source.program), ..Audit::default() };
-    if source.program.unwinds {
-        let why = "it catches panics, which the local checker does not follow".to_string();
+    if let Some(why) = crate::cargo::models::reason(&source.program) {
+        let why = format!("{why}, and the local checker follows neither a panic past its process nor code outside the file");
         audit.stopped = Some(("refused".into(), String::new(), why));
         return Ok(audit);
     }

@@ -86,8 +86,14 @@ Where one does not hold yet, the gap is a request below.
 - **Judge programs that use `relaxed`.** Both explorers refuse correct code that hands over
   `relaxed` data through a release and acquire pair. Done when the MIR explorer runs `relaxed` as
   the memory model defines it.
-- **Audit projects and unwinding models.** `danger audit` takes one `.dg` file. It refuses models that
-  unwind, and does not break Rust code that only the MIR explorer checks.
+- **Refuse a local that is read after its block.** `proc p { { let x: u8 = load a; } store a = x; }` passes
+  `danger check`, which reads the last value of `x`, while `danger build` says that `x` is not in scope. No
+  program that builds is judged wrongly. Done when `check`, `test`, `audit` and `prove` give the build's answer.
+- **Audit unwinding models.** `danger audit` refuses a model that catches panics, or that calls code of its
+  package, because only the MIR explorer runs those. It would have to check each broken program there, as
+  `crates/dangerc/src/audit/tests.rs` does with the local checker. That needs a Danger build of Rattle, and
+  no released one is trusted yet (see "Let more passes of the MIR explorer stand"). Done when
+  `danger audit examples/unwind_worker.dg` answers as an ordinary check of each broken program does.
 - **Let more passes of the MIR explorer stand.** `danger` refuses each one, as no released toolchain has
   passed the comparison in `crates/dangerc/tests/mir_agrees.rs`. After that, `crates/dangerc/src/covered.rs`
   lists what stands: not functions, monitors, `lemma`, other types than `u8`, liveness or `fetch` beside a lock

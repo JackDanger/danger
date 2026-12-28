@@ -186,12 +186,36 @@ fn danger_test_audits_a_new_model_without_building_its_broken_programs() {
 }
 
 #[test]
+fn every_model_of_a_package_is_audited() {
+    let suite = Suite::new("package");
+    std::fs::create_dir_all(suite.0.join("app/src")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(suite.0.join("app").join(name), text).unwrap();
+    write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write("src/main.rs", "fn main() {}\n");
+    let (code, text) = suite.run(&["audit", "app"]);
+    assert!(code == 4 && text.contains("app has no .dg models under src/"), "{text}");
+    write("src/exact.dg", &format!("{COUNTER}{EXACT}expect [] => pass;\n"));
+    let (code, text) = suite.run(&["audit", "app"]);
+    assert!(code == 0 && text.contains("PACKAGE: STRONG, 1 of 1 models have strong claims"), "{text}");
+    write("src/loose.dg", &format!("{COUNTER}variant twice;\nexpect [] => pass;\naccept twice: \"only named here\";\n"));
+    let (code, text) = suite.run(&["audit", "app/Cargo.toml"]);
+    assert!(code == 2 && text.contains("PACKAGE: WEAK, 1 of 2 models have strong claims"), "{text}");
+    let (code, text) = suite.run(&["audit", "app", "--brief"]);
+    assert!(code == 2 && text.contains("\"models\":[") && text.contains("\"id\":\"break_worker_split_count\"") && text.contains("app/src/loose.dg"), "{text}");
+    let (code, text) = suite.run(&["audit", "app", "--variant", "twice", "--json"]);
+    assert!(code == 2 && text.contains("loose.dg") && !text.contains("exact.dg"), "{text}");
+    write("src/broken.dg", "shared a: u8 = 0;\nproc p { store a = 1; }\ninvariant zero: a == 0;\nexpect [] => pass;\n");
+    let (code, text) = suite.run(&["audit", "app", "--json"]);
+    assert!(code == 1 && text.contains("\"outcome\":\"broken\",\"exit_code\":1,\"models\""), "{text}");
+}
+
+#[test]
 fn the_command_line_is_checked() {
     let suite = Suite::new("usage");
     for (args, said) in [
-        (&["audit"][..], "takes one .dg file"),
-        (&["audit", "a.dg", "b.dg"], "takes one .dg file"),
-        (&["audit", "main.rs"], "is not a .dg file"),
+        (&["audit"][..], "takes one .dg file or one Cargo package"),
+        (&["audit", "a.dg", "b.dg"], "takes one .dg file or one Cargo package"),
+        (&["audit", "main.rs"], "is neither a .dg file nor a Cargo package"),
         (&["audit", "a.dg", "--nope"], "unknown option `--nope`"),
         (&["audit", "a.dg", "--max-states", "0"], "takes a positive integer"),
         (&["audit", "a.dg", "--variant"], "--variant takes a name"),

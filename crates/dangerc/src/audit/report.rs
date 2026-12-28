@@ -1,8 +1,9 @@
 //! What an audit says, as text and as JSON. Both carry the same facts.
 
+use std::path::Path;
 use std::process::ExitCode;
 
-use super::{Audit, Finding, Request, Status, Suggestion, Taken};
+use super::{Audit, Audited, Finding, Request, Status, Suggestion, Taken};
 use crate::cli::quoted;
 
 /// Whether no claim notices a break that something could notice, and nobody accepted it.
@@ -30,9 +31,14 @@ fn verdict(audit: &Audit) -> (&'static str, u8) {
     }
 }
 
+fn failure(file: Option<&Path>, why: &str) -> String {
+    let file = file.map_or(String::new(), |file| format!("\"file\":{},", quoted(&file.to_string_lossy())));
+    format!("{{\"version\":1,\"command\":\"audit\",{file}\"outcome\":\"error\",\"exit_code\":4,\"error\":{}}}", quoted(why))
+}
+
 pub fn error(json: bool, message: &str) {
     if json {
-        crate::cli::brief::emit(&format!("{{\"version\":1,\"command\":\"audit\",\"outcome\":\"error\",\"exit_code\":4,\"error\":{}}}", quoted(message)));
+        crate::cli::brief::emit(&failure(None, message));
     }
     eprintln!("error: {message}");
 }
@@ -86,6 +92,37 @@ fn next(request: &Request, audit: &Audit, k: usize) -> String {
 
 fn count(audit: &Audit, status: Status) -> usize {
     audit.findings.iter().filter(|f| f.status == status && f.accepted.is_none()).count()
+}
+
+/// The models of a package. The package gets the verdict of the model that needs attention first.
+pub fn print_all(package: &Path, models: &[Audited]) -> ExitCode {
+    const FIRST: [u8; 5] = [1, 4, 2, 3, 0];
+    let told = |audited: &Result<Audit, String>| audited.as_ref().map_or(("error", 4), verdict);
+    let verdicts = models.iter().map(|(_, audited)| told(audited));
+    let (outcome, code) = verdicts.min_by_key(|(_, code)| FIRST.iter().position(|c| c == code)).unwrap_or(("error", 4));
+    if models.first().is_some_and(|(request, _)| request.json) {
+        let each = models.iter().map(|(request, audited)| match audited {
+            Ok(audit) => json(request, audit, verdict(audit).0, verdict(audit).1),
+            Err(why) => failure(Some(&request.file), why),
+        });
+        let each: Vec<String> = each.collect();
+        crate::cli::brief::emit(&format!(
+            "{{\"version\":1,\"command\":\"audit\",\"input\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"models\":[{}]}}",
+            quoted(&package.to_string_lossy()),
+            each.join(",")
+        ));
+        return ExitCode::from(code);
+    }
+    for (request, audited) in models {
+        match audited {
+            Ok(audit) => text(request, audit, verdict(audit).0),
+            Err(why) => println!("danger audit {}\nerror: {why}", request.file.display()),
+        }
+        println!();
+    }
+    let passed = models.iter().filter(|(_, audited)| told(audited).1 == 0).count();
+    println!("PACKAGE: {}, {passed} of {} models have strong claims", outcome.to_uppercase(), models.len());
+    ExitCode::from(code)
 }
 
 pub fn print(request: &Request, audit: &Audit) -> ExitCode {
