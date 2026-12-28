@@ -26,9 +26,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
-    ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
-    ("tract-nnef", &["0.23.8"]),
     ("unicode-bidi", &["0.3.18"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
@@ -325,6 +323,11 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out = out
                     .replace("\r\n", "\n")
                     .replace("        let f: &mut dyn fmt::Write = f;\n", "")
+                    .replace("pub type AnsiString<'a> = AnsiGenericString<'a, str>;", "pub type AnsiString<'a> = AnsiGenericString<'a, &'a str>;")
+                    .replace("pub type AnsiStrings<'a> = AnsiGenericStrings<'a, str>;", "pub type AnsiStrings<'a> = AnsiGenericStrings<'a, &'a str>;")
+                    .replace("pub type AnsiByteString<'a> = AnsiGenericString<'a, [u8]>;", "pub type AnsiByteString<'a> = AnsiGenericString<'a, &'a [u8]>;")
+                    .replace("pub type AnsiByteStrings<'a> = AnsiGenericStrings<'a, [u8]>;", "pub type AnsiByteStrings<'a> = AnsiGenericStrings<'a, &'a [u8]>;")
+                    .replace("impl<'a> fmt::Display for AnsiStrings<'a> {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        self.write_to_any(f)\n    }\n}", "impl<'a> fmt::Display for AnsiStrings<'a> {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        self.write_to_any(&mut crate::write::FmtWrite(f, core::marker::PhantomData))\n    }\n}")
                     .replace("let w: &mut dyn fmt::Write = f;\n        self.write_to_any(w)", "self.write_to_any(&mut crate::write::FmtWrite(f, core::marker::PhantomData))")
                     .replace("let w: &mut dyn std::io::Write = w;\n        self.write_to_any(w)", "self.write_to_any(&mut crate::write::IoWrite(w, core::marker::PhantomData))")
                     .replace("Self::Link { url: u } => Self::Link { url: u.clone() },", "Self::Link { url: u } => Self::Link { url: match u { Cow::Borrowed(b) => Cow::Borrowed(*b), Cow::Owned(o) => Cow::Owned(std::borrow::Borrow::<S>::borrow(o).to_owned()) } },")
@@ -423,28 +426,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             if out.contains("macro_rules! select_variant {")
                 && !out.contains("macro_rules! select_priv_declare_output_enum") {
                 out.push_str("\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_clean_pattern {\n    ($p:pat) => { $p };\n}\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_declare_output_enum {\n    ((_)) => { pub(super) type Mask = u8; pub(super) enum Out<_0> { _0(_0), Disabled } };\n    ((_ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1> { _0(_0), _1(_1), Disabled } };\n    ((_ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2> { _0(_0), _1(_1), _2(_2), Disabled } };\n    ((_ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3> { _0(_0), _1(_1), _2(_2), _3(_3), Disabled } };\n    ((_ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), Disabled } };\n    ((_ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), Disabled } };\n    ((_ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), Disabled } };\n    ((_ _ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), Disabled } };\n    ((_ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), _11(_11), Disabled } };\n}\n");
-            }
-        }
-        "tracing-subscriber" => {
-            if out.contains("let normalized_meta = event.normalized_metadata();") {
-                out = out
-                    .replace(
-                        "        #[cfg(feature = \"tracing-log\")]\n        let normalized_meta = event.normalized_metadata();\n        #[cfg(feature = \"tracing-log\")]\n        let meta = normalized_meta.as_ref().unwrap_or_else(|| event.metadata());",
-                        "        #[cfg(feature = \"tracing-log\")]\n        let meta = event.metadata();",
-                    )
-                    .replace(
-                        "        for span in ctx\n            .event_scope()\n            .into_iter()\n            .flat_map(crate::registry::Scope::from_root)\n        {\n            let exts = span.extensions();\n            if let Some(fields) = exts.get::<FormattedFields<N>>() {\n                if !fields.is_empty() {\n                    write!(writer, \" {}\", dimmed.paint(&fields.fields))?;\n                }\n            }\n        }",
-                        "        if let Some(scope) = ctx.event_scope() {\n            for span in scope.from_root() {\n                let exts = span.extensions();\n                if let Some(fields) = exts.get::<FormattedFields<N>>() {\n                    if !fields.is_empty() {\n                        write!(writer, \" {}{}{}\", dimmed.prefix(), fields.fields.as_str(), dimmed.suffix())?;\n                    }\n                }\n                drop(exts);\n            }\n        }",
-                    );
-            }
-            if out.contains("let warn = |msg: &str| {") && out.contains("Color::Yellow.paint(\"warning\")") {
-                out = out
-                    .replace("let warn = |msg: &str| {", "fn warn(msg: &str) {")
-                    .replace("let ctx_prefixed = |prefix: &str, msg: &str| {", "fn ctx_prefixed(prefix: &str, msg: &str) {")
-                    .replace("let ctx = |msg: &str| {", "fn ctx(msg: &str) {")
-                    .replace("                eprintln!(\"{}\", msg);\n            };", "                eprintln!(\"{}\", msg);\n            }")
-                    .replace("format!(\"{}{} {}\", warning, bold.paint(\":\"), bold.paint(msg))", "format!(\"warning: {}\", msg)")
-                    .replace("format!(\" {} {} {}\", equal, Style::new().bold().paint(prefix), msg)", "format!(\" = {} {}\", prefix, msg)");
             }
         }
         "unicode-bidi" => {
@@ -957,36 +938,14 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "pub trait AsArray<'a, A: 'a, D = Ix1>: Into<ArrayView<'a, A, D>>",
             "+ DimMax<<Self as Dimension>::Smaller, Output = Self>",
             "impl<'a, A, Slice: ?Sized> From<&'a Slice>",
-            "res_dim.set_axis(axis, arrays.len());",
-            "ArrayView::from(&[])",
             "Some(sum / aview0(&axis_length))",
             "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
             "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Output = Self>;",
         ],
         replacements: &[
             (
-                "res_dim.set_axis(axis, arrays.len());",
-                "res_dim[axis.index()] = arrays.len();",
-            ),
-            (
-                "res_dim.set_axis(axis, 0);",
-                "res_dim[axis.index()] = 0;",
-            ),
-            (
-                "ArrayView::from(&[])",
-                "unsafe { ArrayView::from_shape_ptr(0, core::ptr::NonNull::dangling().as_ptr()) }",
-            ),
-            (
-                "ArrayViewMut::from(&mut [])",
-                "unsafe { ArrayViewMut::from_shape_ptr(0, core::ptr::NonNull::dangling().as_ptr()) }",
-            ),
-            (
                 "Some(sum / aview0(&axis_length))",
                 "Some(sum.mapv_into(|v| v / axis_length.clone()))",
-            ),
-            (
-                "#[derive(Debug)]\nstruct ArrayParts<A, D, T: ?Sized>",
-                "#[repr(C)]\n#[derive(Debug)]\nstruct ArrayParts<A, D, T: ?Sized>",
             ),
             (
                 "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Output = Self>;",
@@ -1124,23 +1083,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "<Graph<F, O>>::is_source(",
                 "<Graph<F, O> as SpecialOps<F, O>>::is_source(",
-            ),
-        ],
-    },
-    CrateRewrite {
-        package: "tract-nnef",
-        markers: &[
-            "map(tag(\"complex\"), |_| TypeName::Complex),",
-            "named_args.push((name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
-        ],
-        replacements: &[
-            (
-                "        #[cfg(feature = \"complex\")]\n        map(tag(\"complex\"), |_| TypeName::Complex),\n",
-                "",
-            ),
-            (
-                "named_args.push((name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
-                "named_args.push((*name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
             ),
         ],
     },
