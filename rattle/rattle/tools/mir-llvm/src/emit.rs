@@ -358,6 +358,10 @@ impl<'p> Module<'p> {
             h ^= self.terms.stable_hash(a);
             h = h.wrapping_mul(0x100000001b3);
         }
+        for byte in self.inherited_features(instance).bytes() {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
         if arguments.is_empty() {
             format!("@\"{name}#{h:016x}\"")
         } else {

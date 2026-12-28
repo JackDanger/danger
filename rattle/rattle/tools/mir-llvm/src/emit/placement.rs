@@ -24,6 +24,11 @@ impl<'p> Module<'p> {
         instance
     }
 
+    /// What tells a copy that is compiled with its caller's features apart from the function's own, by name.
+    pub(super) fn inherited_features(&self, instance: InstanceId) -> String {
+        self.placement.inherited.get(&instance.0).and_then(|&set| self.features.attribute(set)).unwrap_or_default()
+    }
+
     pub(super) fn feature_set_of(&mut self, instance: InstanceId, id: ItemId) -> u32 {
         let inherited = self.placement.inherited.get(&instance.0).copied().unwrap_or(0);
         self.features.joined(inherited, id)
