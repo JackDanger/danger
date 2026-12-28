@@ -189,6 +189,11 @@ fn compare(op: &str, a: u64, b: u64) -> bool {
 }
 
 impl Cond {
+    fn quantifies(&self) -> bool {
+        let text = self.text();
+        ["forall", "exists", ".all(", ".any("].iter().any(|q| text.contains(q))
+    }
+
     fn random(rng: &mut Rng, place: Place, deep: usize) -> Cond {
         let word = |rng: &mut Rng| match place {
             Place::Step => rng.pick(&[Term::V, Term::V, Term::M, Term::N]),
@@ -460,6 +465,9 @@ impl Placed {
             let mut seen = HashSet::from([start.clone()]);
             let mut left = VecDeque::from([start]);
             while let Some(state) = left.pop_front() {
+                let mut state = state;
+                state.ended[1] |= self.spills(&state, m);
+                let state = state;
                 for (claim, broken) in self.claims.iter().zip(&mut broken) {
                     match claim.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }) {
                         Ok(true) => {}
@@ -491,6 +499,13 @@ impl Placed {
         broken
     }
 
+    /// Whether evaluating a claim overflows, which ends what "up to the first overflow" covers. A claim
+    /// with a quantifier does not count, as no proof of another one relies on it.
+    fn spills(&self, state: &State, m: u64) -> bool {
+        let mut plain = self.claims.iter().filter(|c| !c.quantifies());
+        plain.any(|c| c.holds(&Env { state, v: 0, h: 0, m, j: 0 }) == Err(Ended::Overflow))
+    }
+
     /// What some run does, with the params at the model's values or at any small ones. A run ends
     /// where a step overflows or panics, and unless it `goes_on`, where a claim does. A claim that
     /// panics is broken.
@@ -505,9 +520,10 @@ impl Placed {
             let mut left = VecDeque::from([start]);
             while let Some(state) = left.pop_front() {
                 let mut ends = false;
+                let spilled = !goes_on && self.spills(&state, m);
                 for (k, claim) in self.claims.iter().enumerate() {
                     match claim.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }) {
-                        Ok(holds) => reached.broken[k] |= !holds,
+                        Ok(holds) => reached.broken[k] |= !holds && !spilled,
                         Err(why) => {
                             reached.broken[k] |= why == Ended::Panic;
                             reached.ends(&why);

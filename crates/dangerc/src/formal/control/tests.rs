@@ -58,7 +58,8 @@ fn refused(source: &str, line: u32, what: &str) {
 /// The second time, the attempts that spent all of their work are known to, and nothing changes.
 #[test]
 fn an_attempt_that_spends_its_work_is_known_the_next_time() {
-    if !live_z3() {
+    // Whoever asks everything again takes nothing as known.
+    if !live_z3() || std::env::var_os("DANGER_PROVE_ANSWERS").is_some() {
         return;
     }
     let program = model(&TICKET.replace("invariant exclusion:", "shared unique_to_this_test: u32 = 0;\ninvariant exclusion:"));
