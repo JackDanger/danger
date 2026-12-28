@@ -73,7 +73,8 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     let wanted: BTreeSet<Item> = claims.iter().map(|g| Item::Goal(*g)).collect();
     let every: BTreeSet<Item> = text.keys().copied().chain(wanted.iter().copied()).collect();
     let mut z3 = search.solver()?;
-    let mut all: Vec<String> = text.values().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+    let ranges = text.keys().filter_map(|i| if let Item::Fact(k) = i { written::ranges(&search.terms, search.system, names, &kept.pool[*k]) } else { None });
+    let mut all: Vec<String> = text.values().cloned().chain(ranges).collect::<BTreeSet<_>>().into_iter().collect();
     all.sort_by_key(String::len);
     let mut unsaid = None;
     let mut needs = match grown(search, &mut z3, kept, &every, &wanted, &text, &mut unsaid) {

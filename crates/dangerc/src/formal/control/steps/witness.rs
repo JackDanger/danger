@@ -417,7 +417,26 @@ impl Witnesses {
         for (k, (set, filter)) in self.passing.iter().enumerate() {
             between(world, terms, state, (*set, &passing_name(k)), &mut |terms, slot| filter.passes(world, terms, state, slot).ok(), &mut out);
         }
+        self.apart(world, terms, state, &mut out);
         out
+    }
+
+    /// Processes counted at different places are different ones, so together they are no more than
+    /// the set has.
+    fn apart(&self, world: &World, terms: &mut Terms, state: &State, out: &mut Vec<T>) {
+        for set in 0..world.procs.len() {
+            let mut left = size(world, terms, set);
+            let mut met: BTreeSet<u64> = BTreeSet::new();
+            for (k, count) in self.counts.iter().enumerate().filter(|(_, c)| c.up.is_none() && c.down.is_none()) {
+                let Some(within) = count.within.get(&set).filter(|w| w.is_disjoint(&met)) else { continue };
+                let Val::Int { t: n, .. } = state.globals[&count_name(k, set)] else { continue };
+                if !met.is_empty() {
+                    out.push(terms.cmp("bvule", n, left));
+                }
+                left = terms.bin("bvsub", left, n);
+                met.extend(within);
+            }
+        }
     }
 
     /// A pointer names at most one process.

@@ -26,6 +26,11 @@ shared b: u8 = 0;
 proc p { loop { fetch a += 1; label mid; fetch b += 1; } }
 invariant lag: b <= a;
 ";
+/// No search finds that this counter stays even: facts read off runs leave signed words out.
+fn even() -> String {
+    TWICE.replace("u32", "i32").replace("n <= 2;", "n != 7;").replace("fetch n += 1;", "loop { fetch n += 2; }").replace("    label up;\n", "")
+}
+
 const TWICE: &str = "shared n: u32 = 0;
 proc p[i in 0..2] {
     fetch n += 1;
@@ -110,7 +115,7 @@ fn a_proof_is_saved_rechecked_and_kept_current() {
 
 #[test]
 fn a_saved_proof_names_the_solver_that_checked_it() {
-    let dir = Dir::new("solver", &TWICE.replace("n <= 2;", "n != 7;").replace("fetch n += 1;", "loop { fetch n += 2; }").replace("    label up;\n", ""));
+    let dir = Dir::new("solver", &even());
     dir.prove(&["--try", "n % 2 == 0"], 0);
     let saved = dir.proof().unwrap();
     let line = saved.lines().find(|l| l.starts_with("solver \"z3 ")).unwrap_or_else(|| panic!("{saved}")).to_owned();
@@ -143,21 +148,21 @@ fn a_proof_names_the_claims_that_it_never_looked_at() {
 /// No search finds `n % 2 == 0` for this program, so only what the file says can complete the proof.
 #[test]
 fn a_search_starts_from_the_saved_facts_that_still_hold() {
-    let odd = TWICE.replace("n <= 2;", "n != 7;").replace("fetch n += 1;", "loop { fetch n += 2; }").replace("    label up;\n", "");
-    let dir = Dir::new("seeded", &odd);
+    let even = even();
+    let dir = Dir::new("seeded", &even);
     dir.prove(&["--fresh"], 2);
     dir.write("m.proof", "proof two { fact n < 4; fact n % 2 == 0; fact n != 6; fact gone == 1; }");
     let kept = dir.prove(&[], 0);
     assert!(kept.contains("every invariant is proved"), "{kept}");
     let saved = dir.proof().unwrap();
     assert!(saved.contains("fact n % 2 == 0;") && saved.matches("    fact ").count() == 1, "{saved}");
-    dir.write("m.dg", &format!("shared other: u8 = 0;\nproc q {{ store other = 1; }}\n{}", odd.replace("expect", "invariant low: other <= 1;\nexpect")));
+    dir.write("m.dg", &format!("shared other: u8 = 0;\nproc q {{ store other = 1; }}\n{}", even.replace("expect", "invariant low: other <= 1;\nexpect")));
     assert!(dir.prove(&[], 0).contains("every invariant is proved"));
 }
 
 #[test]
 fn the_end_of_the_json_names_each_claim_that_is_not_proved() {
-    let dir = Dir::new("end", "shared n: u32 = 0;\nshared m: u8 = 0;\nproc p[i in 0..2] { loop { fetch n += 2; store m = 1; } }\ninvariant seven: n != 7;\ninvariant nine: n != 9;\ninvariant fine: m <= 1;\n");
+    let dir = Dir::new("end", "shared n: i32 = 0;\nshared m: u8 = 0;\nproc p[i in 0..2] { loop { fetch n += 2; store m = 1; } }\ninvariant seven: n != 7;\ninvariant nine: n != 9;\ninvariant fine: m <= 1;\n");
     let json = dir.prove(&["--json"], 2);
     let end = json.lines().next().unwrap().split("\"unproved\":").nth(1).unwrap_or_else(|| panic!("{json}"));
     assert!(end.contains("{\"claim\":\"seven\",\"reason\":\"") && end.contains("{\"claim\":\"nine\",\"reason\":\"") && !end.contains("\"fine\""), "{end}");
@@ -232,7 +237,7 @@ fn a_check_reads_the_file_and_never_writes_it() {
 
 #[test]
 fn a_suggested_fact_gets_one_word_for_an_answer() {
-    let dir = Dir::new("try", &TWICE.replace("n <= 2;", "n != 7;").replace("fetch n += 1;", "loop { fetch n += 2; }").replace("    label up;\n", ""));
+    let dir = Dir::new("try", &even());
     let stuck = dir.prove(&[], 2);
     assert!(stuck.contains("next: no simple fact rules the step out") && stuck.contains("--try 'FACT'"), "{stuck}");
     let escaped = dir.prove(&["--try", "n != 5"], 2);

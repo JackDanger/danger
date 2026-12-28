@@ -69,6 +69,12 @@ pub fn standing(shape: &ProcShape, who: &str, at: u64) -> String {
     }
 }
 
+/// How many processes of each set stand at each place, as claims that name the counts.
+pub fn counts(system: &System<'_>) -> Vec<String> {
+    let sets = system.world.procs.iter().filter_map(|p| Some((p, p.domain.as_ref()?)));
+    sets.flat_map(|(p, domain)| p.places.iter().map(move |place| format!("({domain}).filter(|i| {}).count() == 0", standing(p, &format!("{}[*i]", p.name), place.at)))).collect()
+}
+
 /// What must hold for the leaf `name` to have a meaning: the options and results above it.
 pub fn guards(name: &str, whole: impl Fn(&str) -> String, known: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::new();
@@ -288,14 +294,15 @@ impl Writer<'_, '_> {
                 })
             }
             Word::Copies => Some(Shape::Int(64, false)),
-            Word::Wide(_, width) => Some(Shape::Int(*width, false)),
+            Word::Wide(_, width) | Word::Sized(_, width) => Some(Shape::Int(*width, false)),
+            Word::Sum(more, less) => more.iter().chain(less).find_map(|w| self.shape(w)),
             Word::Taken => Some(Shape::Bool),
             Word::Param(name) => {
                 let (_, t, _) = self.system.params.iter().find(|p| p.0 == *name)?;
                 Some(Shape::Int(self.terms.width(*t), false))
             }
             Word::Op(_, a, b) => self.shape(a).or_else(|| self.shape(b)),
-            Word::Sum(..) | Word::Sized(..) | Word::Fixed(_) => None,
+            Word::Fixed(_) => None,
         }
     }
 
@@ -346,8 +353,16 @@ impl Writer<'_, '_> {
                 let seen = if *w == Word::Copies { Seen::Waiting } else { Seen::Received };
                 format!("{}({})", seen.word(), self.message(said, seen, false)?)
             }
-            Word::Wide(w, width) => format!("({} as u{width})", self.word(w, None)?),
-            Word::Sum(..) | Word::Sized(..) | Word::Fixed(_) => return None,
+            Word::Wide(w, width) | Word::Sized(w, width) => format!("({} as u{width})", self.word(w, None)?),
+            Word::Sum(more, less) => {
+                let (first, rest) = more.split_first()?;
+                let mut out = self.word(first, None)?;
+                for (op, w) in rest.iter().map(|w| ("add", w)).chain(less.iter().map(|w| ("sub", w))) {
+                    out = format!("{out}.wrapping_{op}({})", self.word(w, None)?);
+                }
+                out
+            }
+            Word::Fixed(_) => return None,
             Word::Op(op, a, b) => {
                 let (x, y) = self.pair(a, b, beside)?;
                 let x = if matches!(**a, Word::Op(Arith::Rem, ..)) { format!("({x})") } else { x };
@@ -446,6 +461,16 @@ pub fn subject(system: &System<'_>, fact: &Fact) -> String {
 /// The source text of `fact`, or nothing if no expression says it. A process that the fact names
 /// without reading it is left out, since the text would then say nothing where no such process exists.
 pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Option<String> {
+    texts(terms, system, names, fact).map(|t| t.0)
+}
+
+/// That the array cells which `fact` reads are there, wherever it reads them. The text of the fact
+/// says nothing where they are not, while the engine reads some cell for every index.
+pub fn ranges(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Option<String> {
+    texts(terms, system, names, fact)?.1
+}
+
+fn texts(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Option<(String, Option<String>)> {
     let picked = choices(system, &fact.who).into_iter().next()?;
     let read: Vec<bool> = (0..fact.who.len()).map(|role| fact.said.is_some() || fact.any.iter().any(|a| a.reads(role))).collect();
     let sets = fact.who.iter().zip(read).map(|(w, read)| match w {
@@ -510,6 +535,11 @@ pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> O
     let mut met = BTreeSet::new();
     when.retain(|c| met.insert(c.clone()));
     let body = (!any.is_empty()).then(|| any.join(" || "));
+    let inside: Vec<String> = when.iter().filter(|c| c.ends_with(".len()")).cloned().collect();
+    let ranges = (!inside.is_empty() && fact.said.is_none() && fact.cells.is_empty()).then(|| {
+        let rest: Vec<String> = when.iter().filter(|c| !inside.contains(c)).cloned().collect();
+        quantified(system, names, &sets, under(&rest, Some(&inside.join(" && "))))
+    });
     let mut body = under(&when, body.as_deref());
     if let Some(said) = &fact.said {
         body = format!("forall {} in {} {{ {body} }}", w.message(said, said.seen, true)?, said.seen.word());
@@ -519,5 +549,5 @@ pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> O
         let base = array.split_once("[]")?.0;
         out = format!("forall {} in 0..{base}.len() {{ {out} }}", names.role(fact.who.len() + k));
     }
-    super::Fact::parse(&out).is_ok().then_some(out)
+    super::Fact::parse(&out).is_ok().then_some((out, ranges))
 }

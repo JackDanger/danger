@@ -9,6 +9,7 @@ mod ahead;
 mod ask;
 mod builtin;
 mod directed;
+mod measured;
 mod messages;
 mod plain;
 mod pump;
@@ -395,6 +396,9 @@ pub enum Source {
     Outline { helped: bool },
     /// From the states in which a step breaks a claim, one after the other.
     Search,
+    /// The linear relations and remainders that the states of small runs meet, or those with bounds
+    /// and the plain ones.
+    Measured { all: bool },
     /// These.
     Given(Vec<Fact>),
     /// These, plain ones, and what the witnesses in the system say. The attempt also decides the
@@ -538,13 +542,17 @@ impl Search<'_, '_> {
     fn go(&mut self, overflow: Overflow, plan: &Plan, mut failures: BTreeMap<usize, Failure>) -> Result<Outcome, Halt> {
         let system = self.system;
         let pool = match &plan.source {
-            Source::Plain => {
-                let mut pool = plain::guesses(&mut self.terms, system, false);
+            Source::Plain | Source::Measured { .. } => {
+                let few = matches!(plan.source, Source::Measured { all: false });
+                let mut pool = if few { Vec::new() } else { plain::guesses(&mut self.terms, system, false) };
                 pool.extend(builtin::exclusion(system));
                 self.walk(FEW, &mut failures)?;
                 #[cfg(test)]
                 if super::is_blind() {
                     failures.clear();
+                }
+                if let Source::Measured { all } = plan.source {
+                    pool.extend(self.measured(all)?);
                 }
                 self.unrefuted(&mut pool)?;
                 pool

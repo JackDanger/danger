@@ -167,7 +167,8 @@ fn a_queue_with_a_free_number_of_producers_is_proved() {
     let scope = |name: &str| kept.params.iter().find(|p| p.0 == name).map(|p| p.1.clone());
     assert_eq!(scope("PRODUCERS"), Some(ParamScope::Every));
     assert_eq!(scope("PER_PRODUCER"), Some(ParamScope::Every));
-    assert_ne!(scope("CAP"), Some(ParamScope::Every));
+    assert_eq!(scope("CAP"), Some(ParamScope::Every));
+    assert_eq!((kept.bounds.as_slice(), kept.arithmetic), (["CAP >= 2".to_owned()].as_slice(), Arithmetic::UntilOverflow));
     assert!(!proves(&queue.replace("constraint CAP >= 2;", ""), &[]), "one slot cannot tell a free one from a full one");
 }
 

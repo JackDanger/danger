@@ -138,6 +138,10 @@ impl Search<'_, '_> {
             fixed.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
             system.state.slots.iter().for_each(|s| memo.put(s.pc, Value::Word(0)));
             let ended = system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut memo, &mut |s| dice.pick(s)) == 1);
+            if !system.world.counted.is_empty() {
+                let begun: Vec<(T, Value)> = vars.iter().zip(&first).filter_map(|(var, t)| Some(((*var)?, terms.value((*t)?, &mut memo, &mut |s| dice.pick(s))))).collect();
+                begun.into_iter().for_each(|(var, v)| memo.put(var, v));
+            }
             if ended || system.shape.iter().any(|t| terms.word(*t, &mut memo, &mut |s| dice.pick(s)) == 0) {
                 continue;
             }

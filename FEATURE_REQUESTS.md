@@ -173,12 +173,9 @@ Where one does not hold yet, the gap is a request below.
 - **Carry every settled claim to the next.** When all claims together are too much, each gets a part
   of the work, and one that needed no helper fact is assumed for those after it, proved again beside
   them. One that needed facts is not carried. Done when it is, with its facts, and `given` names it.
-- **Guess cells of short arrays at a local index.** The search does not try `flag[p[a].k]` when
-  `flag` has a literal length, so such a proof stays at one size unless the fact is given.
-- **Let `danger prove` think of counts itself.** The built-in claims are tried with a count of the
-  processes between two counters. The search for the declared claims uses only the counts that a claim
-  or a fact names, so another waits for
-  `--try '(0..N).filter(|i| p[*i].at("STATEMENT")).count() as u64 == WORD'`.
+- **Read facts about signed words off runs.** A stuck `danger prove` finds remainders, sums and narrow
+  bounds of unsigned words only (`formal/control/infer/measured.rs`), so `shared n: i32` with
+  `fetch n += 2` still waits for `--try 'n % 2 == 0'`.
 - **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
   number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
   of `mutex` is 4.4 s of it. Done when the first run takes 2 s.
@@ -221,10 +218,6 @@ Where one does not hold yet, the gap is a request below.
 - **Prove protocols for any number of nodes.** With mailboxes the size of every process set stays at
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.
-- **Suggest facts about sums, remainders and a process's own number.** When `danger prove` ends in
-  `--try 'FACT'`, it is often because the reason is `n % 2 == 0`, `sent - taken <= 4` or
-  `turn == i as u8`. Done when following `next:` closes `WINDOW` and `EVENS` in
-  `crates/dangerc/src/formal/control/saved/tests.rs`.
 - **Prove large models in seconds.** The first `check --prove` of `examples/postgres_fastpath.dg` takes
   34 CPU-seconds, 18 s at load 30, to give up on eleven claims. The next one takes 3 CPU-seconds, since
   it knows which attempts spend all of their work. A repeated recheck takes 0.1 CPU-seconds for

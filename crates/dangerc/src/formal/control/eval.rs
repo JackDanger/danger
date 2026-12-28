@@ -3053,7 +3053,13 @@ impl<'w> Eval<'w> {
                 let (path, sure) = (self.path.len(), self.sure.len());
                 let untyped = unwritten(&domain);
                 let need = span(&domain);
+                // Members that must all hold are judged one by one, so none adds to what another relates.
+                let (before, apart) = (self.depth, self.positive == Some(all));
+                let mut deepest = before;
                 for n in a..b {
+                    if apart {
+                        self.depth = before;
+                    }
                     let v = if untyped { Val::Lit(n, need) } else { Val::Int { signed, t: self.terms.bv(w, n as u64) } };
                     let hazy = self.hazy;
                     let v = self.through(all, true, |s| s.applied(var, v, body, None)).and_then(|v| self.truth(v, line));
@@ -3064,7 +3070,9 @@ impl<'w> Eval<'w> {
                     };
                     self.goes_on(all, v, self.hazy == hazy);
                     parts.push(v);
+                    deepest = deepest.max(self.depth);
                 }
+                self.depth = deepest;
                 self.path.truncate(path);
                 self.sure.truncate(sure);
                 return Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }));

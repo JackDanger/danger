@@ -1,0 +1,428 @@
+//! Facts read off the states of real runs: the linear relations between words, the narrow bounds on
+//! their differences and sums, and their remainders, at every place of every process.
+//!
+//! Nothing here is known to hold. The solver keeps what it can prove.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use super::super::facts::{reads, watched, Arith, Atom, Fact, Order, Reader, Shape, Who, Word};
+use super::super::saved::written::hidden;
+use super::super::solver::Halt;
+use super::super::term::{Memo, Value, T};
+use super::Search;
+
+/// The words of one context.
+const COLUMNS: usize = 40;
+/// The different states from which the facts of one context are read.
+const ROWS: usize = 1500;
+/// The facts of one context, and of all.
+const EACH: usize = 120;
+const MOST: usize = 6000;
+/// The greatest factor of a word in a relation.
+const FACTOR: u64 = 4;
+/// The numbers up to this one count as numbers of the program.
+const PLAIN: u64 = 4;
+
+/// Where the states of a context are taken: with a process at a place, or with a flag of one value.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Context {
+    Always,
+    Flag(String, bool),
+    At(Who, u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Column {
+    word: Word,
+    /// The width, or 1 for a flag.
+    width: u32,
+    param: bool,
+}
+
+/// A term for each column, for the process that plays the part.
+struct Table {
+    context: Context,
+    columns: Vec<Column>,
+    /// For each process that may play the part, its slot and the terms.
+    terms: Vec<(Option<usize>, Vec<T>)>,
+    rows: Vec<Vec<u64>>,
+    seen: HashSet<Vec<u64>>,
+}
+
+impl Search<'_, '_> {
+    /// What holds in every state that a run reached: relations and remainders, and with `all` bounds.
+    pub(super) fn measured(&mut self, all: bool) -> Result<Vec<Fact>, Halt> {
+        let mut tables = self.tables();
+        let mut memo = Memo::new(self.terms.len());
+        let flags: Vec<Option<T>> = {
+            let now = watched(&mut self.terms, self.system, &self.system.state);
+            tables.iter().map(|t| if let Context::Flag(name, _) = &t.context { now.globals.get(name).map(|l| l.0) } else { None }).collect()
+        };
+        for state in self.reached.iter() {
+            state.show(&mut memo);
+            for (table, flag) in tables.iter_mut().zip(&flags) {
+                if table.rows.len() >= ROWS {
+                    continue;
+                }
+                if let (Context::Flag(_, wanted), Some(flag)) = (&table.context, flag) {
+                    if (self.terms.word(*flag, &mut memo, &mut Value::zero) == 1) != *wanted {
+                        continue;
+                    }
+                }
+                for (slot, terms) in &table.terms {
+                    if let (Some(slot), Context::At(_, at)) = (slot, &table.context) {
+                        let slot = &self.system.state.slots[*slot];
+                        let mut word = |t| self.terms.word(t, &mut memo, &mut Value::zero);
+                        if word(slot.exists) == 0 || word(slot.pc) != *at {
+                            continue;
+                        }
+                    }
+                    let row: Vec<u64> = terms.iter().map(|t| self.terms.word(*t, &mut memo, &mut Value::zero)).collect();
+                    if table.seen.insert(row.clone()) {
+                        table.rows.push(row);
+                    }
+                }
+            }
+            self.meter.charge(memo.work())?;
+        }
+        let numbers = self.numbers();
+        let mut out: Vec<Fact> = Vec::new();
+        let mut always: BTreeSet<Atom> = BTreeSet::new();
+        for table in &tables {
+            let found = relations(&table.columns, &table.rows).into_iter().chain(bounds(&table.columns, &table.rows, all.then_some(&numbers)));
+            let mut found: Vec<Atom> = found.filter(|a| !always.contains(a)).collect();
+            found.truncate(EACH);
+            if table.context == Context::Always {
+                always.extend(found.iter().cloned());
+            }
+            out.extend(found.into_iter().map(|atom| match &table.context {
+                Context::Always => Fact::new(Vec::new(), Vec::new(), vec![atom]),
+                Context::Flag(name, wanted) => Fact::new(Vec::new(), Vec::new(), vec![Atom::Is(Word::Global(name.clone()), !wanted), atom]),
+                Context::At(who, at) => Fact::new(vec![*who], Vec::new(), vec![Atom::Here(0, *at, false), atom]),
+            }));
+        }
+        out.truncate(MOST);
+        Ok(out)
+    }
+
+    /// The numbers that the claims and the steps speak of, and those beside them.
+    fn numbers(&self) -> BTreeSet<u64> {
+        let roots: Vec<T> = self.system.transitions.iter().flat_map(|s| s.when.iter().copied()).collect();
+        let stepped = self.terms.numbers(&roots).into_iter().map(|(_, n)| n);
+        let claimed = self.goals.iter().flat_map(|g| g.expr).filter_map(|t| t.text.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+        stepped.chain(claimed).flat_map(|n: u64| [n.saturating_sub(1), n, n.saturating_add(1)]).chain(0..=PLAIN).collect()
+    }
+
+    fn tables(&mut self) -> Vec<Table> {
+        let system = self.system;
+        let view = watched(&mut self.terms, system, &system.state);
+        let column = |word: Word, shape: Shape, param| match shape {
+            Shape::Bool => Some(Column { word, width: 1, param }),
+            Shape::Int(width, false) if width <= 64 => Some(Column { word, width, param }),
+            Shape::Int(..) => None,
+        };
+        let simple = |name: &str| !name.contains(".unwrap") && !name.contains(" variant");
+        let mut shared: Vec<Column> = system.params.iter().filter_map(|(name, t, _)| column(Word::Param(name.clone()), Shape::Int(self.terms.width(*t), false), true)).collect();
+        let globals = view.globals.iter().filter(|(n, l)| simple(n) && !hidden(system, n) && !reads(&self.terms, l.0, &self.unknown));
+        shared.extend(globals.filter_map(|(n, l)| column(Word::Global(n.clone()), l.1, false)));
+        let divisors: Vec<Word> = self.divisors();
+        let mut tables = vec![(Context::Always, vec![None], shared.clone())];
+        for flag in shared.iter().filter(|c| c.width == 1) {
+            let Word::Global(name) = &flag.word else { continue };
+            let rest: Vec<Column> = shared.iter().filter(|c| *c != flag).cloned().collect();
+            tables.extend([true, false].map(|wanted| (Context::Flag(name.clone(), wanted), vec![None], rest.clone())));
+        }
+        let mut parts: BTreeMap<Who, Vec<Option<usize>>> = BTreeMap::new();
+        for (k, slot) in system.state.slots.iter().enumerate() {
+            let who = if system.world.procs[slot.set].symbolic { Who::Any(slot.set) } else { Who::Slot(k) };
+            parts.entry(who).or_default().push(Some(k));
+        }
+        for (who, slots) in parts {
+            let slot = slots[0].unwrap_or(0);
+            let (set, own) = (system.state.slots[slot].set, &view.slots[slot]);
+            let kept = |n: &str, t: T| simple(n) && (!n.starts_with("__") || t == system.state.slots[slot].index) && !reads(&self.terms, t, &self.unknown);
+            let locals: Vec<Column> = own.locals.iter().filter(|(n, l)| kept(n, l.0)).filter_map(|(n, l)| column(Word::Local(0, n.clone()), l.1, false)).collect();
+            let cells = view.arrays.iter().flat_map(|(array, row)| {
+                let indexes = locals.iter().filter(|c| c.width == 64);
+                indexes.filter_map(move |c| column(Word::At(array.clone(), Box::new(c.word.clone())), row.shape, false))
+            });
+            let mut all: Vec<Column> = shared.iter().cloned().chain(locals.iter().cloned()).chain(cells).collect();
+            all.truncate(COLUMNS);
+            let boundary = system.locations[set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
+            tables.extend(boundary.chain([system.world.procs[set].done]).map(|at| (Context::At(who, at), slots.clone(), all.clone())));
+        }
+        let mut out = Vec::new();
+        for (context, slots, mut columns) in tables {
+            for divisor in &divisors {
+                let wide = |c: &&Column| !c.param && c.width > 1 && matches!(c.word, Word::Global(_) | Word::Local(..));
+                let rests: Vec<Column> = columns.iter().filter(wide).map(|c| Column { word: Word::Op(Arith::Rem, Box::new(c.word.clone()), Box::new(divisor.clone())), ..c.clone() }).collect();
+                columns.extend(rests);
+            }
+            let mut read = |slot: Option<usize>, word: &Word, width: u32| {
+                let picked: Vec<usize> = slot.into_iter().collect();
+                let shape = if width == 1 { Shape::Bool } else { Shape::Int(width, false) };
+                Reader { system, view: &view, picked: &picked, cells: &[], told: None }.word(&mut self.terms, word, Some(shape)).filter(|(_, s)| *s == shape).map(|(t, _)| t)
+            };
+            columns.retain(|c| slots.iter().all(|s| read(*s, &c.word, c.width).is_some()));
+            columns.truncate(COLUMNS);
+            let terms = slots.iter().map(|s| (*s, columns.iter().filter_map(|c| read(*s, &c.word, c.width)).collect())).collect();
+            out.push(Table { context, columns, terms, rows: Vec::new(), seen: HashSet::new() });
+        }
+        out
+    }
+
+    /// What the steps divide by for a remainder, where it never changes.
+    fn divisors(&self) -> Vec<Word> {
+        let word = |t: T| {
+            let param = || self.system.params.iter().find(|p| p.1 == t).map(|p| Word::Param(p.0.clone()));
+            self.terms.as_bv(t).map(Word::Number).or_else(param)
+        };
+        self.terms.divisors().into_iter().filter_map(word).collect::<BTreeSet<Word>>().into_iter().collect()
+    }
+}
+
+/// Words added up less others, at the width that all of them have, or at 64 bits.
+fn sum(columns: &[Column], more: &[usize], less: &[usize]) -> Word {
+    let mut all = more.iter().chain(less).map(|k| columns[*k].width);
+    let first = all.next().unwrap_or(64);
+    let same = first > 1 && all.all(|w| w == first);
+    let word = |k: &usize| if same || columns[*k].width == 64 { columns[*k].word.clone() } else { Word::Wide(Box::new(columns[*k].word.clone()), 64) };
+    match (more, less) {
+        ([one], []) => word(one),
+        _ => Word::Sum(more.iter().map(word).collect(), less.iter().map(word).collect()),
+    }
+}
+
+fn plus(word: Word, n: u64) -> Word {
+    if n == 0 { word } else { Word::Op(Arith::Plus, Box::new(word), Box::new(Word::Number(n))) }
+}
+
+const PRIME: u64 = (1 << 61) - 1;
+
+fn times(a: u64, b: u64) -> u64 {
+    (u128::from(a) * u128::from(b) % u128::from(PRIME)) as u64
+}
+
+fn less(a: u64, b: u64) -> u64 {
+    (a % PRIME + PRIME - b % PRIME) % PRIME
+}
+
+fn inverse(a: u64) -> u64 {
+    let (mut out, mut base, mut left) = (1, a, PRIME - 2);
+    while left > 0 {
+        if left & 1 == 1 {
+            out = times(out, base);
+        }
+        base = times(base, base);
+        left >>= 1;
+    }
+    out
+}
+
+/// A basis of the linear relations that every row meets, each as a factor for every column.
+fn vanishing(columns: usize, rows: &[Vec<u64>]) -> Vec<Vec<u64>> {
+    let Some(first) = rows.first() else { return Vec::new() };
+    let mut basis: Vec<(usize, Vec<u64>)> = Vec::new();
+    for row in &rows[1..] {
+        if basis.len() == columns {
+            break;
+        }
+        let mut row: Vec<u64> = row.iter().zip(first).map(|(a, b)| less(*a, *b)).collect();
+        for (pivot, of) in &basis {
+            let by = row[*pivot];
+            if by != 0 {
+                row.iter_mut().zip(of).for_each(|(a, b)| *a = less(*a, times(by, *b)));
+            }
+        }
+        let Some(pivot) = row.iter().position(|v| *v != 0) else { continue };
+        let by = inverse(row[pivot]);
+        row.iter_mut().for_each(|v| *v = times(*v, by));
+        for (_, of) in &mut basis {
+            let by = of[pivot];
+            if by != 0 {
+                of.iter_mut().zip(&row).for_each(|(a, b)| *a = less(*a, times(by, *b)));
+            }
+        }
+        basis.push((pivot, row));
+    }
+    let free = (0..columns).filter(|k| basis.iter().all(|(pivot, _)| pivot != k));
+    free.map(|k| {
+        let mut out = vec![0; columns];
+        out[k] = 1;
+        basis.iter().for_each(|(pivot, row)| out[*pivot] = less(0, row[k]));
+        out
+    })
+    .collect()
+}
+
+/// The same relation with small whole factors, those to add and those to take away.
+fn small(relation: &[u64]) -> Option<(Vec<usize>, Vec<usize>)> {
+    (1..=FACTOR).find_map(|by| {
+        let (mut more, mut away) = (Vec::new(), Vec::new());
+        for (k, v) in relation.iter().enumerate() {
+            let v = times(*v, by);
+            if v <= FACTOR {
+                more.extend((0..v).map(|_| k));
+            } else if PRIME - v <= FACTOR {
+                away.extend((0..PRIME - v).map(|_| k));
+            } else {
+                return None;
+            }
+        }
+        Some((more, away))
+    })
+}
+
+fn relations(columns: &[Column], rows: &[Vec<u64>]) -> Vec<Atom> {
+    let Some(first) = rows.first() else { return Vec::new() };
+    let mut out = Vec::new();
+    for relation in vanishing(columns.len(), rows) {
+        let Some((more, away)) = small(&relation) else { continue };
+        let total = |of: &[usize]| of.iter().map(|k| u128::from(first[*k])).sum::<u128>();
+        let (mut more, mut away) = (more, away);
+        if more.is_empty() || total(&more) < total(&away) {
+            std::mem::swap(&mut more, &mut away);
+        }
+        let Ok(apart) = u64::try_from(total(&more).abs_diff(total(&away))) else { continue };
+        let every = more.iter().chain(&away).collect::<BTreeSet<_>>();
+        if every.iter().all(|k| columns[**k].param) || every.len() == 1 && columns[**every.first().unwrap()].width == 1 {
+            continue;
+        }
+        let atom = if away.is_empty() {
+            let word = sum(columns, &more, &[]);
+            Atom::Compare(Order::Eq, word, Word::Number(apart))
+        } else {
+            let whole = sum(columns, &more, &away);
+            match (&more[..], &away[..]) {
+                ([a], [b]) => {
+                    let (a, b) = if columns[*a].width == columns[*b].width && columns[*a].width > 1 {
+                        (columns[*a].word.clone(), columns[*b].word.clone())
+                    } else {
+                        (wide(&columns[*a]), wide(&columns[*b]))
+                    };
+                    Atom::Compare(Order::Eq, a, plus(b, apart))
+                }
+                _ => Atom::Compare(Order::Eq, whole, Word::Number(apart)),
+            }
+        };
+        out.push(atom);
+    }
+    out
+}
+
+fn wide(c: &Column) -> Word {
+    if c.width == 64 { c.word.clone() } else { Word::Wide(Box::new(c.word.clone()), 64) }
+}
+
+fn divisor(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { divisor(b, a % b) }
+}
+
+/// The least and the greatest of `values`, what divides every distance between them, and whether
+/// they are more than two.
+fn spread(values: impl Iterator<Item = u64> + Clone) -> Option<(u64, u64, u64, bool)> {
+    let first = values.clone().next()?;
+    let (mut low, mut high, mut step) = (first, first, 0);
+    let mut different = BTreeSet::new();
+    for v in values {
+        (low, high) = (low.min(v), high.max(v));
+        step = divisor(step, v.abs_diff(first));
+        if different.len() < 3 {
+            different.insert(v);
+        }
+    }
+    Some((low, high, step, different.len() > 2))
+}
+
+fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>) -> Vec<Atom> {
+    let mut out = Vec::new();
+    let mut say = |word: Word, values: &[u64], known: bool| {
+        let Some((low, high, step, several)) = spread(values.iter().copied()) else { return };
+        if low == high {
+            return;
+        }
+        if several && step > 1 {
+            out.push(Atom::Compare(Order::Eq, Word::Op(Arith::Rem, Box::new(word.clone()), Box::new(Word::Number(step))), Word::Number(low % step)));
+        }
+        let Some(numbers) = numbers else { return };
+        if numbers.contains(&high) {
+            out.push(Atom::Compare(Order::Le, word.clone(), Word::Number(high)));
+        }
+        if low > u64::from(known) && numbers.contains(&low) {
+            out.push(Atom::Compare(Order::Ge, word.clone(), Word::Number(low)));
+        }
+    };
+    let all = |k: usize| rows.iter().map(move |r| r[k]);
+    for (k, c) in columns.iter().enumerate().filter(|(_, c)| c.width > 1 && !c.param) {
+        say(c.word.clone(), &all(k).collect::<Vec<_>>(), true);
+    }
+    let mut under: Vec<(Word, Vec<u64>)> = Vec::new();
+    for (a, x) in columns.iter().enumerate() {
+        for (b, y) in columns.iter().enumerate().filter(|(b, _)| *b != a) {
+            if x.param && y.param {
+                continue;
+            }
+            let of = |op: fn(u64, u64) -> Option<u64>| all(a).zip(all(b)).map(|(x, y)| op(x, y)).collect::<Option<Vec<u64>>>();
+            if x.width > 1 || y.width > 1 {
+                if let Some(values) = of(u64::checked_sub) {
+                    let word = sum(columns, &[a], &[b]);
+                    say(word.clone(), &values, true);
+                    if !x.param && !y.param {
+                        under.push((word, values));
+                    }
+                }
+            }
+            if a < b && !x.param && !y.param {
+                let fits = |v: &u64| x.width != y.width || x.width == 1 || x.width == 64 || *v >> x.width == 0;
+                if let Some(values) = of(u64::checked_add).filter(|all| all.iter().all(fits)) {
+                    let word = sum(columns, &[a, b], &[]);
+                    say(word.clone(), &values, true);
+                    under.push((word, values));
+                }
+            }
+        }
+    }
+    for (p, param) in columns.iter().enumerate().filter(|(_, c)| numbers.is_some() && c.param && c.width == 64) {
+        for (word, values) in &under {
+            let narrow = matches!(word, Word::Sum(more, _) if more.iter().any(|w| !matches!(w, Word::Wide(..)) && columns.iter().any(|c| c.word == *w && c.width != 64)));
+            let within = values.iter().zip(all(p)).all(|(v, p)| *v <= p);
+            if !narrow && within && values.iter().zip(all(p)).any(|(v, p)| *v == p) {
+                out.push(Atom::Compare(Order::Le, word.clone(), param.word.clone()));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn columns(names: &[(&str, u32)]) -> Vec<Column> {
+        names.iter().map(|(n, width)| Column { word: Word::Global((*n).into()), width: *width, param: false }).collect()
+    }
+
+    #[test]
+    fn finds_the_linear_relations_of_some_rows() {
+        let all = columns(&[("a", 64), ("b", 64), ("c", 64), ("d", 64)]);
+        let rows: Vec<Vec<u64>> = [(1, 5), (2, 9), (7, 0), (4, 4), (0, 1)].iter().map(|(a, c)| vec![*a, a + 3, *c, 2 * a + c]).collect();
+        let word = |n: &str| Word::Global(n.into());
+        let found = relations(&all, &rows);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.contains(&Atom::Compare(Order::Eq, word("b"), plus(word("a"), 3))), "{found:?}");
+        let whole = |x: &Word| matches!(x, Word::Sum(more, away) if more.len() + away.len() == 4);
+        assert!(found.iter().any(|a| matches!(a, Atom::Compare(Order::Eq, x, Word::Number(0)) if whole(x))), "{found:?}");
+    }
+
+    #[test]
+    fn finds_remainders_and_narrow_differences() {
+        let all = columns(&[("n", 32), ("sent", 32), ("taken", 32)]);
+        let rows: Vec<Vec<u64>> = (0..40).map(|k| vec![3 * k + 1, k * k + k % 5, k * k]).collect();
+        let found = bounds(&all, &rows, Some(&BTreeSet::from([4])));
+        let word = |n: &str| Word::Global(n.into());
+        let rest = Word::Op(Arith::Rem, Box::new(word("n")), Box::new(Word::Number(3)));
+        assert!(found.contains(&Atom::Compare(Order::Eq, rest, Word::Number(1))), "{found:?}");
+        let apart = Word::Sum(vec![word("sent")], vec![word("taken")]);
+        assert!(found.contains(&Atom::Compare(Order::Le, apart, Word::Number(4))), "{found:?}");
+    }
+}

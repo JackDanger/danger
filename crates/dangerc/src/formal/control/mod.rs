@@ -55,6 +55,12 @@ const ABREAST: usize = 4;
 /// How many suggestions `danger prove` follows by itself, and what that may cost.
 const TURNS: usize = 10;
 const FOLLOWING: u64 = 60_000_000;
+/// What one attempt with the facts that small runs show may cost.
+const MEASURING: u64 = 20_000_000;
+/// What cutting them to a few may cost: there are more of them than from a search.
+const CUTTING: u64 = 8_000_000;
+/// The places at which processes are counted for facts that small runs show.
+const COUNTED: usize = 24;
 /// The suggested facts that are tried before one is printed.
 const OFFERS: usize = 6;
 /// The facts on one command line after which nothing more is suggested. Each step adds one, so an
@@ -419,6 +425,8 @@ struct Attempts<'t, 'j> {
     helpers: Vec<facts::Fact>,
     /// Leave out the model's constraints on its params.
     unlimited: bool,
+    /// Counts of the processes at each place, for facts that a claim does not lead to.
+    counts: Vec<crate::ast::Tokens>,
 }
 
 impl<'t, 'j> Attempts<'t, 'j> {
@@ -443,16 +451,16 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new() })
     }
 
     /// What the claims and `seeds` say.
-    fn asked<'e>(&self, seeds: Option<&'e Seeds>) -> Vec<&'e [Token]>
+    fn asked<'e>(&'e self, seeds: Option<&'e Seeds>) -> Vec<&'e [Token]>
     where
         'j: 'e,
     {
         let facts = seeds.into_iter().flat_map(|s| &s.facts).map(|f| f.expr.as_slice());
-        self.goals.iter().map(|g| g.expr.as_slice()).chain(facts).collect()
+        self.goals.iter().map(|g| g.expr.as_slice()).chain(facts).chain(self.counts.iter().map(Vec::as_slice)).collect()
     }
 
     /// One attempt. That it spends all of its work is kept, since it would again: such an attempt
@@ -472,10 +480,10 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// All that the outcome of an attempt depends on, apart from the programs that make it.
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
-        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited } = self;
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts } = self;
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
-        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
+        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
     }
 
     fn anew(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
@@ -701,9 +709,43 @@ impl<'t, 'j> Attempts<'t, 'j> {
         Ok(best.map_or(Turn::Nothing, |b| Turn::Suggests(b.2)))
     }
 
+    /// Tries the facts that small runs show, all at once, with a count of the processes at each place.
+    fn measured(&mut self, pinned: &[String], seeds: Option<&Seeds>) -> Result<Option<Tried>, Halt> {
+        let Job { program, selected, .. } = *self.job;
+        if program.procs.iter().any(|p| p.mailbox.is_some()) {
+            return Ok(None);
+        }
+        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, asked: &[], most: None, facts: Vec::new() }, &mut Terms::default())?;
+        let counts: Vec<crate::ast::Tokens> = saved::written::counts(&system).iter().take(COUNTED).filter_map(|t| Fact::parse(t).ok()).map(|f| f.expr).collect();
+        let sources = [(counts, false), (Vec::new(), true)];
+        for (counts, all) in sources {
+            self.counts = counts;
+            let plan = Plan { source: Source::Measured { all }, reduce: self.job.reduce.map(|most| most.min(CUTTING)), say: Say::Names };
+            let left = self.left;
+            self.left = left.max(MEASURING);
+            let tried = self.attempt(pinned, &plan, seeds, MEASURING);
+            self.left = left;
+            match tried {
+                Ok(tried) if tried.missed == 0 => return Ok(Some(tried)),
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                _ => {}
+            }
+        }
+        self.counts = Vec::new();
+        Ok(None)
+    }
+
     /// Suggests a fact to go on from `tried`. With `on`, follows the suggestions itself first, and
-    /// suggests one only if that does not end in a proof.
+    /// suggests one only if neither that nor what small runs show ends in a proof.
     fn advise(&mut self, tried: &Tried, pinned: &[String], seeds: Option<&Seeds>, on: bool) -> Result<Turn, Halt> {
+        let turn = self.follow(tried, pinned, seeds, on)?;
+        if !on || matches!(turn, Turn::Proves(_) | Turn::Refutes(..)) {
+            return Ok(turn);
+        }
+        Ok(self.measured(pinned, seeds)?.map_or(turn, |done| Turn::Proves(Box::new(done))))
+    }
+
+    fn follow(&mut self, tried: &Tried, pinned: &[String], seeds: Option<&Seeds>, on: bool) -> Result<Turn, Halt> {
         let started = seeds.cloned().unwrap_or_default();
         if started.facts.iter().filter(|f| f.tried).count() >= MOST_TRIES {
             return Ok(Turn::Nothing);
@@ -787,7 +829,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn beside<'p>(&self, carried: &[Goal<'j>], next: &[Goal<'j>], attempts: &[(&'p [String], Plan)], seeds: Option<&Seeds>) -> VecDeque<Result<(Best<'p>, u64), Halt>> {
         let alone = |goal: Goal<'j>| {
             let goals = carried.iter().copied().chain([goal]).collect();
-            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), ..*self };
+            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), ..*self };
             own.first(attempts, seeds).map(|(best, _)| (best, own.left))
         };
         if let [goal] = next {
@@ -921,6 +963,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         if let Some((claim, about)) = &found.unsaid {
             return Ok(Err(format!("the proof of `{claim}` needs to know {about}, and no fact in a file can say that")));
         }
+
         let whole = match self.again(&found.all, held, self.job.reduce)? {
             Ok(whole) => whole,
             Err(open) if open.is_empty() => return Ok(Err(format!("checking the {} facts that the search found, as a file states them, reaches the work limit", found.all.len()))),

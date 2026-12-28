@@ -523,8 +523,21 @@ one. A suggestion is the widest simple fact that rules a stuck step out and
 that no state of the runs tried contradicts. It says of itself whether it is
 proved. It compares words only with each other and with the program's own
 constants, so it never excludes just the one value of a counterexample. Each
-command adds one fact, and after six there are no more suggestions. When
-`next:` ends in `--try 'FACT'`, the reason has to come from you.
+command adds one fact, and after six there are no more suggestions.
+
+If its suggestions do not end in a proof, it reads facts off the states of
+small runs, tries them all at once and keeps those that the proof needs:
+
+| What the runs show | A fact it writes |
+|---|---|
+| Words that always add up | `sent.wrapping_sub(taken) == s.held` |
+| Words close to each other | `sent.wrapping_sub(taken) <= 4` |
+| One remainder | `n % 2 == 0` |
+| As many processes at a place as a word says | `((0..N).filter(\|i\| p[*i].at(cs)).count() as u64) == inside` |
+
+Each holds everywhere, wherever a flag has one value, or wherever a process is
+at one place. When `next:` ends in `--try 'FACT'`, none of this was enough and
+the reason has to come from you.
 
 A fact that a reader should see belongs in the source as a `lemma`. A `lemma`
 is explored by the checker too, so it cannot use the forms in the table above.

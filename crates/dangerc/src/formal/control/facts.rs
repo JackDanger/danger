@@ -36,7 +36,7 @@ pub enum Word {
     Copies,
     /// Whether some process took that message.
     Taken,
-    /// An unsigned word made this many bits long.
+    /// An unsigned word made this many bits long, or a flag as 0 or 1.
     Wide(Box<Word>, u32),
     /// The first words less the second, without a sign.
     Sum(Vec<Word>, Vec<Word>),
@@ -157,6 +157,8 @@ impl Word {
             Word::Local(k, _) => *k == role,
             Word::At(_, index) => index.reads(role),
             Word::Op(_, a, b) => a.reads(role) || b.reads(role),
+            Word::Wide(w, _) | Word::Sized(w, _) => w.reads(role),
+            Word::Sum(more, less) => more.iter().chain(less).any(|w| w.reads(role)),
             _ => false,
         }
     }
@@ -483,8 +485,14 @@ impl Reader<'_> {
             Word::Copies => (self.held(terms, Seen::Waiting)?, Shape::Int(64, false)),
             Word::Taken => (self.held(terms, Seen::Received)?, Shape::Bool),
             Word::Wide(w, width) => {
-                let t = self.word(terms, w, None)?.0;
-                (terms.resize(t, *width, false), Shape::Int(*width, false))
+                let (t, shape) = self.word(terms, w, None)?;
+                let t = if shape == Shape::Bool {
+                    let (one, zero) = (terms.bv(*width, 1), terms.bv(*width, 0));
+                    terms.ite(t, one, zero)
+                } else {
+                    terms.resize(t, *width, false)
+                };
+                (t, Shape::Int(*width, false))
             }
             Word::Op(op, a, b) => {
                 let (a, b, shape) = self.pair(terms, a, b, wanted)?;
