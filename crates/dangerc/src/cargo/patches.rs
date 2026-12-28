@@ -697,17 +697,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "M::DataStruct: ZeroFrom<'static, <M::DataStruct as MaybeAsVarULE>::EncodedStruct>,\n    <M::DataStruct as MaybeAsVarULE>::EncodedStruct: zerovec::ule::VarULE,",
                 );
             }
-            if out.contains("DataPayloadInner::Yoke(yoke) => yoke.map_project_cloned(f),") {
-                out = out
-                    .replace(
-                        "DataPayloadInner::Yoke(yoke) => yoke.map_project_cloned(f),",
-                        "DataPayloadInner::Yoke(yoke) => Yoke::__dg_with_cart(unsafe { M2::DataStruct::make(f(yoke.get(), PhantomData)) }, yoke.backing_cart().clone()),",
-                    )
-                    .replace(
-                        "DataPayloadInner::Yoke(yoke) => yoke.try_map_project_cloned(f)?,",
-                        "DataPayloadInner::Yoke(yoke) => Yoke::__dg_with_cart(unsafe { M2::DataStruct::make(f(yoke.get(), PhantomData)?) }, yoke.backing_cart().clone()),",
-                    );
-            }
         }
         "inventory" => {
             if out.contains("macro_rules! __do_submit") {
@@ -1326,13 +1315,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out = out.replace(
                     "Yoke::<Y, C>::attach_to_cart(cart, |c| <Y as Yokeable>::Output::zero_from(c))",
                     "{ let deserialized = <Y as Yokeable>::Output::zero_from(cart.deref()); Self { yokeable: crate::kinda_sorta_dangling::KindaSortaDangling::new(unsafe { Y::make(deserialized) }), cart } }",
-                );
-            }
-            if out.contains("pub fn backing_cart(&self) -> &C {")
-                && !out.contains("pub fn __dg_with_cart(") {
-                out = out.replace(
-                    "pub fn backing_cart(&self) -> &C {",
-                    "pub fn __dg_with_cart(yokeable: Y, cart: C) -> Self {\n        Self { yokeable: KindaSortaDangling::new(yokeable), cart }\n    }\n    pub fn backing_cart(&self) -> &C {",
                 );
             }
         }
