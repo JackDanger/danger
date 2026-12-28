@@ -65,7 +65,13 @@ pub struct Terms {
     /// The values read from each unknown map.
     reads: Map<Vec<T>>,
     found: HashMap<(T, Vec<T>), T, Numbered>,
+    /// What each array reads at each index, as [`Terms::select`] expanded it.
+    picked: HashMap<(T, T), T, Numbered>,
 }
+
+/// The most array terms that one [`Terms::select`] walks through to expand a read. Past it the read
+/// stays an SMT `select`, which is never wrong, only harder for the solver.
+const PICKING: usize = 1 << 16;
 
 pub const BOOL: Sort = Sort::Scalar(Scalar::Bool);
 
@@ -394,7 +400,20 @@ impl Terms {
         self.add(Node::Lambda(bound, body), Sort::Array(elem))
     }
 
+    /// The element of `array` at `index`. A read through stores and `ite`s of arrays becomes an
+    /// `ite` of the values stored, down to the array that they start from, so that the solver sees no
+    /// array where the program builds one from a constant: z3 gives up on a read at a symbolic place
+    /// of a long array that a step function builds, where the same read as words is easy. A store at
+    /// another literal place than a literal `index` is passed over.
     pub fn select(&mut self, array: T, index: T) -> T {
+        if let Some(&t) = self.picked.get(&(array, index)) {
+            return t;
+        }
+        self.pick(array, index).unwrap_or_else(|| self.read(array, index))
+    }
+
+    /// A read that is not expanded, but passes over the stores at other literal places.
+    fn read(&mut self, array: T, index: T) -> T {
         let mut at = array;
         loop {
             match self.nodes[at as usize].0.clone() {
@@ -414,6 +433,67 @@ impl Terms {
         }
         let Sort::Array(elem) = self.sort(at) else { unreachable!("select from a scalar") };
         self.app("select", &[at, index], Sort::Scalar(elem))
+    }
+
+    /// The expanded read of `array` at `index`, or None if it walks through more than [`PICKING`]
+    /// arrays. It walks without recursion, since a step function nests thousands of stores.
+    fn pick(&mut self, array: T, index: T) -> Option<T> {
+        let literal = self.as_bv(index).is_some();
+        // An array is on the stack twice: first to push what it reads from, then to read it.
+        let mut stack = vec![(array, false)];
+        let mut walked = 0;
+        while let Some((at, ready)) = stack.pop() {
+            if self.picked.contains_key(&(at, index)) {
+                continue;
+            }
+            let node = self.nodes[at as usize].0.clone();
+            let below: Vec<T> = match &node {
+                Node::App(op, args) if op == "store" => {
+                    if args[1] == index {
+                        Vec::new()
+                    } else {
+                        vec![args[0]]
+                    }
+                }
+                Node::App(op, args) if op == "ite" => vec![args[1], args[2]],
+                _ => Vec::new(),
+            };
+            if !ready {
+                walked += 1;
+                if walked > PICKING {
+                    return None;
+                }
+                stack.push((at, true));
+                stack.extend(below.into_iter().filter(|b| !self.picked.contains_key(&(*b, index))).map(|b| (b, false)));
+                continue;
+            }
+            let t = match node {
+                Node::Constant(value) => value,
+                Node::App(op, args) if op == "store" => {
+                    if args[1] == index {
+                        args[2]
+                    } else {
+                        let rest = self.picked[&(args[0], index)];
+                        if literal && self.as_bv(args[1]).is_some() {
+                            rest
+                        } else {
+                            let here = self.eq(index, args[1]);
+                            self.ite(here, args[2], rest)
+                        }
+                    }
+                }
+                Node::App(op, args) if op == "ite" => {
+                    let (yes, no) = (self.picked[&(args[1], index)], self.picked[&(args[2], index)]);
+                    self.ite(args[0], yes, no)
+                }
+                _ => {
+                    let Sort::Array(elem) = self.sort(at) else { unreachable!("select from a scalar") };
+                    self.app("select", &[at, index], Sort::Scalar(elem))
+                }
+            };
+            self.picked.insert((at, index), t);
+        }
+        Some(self.picked[&(array, index)])
     }
 
     pub fn store(&mut self, array: T, index: T, value: T) -> T {
@@ -1106,6 +1186,48 @@ mod tests {
             _ => terms.not(same),
         };
         terms.ite(holds, a, b)
+    }
+
+    /// A read at a symbolic place of an array that stores and `ite`s build from a constant is an
+    /// `ite` of words, with no array left for the solver, and has the value of the read it expands.
+    #[test]
+    fn a_read_through_stores_and_ites_is_the_word_stored() {
+        for seed in 1..300u64 {
+            let mut terms = Terms::default();
+            let mut dice = Dice(seed * 0x9e37_79b9);
+            let word = Sort::Scalar(Scalar::Bv(64));
+            let (j, c, x) = (terms.fresh("J", word), terms.fresh("c", word), terms.fresh("x", word));
+            let zero = terms.bv(64, 0);
+            let mut array = terms.constant_array(zero);
+            for _ in 0..40 {
+                let before = array;
+                for _ in 0..1 + dice.roll(3) {
+                    let at = match dice.roll(4) {
+                        0 => j,
+                        _ => terms.bv(64, dice.roll(8)),
+                    };
+                    let value = if dice.roll(2) == 0 { x } else { terms.bv(64, dice.roll(5)) };
+                    array = terms.store(array, at, value);
+                }
+                if dice.roll(2) == 0 {
+                    let limit = terms.bv(64, dice.roll(8));
+                    let taken = terms.cmp("bvult", c, limit);
+                    array = terms.ite(taken, array, before);
+                }
+            }
+            let index = if dice.roll(3) == 0 { terms.bv(64, dice.roll(8)) } else { terms.bin("bvadd", j, c) };
+            let Sort::Array(elem) = terms.sort(array) else { unreachable!() };
+            let plain = terms.app("select", &[array, index], Sort::Scalar(elem));
+            let read = terms.select(array, index);
+            assert!(terms.indexes(&[read]).is_empty(), "seed {seed}: {}", terms.inline(read));
+            let mut memo = Memo::new(terms.len());
+            let mut pick = |_| panic!("every constant is given");
+            for (a, b, v) in [(0, 0, 9), (3, 2, 7), (7, 0, 1), (2, 5, 4), (9, 9, 3)] {
+                memo.clear();
+                [(j, a), (c, b), (x, v)].iter().for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
+                assert_eq!(terms.word(read, &mut memo, &mut pick), terms.word(plain, &mut memo, &mut pick), "seed {seed} at J={a} c={b}");
+            }
+        }
     }
 
     #[test]

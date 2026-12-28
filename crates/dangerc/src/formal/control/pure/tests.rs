@@ -168,3 +168,46 @@ fn random_pure_claims_get_the_answer_that_every_input_gives() {
     }
     assert!(valid >= 40 && broken >= 40, "too few to mean anything: {valid} hold, {broken} do not");
 }
+
+/// A step function over long fixed arrays, read at a param: z3 gave up on such a read of the array
+/// terms, which danger now expands to words.
+#[test]
+fn a_read_at_a_param_of_a_long_array_that_a_function_builds_is_decided() {
+    if !live_z3() {
+        return;
+    }
+    let mut source = String::from("param S0: u64 = 0;\nparam S2: u64 = 0;\nparam J: u64 = 0;\nshared t: bool = false;\nproc p { store t = true; }\n");
+    source.push_str("fn sta() -> [u64; 128] {\n    let mut s: [u64; 128] = [0; 128];\n    s[0] = S0;\n    s[2] = S2;\n    s\n}\n");
+    source.push_str(
+        "fn step(s: [u64; 128]) -> [u64; 529] {
+    let mut o: [u64; 529] = [0; 529];
+    if s[0] == 1 {
+        o[0] = 2;
+        for i in 0..128u64 { o[(1 + i) as usize] = s[i as usize]; }
+        for j in 0..100u64 { if j < s[2] { o[(129 + 4 * j) as usize] = 7; o[(130 + 4 * j) as usize] = j; } }
+    } else {
+        o[1] = 15;
+    }
+    o
+}
+fn w(o: [u64; 529], j: u64) -> u64 { o[(129 + 4 * j) as usize] }
+fn rf(o: [u64; 529], j: u64) -> u64 { o[(130 + 4 * j) as usize] }
+fn every(wide: bool) -> bool {
+    if J >= 100 || S0 != 1 || S2 > 100 { return true; }
+    let o: [u64; 529] = step(sta());
+    if J < S2 || (wide && J == S2) { w(o, J) == 7 && rf(o, J) == J && o[3] == S2 } else { w(o, J) == 0 }
+}
+invariant every_slot: every(false);
+invariant one_too_many: every(true);
+",
+    );
+    let program = parser::parse(lexer::lex(&source).unwrap()).unwrap().for_build(Only::Model);
+    let report = prove(&Job::new("test", &program, &[], BUDGET)).map_err(|halt| halt.to_string()).unwrap();
+    let proved = |name: &str| report.findings.iter().any(|f| f.severity == Severity::Pass && f.certificate.as_ref().is_some_and(|c| c.invariant == name));
+    assert!(proved("every_slot"), "{:?}", report.findings);
+    assert!(!proved("one_too_many"));
+    let about = report.findings.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.id == "one_too_many").unwrap();
+    let values = about.run.as_ref().unwrap_or_else(|| panic!("no counterexample: {:?}", report.findings));
+    let of = |name: &str| values.iter().find(|(n, _)| n == name).unwrap().1;
+    assert!(of("J") == of("S2") && of("J") < 100 && of("S0") == 1, "{values:?}");
+}
