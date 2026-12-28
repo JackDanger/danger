@@ -446,6 +446,21 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     let next = Some(again(&request.file, &request.variants));
     let stale = |headline: String, findings| Answer { code: UNDECIDED, headline, findings, saved: Some("stale"), next: next.clone(), ..Answer::default() };
     let Some(seeds) = job.seeds else {
+        if book.is_none() {
+            // The file of facts is only a hint. With no file beside the model
+            // at all, the check is of the program's own proof: when every
+            // claim proves alone, the check passes anyway, and when one does
+            // not, `danger prove` is the next step as with a stale file.
+            let report = match entire(job) {
+                Ok(report) => report,
+                Err(halt) => return Answer { code: REFUSED, headline: halt.to_string(), next, ..Answer::default() },
+            };
+            if !report.proved {
+                return stale(format!("{} has no saved proof, and the program's claims are not proved without one", file.display()), report.findings);
+            }
+            let Rest { on: _, open, not_checked } = rests(job.program, job.selected, &report.findings);
+            return Answer { code: SETTLED, headline: format!("{} has no saved proof, and the program's claims prove with no file of facts", file.display()), findings: report.findings, saved: Some("missing"), open, not_checked, ..Answer::default() };
+        }
         return Answer { saved: Some("missing"), ..stale(format!("{} has no saved proof for this selection", file.display()), Vec::new()) };
     };
     if let Some((line, why)) = book.and_then(|b| b.problems.first()) {
@@ -580,10 +595,15 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
         }
     }
     let mut blocks = Vec::new();
+    // A block with no fact, hold or `given` says nothing: the claim proves alone.
+    // When the model has no file of facts yet it writes none, so a proof that
+    // needs nothing needs no file; when a file is already there it keeps an
+    // entry per claim, so that its next check still sees each one it answers for.
+    let refreshing = book.as_ref().is_none_or(|b| !b.blocks.is_empty());
     for goal in stated(program) {
         let mine = facts.get(goal.name).cloned().unwrap_or_default();
         let lemma = program.lemmas.iter().any(|l| l.name == goal.name);
-        if !lemma || !mine.is_empty() {
+        if (!lemma || !mine.is_empty()) && (refreshing || !mine.is_empty() || !report.held.is_empty()) {
             let given = on.get(goal.name).into_iter().flatten().cloned().collect();
             blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine, solver: Some(super::solver()) });
         }
@@ -653,7 +673,10 @@ fn keep(request: &Request, out: &mut Answer, mut book: Book, blocks: Vec<Block>)
     let after = lines(&book);
     out.added = after.iter().filter(|l| !before.contains(l)).cloned().collect();
     out.removed = before.iter().filter(|l| !after.contains(l)).cloned().collect();
-    if book.blocks.is_empty() {
+    // Nothing left that says anything: no block at all, or blocks that hold no
+    // fact, hold or `given` between them.
+    let empty = |b: &Block| b.facts.is_empty() && b.held.is_empty() && b.given.is_empty();
+    if book.blocks.is_empty() || book.blocks.iter().all(empty) {
         if file.exists() {
             std::fs::remove_file(&file).map_err(|e| format!("cannot remove {}: {e}", file.display()))?;
             out.notes.push(format!("removed {}: no claim needs it", file.display()));
