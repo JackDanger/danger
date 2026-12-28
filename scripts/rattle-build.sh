@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--lib] [--crate-name NAME] [--edition YEAR] [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--lib] [--crate-name NAME] [--edition YEAR] [--target x86_64|aarch64|riscv64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Builds a standalone program on the Rattle build host. With --lib, checks the library's interfaces
 and MIR without a main function or linker, then writes compiled to OUTPUT. With --release,
@@ -51,7 +51,7 @@ if [[ -n $check ]]; then
   [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
   [[ -z $unwinds && ${#emit_options[@]} -eq 0 ]] || { echo "LLVM emission options require a program. Omit --lib." >&2; exit 2; }
   case $backend:$target in
-    rattle:x86_64|rattle-o3:x86_64|rattle:aarch64|rattle-o3:aarch64|llvm:x86_64|llvm:aarch64) ;;
+    rattle:x86_64|rattle-o3:x86_64|rattle:aarch64|rattle-o3:aarch64|llvm:x86_64|llvm:aarch64|llvm:riscv64) ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
 fi

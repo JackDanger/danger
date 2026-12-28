@@ -490,6 +490,7 @@ impl FunctionEmitter<'_, '_> {
             match self.module.target {
                 Target::X86_64 => clobbers.extend(["~{dirflag}".to_string(), "~{fpsr}".to_string(), "~{flags}".to_string()]),
                 Target::Aarch64 => clobbers.push("~{cc}".to_string()),
+                Target::Riscv64 => clobbers.extend(["~{vtype}", "~{vl}", "~{vxsat}", "~{vxrm}"].map(String::from)),
             }
         }
         if !description.has("nomem") {

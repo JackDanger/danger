@@ -333,6 +333,7 @@ impl FunctionEmitter<'_, '_> {
                 }
                 Ok(Some(self.by_halves(&table, &index, "llvm.aarch64.neon.tbl1.v16i8")))
             }
+            Target::Riscv64 => Ok(None),
         }
     }
 

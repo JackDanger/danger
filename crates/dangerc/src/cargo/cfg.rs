@@ -120,6 +120,9 @@ impl Cfg {
             "target_feature" if self.target_arch == "aarch64" => {
                 value == "neon" || (value == "lse" && self.target_os == "macos")
             }
+            "target_feature" if self.target_arch == "riscv64" => {
+                matches!(value, "a" | "c" | "d" | "f" | "m" | "zicsr" | "zifencei")
+            }
             "target_feature" => matches!(value, "fxsr" | "sse" | "sse2"),
             "target_has_atomic" => matches!(value, "8" | "16" | "32" | "64" | "ptr"),
             "target_os" => value == self.target_os,

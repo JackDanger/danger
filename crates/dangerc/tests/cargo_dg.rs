@@ -277,6 +277,22 @@ fn danger_owns_build_help_and_backend_selection() {
 }
 
 #[test]
+fn riscv64_builds_with_llvm_and_without_a_verdict() {
+    let dir = std::env::temp_dir().join(format!("danger-riscv-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("empty.rs"), "fn main() {}").unwrap();
+    for (options, says) in [
+        (["--backend", "rattle", "--unproved"], "use --backend llvm"),
+        (["--backend", "llvm", "--verdict"], "no --verdict yet"),
+    ] {
+        let out = start::danger().current_dir(&dir).args(["build", "empty.rs", "--target", "riscv64"]).args(options).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && error.contains(says), "{error}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn virtual_workspace_fast_watch_and_output_list_member_packages() {
     let dir = std::env::temp_dir().join(format!("danger-vw-fast-{}", std::process::id()));
     fs::create_dir_all(dir.join("alpha/src")).unwrap();

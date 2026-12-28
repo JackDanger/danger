@@ -487,7 +487,7 @@ impl Source {
         let draft = wanted_at_once(invocation, backend) && !slow.exists();
         let output = invocation.output.clone().unwrap_or_else(|| {
             let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
-            let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
+            let target_suffix = target.suffix();
             let release = if invocation.release { "-release" } else { "" };
             let draft = if draft { "-draft" } else { "" };
             let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
@@ -694,12 +694,7 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
     if backend == Backend::Rustc && target != Target::host() {
         return Err(format!("the rustc back end builds for this machine only, not {}", target.name()));
     }
-    if verdict && target == Target::Aarch64 && matches!(backend, Backend::Rattle | Backend::RattleO3) {
-        return Err(format!(
-            "the {} back end does not support --verdict on aarch64 yet; pass --unproved, build for x86_64, or use --backend llvm",
-            backend.name()
-        ));
-    }
+    backend::supports(backend, target, verdict)?;
     if invocation.lib && (invocation.bin.is_some() || invocation.bench.is_some() || invocation.command == "run") {
         return Err("--lib builds no program, so it takes neither --bin, --bench nor run".to_string());
     }
@@ -911,7 +906,8 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         Some(b) => b,
         None if invocation.watch => Backend::Rattle,
         None if direct.is_rattle => {
-            if invocation.target == Some(Target::Aarch64) && !backend::BuildHost::is_local() {
+            let foreign = invocation.target == Some(Target::Aarch64) && !backend::BuildHost::is_local();
+            if foreign || invocation.target == Some(Target::Riscv64) {
                 Backend::Llvm
             } else if invocation.release && !library {
                 Backend::RattleO3
@@ -943,7 +939,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     let rustc = if backend == Backend::Rustc { compiler::real(&home.shared()) } else { PathBuf::from("rustc") };
     let output = invocation.output.clone().unwrap_or_else(|| {
         let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
-        let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
+        let target_suffix = target.suffix();
         let release = if invocation.release { "-release" } else { "" };
         if library && invocation.command == "build" {
             return base.join(format!("lib{}{variants}{release}.rlib", direct.crate_name));

@@ -6,6 +6,7 @@ impl FunctionEmitter<'_, '_> {
             && match self.module.target {
                 Target::X86_64 => self.module.features.has(self.feature_set, "pclmul"),
                 Target::Aarch64 => self.module.features.has(self.feature_set, "aes"),
+                Target::Riscv64 => false,
             }
     }
 
@@ -26,6 +27,7 @@ impl FunctionEmitter<'_, '_> {
                 self.line(&format!("{bytes} = call <16 x i8> @llvm.aarch64.neon.pmull64(i64 {a}, i64 {b})"));
                 self.line(&format!("{product} = bitcast <16 x i8> {bytes} to i128"));
             }
+            Target::Riscv64 => unreachable!("RISC-V has no such product before Zbc"),
         }
         product
     }

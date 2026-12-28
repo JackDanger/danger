@@ -135,6 +135,7 @@ pub(crate) fn rattle_target_flag(target: Target) -> Option<&'static str> {
             }
         }
         Target::X86_64 => None,
+        Target::Riscv64 => Some("riscv64-linux"),
     }
 }
 

@@ -11,8 +11,8 @@ library are built without debug assertions. An LLVM build that fails, or a run t
 failure. A program beside a file NAME.llvm_only, such as one with asm!, which only LLVM runs,
 is compared on the x86-64 LLVM lanes alone, with that file as rustc's stdout and an exit status of 0. The llvm-x86-64 run builds for plain x86-64, which lacks v3's rounding and fma
 instructions, so its program calls the runtime's libm. The llvm-no-alias run leaves noalias and
-readonly off, so a run that differs only with them on points at an aliasing fault. AArch64 runs under qemu when the host is not AArch64, and qemu runs
-its threads with the host's stronger ordering, so those runs can't catch a missing barrier.
+readonly off, so a run that differs only with them on points at an aliasing fault. AArch64 and RISC-V run under qemu when the host is another machine, and qemu runs
+their threads with the host's stronger ordering, so those runs can't catch a missing barrier.
 
 The interpreter has no runtime, so what a program prints as its stack or memory runs out is not compared there.
 It runs with at most INTERPRETER_MEMORY KiB of address space (default 4 GiB), so a
@@ -40,7 +40,7 @@ done
 here=$(dirname "$(realpath "$0")")
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")
-backends=(rattle-dev rattle-o3 interpreter llvm-x86_64 llvm-x86-64 llvm-aarch64 llvm-no-alias)
+backends=(rattle-dev rattle-o3 interpreter llvm-x86_64 llvm-x86-64 llvm-aarch64 llvm-riscv64 llvm-no-alias)
 run_limit=${RUN_LIMIT:-120}
 
 run() {
@@ -128,15 +128,15 @@ for mode in ${modes//,/ }; do
     else
       status[interpreter]=$(interpreter_status "$dir/interpreter.end" 2>/dev/null || echo none)
     fi
-    for lane in x86_64 x86-64 aarch64 no-alias; do
+    for lane in x86_64 x86-64 aarch64 riscv64 no-alias; do
       target=$lane emit_options=()
       [ $lane = x86-64 ] && target=x86_64 emit_options=(--target-cpu x86-64)
       [ $lane = no-alias ] && target=x86_64 emit_options=(--no-alias-attributes)
       rm -f -- "$dir/llvm.$lane.out" "$dir/llvm.$lane.err"
       if "$here/compile.sh" --crate "$name" --target $target "${emit_options[@]}" --output "$dir/llvm.$lane" \
         "${library_mir[@]}" "$dir/$name.rtm" > "$dir/llvm.$lane.build" 2>&1; then
-        if [ $target = aarch64 ] && [ "$(uname -m)" != aarch64 ]; then
-          status[llvm-$lane]=$(run "$dir/llvm.$lane" qemu-aarch64 "$dir/llvm.$lane")
+        if [ $target != x86_64 ] && [ "$(uname -m)" != $target ]; then
+          status[llvm-$lane]=$(run "$dir/llvm.$lane" qemu-$target "$dir/llvm.$lane")
         else
           status[llvm-$lane]=$(run "$dir/llvm.$lane" "$dir/llvm.$lane")
         fi
@@ -164,7 +164,7 @@ for mode in ${modes//,/ }; do
     for backend in "${backends[@]}"; do
       agrees=yes
       case $expected:$backend in
-        ?*:rattle-*|?*:interpreter|?*:llvm-aarch64) agrees=skipped ;;
+        ?*:rattle-*|?*:interpreter|?*:llvm-aarch64|?*:llvm-riscv64) agrees=skipped ;;
       esac
       case $agrees:${status[$backend]} in
         skipped:*) ;;

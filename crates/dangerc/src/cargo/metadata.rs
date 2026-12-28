@@ -29,6 +29,12 @@ impl TargetPlatform {
         os: "linux",
         vendor: "unknown",
     };
+    pub const RISCV64_LINUX: Self = Self {
+        triple: "riscv64gc-unknown-linux-gnu",
+        arch: "riscv64",
+        os: "linux",
+        vendor: "unknown",
+    };
     pub const AARCH64_MACOS: Self = Self {
         triple: "aarch64-apple-darwin",
         arch: "aarch64",
@@ -41,6 +47,7 @@ impl TargetPlatform {
             crate::backend::Target::X86_64 => Self::X86_64_LINUX,
             crate::backend::Target::Aarch64 if local_host && cfg!(target_os = "macos") => Self::AARCH64_MACOS,
             crate::backend::Target::Aarch64 => Self::AARCH64_LINUX,
+            crate::backend::Target::Riscv64 => Self::RISCV64_LINUX,
         }
     }
 }

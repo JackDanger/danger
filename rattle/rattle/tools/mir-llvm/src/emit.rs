@@ -427,10 +427,8 @@ impl<'p> Module<'p> {
     fn runtime_system_call(&self, name: &str) -> Option<String> {
         if self.foreign.is_some() && name == "exit_group" {
             Some(String::from("rattle_hosted_exit_group"))
-        } else if self.target.has_runtime_system_call(name) {
-            Some(format!("rattle_aarch64_{name}"))
         } else {
-            None
+            self.target.runtime_system_call(name)
         }
     }
 
@@ -683,8 +681,9 @@ impl<'p> Module<'p> {
             if self.unwind.is_some() {
                 writeln!(
                     entry_out,
-                    "@rattle_unwind_area_bytes = constant i64 {reserved}\n@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr @rattle.root\nattributes #{FUNCTION_ATTRIBUTES} = {{ uwtable \"probe-stack\"=\"inline-asm\" }}",
-                    self.thread_local_size.max(reserved)
+                    "@rattle_unwind_area_bytes = constant i64 {reserved}\n@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr @rattle.root\nattributes #{FUNCTION_ATTRIBUTES} = {{ uwtable {} }}",
+                    self.thread_local_size.max(reserved),
+                    self.target.stack_check()
                 )
                 .unwrap();
                 self.declare("declare i32 @rattle_personality(...)");
@@ -693,16 +692,18 @@ impl<'p> Module<'p> {
             } else {
                 writeln!(
                     entry_out,
-                    "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {entry_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
-                    self.thread_local_size.max(reserved)
+                    "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {entry_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind {} }}",
+                    self.thread_local_size.max(reserved),
+                    self.target.stack_check()
                 )
                 .unwrap();
             }
         } else {
             writeln!(
                 entry_out,
-                "@rattle_thread_local_size = constant i64 {}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
-                self.thread_local_size.max(reserved)
+                "@rattle_thread_local_size = constant i64 {}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind {} }}",
+                self.thread_local_size.max(reserved),
+                self.target.stack_check()
             )
             .unwrap();
         }

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-usage="usage: compile.sh --crate NAME --output EXECUTABLE [--target x86_64|aarch64] [--target-cpu NAME] [--target-feature +NAME[,..]] [--opt LEVEL] [--no-alias-attributes] [--no-inline-hints] [--machine acquire-release|weak] [--unwind] [--hosted [--shims FILE]] MIR...
+usage="usage: compile.sh --crate NAME --output EXECUTABLE [--target x86_64|aarch64|riscv64] [--target-cpu NAME] [--target-feature +NAME[,..]] [--opt LEVEL] [--no-alias-attributes] [--no-inline-hints] [--machine acquire-release|weak] [--unwind] [--hosted [--shims FILE]] MIR...
        compile.sh --verified PROGRAM --sha256 HEX [--references FILE]... [--features FILE]... --output EXECUTABLE [OPTION]...
 
 The second form compiles the whole program that \`rattle verdict --mir\` verified, once its SHA-256 is
@@ -83,14 +83,21 @@ fi
 case $target in
   x86_64) triple=x86_64-unknown-linux-gnu cpu=${CPU:-x86-64-v3} ;;
   aarch64) triple=aarch64-unknown-linux-gnu cpu=${CPU:-armv8-a} ;;
+  riscv64) triple=riscv64-unknown-linux-gnu cpu=${CPU:-rv64gc} ;;
   *) echo "no target $target" >&2; exit 2 ;;
 esac
 target_flags=()
 [ "$target" = aarch64 ] && target_flags=(-moutline-atomics)
+if [ "$target" = riscv64 ]; then
+  # A link-time build would take the ABI and the features from the IR, which names neither.
+  # It has no stack probes either: `Target::stack_check` has the limit that this enforces.
+  target_flags=(-mabi=lp64d -Werror=frame-larger-than) lto=false
+  [ "$unwind" = false ] && [ "$hosted" = false ] || { echo "riscv64 has neither --unwind nor --hosted yet" >&2; exit 2; }
+fi
 program_machine=(-march=$cpu ${target_flags[@]+"${target_flags[@]}"})
 if [ -n "$target_cpu" ]; then
   case $target in
-    aarch64) program_machine=(-mcpu=$target_cpu ${target_flags[@]+"${target_flags[@]}"}) ;;
+    aarch64|riscv64) program_machine=(-mcpu=$target_cpu ${target_flags[@]+"${target_flags[@]}"}) ;;
     *) program_machine=(-march=$target_cpu) ;;
   esac
 fi

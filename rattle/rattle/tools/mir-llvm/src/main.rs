@@ -22,7 +22,7 @@ use program::{Program, item_id};
 use target::Target;
 
 const USAGE: &str = "usage:
-  mir-llvm emit --crate NAME [--target x86_64|aarch64] [--no-alias-attributes] [--unwind]
+  mir-llvm emit --crate NAME [--target x86_64|aarch64|riscv64] [--no-alias-attributes] [--unwind]
                 [--no-inline-hints] [--machine acquire-release|weak] [--target-cpu NAME]
                 [--target-feature +NAME,-NAME..] [--hosted [--shims FILE]] --output FILE.ll MIR...
       write an LLVM module for the program whose main is NAME::main, from every crate's MIR;

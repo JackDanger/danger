@@ -17,7 +17,7 @@ enum {
     SYS_arch_prctl = 158, SYS_futex = 202, SYS_exit_group = 231, SYS_rt_sigprocmask = 14,
     SYS_madvise = 28, SYS_getpid = 39, SYS_gettid = 186, SYS_tgkill = 234,
 };
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__riscv)
 enum {
     SYS_write = 64, SYS_mmap = 222, SYS_mprotect = 226, SYS_munmap = 215, SYS_rt_sigaction = 134,
     SYS_mremap = 216, SYS_sched_yield = 124, SYS_clone = 220, SYS_exit = 93, SYS_sigaltstack = 132,
@@ -82,6 +82,19 @@ i64 rattle_system_call(i64 number, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
                      : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
                      : "memory");
     return x0;
+#elif defined(__riscv)
+    register i64 a7 __asm__("a7") = number;
+    register i64 a0 __asm__("a0") = a;
+    register i64 a1 __asm__("a1") = b;
+    register i64 a2 __asm__("a2") = c;
+    register i64 a3 __asm__("a3") = d;
+    register i64 a4 __asm__("a4") = e;
+    register i64 a5 __asm__("a5") = f;
+    __asm__ volatile("ecall"
+                     : "+r"(a0)
+                     : "r"(a7), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5)
+                     : "memory");
+    return a0;
 #endif
 }
 
@@ -94,6 +107,8 @@ __attribute__((noreturn)) void rattle_user_abort(void) {
     __asm__ volatile("ud2");
 #elif defined(__aarch64__)
     __asm__ volatile("udf #0");
+#elif defined(__riscv)
+    __asm__ volatile("unimp");
 #endif
     __builtin_unreachable();
 }
@@ -103,6 +118,8 @@ __attribute__((noreturn)) static void trap(void) {
     __asm__ volatile("int3; ud2");
 #elif defined(__aarch64__)
     __asm__ volatile("brk #0; udf #0");
+#elif defined(__riscv)
+    __asm__ volatile("ebreak; unimp");
 #endif
     __builtin_unreachable();
 }
@@ -137,7 +154,7 @@ static void store_word(u8 *at, u64 word) {
     *(unaligned_word *)at = word;
 }
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv)
 enum {
     SYS_mknodat = 33, SYS_mkdirat = 34, SYS_unlinkat = 35, SYS_symlinkat = 36, SYS_linkat = 37,
     SYS_eventfd2 = 19, SYS_epoll_create1 = 20, SYS_epoll_pwait = 22, SYS_dup3 = 24, SYS_fcntl = 25,
@@ -148,6 +165,15 @@ enum {
     SYS_openat2 = 437, SYS_epoll_pwait2 = 441,
 };
 
+#if defined(__riscv)
+static u64 open_flags_from_x86(u64 flags) {
+    return flags;
+}
+
+static u64 open_flags_as_x86(u64 flags) {
+    return flags;
+}
+#else
 enum {
     X86_DIRECT = 040000, X86_LARGEFILE = 0100000, X86_DIRECTORY = 0200000, X86_NOFOLLOW = 0400000,
     GENERIC_DIRECTORY = 040000, GENERIC_NOFOLLOW = 0100000, GENERIC_DIRECT = 0200000, GENERIC_LARGEFILE = 0400000,
@@ -171,6 +197,7 @@ static u64 open_flags_as_x86(u64 flags) {
     if (flags & GENERIC_NOFOLLOW) moved |= X86_NOFOLLOW;
     return moved;
 }
+#endif
 
 enum {
     AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000,
@@ -514,6 +541,32 @@ i64 rattle_aarch64_select(i64 count, i64 reads, i64 writes, i64 errors, i64 time
 }
 #endif
 
+#if defined(__riscv)
+i64 rattle_riscv64_renameat(i64 from, i64 old, i64 to, i64 new, i64 e, i64 f) {
+    return call6(SYS_renameat2, as_int(from), old, as_int(to), new, 0, 0);
+}
+
+i64 rattle_riscv64_rt_sigaction(i64 number, i64 action, i64 old, i64 size, i64 e, i64 f) {
+    enum { X86_HANDLER = 0, X86_FLAGS = 8, X86_MASK = 24, RESTORER = 0x04000000 };
+    u64 given[3], was[3];
+    if (action != 0) {
+        const u8 *x86 = (const u8 *)action;
+        given[0] = load_word(x86 + X86_HANDLER);
+        given[1] = load_word(x86 + X86_FLAGS) & ~(u64)RESTORER;
+        given[2] = load_word(x86 + X86_MASK);
+    }
+    i64 result = call6(SYS_rt_sigaction, as_int(number), action ? (i64)given : 0, old ? (i64)was : 0, size, 0, 0);
+    if (result == 0 && old != 0) {
+        u8 *x86 = (u8 *)old;
+        store_word(x86 + X86_HANDLER, was[0]);
+        store_word(x86 + X86_FLAGS, was[1]);
+        store_word(x86 + X86_FLAGS + 8, 0);
+        store_word(x86 + X86_MASK, was[2]);
+    }
+    return result;
+}
+#endif
+
 #ifndef RATTLE_HOSTED
 void *memcpy(void *to, const void *from, u64 count) {
     u8 *t = to;
@@ -666,6 +719,8 @@ u64 *rattle_thread_locals(void) {
     __asm__("mov %%fs:0, %0" : "=r"(block));
 #elif defined(__aarch64__)
     __asm__("mrs %0, tpidr_el0" : "=r"(block));
+#elif defined(__riscv)
+    __asm__("mv %0, tp" : "=r"(block));
 #endif
     return block;
 }
@@ -675,10 +730,18 @@ static void set_thread_locals(void *block) {
     call6(SYS_arch_prctl, 0x1002, (i64)block, 0, 0, 0, 0);
 #elif defined(__aarch64__)
     __asm__ volatile("msr tpidr_el0, %0" : : "r"(block));
+#elif defined(__riscv)
+    __asm__ volatile("mv tp, %0" : : "r"(block));
 #endif
 }
 
-enum { PROT_NONE = 0, GUARD_SIZE = 64 << 10, SIGNAL_STACK_SIZE = 64 << 10, DEFAULT_STACK_SIZE = 8 << 20 };
+#if defined(__riscv)
+enum { GUARD_SIZE = 16 << 20 };
+#else
+enum { GUARD_SIZE = 64 << 10 };
+#endif
+
+enum { PROT_NONE = 0, SIGNAL_STACK_SIZE = 64 << 10, DEFAULT_STACK_SIZE = 8 << 20 };
 
 static u64 new_guarded_stack(u64 size, u64 *locals) {
     size = (size + 4095) & ~4095UL;
@@ -697,7 +760,9 @@ static u64 new_guarded_stack(u64 size, u64 *locals) {
 struct sigaction_ {
     u64 handler;
     u64 flags;
+#if !defined(__riscv)
     u64 restorer;
+#endif
     u64 mask;
 };
 
@@ -717,7 +782,12 @@ struct signal_information {
 
 enum { SIGSEGV = 11, SIGPIPE = 13, SA_SIGINFO = 4, SA_ONSTACK = 0x08000000, SA_RESTORER = 0x04000000, SS_DISABLE = 2, SIG_BLOCK = 0 };
 
+#if defined(__riscv)
+#define ACTION(handler, flags) {(handler), (flags), 0}
+#else
+#define ACTION(handler, flags) {(handler), (flags) | SA_RESTORER, (u64)rattle_signal_return, 0}
 void rattle_signal_return(void);
+#endif
 
 #if defined(__x86_64__)
 __asm__(".text\n.globl rattle_signal_return\nrattle_signal_return:\n"
@@ -736,7 +806,7 @@ static void on_segmentation_fault(int number, struct signal_information *informa
     if (locals && information->address >= locals[GUARD_LOW_SLOT] && information->address < locals[GUARD_HIGH_SLOT]) {
         end_out_of_stack();
     }
-    struct sigaction_ fallback = {0, SA_RESTORER, (u64)rattle_signal_return, 0};
+    struct sigaction_ fallback = ACTION(0, 0);
     call6(SYS_rt_sigaction, SIGSEGV, (i64)&fallback, 0, 8, 0, 0);
 }
 
@@ -764,6 +834,13 @@ __asm__(".text\n.globl rattle_exit_unmapping\nrattle_exit_unmapping:\n"
         "  mov x0, xzr\n"
         "  mov x8, #93\n"
         "  svc 0\n");
+#elif defined(__riscv)
+__asm__(".text\n.globl rattle_exit_unmapping\nrattle_exit_unmapping:\n"
+        "  li a7, 215\n"
+        "  ecall\n"
+        "  li a0, 0\n"
+        "  li a7, 93\n"
+        "  ecall\n");
 #endif
 
 __attribute__((noreturn)) static void end_thread(void) {
@@ -818,6 +895,19 @@ __asm__(".text\n.globl rattle_clone\nrattle_clone:\n"
         "  ldr x0, [sp]\n"
         "  bl rattle_thread_main\n"
         "1: ret\n");
+#elif defined(__riscv)
+__asm__(".text\n.globl rattle_clone\nrattle_clone:\n"
+        "  mv a3, a2\n"
+        "  li a2, 0\n"
+        "  li a4, 0\n"
+        "  li a7, 220\n"
+        "  ecall\n"
+        "  bnez a0, 1f\n"
+        "  li s0, 0\n"
+        "  li ra, 0\n"
+        "  ld a0, 0(sp)\n"
+        "  call rattle_thread_main\n"
+        "1: ret\n");
 #endif
 
 enum {
@@ -863,6 +953,13 @@ __asm__(".text\n.globl rattle_switch_stack\nrattle_switch_stack:\n"
         "  mov x30, xzr\n"
         "  bl rattle_run_main\n"
         "  udf #0\n");
+#elif defined(__riscv)
+__asm__(".text\n.globl rattle_switch_stack\nrattle_switch_stack:\n"
+        "  mv sp, a0\n"
+        "  li s0, 0\n"
+        "  li ra, 0\n"
+        "  call rattle_run_main\n"
+        "  unimp\n");
 #endif
 
 __attribute__((noreturn, used)) void rattle_run_main(void) {
@@ -872,13 +969,15 @@ __attribute__((noreturn, used)) void rattle_run_main(void) {
     __builtin_unreachable();
 }
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv)
 #define AUXILIARY_HARDWARE_CAPABILITIES 16
 #define HARDWARE_CAPABILITY_ATOMICS (1 << 8)
 #define AUXILIARY_PAGE_SIZE 6
 #define THE_TARGETS_PAGE_SIZE 4096
 
+#if defined(__aarch64__)
 __attribute__((visibility("hidden"))) _Bool __aarch64_have_lse_atomics;
+#endif
 
 __attribute__((noreturn)) static void refuse_the_page_size(void) {
     static const char message[] = "this program was proved for 4096-byte pages, and the kernel's pages are larger\n";
@@ -890,8 +989,10 @@ __attribute__((noreturn)) static void refuse_the_page_size(void) {
 static void read_the_auxiliary_vector(u64 *auxiliary) {
     _Bool told_page_size = 0;
     for (; auxiliary[0]; auxiliary += 2) {
+#if defined(__aarch64__)
         if (auxiliary[0] == AUXILIARY_HARDWARE_CAPABILITIES)
             __aarch64_have_lse_atomics = (auxiliary[1] & HARDWARE_CAPABILITY_ATOMICS) != 0;
+#endif
         if (auxiliary[0] == AUXILIARY_PAGE_SIZE) {
             if (auxiliary[1] != THE_TARGETS_PAGE_SIZE) refuse_the_page_size();
             told_page_size = 1;
@@ -920,7 +1021,7 @@ __attribute__((noreturn, used)) void rattle_start(u64 *stack) {
     rattle_input_bounds[3] = (u64)arguments;
     rattle_input_bounds[4] = (u64)variables;
     rattle_input_bounds[5] = (u64)(end + 1);
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv)
     read_the_auxiliary_vector((u64 *)(end + 1));
 #endif
 
@@ -928,9 +1029,9 @@ __attribute__((noreturn, used)) void rattle_start(u64 *stack) {
     set_thread_locals(locals);
     u64 main_stack_top = new_guarded_stack(DEFAULT_STACK_SIZE, locals);
     if (!main_stack_top) rattle_resource_abort();
-    struct sigaction_ ignore = {1, 0, 0, 0};
+    struct sigaction_ ignore = ACTION(1, 0);
     call6(SYS_rt_sigaction, SIGPIPE, (i64)&ignore, 0, 8, 0, 0);
-    struct sigaction_ overflow = {(u64)on_segmentation_fault, SA_SIGINFO | SA_ONSTACK | SA_RESTORER, (u64)rattle_signal_return, 0};
+    struct sigaction_ overflow = ACTION((u64)on_segmentation_fault, SA_SIGINFO | SA_ONSTACK);
     call6(SYS_rt_sigaction, SIGSEGV, (i64)&overflow, 0, 8, 0, 0);
     rattle_switch_stack(main_stack_top);
     __builtin_unreachable();
@@ -948,6 +1049,12 @@ __asm__(".text\n.globl _start\n_start:\n"
         "  mov x30, xzr\n"
         "  mov x0, sp\n"
         "  bl rattle_start\n");
+#elif defined(__riscv)
+__asm__(".text\n.globl _start\n_start:\n"
+        "  li s0, 0\n"
+        "  li ra, 0\n"
+        "  mv a0, sp\n"
+        "  call rattle_start\n");
 #endif
 
 #endif

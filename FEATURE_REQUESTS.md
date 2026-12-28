@@ -73,8 +73,9 @@ Where one does not hold yet, the gap is a request below.
   object recurses until the stack ends (`tests/dialect/upcasts`), `TypeId` and `type_name` give a stand-in
   (`dyn_ids`, `type_names`), and `boxed_number`, `objects`, `unions` and `first_programs/bank` do not compile.
   Done when a script compares each program with its `expected.txt` under `qemu-aarch64` and all agree.
-- **More targets.** Only x86-64 and AArch64 are supported. Name what a new target must supply, then
-  add RISC-V as the test of that list.
+- **Finish RISC-V.** `--target riscv64` builds with the LLVM back end and has run only under `qemu`. It has no
+  verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
+  memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
 
 ### Checker
 

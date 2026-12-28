@@ -50,8 +50,14 @@ if [[ ${target:-x86_64} == aarch64 ]]; then
     echo "This Rattle compiler lacks --target. Install a newer compiler for ARM64." >&2
     exit 2
   fi
+elif [[ ${target:-x86_64} == riscv64 && ${backend:-} == llvm ]]; then
+  if [[ $rattle_help != *riscv64-linux* ]]; then
+    echo "This Rattle compiler lacks --target riscv64-linux. Install a newer one." >&2
+    exit 2
+  fi
+  target_flags=(--target riscv64-linux)
 elif [[ ${target:-x86_64} != x86_64 ]]; then
-  echo "Unknown target $target. Choose x86_64 or aarch64." >&2
+  echo "Unknown target $target. Choose x86_64 or aarch64, or riscv64 with the llvm back end." >&2
   exit 2
 fi
 if [[ $rattle_help != *--library-crates* ]]; then
@@ -176,6 +182,12 @@ else
 fi
 library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
 if [[ -n ${unwinds:-} ]]; then library=$library-unwind; fi
+# A prebuilt library was built for x86-64, and serves the other targets too.
+library_target=()
+if [[ -n $from_sources && ${#target_flags[@]} -gt 0 ]]; then
+  library=$library-$target
+  library_target=("${target_flags[@]}")
+fi
 # A prebuilt kit can legitimately have no checkout or library source.
 if [[ ! -s $library/std/std.rtm ]]; then require_sources; fi
 if [[ -n $from_sources ]]; then
@@ -184,7 +196,7 @@ if [[ -n $from_sources ]]; then
 fi
 if [[ -x $mir_llvm/library.sh ]]; then
   "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" \
-    --mode "$build_mode" ${panic_options[@]+"${panic_options[@]}"} --output "$library"
+    --mode "$build_mode" ${library_target[@]+"${library_target[@]}"} ${panic_options[@]+"${panic_options[@]}"} --output "$library"
 elif [[ ! -s $library/std/std.rtm ]]; then
   mkdir -p "$(dirname -- "$library")"
   (
@@ -193,6 +205,7 @@ elif [[ ! -s $library/std/std.rtm ]]; then
     for c in "${crates[@]}"; do
       mkdir -p "$tmp/$c"
       flags=(--library-crates "$crate_list" --crate-name "$c")
+      flags+=(${library_target[@]+"${library_target[@]}"})
       if [[ -n ${unwinds:-} ]]; then flags+=(--panic unwind); fi
       [[ $build_mode != release ]] || flags+=(--no-debug-assertions "$c")
       for b in $(deps_of "$c"); do

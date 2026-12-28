@@ -66,6 +66,8 @@ impl Explorer {
 pub enum Target {
     X86_64,
     Aarch64,
+    /// Through LLVM only, and without a verdict.
+    Riscv64,
 }
 
 impl Target {
@@ -73,7 +75,8 @@ impl Target {
         match name {
             "x86_64" | "x86-64" => Ok(Target::X86_64),
             "aarch64" | "arm64" => Ok(Target::Aarch64),
-            other => Err(format!("no target {other}: use x86_64 or aarch64")),
+            "riscv64" => Ok(Target::Riscv64),
+            other => Err(format!("no target {other}: use x86_64, aarch64 or riscv64")),
         }
     }
 
@@ -81,6 +84,16 @@ impl Target {
         match self {
             Target::X86_64 => "x86_64",
             Target::Aarch64 => "aarch64",
+            Target::Riscv64 => "riscv64",
+        }
+    }
+
+    /// What the name of a kept executable ends with.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Target::X86_64 => "",
+            Target::Aarch64 => "-aarch64",
+            Target::Riscv64 => "-riscv64",
         }
     }
 
@@ -135,6 +148,25 @@ pub fn verdict_by_default(backend: Backend, target: Target, release: bool) -> bo
     release && target == Target::X86_64 && !matches!(backend, Backend::Rustc | Backend::Go)
 }
 
+/// Whether the back end can build for the target, with a verdict if one is asked for.
+pub fn supports(backend: Backend, target: Target, verdict: bool) -> Result<(), String> {
+    if target == Target::Riscv64 {
+        if matches!(backend, Backend::Rattle | Backend::RattleO3) {
+            return Err(format!("the {} back end does not build for riscv64; use --backend llvm", backend.name()));
+        }
+        if verdict && backend == Backend::Llvm {
+            return Err("a riscv64 build has no --verdict yet; pass --unproved, or build for x86_64 or aarch64".to_string());
+        }
+    }
+    if verdict && target == Target::Aarch64 && matches!(backend, Backend::Rattle | Backend::RattleO3) {
+        return Err(format!(
+            "the {} back end does not support --verdict on aarch64 yet; pass --unproved, build for x86_64, or use --backend llvm",
+            backend.name()
+        ));
+    }
+    Ok(())
+}
+
 impl Build<'_> {
     #[cfg(test)]
     pub fn run(&self) -> Result<(), String> {
@@ -142,15 +174,7 @@ impl Build<'_> {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.verdict
-            && self.target == Target::Aarch64
-            && matches!(self.backend, Backend::Rattle | Backend::RattleO3)
-        {
-            return Err(format!(
-                "the {} back end does not support --verdict on aarch64 yet; pass --unproved, build for x86_64, or use --backend llvm",
-                self.backend.name()
-            ));
-        }
+        supports(self.backend, self.target, self.verdict)?;
         if self.backend == Backend::Rustc && self.target != Target::host() {
             return Err(format!(
                 "the rustc back end builds for this machine only; for {} use --backend llvm --target {}",
@@ -306,6 +330,7 @@ impl Build<'_> {
         let target = match self.target {
             Target::X86_64 => "",
             Target::Aarch64 => " aarch64",
+            Target::Riscv64 => " riscv64",
         };
         let proof = if self.verdict { " with a verdict" } else if self.backend != Backend::Rustc { " (unproved)" } else { "" };
         format!("{}{target}{proof}", self.backend.name())
@@ -802,6 +827,7 @@ fn is_native_macos_binary(path: &Path, target: Target) -> bool {
     let cpu = match target {
         Target::Aarch64 => [0x0c, 0x00, 0x00, 0x01],
         Target::X86_64 => [0x07, 0x00, 0x00, 0x01],
+        Target::Riscv64 => return false,
     };
     header[0..4] == [0xcf, 0xfa, 0xed, 0xfe]
         && header[4..8] == cpu
@@ -862,7 +888,7 @@ fn silent_end(signal: i32, backend: Backend, target: Target) -> Option<&'static 
     }
     Some(match target {
         Target::X86_64 => "the program ran out of stack or memory. Look for recursion that does not end, or do the work in a thread with a larger `stack_size`",
-        Target::Aarch64 => {
+        Target::Aarch64 | Target::Riscv64 => {
             "if the program printed no panic, it ran out of stack or memory. Look for recursion that does not end, or do the work in a thread with a larger `stack_size`"
         }
     })

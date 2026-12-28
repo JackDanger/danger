@@ -79,7 +79,7 @@ hash_compiler() {
   for crate in $(crates compiler/cli/rattle | grep -v cli/source-hash); do
     folders+=("$(dirname "$(root "$crate")")")
   done
-  bazel/hash_sources.sh $(find "${folders[@]}" -name '*.rt')
+  bazel/hash_sources.sh $(find "${folders[@]}" -name '*.rt' -o -name '*.rs')
 }
 
 # The license header of a file of the model of x86, if it has one. The locks' sums leave it out, so it has only comments.

@@ -837,6 +837,7 @@ fn inspect_object_header(payload: &[u8]) -> ArchiveFormat {
         let arch = match machine {
             0x003e => Some("x86_64"),
             0x00b7 => Some("aarch64"),
+            0x00f3 => Some("riscv64"),
             _ => None,
         };
         return ArchiveFormat::Elf(arch);

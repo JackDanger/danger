@@ -2,7 +2,7 @@
 //!
 //! It needs a Rattle toolchain, and clang and lld for `llvm`, so it runs only when asked:
 //! `cargo test --release --test out_of_stack -- --ignored`. `BACKENDS` limits it to some of
-//! `rattle`, `rattle-o3` and `llvm`, and `TARGETS` to some of `x86-64` and `aarch64`.
+//! `rattle`, `rattle-o3` and `llvm`, and `TARGETS` to some of `x86-64`, `aarch64` and `riscv64`.
 #![cfg(target_os = "linux")]
 
 #[path = "support/backends.rs"]
@@ -59,7 +59,7 @@ fn the_runtime_names_what_ran_out() {
     let source = root.join("empty.rs");
     fs::write(&source, PROGRAM).unwrap();
     for backend in backends::chosen("BACKENDS", &["rattle", "rattle-o3", "llvm"]) {
-        for target in backends::chosen("TARGETS", &["x86-64", "aarch64"]) {
+        for target in backends::targets(backend) {
             let program = root.join(format!("{backend}-{target}"));
             let built = start::with_toolchain()
                 .env("DANGER_NO_DAEMON", "1")

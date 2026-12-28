@@ -180,7 +180,8 @@ Cargo projects
 
 Rattle and LLVM
       --rattle-deps          Include local libraries listed in BUILD.bazel
-      --target ARCH          x86_64 or aarch64 (Rattle or LLVM)
+      --target ARCH          x86_64 or aarch64 (Rattle or LLVM), or
+                             riscv64 (LLVM, without a verdict)
       --verdict              Require a safety verdict (--lib checks crates)
       --trust-deps           With --verdict, allow unproved dependencies
       --unproved             Explicitly skip the safety proof
@@ -214,7 +215,8 @@ Use -- before flags or paths that look like source files or projects.
   -p, --package NAME     Select a workspace member
       --variant NAME     Select a Danger variant
       --backend NAME     rustc, rattle, rattle-o3 or llvm
-      --target ARCH      x86_64 or aarch64 for Rattle or LLVM
+      --target ARCH      x86_64 or aarch64 for Rattle or LLVM,
+                         or riscv64 for LLVM
       --rattle-deps      Include local libraries listed in BUILD.bazel
       --on-host          Run on the configured Rattle build host without
                          downloading. Uses a temporary directory, no stdin.

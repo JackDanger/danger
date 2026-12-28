@@ -38,12 +38,14 @@ impl RemoteBuild {
         let elf_machine: u16 = match target {
             Target::X86_64 => 62,
             Target::Aarch64 => 183,
+            Target::Riscv64 => 243,
         };
         let is_elf = bytes.starts_with(b"\x7fELF\x02\x01")
             && bytes.get(18..20) == Some(&elf_machine.to_le_bytes()[..]);
         let macho_cpu = match target {
             Target::X86_64 => [0x07, 0x00, 0x00, 0x01],
             Target::Aarch64 => [0x0c, 0x00, 0x00, 0x01],
+            Target::Riscv64 => return is_elf,
         };
         let is_macho = bytes.len() >= 16
             && bytes[0..4] == [0xcf, 0xfa, 0xed, 0xfe]

@@ -258,7 +258,7 @@ fn native_source(source: &Path) -> String {
 fn builds() -> Vec<([&'static str; 5], &'static str)> {
     let mut builds = Vec::new();
     for backend in backends::chosen("BACKENDS", &["rattle", "rattle-o3", "llvm"]) {
-        for target in backends::chosen("TARGETS", &["x86-64", "aarch64"]) {
+        for target in backends::targets(backend) {
             if (backend, target) != ("rattle-o3", "aarch64") {
                 builds.push((["--unproved", "--backend", backend, "--target", target], target));
             }

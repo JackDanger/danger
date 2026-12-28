@@ -61,7 +61,7 @@ impl Features {
             let mut set = BTreeSet::new();
             for name in names.split(',') {
                 let Some(llvm) = llvm_names(self.target, name) else {
-                    if llvm_names(other_target(self.target), name).is_some() {
+                    if other_targets(self.target).iter().any(|&other| llvm_names(other, name).is_some()) {
                         continue;
                     }
                     return Err(format!("{path}: no {} feature {name}", self.target.triple()));
@@ -123,12 +123,13 @@ impl Features {
     }
 }
 
-/// The architecture whose `#[target_feature]` names a cross build also meets: a crate gives a
-/// function for each, and the one for the other architecture is never called on this one.
-fn other_target(target: Target) -> Target {
+/// The architectures whose `#[target_feature]` names a cross build also meets: a crate gives a
+/// function for each, and the one for another architecture is never called on this one.
+fn other_targets(target: Target) -> &'static [Target] {
     match target {
-        Target::X86_64 => Target::Aarch64,
-        Target::Aarch64 => Target::X86_64,
+        Target::X86_64 => &[Target::Aarch64],
+        Target::Aarch64 => &[Target::X86_64],
+        Target::Riscv64 => &[Target::X86_64, Target::Aarch64],
     }
 }
 
@@ -152,6 +153,8 @@ pub fn llvm_names(target: Target, rust: &str) -> Option<&'static [&'static str]>
         (Target::Aarch64, "paca" | "pacg") => &["pauth"],
         (Target::Aarch64, "aes") => &["aes", "neon"],
         (Target::Aarch64, "sha2") => &["sha2", "neon"],
+        // The front end takes the names of the other two only.
+        (Target::Riscv64, _) => return None,
         (Target::Aarch64, name) => AARCH64_NAMES.iter().find(|known| **known == name).map(std::slice::from_ref)?,
     };
     Some(names)
@@ -229,6 +232,7 @@ fn cpu_features(target: Target, cpu: Option<&str>) -> &'static [&'static str] {
         (Target::X86_64, _) => V1,
         (Target::Aarch64, "neoverse-n1" | "neoverse-n2" | "neoverse-v1" | "neoverse-v2" | "apple-m1" | "apple-m2" | "apple-m3") => SERVER_ARM,
         (Target::Aarch64, _) => ARMV8,
+        (Target::Riscv64, _) => &["a", "c", "d", "f", "m", "zicsr", "zifencei"],
     }
 }
 

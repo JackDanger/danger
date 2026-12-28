@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-usage="usage: library.sh --rattle COMPILER --sources RATTLE_DIR [--library BAZEL_BIN_LIBRARY] --mode debug|release [--panic unwind | --native] --output DIR
+usage="usage: library.sh --rattle COMPILER --sources RATTLE_DIR [--library BAZEL_BIN_LIBRARY] --mode debug|release [--target TARGET] [--panic unwind | --native] --output DIR
 
 Writes the standard library into DIR/CRATE/, in the files that \`rattle build\` and compile.sh read:
 each crate's interface, objects and MIR, with the MIR's .references beside it. In debug mode the
@@ -10,9 +10,9 @@ built again without debug assertions, as Rust builds its release standard librar
 integer overflow wraps. With --panic unwind, or when BAZEL_BIN_LIBRARY has no interfaces, as when the
 compiler reads another interface format than Bazel's, every crate's interface and MIR are written
 again, and with --panic unwind the facts that \`mir-llvm emit --unwind\` reads beside each MIR; no
-objects by default. With --native, also prepare both native Rattle backends from source if needed.
+objects by default. --target, as \`rattle\` takes it, is for a library that is built here and not copied. With --native, also prepare both native Rattle backends from source if needed.
 DIR appears whole or not at all, so a finished DIR can be reused."
-rattle= sources= library= mode= output= panic=abort native=false
+rattle= sources= library= mode= output= target= panic=abort native=false
 while [ $# -gt 0 ]; do
   case $1 in
     --rattle) rattle=$2; shift 2 ;;
@@ -21,6 +21,7 @@ while [ $# -gt 0 ]; do
     --mode) mode=$2; shift 2 ;;
     --output) output=$2; shift 2 ;;
     --panic) panic=$2; shift 2 ;;
+    --target) target=$2; shift 2 ;;
     --native) native=true; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) echo "$usage" >&2; exit 2 ;;
@@ -43,7 +44,7 @@ crates=(core os access heap global alloc std)
 built_extensions=(rti rtc rtb rtg rto baseline.rto rts)
 crate_list=$(IFS=,; echo "${crates[*]}")
 have_library=false
-if [[ -n $library && -e $library/core/core.rti ]]; then have_library=true; fi
+if [[ -z $target && -n $library && -e $library/core/core.rti ]]; then have_library=true; fi
 if [[ $native == true && $mode == debug && $have_library == true ]]; then
   for crate in "${crates[@]}"; do
     for extension in "${built_extensions[@]}"; do
@@ -75,6 +76,7 @@ step() {
   local mode_options=()
   [ "$mode" = release ] && mode_options=(--no-debug-assertions "$crate")
   [ "$panic" = unwind ] && mode_options+=(--panic unwind)
+  [ -n "$target" ] && mode_options+=(--target "$target")
   "$rattle" "$step" --crate-name "$crate" --library-crates "$crate_list" \
     ${mode_options[@]+"${mode_options[@]}"} \
     --output "$building/$crate/$crate.$extension" "$@"

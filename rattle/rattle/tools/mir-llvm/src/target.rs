@@ -4,6 +4,7 @@ use crate::system_calls::SystemCall;
 pub enum Target {
     X86_64,
     Aarch64,
+    Riscv64,
 }
 
 impl Target {
@@ -11,6 +12,7 @@ impl Target {
         match name {
             "x86_64" | "x86-64" => Some(Target::X86_64),
             "aarch64" | "arm64" => Some(Target::Aarch64),
+            "riscv64" => Some(Target::Riscv64),
             _ => None,
         }
     }
@@ -19,6 +21,7 @@ impl Target {
         match self {
             Target::X86_64 => "x86_64-unknown-linux-gnu",
             Target::Aarch64 => "aarch64-unknown-linux-gnu",
+            Target::Riscv64 => "riscv64-unknown-linux-gnu",
         }
     }
 
@@ -26,6 +29,7 @@ impl Target {
         match self {
             Target::X86_64 => "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
             Target::Aarch64 => "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+            Target::Riscv64 => "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
         }
     }
 
@@ -33,31 +37,53 @@ impl Target {
         match self {
             Target::X86_64 => "pause",
             Target::Aarch64 => "yield",
+            // `pause`, which a processor without Zihintpause runs as a fence that orders nothing.
+            Target::Riscv64 => ".4byte 0x0100000f",
+        }
+    }
+
+    /// How a function whose frame is larger than the guard below the stack is kept from stepping over it.
+    /// LLVM 19 has no stack probes for RISC-V, so there the guard is large and compile.sh refuses a
+    /// larger frame.
+    pub fn stack_check(self) -> String {
+        match self {
+            Target::X86_64 | Target::Aarch64 => "\"probe-stack\"=\"inline-asm\"".to_string(),
+            Target::Riscv64 => format!("\"warn-stack-size\"=\"{RISCV64_GUARD_BYTES}\""),
         }
     }
 
     pub fn write_number(self) -> u32 {
         match self {
             Target::X86_64 => 1,
-            Target::Aarch64 => 64,
+            Target::Aarch64 | Target::Riscv64 => 64,
         }
     }
 
-    /// Whether the runtime gives this call a function of its own, `rattle_aarch64_NAME` in
-    /// runtime.c: on AArch64, where asm-generic's table has no `open`, `stat` or `pipe`, each such
-    /// call is made by its successor, such as `openat`, `newfstatat` or `pipe2`, and the four
-    /// `stat` calls write x86-64's `struct stat`, which std reads.
-    pub fn has_runtime_system_call(self, name: &str) -> bool {
-        self == Target::Aarch64 && AARCH64_RUNTIME_SYSTEM_CALLS.contains(&name)
+    /// The function that runtime.c gives this call: on AArch64 and RISC-V, where asm-generic's table has
+    /// no `open`, `stat` or `pipe`, each such call is made by its successor, such as `openat`,
+    /// `newfstatat` or `pipe2`, and the four `stat` calls write x86-64's `struct stat`, which std reads.
+    pub fn runtime_system_call(self, name: &str) -> Option<String> {
+        if self == Target::Riscv64 && RISCV64_RUNTIME_SYSTEM_CALLS.contains(&name) {
+            return Some(format!("rattle_riscv64_{name}"));
+        }
+        let generic = self != Target::X86_64 && AARCH64_RUNTIME_SYSTEM_CALLS.contains(&name);
+        generic.then(|| format!("rattle_aarch64_{name}"))
     }
 
     pub fn system_call_number(self, call: &SystemCall) -> Option<u32> {
         match self {
             Target::X86_64 => Some(call.x86_64),
-            Target::Aarch64 => call.aarch64,
+            // Both take their numbers from asm-generic.
+            Target::Aarch64 | Target::Riscv64 => call.aarch64,
         }
     }
 }
+
+/// `GUARD_SIZE` in runtime.c.
+const RISCV64_GUARD_BYTES: u64 = 16 << 20;
+
+/// What differs from AArch64: the kernel has no `renameat`, and its `struct sigaction` no restorer.
+const RISCV64_RUNTIME_SYSTEM_CALLS: &[&str] = &["renameat", "rt_sigaction"];
 
 const AARCH64_RUNTIME_SYSTEM_CALLS: &[&str] = &[
     "fstat", "newfstatat", "stat", "lstat", "open", "dup2", "access", "readlink", "getdents", "rename",
@@ -136,11 +162,28 @@ mod tests {
     #[test]
     fn every_call_has_an_aarch64_route() {
         for call in SYSTEM_CALLS {
-            let routed = Target::Aarch64.system_call_number(call).is_some() || Target::Aarch64.has_runtime_system_call(call.name);
+            let routed = Target::Aarch64.system_call_number(call).is_some() || Target::Aarch64.runtime_system_call(call.name).is_some();
             assert!(routed, "{} has neither an AArch64 number nor a runtime function", call.name);
         }
         for name in AARCH64_RUNTIME_SYSTEM_CALLS {
             assert!(SYSTEM_CALLS.iter().any(|call| call.name == *name), "{name} is no system call");
+        }
+    }
+
+    #[test]
+    fn riscv64_guards_as_much_as_a_frame_may_take() {
+        let runtime = include_str!("../runtime/runtime.c");
+        assert!(runtime.contains(&format!("GUARD_SIZE = {} << 20", RISCV64_GUARD_BYTES >> 20)));
+    }
+
+    #[test]
+    fn riscv64_converts_what_its_kernel_lacks() {
+        let name = |call: &str| Target::Riscv64.runtime_system_call(call);
+        assert_eq!(name("rt_sigaction").as_deref(), Some("rattle_riscv64_rt_sigaction"));
+        assert_eq!(name("open").as_deref(), Some("rattle_aarch64_open"));
+        assert_eq!(name("write"), None);
+        for call in RISCV64_RUNTIME_SYSTEM_CALLS {
+            assert!(SYSTEM_CALLS.iter().any(|it| it.name == *call), "{call} is no system call");
         }
     }
 
@@ -150,7 +193,7 @@ mod tests {
             let converted = AARCH64_RUNTIME_SYSTEM_CALLS.contains(&call.name);
             let same = AARCH64_SAME_ABI_SYSTEM_CALLS.contains(&call.name);
             assert!(converted != same, "{} is in {} of the two lists", call.name, if converted { "both" } else { "neither" });
-            assert!(same || Target::Aarch64.has_runtime_system_call(call.name));
+            assert!(same || Target::Aarch64.runtime_system_call(call.name).is_some());
             assert!(!same || Target::Aarch64.system_call_number(call).is_some(), "{} has no AArch64 number", call.name);
         }
         for name in AARCH64_SAME_ABI_SYSTEM_CALLS {
