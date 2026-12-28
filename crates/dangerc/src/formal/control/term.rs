@@ -5,6 +5,10 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher as _};
 use std::sync::Arc;
 
+use shared::{Long, Table};
+
+mod shared;
+
 pub type T = u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -51,22 +55,22 @@ enum Plain {
 
 #[derive(Clone, Default)]
 pub struct Terms {
-    nodes: Vec<(Node, Sort)>,
+    nodes: Long<(Node, Sort)>,
     /// How to find the word that each node stands for.
-    plain: Vec<Plain>,
+    plain: Long<Plain>,
     /// The arguments of every `and` and `or`.
-    parts: Vec<T>,
+    parts: Long<T>,
     /// The last term with each hash, and for each term the one before it with the same hash.
-    known: HashMap<u64, T, Numbered>,
-    earlier: Vec<Option<T>>,
+    known: Table<u64, T, Numbered>,
+    earlier: Long<Option<T>>,
     names: Vec<(T, String)>,
     /// Whether scripts have [`SHORT`] words in place of long ones. No proof may come of those.
     pub short: bool,
     /// The values read from each unknown map.
     reads: Map<Vec<T>>,
-    found: HashMap<(T, Vec<T>), T, Numbered>,
+    found: Table<(T, Vec<T>), T, Numbered>,
     /// What each array reads at each index, as [`Terms::select`] expanded it.
-    picked: HashMap<(T, T), T, Numbered>,
+    picked: Table<(T, T), T, Numbered>,
 }
 
 /// The most array terms that one [`Terms::select`] walks through to expand a read. Past it the read
@@ -167,7 +171,8 @@ impl Terms {
         let plain = self.plainly(&node, sort);
         self.plain.push(plain);
         self.nodes.push((node, sort));
-        self.earlier.push(self.known.insert(hash, t));
+        self.earlier.push(self.known.get(&hash).copied());
+        self.known.insert(hash, t);
         t
     }
 
@@ -514,7 +519,7 @@ impl Terms {
         let mut stack = vec![(array, false)];
         let mut walked = 0;
         while let Some((at, ready)) = stack.pop() {
-            if self.picked.contains_key(&(at, index)) {
+            if self.picked.get(&(at, index)).is_some() {
                 continue;
             }
             let node = self.nodes[at as usize].0.clone();
@@ -535,7 +540,7 @@ impl Terms {
                     return None;
                 }
                 stack.push((at, true));
-                stack.extend(below.into_iter().filter(|b| !self.picked.contains_key(&(*b, index))).map(|b| (b, false)));
+                stack.extend(below.into_iter().filter(|b| self.picked.get(&(*b, index)).is_none()).map(|b| (b, false)));
                 continue;
             }
             let t = match node {
@@ -544,7 +549,7 @@ impl Terms {
                     if args[1] == index {
                         args[2]
                     } else {
-                        let rest = self.picked[&(args[0], index)];
+                        let rest = self.expanded(args[0], index);
                         if literal && self.as_bv(args[1]).is_some() {
                             rest
                         } else {
@@ -554,7 +559,7 @@ impl Terms {
                     }
                 }
                 Node::App(op, args) if op == "ite" => {
-                    let (yes, no) = (self.picked[&(args[1], index)], self.picked[&(args[2], index)]);
+                    let (yes, no) = (self.expanded(args[1], index), self.expanded(args[2], index));
                     self.ite(args[0], yes, no)
                 }
                 _ => {
@@ -564,7 +569,7 @@ impl Terms {
             };
             self.picked.insert((at, index), t);
         }
-        Some(self.picked[&(array, index)])
+        Some(self.expanded(array, index))
     }
 
     pub fn store(&mut self, array: T, index: T, value: T) -> T {
@@ -675,7 +680,7 @@ impl Terms {
     /// The small numbers that the program adds to its words.
     pub fn added(&self) -> BTreeSet<u64> {
         let mut out = BTreeSet::new();
-        for (node, _) in &self.nodes {
+        for (node, _) in self.nodes.iter() {
             if let Node::App(op, args) = node {
                 if op == "bvadd" {
                     out.extend(args.iter().filter_map(|a| self.as_bv(*a)).filter(|n| (1..256).contains(n)));
@@ -688,7 +693,7 @@ impl Terms {
     /// What the program takes remainders by.
     pub fn divisors(&self) -> Vec<T> {
         let mut out: Vec<T> = Vec::new();
-        for (node, _) in &self.nodes {
+        for (node, _) in self.nodes.iter() {
             if let Node::App(op, args) = node {
                 if op == "bvurem" && !out.contains(&args[1]) {
                     out.push(args[1]);
@@ -1090,6 +1095,23 @@ impl Known for Memo {
 const SAMPLED_INDEXES: u64 = 64;
 
 impl Terms {
+    /// Lets the copies made from now on share all terms that there are.
+    pub fn settle(&mut self) {
+        let Self { nodes, plain, parts, known, earlier, found, picked, names: _, short: _, reads: _ } = self;
+        nodes.settle();
+        plain.settle();
+        parts.settle();
+        known.settle();
+        earlier.settle();
+        found.settle();
+        picked.settle();
+    }
+
+    /// What [`Self::select`] found that `array` reads at `index`.
+    fn expanded(&self, array: T, index: T) -> T {
+        *self.picked.get(&(array, index)).expect("a read that was expanded")
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -1187,7 +1209,7 @@ impl Terms {
 
     /// Whether one of these arguments is `stop`. Those after it are not looked at.
     fn any<K: Known>(&self, from: u32, many: u32, stop: u64, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> bool {
-        self.parts[from as usize..(from + many) as usize].iter().any(|&a| self.word(a, known, pick) == stop)
+        self.parts.slice(from as usize, many as usize).iter().any(|&a| self.word(a, known, pick) == stop)
     }
 
     fn apply<K: Known>(

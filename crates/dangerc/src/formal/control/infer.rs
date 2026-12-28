@@ -1445,6 +1445,7 @@ impl Search<'_, '_> {
         let first = matches!(names, Some((_, false)));
         'all: for (n, case) in all.iter().copied().enumerate() {
             if !asked_ahead && z3.missed() {
+                self.terms.settle();
                 self.ask_ahead(&ahead::Checked { all: &all, alive, proving, first }, n);
                 asked_ahead = true;
             }
@@ -1688,6 +1689,7 @@ impl Search<'_, '_> {
             }
             if !asked_ahead && z3.missed() {
                 asked_ahead = true;
+                self.terms.settle();
                 self.open_ahead(&all[n..], &open, alive, proving);
             }
             let hypotheses = self.risked(risk, alive, proving);
