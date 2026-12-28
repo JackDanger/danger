@@ -77,6 +77,12 @@ Where one does not hold yet, the gap is a request below.
 - **Finish RISC-V.** `--target riscv64` builds with the LLVM back end and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
+- **Emit NEON instructions for the aarch64 intrinsics.** `library/core/src/arch/aarch64.rt` answers 42
+  NEON intrinsics (the `vaddvq`/`vaddw`/pairwise/widen/`vtbl`/`uzp`/`zip`/`rev`/`tst`/`bsl` ones that
+  `httparse`, `simd-adler32` and `vsimd` reach for) as lane arithmetic over the portable `simd_*`
+  operations, which the back end lowers opcode by opcode. `interface` passes with
+  `--target aarch64-linux`. Done when each body maps to its instruction (or a small family), checked
+  by comparing `qemu-aarch64` runs of `bench/` and the same program through the LLVM back end.
 
 ### Checker
 
