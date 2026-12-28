@@ -2922,3 +2922,23 @@ fn a_runtime_that_this_binary_was_not_built_with_is_refused() {
     assert!(!out.status.success(), "{text}");
     assert!(text.contains("is not the one this danger was built with"), "{text}");
 }
+
+#[test]
+fn a_check_of_one_claim_judges_only_that_claim() {
+    let dir = std::env::temp_dir().join(format!("danger-cli-check-only-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("m.dg"), "shared x: u8 = 0;\nproc p { store x = 1; store x = 2; }\ninvariant small: x <= 1;\ninvariant byte: x <= 2;\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = start::danger().current_dir(&dir).args(args).output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (ok, text) = run(&["check", "m.dg"]);
+    assert!(!ok && text.contains("small"), "{text}");
+    let (ok, text) = run(&["check", "m.dg", "--only", "byte"]);
+    assert!(ok && text.contains("1 invariant"), "only `byte` is judged: {text}");
+    let (ok, text) = run(&["check", "m.dg", "--only", "nope"]);
+    assert!(!ok && text.contains("--only nope: no claim has that name"), "{text}");
+    let (ok, text) = run(&["check", "m.dg", "--only", "byte", "--prove"]);
+    assert!(!ok && text.contains("danger prove FILE.dg --only CLAIM"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}

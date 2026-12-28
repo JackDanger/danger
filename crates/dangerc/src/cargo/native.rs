@@ -161,14 +161,14 @@ fn danger_options(
             "-w" => "--watch",
             other => other,
         };
-        if !matches!(flag, "--features" | "--variant") && !seen.insert(flag.to_owned()) {
+        if !matches!(flag, "--features" | "--variant" | "--only") && !seen.insert(flag.to_owned()) {
             return Err(format!("pass {flag} only once"));
         }
         match flag {
             "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
             | "--target-cpu" | "--output" | "--features" | "--variant" | "--model" | "--module"
             | "--spec" | "--explorer" | "--trace" | "--max-states" | "--edition" | "--arch"
-            | "--memory-model" => {
+            | "--memory-model" | "--only" => {
                 let value = inline
                     .map(OsString::from)
                     .or_else(|| iter.next())

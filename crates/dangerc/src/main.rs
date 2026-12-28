@@ -108,6 +108,38 @@ impl Invocation {
     }
 }
 
+/// The claims that `danger check --only` names: the search judges these and the built-in ones.
+static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// `program` with only the declared claims that `only` names, its own and its specs'.
+fn keep_only(program: &mut Program, only: &[String]) -> Result<(), String> {
+    const BUILT_IN: [&str; 4] = ["panic", "overflow", "deadlock", "leak"];
+    let mut declared: Vec<&str> = program.invariants.iter().chain(&program.lemmas).chain(&program.transitions).map(|c| c.name.as_str()).collect();
+    declared.extend(program.properties.iter().map(|p| p.name.as_str()));
+    for spec in &program.specs {
+        declared.extend(spec.invariants.iter().chain(&spec.lemmas).map(|c| c.name.as_str()));
+        declared.extend(spec.properties.iter().map(|p| p.name.as_str()));
+    }
+    if let Some(name) = only.iter().find(|n| !declared.contains(&n.as_str()) && !BUILT_IN.contains(&n.as_str())) {
+        let all: Vec<String> = declared.iter().copied().chain(BUILT_IN).map(|c| format!("`{c}`")).collect();
+        return Err(format!("--only {name}: no claim has that name; the claims are {}", all.join(", ")));
+    }
+    let kept = |name: &str| only.iter().any(|n| n == name);
+    program.invariants.retain(|c| kept(&c.name));
+    program.lemmas.retain(|c| kept(&c.name));
+    program.transitions.retain(|c| kept(&c.name));
+    program.properties.retain(|p| kept(&p.name));
+    for spec in &mut program.specs {
+        spec.invariants.retain(|c| kept(&c.name));
+        spec.lemmas.retain(|c| kept(&c.name));
+        spec.properties.retain(|p| kept(&p.name));
+    }
+    // An `expect` is for `danger test`, and may name a claim that is left out.
+    program.expectations.clear();
+    program.acceptances.retain(|a| kept(&a.claim) || BUILT_IN.contains(&a.claim.as_str()));
+    Ok(())
+}
+
 fn version() -> String {
     let release = option_env!("DANGER_RELEASE_VERSION").unwrap_or("development");
     format!("Danger {release} ({} {})", std::env::consts::OS, std::env::consts::ARCH)
@@ -167,12 +199,14 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         prove: false,
         strict: false,
     };
+    let mut only: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--explorer" => invocation.explorer = Some(Explorer::parse(&args.next().ok_or("--explorer takes prototype or mir")?)?),
             "--variant" => invocation.variants.push(args.next().ok_or("--variant takes a name")?),
             "--model" => invocation.model = Some(args.next().ok_or("--model takes a name")?),
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
+            "--only" => only.push(args.next().ok_or("--only takes the name of a claim")?),
             "--trace" => {
                 invocation.trace = Some(PathBuf::from(args.next().ok_or("--trace takes the path of an observed trace file")?))
             }
@@ -241,6 +275,15 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         && (invocation.command != "check" || !(is_dg || is_cargo))
     {
         return Err("formal analysis options require `danger check` on a .dg model".into());
+    }
+    if !only.is_empty() {
+        if invocation.command != "check" || !is_dg {
+            return Err("--only takes `danger check` on a .dg file; `danger prove --only` proves one claim".into());
+        }
+        if invocation.prove {
+            return Err("--only with --prove: run `danger prove FILE.dg --only CLAIM`, which proves that claim alone".into());
+        }
+        let _ = ONLY.set(only);
     }
     if invocation.prove {
         let builds = matches!(invocation.command.as_str(), "build" | "run");
@@ -386,7 +429,10 @@ impl Source {
     fn of_text(file: &Path, text: String) -> Result<Source, String> {
         let stem = sanitize_crate_name(file.file_stem().and_then(|s| s.to_str()).unwrap_or("model"));
         let display = file.display().to_string();
-        let program = parsed(&text, file).map_err(|e| located(&display, &text, e))?;
+        let mut program = parsed(&text, file).map_err(|e| located(&display, &text, e))?;
+        if let Some(only) = ONLY.get() {
+            keep_only(&mut program, only).map_err(|why| format!("{display}: {why}"))?;
+        }
         let mut variants: Vec<String> = program.variants.iter().map(|v| v.name.clone()).collect();
         variants.sort();
         let home = Home::find()?;

@@ -485,9 +485,20 @@ many cases at once, and `DANGER_PROVE_TRACE` prints a line for each.
 
 ### One claim
 
-`danger prove FILE.dg --only CLAIM --assume LEMMA` proves `CLAIM`, which may be
-a built-in claim such as `panic`, with only the lemmas it names, which it
-proves too, and the work of the run to itself. It saves nothing.
+`danger prove FILE.dg --only CLAIM` proves `CLAIM` alone, which may be a built-in
+claim such as `panic`, with the work of the run to itself. It saves no proof file,
+but it records each claim that it proves under `work/proved`, keyed by the file's
+text, its variants, model and spec, and the runtime of the binary.
+
+`--assume LEMMA` (repeatable) then takes a lemma that such a record holds: the
+proof keeps it among its hypotheses, read as the claims proved together are, and
+does not prove it again. A lemma without a record is refused, so every assumed
+lemma has a run of its own, which may itself have assumed only lemmas proved
+before it. On `retire_at_cover.dg`, `--only work --assume work_paid --assume
+owe_exact` proves in 20 s, where the three together take 50 s.
+
+`danger check FILE.dg --only CLAIM` searches the runs for a violation of that
+claim alone, with panics and deadlocks, and leaves the other declared claims out.
 
 `danger check FILE.dg --prove --spec NAME` gives the same proofs of the invariants, beside the search
 of the spec at the model's values, which answers for the other claims.

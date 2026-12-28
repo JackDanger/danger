@@ -257,6 +257,8 @@ Model options
   --prove           Also prove claims by induction with Z3, for runs of
                     every length. A search still covers what is not proved.
   --spec NAME       Check a .dg specification on its own
+  --only CLAIM      Judge only this declared claim (repeatable), besides
+                    panics and deadlocks; the others are left out
   --module PATH     Select one model by path or unique short name
   --rattle-deps     Include local libraries listed in BUILD.bazel
   --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
