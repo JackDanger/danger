@@ -482,7 +482,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
             system.shape.drain(..system.stated);
             (system.stated, system.assumed, system.bounds) = (0, Vec::new(), Vec::new());
         }
-        for lemma in self.decided.iter().filter(|d| d.whole && d.goal.lemma) {
+        // Such a lemma may hold only because of the constraints.
+        for lemma in self.decided.iter().filter(|d| !self.unlimited && d.whole && d.goal.lemma) {
             system.shape.extend(pure::known(&system, &mut terms, &lemma.goal));
         }
         let value = |name: &String| match system.world.constants.get(name)? {
@@ -1378,8 +1379,9 @@ fn scope(program: &Program, system: &steps::System<'_>, outcome: &infer::Outcome
     if !free.is_empty() {
         out.push_str(&format!(" and every {}", free.join(", ")));
     }
-    if !system.assumed.is_empty() {
-        out.push_str(&format!(" where {}", system.assumed.join(" and ")));
+    let limits: Vec<&str> = system.assumed.iter().chain(&system.bounds).map(String::as_str).collect();
+    if !limits.is_empty() {
+        out.push_str(&format!(" where {}", limits.join(" and ")));
     }
     let fixed: Vec<String> = program
         .params

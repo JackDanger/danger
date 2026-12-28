@@ -1726,6 +1726,35 @@ invariant c: {claim};"
     refused(&source(5000, "x <= 5000"), 2, "a loop that can repeat without an interleaving point");
 }
 
+/// A proof that rests on a constraint says so, even if it does only in how far a loop is unrolled, or
+/// through a lemma about params.
+#[test]
+fn a_proof_that_needs_a_constraint_is_not_one_for_every_param() {
+    if !live_z3() {
+        return;
+    }
+    let needs = |limit: &str, body: &str, claim: &str| {
+        let source = format!(
+            "param N: usize = 2; model {{ constraint {limit}; }}
+fn sum(n: usize) -> u64 {{ let mut s: u64 = 0; for i in 0..n {{ s += 1; }} s }}
+fn last(n: usize) -> u64 {{ let mut i: usize = 0; while i < n {{ i += 1; }} i as u64 }}
+{body}"
+        );
+        let report = attempt(&source, &[]).unwrap();
+        assert!(report.proved, "{source}: {:?}", report.findings);
+        let found = report.findings.iter().find(|f| f.message.contains(&format!("`{claim}`"))).unwrap();
+        let limited = !found.certificate.as_ref().unwrap().bounds.is_empty();
+        assert_eq!(limited, found.message.contains(limit), "{}", found.message);
+        limited
+    };
+    for body in ["store x = sum(N);", "store x = last(N);", "if sum(N) > 8 { store x = 9; }"] {
+        assert!(needs("N <= 8", &format!("shared x: u64 = 0; proc p {{ {body} }} invariant c: x <= 8;"), "c"), "{body}");
+    }
+    let lemma = "shared x: u64 = 0; lemma small: N <= 8; proc p { store x = N as u64; } invariant c: x <= 8;";
+    assert!(needs("N <= 8", lemma, "c"));
+    assert!(!needs("N <= 8", "shared x: u64 = 0; proc p { store x = 1; } invariant c: x <= 8;", "c"));
+}
+
 /// A constraint that keeps a param small bounds the loops up to it.
 #[test]
 fn a_function_loops_up_to_a_param() {
