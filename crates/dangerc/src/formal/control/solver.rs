@@ -2,14 +2,14 @@
 //! failure. Searches are limited in units of work, which Z3 counts alike on every machine.
 
 mod answers;
-mod fruitless;
+mod before;
 mod own;
 pub mod second;
 mod talk;
 mod tiring;
 mod whole;
 
-use fruitless::Fruitless;
+use before::Before;
 pub use tiring::Tiring;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -262,6 +262,10 @@ pub struct Solver {
     fixed: bool,
     /// Answers without z3 what it can.
     own: own::Own,
+    /// Whether its last answer was kept, so that it has no values yet.
+    unread: bool,
+    /// Its last question, if what is said of that is kept.
+    before: Option<Before>,
     pub alone: Alone,
     /// Whether to ask z3 everything.
     pub off: bool,
@@ -299,7 +303,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, fixed: false, own: own::Own::new(), alone: Alone::Shown, off: !own::wanted() })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, fixed: false, own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
     }
 
     /// Gives up at `guard` from here on.
@@ -379,8 +383,8 @@ impl Solver {
     /// if it came from a tactic that does not say.
     pub fn core(&mut self) -> Result<Option<Vec<usize>>, Halt> {
         if self.answered == OWN {
-            let core = self.own.core(&self.script, CORE, MOST);
-            self.written += self.own.work() / SCALE;
+            let (core, work) = self.own_core();
+            self.written += work / SCALE;
             if core.is_some() {
                 return Ok(core);
             }
@@ -405,6 +409,23 @@ impl Solver {
         let names = names.ok_or_else(|| Halt::Failed(format!("unexpected z3 answer: {line}")))?;
         self.talk.understood()?;
         Ok(names.split_whitespace().map(|n| n.strip_prefix('h').and_then(|n| n.parse().ok())).collect())
+    }
+
+    /// The core of the last question without z3, if one is found, and the work that took.
+    fn own_core(&mut self) -> (Option<Vec<usize>>, u64) {
+        let before = self.before.as_ref().map(|b| b.and("core"));
+        let kept = before.as_ref().and_then(Before::lines).and_then(|lines| {
+            let [found, names, work] = &lines[..] else { return None };
+            let names: Vec<usize> = names.split_whitespace().map(|n| n.parse().ok()).collect::<Option<_>>()?;
+            Some(((found == "found").then_some(names), work.parse().ok()?))
+        });
+        kept.unwrap_or_else(|| {
+            let (core, work) = (self.own.core(&self.script, CORE, MOST), self.own.work());
+            let names: Vec<String> = core.iter().flatten().map(usize::to_string).collect();
+            let found = if core.is_some() { "found" } else { "none" };
+            before.iter().for_each(|b| b.keep(&[found.to_owned(), names.join(" "), work.to_string()]));
+            (core, work)
+        })
     }
 
     /// Whether the script reads a long word by a division that is not a number, which the
@@ -502,12 +523,15 @@ impl Solver {
         if self.off {
             return Ok(None);
         }
-        let before = Fruitless::of(&self.script, MOST);
-        let (found, work) = before.as_ref().and_then(Fruitless::known).unwrap_or_else(|| {
+        let mut unread = true;
+        let before = Before::of(&self.script, MOST);
+        let (found, work) = before.as_ref().and_then(Before::known).unwrap_or_else(|| {
             let said = (self.own.check(&self.script, MOST), self.own.work());
+            unread = false;
             before.iter().for_each(|b| b.learn(said));
             said
         });
+        (self.unread, self.before) = (unread, before);
         meter.charge(work / SCALE)?;
         let verdict = match found {
             Some(true) if self.alone != Alone::None => Verdict::Sat,
@@ -579,7 +603,17 @@ impl Solver {
             return Ok(Vec::new());
         }
         if self.answered == OWN {
+            let before = self.before.as_ref().map(|b| b.and(&terms.join("\n")));
+            if let Some(told) = before.as_ref().and_then(Before::lines).filter(|told| told.len() == terms.len()) {
+                return Ok(told);
+            }
+            if std::mem::take(&mut self.unread) {
+                // The work was charged with the answer.
+                self.own.check(&self.script, MOST);
+                self.own.work();
+            }
             if let Some(told) = self.own.told(terms) {
+                before.iter().for_each(|b| b.keep(&told));
                 return Ok(told);
             }
             // z3 finds a counterexample too, if not the same.
@@ -798,6 +832,42 @@ mod tests {
 
     /// The same for a process that was told the same settings, and so has this conversation too:
     /// verdict, work, core and model are those of a new one, whatever it was asked before.
+    /// The second time the answer is kept, and its values and what it rests on are found again.
+    #[test]
+    fn an_answer_that_was_kept_says_as_much_as_a_new_one() {
+        let meter = Meter::new(1_000_000_000, Instant::now() + Duration::from_secs(300));
+        let salt = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        for n in 0..8 {
+            let mut text = String::from("(set-option :produce-unsat-cores true)\n");
+            (0..40).for_each(|k| text.push_str(&format!("(declare-const w{k} (_ BitVec 16))\n")));
+            for k in 0..39 {
+                let c = salt.rotate_left(k) & 0x3fff;
+                text.push_str(&format!("(assert (! (bvult w{k} (bvadd w{} #x{c:04x})) :named h{k}))\n", k + 1));
+            }
+            if n % 2 == 1 {
+                text.push_str("(assert (! (bvult w3 w2) :named h39))\n(assert (! (bvult w2 w3) :named h40))\n");
+            }
+            text.push_str(&format!("(assert (bvult w0 #x{:04x}))\n", 0x7000 + n));
+            let ask = || -> Option<(Verdict, Vec<String>, bool)> {
+                let mut z3 = Solver::start(meter.guard()).ok()?;
+                z3.alone = Alone::Any;
+                // An answer to something else comes first, whose values must not be taken for these.
+                z3.send("(declare-const w0 (_ BitVec 16))\n(assert (= w0 #x0007))\n").unwrap();
+                assert_eq!(z3.check(&meter).unwrap(), Verdict::Sat);
+                z3.reset().unwrap();
+                z3.send(&text).unwrap();
+                let (verdict, kept) = (z3.check(&meter).unwrap(), z3.unread);
+                let names: Vec<String> = (0..40).map(|k| format!("w{k}")).collect();
+                let said = if verdict == Verdict::Sat { z3.values(&names).unwrap() } else { vec![format!("{:?}", z3.core().unwrap())] };
+                Some((verdict, said, kept))
+            };
+            let (Some(first), Some(second)) = (ask(), ask()) else { return };
+            assert_eq!((&first.0, &first.1), (&second.0, &second.1), "question {n}");
+            let keeps = own::wanted() && answers::wanted() == answers::Use::On;
+            assert_eq!((first.2, second.2), (false, keeps));
+        }
+    }
+
     #[test]
     fn a_process_that_forgot_answers_as_a_new_one_does() {
         let meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
