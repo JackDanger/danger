@@ -443,3 +443,14 @@ fn a_break_that_leaves_a_loop_of_choices_is_undecided_soon() {
     assert_eq!((code, status(&text, "break_a_drop_t").as_str()), (2, "undecided"), "{text}");
     assert!(text.contains("one step has too many outcomes"), "{text}");
 }
+
+#[test]
+fn three_of_many_processes_that_never_knew_this_together_show_the_break() {
+    let suite = Suite::new("threes");
+    let model = "shared used: u8 = 0;\nshared lost: bool = false;\nshared moved: bool = false;\nproc a[i in 0..3] {\n    let mut won: bool = false;\n    loop {\n        let u: u8 = load used;\n        if u >= 2 { break; }\n        if (cas used: u => u + 1).is_ok() { won = true; break; }\n    }\n    if !won { store lost = true; load moved until |m| m; }\n    label over;\n}\nproc b daemon { load lost until |l| l; store moved = true; }\nproc c daemon { loop { load lost; } }\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(model, &["--json"]);
+    assert_eq!((code, status(&text, "break_a_split_used").as_str()), (2, "unnoticed"), "{text}");
+    for k in 0..3 {
+        assert!(text.contains(&format!("a[{k}].won = true")), "{text}");
+    }
+}

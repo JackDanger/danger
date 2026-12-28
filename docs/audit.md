@@ -82,7 +82,7 @@ A break is unnoticed only if the broken program does at least one of these:
   `lock` region that looks at it. It does not matter whether the program goes on to use the value.
 - A process reaches a position with a value in a local, or a combination of values, that it never had
   there.
-- Two processes, or all of them, have values in their locals that they never had at the same time
+- Two processes, three, or all of them, have values in their locals that they never had at the same time
   where they stand. Two takers of one slot, two leaders and two equal tickets are found this way,
   though each process alone looks as it did before. If the processes never stood at those places
   together, this is not counted.
@@ -106,7 +106,9 @@ The comparison is approximate in these ways:
   same.
 - A lost end is found only in a program that ends, and only by its shared state. In one that never
   ends, lost values are found one cell at a time, among cells with up to 1,024 of them.
-- With four or more processes, two of them and all of them are compared, but not groups of three.
+- With five or more processes, groups of four or more are compared only as all of them together.
+  Groups of three are left out too when there are more than 30 million of them in all states, as with
+  ten processes and 250,000 states.
 - An unlock that a process has yet to do is not among the values it has.
 
 ## Memory orderings

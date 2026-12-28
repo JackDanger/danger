@@ -219,9 +219,12 @@ struct Seen {
     views: HashSet<u64>,
     labels: HashSet<u64>,
     together: HashSet<Together>,
-    /// Where processes stand at once, and what they know there. For two at a time and for all.
+    /// Where processes stand at once, and what they know there. For two or three at a time and for
+    /// all.
     places: HashSet<u64>,
     joint: HashSet<u64>,
+    /// Whether every three processes are compared.
+    three: bool,
     ends: HashSet<u64>,
     /// What all processes know at an end, and the same with the shared state.
     last: HashSet<u64>,
@@ -243,7 +246,7 @@ struct Seen {
 
 impl Seen {
     fn stood(&mut self, all: &[Standing]) {
-        for group in groups(all) {
+        for group in groups(all, self.three) {
             self.places.insert(group.places);
             self.joint.insert(group.joint);
         }
@@ -251,7 +254,7 @@ impl Seen {
 
     /// Processes that know what they never knew together where they stand.
     fn apart(&self, all: &[Standing]) -> Option<Vec<usize>> {
-        groups(all).into_iter().find(|g| self.places.contains(&g.places) && !self.joint.contains(&g.joint)).map(|g| g.pids)
+        groups(all, self.three).into_iter().find(|g| self.places.contains(&g.places) && !self.joint.contains(&g.joint)).map(|g| g.pids)
     }
 }
 
@@ -503,9 +506,10 @@ struct Group {
     joint: u64,
 }
 
-/// Each two of them, and all of them when there are more. A group that never stood where it stands
-/// now says nothing about what its processes know, because any reordering can bring that about.
-fn groups(all: &[Standing]) -> Vec<Group> {
+/// Each two of them, each `three` if asked for, and all of them when there are more. A group that never
+/// stood where it stands now says nothing about what its processes know, because any reordering can
+/// bring that about.
+fn groups(all: &[Standing], three: bool) -> Vec<Group> {
     let mut found = Vec::new();
     let mut add = |group: &[Standing]| {
         let hash = |part: fn(&Standing) -> u64| hash_with(group.len() as u64, |h| group.iter().for_each(|one| h.write_u64(part(one))));
@@ -516,10 +520,27 @@ fn groups(all: &[Standing]) -> Vec<Group> {
             add(&[all[a], all[b]]);
         }
     }
+    if all.len() > 3 && three {
+        for a in 0..all.len() {
+            for b in a + 1..all.len() {
+                for c in b + 1..all.len() {
+                    add(&[all[a], all[b], all[c]]);
+                }
+            }
+        }
+    }
     if all.len() > 2 {
         add(all);
     }
     found
+}
+
+/// Groups of three that are compared in all states of the original together, at most.
+const THREES: usize = 30_000_000;
+
+/// How many groups of three there are among `n`.
+fn threes(n: usize) -> usize {
+    n * n.saturating_sub(1) * n.saturating_sub(2) / 6
 }
 
 /// Each process that is at a label or finished, with a hash of what it sees and the shared state.
@@ -664,6 +685,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
             return Err(Failure::Refused(race));
         }
         let names = label_names::<M>(processes);
+        all.seen.three = threes(processes).saturating_mul(all.states.len()) <= THREES;
         for state in &all.states {
             all.seen.views.extend((0..processes).filter_map(|pid| view_hash::<M>(state, pid)));
             if all.seen.labels.insert(labels_hash::<M>(state, processes)) {
