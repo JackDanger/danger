@@ -14,7 +14,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
     ("ndarray", &["0.17.2"]),
-    ("num-bigint", &["0.4.8"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
@@ -161,20 +160,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            scx_val.unwrap_or_default()",
                         "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            match scx_val {\n                Some(b) => core::slice::CustomDstRef(unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }, core::marker::PhantomData),\n                None => core::slice::CustomDstRef(&[], core::marker::PhantomData),\n            }",
                     );
-            }
-        }
-        "num-bigint" => {
-            if out.contains("impl num_traits::FromBytes for BigInt {") {
-                out = out.replace(
-                    "impl num_traits::FromBytes for BigInt {\n    type Bytes = [u8];\n\n    fn from_be_bytes(bytes: &Self::Bytes) -> Self {\n        Self::from_signed_bytes_be(bytes)\n    }\n\n    fn from_le_bytes(bytes: &Self::Bytes) -> Self {\n        Self::from_signed_bytes_le(bytes)\n    }\n}",
-                    "",
-                );
-            }
-            if out.contains("impl num_traits::FromBytes for BigUint {") {
-                out = out.replace(
-                    "impl num_traits::FromBytes for BigUint {\n    type Bytes = [u8];\n\n    fn from_be_bytes(bytes: &Self::Bytes) -> Self {\n        Self::from_bytes_be(bytes)\n    }\n\n    fn from_le_bytes(bytes: &Self::Bytes) -> Self {\n        Self::from_bytes_le(bytes)\n    }\n}",
-                    "",
-                );
             }
         }
         "tendril" => {
