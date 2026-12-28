@@ -247,6 +247,8 @@ pub enum Ask {
     Short,
     Full,
     Many,
+    /// So many that it is cheaper to ask about each half than to try harder.
+    Most,
 }
 
 impl Solver {
@@ -372,6 +374,7 @@ impl Solver {
             Ask::Short => &ALONE[..SHORT],
             Ask::Full => &ALONE,
             Ask::Many => &MANY,
+            Ask::Most => &MANY[..1],
         }, meter)
     }
 

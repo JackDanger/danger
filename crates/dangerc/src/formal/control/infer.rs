@@ -1194,7 +1194,7 @@ impl Search<'_, '_> {
             }
             let terms: Vec<T> = batch.iter().map(|(_, t)| *t).collect();
             let verdict = if alone {
-                self.follow(z3, hypotheses, &terms, Ask::Many)?
+                self.follow(z3, hypotheses, &terms, if terms.len() > 2 { Ask::Most } else { Ask::Many })?
             } else {
                 self.refute(z3, &terms, &mut declared)?
             };
