@@ -525,7 +525,11 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn anew(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
         let Job { program, selected, .. } = *self.job;
         let mut terms = Terms::default();
-        let (witnesses, most) = if let Source::Witnessed(_, most) = plan.source { (true, most) } else { (false, None) };
+        let (witnesses, most) = match plan.source {
+            Source::Witnessed(_, most, _) => (true, most),
+            Source::Sifted => (true, None),
+            _ => (false, None),
+        };
         let asked = self.asked(seeds);
         let mut system = steps::build(&Setup { program, selected, unlimited: self.unlimited, pinned, offsets: &self.offsets, witnesses, promise: self.promise.as_ref(), asked: &asked, facts: worded(program, seeds), most, ordered: self.ordered }, &mut terms)?;
         let limited = system.stated > 0;

@@ -433,7 +433,12 @@ pub enum Source {
     Timed(Vec<Fact>),
     /// These, plain ones, and what the witnesses in the system say. The attempt also decides the
     /// claims that every program makes, for at most this many processes in each set.
-    Witnessed(Vec<Fact>, Option<u64>),
+    /// Last come the plain guesses that a [`Source::Sifted`] attempt over the same model proved, if one did.
+    Witnessed(Vec<Fact>, Option<u64>, Option<Vec<Fact>>),
+    /// The plain guesses about a program with mailboxes that hold with no claim's help, and nothing
+    /// more. With arithmetic that wraps they hold in every run, so also in those up to an overflow
+    /// and in those of few processes.
+    Sifted,
 }
 
 #[derive(Clone, Debug)]
@@ -617,12 +622,17 @@ impl Search<'_, '_> {
                 pool.extend(facts.iter().filter(|f| builtin::fits(system, f)).cloned());
                 pool
             }
-            Source::Witnessed(facts, _) => {
+            Source::Sifted => {
+                let mut pool = self.spoken(true);
+                self.walk(FEW, &mut failures)?;
+                pool.retain(|g| builtin::telling(system, g, overflow));
+                self.unrefuted(&mut pool)?;
+                self.sift(&mut pool, overflow, 0)?;
+                return Ok(Outcome { failures, helpers: pool, open: BTreeSet::new(), facts: None, builtins: Vec::new() });
+            }
+            Source::Witnessed(facts, most, sifted) => {
                 let mail = !system.world.mail.families.is_empty();
-                let mut pool = plain::guesses(&mut self.terms, system, mail);
-                if mail && pool.len() > EVERY {
-                    pool.retain(|g| messages::obvious(system, &self.terms, g));
-                }
+                let mut pool = self.spoken(mail);
                 let mut more = builtin::exclusion(system);
                 more.extend(builtin::witnessed(&mut self.terms, system));
                 more.extend(builtin::answered(system));
@@ -632,7 +642,15 @@ impl Search<'_, '_> {
                     self.unrefuted(some)?;
                 }
                 if mail {
-                    self.sift(&mut pool, overflow)?;
+                    let known: BTreeSet<&Fact> = sifted.iter().flatten().collect();
+                    let (mut sure, mut rest): (Vec<Fact>, Vec<Fact>) = pool.into_iter().partition(|g| known.contains(g));
+                    let settled = sure.len();
+                    // The same attempt would refute the others again.
+                    if sifted.is_none() || overflow == Overflow::Excluded || most.is_some() {
+                        sure.append(&mut rest);
+                        self.sift(&mut sure, overflow, settled)?;
+                    }
+                    pool = sure;
                     firm = pool.len();
                 }
                 pool.extend(more);
@@ -710,12 +728,21 @@ impl Search<'_, '_> {
         Ok(Outcome { failures, helpers, open, facts, builtins })
     }
 
-    /// Keeps the guesses that hold with no claim's help.
-    fn sift(&mut self, pool: &mut Vec<Fact>, overflow: Overflow) -> Result<(), Halt> {
+    /// The plain guesses, or the more likely ones where a program with mailboxes has too many.
+    fn spoken(&mut self, mail: bool) -> Vec<Fact> {
+        let mut pool = plain::guesses(&mut self.terms, self.system, mail);
+        if mail && pool.len() > EVERY {
+            pool.retain(|g| messages::obvious(self.system, &self.terms, g));
+        }
+        pool
+    }
+
+    /// Keeps the guesses that hold with no claim's help, as the first `firm` are known to.
+    fn sift(&mut self, pool: &mut Vec<Fact>, overflow: Overflow, firm: usize) -> Result<(), Halt> {
         let (cases, start) = (self.cases(pool, overflow, true)?, self.start(pool, overflow)?);
         let covers = messages::covers(pool);
         let mut alive = vec![true; pool.len()];
-        self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()], 0)?;
+        self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
         let mut alive = alive.into_iter();
         pool.retain(|_| alive.next() == Some(true));
         Ok(())

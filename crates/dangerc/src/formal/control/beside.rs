@@ -9,6 +9,7 @@ use danger_rt::claims;
 use super::super::claims::Subject;
 use super::super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
 use super::eval::Kind;
+use super::facts::Fact;
 use super::infer::{self, Gap, Id, Overflow, Plan, Say, Source};
 use super::saved::Seeds;
 use super::solver::{Halt, Meter, SPENT};
@@ -205,13 +206,36 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     if !pins.is_empty() {
         plan.extend([(pins.as_slice(), Overflow::Wraps), (&pins, Overflow::Excluded)]);
     }
+    // Where the attempt up to an overflow comes first, it is often the only one.
+    let shared = narrow.is_none() && program.procs.iter().any(|p| p.mailbox.is_some());
+    let mut spent = false;
+    let mut sifted: Option<(&[String], Option<Vec<Fact>>)> = None;
     let mut last = Err(Halt::Failed(SPENT.into()));
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate() {
         if found.finished(narrow.is_some() && turn > 1) || (overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned)))) {
             continue;
         }
+        if shared && sifted.as_ref().is_none_or(|(of, _)| *of != pinned) {
+            spent = false;
+            let meter = Meter::new(all.left / 2, all.guard);
+            let tried = all.once(pinned, &Plan { source: Source::Sifted, reduce: None, say: Say::Names }, Overflow::Wraps, seeds, &meter);
+            all.left -= meter.spent();
+            sifted = Some((pinned, match tried {
+                Ok(tried) => Some(tried.helpers),
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                Err(halt) => {
+                    spent = matches!(halt, Halt::Work);
+                    None
+                }
+            }));
+        }
+        // It would run out of work over the same guesses.
+        if spent && overflow == Overflow::Wraps {
+            continue;
+        }
+        let known = sifted.as_ref().and_then(|(_, known)| known.clone());
         let meter = Meter::new(all.left / 2, all.guard);
-        let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps));
+        let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), known);
         let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Steps }, overflow, seeds, &meter);
         all.left -= meter.spent();
         match tried {
@@ -232,7 +256,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
 /// The claims that need none of the model's constraints on its params.
 fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, most: Option<u64>, seeds: Option<&Seeds>) -> Result<Vec<Answer>, Halt> {
     let meter = Meter::new(all.left / 4, all.guard);
-    let plan = Plan { source: Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps)), reduce: None, say: Say::Names };
+    let plan = Plan { source: Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), None), reduce: None, say: Say::Names };
     all.unlimited = true;
     let tried = all.once(pinned, &plan, overflow, seeds, &meter);
     all.unlimited = false;
