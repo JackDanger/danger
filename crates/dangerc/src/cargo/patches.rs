@@ -1974,10 +1974,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "$crate::DynHash::dyn_hash(self, state);",
                 "let mut h = $crate::__private::FnvHasher::new(); $crate::DynHash::dyn_hash(self, &mut h); state.write_u64($crate::__private::Hasher::finish(&h));",
             ),
-            (
-                "        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                let mut h = $crate::__private::FnvHasher::new(); $crate::DynHash::dyn_hash(self, &mut h); state.write_u64($crate::__private::Hasher::finish(&h));\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                let mut h = $crate::__private::FnvHasher::new(); $crate::DynHash::dyn_hash(self, &mut h); state.write_u64($crate::__private::Hasher::finish(&h));\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                let mut h = $crate::__private::FnvHasher::new(); $crate::DynHash::dyn_hash(self, &mut h); state.write_u64($crate::__private::Hasher::finish(&h));\n            }\n        }",
-                "",
-            ),
         ],
     },
     CrateRewrite {
@@ -2122,7 +2118,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "type Param: ?Sized;",
             "type Param = [usize];",
             "TypedOp::declutter_with_session",
-            "conflicting with {previous:?}.",
             "output.slice_mut(slice_info.as_ref()).assign(&input);",
             "std::mem::transmute(Cow::Borrowed(c))",
             "<Graph<F, O>>::is_source(",
