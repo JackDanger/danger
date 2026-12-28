@@ -297,3 +297,11 @@ fn a_proof_by_cases_proves_that_no_step_panics_or_overflows() {
     let alone = index.prove(&["--cases", "--only", "ran"], 0);
     assert!(!alone.contains("`overflow`"), "--only leaves overflows out: {alone}");
 }
+
+#[test]
+fn saturating_and_wrapping_arithmetic_needs_no_guard() {
+    let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";
+    let text = Dir::new("saturating", model).prove(&[], 0);
+    assert!(text.contains("invariant `capped`: proved") && text.contains("invariant `icapped`: proved"), "{text}");
+    assert!(text.contains("`overflow`: proved"), "{text}");
+}

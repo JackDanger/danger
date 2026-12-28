@@ -2935,6 +2935,31 @@ impl<'w> Eval<'w> {
                         let (zero, gap) = (self.terms.bv(w, 0), self.terms.bin("bvsub", t, b));
                         Ok(Val::Int { signed, t: self.terms.ite(less, zero, gap) })
                     }
+                    "saturating_add" if !signed && w <= 64 => {
+                        let sum = self.terms.bin("bvadd", t, b);
+                        let wrapped = self.terms.cmp("bvult", sum, t);
+                        let most = self.terms.bv(w, if w >= 64 { u64::MAX } else { (1u64 << w) - 1 });
+                        Ok(Val::Int { signed, t: self.terms.ite(wrapped, most, sum) })
+                    }
+                    "saturating_add" | "saturating_sub" if w <= 64 => {
+                        // Signed: past the top where both signs say up and the result is negative,
+                        // past the bottom where both say down and it is not.
+                        let adds = name == "saturating_add";
+                        let out = self.terms.bin(if adds { "bvadd" } else { "bvsub" }, t, b);
+                        let zero = self.terms.bv(w, 0);
+                        let negative = |s: &mut Self, x: T| s.terms.cmp("bvslt", x, zero);
+                        let (a_neg, b_neg, out_neg) = (negative(self, t), negative(self, b), negative(self, out));
+                        let (a_pos, out_pos) = (self.terms.not(a_neg), self.terms.not(out_neg));
+                        // For a sum the signs of both must agree; for a difference they must differ.
+                        let b_up = if adds { self.terms.not(b_neg) } else { b_neg };
+                        let b_down = self.terms.not(b_up);
+                        let over = self.terms.and(&[a_pos, b_up, out_neg]);
+                        let under = self.terms.and(&[a_neg, b_down, out_pos]);
+                        let top = if w >= 64 { i64::MAX as u64 } else { (1u64 << (w - 1)) - 1 };
+                        let (most, least) = (self.terms.bv(w, top), self.terms.bv(w, if w >= 64 { 1u64 << 63 } else { 1u64 << (w - 1) }));
+                        let low = self.terms.ite(under, least, out);
+                        Ok(Val::Int { signed, t: self.terms.ite(over, most, low) })
+                    }
                     _ => refuse(line, format!("the method `{name}`")),
                 }
             }
