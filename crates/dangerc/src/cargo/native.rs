@@ -199,7 +199,7 @@ fn danger_options(
                 }
             }
             "--no-liveness" if inline.is_none() => extra.push(flag.into()),
-            "--allow-slow-storage" | "--no-symmetry" if inline.is_none() => extra.push(flag.into()),
+            "--allow-slow-storage" | "--no-symmetry" | "--every-failure" if inline.is_none() => extra.push(flag.into()),
             "--release"
             | "--lib"
             | "--verdict"
@@ -242,10 +242,10 @@ fn danger_options(
     if seen.contains("--unproved") && seen.contains("--verdict") {
         return Err("choose either --verdict or --unproved".into());
     }
-    if (seen.contains("--max-states") || seen.contains("--no-liveness") || seen.contains("--allow-slow-storage") || seen.contains("--no-symmetry"))
+    if ["--max-states", "--no-liveness", "--allow-slow-storage", "--no-symmetry", "--every-failure"].iter().any(|flag| seen.contains(*flag))
         && !matches!(cmd.as_str(), "check" | "test")
     {
-        return Err("--max-states, --no-liveness, --no-symmetry and --allow-slow-storage apply to model checking only".into());
+        return Err("--max-states, --no-liveness, --no-symmetry, --allow-slow-storage and --every-failure apply to model checking only".into());
     }
     let mut file = input.map(PathBuf::from).or(project).ok_or_else(|| format!(
         "no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or a project directory. See `danger {cmd} --help`."))?;

@@ -727,6 +727,9 @@ pub struct Options {
     /// `--until A,B`: end the search once a run has broken each of these claims, or once the first
     /// claim to break is another one. With no names, as in `--first-failure`, any claim ends it.
     pub until: Option<Vec<String>>,
+    /// `--every-failure`: go on past the first broken claim to the bound or the end, and with `--until`
+    /// end only once each of its claims is broken.
+    pub every_failure: bool,
     /// Sets the constraint of a `spec` that does not end, and says how many states it allows and
     /// whether they are all of the program's. See [`within`].
     pub within: Option<fn() -> (usize, bool)>,
@@ -748,6 +751,7 @@ impl Default for Options {
             allow_slow_storage: false,
             slow_storage: reads_dominate,
             until: None,
+            every_failure: false,
             within: None,
         }
     }
@@ -776,7 +780,7 @@ pub fn splits_locks() -> bool {
 }
 
 const CHECKER_OPTIONS: &str =
-    "the checker takes --max-states N, --no-liveness, --no-symmetry, --fine, --first-failure, --until NAMES, --trace PATH and --allow-slow-storage";
+    "the checker takes --max-states N, --no-liveness, --no-symmetry, --fine, --first-failure, --until NAMES, --every-failure, --trace PATH and --allow-slow-storage";
 
 fn refuse_option(message: String) -> ! {
     eprintln!("error: {message}; {CHECKER_OPTIONS}");
@@ -801,6 +805,7 @@ impl Options {
                 "--no-symmetry" => options.symmetry = false,
                 "--allow-slow-storage" => options.allow_slow_storage = true,
                 "--first-failure" => options.until = Some(Vec::new()),
+                "--every-failure" => options.every_failure = true,
                 "--until" => {
                     let names = args.next().unwrap_or_else(|| refuse_option("--until needs the names of claims".to_owned()));
                     options.until = Some(names.split(',').map(str::to_owned).collect());
@@ -1513,6 +1518,7 @@ struct Explorer<M: Model> {
     persistence: Vec<Invariant<M::State>>,
     constraints: Vec<Invariant<M::State>>,
     until: Option<Vec<String>>,
+    every_failure: bool,
     history: History,
     /// Consecutive snapshots ending at history.len(). The log, rather
     /// than the cache, determines which states must still be expanded.
@@ -1578,6 +1584,7 @@ impl<M: Model> Explorer<M> {
             again: again::Again::new(),
             limit: options.max_states,
             until: options.until.clone(),
+            every_failure: options.every_failure,
             widths: Widths::default(),
             invariants: M::invariants(),
             properties,
@@ -1755,7 +1762,7 @@ impl<M: Model> Explorer<M> {
     /// Records the claim that the lines just printed show to be broken.
     fn broke(&mut self, kind: Kind, id: &str, line: Option<u32>, reason: String) {
         let found = self.found.get_mut();
-        if found.broken.is_empty() && self.until.is_none() {
+        if found.broken.is_empty() && self.until.is_none() && !self.every_failure {
             self.limit = self.limit.min(self.history.len().saturating_mul(2).max(PAST_FAILURE));
         }
         found.broke(kind, id, line, reason);
@@ -1765,6 +1772,9 @@ impl<M: Model> Explorer<M> {
     fn found_enough(&self) -> bool {
         let Some(sought) = &self.until else { return false };
         let found = self.found.borrow();
+        if self.every_failure {
+            return !sought.is_empty() && sought.iter().all(|id| found.has(id));
+        }
         found.broken.first().is_some_and(|first| !sought.contains(&first.id) || sought.iter().all(|id| found.has(id)))
     }
 

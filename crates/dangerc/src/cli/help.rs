@@ -267,6 +267,8 @@ Model options
                     A cutoff returns INCOMPLETE with no verdict.
   --no-liveness     Skip liveness checks for a model
   --no-symmetry     Explore every relabeling of interchangeable processes (local)
+  --every-failure   Go on past the first broken claim, to --max-states or the
+                    end, and report each claim that breaks (local)
   --allow-slow-storage
                     Go on when reading older states back from disk has
                     taken over a minute and most of the time. The

@@ -121,15 +121,6 @@ Where one does not hold yet, the gap is a request below.
   the ends. If `proc p { set(3); .. }` stands before `proc q { let n = count(); .. }` over one file, the
   first sample has written the 3 already, every later read agrees, and the model passes. Done when
   both orders of the two processes are refused, and a program that only writes a log is not.
-- **Settle every claim past the first break.** After the first broken invariant the local checker
-  searches only about 20,000 more states, and every claim it has not broken by then is `unchecked`
-  (SharedMergeTree `shapes/retire_at_cover.dg`, `--variant no_fence --model grow`: `space` broken, the
-  other 9 claims and 24 slack claims "unchecked ... stopped after 20000 states"). So one variant's breaks
-  take one model copy and one run per claim. `--until CLAIM` does not help with a claim that breaks in
-  the same state as another or after one has broken: shape-mod `lc/pl.dg --variant never_retire` leaves
-  `index` undecided because `space` breaks first. Done when `--max-states` bounds the search after a break
-  too and claims are settled up to it, every claim broken in a state is reported, or `danger check --only
-  CLAIM` checks one claim of the file.
 - **Explore a choice without keeping it.** A process local that holds a `choose(..)` value is part of
   the state until it is overwritten, so a model with several looping actors that each choose first ran
   past 50M states (`retire_at_cover.dg`, first form). Folding every actor into one `world` process with a
@@ -137,9 +128,12 @@ Where one does not hold yet, the gap is a request below.
   read in the same step is not stored, and dead locals are dropped at each step.
 - **Reduce partial orders and symmetry in the checker.** Models do it by hand: Lipton movers, zxid
   ranks and dead-word zeroing in `canon` (tmp newengine `env.dg`, `model.dg`), and still newengine
-  `model.dg --spec Engine --model merge` (one fault) has 20,182,085 states, 9 minutes on 4 threads of a
-  busy machine; statemin `sm.dg` passes 4M. `--symmetry` also turns off the threads' invariant checks
-  (`expand_from`). Done when stubborn sets and relabeling are built in and those finish in a minute.
+  `model.dg --spec Engine --model merge` (one fault) has 20,182,085 states, 6 to 9 minutes on 4 threads of
+  a busy machine; statemin `sm.dg` passes 4M. A spec is one array, and each action ends in `canon`, which
+  reads and rewrites all of it, so no analysis of what an action reads and writes can find two that
+  commute. Done when a spec can name its normal form apart from its actions (say `normal canon;`), the
+  checker relabels with it only to compare states, and stubborn sets over the actions' reads and writes
+  bring those models to a minute. `--symmetry` also turns off the threads' invariant checks (`expand_from`).
 - **Keep fewer bytes for each state.** A state costs a 16 B record (parent, process, choice), its
   share of the tree of hash-consed 16-word leaves, and 4 B of root with its index: the progress line
   says how much of each. newengine merge (556-word states) peaks at 1.41 GB RSS for 20,182,085 states

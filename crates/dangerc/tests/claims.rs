@@ -146,6 +146,17 @@ fn one_run_finds_every_broken_claim_and_settles_the_rest() {
 }
 
 #[test]
+fn every_failure_goes_on_to_a_claim_that_breaks_much_later() {
+    let p = Project::new("every");
+    let source = "shared x: u32 = 0;\nproc w { loop { fetch x += 1; } }\ninvariant early: x < 3;\ninvariant late: x < 30000;\n";
+    let args = ["check", "--json", "--no-liveness", "--max-states", "40000"];
+    let first = p.run(source, &args);
+    assert_eq!((first.code, first.claim("early").as_str(), first.claim("late").as_str()), (1, "broken broken", "undecided unchecked"), "{}", first.text);
+    let every = p.run(source, &[&args[..], &["--every-failure"]].concat());
+    assert_eq!((every.code, every.claim("early").as_str(), every.claim("late").as_str()), (1, "broken broken", "broken broken"), "{}", every.text);
+}
+
+#[test]
 fn nothing_is_settled_past_a_step_that_panics() {
     let p = Project::new("crash");
     let source = "shared x: u8 = 0;\nproc a { store x = 1; assert!(false); store x = 9; }\ninvariant small: x <= 1;\ninvariant none: x == 0;\nproperty ends: eventually (x == 9);\n";

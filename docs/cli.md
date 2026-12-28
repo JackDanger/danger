@@ -79,6 +79,7 @@ danger check counter.dg --variant racy
 - Both explorers run without a state count limit by default. Use `--max-states N` to give each search a budget of N distinct states. Revisits cost no slots. Discovering another state after the budget runs out gives `INCOMPLETE`. Older MIR toolchains may impose their own default. A large search can exhaust memory, and an infinite search may never finish.
 - `--no-liveness` omits liveness checks. Only use it when that narrower question is intentional.
 - `--no-symmetry` makes the local checker explore every relabeling of [interchangeable processes](explorer.md#interchangeable-processes). The verdict is the same.
+- `--every-failure` makes the local checker go on past the first broken claim. Without it the search stops about 20,000 states later, and a claim it has not broken by then is `unchecked`. With it the search goes to `--max-states` or its end, each claim that breaks gets its trace, and a claim that never breaks in a finished search holds.
 
 For large local searches, Danger keeps the visited states in RAM as long
 as a quarter of the machine, or 1 GiB, would stay free. It asks again each
