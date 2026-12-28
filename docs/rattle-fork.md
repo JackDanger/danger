@@ -288,7 +288,9 @@ release binary carries none of this.
 - `aux` items are the fields of `__DgAux`, kept in `__DgGlobals.__dg_aux`, a
   `std::danger_aux::Aux`. An `aux { .. }` block runs as one call of `Aux::with`, an `aux let`
   binds what one such call returns, and an `aux` name anywhere else is refused. `aux` code reads
-  a `shared` atomic with `std::danger_aux::peek`.
+  a `shared` atomic with `std::danger_aux::peek`, unless a pattern around it binds the name, and so
+  does a macro's text, `"{x}"` included. The program has no `aux` code, so the explorer records no
+  access that it makes: it sees the newest values, races with nothing and orders nothing.
 - The explorer ends a step just before a call into `std::danger` and runs the whole call in the
   next one; after any other visible operation it ends the step at once. So a model build runs
   each atomic operation as one call, `std::danger::model::operation(|| ..)`, with its place and

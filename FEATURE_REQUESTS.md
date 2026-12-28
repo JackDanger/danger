@@ -102,10 +102,6 @@ Where one does not hold yet, the gap is a request below.
   lists what stands: not functions, monitors, `lemma`, other types than `u8`, liveness or `fetch` beside a lock
   or a mailbox, orderings of mixed strength, or unwinding, which has no other checker. Done when the random
   programs have each of them, 2,000 fresh ones end without a wrong pass, and the list names them.
-- **Read shared words in `aux` code in the MIR explorer.** `aux { assert!(x != 2); }` over `shared x: u8`
-  ends in ``nothing named `x` is in scope`` with `--explorer mir`, and the local checker runs it. The lowering
-  (`rattle/rattle/compiler/syntax/expand/src/danger/body.rt`) reads shared words only in claims. Done when the
-  comparison no longer refuses such programs, about one in nine of those with locks.
 - **Read claims about messages in the MIR explorer.** `sent(..)`, `received(..)`, `waiting(..)` and
   `forall M in sent` stop the lowering with "expected another token", so `examples/two_phase_commit.dg`
   and `examples/termination.dg` get no verdict from `--explorer mir`. Done when both do.

@@ -12,6 +12,8 @@ const WORDS: [&str; 2] = ["x", "y"];
 const LOCALS: [&str; 2] = ["a", "b"];
 /// How many claims a program picks from.
 const CANDIDATES: usize = 24;
+/// The same for programs with old values, of which few claims tell.
+const WEAK_CANDIDATES: usize = 200;
 
 #[derive(Clone, Copy, Debug)]
 enum Name {
@@ -29,6 +31,8 @@ enum Expr {
     Num(u8),
     Own(usize),
     Next(usize),
+    /// What a word or the ghost holds now, which only `aux` code reads.
+    Now(Name),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +46,7 @@ enum Stmt {
     Set(usize, Expr),
     Choose(usize, u8),
     Aux(Expr),
+    AuxAssert(Cond),
     Assert(Cond),
     Label,
     Load(usize, usize),
@@ -65,6 +70,7 @@ enum Code {
     Set(usize, Expr),
     Choose(usize, u8),
     Aux(Expr),
+    AuxAssert(Cond),
     Assert(Cond),
     Unless(Cond, usize),
     Jump(usize),
@@ -123,6 +129,8 @@ struct State {
     seen: Vec<[usize; 2]>,
     words: [Vec<Written>; 2],
     ghost: u8,
+    /// What `aux` code has seen, where it wrongly passes that on.
+    passed_on: Option<[usize; 2]>,
 }
 
 /// Every state, and the steps out of it, each with the process that takes it.
@@ -160,6 +168,7 @@ impl State {
             Expr::Num(n) => n,
             Expr::Own(k) => self.own[me][k],
             Expr::Next(k) => (self.own[me][k] + 1) % 3,
+            Expr::Now(name) => self.read(me, name),
         }
     }
 
@@ -172,7 +181,7 @@ impl State {
 
     /// Puts a write after the one at `at`.
     fn put(&mut self, me: usize, w: usize, at: usize, value: u8, follows: bool) {
-        for seen in self.seen.iter_mut().chain(self.words.iter_mut().flatten().map(|m| &mut m.seen)) {
+        for seen in self.seen.iter_mut().chain(&mut self.passed_on).chain(self.words.iter_mut().flatten().map(|m| &mut m.seen)) {
             seen[w] += usize::from(seen[w] > at);
         }
         self.seen[me][w] = at + 1;
@@ -184,7 +193,7 @@ impl State {
         for w in 0..2 {
             let oldest = if weak { self.seen.iter().map(|s| s[w]).min().unwrap() } else { self.words[w].len() - 1 };
             self.words[w].drain(..oldest);
-            for seen in self.seen.iter_mut().chain(self.words.iter_mut().flatten().map(|m| &mut m.seen)) {
+            for seen in self.seen.iter_mut().chain(&mut self.passed_on).chain(self.words.iter_mut().flatten().map(|m| &mut m.seen)) {
                 seen[w] = seen[w].saturating_sub(oldest);
             }
             self.words[w][0].follows = false;
@@ -250,6 +259,12 @@ impl State {
     fn go_on(mut self, me: usize, code: &[Code], ends: &mut Vec<State>) -> bool {
         while let Some(next) = code.get(self.at[me]) {
             self.at[me] += 1;
+            if let (Code::Aux(_) | Code::AuxAssert(_), Some(passed)) = (next, &mut self.passed_on) {
+                for (mine, theirs) in self.seen[me].iter_mut().zip(passed) {
+                    *mine = (*mine).max(*theirs);
+                    *theirs = *mine;
+                }
+            }
             match *next {
                 Code::Set(k, e) => self.own[me][k] = self.value(me, e),
                 Code::Choose(k, n) => {
@@ -265,10 +280,10 @@ impl State {
                     return fine;
                 }
                 Code::Aux(e) => self.ghost = self.value(me, e),
-                Code::Assert(c) if !self.holds(me, c) => return false,
+                Code::Assert(c) | Code::AuxAssert(c) if !self.holds(me, c) => return false,
                 Code::Unless(c, to) if !self.holds(me, c) => self.at[me] = to,
                 Code::Jump(to) => self.at[me] = to,
-                Code::Assert(_) | Code::Unless(..) => {}
+                Code::Assert(_) | Code::AuxAssert(_) | Code::Unless(..) => {}
                 _ => {
                     self.at[me] -= 1;
                     break;
@@ -286,6 +301,7 @@ fn compile(stmts: &[Stmt], code: &mut Vec<Code>) {
             Stmt::Set(k, e) => code.push(Code::Set(*k, *e)),
             Stmt::Choose(k, n) => code.push(Code::Choose(*k, *n)),
             Stmt::Aux(e) => code.push(Code::Aux(*e)),
+            Stmt::AuxAssert(c) => code.push(Code::AuxAssert(*c)),
             Stmt::Assert(c) => code.push(Code::Assert(*c)),
             Stmt::Label => code.push(Code::Label),
             Stmt::Load(k, w) => code.push(Code::Load(*k, *w)),
@@ -334,6 +350,10 @@ impl Maker<'_> {
         Cond(name, self.rng.pick(&["==", "!=", "<=", "=="]), self.number())
     }
 
+    fn now(&mut self) -> Name {
+        if self.rng.chance(80) { Name::Word(self.rng.below(2)) } else { Name::Ghost }
+    }
+
     fn own(&mut self) -> Name {
         Name::Own(self.rng.below(2))
     }
@@ -358,7 +378,12 @@ impl Maker<'_> {
         match self.rng.below(100) {
             0..=6 => Stmt::Set(self.rng.below(2), self.expr()),
             7..=10 => Stmt::Choose(self.rng.below(2), 2 + self.rng.below(2) as u8),
-            11..=18 => Stmt::Aux(self.expr()),
+            11..=14 => Stmt::Aux(self.expr()),
+            15..=17 => Stmt::Aux(Expr::Now(self.now())),
+            18 => {
+                let now = self.now();
+                Stmt::AuxAssert(self.cond(now))
+            }
             19..=20 => {
                 let own = self.own();
                 Stmt::Assert(self.cond(own))
@@ -369,6 +394,7 @@ impl Maker<'_> {
                 let otherwise = if self.rng.chance(40) { self.body(depth - 1, 2) } else { Vec::new() };
                 Stmt::If(self.cond(own), self.body(depth - 1, 2), otherwise)
             }
+            33..=46 if self.weak => Stmt::Aux(Expr::Now(self.now())),
             33..=54 if depth > 1 && !self.weak => {
                 let mut body = vec![self.operation()];
                 body.extend(self.body(depth - 1, 2));
@@ -418,7 +444,8 @@ impl Maker<'_> {
 impl Program {
     /// A program of which some claim is not settled by the first state alone, if a run ends within
     /// `most` states. Where it can, it takes a claim that only an old value, or only a process that
-    /// need not move, breaks.
+    /// need not move, breaks. Of those with old values, it prefers one that holds if `aux` code passes
+    /// on what a process has seen.
     pub fn random(rng: &mut Rng, most: usize) -> Option<(Self, bool)> {
         let weak = rng.chance(40);
         let procs = 2 + usize::from(rng.chance(if weak { 35 } else { 20 }));
@@ -429,15 +456,19 @@ impl Program {
             let fair = if weak { Fair::Weak } else { maker.rng.pick(&[Fair::Weak, Fair::Weak, Fair::Weak, Fair::Strong, Fair::Not]) };
             program.procs.push((body, fair));
         }
-        let graph = program.graph(weak, most)?;
+        if weak && maker.rng.chance(60) {
+            program.look_back(&mut maker);
+        }
+        let graph = program.graph(weak, false, most)?;
         if graph.panics || graph.deadlocks {
             program.claim = maker.claim(procs);
             return (!program.is_vacuous(&graph)).then_some((program, true));
         }
-        let plain = if weak { program.graph(false, most) } else { None };
+        let plain = if weak { program.graph(false, false, most) } else { None };
+        let passing = if weak { program.graph(true, true, most) } else { None };
         let narrow = maker.rng.chance(60);
-        let mut found: [Option<Claim>; 3] = [None, None, None];
-        for _ in 0..CANDIDATES {
+        let mut found: [Option<Claim>; 4] = [None, None, None, None];
+        for _ in 0..if weak { WEAK_CANDIDATES } else { CANDIDATES } {
             program.claim = maker.claim(procs);
             if program.is_vacuous(&graph) {
                 continue;
@@ -447,13 +478,34 @@ impl Program {
                 Some(plain) => fails && !program.fails(plain, |_| Fair::Weak),
                 None => fails != program.fails(&graph, |_| if fails { Fair::Strong } else { Fair::Not }),
             };
-            found[if close { 0 } else { 1 + usize::from(!fails) }].get_or_insert(program.claim.clone());
+            let by_aux = fails && passing.as_ref().is_some_and(|passing| !program.fails(passing, |_| Fair::Weak));
+            found[if by_aux { 0 } else if close { 1 } else { 2 + usize::from(!fails) }].get_or_insert(program.claim.clone());
         }
-        let [close, broken, held] = found;
-        let order = if narrow { [close, broken, held] } else { [held, close, broken] };
+        let [by_aux, close, broken, held] = found;
+        let order = if narrow { [by_aux, close, broken, held] } else { [held, by_aux, close, broken] };
         program.claim = order.into_iter().flatten().next()?;
         let fails = program.fails(&graph, |p| program.procs[p].1);
         Some((program, fails))
+    }
+
+    /// Has one process write a word, and another see that in `aux` code before it loads the word,
+    /// which may still give it the old value.
+    fn look_back(&mut self, maker: &mut Maker<'_>) {
+        let (w, n) = (maker.rng.below(2), 1 + maker.rng.below(2) as u8);
+        let writer = maker.rng.below(self.procs.len());
+        let reader = (writer + 1 + maker.rng.below(self.procs.len() - 1)) % self.procs.len();
+        let mut write = vec![Stmt::Store(w, Expr::Num(n))];
+        if maker.rng.chance(70) {
+            write.push(Stmt::Aux(if maker.rng.chance(50) { Expr::Num(n) } else { Expr::Now(Name::Word(w)) }));
+        }
+        let mut read = vec![Stmt::Load(0, 1 - w), Stmt::Aux(Expr::Now(Name::Word(w)))];
+        read.push(if maker.rng.chance(80) { Stmt::Load(1, w) } else { Stmt::Update(1, w, Update::Swap(Expr::Num(n))) });
+        for (p, part) in [(writer, write), (reader, read)] {
+            let body = &mut self.procs[p].0;
+            body.truncate(2);
+            let at = maker.rng.below(body.len() + 1);
+            body.splice(at..at, part);
+        }
     }
 
     pub fn is_weak(&self) -> bool {
@@ -473,7 +525,7 @@ impl Program {
         }
     }
 
-    fn graph(&self, weak: bool, most: usize) -> Option<Graph> {
+    fn graph(&self, weak: bool, passing: bool, most: usize) -> Option<Graph> {
         let codes: Vec<Vec<Code>> = self
             .procs
             .iter()
@@ -485,7 +537,7 @@ impl Program {
             .collect();
         let count = codes.len();
         let word = || vec![Written { value: 0, seen: [0; 2], follows: false }];
-        let first = State { at: vec![0; count], own: vec![[0; 2]; count], seen: vec![[0; 2]; count], words: [word(), word()], ghost: 0 };
+        let first = State { at: vec![0; count], own: vec![[0; 2]; count], seen: vec![[0; 2]; count], words: [word(), word()], ghost: 0, passed_on: passing.then_some([0; 2]) };
         let mut ids = HashMap::from([(first.clone(), 0)]);
         let mut graph = Graph { states: vec![first], steps: vec![Vec::new()], panics: false, deadlocks: false };
         let mut left = VecDeque::from([0]);
@@ -607,6 +659,7 @@ impl Program {
                 Stmt::Set(k, e) => writeln!(out, "{gap}{} = {};", LOCALS[*k], expr(*e)),
                 Stmt::Choose(k, n) => writeln!(out, "{gap}{} = choose(0..{n});", LOCALS[*k]),
                 Stmt::Aux(e) => writeln!(out, "{gap}aux {{ g = {}; }}", expr(*e)),
+                Stmt::AuxAssert(c) => writeln!(out, "{gap}aux {{ assert!({}); }}", cond(*c)),
                 Stmt::Assert(c) => writeln!(out, "{gap}assert!({});", cond(*c)),
                 Stmt::Label => writeln!(out, "{gap}label l{};", out.len()),
                 Stmt::Load(k, w) => writeln!(out, "{gap}{} = load{load} {};", LOCALS[*k], WORDS[*w]),
@@ -722,6 +775,7 @@ fn expr(e: Expr) -> String {
         Expr::Num(n) => n.to_string(),
         Expr::Own(k) => LOCALS[k].to_owned(),
         Expr::Next(k) => format!("({} + 1) % 3", LOCALS[k]),
+        Expr::Now(of) => name(of),
     }
 }
 

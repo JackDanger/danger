@@ -274,6 +274,9 @@ pub(crate) struct History {
     pub(crate) woken: Arc<HashMap<u64, View>>,
     /// Whether a predicate is running, which no other thread sees, so its accesses go unrecorded.
     pub(crate) is_judging: bool,
+    /// Whether the running thread is in a Danger model's `aux` code, which the program does not
+    /// have. What it does goes unrecorded, so it neither races nor lets a thread see more.
+    pub(crate) is_aux: bool,
 }
 
 
@@ -301,7 +304,20 @@ impl History {
             fenced: View::default(),
             woken: Arc::new(HashMap::new()),
             is_judging: false,
+            is_aux: false,
         }
+    }
+
+    /// Whether what runs is no part of the program.
+    fn is_unseen(&self) -> bool {
+        self.is_judging || self.is_aux
+    }
+
+    /// Whether some thread's atomic write to the location is kept.
+    pub(crate) fn has_messages(&self, location: Location) -> bool {
+        self.lines
+            .get(&(location.block, location.first_line()))
+            .is_some_and(|line| line.atomics.iter().any(|atomic| atomic.addresses == location.addresses))
     }
 
     /// A thread lends its view at the start of its turn, and takes it back at the end.
@@ -366,6 +382,9 @@ impl History {
     /// An access races unless its thread has seen every earlier one that it conflicts with. A write
     /// replaces the messages that it overlaps.
     pub(crate) fn record_access(&mut self, me: ThreadId, new: Access) -> Result<AccessId, Fault> {
+        if self.is_aux {
+            return Ok(AccessId::default());
+        }
         let id = self.view.advance(me);
         if !self.has_spawned || self.is_judging {
             return Ok(id);
@@ -382,6 +401,9 @@ impl History {
 
     /// A new block's history starts with a write to all of it.
     pub(crate) fn add_block(&mut self, me: ThreadId, location: Location) {
+        if self.is_aux {
+            return;
+        }
         let id = self.view.advance(me);
         if !self.has_spawned || self.is_judging {
             return;
@@ -419,10 +441,10 @@ impl History {
     /// Checking races read-only before removing each line avoids copying shared lines just to drop
     /// them.
     pub(crate) fn forget_checked(&mut self, me: ThreadId, freed: Location) -> Result<(), Fault> {
-        if freed.addresses.size > 0 {
+        if freed.addresses.size > 0 && !self.is_aux {
             self.view.advance(me);
         }
-        if self.has_spawned && !self.is_judging && freed.addresses.size > 0 {
+        if self.has_spawned && !self.is_unseen() && freed.addresses.size > 0 {
             let write = Access {
                 location: freed,
                 writes: true,

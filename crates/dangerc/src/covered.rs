@@ -19,7 +19,7 @@ use std::path::Path;
 
 /// The line in which the explorer says how it runs a model. Its number changes with every change to
 /// the steps of a model, to what its claims see or to what its operations may do.
-const VERSION: &str = "- this explorer runs models by version 1 of Danger's rules";
+const VERSION: &str = "- this explorer runs models by version 2 of Danger's rules";
 
 /// Why a pass is withheld, how that comes about, and what to do instead.
 pub(crate) struct Withheld {
@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn no_pass_stands_for_a_toolchain_that_names_no_version() {
         let source = model("store x = 1;", "invariant c: x < 2;");
-        for said in ["", "- claims see what a process does between its operations", "- this explorer runs models by version 2 of Danger's rules", &format!("{VERSION}, or not")] {
+        for said in ["", "- claims see what a process does between its operations", "- this explorer runs models by version 1 of Danger's rules", &format!("{VERSION}, or not")] {
             let told = asked(&source, said, &[], false).unwrap();
             assert!(told.contains("has not passed the comparison") && told.ends_with("; check again with --explorer local"), "{told}");
         }
