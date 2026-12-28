@@ -3,8 +3,10 @@
 
 mod answers;
 mod talk;
+mod tiring;
 mod whole;
 
+pub use tiring::Tiring;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -55,13 +57,18 @@ pub fn labelled<R>(label: &str, f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// The directory that `DANGER_PROVE_DUMP` names.
+fn dumps() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("DANGER_PROVE_DUMP").filter(|d| !d.is_empty()).map(Into::into)).as_deref()
+}
+
 /// With `DANGER_PROVE_DUMP=DIR`, writes a query that z3 did not decide, or that killed it, to
 /// `DIR/LABEL-N.smt2`: the query, the commands tried with their work limits, and what came of it.
 /// `z3 -smt2 FILE` runs it again.
 fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
-    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     static COUNT: AtomicU64 = AtomicU64::new(0);
-    let Some(dir) = DIR.get_or_init(|| std::env::var_os("DANGER_PROVE_DUMP").filter(|d| !d.is_empty()).map(Into::into)) else { return };
+    let Some(dir) = dumps() else { return };
     let label = LABEL.with(|l| l.borrow().clone());
     let label: String = if label.is_empty() { "query".into() } else { label };
     let label: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
@@ -179,6 +186,11 @@ impl Meter {
             return Err(Halt::Clock);
         }
         if self.spent.fetch_add(work, Relaxed) + work > self.limit { Err(Halt::Work) } else { Ok(()) }
+    }
+
+    /// Spends all that is left, and more.
+    pub fn exhaust(&self) -> Result<(), Halt> {
+        self.charge(self.left() + 1)
     }
 
     pub fn guard(&self) -> Instant {

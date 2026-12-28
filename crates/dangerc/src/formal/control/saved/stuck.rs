@@ -14,7 +14,7 @@ const RELATED: usize = 40;
 /// Numbers of the program that a word is compared with.
 const MENTIONED: usize = 8;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Stuck {
     /// The step, or nothing for an initial state.
     pub step: Option<String>,

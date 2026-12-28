@@ -302,10 +302,11 @@ Where one does not hold yet, the gap is a request below.
   `--try 'FACT'`, it is often because the reason is `n % 2 == 0`, `sent - taken <= 4` or
   `turn == i as u8`. Done when following `next:` closes `WINDOW` and `EVENS` in
   `crates/dangerc/src/formal/control/saved/tests.rs`.
-- **Prove large models in seconds.** `check --prove` gives up on eleven claims of
-  `examples/postgres_fastpath.dg` after 34 CPU-seconds, 18 s at load 30. A recheck with kept answers
-  takes 2.7 CPU-seconds for `mpmc_queue.dg` and 1.5 for `gzippy_ring.dg`, most of it in Danger and not
-  Z3. Done when finding takes under 10 s and checking under 1 s on an idle machine.
+- **Prove large models in seconds.** The first `check --prove` of `examples/postgres_fastpath.dg` takes
+  34 CPU-seconds, 18 s at load 30, to give up on eleven claims. The next one takes 3 CPU-seconds, since
+  it knows which attempts spend all of their work. A repeated recheck takes 0.1 CPU-seconds for
+  `mpmc_queue.dg` and 3 for `gzippy_ring.dg`. Done when finding takes under 10 s and checking under 1 s
+  on an idle machine.
 - **Prove a whole package.** `danger prove` takes one file, so CI needs a loop to run `--check` on
   every `.proof` in a project.
 - **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too

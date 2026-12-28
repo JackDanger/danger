@@ -119,7 +119,7 @@ fn named(terms: &Terms, groups: &BTreeMap<T, String>, roots: &[T], out: &mut Key
     grew
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Goal<'a> {
     pub name: &'a str,
     pub line: u32,
@@ -133,7 +133,7 @@ pub struct Goal<'a> {
     pub lemma: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Failure {
     /// How many goals had already failed and could not be assumed when this one did, in rounds.
     pub round: usize,
@@ -410,7 +410,7 @@ pub enum Say {
 }
 
 /// What an attempt does with integer overflow.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overflow {
     Wraps,
     Excluded,

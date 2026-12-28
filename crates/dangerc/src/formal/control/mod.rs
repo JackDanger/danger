@@ -448,7 +448,30 @@ impl<'t, 'j> Attempts<'t, 'j> {
         self.goals.iter().map(|g| g.expr.as_slice()).chain(facts).collect()
     }
 
+    /// One attempt. That it spends all of its work is kept, since it would again: such an attempt
+    /// proves nothing and says nothing else, so whoever repeats it only loses the time.
     fn once(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
+        let key = solver::Tiring::of(|| self.worded(pinned, plan, overflow, seeds, meter));
+        if key.as_ref().is_some_and(solver::Tiring::is_known) {
+            meter.exhaust()?;
+        }
+        let tried = self.anew(pinned, plan, overflow, seeds, meter);
+        if let Some(key) = key {
+            key.learn(matches!(tried, Err(Halt::Work)));
+        }
+        tried
+    }
+
+    /// All that the outcome of an attempt depends on, apart from the programs that make it.
+    fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
+        // Every field by name, so that a new one has to be thought of here.
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited } = self;
+        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _ } = job;
+        let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
+        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
+    }
+
+    fn anew(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
         let Job { program, selected, .. } = *self.job;
         let mut terms = Terms::default();
         let (witnesses, most) = if let Source::Witnessed(_, most) = plan.source { (true, most) } else { (false, None) };
