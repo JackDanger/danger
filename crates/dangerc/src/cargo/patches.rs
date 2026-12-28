@@ -156,12 +156,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "impl<I, T: TransparentWrapper<I>> TransparentWrapperAlloc<I>",
                 );
             }
-            if out.contains("self.into_boxed_bytes().box_bytes_of()") {
-                out = out.replace(
-                    "self.into_boxed_bytes().box_bytes_of()",
-                    "{ let b = self.into_boxed_bytes(); let layout = Layout::for_value(&*b); let ptr = Box::into_raw(b) as *mut u8; BoxBytes { ptr: unsafe { NonNull::new_unchecked(ptr) }, layout } }",
-                );
-            }
         }
         "icu_collections" => {
             if out.contains(" # [ repr ( C , packed ) ] # [ doc = \"[`VarULE`](zerovec::ule::VarULE) type for [`CodePointInversionList") {
@@ -263,17 +257,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "let mut decoder = writer.decoder;\n    if let Some(len) = decoder.flush(&mut buf).map(|v| usize::from(v.get())) {",
                 );
             }
-            if out.contains("macro_rules! impl_cmp {") && out.contains("UriTemplateStr") {
-                out = out
-                    .replace(
-                        "<$ty_common as PartialEq<$ty_common>>::eq(self.as_ref(), o.as_ref())",
-                        "<$ty_common as PartialEq<$ty_common>>::eq(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
-                    )
-                    .replace(
-                        "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(self.as_ref(), o.as_ref())",
-                        "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
-                    );
-            }
             if out.contains("pub struct PasswordReplaced<'a, T: ?Sized, D> {") {
                 out = out
                     .replace(
@@ -289,10 +272,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "PasswordReplaced::with_replacer::<S, _>(self.iri_ref.as_str(), replace)",
                     )
                     .replace(
-                        "password_range_to_hide(self.iri_ref.as_ref())",
-                        "password_range_to_hide(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.iri_ref.as_str()) })",
-                    )
-                    .replace(
                         "pub struct PasswordReplaced<'a, T: ?Sized, D> {\n    /// IRI reference.\n    iri_ref: &'a T,\n    /// Password range and alternative content.\n    password: Option<(Range<usize>, D)>,\n}",
                         "pub struct PasswordReplaced<'a, T: ?Sized, D> {\n    iri_ref: &'a str,\n    _marker: core::marker::PhantomData<&'a T>,\n    password: Option<(Range<usize>, D)>,\n}",
                     )
@@ -303,41 +282,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "write_with_masked_password(f, self.iri_ref.as_str(), pw_range.clone(), alt)",
                         "write_with_masked_password(f, self.iri_ref, pw_range.clone(), alt)",
-                    );
-            }
-            if out.contains("pub fn mask_password(&self) -> PasswordMasked<'_, Self> {") {
-                for ty in ["RiAbsoluteStr", "RiStr", "RiReferenceStr", "RiRelativeStr"] {
-                    if out.contains(&format!("impl<S: Spec> {ty}<S> {{")) {
-                        out = out.replace(
-                            "pub fn mask_password(&self) -> PasswordMasked<'_, Self> {",
-                            &format!("pub fn mask_password(&self) -> PasswordMasked<'_, {ty}<S>> {{"),
-                        );
-                        break;
-                    }
-                }
-            }
-            if out.contains("pub fn encode_to_uri(&self) -> MappedToUri<'_, Self> {") {
-                out = out.replace(
-                    "            pub fn encode_to_uri(&self) -> MappedToUri<'_, Self> {\n                MappedToUri::from(self)\n            }",
-                    "            pub fn encode_to_uri(&self) -> MappedToUri<'_, $ty_borrowed_iri> {\n                MappedToUri::from(self)\n            }",
-                );
-            }
-            if out.contains("RiReferenceComponents::<S>::from(iri.as_ref())")
-                || out.contains("RiReferenceComponents::from(base.as_ref())")
-                || out.contains("fragment.map(AsRef::as_ref)")
-            {
-                out = out
-                    .replace(
-                        "RiReferenceComponents::<S>::from(iri.as_ref())",
-                        "RiReferenceComponents::<S>::from(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(iri.as_str()) })",
-                    )
-                    .replace(
-                        "RiReferenceComponents::from(base.as_ref())",
-                        "RiReferenceComponents::from(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(base.as_str()) })",
-                    )
-                    .replace(
-                        "fragment.map(AsRef::as_ref)",
-                        "match fragment { Some(f) => Some(f.as_str()), None => None }",
                     );
             }
         }

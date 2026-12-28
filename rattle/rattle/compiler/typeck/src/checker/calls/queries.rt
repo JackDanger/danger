@@ -14,6 +14,7 @@ ghost { from Rattle.types.specs.Table use Has };
 
 use crate::checker::Checker;
 use crate::{Callee, Expr};
+use base::{ItemId, Span};
 use types::{Access, Head, Item, LangItem, Parameter, Table, Ty, UnknownKind};
 
 impl Checker<'_> {
@@ -45,6 +46,82 @@ impl Checker<'_> {
         {
             self.deduce_query(key, ty);
         }
+    }
+
+    pub(super) fn foresee_from_as_ref(
+        &mut self,
+        span: Span,
+        callee: Callee,
+        source: syntax::Expr<'_>,
+        ty: Ty,
+    ) -> Option<Ty>
+        requires { HasCallee self.old.cx callee × HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        if self.cx.unknown_kind(ty) != Some(UnknownKind::Any) {
+            return None;
+        }
+        let syntax::ExprKind::MethodCall { method, .. } = source.kind() else {
+            return None;
+        };
+        if method.name().as_str() != "as_ref" {
+            return None;
+        }
+        let Callee::Item(id, types) = callee else {
+            return None;
+        };
+        if self.cx.item(id).path().as_str() != "core::convert::From::from" {
+            return None;
+        }
+        let &target = self.cx.types(types).first()?;
+        let target_head = self.head(target);
+        if !matches!(target_head, Head::Named(_)) {
+            return None;
+        }
+        let from_trait = ItemId::root("core").child("convert").child("From");
+        let custom_dst_ref = ItemId::root("core").child("slice").child("CustomDstRef");
+        let ref_path = ItemId::root("std").child("path").child("RefPath");
+        let ref_os_str = ItemId::root("std").child("ffi").child("os_string").child("RefOsStr");
+        let mut chosen: Option<(ItemId, Ty)> = None;
+        for &impl_id in self.cx.impls_for_head(from_trait, target_head) {
+            let Some(impl_item) = self.cx.items().find_known(impl_id) else {
+                continue;
+            };
+            let types::ItemKind::Impl(imp) = impl_item.kind() else {
+                continue;
+            };
+            let Some(implemented) = imp.implements() else {
+                continue;
+            };
+            let table = impl_item.own_table();
+            let Some(&src_ty) = table.children_at(implemented).get(1) else {
+                continue;
+            };
+            let is_ref_like = match table.head_at(src_ty) {
+                Head::Reference(Access::Shared) => true,
+                Head::Named(nid) => {
+                    nid == custom_dst_ref
+                        || nid == ref_path
+                        || nid == ref_os_str
+                        || matches!(
+                            self.cx.items().find(nid).and_then(|it| it.lang()),
+                            Some(LangItem::RefStr | LangItem::RefSlice | LangItem::RefDyn)
+                        )
+                }
+                _ => false,
+            };
+            if !is_ref_like {
+                continue;
+            }
+            if chosen.is_some() {
+                return None;
+            }
+            chosen = Some((impl_id, src_ty));
+        }
+        let (impl_id, src_ty) = chosen?;
+        let impl_item = self.cx.items().find_known(impl_id)?;
+        let args = self.cx.fresh_arguments(impl_item);
+        Some(self.instantiate(span, impl_item, src_ty, args.as_slice()))
     }
 
     /// The same for an index, given the witness of `Index`.
