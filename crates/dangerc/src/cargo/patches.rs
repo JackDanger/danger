@@ -23,7 +23,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_locale_core", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
-    ("inventory", &["0.3.25"]),
     ("iri-string", &["0.7.10"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
     ("ndarray", &["0.17.2"]),
@@ -36,7 +35,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("refinery-core", &["0.9.2"]),
     ("rusqlite", &["0.31.0", "0.32.1", "0.41.1"]),
     ("rustfft", &["6.4.1"]),
-    ("serde_with", &["3.17.0", "3.20.0", "3.24.0"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
@@ -479,24 +477,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&[(K, V)]> {",
                 );
             }
-            if out.contains("unicode_ext::key!(\"sd\")") {
-                out = out.replace(
-                    "unicode_ext::key!(\"sd\")",
-                    "unicode_ext::Key::try_from_str(\"sd\").unwrap()",
-                );
-            }
-            if out.contains("crate::extensions::unicode::key!(\"sd\")") {
-                out = out.replace(
-                    "crate::extensions::unicode::key!(\"sd\")",
-                    "crate::extensions::unicode::Key::try_from_str(\"sd\").unwrap()",
-                );
-            }
-            if out.contains("crate::extensions::unicode::key!(\"rg\")") {
-                out = out.replace(
-                    "crate::extensions::unicode::key!(\"rg\")",
-                    "crate::extensions::unicode::Key::try_from_str(\"rg\").unwrap()",
-                );
-            }
         }
         "icu_properties" => {
             if out.contains("pub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}") {
@@ -552,17 +532,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "ZeroSlice::from_ule_slice(&[])",
                         "core::slice::CustomDstRef(&[], core::marker::PhantomData)",
                     );
-            }
-        }
-        "inventory" => {
-            if out.contains("macro_rules! __do_submit") {
-                if let Some(idx) = out.find("macro_rules! __do_submit") {
-                    let end = out[idx..].find("\n}\n").map(|n| idx + n + 3).unwrap_or(out.len());
-                    out.replace_range(
-                        idx..end,
-                        "macro_rules! __do_submit {\n    (used={ $($used:tt)+ } $($value:tt)*) => {\n        #[allow(non_upper_case_globals)]\n        const _: () = {\n            static __INVENTORY: $crate::Node = $crate::Node {\n                value: &{ $($value)* },\n                next: $crate::__private::UnsafeCell::new($crate::__private::Option::None),\n            };\n            unsafe extern \"C\" fn __ctor() {\n                unsafe { $crate::ErasedNode::submit(__INVENTORY.value, &__INVENTORY) }\n            }\n            static __CTOR: unsafe extern \"C\" fn() = __ctor;\n        };\n    };\n    ({ #![used($($used:tt)+)] $($value:tt)* } { $pound:tt $bang:tt $brackets:tt $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ $pound $brackets } $($value)* }\n    };\n    ({ $($value:tt)* } { $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ #[used] } $($value)* }\n    };\n}\n",
-                    );
-                }
             }
         }
         "iri-string" => {
@@ -732,17 +701,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "",
                 );
             }
-            if out.contains("pub(super) const FAST_DIV_WIDE: bool =") {
-                out = out
-                    .replace(
-                        "#[cfg(any(miri, not(any(target_arch = \"x86\", target_arch = \"x86_64\"))))]",
-                        "#[cfg(all())]",
-                    )
-                    .replace(
-                        "#[cfg(all(not(miri), any(target_arch = \"x86\", target_arch = \"x86_64\")))]",
-                        "#[cfg(any())]",
-                    );
-            }
         }
         "refinery-core" => {
             if out.contains(".execute(grouped_migrations.iter().map(AsRef::as_ref))") {
@@ -769,11 +727,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_str()))\n    }\n}\n\nimpl ToSql for str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_slice()))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(&self[..]))\n    }\n}\n\nimpl ToSql for [u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}",
                     "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &dyn ToSql {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (*self).to_sql()\n    }\n}\n\nimpl ToSql for Box<dyn ToSql> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (**self).to_sql()\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl ToSql for &[u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self)))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::from(self)))\n    }\n}",
                 );
-            }
-        }
-        "serde_with" => {
-            if out.contains("$m!(Slice<$T>);") && out.contains("foreach_seq!") {
-                out = out.replace("            $m!(Slice<$T>);", "");
             }
         }
         "tendril" => {
