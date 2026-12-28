@@ -998,18 +998,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "kind: Kind::Reader(Box::new(reader) as Box<dyn Read + Send>, Some(len)),",
                     );
             }
-            if out.contains("self.with_inner(|inner| inner.dns_resolver(resolver))") {
-                out = out.replace(
-                    "self.with_inner(|inner| inner.dns_resolver(resolver))",
-                    "self.with_inner(|inner| inner.dns_resolver(resolver as Arc<dyn Resolve>))",
-                );
-            }
-            if out.contains("impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}") {
-                out = out.replace(
-                    "impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}",
-                    "",
-                );
-            }
         }
         "rusqlite" => {
             if out.contains("pub(crate) unsafe extern \"C\" fn free_boxed_value<T>(p: *mut std::ffi::c_void) {") {
