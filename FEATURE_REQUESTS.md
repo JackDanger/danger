@@ -191,10 +191,6 @@ Where one does not hold yet, the gap is a request below.
   processes between two counters. The search for the declared claims uses only the counts that a claim
   or a fact names, so another waits for
   `--try '(0..N).filter(|i| p[*i].at("STATEMENT")).count() as u64 == WORD'`.
-- **Decide pure claims that multiply.** A claim about params alone is one query, but Z3 stalls where two
-  64-bit params are multiplied: `A.wrapping_mul(B) != 9223372036854775783` for factors below 2^32 ends
-  undecided at the work limit. Done when such a claim is split by the high bits of a param, or goes to
-  a second solver.
 - **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
   number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
   of `mutex` is 4.4 s of it. Done when the first run takes 2 s.

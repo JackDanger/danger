@@ -178,6 +178,9 @@ Such claims are decided side by side, one solver for each core up to 16, and bes
 - A claim that fails names the values that break it, small ones if there are any. The explorer
   repeats the run at those values before the claim is called broken. A param above 64 is run only if
   it sizes nothing: no process, array, range or step reads it.
+- Where a claim multiplies two params, the prover first bounds the product by the ranges of its
+  factors, tries the factors of a product that must be a known number, and splits a param by its high
+  bits. Limits on the params, in the claim or in a `constraint`, make that work.
 - An overflow or a panic while the claim is evaluated leaves `overflow` or `panic` open, as in a step.
 - A claim that Z3 cannot decide within its work limit, or within 30 seconds, is `not proved` and the
   message says so. No helper fact can help it. Split it into cases, constrain a param, or let

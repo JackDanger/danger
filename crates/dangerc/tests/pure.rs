@@ -101,12 +101,13 @@ fn a_transition_is_never_taken_for_a_claim_about_one_state() {
     }
 }
 
-/// The number is prime, so the claim is true, and z3 would have to rule out every pair of factors.
+/// The number is prime, so the claim is true, and z3 would have to rule out every pair of factors: the
+/// sum hides from the prover that they are factors.
 #[test]
 fn a_question_too_hard_for_the_solver_ends_soon_and_says_so() {
     let source = format!(
         "param A: u64 = 3;\nparam B: u64 = 5;\n{IDLE}\
-         invariant prime: A <= 1 || B <= 1 || A > 4294967295 || B > 4294967295 || A.wrapping_mul(B) != 9223372036854775783;\n\
+         invariant prime: A <= 1 || B <= 1 || A > 4294967295 || B > 4294967295 || A.wrapping_mul(B).wrapping_add(A) != 9223372036854775783;\n\
          invariant easy: (A & B) <= A;\n"
     );
     let dir = Dir::new("hard", &source);

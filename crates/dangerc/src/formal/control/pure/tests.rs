@@ -211,3 +211,51 @@ invariant one_too_many: every(true);
     let of = |name: &str| values.iter().find(|(n, _)| n == name).unwrap().1;
     assert!(of("J") == of("S2") && of("J") < 100 && of("S0") == 1, "{values:?}");
 }
+
+/// Whether a product of params below some limits can be a number, or reach it, which a count of the
+/// factors tells this test. The largest are near what 64 bits hold.
+#[test]
+fn claims_about_products_get_the_answer_that_the_factors_give() {
+    if !live_z3() {
+        return;
+    }
+    let seed = std::env::var("DANGER_SOUNDNESS_SEED").map_or(7, |v| v.parse().unwrap());
+    let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(2 * seed + 1));
+    let mut claims: Vec<(String, bool)> = Vec::new();
+    for _ in 0..40 {
+        let (a, b) = (2 + dice.roll(3000), 2 + dice.roll(3000));
+        let near = (1 + dice.roll(a)) * (1 + dice.roll(b));
+        let c = if dice.roll(3) == 0 { near } else { 1 + dice.roll(a * b) };
+        let some = |holds: &dyn Fn(u64) -> bool| (0..a).any(holds);
+        let (op, broken) = match dice.roll(3) {
+            0 | 1 => ("!=", some(&|x| x > 0 && c % x == 0 && c / x < b)),
+            _ => ("<=", (a - 1) * (b - 1) > c),
+        };
+        claims.push((format!("!(A < {a} && B < {b}) || A.wrapping_mul(B) {op} {c}"), !broken));
+    }
+    let whole = "A < 4294967296 && B < 4294967296";
+    for (says, holds) in [
+        ("A.wrapping_mul(B) != 9223372036854775783", true),
+        ("A.wrapping_mul(B) != 18446743979220271189", false),
+        ("A.wrapping_mul(B) <= 18446744065119617025", true),
+        ("A.wrapping_mul(B) <= 18446744065119617024", false),
+    ] {
+        claims.push((format!("!({whole}) || {says}"), holds));
+    }
+    claims.push(("A < 2 || B < 2 || A.wrapping_mul(B) != 9223372036854775783".into(), false));
+    let mut source = "param A: u64 = 1; param B: u64 = 1; shared t: u8 = 0; proc idle { store t = 1; }\n".to_owned();
+    for (k, (claim, _)) in claims.iter().enumerate() {
+        source.push_str(&format!("invariant c{k}: {claim};\n"));
+    }
+    let program = parser::parse(lexer::lex(&source).unwrap()).unwrap().for_build(Only::Model);
+    let report = prove(&Job::new("test", &program, &[], BUDGET)).map_err(|halt| halt.to_string()).unwrap();
+    for (k, (claim, holds)) in claims.iter().enumerate() {
+        let name = format!("c{k}");
+        let proved = report.findings.iter().any(|f| f.severity == Severity::Pass && f.certificate.as_ref().is_some_and(|c| c.invariant == name));
+        assert_eq!(proved, *holds, "seed {seed}: {claim}");
+        let run = report.findings.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.id == name).and_then(|s| s.run.as_ref());
+        assert_eq!(run.is_some(), !holds, "seed {seed}: {claim}");
+    }
+    let held = claims.iter().filter(|c| c.1).count();
+    assert!((10..claims.len() - 10).contains(&held), "too few to mean anything: {held}");
+}

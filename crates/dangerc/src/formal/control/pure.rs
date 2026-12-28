@@ -2,10 +2,11 @@
 //! for the solver, asked by itself and beside the others. Induction could add nothing to the answer.
 //! A transition compares two states, so each is for the induction.
 
+mod split;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -132,7 +133,7 @@ struct Asker<'s, 'a> {
 impl Asker<'_, '_> {
     /// Whether the constraints allow any params. If they allow none, every claim would hold.
     fn possible(&self, z3: &mut Solver) -> Result<bool, Halt> {
-        let answer = self.ask(z3, &[self.yes], &Meter::new(super::solver::scale(WORK), self.guard))?;
+        let answer = self.ask(z3, &[self.yes], (&[], Ask::Full), &Meter::new(super::solver::scale(WORK), self.guard))?;
         Ok(!matches!(answer, Answer::Never))
     }
 
@@ -188,7 +189,7 @@ impl Asker<'_, '_> {
             None => Solver::start(self.guard)?,
         };
         solver.wait_until(meter.guard());
-        match self.ask(&mut solver, any, meter) {
+        match self.answer(&mut solver, any, meter) {
             Ok(answer) => {
                 *z3 = Some(solver);
                 Ok(answer)
@@ -199,7 +200,69 @@ impl Asker<'_, '_> {
         }
     }
 
-    fn ask(&self, z3: &mut Solver, any: &[T], meter: &Meter) -> Result<Answer, Halt> {
+    fn answer(&self, z3: &mut Solver, any: &[T], meter: &Meter) -> Result<Answer, Halt> {
+        let factors: Set = split::products(self.terms, any).iter().flat_map(|(_, a, b)| [a, b]).flat_map(|t| self.terms.free(*t)).collect();
+        if !factors.is_empty() {
+            let share = Meter::new(meter.left() / 2, meter.guard());
+            let found = self.divided(z3, any, &factors, &share);
+            meter.charge(share.spent())?;
+            match found {
+                Ok(Some(answer)) => return Ok(answer),
+                Ok(None) | Err(Halt::Work) => {}
+                Err(halt) => return Err(halt),
+            }
+        }
+        self.ask(z3, any, (&[], Ask::Full), meter)
+    }
+
+    /// Decides `any` over parts of the params in `factors`, each half of one that was too hard, so
+    /// that the highest bits are known first. None if a part has nothing left to divide.
+    fn divided(&self, z3: &mut Solver, any: &[T], factors: &Set, meter: &Meter) -> Result<Option<Answer>, Halt> {
+        let top = |t: T| if self.terms.width(t) >= 64 { u64::MAX } else { (1 << self.terms.width(t)) - 1 };
+        let words: Vec<T> = self.system.params.iter().map(|p| p.1).filter(|t| factors.contains(t) && self.terms.is_word(*t)).collect();
+        let mut left = VecDeque::from([words.iter().map(|t| (*t, (0, top(*t)))).collect::<Vec<(T, split::Range)>>()]);
+        while let Some(mut within) = left.pop_front() {
+            meter.charge(1)?;
+            let base = split::Ranges::under(self.terms, &within, self.given);
+            let possible: Vec<T> = any.iter().copied().filter(|t| !base.impossible && base.of(self.terms, *t).1 == 1).collect();
+            let mut all = self.given.to_vec();
+            all.extend(possible.first().filter(|_| possible.len() == 1));
+            let ranges = split::Ranges::under(self.terms, &within, &all);
+            if possible.is_empty() || ranges.impossible {
+                continue;
+            }
+            for (t, range) in &mut within {
+                *range = ranges.of(self.terms, *t);
+            }
+            let roots: Vec<T> = self.given.iter().chain(&possible).copied().collect();
+            let mut lemmas = ranges.lemmas(self.terms, &roots);
+            for (t, (lo, hi)) in &within {
+                let (width, text) = (self.terms.width(*t), self.terms.text(*t));
+                lemmas.push(format!("(and (bvule (_ bv{lo} {width}) {text}) (bvule {text} (_ bv{hi} {width})))"));
+            }
+            match self.ask(z3, &possible, (&lemmas, Ask::Short), meter)? {
+                Answer::Never => {}
+                Answer::When(values) => return Ok(Some(Answer::When(values))),
+                Answer::Unknown(_) => {
+                    let Some(widest) = (0..within.len()).max_by_key(|k| within[*k].1 .1 - within[*k].1 .0) else { return Ok(None) };
+                    let (lo, hi) = within[widest].1;
+                    if lo == hi {
+                        return Ok(None);
+                    }
+                    let bit = 1 << (63 - (lo ^ hi).leading_zeros());
+                    let middle = hi & !(bit - 1);
+                    for half in [(lo, middle - 1), (middle, hi)] {
+                        within[widest].1 = half;
+                        left.push_back(within.clone());
+                    }
+                }
+            }
+        }
+        Ok(Some(Answer::Never))
+    }
+
+    /// Asks with `more` that is known to be true.
+    fn ask(&self, z3: &mut Solver, any: &[T], (more, effort): (&[String], Ask), meter: &Meter) -> Result<Answer, Halt> {
         z3.reset()?;
         let (mut declared, mut text) = (Set::default(), String::new());
         let params: Vec<T> = self.system.params.iter().map(|(_, t, _)| *t).collect();
@@ -209,9 +272,12 @@ impl Asker<'_, '_> {
         for t in self.given {
             text.push_str(&format!("(assert {})\n", self.terms.text(*t)));
         }
+        for lemma in more {
+            text.push_str(&format!("(assert {lemma})\n"));
+        }
         let broken: Vec<String> = any.iter().map(|t| self.terms.text(*t)).collect();
         z3.send(&format!("{text}(assert (or false {}))\n", broken.join(" ")))?;
-        Ok(match z3.check_alone(Ask::Full, meter)? {
+        Ok(match z3.check_alone(effort, meter)? {
             Verdict::Unsat => Answer::Never,
             Verdict::Unknown => Answer::Unknown("z3 gave up on it".into()),
             Verdict::Sat => {
