@@ -479,7 +479,9 @@ that proof, names the claim and `overflow` in an `open:` line and exits 2, since
 [a proof reaches no further than what it rests on](claims.md). `--check` exits
 0 and prints the same `open:` line. Run `--check` in CI to keep the file
 current and `danger check --prove` to decide the claims. In `--json`, `saved`
-answers the second question and `open` lists what the first still lacks.
+answers the second question and `open` lists what the first still lacks. A `property`, a
+`refines` and any other claim that no proof here speaks of is named as `not_checked`, and `next` is the
+command that decides it.
 
 ### Suggest a fact
 

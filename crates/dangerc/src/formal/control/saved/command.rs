@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use danger_rt::claims::{Claims, Outcome, Status};
+use danger_rt::claims::{Claims, Kind, Outcome, Status};
 
 use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds};
@@ -106,6 +106,8 @@ struct Answer {
     saved: Option<&'static str>,
     /// Each claim that is proved but not settled, and what its proof rests on.
     open: Vec<Open>,
+    /// The claims that no proof here speaks of, such as each `property`.
+    not_checked: Vec<String>,
     /// A fact to try next, which `next` includes.
     offer: Option<Offer>,
     notes: Vec<String>,
@@ -119,8 +121,15 @@ struct Open {
     why: String,
 }
 
-/// What the proof of each claim rests on, and the claims that this leaves open.
-fn rests(program: &Program, variants: &[String], findings: &[Finding]) -> (BTreeMap<String, BTreeSet<String>>, Vec<Open>) {
+/// What the findings leave to say of the claims.
+struct Rest {
+    /// What the proof of each claim rests on.
+    on: BTreeMap<String, BTreeSet<String>>,
+    open: Vec<Open>,
+    not_checked: Vec<String>,
+}
+
+fn rests(program: &Program, variants: &[String], findings: &[Finding]) -> Rest {
     let mut all = Claims::default();
     let mut on: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for mut claim in claims::answers(findings, program, variants) {
@@ -139,7 +148,11 @@ fn rests(program: &Program, variants: &[String], findings: &[Finding]) -> (BTree
         why: all.telling(claim).map_or_else(|| "nothing proves it".to_owned(), |c| c.reason.clone()),
     });
     let open = open.collect();
-    (on, open)
+    let proves = |kind| matches!(kind, Kind::Invariant | Kind::Transition);
+    let accepted = |id: &str| program.acceptances.iter().any(|a| a.claim == id);
+    let others = crate::claims::declared(program, None).into_iter().filter(|c| !proves(c.kind) && !accepted(&c.id));
+    let not_checked = others.filter(|c| all.outcome(&c.id) == Outcome::Undecided).map(|c| c.id).collect();
+    Rest { on, open, not_checked }
 }
 
 fn listed(claims: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
@@ -348,7 +361,7 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
         let (now, was) = (listed(&report.held), listed(&seeds.held));
         return stale(format!("{} holds {was} at the model's value, and its facts now prove the claims with {now} held", file.display()), report.findings);
     }
-    let (on, open) = rests(job.program, job.selected, &report.findings);
+    let Rest { on, open, not_checked } = rests(job.program, job.selected, &report.findings);
     for claim in job.program.invariants.iter().chain(&job.program.transitions).map(|c| &c.name) {
         let Some(was) = seeds.claims.get(claim) else {
             return stale(format!("{} has no proof of `{claim}`", file.display()), report.findings);
@@ -358,20 +371,24 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
             return stale(format!("{} says that the proof of `{claim}` rests on {}, and now it rests on {}", file.display(), listed(was), listed(now)), report.findings);
         }
     }
-    Answer { code: SETTLED, headline: format!("{} is current", file.display()), findings: report.findings, saved: Some("current"), open, ..Answer::default() }
+    Answer { code: SETTLED, headline: format!("{} is current", file.display()), findings: report.findings, saved: Some("current"), open, not_checked, ..Answer::default() }
 }
 
 /// Says whether `findings`, which prove every claim, also settle it.
 fn concluded(request: &Request, out: &mut Answer, program: &Program, findings: Vec<Finding>) {
-    (_, out.open) = rests(program, &request.variants, &findings);
+    Rest { open: out.open, not_checked: out.not_checked, .. } = rests(program, &request.variants, &findings);
     out.findings = findings;
     if out.open.is_empty() {
         out.code = SETTLED;
-        out.headline = "every claim is proved".into();
+        let some = if program.transitions.is_empty() { "invariant" } else { "invariant and transition" };
+        out.headline = format!("every {} is proved", if out.not_checked.is_empty() { "claim" } else { some });
+    } else {
+        out.code = UNDECIDED;
+        out.headline = "every claim has a proof, but not every claim is settled".into();
+    }
+    if out.open.is_empty() && out.not_checked.is_empty() {
         return;
     }
-    out.code = UNDECIDED;
-    out.headline = "every claim has a proof, but not every claim is settled".into();
     let variants: String = request.variants.iter().map(|v| format!(" --variant {v}")).collect();
     let model = request.model.as_ref().map_or_else(String::new, |m| format!(" --model {m}"));
     out.next = Some(format!("danger check {}{variants}{model} --prove", request.file.display()));
@@ -425,7 +442,7 @@ fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, S
 
 /// Saves the facts of a proof that succeeded.
 fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>, program: &Program) -> Result<Answer, String> {
-    let (on, _) = rests(program, &request.variants, &report.findings);
+    let on = rests(program, &request.variants, &report.findings).on;
     concluded(request, &mut out, program, report.findings);
     let Some(facts) = report.facts else {
         out.saved = Some("missing");
@@ -547,6 +564,10 @@ impl Answer {
                 given => format!("open: `{}` is proved given {}, which this command does not settle\n", open.claim, listed(given)),
             });
         }
+        if !self.not_checked.is_empty() {
+            let all: Vec<String> = self.not_checked.iter().map(|c| format!("`{c}`")).collect();
+            out.push_str(&format!("not checked: {}, since this command answers only for invariants, lemmas and transitions\n", all.join(", ")));
+        }
         if let Some(Offer { fact, holds }) = &self.offer {
             let worth = if *holds { "it holds, but does not complete the proof" } else { "no run tried contradicts it, but it is not proved" };
             out.push_str(&format!("suggested: {fact}\n  {worth}\n"));
@@ -601,7 +622,7 @@ impl Answer {
             format!("{{\"claim\":{},\"reason\":{}}}", id.map_or_else(|| "null".into(), quoted), quoted(&format!("{short}{more}")))
         });
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"unproved\":[{}]}}",
+            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]}}",
             quoted(status),
             self.code,
             quoted(&self.headline),
@@ -616,6 +637,7 @@ impl Answer {
             list(&self.notes),
             self.offer.as_ref().map_or_else(|| "null".into(), |o| format!("{{\"fact\":{},\"proved\":{}}}", quoted(&o.fact), o.holds)),
             self.next.as_ref().map_or_else(|| "null".into(), |n| quoted(n)),
+            list(&self.not_checked),
             unproved.collect::<Vec<_>>().join(","),
         )
     }
@@ -637,7 +659,7 @@ mod tests {
         let request = Request { file: file.clone(), tries: tries.to_vec(), offering: 1, ..Request::default() };
         let answer = decide(&request, "test", &program).unwrap();
         std::fs::remove_file(beside(&file)).unwrap();
-        assert_eq!((answer.code, answer.headline.as_str()), (SETTLED, "every claim is proved"));
+        assert_eq!((answer.code, answer.headline.as_str()), (SETTLED, "every invariant is proved"));
         assert!(answer.tries.len() == 2 && answer.tries.iter().all(|t| t.1 == "completes"), "{:?}", answer.tries);
     }
 }

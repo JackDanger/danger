@@ -100,7 +100,7 @@ exit. `--allow-slow-storage` makes it go on.
 
 ### Prove a model
 
-`danger prove FILE.dg` proves every invariant, lemma and transition by induction and saves the facts it needs in `FILE.proof`. `--try 'FACT'` tests a suggestion, `--check` asks only whether the saved proof is current, `--fresh` starts over and `--json` prints one object. It exits 0 when every claim is settled, 1 when a real run breaks one, 2 when a claim or fact is not proved or a proof rests on something open such as `overflow`, 3 on a refusal and 4 on invalid input. With `--check` it exits 0 when the file is current, even if a claim stays open. See [saved facts](formal-induction.md#saved-facts).
+`danger prove FILE.dg` proves every invariant, lemma and transition by induction and saves the facts it needs in `FILE.proof`. `--try 'FACT'` tests a suggestion, `--check` asks only whether the saved proof is current, `--fresh` starts over and `--json` prints one object. It exits 0 when every invariant, lemma and transition is settled, 1 when a real run breaks one, 2 when a claim or fact is not proved or a proof rests on something open such as `overflow`, 3 on a refusal and 4 on invalid input. With `--check` it exits 0 when the file is current, even if a claim stays open. It says nothing of a `property`, a `refines` or a hot `monitor`, and of `deadlock` and the other built-in claims only what the proofs need: `not_checked` names those left, and `next` is the command that decides them. See [saved facts](formal-induction.md#saved-facts).
 
 A proof gives up after 15 minutes of wall-clock time and reports the claim undecided. The work limit, not the clock, decides every verdict, so on a slow or busy machine `DANGER_PROVE_GUARD=SECONDS` lets the same proof finish.
 

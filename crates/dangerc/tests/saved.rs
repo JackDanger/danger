@@ -125,6 +125,21 @@ fn a_saved_proof_names_the_solver_that_checked_it() {
     assert!(!dir.prove(&["--check"], 0).contains("was checked with"), "a file that names no solver is as good as before");
 }
 
+/// Induction proves the invariants of this file and never looks at its `property`.
+#[test]
+fn a_proof_names_the_claims_that_it_never_looked_at() {
+    let dir = Dir::new("others", PETERSON);
+    for text in [dir.prove(&[], 0), dir.prove(&["--check"], 0)] {
+        assert!(text.contains("not checked: `no_starvation`") && !text.contains("every claim"), "{text}");
+    }
+    let first = dir.prove(&[], 0);
+    assert!(first.contains("every invariant is proved") && first.contains("next: danger check m.dg --prove"), "{first}");
+    for form in ["--json", "--brief"] {
+        let json = dir.prove(&[form], 0);
+        assert!(json.contains("\"not_checked\":[\"no_starvation\""), "{json}");
+    }
+}
+
 /// No search finds `n % 2 == 0` for this program, so only what the file says can complete the proof.
 #[test]
 fn a_search_starts_from_the_saved_facts_that_still_hold() {
@@ -133,11 +148,11 @@ fn a_search_starts_from_the_saved_facts_that_still_hold() {
     dir.prove(&["--fresh"], 2);
     dir.write("m.proof", "proof two { fact n < 4; fact n % 2 == 0; fact n != 6; fact gone == 1; }");
     let kept = dir.prove(&[], 0);
-    assert!(kept.contains("every claim is proved"), "{kept}");
+    assert!(kept.contains("every invariant is proved"), "{kept}");
     let saved = dir.proof().unwrap();
     assert!(saved.contains("fact n % 2 == 0;") && saved.matches("    fact ").count() == 1, "{saved}");
     dir.write("m.dg", &format!("shared other: u8 = 0;\nproc q {{ store other = 1; }}\n{}", odd.replace("expect", "invariant low: other <= 1;\nexpect")));
-    assert!(dir.prove(&[], 0).contains("every claim is proved"));
+    assert!(dir.prove(&[], 0).contains("every invariant is proved"));
 }
 
 #[test]
@@ -154,7 +169,7 @@ fn the_end_of_the_json_names_each_claim_that_is_not_proved() {
 fn a_proof_that_outlives_an_overflow_settles_its_claim() {
     let dir = Dir::new("ticket", TICKET);
     let first = dir.prove(&[], 0);
-    assert!(first.contains("wrote m.proof") && first.contains("every claim is proved") && first.contains("where N <= 4294967296"), "{first}");
+    assert!(first.contains("wrote m.proof") && first.contains("every invariant is proved") && first.contains("where N <= 4294967296"), "{first}");
     assert!(!dir.proof().unwrap().contains("given "), "{first}");
     let current = dir.prove(&["--check"], 0);
     assert!(current.contains("m.proof is current") && !current.contains("open: "), "{current}");
@@ -169,7 +184,7 @@ fn a_proof_up_to_an_overflow_is_saved_and_settles_nothing() {
     let first = dir.prove(&[], 2);
     assert!(first.contains("wrote m.proof") && first.contains("  + lag: given overflow"), "{first}");
     assert!(first.contains("open: `lag` is proved given `overflow`") && first.contains("next: danger check m.dg --prove"), "{first}");
-    assert!(!first.contains("every claim is proved"), "{first}");
+    assert!(!first.contains("every invariant is proved"), "{first}");
     let saved = dir.proof().unwrap();
     assert!(!saved.contains("hold ") && saved.matches("    fact ").count() <= 12, "{saved}");
     assert!(dir.prove(&[], 2).contains("m.proof is unchanged"));
@@ -327,7 +342,7 @@ invariant one: *x == 1;
 fn a_run_that_deadlocks_is_the_answer_though_every_claim_has_a_proof() {
     let dir = Dir::new("deadlock", DEADLOCK);
     let text = dir.prove(&[], 1);
-    assert!(text.contains("`deadlock` is broken") && text.contains("next: danger check m.dg") && !text.contains("every claim is proved"), "{text}");
+    assert!(text.contains("`deadlock` is broken") && text.contains("next: danger check m.dg") && !text.contains("every invariant is proved"), "{text}");
     dir.prove(&["--check"], 0);
     dir.write("m.dg", &format!("{DEADLOCK}accept deadlock: \"the test wants it\";\n"));
     dir.prove(&[], 0);

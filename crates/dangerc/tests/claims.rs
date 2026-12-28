@@ -1058,5 +1058,5 @@ property ends: eventually (a.done() && b.done()) within 6;
     let named = source.replace("got", "within");
     assert_eq!(project.run(&named.replace("a.done() within LONG", "within >= 1"), &["check"]).code, 0);
     let proved = project.run(&format!("{source}invariant told: got <= 2;\n"), &["prove"]);
-    assert!(proved.text.contains("`told`") && !proved.text.contains("`quick`"), "the prover says nothing of it: {}", proved.text);
+    assert!(proved.text.contains("`told`") && proved.text.contains("not checked: `quick`, `ends`, since"), "{}", proved.text);
 }
