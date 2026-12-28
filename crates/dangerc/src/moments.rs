@@ -10,7 +10,10 @@
 //! where nobody can tell: it cannot stop, and touches only locals that nobody else reads. Two releases
 //! in a row are one, since a lock that is free early only lets others do more.
 //!
-//! `place` decides this once, on the program that the explorer, the audit, a replayed trace and the prover all run.
+//! `place` decides this on the program that the explorer, the audit, a replayed trace and the prover all run.
+//! A lemma about messages makes steps that only the prover needs, since a search judges no lemma. A search
+//! goes without them, so its states are some of those the prover speaks of, and what is proved holds in
+//! them. A `transition` and a refinement speak of steps, so with one of these both take the same.
 use std::collections::BTreeSet;
 
 use crate::ast::{Program, Rhs, Stmt, StmtKind, Temporal};
@@ -60,9 +63,18 @@ struct Placer {
     once: crate::once::Loops,
 }
 
+/// Whether the steps show what the lemmas ask about.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Lemmas {
+    Seen,
+    Unread,
+}
+
 /// Makes a step of each `send` and `start` that must be one.
-pub fn place(program: &mut Program) {
+pub fn place(program: &mut Program, lemmas: Lemmas) {
     program.placed = true;
+    let unread = lemmas == Lemmas::Unread && program.transitions.is_empty() && program.refinements.is_empty();
+    let aside = if unread { std::mem::take(&mut program.lemmas) } else { Vec::new() };
     let mut names = BTreeSet::new();
     let mut read = |tokens: &[Token]| names.extend(tokens.windows(2).filter(|w| w[0].is(".")).map(|w| w[1].text.clone()));
     let claims = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas);
@@ -105,6 +117,7 @@ pub fn place(program: &mut Program) {
             p.body.remove(0);
         }
     }
+    program.lemmas.extend(aside);
 }
 
 /// Whether `place` made some step.

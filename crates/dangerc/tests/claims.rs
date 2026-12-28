@@ -574,7 +574,7 @@ fn a_send_is_a_step_only_where_a_claim_speaks_of_messages() {
     let plain = states(&project.run(STORES_THEN_SENDS, &["check"]));
     let quiet = STORES_THEN_SENDS.replace("send to s: M::B;", "let unread: u64 = 1; send to s: M::B; let other: u64 = unread;");
     assert_eq!(states(&project.run(&quiet, &["check"])), plain, "code of its own does not make a step");
-    for claim in ["invariant c: waiting(M::A) <= 1;", "lemma c: waiting(M::A) <= 1;", "property c: always eventually waiting(M::A) <= 1;"] {
+    for claim in ["invariant c: waiting(M::A) <= 1;", "lemma c: waiting(M::A) <= 1;\ntransition t: old.x <= x;", "property c: always eventually waiting(M::A) <= 1;"] {
         let run = project.run(&format!("{STORES_THEN_SENDS}{claim}"), &["check"]);
         assert!(run.code == 0 && states(&run) > plain, "{claim}: {plain}: {}", run.text);
     }
@@ -968,4 +968,26 @@ fn a_send_before_a_loop_that_must_run_hides_nothing() {
         }
     }
     assert!(counts.iter().all(|n| *n > 5), "{counts:?}");
+}
+
+#[test]
+fn a_lemma_makes_no_state_unless_a_claim_speaks_of_steps() {
+    let p = Project::new("lemmas");
+    let source = "enum Msg { Work, Stop }\nshared left: u8 = 3;\naux seen: u8 = 0;\nproc boss {\n    for k in 0usize..2 { send to hand[k]: Msg::Work; send to hand[k]: Msg::Stop; }\n    store left = 0;\n}\nproc hand[k in 0..2] mailbox<Msg> {\n    let mut end = false;\n    while !end { receive { Msg::Work => { aux { seen += 1; } } Msg::Stop => { end = true; } } }\n}\ninvariant few: seen <= 2;\nMORE\n";
+    let states = |more: &str| {
+        let run = p.run(&source.replace("MORE", more), &["check", "--json"]);
+        assert_eq!(run.code, 0, "{}", run.text);
+        run.text.split(r#""states":"#).nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap()
+    };
+    let lemma = "lemma waits: waiting(Msg::Work to hand) as u8 + seen <= 2;";
+    let steps = "transition grows: old.seen <= seen;";
+    let plain = states("");
+    assert_eq!(states(lemma), plain);
+    assert_eq!(states(&lemma.replace("lemma", "invariant")), states(&format!("{lemma}\n{steps}")));
+    assert!(states(&format!("{lemma}\n{steps}")) > plain);
+    if start::live_z3() {
+        // The proof covers more states than the search saw, and never fewer.
+        let run = p.run(&source.replace("MORE", lemma), &["check", "--json", "--prove"]);
+        assert_eq!((run.code, run.claim("few").starts_with("settled")), (0, true), "{}", run.text);
+    }
 }

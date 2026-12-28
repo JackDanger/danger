@@ -53,8 +53,15 @@ impl Program {
     pub fn for_build(&self, build: Only) -> Program {
         let mut program = self.only(build);
         if build == Only::Model {
-            crate::moments::place(&mut program);
+            crate::moments::place(&mut program, crate::moments::Lemmas::Seen);
         }
+        program
+    }
+
+    /// The model program with the steps that a search of it takes, which judges no lemma.
+    pub fn for_search(&self) -> Program {
+        let mut program = self.only(Only::Model);
+        crate::moments::place(&mut program, crate::moments::Lemmas::Unread);
         program
     }
 

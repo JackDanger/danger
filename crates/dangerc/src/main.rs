@@ -401,7 +401,7 @@ impl Source {
             let generate = || native::standalone(&native_program, &native_symbols, &self.facts, &self.stem);
             if marked { lexer::with_line_marks(generate) } else { generate() }
         });
-        let mut model_program = program.for_build(ast::Only::Model);
+        let mut model_program = program.for_search();
         let constraints = model_program.apply_model(model).map_err(located)?;
         let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
         let generate = || model::generate(&model_program, &symbols, &infos, &constraints, &self.stem);

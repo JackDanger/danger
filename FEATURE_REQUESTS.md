@@ -255,10 +255,6 @@ Where one does not hold yet, the gap is a request below.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
   for them, because a proof joins an unlock to the step before it, and also a `send` where
   `crates/dangerc/src/moments.rs` finds that nobody can tell. Done when the proof counts.
-- **Explore a file no further for its lemmas.** A lemma about messages makes each `send` a step for
-  the prover and for the explorer, which never judges a lemma. `check examples/termination.dg` took
-  114,707 states and 2 s without that, and 635,298 states and 12 s with it. Done when the explorer
-  takes the steps that its own claims need and both still agree on transitions.
 - **Prove that no transfer waits for ever in a long array of locks.** An array of up to 8 locks has a
   known holder for each. In a longer one, or one whose length is a param, `deadlock` stays open.
 - **Follow a second name for a mutable reference.** `let s = r; *s -= 1;`, where `r` is a lock's data or
