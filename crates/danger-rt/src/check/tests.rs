@@ -660,7 +660,7 @@ fn climb<const END: usize>(max_states: usize, fails: bool) -> Answers {
 fn the_search_past_a_failure_is_bounded_and_then_settles_nothing_else() {
     let ended = climb::<{ usize::MAX }>(usize::MAX, true);
     assert_eq!(ended.states, Some(PAST_FAILURE as u64));
-    assert!(matches!(ended.claims[0].status, Answer::Broken { .. }) && ended.growing.is_none());
+    assert!(matches!(ended.claims[0].status, Answer::Broken { .. }) && ended.growing.is_empty());
     assert!(ended.claims[1..].iter().all(|c| c.status == Answer::Unchecked && c.next == "fix `low`, then check again"));
     assert_eq!(climb::<{ usize::MAX }>(50, true).states, Some(50));
     let whole = climb::<100>(usize::MAX, true);
@@ -670,11 +670,11 @@ fn the_search_past_a_failure_is_bounded_and_then_settles_nothing_else() {
 #[test]
 fn a_cut_search_names_the_word_that_kept_growing() {
     let endless = climb::<{ usize::MAX }>(2000, false);
-    let named = Growing { word: "n".into(), to: "1999".into(), constraint: Some("n < 100".into()) };
-    assert_eq!(endless.growing, Some(named));
+    let named = Growing { word: "n".into(), to: "1999".into(), constraint: Some("n < 100".into()), sure: true };
+    assert_eq!(endless.growing, [named]);
     assert!(endless.claims.iter().all(|c| c.status == Answer::Unchecked && c.next.is_empty() && c.reason.contains("`n` kept growing, to 1999")));
     let short = climb::<{ usize::MAX }>(20, false);
-    assert!(short.growing.is_none() && short.claims[0].next == "check again with --max-states 80");
+    assert!(short.growing.is_empty() && short.claims[0].next == "check again with --max-states 80");
 }
 
 #[test]
@@ -682,18 +682,60 @@ fn only_a_word_that_moves_one_way_at_every_point_counts() {
     let run = |words: &[[i64; 5]], steady: bool| {
         let names = ["a", "w[0].k", "aux c"];
         let points: Vec<_> = (0..5).map(|at| words.iter().zip(names).map(|(w, n)| (n.to_owned(), w[at].to_string())).collect()).collect();
-        growing(&points, steady).map(|g| (g.word, g.constraint))
+        growing(&[points], steady, 1_000_000).into_iter().map(|g| (g.word, g.constraint.unwrap_or_default(), g.sure)).collect::<Vec<_>>()
     };
-    assert_eq!(run(&[[0, 9, 3, 12, 20]], true), None);
-    assert_eq!(run(&[[0, 1, 2, 3, 3]], true), None);
-    assert_eq!(run(&[[0, 5, 10, 15, 20]], false), None, "a wide search and a short way");
+    let named = |word: &str, constraint: &str, sure| (word.to_owned(), constraint.to_owned(), sure);
+    assert_eq!(run(&[[0, 9, 3, 12, 20]], true), []);
+    assert_eq!(run(&[[0, 1, 2, 3, 3]], true), []);
+    assert_eq!(run(&[[0, 2, 5, 9, 12]], false), [], "a wide search and a short way");
+    assert_eq!(run(&[[0, 5, 10, 15, 20]], false), [named("a", "a < 5", false)]);
     for far in [[0, 500, 900, 1300, 2000], [0, 0, 0, 300, 700], [0, 400, 700, 700, 700]] {
-        assert_eq!(run(&[far], false), Some(("a".into(), Some("a < 100".into()))));
+        assert_eq!(run(&[far], false), [named("a", "a < 100", true)]);
     }
-    assert_eq!(run(&[[0, 400, 300, 700, 700]], false), None);
-    assert_eq!(run(&[[0, -5, -10, -15, -20]], true), Some(("a".into(), Some("a > -5".into()))));
-    assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20]], true), Some(("w[0].k".into(), None)));
-    assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20], [1, 2, 3, 4, 5]], true), Some(("c".into(), Some("c < 2".into()))));
+    assert_eq!(run(&[[0, 400, 300, 700, 700]], false), []);
+    assert_eq!(run(&[[0, -5, -10, -15, -20]], true), [named("a", "a > -5", true)]);
+    assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20]], true), [named("w[0].k", "", true)]);
+    assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20], [1, 2, 3, 4, 5]], true), [named("c", "c < 2", true), named("w[0].k", "", true)]);
+    assert_eq!(run(&[[0; 5], [0, 1, 2, 3, 4], [1, 2, 3, 4, 5]], true), [named("c", "c < 2", true)], "a copy of `c`");
+}
+
+/// `N` counters that never wait for each other, and one that ends at 9.
+struct Apart<const N: usize>;
+impl<const N: usize> Model for Apart<N> {
+    type State = Vec<usize>;
+    fn init() -> Vec<usize> { vec![0; N + 1] }
+    fn processes(_: &Vec<usize>) -> usize { N + 1 }
+    fn process_name(pid: usize) -> String { format!("p{pid}") }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { true }
+    fn is_done(s: &Vec<usize>, pid: usize) -> bool { pid == N && s[N] == 9 }
+    fn step(s: &mut Vec<usize>, pid: usize, _: &mut Oracle) -> Status {
+        if pid == N && s[N] == 9 { return Status::Done; }
+        s[pid] += 1;
+        Status::Ran
+    }
+    fn location(_: &Vec<usize>, _: usize) -> String { "line 1: go".into() }
+    fn describe(s: &Vec<usize>) -> Vec<(String, String)> { s.iter().enumerate().map(|(k, n)| (format!("n{k}"), n.to_string())).collect() }
+    fn invariants() -> Vec<Invariant<Vec<usize>>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<Vec<usize>>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<Vec<usize>>>> { Vec::new() }
+}
+
+#[test]
+fn each_of_several_words_that_grow_side_by_side_is_named() {
+    fn named<const N: usize>(max_states: usize) -> Answers {
+        let options = Options { max_states, ..Options::default() };
+        let mut ex = Explorer::<Apart<N>>::new("apart", &options, History::new().unwrap());
+        let verdict = ex.run(&options).unwrap();
+        let answers = answers::<Apart<N>>(&verdict, ex.found.take(), ex.history.len(), &options);
+        assert_eq!(answers.growing.iter().map(|g| g.word.clone()).collect::<Vec<_>>(), (0..N).map(|k| format!("n{k}")).collect::<Vec<_>>(), "{answers:?}");
+        answers
+    }
+    named::<2>(20_000);
+    let three = named::<3>(100_000);
+    let claim = &three.claims[0];
+    assert!(claim.reason.contains("`n0`, `n1` and `n2` were still growing, to ") && claim.next.starts_with("add `constraint n0 < "), "{claim:?}");
+    assert!(claim.next.ends_with("If the program itself bounds them, check again with --max-states 400000"), "{claim:?}");
 }
 
 // The F4 shape without its lock: a process parks one statement before the release that ends

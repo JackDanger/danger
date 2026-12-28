@@ -138,9 +138,6 @@ Where one does not hold yet, the gap is a request below.
 - **Settle more past a panic.** Once a step panics or overflows, no other claim is settled, even one
   about words that the panicking process never writes (`crates/danger-rt/src/check.rs`). Done when
   such a claim is `checked` in the same run, with a proof that this is sound.
-- **Name every word that keeps a search from ending.** A cut search looks at one deep run for one
-  growing word (`growing` in `crates/danger-rt/src/check.rs`). With three independent counters it
-  names none and suggests a larger `--max-states`. Done when it names each word to bound.
 - **Give a process a local array of more than 32 elements.** `let s: [bool; 40] = [false; 40];` that lives
   across a step ends in Rust's `[bool; 40]: Default is not satisfied`, though the program is valid.
 - **Say when a break only takes behavior away.** `danger audit` calls a broken program the same if it

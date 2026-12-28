@@ -290,7 +290,7 @@ fn an_endless_search_names_the_word_that_grows_and_a_step_that_ends_it() {
     let p = Project::new("endless");
     let cut = p.run(TICKET, &["check", "--json", "--max-states", "2000"]);
     assert_eq!(cut.code, 2, "{}", cut.text);
-    assert!(cut.text.contains("`next` kept growing, to ") && cut.text.contains(r#""next":"check again with --prove, "#), "{}", cut.text);
+    assert!(cut.text.contains("`next` and `serving` kept growing, to ") && cut.text.contains(r#""next":"check again with --prove, "#), "{}", cut.text);
     assert!(!cut.text.contains(r#""next":"check again with --max-states"#), "{}", cut.text);
     if !start::live_z3() {
         return;

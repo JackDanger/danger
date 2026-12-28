@@ -25,7 +25,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::claims::{Answers, Claim, Growing, Kind, Scope, Status as Answer, ANSWERS};
+use crate::claims::{bounds, listed, Answers, Claim, Growing, Kind, Scope, Status as Answer, ANSWERS};
 use crate::oracle::{Oracle, StepLimit, STEP_FUEL};
 
 thread_local! {
@@ -321,7 +321,7 @@ struct Found {
     silent: Vec<(String, &'static str)>,
     /// How the search ended that went on past a failure.
     end: Option<Verdict>,
-    growing: Option<Growing>,
+    growing: Vec<Growing>,
 }
 
 /// What the search still asks of an invariant, transition or refinement.
@@ -362,39 +362,82 @@ impl Widths {
     }
 }
 
-/// Of the words that grew or shrank from each point of a run to the next, the one to name.
-/// `points` holds the words of the run's first state, three spaced evenly along it, and its last.
-fn growing(points: &[Vec<(String, String)>], steady: bool) -> Option<Growing> {
-    let measure = |text: &str| text.parse::<i128>().map_or((false, text.len() as i128), |n| (true, n));
-    let mut found: Option<Growing> = None;
-    for (k, (name, _)) in points.first()?.iter().enumerate() {
-        let Some(at) = points.iter().map(|p| p.get(k).map(|(_, text)| measure(text))).collect::<Option<Vec<_>>>() else { continue };
-        let (first, last) = (at[0].1, at[at.len() - 1].1);
-        let up = first < last;
-        let along = |least: i128| at.windows(2).all(|w| if up { w[1].1 - w[0].1 >= least } else { w[0].1 - w[1].1 >= least });
-        let numeric = at.iter().all(|a| a.0);
-        // In a wide search each word may move on only a part of the way, so there it has to go far.
-        let far = last.abs_diff(first) >= 256 && along(0);
-        if !(numeric || at.iter().all(|a| !a.0)) || !(steady && along(1) || far) {
-            continue;
+/// The words of a state, with their values.
+type Words = Vec<(String, String)>;
+
+/// How far one word came, at each point of each run.
+struct Way {
+    name: String,
+    plain: bool,
+    start: i128,
+    moved: Vec<Vec<i128>>,
+    up: Vec<i128>,
+    down: Vec<i128>,
+}
+
+impl Way {
+    /// None for a word whose values are of two kinds.
+    fn of(runs: &[Vec<Words>], k: usize) -> Option<Way> {
+        let measure = |text: &str| text.parse::<i128>().map_or((false, text.len() as i128), |n| (true, n));
+        let at = runs.iter().map(|run| run.iter().map(|words| Some(measure(&words.get(k)?.1))).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
+        let (numeric, start) = at[0][0];
+        if at.iter().flatten().any(|(n, _)| *n != numeric) {
+            return None;
         }
-        let step = if far { 100 } else { at[1].1.abs_diff(first).min(100) as i128 };
-        let word = name.strip_prefix("aux ").unwrap_or(name);
-        let plain = word.chars().all(|c| c.is_alphanumeric() || c == '_');
-        let constraint = (plain && numeric).then(|| match up {
-            true => format!("{word} < {}", first + step),
-            false => format!("{word} > {}", first - step),
-        });
-        let to = if numeric { last.to_string() } else { String::new() };
-        let better = constraint.is_some();
-        if found.is_none() || better {
-            found = Some(Growing { word: word.to_owned(), to, constraint });
-        }
-        if better {
-            break;
-        }
+        let moved: Vec<Vec<i128>> = at.iter().map(|run| run.iter().map(|(_, v)| v - start).collect()).collect();
+        // The furthest that any run had come by each point.
+        let furthest = |sign: i128| (0..moved[0].len()).map(|p| moved.iter().map(|run| sign * run[p]).max().unwrap_or(0)).collect();
+        let word = &runs[0][0][k].0;
+        let name = word.strip_prefix("aux ").unwrap_or(word).to_owned();
+        let plain = numeric && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        Some(Way { name, plain, start, up: furthest(1), down: furthest(-1), moved })
     }
-    found
+
+    /// Whether the word went on and on in one direction, and for sure. In a wide search each word may
+    /// move on only a part of the way, so there it has to go far.
+    fn goes(way: &[i128], steady: bool) -> Option<bool> {
+        let last = *way.last()?;
+        let each = way.windows(2).all(|w| w[1] > w[0]);
+        let far = last >= 256 && way.windows(2).all(|w| w[1] >= w[0]);
+        (steady && each || far).then_some(true).or((each && last >= 16).then_some(false))
+    }
+}
+
+/// The words that keep a search from its end, as far as some of its runs show: those that go ever
+/// further from each quarter of a run to the next. A run is given as the words of its first state,
+/// three spaced evenly along it, and its last. `states` is how many the search saw.
+fn growing(runs: &[Vec<Words>], steady: bool, states: usize) -> Vec<Growing> {
+    let words = runs.first().and_then(|run| run.first()).map_or(0, Vec::len);
+    let mut ways: Vec<Way> = (0..words).filter_map(|k| Way::of(runs, k)).collect();
+    ways.retain(|w| Way::goes(&w.up, steady).max(Way::goes(&w.down, steady)).is_some());
+    let (plain, others): (Vec<Way>, Vec<Way>) = ways.into_iter().partition(|w| w.plain);
+    // What never gets ahead of the plain words, such as a process's copy of one, ends with them.
+    let led = |w: &Way| {
+        w.moved.iter().enumerate().all(|(run, at)| {
+            at.iter().enumerate().all(|(p, far)| far.unsigned_abs() <= 2 * plain.iter().map(|w| w.moved[run][p].unsigned_abs()).sum::<u128>() + 8)
+        })
+    };
+    let independent = others.iter().filter(|w| plain.is_empty() || !led(w));
+    // Bounds within which so many words together have about as many states as were seen.
+    let most = (states as f64).powf(1.0 / plain.len().max(1) as f64).clamp(2.0, 100.0) as i128;
+    let step = |way: &[i128]| if way[way.len() - 1] >= 256 { most } else { way[1].clamp(1, most) };
+    plain
+        .iter()
+        .chain(independent)
+        .take(8)
+        .map(|w| {
+            let (rises, falls) = (Way::goes(&w.up, steady), Way::goes(&w.down, steady));
+            let above = rises.map(|_| format!("{} < {}", w.name, w.start + step(&w.up)));
+            let below = falls.map(|_| format!("{} > {}", w.name, w.start - step(&w.down)));
+            let last = if rises >= falls { w.up.last() } else { w.down.last() }.copied().unwrap_or(0);
+            Growing {
+                word: w.name.clone(),
+                to: if w.plain { (if rises >= falls { w.start + last } else { w.start - last }).to_string() } else { String::new() },
+                constraint: w.plain.then(|| above.into_iter().chain(below).collect::<Vec<_>>().join(" && ")),
+                sure: rises.max(falls) == Some(true),
+            }
+        })
+        .collect()
 }
 
 impl Found {
@@ -1028,17 +1071,21 @@ fn settle(
     };
     if !found.broken.is_empty() {
         resume = fix();
-    } else if let Some(Growing { word, to, constraint }) = &found.growing {
-        let moved = if constraint.as_ref().is_some_and(|c| c.contains('>')) { "falling" } else { "growing" };
-        let to = if to.is_empty() { String::new() } else { format!(", to {to}") };
-        stopped.push_str(&format!(". `{word}` kept {moved}{to}: unless something bounds it, no larger bound on the states is enough"));
-        resume.clear();
+    } else if !found.growing.is_empty() {
+        let all = &found.growing;
+        let names: Vec<String> = all.iter().map(|g| format!("`{}`", g.word)).collect();
+        let moved = if all.iter().all(|g| g.constraint.as_ref().is_some_and(|c| c.contains('>') && !c.contains('<'))) { "falling" } else { "growing" };
+        let to = if all.iter().any(|g| g.to.is_empty()) { String::new() } else { format!(", to {}", listed(&all.iter().map(|g| g.to.clone()).collect::<Vec<_>>())) };
+        let (it, sure) = (if all.len() == 1 { "it" } else { "them" }, all.iter().any(|g| g.sure));
+        let kept = if sure { "kept" } else if all.len() == 1 { "was still" } else { "were still" };
+        stopped.push_str(&format!(". {} {kept} {moved}{to}: unless something bounds {it}, no larger bound on the states is enough", listed(&names)));
+        resume = if sure { String::new() } else { format!("{}. If the program itself bounds {it}, {resume}", bounds(all)) };
     }
     let crashed: Vec<String> = found.crashed.iter().map(|id| format!("`{id}`")).collect();
     let scope = if found.cut > 0 { Scope::Constrained } else { Scope::Model };
     let race = found.race.take();
     let refused = race.clone().filter(|_| matches!(verdict, Verdict::NotRobust)).or(found.hidden.take());
-    let (silent, growing) = (std::mem::take(&mut found.silent), found.growing.take());
+    let (silent, growing) = (std::mem::take(&mut found.silent), std::mem::take(&mut found.growing));
     let fix = if found.broken.is_empty() { String::new() } else { resume.clone() };
     let families: BTreeSet<String> = properties.iter().map(|name| family(name).to_owned()).collect();
     named.extend(families.into_iter().map(|name| (Kind::LeadsTo, name)));
@@ -1378,20 +1425,34 @@ impl<M: Model> Explorer<M> {
         Ok(())
     }
 
-    /// The word that keeps growing along a run as deep as the search has come, if one does.
-    fn growing(&self) -> io::Result<Option<Growing>> {
+    /// The words that keep growing along the deepest runs that the search has come to.
+    fn growing(&self) -> io::Result<Vec<Growing>> {
         const DEEPEST: usize = 1 << 20;
-        let path = self.history.moves((self.history.len() - 1).min(DEEPEST))?;
-        if path.len() < 64 {
-            return Ok(None);
+        const SHORTEST: usize = 24;
+        let last = (self.history.len() - 1).min(DEEPEST);
+        let deepest = self.history.moves(last)?;
+        if deepest.len() < SHORTEST {
+            return Ok(Vec::new());
         }
-        let mut points = vec![M::describe(&M::init())];
-        self.replay(&path, &mut |number, state| {
-            if number == path.len() * points.len() / 4 {
-                points.push(M::describe(state));
+        // Of words that grow side by side each leads in other runs. All of these together take about
+        // as many steps as one run may.
+        let more = (DEEPEST / 16 / deepest.len()).min(48);
+        let mut runs = Vec::new();
+        for k in 0..=more {
+            let path = if k == 0 { deepest.clone() } else { self.history.moves(last - last / 4 * k / more)? };
+            let mut points = vec![M::describe(&M::init())];
+            self.replay(&path, &mut |number, state| {
+                while points.len() < 5 && number == path.len() * points.len() / 4 {
+                    points.push(M::describe(state));
+                }
+            });
+            if points.len() == 5 {
+                runs.push(points);
             }
-        });
-        Ok(growing(&points, self.widths.steady(self.history.len())))
+        }
+        // A short run may go one way by chance.
+        let steady = deepest.len() >= 64 && self.widths.steady(self.history.len());
+        Ok(growing(&runs, steady, self.history.len()))
     }
 
     fn remember(&mut self, state: M::State, cursor: usize) -> io::Result<()> {

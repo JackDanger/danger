@@ -198,7 +198,7 @@ pub(crate) struct Report {
     proving: bool,
     cut_short: bool,
     states: Option<u64>,
-    growing: Option<Growing>,
+    growing: Vec<Growing>,
     /// These are a specification's claims, which `--prove` and `accept` do not cover.
     spec: bool,
     /// The lemmas, which a search does not read.
@@ -400,16 +400,14 @@ impl Report {
 
     /// What to do for a claim that a longer search is no help with.
     fn beyond_search(&self) -> String {
-        let bound = |g: &Growing| match &g.constraint {
-            Some(c) => format!("add `constraint {c};` to the `model {{ .. }}` block, so that the search ends and settles this within it"),
-            None => format!("give what makes `{}` grow a bound in the `model {{ .. }}` block, and check again", g.word),
-        };
-        match &self.growing {
-            _ if !self.proving && !self.spec => "check again with --prove, which covers runs of every length".into(),
-            Some(g) if self.spec => bound(g),
-            Some(g) => format!("{}, or write `accept CLAIM: \"REASON\";` for a gap that is acceptable", bound(g)),
-            None => "give the params small values in a `model { .. }` block, and check again".into(),
+        if !self.proving && !self.spec {
+            return "check again with --prove, which covers runs of every length".into();
         }
+        if self.growing.is_empty() {
+            return "give the params small values in a `model { .. }` block, and check again".into();
+        }
+        let bound = danger_rt::claims::bounds(&self.growing);
+        if self.spec { bound } else { format!("{bound}, or write `accept CLAIM: \"REASON\";` for a gap that is acceptable") }
     }
 
     fn place(&self, line: Option<u32>) -> String {
