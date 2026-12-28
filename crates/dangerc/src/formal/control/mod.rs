@@ -21,8 +21,9 @@ mod term;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use danger_rt::claims;
@@ -48,6 +49,8 @@ const REDUCING: u64 = 200_000_000;
 /// What a search for a fact to suggest may cost, and what trying one may.
 const OFFERING: u64 = 40_000_000;
 const TRYING: u64 = 8_000_000;
+/// The claims tried at a time when each is tried by itself.
+const ABREAST: usize = 4;
 /// How many suggestions `danger prove` follows by itself, and what that may cost.
 const TURNS: usize = 10;
 const FOLLOWING: u64 = 60_000_000;
@@ -396,7 +399,7 @@ struct Attempts<'t, 'j> {
     /// Those that take an induction.
     goals: Vec<Goal<'j>>,
     /// The claims that read only params, and what became of each.
-    decided: Vec<pure::Decided<'j>>,
+    decided: Arc<Vec<pure::Decided<'j>>>,
     offsets: Vec<String>,
     guard: Instant,
     left: u64,
@@ -428,7 +431,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided, offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new() })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new() })
     }
 
     /// What the claims and `seeds` say.
@@ -708,11 +711,41 @@ impl<'t, 'j> Attempts<'t, 'j> {
         Ok((best, refusals))
     }
 
+    /// What becomes of each claim in `next`, proved beside those `carried` with the work that is
+    /// left, and what is left of it then.
+    fn beside<'p>(&self, carried: &[Goal<'j>], next: &[Goal<'j>], attempts: &[(&'p [String], Plan)], seeds: Option<&Seeds>) -> VecDeque<Result<(Best<'p>, u64), Halt>> {
+        let alone = |goal: Goal<'j>| {
+            let goals = carried.iter().copied().chain([goal]).collect();
+            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), ..*self };
+            own.first(attempts, seeds).map(|(best, _)| (best, own.left))
+        };
+        if let [goal] = next {
+            return [alone(*goal)].into();
+        }
+        #[cfg(test)]
+        let is_blind = is_blind();
+        std::thread::scope(|scope| {
+            let alone = &alone;
+            let run = |goal: Goal<'j>| {
+                scope.spawn(move || {
+                    #[cfg(test)]
+                    let _blind = blind(is_blind);
+                    alone(goal)
+                })
+            };
+            let all: Vec<_> = next.iter().map(|goal| run(*goal)).collect();
+            all.into_iter().map(|t| t.join().unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
+        })
+    }
+
     /// Goes on from `tried` one claim at a time, each with an equal part of the work, so that one
     /// that needs too much takes nothing from the others. Claims that need no helper fact are proved
     /// again beside each later one, which may rest on them. Says whether a proof holds the params.
+    ///
+    /// Several are tried at once, but they count in order, and only those tried beside every claim
+    /// carried by then. So the outcome is that of one after another.
     fn each(&mut self, tried: &mut Tried, attempts: &[(&[String], Plan)], seeds: Option<&Seeds>) -> Result<bool, Halt> {
-        let goals = std::mem::take(&mut self.goals);
+        let goals = self.goals.clone();
         let bare = Plan { source: Source::Given(Vec::new()), reduce: self.job.reduce, say: Say::Steps };
         let attempts: Vec<(&[String], Plan)> = [(&[][..], bare)].into_iter().chain(attempts.iter().cloned()).collect();
         let passes = |f: &Finding| f.severity == super::Severity::Pass;
@@ -720,14 +753,22 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut carried: Vec<Goal<'_>> = settled.iter().map(|g| goals[*g]).collect();
         let mut few: ByClaim = settled.iter().map(|g| (goals[*g].name.to_owned(), Vec::new())).collect();
         let mut holds = false;
-        for &g in &rest {
-            if tried.refuted.contains_key(&g) {
-                continue;
+        let share = self.job.budget / 2 / rest.len().max(1) as u64;
+        let mut rest: VecDeque<usize> = rest.into_iter().filter(|g| !tried.refuted.contains_key(g)).collect();
+        // Those tried beside the carried claims as they are now, and how many to try at a time.
+        let (mut ready, mut most) = (VecDeque::new(), 1);
+        while let Some(g) = rest.pop_front() {
+            if ready.is_empty() {
+                let next: Vec<Goal<'_>> = [g].iter().chain(&rest).take(most).map(|g| goals[*g]).collect();
+                self.left = share;
+                ready = self.beside(&carried, &next, &attempts, seeds);
+                most = (2 * most).min(ABREAST);
             }
-            (self.goals, self.refuted, self.left) = (carried.clone(), BTreeMap::new(), self.job.budget / 2 / rest.len() as u64);
-            self.goals.push(goals[g]);
             let place = carried.len();
-            let (Some((mut alone, pinned)), _) = self.first(&attempts, seeds)? else { continue };
+            let Some(done) = ready.pop_front() else { continue };
+            let (best, left) = done?;
+            self.left = left;
+            let Some((mut alone, pinned)) = best else { continue };
             tried.findings[g] = alone.findings.swap_remove(place);
             tried.broken |= alone.broken;
             if let Some(failure) = alone.failed.remove(&place) {
@@ -742,6 +783,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             holds |= !pinned.is_empty();
             if alone.helpers.is_empty() && pinned.is_empty() {
                 carried.push(goals[g]);
+                (ready, most) = (VecDeque::new(), 1);
             }
             for (claim, facts) in alone.facts.few.into_iter().flatten() {
                 let of = few.entry(claim).or_default();
@@ -754,7 +796,6 @@ impl<'t, 'j> Attempts<'t, 'j> {
             tried.facts.held = alone.facts.held;
             tried.helpers.extend(alone.helpers);
         }
-        self.goals = goals;
         self.refuted.clone_from(&tried.refuted);
         self.helpers.clone_from(&tried.helpers);
         tried.facts.few = Some(few);
@@ -925,7 +966,7 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             report => report?,
         }
     };
-    for d in &all.decided {
+    for d in all.decided.iter() {
         report.findings.insert(d.place.min(report.findings.len()), d.finding.clone());
     }
     report.proved &= all.decided.iter().all(|d| d.proved);

@@ -233,8 +233,6 @@ Where one does not hold yet, the gap is a request below.
   Done when an interpreter that shares nothing with the prover takes the run's own steps in 10 ms.
 - **Say which params a limited proof covers.** The ticket lock's `exclusion` holds for
   `N <= 4294967296`, and the text report says "the model's values". Only the JSON `reason` has the limit.
-- **Stop proving sooner.** `check gzippy_ring.dg --prove` took 165 s on a busy machine and proved
-  nothing beyond the 3,514 states that the search had covered. Done when it takes a few seconds.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
   for them, because a proof joins an unlock to the step before it, and also a `send` where
   `crates/dangerc/src/moments.rs` finds that nobody can tell. Done when the proof counts.
@@ -277,19 +275,15 @@ Where one does not hold yet, the gap is a request below.
   `--try 'FACT'`, it is often because the reason is `n % 2 == 0`, `sent - taken <= 4` or
   `turn == i as u8`. Done when following `next:` closes `WINDOW` and `EVENS` in
   `crates/dangerc/src/formal/control/saved/tests.rs`.
-- **Prove large models in seconds.** On a busy machine `danger prove --fresh` took 241 s for
-  `examples/mpmc_queue.dg` and 12 s for `gzippy_ring.dg`, and `check --prove` gave up on five claims
-  of `postgres_fastpath.dg` after 11 minutes. The recheck of the queue takes 18 CPU-seconds, and
-  took 4 when it covered one size. At load 11 a recheck of `gzippy_ring` took 12 s and of the queue
-  18 s: 1,156 and 562 queries to Z3, hardly one asked twice, and two or three solvers busy at a time.
-  Kept answers help only the second time. Fewer questions would, or an even spread over the cores.
-  Done when finding takes under 10 s and checking under 1 s.
+- **Prove large models in seconds.** `check --prove` gives up on eleven claims of
+  `examples/postgres_fastpath.dg` after 36 CPU-seconds, 41 s at load 40. A recheck with kept answers
+  takes 2.7 CPU-seconds for `mpmc_queue.dg` and 1.5 for `gzippy_ring.dg`, most of it in Danger and not
+  Z3. Done when finding takes under 10 s and checking under 1 s on an idle machine.
 - **Prove a whole package.** `danger prove` takes one file, so CI needs a loop to run `--check` on
   every `.proof` in a project.
-- **Prove claims that read state in parallel.** Claims about params alone are now decided side by
-  side, but invariants that read shared state still share one budget, and each is proved again
-  beside later ones. Done when claims over disjoint state are proved independently on separate
-  cores.
+- **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too
+  much, go four at a time. The attempts before that still take all claims at once and share one
+  budget. Done when claims over disjoint state never share an attempt.
 - **Check a proof with a second solver.** A proof that a project builds on rests on one z3 build.
   Done when `danger prove --check --solver cvc5` (or a second z3 version) replays a `.proof` file's
   queries, and a claim counts as proved only when both say `unsat`.
