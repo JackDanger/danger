@@ -3742,8 +3742,8 @@ fn sized_by_context(e: &Expr, flips: bool) -> bool {
         ExprKind::Unary('-', e) => inner(e),
         ExprKind::Binary(op, a, b) if matches!(op.as_str(), "<<" | ">>") => inner(a) || loose(a) && !loose(b),
         ExprKind::Binary(op, a, b) => !COMPARES.contains(&op.as_str()) && (inner(a) || inner(b)),
-        ExprKind::If(_, then, Some(otherwise)) => then.value.as_ref().is_some_and(|v| inner(v)) || inner(otherwise),
-        ExprKind::Block(b) => b.value.as_ref().is_some_and(|v| inner(v)),
+        ExprKind::If(_, then, Some(otherwise)) => then.value.as_ref().is_some_and(inner) || inner(otherwise),
+        ExprKind::Block(b) => b.value.as_ref().is_some_and(inner),
         _ => false,
     }
 }
