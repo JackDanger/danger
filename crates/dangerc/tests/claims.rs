@@ -1004,3 +1004,25 @@ fn a_lemma_makes_no_state_unless_a_claim_speaks_of_steps() {
         assert_eq!((run.code, run.claim("few").starts_with("settled")), (0, true), "{}", run.text);
     }
 }
+
+#[test]
+fn a_spec_that_never_ends_is_searched_up_to_what_the_program_reaches() {
+    let project = Project::new("within");
+    let source = "shared n: u64 = 0;
+proc p { for i in 0u64..5 { fetch n += 1; } }
+spec Count {
+    var n: u64 = 0;
+    fair action up() { n += 1; }
+    invariant small: n < 2_000_000;
+    property moves: n == 0 leads_to n == 1;
+}
+refines Count { n: n }
+";
+    let run = project.run(source, &["check", "--spec", "Count"]);
+    assert!(run.code == 0 && run.text.contains("up to the 6 states that the program's states map to"), "{}", run.text);
+    assert!(run.text.contains("constraint") && states(&run) == 7, "one state past them is checked: {}", run.text);
+    let own = project.run(source, &["check", "--spec", "Count", "--", "--max-states", "90"]);
+    assert!(own.code == 2 && !own.text.contains("the program's states map to"), "{}", own.text);
+    // What the program does not reach is searched as well, as far as the search goes.
+    assert_eq!(project.run(&source.replace("2_000_000", "50"), &["check", "--spec", "Count"]).code, 1);
+}

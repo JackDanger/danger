@@ -253,7 +253,7 @@ pub fn generated(
         out.push_str(&monitor_code(monitor));
     }
     for spec in &program.specs {
-        out.push_str(&spec_code(spec)?);
+        out.push_str(&spec_code(spec, program.refinements.iter().any(|r| r.spec == spec.name))?);
     }
 
     let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers, &points)).collect::<Result<Vec<_>>>()?;
@@ -308,7 +308,12 @@ pub fn generated(
     }
     writeln!(out, "            __check::<__TheModel>(\"{name}\", options)\n        }}").unwrap();
     for spec in &program.specs {
-        writeln!(out, "        Some(\"{0}\") => __check::<__{0}SpecModel>(\"spec {0}\", options),", spec.name).unwrap();
+        let options = if program.refinements.iter().any(|r| r.spec == spec.name) {
+            format!("danger_rt::Options {{ within: Some(|| {{ let reached = __within_{}(); (reached.states.len(), reached.all) }}), ..options }}", spec.name)
+        } else {
+            "options".to_owned()
+        };
+        writeln!(out, "        Some(\"{0}\") => __check::<__{0}SpecModel>(\"spec {0}\", {options}),", spec.name).unwrap();
     }
     out.push_str("        Some(other) => {\n            eprintln!(\"no spec named {other}\");\n            std::process::exit(2);\n        }\n    }\n}\n");
     Ok(out)
@@ -1480,7 +1485,7 @@ fn monitor_code(m: &Monitor) -> String {
 /// A spec: its state struct, one successor function per action (each parameter ranges over its
 /// domain, evaluated in the state before the step), and a model with one process per action, so
 /// `danger check --spec NAME` explores it as TLC would and `fair` actions get their fairness.
-fn spec_code(spec: &Spec) -> Result<String> {
+fn spec_code(spec: &Spec, refined: bool) -> Result<String> {
     let n = &spec.name;
     let mut out = format!("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct {n} {{\n");
     for v in &spec.vars {
@@ -1558,7 +1563,18 @@ fn spec_code(spec: &Spec) -> Result<String> {
     out.push_str("        ]\n    }\n    fn properties() -> Vec<__LeadsTo<Self::State>> {\n        let mut all = Vec::new();\n");
     let props = properties_code(&spec.properties, &view, n).replace("__is_initial(__s)", &format!("*__s == {n}::init()"));
     out.push_str(&props);
-    out.push_str("        all\n    }\n    fn refinements() -> Vec<Box<dyn __Refinement<Self::State>>> { Vec::new() }\n}\n\n");
+    out.push_str("        all\n    }\n    fn refinements() -> Vec<Box<dyn __Refinement<Self::State>>> { Vec::new() }\n");
+    if refined {
+        writeln!(
+            out,
+            "    fn constraints() -> Vec<__Invariant<{n}>> {{\n        match __WITHIN_{n}.get() {{\n            Some(reached) => vec![__Invariant {{ name: \"a state of the program\".to_string(), holds: Box::new(|s| reached.states.contains(s)) }}],\n            None => Vec::new(),\n        }}\n    }}"
+        )
+        .unwrap();
+    }
+    out.push_str("}\n\n");
+    if refined {
+        writeln!(out, "static __WITHIN_{n}: std::sync::OnceLock<danger_rt::check::within::Reached<{n}>> = std::sync::OnceLock::new();\n\nfn __within_{n}() -> &'static danger_rt::check::within::Reached<{n}> {{ __WITHIN_{n}.get_or_init(|| danger_rt::check::within::reached::<__TheModel, {n}>(refmap_{n})) }}\n").unwrap();
+    }
     Ok(out)
 }
 

@@ -150,9 +150,6 @@ Where one does not hold yet, the gap is a request below.
   past 50M states (`retire_at_cover.dg`, first form). Folding every actor into one `world` process with a
   single `choose(0..63)` per step brought the default to 428,659 states. Done when a value chosen and
   read in the same step is not stored, and dead locals are dropped at each step.
-- **Finish checking a `spec` whose actions are unbounded.** A standalone `spec` with an action
-  that can always fire never ends, so `part_lifecycle_design.dg` adds a guard only to stop it.
-  Done when the explorer bounds a spec by the implementation it is refined from.
 
 ### Prover
 

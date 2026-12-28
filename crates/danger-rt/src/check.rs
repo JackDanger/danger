@@ -13,6 +13,7 @@ mod graph;
 mod history;
 mod memory;
 mod symmetry;
+pub mod within;
 use graph::{Flags, GoalCuts, Graph};
 #[doc(hidden)]
 pub mod erased;
@@ -696,6 +697,9 @@ pub struct Options {
     /// `--until A,B`: end the search once a run has broken each of these claims, or once the first
     /// claim to break is another one. With no names, as in `--first-failure`, any claim ends it.
     pub until: Option<Vec<String>>,
+    /// Sets the constraint of a `spec` that does not end, and says how many states it allows and
+    /// whether they are all of the program's. See [`within`].
+    pub within: Option<fn() -> (usize, bool)>,
 }
 
 /// Whether reading older states back from disk has taken over a minute and most of the time since
@@ -714,6 +718,7 @@ impl Default for Options {
             allow_slow_storage: false,
             slow_storage: reads_dominate,
             until: None,
+            within: None,
         }
     }
 }
@@ -953,7 +958,22 @@ pub fn check<M: Model>(name: &str, options: Options) {
                 Err(error) => (unavailable(error), Found::default(), 0),
                 Ok(history) => {
                     let mut explorer = Explorer::<M>::new(name, &options, history);
-                    let verdict = explorer.run(&options).unwrap_or_else(unavailable);
+                    let bound = options.within.filter(|_| options.max_states == usize::MAX);
+                    if bound.is_some() {
+                        explorer.limit = within::FREE;
+                    }
+                    let mut verdict = explorer.run(&options).unwrap_or_else(unavailable);
+                    if let (Some(bound), Verdict::Incomplete) = (bound, &verdict) {
+                        let (states, all) = bound();
+                        within::say(name, states, all);
+                        (verdict, explorer) = match History::new() {
+                            Err(error) => (unavailable(error), explorer),
+                            Ok(history) => {
+                                let mut explorer = Explorer::<M>::new(name, &options, history);
+                                (explorer.run(&options).unwrap_or_else(unavailable), explorer)
+                            }
+                        };
+                    }
                     (verdict, explorer.found.take(), explorer.history.len())
                 }
             };
