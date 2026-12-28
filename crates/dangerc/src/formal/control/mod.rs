@@ -967,6 +967,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// are written. Whatever is returned was proved again from its text alone. Otherwise says why
     /// nothing can be saved.
     fn kept(&mut self, found: &Found, held: &[String]) -> Result<Result<(ByClaim, Vec<Finding>), String>, Halt> {
+        self.counts.clear();
         let together = |facts: &ByClaim| -> Vec<Fact> { facts.values().flatten().cloned().collect() };
         if let Some(few) = &found.few {
             if let Ok(tried) = self.again(&together(few), held, None)? {

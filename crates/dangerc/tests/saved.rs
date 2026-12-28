@@ -145,6 +145,40 @@ fn a_proof_names_the_claims_that_it_never_looked_at() {
     }
 }
 
+/// Both solvers have to say the same of every question. A script stands in for the other one.
+#[cfg(unix)]
+#[test]
+fn a_second_solver_has_to_agree_with_every_step() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Dir::new("second", TWICE);
+    dir.prove(&[], 0);
+    let other = dir.0.join("Cargo.lock");
+    let says = |answer: &str| {
+        let script = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'This is cvc5 version 9.9'; exit; fi\ncat > /dev/null\necho {answer}\n");
+        fs::write(&other, script).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        dir.run("prove", &["--check", "--solver", other.to_str().unwrap()])
+    };
+    let (code, text) = says("unsat");
+    assert!(code == 0 && text.contains("cvc5 9.9 agrees with z3") && text.contains("m.proof is current"), "{text}");
+    let (code, text) = says("sat");
+    assert!(code == 2 && text.contains("cvc5 9.9 contradicts z3") && text.contains("does not count"), "{text}");
+    let (code, text) = says("unknown");
+    assert!(code == 2 && text.contains("does not confirm") && text.contains("it answers unknown"), "{text}");
+    fs::remove_file(&other).unwrap();
+    let (code, text) = dir.run("prove", &["--solver", "cvc5"]);
+    assert!(code == 4 && text.contains("goes with --check"), "{text}");
+}
+
+/// The search counts processes at more places than the facts it saves name, and those have to do alone.
+#[test]
+fn a_proof_that_counts_processes_is_current_once_saved() {
+    let crowd = "param N: usize = 4;\nmodel { N = 2; }\nshared inside: u64 = 0;\nproc p[i in 0..N] { loop { fetch inside += 1; label cs; fetch inside -= 1; } }\ninvariant few: inside <= N as u64;\n";
+    let dir = Dir::new("crowd", crowd);
+    assert!(dir.prove(&[], 0).contains("wrote m.proof"));
+    assert!(dir.prove(&["--check"], 0).contains("m.proof is current"));
+}
+
 /// No search finds `n % 2 == 0` for this program, so only what the file says can complete the proof.
 #[test]
 fn a_search_starts_from_the_saved_facts_that_still_hold() {

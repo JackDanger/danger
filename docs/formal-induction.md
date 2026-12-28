@@ -501,6 +501,7 @@ Two questions have separate answers.
 |---|---|---|
 | Is every claim settled? | `danger prove lock.dg` or `danger check lock.dg --prove` | Each claim is proved, so is everything its proof rests on, and no run was found that breaks `panic`, `overflow` or `deadlock` |
 | Is the saved proof current? | `danger prove lock.dg --check` | The saved facts alone prove every claim, given no more and no less than the file says, and none is stale |
+| Does another solver agree? | `danger prove lock.dg --check --solver cvc5` | It answers every question that the proof rests on as z3 did |
 
 Once the declared claims are proved, `danger prove` also reports `panic`,
 `overflow`, `deadlock` and `leak`. If a real run breaks one, that is the answer: it exits 1,
@@ -514,6 +515,15 @@ current and `danger check --prove` to decide the claims. In `--json`, `saved`
 answers the second question and `open` lists what the first still lacks. A `property`, a
 `refines` and any other claim that no proof here speaks of is named as `not_checked`, and `next` is the
 command that decides it.
+
+### Ask a second solver
+
+`danger prove FILE.dg --check --solver PROGRAM` first checks the saved proof with the pinned z3. Then it puts each
+question that z3 answered `unsat` to `PROGRAM`, which is cvc5 or another version of z3, in a new process and
+without z3's settings. The proof counts only if every answer is `unsat` again. A question that it answers
+`sat`, or not at all within its limits, ends the command with exit code 2 and is kept in a `.smt2` file, which
+the message names. This guards against a fault in one solver. It says nothing of how Danger turns a program into
+questions, which [real runs](#holding-the-engines-to-real-runs) test.
 
 ### Suggest a fact
 

@@ -174,6 +174,13 @@ Where one does not hold yet, the gap is a request below.
   and 66 s, on a busy machine. Done when a query encodes only the messages that its step sends or reads.
 - **Save facts about who sent a waiting message.** The search can use the sender of a message that waits
   in an `unordered` mailbox, but no claim can say it, so `danger prove` saves nothing for such a proof.
+- **Name a removed place alike in `check` and `prove`.** `danger check` rejects `x.at("LOCATION")` in a lemma once its
+  reduction removes that place, and `danger prove` accepts it. Done when both accept it.
+- **Take `.mine` in the AnTT half.** `danger check stale_generation.dg --prove` refuses the file, because the
+  AnTT translation cannot read a process's local through `.mine`. Done when it proves there too.
+- **Confirm `mpmc_queue` with cvc5.** `danger prove examples/mpmc_queue.dg --check --solver cvc5` confirms 325 of
+  its 336 questions, and 11 of them, which divide by a param, get no answer in a minute. The other
+  examples with a saved proof are confirmed whole.
 - **Carry every settled claim to the next.** When all claims together are too much, each gets a part
   of the work, and one that needed no helper fact is assumed for those after it, proved again beside
   them. One that needed facts is not carried. Done when it is, with its facts, and `given` names it.
@@ -233,9 +240,6 @@ Where one does not hold yet, the gap is a request below.
 - **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too
   much, go four at a time. The attempts before that still take all claims at once and share one
   budget. Done when claims over disjoint state never share an attempt.
-- **Check a proof with a second solver.** A proof that a project builds on rests on one z3 build.
-  Done when `danger prove --check --solver cvc5` (or a second z3 version) replays a `.proof` file's
-  queries, and a claim counts as proved only when both say `unsat`.
 - **Refuse what rustc refuses.** `danger prove` proves `fn f(a: u64) -> [u64; 4] { let mut o: [u64; 5]
   = [0; 5]; o[0] = a; o }` with a claim about `f`, where `danger check` stops at rustc's "mismatched
   types". So `audit --mutate` type-checks each mutant of a literal with rustc, about 0.3 s each. Done

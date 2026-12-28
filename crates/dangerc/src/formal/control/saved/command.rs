@@ -12,12 +12,13 @@ use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Halt, 
 use super::clause::general::{general, Reach, Set};
 use super::{beside, clause, package, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
+use super::super::solver::second::{self, Replayed, Second};
 use crate::cli::brief;
 use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--json | --brief], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--fresh] [--json | --brief]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--json | --brief], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--json | --brief]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -36,6 +37,8 @@ struct Request {
     model: Option<String>,
     spec: Option<String>,
     check: bool,
+    /// Another solver that has to agree with every step of the proof.
+    solver: Option<String>,
     fresh: bool,
     json: bool,
     /// The work that may go into the suggested facts before the whole search starts from them.
@@ -81,6 +84,7 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             "--model" => out.model = Some(value("a name")?),
             "--spec" => out.spec = Some(value("a name")?),
             "--check" => out.check = true,
+            "--solver" => out.solver = Some(value("a program, such as cvc5")?),
             "--fresh" => out.fresh = true,
             "--json" | "--brief" => out.json = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option `{arg}`. {USAGE}")),
@@ -93,6 +97,9 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
     }
     if out.check && (out.fresh || !out.tries.is_empty()) {
         return Err("--check only reads the saved proof, so it takes neither --try nor --fresh".into());
+    }
+    if out.solver.is_some() && !out.check {
+        return Err("--solver replays a saved proof, so it goes with --check".into());
     }
     out.variants = sorted(&out.variants);
     Ok(out)
@@ -212,7 +219,14 @@ fn answer(request: &Request) -> Result<Answer, String> {
     if let Some(f) = findings.iter().find(|f| f.severity == Severity::Error) {
         return Ok(Answer { code: UNDECIDED, headline: f.message.clone(), ..Answer::default() });
     }
+    let second = request.solver.as_deref().map(Second::find).transpose()?;
+    if second.is_some() {
+        second::record();
+    }
     let mut out = decide(request, &source.stem, &program)?;
+    if let Some(second) = second.filter(|_| out.code == SETTLED) {
+        agreed(&mut out, &second);
+    }
     let run = crate::Invocation { command: "prove".into(), file: request.file.clone(), variants: request.variants.clone(), model: request.model.clone(), ..crate::Invocation::default() };
     claims::confirm(&mut out.findings, &source, &run);
     for (fact, result, why) in out.tries.iter_mut().filter(|t| t.1 == "false") {
@@ -261,7 +275,17 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
         if scalar.iter().all(|f| f.severity != Severity::Error) && !relates_weak(program, lowered.is_ok()) {
             let mut out = Answer { saved: Some("not_needed"), ..Answer::default() };
             let mut scalar = scalar;
-            scalar.extend(alongside(&Job::new(module, program, &request.variants, scale(BUDGET))));
+            let job = Job::new(module, program, &request.variants, scale(BUDGET));
+            if request.solver.is_some() {
+                // The other engine keeps no questions to put to a second solver.
+                let report = entire(&job).map_err(|halt| halt.to_string())?;
+                if !report.proved {
+                    return Ok(unsettled(out, report, "the proof without helper facts is not one that another solver can replay"));
+                }
+                scalar = report.findings;
+            } else {
+                scalar.extend(alongside(&job));
+            }
             concluded(request, &mut out, program, scalar);
             if request.check {
                 out.code = SETTLED;
@@ -345,6 +369,30 @@ pub fn again(path: &Path, variants: &[String]) -> String {
 fn unsettled(out: Answer, report: Report, headline: &str) -> Answer {
     let next = report.next.filter(|_| !report.broken);
     Answer { code: if report.broken { BROKEN } else { UNDECIDED }, headline: headline.into(), findings: report.findings, offer: report.offer, next, ..out }
+}
+
+/// Counts a proof only if `second` answers every question that it rests on as z3 did.
+fn agreed(out: &mut Answer, second: &Second) {
+    let Replayed { asked, against, open } = second.replay();
+    let first = super::solver();
+    if asked == 0 {
+        out.notes.push(format!("the proof asks no solver anything, so {} had nothing to replay", second.name));
+        return;
+    }
+    let name = &second.name;
+    let question = against.first().or(open.first().map(|(q, _)| q)).map(|q| super::super::solver::keep(q));
+    let kept = question.flatten().map_or_else(String::new, |f| format!("; the first of them is in {}", f.display()));
+    if !against.is_empty() {
+        (out.code, out.saved) = (UNDECIDED, Some("contradicted"));
+        out.headline = format!("{name} contradicts {first} on {} of {asked} questions, so this proof does not count{kept}", against.len());
+        out.next = None;
+    } else if let Some((_, why)) = open.first() {
+        (out.code, out.saved) = (UNDECIDED, Some("not_replayed"));
+        out.headline = format!("{name} does not confirm {} of {asked} questions: {why}{kept}", open.len());
+        out.next = None;
+    } else {
+        out.notes.push(format!("{name} agrees with {first} on all {asked} questions that the proof rests on"));
+    }
 }
 
 /// Whether the saved proof alone still proves every claim.

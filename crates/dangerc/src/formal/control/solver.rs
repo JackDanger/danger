@@ -2,6 +2,7 @@
 //! failure. Searches are limited in units of work, which Z3 counts alike on every machine.
 
 mod answers;
+pub mod second;
 mod talk;
 mod tiring;
 mod whole;
@@ -60,6 +61,15 @@ pub fn labelled<R>(label: &str, f: impl FnOnce() -> R) -> R {
     let out = f();
     LABEL.with(|l| *l.borrow_mut() = before);
     out
+}
+
+/// Writes a question to where `DANGER_PROVE_DUMP` says, or else beside other temporary files.
+pub fn keep(question: &str) -> Option<std::path::PathBuf> {
+    let dir = dumps().map_or_else(std::env::temp_dir, Into::into);
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join(format!("danger-question-{}.smt2", std::process::id()));
+    std::fs::write(&file, format!("(set-logic ALL)\n{question}(check-sat)\n")).ok()?;
+    Some(file)
 }
 
 /// The directory that `DANGER_PROVE_DUMP` names.
@@ -401,6 +411,9 @@ impl Solver {
                 }
                 asked => asked?,
             };
+            if verdict == Verdict::Unsat {
+                second::note(&self.script);
+            }
             if verdict != Verdict::Unknown {
                 self.answered = command;
                 return Ok(verdict);
