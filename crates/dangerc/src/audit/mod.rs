@@ -15,7 +15,7 @@ use std::time::Instant;
 use crate::ast::{Expectation, Only, Program, Property, StmtKind, Temporal, Tokens, Verdict};
 use crate::lexer::render;
 use crate::sema::{self, free_identifiers};
-use crate::{helpers, lexer, located, parser, quick, write_if_changed, Source, CHECKER_PROFILE};
+use crate::{helpers, lexer, located, quick, write_if_changed, Source, CHECKER_PROFILE};
 use breaks::Break;
 
 /// How a broken program differs from the original, step by step.
@@ -373,7 +373,7 @@ fn lowered(source: &Source, audit: &mut Audit, claims: &[Suggestion]) -> Result<
     let program = if claims.is_empty() {
         source.program.clone()
     } else {
-        parser::parse(lexer::lex(&text).map_err(at)?).map_err(at)?
+        crate::parsed(&text, &source.file).map_err(at)?
     };
     program.check_inlined().map_err(at)?;
     let mut program = helpers::with_sources(&program, &source.file).map_err(at)?.for_build(Only::Model);

@@ -15,6 +15,7 @@ mod formal;
 mod gen;
 mod go;
 mod hidden;
+mod imports;
 mod home;
 mod helpers;
 mod inline;
@@ -342,6 +343,11 @@ enum Tier {
     Optimized,
 }
 
+/// The program that `text` in the place of `file` declares.
+fn parsed(text: &str, file: &Path) -> diag::Result<Program> {
+    parser::parse(imports::resolve(lexer::lex(text)?, file)?)
+}
+
 /// A parsed `.dg` file and where its generated crate lives.
 #[derive(Clone)]
 struct Source {
@@ -368,8 +374,7 @@ impl Source {
     fn of_text(file: &Path, text: String) -> Result<Source, String> {
         let stem = sanitize_crate_name(file.file_stem().and_then(|s| s.to_str()).unwrap_or("model"));
         let display = file.display().to_string();
-        let tokens = lexer::lex(&text).map_err(|e| located(&display, &text, e))?;
-        let program = parser::parse(tokens).map_err(|e| located(&display, &text, e))?;
+        let program = parsed(&text, file).map_err(|e| located(&display, &text, e))?;
         let mut variants: Vec<String> = program.variants.iter().map(|v| v.name.clone()).collect();
         variants.sort();
         let home = Home::find()?;

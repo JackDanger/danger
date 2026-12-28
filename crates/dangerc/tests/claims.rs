@@ -800,3 +800,39 @@ fn a_type_error_in_a_package_is_told_in_the_model_without_cargo() {
         assert!(!run.text.contains("check.rs") && !p.0.join("cache/danger-build/release").exists(), "{args:?}: {}", run.text);
     }
 }
+
+/// The functions that ship stand in one file and the claims about them in another.
+#[test]
+fn claims_read_the_functions_of_another_file() {
+    let p = Project::new("imports");
+    let decisions = |more: &str| format!("const LIMIT: u32 = 4;\nenum Side {{ Left, Right }}\nimpl Side {{ fn step(&self) -> u32 {{ match self {{ Side::Left => 1, Side::Right => 2 }} }} }}\n\
+        pub fn room(n: u32) -> bool {{ n < LIMIT{more} }}\npub fn next(n: u32) -> u32 {{ if room(n) {{ n + 1 }} else {{ n }} }}\nfn side() -> u32 {{ Side::Right.step() }}\nfn unused() -> u32 {{ missing() }}\n");
+    let claims = "use decisions::{next};\nshared x: u32 = 0;\nproc p { loop { let v = load x; store x = next(v); } }\ninvariant small: x <= 4;\nexpect [] => pass;\n";
+    fs::write(p.0.join("decisions.dg"), decisions("")).unwrap();
+    for command in ["check", "test", "prove"] {
+        let run = p.run(claims, &[command]);
+        assert_eq!(run.code, 0, "{command}: {}", run.text);
+    }
+    let kept = p.run(claims, &["prove", "--check"]);
+    assert!(kept.code == 0, "{}", kept.text);
+    let sided = p.run(&claims.replace("{next}", "{next, side}").replace("next(v)", "next(v) + side() - 2"), &["check"]);
+    assert_eq!(sided.code, 0, "{}", sided.text);
+    fs::write(p.0.join("decisions.dg"), decisions(" + 1")).unwrap();
+    for args in [&["check"][..], &["prove", "--check"]] {
+        assert_ne!(p.run(claims, args).code, 0, "{args:?} reads the functions as they are now");
+    }
+    for (source, why) in [
+        (claims.replace("{next}", "{gone}"), "m.dg:1: ./decisions.dg declares no function, constant or type `gone`"),
+        (claims.replace("{next}", "{next as f}"), "name each item as it is there"),
+        (format!("{claims}const LIMIT: u32 = 9;\n"), "need its `LIMIT`, and this file has another `LIMIT`"),
+    ] {
+        let run = p.run(&source, &["check"]);
+        assert!(run.code == 4 && run.text.contains(why.trim_start_matches("m.dg:1: ./")), "{why}\n{}", run.text);
+    }
+    fs::write(p.0.join("other.dg"), "const LIMIT: u32 = 7;\nfn other(n: u32) -> bool { n < LIMIT }\n").unwrap();
+    let both = p.run(&format!("use other::other;\n{claims}"), &["check"]);
+    assert!(both.code == 4 && both.text.contains("another `LIMIT`"), "{}", both.text);
+    fs::write(p.0.join("other.dg"), "use m::next;\nshared y: u8 = 0;\nfn other() -> u8 { load y }\n").unwrap();
+    let around = p.run(&format!("use other::other;\n{claims}"), &["check"]);
+    assert!(around.code == 4 && around.text.contains("uses this file in turn"), "{}", around.text);
+}

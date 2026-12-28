@@ -38,7 +38,7 @@ fn breaks_of(text: &str) -> Vec<String> {
 }
 
 fn remarks_of(text: &str) -> Vec<(String, u32)> {
-    let program = parser::parse(lexer::lex(text).unwrap()).unwrap();
+    let program = crate::parser::parse(lexer::lex(text).unwrap()).unwrap();
     remarks(&program).into_iter().map(|r| (r.id, r.line)).collect()
 }
 

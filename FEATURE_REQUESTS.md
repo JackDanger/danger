@@ -314,10 +314,6 @@ Where one does not hold yet, the gap is a request below.
 - **Check a proof with a second solver.** A proof that a project builds on rests on one z3 build.
   Done when `danger prove --check --solver cvc5` (or a second z3 version) replays a `.proof` file's
   queries, and a claim counts as proved only when both say `unsat`.
-- **Make claims about another file's functions.** A project that keeps its decisions in one `.dg`
-  file and its claims in another has to paste the functions in front of the claims with a script,
-  and check by hand that the pasted bodies are the ones that ship. Done when a claims file can
-  `use decisions::{f, g};` from another `.dg` file and `check`, `prove` and `.proof` files follow it.
 - **Refuse what rustc refuses.** `danger prove` proves `fn f(a: u64) -> [u64; 4] { let mut o: [u64; 5]
   = [0; 5]; o[0] = a; o }` with a claim about `f`, where `danger check` stops at rustc's "mismatched
   types". So `audit --mutate` type-checks each mutant of a literal with rustc, about 0.3 s each. Done

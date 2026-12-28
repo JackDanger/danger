@@ -80,6 +80,15 @@ that a model has no such state. Declare what changes `shared`.
   These belong to the receiver, because that is where a network's behavior is observed. The
   native build delivers reliably, which is one of the behaviors the model allows.
 
+### Functions of another file
+
+`use decisions::{next, room};` takes functions, constants and types from `decisions.dg` in the same
+folder, with everything that they need. `use decisions::*;` takes all its functions. In a package,
+write `use super::decisions::{next, room};`, which is also valid Rust for the build. `check`, `prove`,
+`audit` and `.proof` files then judge the functions as they are in that file now, so claims about
+code that ships can live in a file of their own. A function that works on the shared state of its
+file stays there. A `param` that a function reads is the `param` of the file that makes the claims.
+
 ## Statements in a process
 
 | Statement | Interleaves | Meaning |
