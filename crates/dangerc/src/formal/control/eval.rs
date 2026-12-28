@@ -352,6 +352,8 @@ pub struct Eval<'w> {
     /// under something that had to be looked for are always new.
     pub again: VecDeque<T>,
     /// Whether an `exists` over a range had to be looked for, and in how many the evaluation is.
+    /// For a [`Reading::Seen`], the members at which an `exists` was read, and whether each one does.
+    pub tried: Vec<(String, u64, T)>,
     pub sought: bool,
     pub(super) seeking: usize,
     /// A claim was judged at the known messages or elements only, though others may exist.
@@ -508,6 +510,7 @@ impl<'w> Eval<'w> {
             skolems: Vec::new(),
             again: VecDeque::new(),
             sought: false,
+            tried: Vec::new(),
             seeking: 0,
             partial: false,
             incoming: None,
@@ -3148,7 +3151,13 @@ impl<'w> Eval<'w> {
                 }
                 Reading::Seen => (0..SEEN).map(|n| self.terms.bv(w, n)).collect(),
             };
-            known.into_iter().map(|t| self.terms.resize(t, w, false)).collect()
+            let mut at: Vec<T> = known.into_iter().map(|t| self.terms.resize(t, w, false)).collect();
+            if matches!(self.reading, Reading::Claim(_)) {
+                at.extend(self.likely((lo, hi, inclusive, signed), all, var, body, line)?);
+                let mut seen = BTreeSet::new();
+                at.retain(|t| seen.insert(*t));
+            }
+            at
         };
         self.seeking += usize::from(!skolem);
         let (lt, le) = if signed { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
@@ -3169,23 +3178,37 @@ impl<'w> Eval<'w> {
             }
             let v = v?;
             let v = self.truth(v, line)?;
-            parts.push(if all { self.terms.implies(inside, v) } else { self.terms.and(&[inside, v]) });
-        }
-        if !skolem && matches!(self.reading, Reading::Claim(_)) {
-            let t = self.terms.fresh(var, Sort::Scalar(Scalar::Bv(w)));
-            let above = self.terms.cmp(le, lo, t);
-            let below = self.terms.cmp(if inclusive { le } else { lt }, t, hi);
-            let inside = self.terms.and(&[above, below]);
-            let around = std::mem::replace(&mut self.probing, true);
-            let v = self.through(all, false, |s| s.under(inside, true, |s| s.applied(var, Val::Int { signed, t }, body, None)));
-            self.probing = around;
-            if let Err(refusal) = v {
-                self.seeking -= 1;
-                return Err(refusal);
+            if let (false, Reading::Seen, Some(n)) = (skolem, &self.reading, self.terms.as_bv(t)) {
+                let ends = if all { self.terms.not(v) } else { v };
+                let here = self.terms.and(&[inside, ends]);
+                self.tried.push((var.to_owned(), n, here));
             }
+            parts.push(if all { self.terms.implies(inside, v) } else { self.terms.and(&[inside, v]) });
         }
         self.seeking -= usize::from(!skolem);
         Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
+    }
+
+    /// The members of a range that may be what a claim asks for: its ends, and those that a comparison
+    /// in `body` names. What the body does at any member at all is evaluated on the way.
+    fn likely(&mut self, (lo, hi, inclusive, signed): (T, T, bool, bool), all: bool, var: &str, body: &Expr, line: u32) -> Result<Vec<T>> {
+        let w = self.terms.width(lo);
+        let (lt, le) = if signed { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
+        let t = self.terms.fresh(var, Sort::Scalar(Scalar::Bv(w)));
+        let (above, below) = (self.terms.cmp(le, lo, t), self.terms.cmp(if inclusive { le } else { lt }, t, hi));
+        let inside = self.terms.and(&[above, below]);
+        let around = std::mem::replace(&mut self.probing, true);
+        self.seeking += 1;
+        let v = self.through(all, false, |s| s.under(inside, true, |s| s.applied(var, Val::Int { signed, t }, body, None))).and_then(|v| self.truth(v, line));
+        self.seeking -= 1;
+        self.probing = around;
+        let v = v?;
+        let one = self.terms.bv(w, 1);
+        let last = if inclusive { hi } else { self.terms.bin("bvsub", hi, one) };
+        let mut out = vec![lo, last];
+        out.extend(self.terms.solutions(v, t));
+        out.truncate(NAMED);
+        Ok(out)
     }
 
     /// The outcome of a search through a range that is not literal, where nothing may err. It is either:

@@ -254,6 +254,8 @@ pub struct Claim {
     /// range. Those of an assumption are the ones that it says exist.
     pub skolems: Vec<T>,
     pub sought: bool,
+    /// For a [`Reading::Seen`], the members at which its `exists` was read, and whether each one does.
+    pub tried: Vec<Member>,
     pub partial: bool,
     pub panics: Vec<Site>,
     /// The messages at which it was read, of each group that it asks for.
@@ -303,7 +305,8 @@ pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>
         }
     }
     let (skolems, sought, partial, read) = (std::mem::take(&mut e.skolems), e.sought, e.partial, std::mem::take(&mut e.known).read());
-    Ok(Claim { holds: e.terms.and(&all), overflows, spared, panics, skolems, sought, partial, read })
+    let tried = std::mem::take(&mut e.tried);
+    Ok(Claim { holds: e.terms.and(&all), overflows, spared, panics, skolems, sought, tried, partial, read })
 }
 
 fn quantifiers(system: &System<'_>, goal: &Goal<'_>) -> usize {
@@ -375,6 +378,9 @@ impl Case {
         }
     }
 }
+
+/// A member of a short range that a claim tries: its name, which one, and whether it would do.
+type Member = (String, u64, T);
 
 pub struct Search<'s, 'a> {
     pub system: &'s System<'a>,
@@ -1124,7 +1130,7 @@ impl Search<'_, '_> {
     fn stated_by(&mut self, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading, overflow: Overflow, at: At<'_>) -> Result<Claim, Halt> {
         match claim(self.system, &mut self.terms, (state, old), goal, reading, overflow, at) {
             Ok(c) => Ok(c),
-            Err(_) if goal.helper => Ok(Claim { read: Vec::new(), holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), panics: Vec::new(), skolems: Vec::new(), sought: false, partial: false }),
+            Err(_) if goal.helper => Ok(Claim { read: Vec::new(), holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), panics: Vec::new(), skolems: Vec::new(), sought: false, tried: Vec::new(), partial: false }),
             Err(refusal) => Err(refusal.into()),
         }
     }
@@ -1482,6 +1488,10 @@ impl Search<'_, '_> {
                     }
                     z3.send("(pop)\n")?;
                     real &= verdict == Verdict::Sat;
+                    if let Some((exactly, _)) = real.then(|| self.exactly(g, t, step)).flatten() {
+                        real = self.refute(&mut z3, &[exactly], &mut declared)? == Verdict::Sat;
+                        z3.send("(pop)\n")?;
+                    }
                     if real && !ends.is_empty() {
                         let unless: Vec<T> = ends.iter().copied().chain([t]).collect();
                         let begins = self.terms.or(&unless);
@@ -1534,8 +1544,23 @@ impl Search<'_, '_> {
                 }
                 let system = self.system;
                 let keys = case.focus.get(*g).and_then(Option::as_ref).map_or(&case.keys, |l| &l.keys);
-                let (letters, asked) = self.letters(step, keys);
-                failure.stuck = stuck::explain(&mut z3, &mut self.terms, system, names, self.meter, &hypotheses, (&case.given, &asked), claim, step)?.map(|(mut stuck, values)| {
+                let (letters, mut asked) = self.letters(step, keys);
+                let exactly = self.exactly(*g, claim, step);
+                let mut found = None;
+                if let Some((exactly, _)) = exactly {
+                    found = stuck::explain(&mut z3, &mut self.terms, system, names, self.meter, &hypotheses, (&case.given, &asked), exactly, step)?;
+                }
+                let tried = exactly.filter(|_| found.is_none()).map_or(Vec::new(), |e| e.1);
+                if found.is_none() {
+                    asked.extend(tried.iter().map(|t| t.2));
+                    found = stuck::explain(&mut z3, &mut self.terms, system, names, self.meter, &hypotheses, (&case.given, &asked), claim, step)?;
+                }
+                failure.stuck = found.map(|(mut stuck, values)| {
+                    if let Some((var, ..)) = tried.first() {
+                        let member = tried.iter().find(|t| t.0 == *var && values.get(&t.2) == Some(&1));
+                        let member = member.map_or_else(String::new, |(_, n, _)| format!(". In the state below `{var}` = {n} would do"));
+                        failure.reason = format!("the proof does not find the `{var}` that it asks for{}{member}", self.during(step));
+                    }
                     stuck.whole.extend(self.post(&letters, &values));
                     stuck
                 });
@@ -1547,6 +1572,19 @@ impl Search<'_, '_> {
         }
         self.solvers.lock().unwrap().push(z3);
         Ok(out.into_iter().collect())
+    }
+
+    /// What goal `g`, whose `exists` a proof tries at some members, says where every range is short: `claim`,
+    /// or that some other member does. Also those members.
+    fn exactly(&mut self, g: usize, claim: T, step: Option<&Transition>) -> Option<(T, Vec<Member>)> {
+        let system = self.system;
+        let goal = &self.goals[g];
+        if quantifiers(system, goal) == 0 {
+            return None;
+        }
+        let (state, before) = step.map_or((&system.init, None), |s| (&s.next, goal.step.then_some(&system.state)));
+        let says = self::claim(system, &mut self.terms, (state, before), goal, Reading::Seen, Overflow::Wraps, (&Keys::new(), &[])).ok()?;
+        (!says.tried.is_empty()).then(|| (self.terms.or(&[claim, says.holds]), says.tried))
     }
 
     fn during(&self, step: Option<&Transition>) -> String {

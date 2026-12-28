@@ -648,6 +648,48 @@ impl Terms {
         out
     }
 
+    /// What `t` has to be for some comparison below `root` to hold, and the numbers beside that.
+    pub fn solutions(&mut self, root: T, t: T) -> Vec<T> {
+        let mut sides = Vec::new();
+        let (below, _) = self.below(&[root]);
+        for at in below {
+            if let Node::App(op, args) = &self.nodes[at as usize].0 {
+                if let ("=" | "bvult" | "bvule" | "bvslt" | "bvsle", [a, b]) = (op.as_str(), args.as_slice()) {
+                    sides.extend([(*a, *b, op == "="), (*b, *a, op == "=")]);
+                }
+            }
+        }
+        sides.sort_unstable();
+        let (mut out, wanted) = (Vec::new(), Set::from_iter([t]));
+        let reads = |terms: &Terms, of: T| terms.below(&[of]).0.intersection(&wanted).next().is_some();
+        for (mut side, mut other, equal) in sides {
+            if self.sort(side) != self.sort(t) || !reads(self, side) || reads(self, other) {
+                continue;
+            }
+            while side != t {
+                let Node::App(op, args) = self.nodes[side as usize].0.clone() else { break };
+                let [a, b] = args[..] else { break };
+                (side, other) = match (op.as_str(), reads(self, a), reads(self, b)) {
+                    ("bvadd", true, false) => (a, self.bin("bvsub", other, b)),
+                    ("bvadd", false, true) => (b, self.bin("bvsub", other, a)),
+                    ("bvsub", true, false) => (a, self.bin("bvadd", other, b)),
+                    ("bvsub", false, true) => (b, self.bin("bvsub", a, other)),
+                    _ => break,
+                };
+            }
+            if side == t {
+                let one = self.bv(self.width(t), 1);
+                out.push(other);
+                if !equal {
+                    out.extend([self.bin("bvsub", other, one), self.bin("bvadd", other, one)]);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Every term below `roots`, and those that a lambda binds.
     fn below(&self, roots: &[T]) -> (Set, Set) {
         let (mut seen, mut bound) = (Set::default(), HashSet::default());

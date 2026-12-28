@@ -786,6 +786,41 @@ fn a_claim_rests_on_one_that_needed_facts() {
     assert!(rests.is_empty(), "one induction proves both, so neither waits for the other: {rests:?}");
 }
 
+/// A claim that something exists is tried at the ends of its range and at what its body asks for. If it
+/// holds at some other member, no run breaks it, and the answer says so.
+#[test]
+fn a_claim_that_something_exists_names_what_it_did_not_find() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| {
+        format!(
+            "param N: usize = 4;\nmodel {{ constraint N <= 6 && N >= 2; }}\nshared top: usize = 1;\nproc p {{\n    loop {{ let k = load top; store top = if k >= 2 {{ k - 1 }} else {{ N - 1 }}; }}\n}}\n\
+             lemma range: top >= 1 && top < N;\ninvariant c: {claim};"
+        )
+    };
+    for (claim, wrong) in [
+        ("exists j in 0..N { j + 1 == N }", "exists j in 0..N { j == N }"),
+        ("exists j in 0..N { j + 1 == top }", "exists j in 1..N { j + 1 == top }"),
+        ("exists j in 0..N + 9 { N - j == top }", "exists j in 1..N { j - 1 == top }"),
+        ("exists j in 0..=N { j > top }", "exists j in 0..N { j > top }"),
+    ] {
+        assert!(proves(&source(claim), &[]), "{claim}");
+        assert!(!proves(&source(wrong), &[]), "{wrong}");
+    }
+    let about = |claim: &str| {
+        let source = format!("shared x: usize = 0;\nproc p {{\n    loop {{ let v = load x; if v < 2 {{ store x = v + 1; }} else {{ store x = 0; }} }}\n}}\ninvariant c: {claim};");
+        let found = attempt(&source, &[]).unwrap().findings;
+        found.into_iter().find(|f| f.severity == Severity::Error && f.message.contains("`c`")).map(|f| f.message).unwrap()
+    };
+    let missed = about("exists j in 0..x + 300 { j * j + j == 89102 }");
+    assert!(missed.contains("the proof does not find the `j` that it asks for") && !missed.contains("a real run"), "{missed}");
+    let short = about("exists j in 0..x + 257 { j * j + j == 30 }");
+    assert!(short.contains("`j` = 5 would do") && !short.contains("a real run"), "{short}");
+    let broken = about("exists j in 0..x + 8 { j * j + j == 57 }");
+    assert!(broken.contains("a real run breaks it"), "{broken}");
+}
+
 /// A step that searches a range which it loads goes on with either outcome, and with what that says.
 #[test]
 fn a_step_takes_both_outcomes_of_a_search() {

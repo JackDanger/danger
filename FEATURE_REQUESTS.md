@@ -176,8 +176,6 @@ Where one does not hold yet, the gap is a request below.
 - **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
   number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
   of `mutex` is 4.4 s of it. Done when the first run takes 2 s.
-- **Look further for a witness.** For `exists` over a range that is not literal, a proof tries only
-  the cells that the step names. It says so when it fails, but not which cell it lacked.
 - **Search for the facts that built-in claims need.** `panic`, `overflow` and `deadlock` are proved
   from fixed guesses and the facts that the declared claims needed, in `formal/control/infer/builtin.rs`.
   Work back from the step that is stuck, as for a declared claim, and save those facts in the `.proof`.

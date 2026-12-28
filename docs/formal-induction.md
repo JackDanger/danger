@@ -321,7 +321,9 @@ In a saved fact, `transfer[a].__at_source` is the index that `lock source = bank
 It refuses these by line: `if let`, dormant processes, unwinding, contracts and a claim over more than
 two processes of a set of unknown size. A refusal proves nothing. For an `exists` over a range
 whose bounds are not literals, the proof tries the cells that the step and the
-state before it name.
+state before it name, both ends of the range, and what a comparison in the body asks for, as `N - 1` for
+`exists j in 0..N { j + 1 == N }`. If none of these fits but some other member does, the answer is that the proof
+does not find it, with the member if it is a small one.
 
 A `let` or a pattern may give a second name to a `&mut` parameter or to a lock's data, as in
 `let (from, to) = if down { (high, low) } else { (low, high) };`. Such a name cannot be returned,
