@@ -45,7 +45,8 @@ Where one does not hold yet, the gap is a request below.
   takes about 170 ms to make again after any edit below it. Done when that takes under 50 ms.
 - **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1 s after an edit. Of
   that 40 ms is `rustc` reading the generated Rust, and the rest its code generation and the linker. Generate
-  less Rust, link faster, or build with the fast back end.
+  less Rust, link faster, or build with the fast back end. A quarter of the code compiled for a program
+  without mailboxes handles messages, about 15 ms.
 
 ### Superset of Rust and Rattle
 
@@ -222,10 +223,13 @@ Where one does not hold yet, the gap is a request below.
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.
 - **Prove large models in seconds.** The first `check --prove` of `examples/postgres_fastpath.dg` takes
-  34 CPU-seconds, 18 s at load 30, to give up on eleven claims. The next one takes 3 CPU-seconds, since
-  it knows which attempts spend all of their work. A repeated recheck takes 0.1 CPU-seconds for
-  `mpmc_queue.dg` and 3 for `gzippy_ring.dg`. Done when finding takes under 10 s and checking under 1 s
-  on an idle machine.
+  28 CPU-seconds to give up on eleven claims, and the next one 1.5, since it knows which attempts spend
+  all of their work. First proofs of `termination.dg`, `paxos.dg` and `quorum_ack.dg` take 100 to 120,
+  nearly all of it in z3. A repeated recheck takes 0.01 CPU-seconds for `gzippy_ring.dg`, 0.1 for
+  `mpmc_queue.dg`, 2 for `termination.dg` and 3 for `two_phase_commit.dg`: each attempt builds the model
+  and reads every claim at every step again, though z3 is not asked. A step that stops at the first guess
+  it refutes asks z3 no less. Done when finding takes under 10 s and checking under 1 s on an idle
+  machine.
 - **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too
   much, go four at a time. The attempts before that still take all claims at once and share one
   budget. Done when claims over disjoint state never share an attempt.
