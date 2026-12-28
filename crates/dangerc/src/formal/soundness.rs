@@ -3,6 +3,7 @@
 #[path = "../../tests/support/programs.rs"]
 mod programs;
 mod counting;
+mod locking;
 mod naming;
 mod placing;
 mod refining;
@@ -864,4 +865,53 @@ fn a_promise_that_is_proved_is_kept_in_every_fair_run() {
     let [proved, sized, kept, broken] = tally.map(AtomicU64::into_inner);
     println!("promises: {count} programs, {proved} proved, {sized} for every number of processes, {kept} kept, {broken} broken");
     assert!(proved * 10 > count && sized * 40 > count && broken * 10 > count, "too few to mean anything: {proved}, {sized}, {broken} of {count}");
+}
+
+/// Where locks are taken inside locks and `deadlock` is proved, no run of the explorer ends with every
+/// process waiting, whatever the number of processes and the length of the array.
+#[test]
+fn locks_that_are_proved_free_of_deadlock_are_so_in_every_run() {
+    let count = setting("DANGER_SOUNDNESS_LOCKS", 12);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 3]);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed >= first + count {
+                        return;
+                    }
+                    let made = locking::Locking::random(&mut Rng::new(seed));
+                    let blind = control::blind(seed % 4 != 0);
+                    let found = control::findings(&parse(&made.source), 1_000_000_000);
+                    drop(blind);
+                    let open: Vec<String> = found.iter().filter(|f| f.subject.as_ref().is_some_and(|s| s.id == "deadlock")).map(|f| f.message.clone()).collect();
+                    let proof = found.into_iter().filter_map(|f| f.certificate).find(|c| c.invariant == "deadlock" && c.given.is_empty());
+                    let every = |name: &str| proof.as_ref().is_some_and(|p| p.params.iter().all(|(n, s)| n != name || *s == ParamScope::Every));
+                    let mut free = true;
+                    for (n, l) in [(1, 2), (2, 2), (2, 3), (3, 2)] {
+                        if (n != 2 && !every("N")) || (made.long && l != 2 && !every("L")) || (!made.long && l == 3) {
+                            continue;
+                        }
+                        let mut values = vec![("N".to_owned(), n)];
+                        values.extend(made.long.then(|| ("L".to_owned(), l)));
+                        let said = crate::audit::judged(&valued(&made.source, &values)).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", made.source));
+                        let stuck = said.lines().any(|l| l.starts_with("original\tbroken\tdeadlock\t"));
+                        assert!(proof.is_none() || !stuck, "seed {seed}: {proof:?} is proved, and a run of {n} with {l} locks ends in a deadlock\n{}", made.source);
+                        free &= !stuck;
+                    }
+                    if free && proof.is_none() {
+                        println!("seed {seed}: free, and not proved: {open:?}\n{}", made.source);
+                    }
+                    tally[0].fetch_add(u64::from(proof.is_some()), Ordering::Relaxed);
+                    tally[1].fetch_add(u64::from(proof.is_some() && made.long && every("L")), Ordering::Relaxed);
+                    tally[2].fetch_add(u64::from(!free), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let [proved, long, stuck] = tally.map(AtomicU64::into_inner);
+    println!("locks: {count} programs, {proved} proved, {long} for every length of the array, {stuck} can deadlock");
+    assert!(proved * 10 > count && long * 20 > count && stuck * 10 > count, "too few to mean anything: {proved}, {long}, {stuck} of {count}");
 }

@@ -1511,6 +1511,29 @@ fn a_wait_that_some_process_ends_is_no_deadlock() {
     assert!(settled(&nested("k", "m"), "deadlock").contains("a run reaches"));
 }
 
+/// Whoever waits for the lock that comes last waits for one that can step, however many wait and
+/// however long the array is.
+#[test]
+fn locks_that_are_taken_in_order_let_some_process_step() {
+    if !live_z3() {
+        return;
+    }
+    let source = |first: &str, second: &str| {
+        format!("param N: usize = 2;\nparam L: usize = 3;\nmodel {{ constraint L > 1 && L < 1000; }}\nshared x: u8 = 0;\nshared bank: [Mutex<u32>; L] = [0; L];\nproc w[i in 0..N] {{ loop {{ label idle; let a: usize = choose(0..L); let b: usize = choose(0..L);\n\
+                 if a != b {{ let lo: usize = if a < b {{ a }} else {{ b }}; let hi: usize = if a < b {{ b }} else {{ a }};\nlock g = bank[{first}] {{ store x = 1; lock h = bank[{second}] {{ store x = 0; *g = 1; *h = 1; }} }} }} }} }}")
+    };
+    let whole = |source: &str| {
+        let found = found(source);
+        found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "deadlock" && c.given.is_empty() && c.params.iter().all(|(_, s)| *s == ParamScope::Every)))
+    };
+    assert!(whole(&source("lo", "hi")) && whole(&source("hi", "lo")));
+    assert!(!whole(&source("a", "b")) && !whole(&source("lo", "lo")));
+    let short = |s: String| s.replace("param L: usize = 3;\nmodel { constraint L > 1 && L < 1000; }\n", "").replace("; L]", "; 6]").replace("0..L", "0..6");
+    assert!(whole(&short(source("lo", "hi"))) && !whole(&short(source("a", "b"))));
+    // The one that has the last lock waits for what no one does.
+    assert!(!whole(&source("lo", "hi").replace("store x = 0;", "load x until |v| v == 7;")));
+}
+
 #[test]
 fn a_wait_for_what_never_comes_is_a_deadlock_unless_a_daemon_waits() {
     if !live_z3() {

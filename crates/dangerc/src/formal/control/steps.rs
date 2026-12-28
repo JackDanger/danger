@@ -84,6 +84,11 @@ impl Location<'_> {
         if let Head::Receive { defers, timeout } = &self.head { Some((defers, *timeout)) } else { None }
     }
 
+    /// The lock that a process takes by stepping from here.
+    pub fn awaits(&self) -> Option<&Guard> {
+        self.guards.last().filter(|_| matches!(self.head, Head::Lock { .. }))
+    }
+
     /// The locks that a process has before it steps from here.
     pub fn holds(&self) -> &[Guard] {
         let taken = self.guards.len() - usize::from(matches!(self.head, Head::Lock { .. }));

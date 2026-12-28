@@ -302,7 +302,10 @@ all that were proved.
 - `deadlock` holds when each state has a process that can step, or nobody waits. For any number of
   processes the engine names the one that a waiter needs: the holder of the lock, the last process
   to change the word, or the one that took the awaited value from a counter, whether a `fetch` or a
-  `store` of the next ticket serves it. It also counts the processes past a `fetch`. A wait on a
+  `store` of the next ticket serves it. It also counts the processes past a `fetch`. Of processes that take locks inside
+  locks it names the one that waits for the lock that is taken last, and the holder of that. So any
+  number of them may take the locks of an array of any length, all from its first on or all from its last.
+  A wait on a
   word that some access reaches with an ordering weaker than `seqcst` is never taken to end.
 - `leak` concerns linear messages, so a program without mailboxes proves it at once.
 

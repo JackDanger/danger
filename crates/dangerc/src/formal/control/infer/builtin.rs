@@ -20,6 +20,8 @@ use super::{all_instances, claim, instances, Assumed, Case, Goal, Overflow, Sear
 const LITERALS: usize = 6;
 /// Orders of two processes that a stuck state must show beside the one that waits.
 const BESIDE: usize = 2;
+/// The words of a process that may say which lock of a long array it takes.
+const INDEXES: usize = 8;
 const PICKS: usize = 4;
 /// The most guesses that relate a process waiting for a message to another.
 const PAIRS: usize = 4000;
@@ -122,6 +124,12 @@ pub(super) fn exclusion(system: &System<'_>) -> Vec<Fact> {
                     }
                     _ => {}
                 }
+                let next = system.locations[*set].get(at as usize).and_then(|l| l.awaits()).filter(|g| g.lock == *lock);
+                if let Some(next) = next.and_then(|g| g.at.clone()) {
+                    for order in [Order::Lt, Order::Gt] {
+                        put(std::slice::from_ref(who), &[at], &[Atom::Compare(order, index.clone(), Word::Local(0, next.clone()))]);
+                    }
+                }
                 for (_, inner) in mine[k + 1..].iter().filter(|(l, _)| l == lock) {
                     put(std::slice::from_ref(who), &[at], &[Atom::Compare(Order::Ne, index.clone(), inner.clone())]);
                 }
@@ -132,6 +140,32 @@ pub(super) fn exclusion(system: &System<'_>) -> Vec<Fact> {
                             put(&[*who, *beside], &[at, by], &[Atom::Compare(Order::Ne, index.clone(), Word::Local(1, theirs))]);
                         }
                     }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Guesses, for a program with a long array of locks, about which words of a process are below which
+/// others and below the lengths: so the locks that it takes next are there, and in order.
+pub(super) fn indexed(terms: &Terms, system: &System<'_>) -> Vec<Fact> {
+    let mut out = Vec::new();
+    let arrays: Vec<&String> = system.witnesses.pointers.iter().filter_map(|p| p.array.as_ref()).collect();
+    let lengths: BTreeSet<T> = arrays.iter().filter_map(|a| if let Some(Locks::Long { len, .. }) = Locks::of(&system.state, a) { Some(len) } else { None }).collect();
+    for (set, who) in whos(system) {
+        let locations = &system.locations[set];
+        let locks: BTreeSet<&str> = locations.iter().flat_map(|l| l.holds().iter().chain(l.awaits())).filter(|g| arrays.contains(&&g.lock)).filter_map(|g| g.at.as_deref()).collect();
+        let Some(slot) = system.state.slots.iter().find(|s| s.set == set).filter(|_| !locks.is_empty()) else { continue };
+        let number = |v: &Val| matches!(v, Val::Int { signed: false, t } if terms.width(*t) == 64);
+        let named = slot.locals.iter().filter(|(n, v)| number(v) && (locks.contains(n.as_str()) || !n.starts_with("__") && !ghostly(n)));
+        let mine: Vec<Word> = named.take(INDEXES).map(|(n, _)| Word::Local(0, n.clone())).collect();
+        let most = |t: &T| system.params.iter().find(|p| p.1 == *t).map(|p| Word::Param(p.0.clone())).or_else(|| terms.as_bv(*t).map(Word::Number));
+        let above: Vec<Word> = mine.iter().cloned().chain(lengths.iter().filter_map(most)).collect();
+        for at in places(system, set) {
+            for a in &mine {
+                for b in above.iter().filter(|b| *b != a) {
+                    out.push(Fact::new(vec![who], Vec::new(), vec![Atom::Here(0, at, false), Atom::Compare(Order::Lt, a.clone(), b.clone())]));
                 }
             }
         }
@@ -295,6 +329,12 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
     for pointer in system.witnesses.pointers.iter().filter(|p| !p.took) {
         let name = global(&pointer.word);
         let mut guards: Vec<Atom> = Vec::new();
+        if let Some(array) = &pointer.array {
+            let taken = Word::At(format!("{}[]", held(array)), Box::new(global(&pointer.pick())));
+            for on in [true, false] {
+                put(&[], &[], &[Atom::Is(name.clone(), on), Atom::Is(taken.clone(), !on)]);
+            }
+        }
         match &system.state.globals[&pointer.word] {
             Val::Bool(_) => guards.extend([Atom::Is(name.clone(), true), Atom::Is(name, false)]),
             Val::Int { t, .. } => {
@@ -316,8 +356,9 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
                 for at in places(*set) {
                     let here = regions(system, *set, at).flat_map(|(lock, index)| {
                         let same = (0..).take_while(|n| system.state.globals.contains_key(&held(&element(lock, *n))));
-                        let same = same.filter(|n| held(&element(lock, *n)) == pointer.word);
-                        same.map(move |n| Atom::Compare(Order::Eq, index.clone(), Word::Number(n as u64))).collect::<Vec<_>>()
+                        let same = same.filter(|n| held(&element(lock, *n)) == pointer.word).map(|n| Word::Number(n as u64));
+                        let picked = (pointer.array.as_deref() == Some(lock)).then(|| global(&pointer.pick()));
+                        same.chain(picked).map(move |at| Atom::Compare(Order::Eq, index.clone(), at)).collect::<Vec<_>>()
                     });
                     put(std::slice::from_ref(who), &[at], &unless.iter().cloned().chain(here).collect::<Vec<_>>());
                 }
@@ -466,6 +507,22 @@ pub(super) fn answered(system: &System<'_>) -> Vec<Fact> {
                 out.push(Fact::new(slots.iter().map(|k| Who::Slot(*k)).collect(), Vec::new(), any));
             }
         }
+    }
+    out
+}
+
+/// That the process which `pointer` names, if there is one, is among the slots.
+pub(super) fn shown(terms: &mut Terms, system: &System<'_>, state: &State, pointer: &super::super::steps::witness::Pointer) -> Vec<T> {
+    let mut out = Vec::new();
+    let Some(Val::Int { t: index, .. }) = state.globals.get(&pointer.index()) else { return out };
+    for set in 0..system.world.procs.len() {
+        let Some(Val::Bool(member)) = state.globals.get(&pointer.of(set)) else { continue };
+        let mut either = vec![terms.not(*member)];
+        for slot in state.slots.iter().filter(|s| s.set == set) {
+            let same = terms.eq(slot.index, *index);
+            either.push(terms.and(&[slot.exists, same]));
+        }
+        out.push(terms.or(&either));
     }
     out
 }
@@ -695,6 +752,7 @@ impl Search<'_, '_> {
         let mut z3 = self.solver()?;
         let mut gaps = Vec::new();
         self.saturate(&mut z3, &mut given)?;
+        let mut unordered: Option<Vec<T>> = None;
         for set in 0..system.world.procs.len() {
             let mut victims = Vec::new();
             for (k, _) in state.slots.iter().enumerate().filter(|(_, s)| s.set == set) {
@@ -734,12 +792,49 @@ impl Search<'_, '_> {
                 }
             }
             if !free {
+                if unordered.is_none() {
+                    unordered = Some(self.ordered(&mut z3, &given)?);
+                }
+                let mut rest = unordered.clone().unwrap_or_default();
+                rest.push(victim);
+                free = rest.len() > 1 && self.impossible(&mut z3, &given, &rest)?;
+            }
+            if !free {
                 let reason = format!("nothing shows that some process can step while a `{}` waits", system.world.procs[set].name);
                 gaps.push(Gap { line: None, kind: None, real: false, pumped: false, reason, example, values: Vec::new() });
             }
         }
         self.solvers.lock().unwrap().push(z3);
         Ok(gaps)
+    }
+
+    /// What is left of a stuck state once the solver shows that nobody waits for a lock in it, or nothing.
+    fn ordered(&mut self, z3: &mut Solver, given: &[T]) -> Result<Vec<T>, Halt> {
+        for mut questions in self.topmost() {
+            let rest = questions.pop().unwrap_or_default();
+            let mut all = true;
+            for asked in &questions {
+                all = all && self.impossible(z3, given, asked)?;
+            }
+            if all {
+                return Ok(rest);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Whether the solver shows that `asked` cannot all be true beside `given`.
+    fn impossible(&mut self, z3: &mut Solver, given: &[T], asked: &[T]) -> Result<bool, Halt> {
+        z3.reset()?;
+        let mut declared = Set::default();
+        let all: Vec<T> = given.iter().chain(asked).copied().collect();
+        self.assume(z3, &all, &mut declared)?;
+        let no = self.terms.bool(false);
+        match self.refute(z3, &[no], &mut declared) {
+            Ok(verdict) => Ok(verdict == Verdict::Unsat),
+            Err(Halt::Work) => Ok(false),
+            Err(halt) => Err(halt),
+        }
     }
 
     /// What a state in which no process can step says of the messages in `keys`, and of how many wait.
@@ -828,16 +923,7 @@ impl Search<'_, '_> {
         for some in &chosen {
             let mut shown = Vec::new();
             for p in some.iter().map(|k| &pointers[*k]) {
-                let Some(Val::Int { t: index, .. }) = state.globals.get(&p.index()) else { continue };
-                for set in 0..system.world.procs.len() {
-                    let Some(Val::Bool(member)) = state.globals.get(&p.of(set)) else { continue };
-                    let mut either = vec![self.terms.not(*member)];
-                    for slot in state.slots.iter().filter(|s| s.set == set) {
-                        let same = self.terms.eq(slot.index, *index);
-                        either.push(self.terms.and(&[slot.exists, same]));
-                    }
-                    shown.push(self.terms.or(&either));
-                }
+                shown.extend(self::shown(&mut self.terms, system, state, p));
             }
             out.extend(asked.iter().map(|a| a.iter().chain(&shown).copied().collect::<Vec<T>>()));
         }
@@ -847,6 +933,10 @@ impl Search<'_, '_> {
     /// The claims that a state of a small real run breaks.
     fn walked(&self) -> BTreeMap<Id, Gap> {
         let (system, mut reached) = (self.system, BTreeMap::new());
+        #[cfg(test)]
+        if super::super::is_blind() {
+            return reached;
+        }
         if !system.world.weak.is_empty() || system.partial() {
             return reached;
         }

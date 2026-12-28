@@ -18,6 +18,7 @@ mod relevance;
 mod rows;
 mod states;
 mod timed;
+mod topmost;
 mod walk;
 
 pub use ask::parts;
@@ -651,6 +652,7 @@ impl Search<'_, '_> {
                 let mail = !system.world.mail.families.is_empty();
                 let mut pool = self.spoken(mail);
                 let mut more = builtin::exclusion(system);
+                more.extend(builtin::indexed(&self.terms, system));
                 more.extend(builtin::witnessed(&mut self.terms, system));
                 more.extend(builtin::answered(system));
                 if matches!(plan.source, Source::Eventual(_)) {

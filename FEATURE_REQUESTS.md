@@ -236,9 +236,6 @@ Where one does not hold yet, the gap is a request below.
 - **Show more overflows that need billions of steps.** The engine follows one process that repeats a
   loop, in programs without arrays or weak orderings. Two processes that take turns, or a counter in
   an array, leave `overflow` unproved.
-- **Prove that no transfer waits for ever in a long array of locks.** An array of up to 8 locks has a
-  known holder for each. In a longer one, or one whose length is a param, or where any number of
-  processes each take a step inside the lock, `deadlock` stays open.
 - **Unroll a loop from a stop inside it.** A `for` over literals whose body pauses in one branch now
   proves, since the variable stays in its range wherever the loop pauses. The same loop written
   `loop { if i == 9 { store y = 1; } if i == 127 { break; } i += 1; }` is still refused as "a loop

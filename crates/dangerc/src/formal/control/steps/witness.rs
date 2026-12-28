@@ -44,6 +44,13 @@ pub struct Pointer {
     pub word: String,
     /// It took the value named by [`Pointer::pick`]. Otherwise it changed the word.
     pub took: bool,
+    /// The array of locks of which `word` says whether the one at [`Pointer::pick`] is taken.
+    pub array: Option<String>,
+}
+
+/// The word that says whether the lock of `array` at an arbitrary index is taken.
+fn picked(array: &str) -> String {
+    format!("{MARK}one of {array}")
 }
 
 impl Pointer {
@@ -219,12 +226,14 @@ impl Witnesses {
         let mut out = Witnesses { sets: world.procs.len(), literals: literals(program), ..Witnesses::default() };
         out.count(program, world, locations, graphs, init, terms);
         let mut waited: BTreeSet<String> = BTreeSet::new();
+        let mut long: BTreeSet<String> = BTreeSet::new();
         for l in locations.iter().flatten() {
             match &l.head {
                 Head::Lock { .. } => {
                     let Some(guard) = l.guards.last() else { continue };
                     match Locks::of(init, &guard.lock) {
                         Some(Locks::Each(each)) => waited.extend((0..each.len()).map(|k| held(&element(&guard.lock, k)))),
+                        Some(Locks::Long { .. }) => drop(long.insert(guard.lock.clone())),
                         _ => drop(waited.insert(held(&guard.lock))),
                     }
                 }
@@ -259,8 +268,9 @@ impl Witnesses {
                 }
             }
         }
-        out.pointers.extend(taken.into_iter().map(|word| Pointer { word, took: true }));
-        out.pointers.extend(waited.into_iter().map(|word| Pointer { word, took: false }));
+        out.pointers.extend(taken.into_iter().map(|word| Pointer { word, took: true, array: None }));
+        out.pointers.extend(long.into_iter().map(|array| Pointer { word: picked(&array), took: false, array: Some(array) }));
+        out.pointers.extend(waited.into_iter().map(|word| Pointer { word, took: false, array: None }));
         out.pointers.truncate(POINTERS);
         out
     }
@@ -343,6 +353,11 @@ impl Witnesses {
             for set in 0..world.procs.len() {
                 init.globals.insert(p.of(set), Val::Bool(none));
             }
+            if let Some(array) = &p.array {
+                let t = terms.fresh(&format!("any lock of {array}"), Sort::Scalar(Scalar::Bv(64)));
+                init.globals.insert(p.pick(), Val::Int { signed: false, t });
+                init.globals.insert(p.word.clone(), Val::Bool(none));
+            }
             if let (true, Some(Val::Int { signed, t })) = (p.took, init.globals.get(&p.word)) {
                 let (signed, sort) = (*signed, terms.sort(*t));
                 let t = terms.fresh(&format!("any value of {}", p.word), sort);
@@ -374,6 +389,11 @@ impl Witnesses {
     pub fn step(&self, world: &World, terms: &mut Terms, old: &State, next: &mut State, slot: usize, from: usize, takes: Option<&str>) {
         let (set, me) = (old.slots[slot].set, old.slots[slot].index);
         for p in &self.pointers {
+            if let (Some(array), Some(Val::Int { t: pick, .. })) = (&p.array, old.globals.get(&p.pick())) {
+                if let Some(Locks::Long { words, .. }) = Locks::of(next, array) {
+                    next.globals.insert(p.word.clone(), Val::Bool(terms.select(words, *pick)));
+                }
+            }
             let hit = if p.took {
                 if takes != Some(p.word.as_str()) {
                     continue;
