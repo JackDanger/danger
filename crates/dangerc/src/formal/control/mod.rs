@@ -63,6 +63,11 @@ const MOST_TRIES: usize = 6;
 /// What a search may spend to show that a proof also outlives an overflow.
 const UPGRADE: u64 = 4_000_000;
 
+/// Keeps the facts of this run beside those of the program, under the name of its spec.
+pub(crate) fn proves_spec(name: String) {
+    let _ = saved::SPEC.set(name);
+}
+
 /// The findings of `--prove`, given what the scalar engine found, and whether they come from here.
 pub(super) fn settle(
     module: &str,

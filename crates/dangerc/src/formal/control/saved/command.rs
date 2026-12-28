@@ -170,11 +170,8 @@ fn answer(request: &Request) -> Result<Answer, String> {
     let mut source = crate::Source::load(&request.file)?;
     source.validate_case(&request.variants, request.model.as_deref(), request.spec.as_deref())?;
     let spec = crate::spec_proof::chosen(&source.program, request.spec.as_deref()).map_err(|why| format!("{}: {why}", source.display))?;
-    if let Some(spec) = spec.cloned() {
-        source.program = crate::spec_proof::lower(&source.program, &spec).map_err(|why| format!("{}: {why}", source.display))?;
-        source.stem = format!("{}_{}", source.stem, spec.name.to_lowercase());
-        source.crate_dir = source.home.work.join("danger").join(format!("{}-{}", source.stem, source.key));
-        let _ = super::SPEC.set(spec.name.clone());
+    if let Some(name) = spec.map(|s| s.name.clone()) {
+        crate::spec_proof::enter(&mut source, &name)?;
     }
     let locate = |e| crate::located(&source.display, &source.text, e);
     let mut program = source.program.for_build(Only::Model);
@@ -501,16 +498,7 @@ impl Answer {
     fn in_words_of(&mut self, spec: &str) {
         let tidy = |text: &mut String| *text = crate::spec_proof::tidy(text, spec);
         tidy(&mut self.headline);
-        for f in &mut self.findings {
-            tidy(&mut f.message);
-            if let Some(about) = f.subject.as_mut() {
-                tidy(&mut about.reason);
-                tidy(&mut about.next);
-                if let Some(stuck) = about.stuck.as_mut() {
-                    tidy(stuck);
-                }
-            }
-        }
+        crate::spec_proof::tidied(&mut self.findings, spec);
         for (_, _, why) in &mut self.tries {
             tidy(why);
         }

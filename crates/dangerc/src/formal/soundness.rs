@@ -5,6 +5,7 @@ mod programs;
 mod counting;
 mod naming;
 mod placing;
+mod refining;
 mod searches;
 #[path = "../../tests/support/faults.rs"]
 mod faults;
@@ -693,4 +694,53 @@ fn a_reference_with_many_names_is_still_one() {
     }
     println!("names: {count} programs, {proved} proved, {refuted} with two ends");
     assert!(proved * 10 > count * 9 && refuted * 5 > count, "too few to mean anything: {proved}, {refuted} of {count}");
+}
+
+/// A proof about a spec, or beside a refinement, speaks of what the explorer computes: the spec's own
+/// runs, and every action from each state that the program's stands for.
+#[test]
+fn a_spec_is_proved_as_it_runs() {
+    let count = setting("DANGER_SOUNDNESS_SPECS", 60);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let (mut proved, mut lies, mut clean, mut faulty, mut refused) = (0, 0, 0, 0, 0);
+    for seed in first..first + count {
+        let made = refining::Refining::random(&mut Rng::new(seed));
+        let source = made.source();
+        let program = parse(&source);
+        let check = |program: &crate::ast::Program, holds: &[bool], faults: &std::collections::HashSet<refining::Fault>| {
+            let blind = control::blind(seed % 4 != 0);
+            let found = control::findings(program, 4_000_000);
+            drop(blind);
+            let mut counts = (0, 0);
+            for proof in found.into_iter().filter_map(|f| f.certificate) {
+                let (fault, other, id) = match proof.kind {
+                    Kind::Panic => (refining::Fault::Panic, refining::Fault::Overflow, "overflow"),
+                    Kind::Overflow => (refining::Fault::Overflow, refining::Fault::Panic, "panic"),
+                    Kind::Invariant => {
+                        let k: usize = proof.invariant[1..].parse().unwrap();
+                        assert!(holds[k], "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}");
+                        counts.0 += 1;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let excused = proof.given.iter().any(|g| g == id) && faults.contains(&other);
+                assert!(excused || !faults.contains(&fault), "seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
+                counts.1 += 1;
+            }
+            counts
+        };
+        let beside = made.faults();
+        faulty += u64::from(!beside.is_empty());
+        clean += check(&program, &[], &beside).1;
+        let Ok(alone) = crate::spec_proof::lower(&program, &program.specs[0]) else {
+            refused += 1;
+            continue;
+        };
+        let (holds, faults) = made.run();
+        lies += holds.iter().filter(|h| !**h).count();
+        proved += check(&alone, &holds, &faults).0;
+    }
+    println!("specs: {count} programs, {proved} claims proved, {lies} are false, {clean} times no panic or no overflow beside a refinement, {faulty} have one, {refused} refused");
+    assert!(proved * 5 > count && lies > 0 && clean * 5 > count && faulty * 5 > count && refused * 2 < count, "too few to mean anything: {proved}, {lies}, {clean}, {faulty}, {refused} of {count}");
 }

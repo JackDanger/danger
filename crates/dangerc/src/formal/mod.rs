@@ -376,8 +376,18 @@ impl Analysis {
         let model = inv.arch.unwrap_or(MemoryModel::Rc11);
         let mut inputs = Vec::new();
         let mut prepared = Vec::new();
+        let spec = inv.spec.as_deref().filter(|_| inv.prove);
+        let mut chosen = Vec::new();
         for (name, source) in sources {
             source.validate_case(&inv.variants, inv.model.as_deref(), inv.spec.as_deref())?;
+            let of_spec = spec.map(|spec| {
+                let mut own = crate::Source::of_text(&source.file, source.text.clone())?;
+                crate::spec_proof::enter(&mut own, spec).map(|()| own)
+            });
+            chosen.push((name, source, of_spec.transpose()?));
+        }
+        for (name, source, of_spec) in &chosen {
+            let (name, source) = (*name, of_spec.as_ref().unwrap_or(source));
             let locate = |err| crate::located(&source.display, &source.text, err);
             let mut program = source.program.for_build(crate::ast::Only::Model);
             program.apply_model(inv.model.as_deref()).map_err(locate)?;
@@ -466,13 +476,15 @@ impl Analysis {
         let mut parsed = Vec::new();
         let mut modules = Vec::with_capacity(results.len());
         for ((name, source, program), mut module) in prepared.into_iter().zip(results) {
-            if inv.prove && inv.spec.is_none() {
-                claims::confirm(&mut module.findings, source, inv);
+            if inv.prove {
+                let alone = crate::Invocation { spec: None, ..inv.clone() };
+                claims::confirm(&mut module.findings, source, &alone);
+                spec.into_iter().for_each(|spec| crate::spec_proof::tidied(&mut module.findings, spec));
                 module.claims = claims::answers(&module.findings, &program, &inv.variants);
             }
             if inv.spec.is_some() {
-                // The proof is of the program, and this run explores a specification by itself.
-                module.claims.clear();
+                // The explorer types an action's parameters by itself, so it answers for the built-in claims.
+                module.claims.retain(|c| c.kind == danger_rt::claims::Kind::Invariant);
             } else if inv.fine {
                 claims::coarse_only(&mut module.claims, &program);
             }

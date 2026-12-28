@@ -657,8 +657,13 @@ fn decided(e: &Expr, program: &Program, chosen: &[String]) -> Option<bool> {
     }
 }
 
+fn refinement(r: &crate::ast::Refines) -> String {
+    format!("the refinement of `{}`", r.spec)
+}
+
 fn unread(program: &Program) -> Vec<String> {
-    let refinements = program.refinements.iter().map(|r| format!("the refinement of `{}`", r.spec));
+    let refused = program.refinements.iter().filter(|r| crate::spec_proof::evaluated(program, r).is_err());
+    let refinements = refused.map(refinement);
     refinements.chain(program.monitors.iter().map(|m| format!("the monitor `{}`", m.name))).collect()
 }
 
@@ -680,6 +685,7 @@ fn watched(program: &Program) -> Vec<(String, Tokens)> {
             (p.name.clone(), expr)
         }));
     }
+    out.extend(program.refinements.iter().filter_map(|r| Some((refinement(r), crate::spec_proof::evaluated(program, r).ok()?.1))));
     let params: BTreeSet<&str> = program.params.iter().map(|p| p.name.as_str()).collect();
     for c in program.models.iter().flat_map(|m| &m.constraints) {
         if !named(c).iter().all(|t| params.contains(t.text.as_str())) {
@@ -776,7 +782,8 @@ fn linked(program: &Program) -> Vec<BTreeSet<String>> {
 }
 
 fn items(program: &Program, world: &mut World) {
-    for item in &program.rust_items {
+    let refined: Vec<_> = program.refinements.iter().filter_map(|r| crate::spec_proof::evaluated(program, r).ok()).flat_map(|(items, _)| items).collect();
+    for item in program.rust_items.iter().chain(&refined) {
         let name = item.name.clone().unwrap_or_default();
         match item.keyword.as_str() {
             "enum" => {

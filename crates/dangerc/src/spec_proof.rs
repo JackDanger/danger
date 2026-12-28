@@ -8,7 +8,7 @@
 //! Each piece is written as source and parsed, with its tokens put on the line of the spec item
 //! that it comes from, so that what the prover says points into the spec.
 
-use crate::ast::{Action, Program, Spec, Tokens};
+use crate::ast::{Action, Program, Refines, RustItem, Spec, Tokens};
 use crate::lexer::{lex, render, Kind, Token};
 use std::fmt::Write;
 
@@ -32,6 +32,29 @@ pub(crate) fn chosen<'p>(program: &'p Program, named: Option<&str>) -> Result<Op
     }
 }
 
+/// Makes `source` the program that proves its spec `name`. A process proves one spec at a time, since
+/// the name of the proof file and the commands that a report suggests follow from it.
+pub(crate) fn enter(source: &mut crate::Source, name: &str) -> Result<(), String> {
+    let spec = chosen(&source.program, Some(name)).map_err(|why| format!("{}: {why}", source.display))?.cloned();
+    let spec = spec.expect("a named spec is chosen");
+    source.program = lower(&source.program, &spec).map_err(|why| format!("{}: {why}", source.display))?;
+    source.stem = format!("{}_{}", source.stem, spec.name.to_lowercase());
+    source.crate_dir = source.home.work.join("danger").join(format!("{}-{}", source.stem, source.key));
+    crate::formal::control::proves_spec(spec.name);
+    Ok(())
+}
+
+/// [`tidy`] for everything that `findings` say.
+pub(crate) fn tidied(findings: &mut [crate::formal::Finding], spec: &str) {
+    let tidy = |text: &mut String| *text = tidy(text, spec);
+    for f in findings {
+        tidy(&mut f.message);
+        if let Some(about) = f.subject.as_mut() {
+            [&mut about.reason, &mut about.next].into_iter().chain(&mut about.stuck).for_each(tidy);
+        }
+    }
+}
+
 /// `program` with the spec in place of its processes and claims.
 pub(crate) fn lower(program: &Program, spec: &Spec) -> Result<Program, String> {
     if spec.invariants.is_empty() && spec.lemmas.is_empty() {
@@ -48,27 +71,13 @@ pub(crate) fn lower(program: &Program, spec: &Spec) -> Result<Program, String> {
         return Err(format!("`spec {n}`: its proof names its state `{ty}`, which the file already declares"));
     }
     let copy = spec.vars.iter().all(|v| copyable(program, &v.ty));
-    let mut items: Vec<(u32, String)> = Vec::new();
-    let fields: String = spec.vars.iter().map(|v| format!("pub {}: {}, ", v.name, render(&v.ty))).collect();
-    let inits: Vec<String> = spec.vars.iter().map(|v| format!("{}: {}", v.name, render(&v.init))).collect();
-    let inits = inits.join(", ");
-    let derive = if copy { "Clone, Copy, PartialEq, Eq, Hash, Debug" } else { "Clone, PartialEq, Eq, Hash, Debug" };
-    items.push((spec.line, format!("#[derive({derive})] struct {ty} {{ {fields}}}")));
+    let mut items = vec![state(spec, &ty, copy)];
+    let inits = inits(spec);
     items.push((spec.line, format!("impl Default for {ty} {{ fn default() -> Self {{ {ty} {{ {inits} }} }} }}")));
     items.push((spec.line, format!("shared {n}: Mutex<{ty}> = {ty} {{ {inits} }};")));
     let take = |name: &str| if copy { format!("{STATE}.{name}") } else { format!("{STATE}.{name}.clone()") };
     for a in &spec.actions {
-        let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{}({STATE}: {ty}", a.name);
-        for (k, (param, domain)) in a.params.iter().enumerate() {
-            write!(f, ", {param}: {}", param_type(program, spec, a, k, domain)).unwrap();
-        }
-        f.push_str(&format!(") -> {ty} {{ "));
-        for v in &spec.vars {
-            write!(f, "let mut {}: {} = {}; ", v.name, render(&v.ty), take(&v.name)).unwrap();
-        }
-        let guard = a.guard.as_ref().map_or_else(|| "true".to_owned(), |g| render(g));
-        write!(f, "if {guard} {{ {} }} {ty} {{ {} }} }}", render(&a.body), vars.join(", ")).unwrap();
-        items.push((a.line, f));
+        items.push(applied(program, spec, a, copy)?);
         let picks: String = a.params.iter().map(|(_, domain)| format!(", choose({})", render(&reading(domain, &vars)))).collect();
         // An empty range of a parameter leaves the action disabled, as the explorer has it.
         let some: Vec<String> = a.params.iter().filter_map(|(_, domain)| nonempty(&reading(domain, &vars))).collect();
@@ -91,12 +100,7 @@ pub(crate) fn lower(program: &Program, spec: &Spec) -> Result<Program, String> {
         let now = if copy { format!("*{n}") } else { format!("(*{n}).clone()") };
         items.push((line, format!("{keyword} {}: spec_{lower}_{keyword}_{}({now});", claim.name, claim.name)));
     }
-    let mut tokens: Vec<Token> = Vec::new();
-    for (line, text) in &items {
-        let lexed = lex(text).map_err(|e| format!("`spec {n}` cannot be written for the prover: {}", e.message))?;
-        tokens.extend(lexed.into_iter().map(|t| Token { line: *line, ..t }));
-    }
-    let made = crate::parser::parse(tokens).map_err(|e| format!("`spec {n}` cannot be written for the prover: line {}: {}", e.line, e.message))?;
+    let made = parsed(n, &items)?;
     let mut out = program.clone();
     out.procs = made.procs;
     out.shared = made.shared;
@@ -118,6 +122,80 @@ pub(crate) fn lower(program: &Program, spec: &Spec) -> Result<Program, String> {
     let names: Vec<&str> = spec.invariants.iter().chain(&spec.lemmas).map(|c| c.name.as_str()).collect();
     out.acceptances.retain(|a| names.contains(&a.claim.as_str()));
     Ok(out)
+}
+
+/// The struct of a spec's variables.
+fn state(spec: &Spec, ty: &str, copy: bool) -> (u32, String) {
+    let fields: String = spec.vars.iter().map(|v| format!("pub {}: {}, ", v.name, render(&v.ty))).collect();
+    let derive = if copy { "Clone, Copy, PartialEq, Eq, Hash, Debug" } else { "Clone, PartialEq, Eq, Hash, Debug" };
+    (spec.line, format!("#[derive({derive})] struct {ty} {{ {fields}}}"))
+}
+
+fn inits(spec: &Spec) -> String {
+    let inits: Vec<String> = spec.vars.iter().map(|v| format!("{}: {}", v.name, render(&v.init))).collect();
+    inits.join(", ")
+}
+
+/// The state after the action `a`, or the same one where its guard is false.
+fn applied(program: &Program, spec: &Spec, a: &Action, copy: bool) -> Result<(u32, String), String> {
+    let (ty, lower) = (format!("{}State", spec.name), spec.name.to_lowercase());
+    let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{}({STATE}: {ty}", a.name);
+    for (k, (param, domain)) in a.params.iter().enumerate() {
+        let Some(ty) = param_type(program, spec, a, k, domain) else {
+            return Err(format!("line {}: nothing says the integer type of `{param}` in `{}`: write it, as in `{param}: u64 in {}`", a.line, a.name, render(domain)));
+        };
+        write!(f, ", {param}: {ty}").unwrap();
+    }
+    f.push_str(&format!(") -> {ty} {{ "));
+    for v in &spec.vars {
+        let take = if copy { "" } else { ".clone()" };
+        write!(f, "let mut {}: {} = {STATE}.{}{take}; ", v.name, render(&v.ty), v.name).unwrap();
+    }
+    let guard = a.guard.as_ref().map_or_else(|| "true".to_owned(), |g| render(g));
+    let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
+    write!(f, "if {guard} {{ {} }} {ty} {{ {} }} }}", render(&a.body), vars.join(", ")).unwrap();
+    Ok((a.line, f))
+}
+
+fn parsed(name: &str, items: &[(u32, String)]) -> Result<Program, String> {
+    let mut tokens: Vec<Token> = Vec::new();
+    for (line, text) in items {
+        let lexed = lex(text).map_err(|e| format!("`spec {name}` cannot be written for the prover: {}", e.message))?;
+        tokens.extend(lexed.into_iter().map(|t| Token { line: *line, ..t }));
+    }
+    crate::parser::parse(tokens).map_err(|e| format!("`spec {name}` cannot be written for the prover: line {}: {}", e.line, e.message))
+}
+
+/// What the explorer evaluates in each state to check `r`: the state that the program's stands for, the
+/// spec's first state and every action from there. The predicate is true, and fails to compute where
+/// any of them does. The items are what it calls.
+pub(crate) fn evaluated(program: &Program, r: &Refines) -> Result<(Vec<RustItem>, Tokens), String> {
+    let spec = program.specs.iter().find(|s| s.name == r.spec).ok_or_else(|| format!("no `spec {}`", r.spec))?;
+    let (ty, lower) = (format!("{}State", spec.name), spec.name.to_lowercase());
+    let whole = format!("refined_{lower}");
+    let vars = || spec.vars.iter().map(|v| v.name.as_str());
+    let taken = |name: &str| program.rust_items.iter().any(|i| i.name.as_deref() == Some(name));
+    if taken(&ty) || taken(&whole) || spec.actions.iter().any(|a| taken(&format!("spec_{lower}_{}", a.name))) || vars().any(|v| v == STATE) {
+        return Err(format!("`spec {}` uses a name that its proof needs", spec.name));
+    }
+    let copy = spec.vars.iter().all(|v| copyable(program, &v.ty));
+    let mut items = vec![state(spec, &ty, copy)];
+    let mut f = format!("fn {whole}({STATE}: {ty}) -> bool {{ let first: {ty} = {ty} {{ {} }}; ", inits(spec));
+    for v in &spec.vars {
+        write!(f, "let {}: {} = {STATE}.{}.clone(); ", v.name, render(&v.ty), v.name).unwrap();
+    }
+    for a in &spec.actions {
+        items.push(applied(program, spec, a, copy)?);
+        let args: String = a.params.iter().map(|(param, _)| format!(", {param}")).collect();
+        let call = format!("{{ let next: {ty} = spec_{lower}_{}({STATE}.clone(){args}); true }}", a.name);
+        let each = a.params.iter().rev().fold(call, |inner, (param, domain)| format!("({}).all(|{param}| {inner})", render(domain)));
+        write!(f, "let {}_runs: bool = {each}; ", a.name).unwrap();
+    }
+    f.push_str("true }");
+    items.push((spec.line, f));
+    let fields: Vec<String> = r.fields.iter().map(|(name, e)| format!("{name}: {{ {} }}", render(e))).collect();
+    let made = parsed(&spec.name, &items)?;
+    Ok((made.rust_items, crate::sugar::toks(&format!("{whole}({ty} {{ {} }})", fields.join(", ")), r.line)))
 }
 
 /// For a domain `A..B` or `A..=B`, the condition that it holds a value.
@@ -204,34 +282,85 @@ fn reading(tokens: &Tokens, vars: &[&str]) -> Tokens {
     out
 }
 
-/// The type of an action's parameter: as written, or the type of what bounds its domain, or `u64`.
-fn param_type(program: &Program, spec: &Spec, a: &Action, k: usize, domain: &Tokens) -> String {
+const INTEGERS: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
+
+/// The type of an action's parameter, which rustc infers for the explorer: as written, or the type of
+/// what bounds its domain, or that of a word or an argument that it meets. The bounds of `0..1 << N` and
+/// of `0..if N > 2 { 3 } else { 4 }` are literals, whatever `N` is.
+fn param_type(program: &Program, spec: &Spec, a: &Action, k: usize, domain: &Tokens) -> Option<String> {
     if let Some(Some(ty)) = a.types.get(k) {
-        return render(ty);
+        return Some(render(ty));
     }
-    if let Some(at) = domain.iter().rposition(|t| t.is("as")) {
+    let plain = !domain.iter().any(|t| ["<<", ">>", "if", "match", "{"].iter().any(|w| t.is(w)));
+    if let Some(at) = domain.iter().rposition(|t| t.is("as")).filter(|_| plain) {
         if let Some(t) = domain.get(at + 1) {
-            return t.text.clone();
+            return Some(t.text.clone());
         }
     }
-    const SUFFIXES: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
-    for t in domain {
-        if t.kind == Kind::Literal {
-            if let Some(s) = SUFFIXES.iter().find(|s| t.text.ends_with(*s)) {
-                return (*s).to_owned();
-            }
-        }
-        if let Some(p) = program.params.iter().find(|p| p.name == t.text) {
-            return render(&p.ty);
-        }
-        if let Some(v) = spec.vars.iter().find(|v| v.name == t.text) {
-            let ty = render(&v.ty);
-            if SUFFIXES.contains(&ty.as_str()) {
-                return ty;
-            }
-        }
+    let of = |t: &Token| {
+        let ty = program.params.iter().find(|p| p.name == t.text).map(|p| &p.ty).or_else(|| spec.vars.iter().find(|v| v.name == t.text).map(|v| &v.ty))?;
+        Some(render(ty)).filter(|ty| t.kind == Kind::Ident && INTEGERS.contains(&ty.as_str()))
+    };
+    let suffix = |t: &Token| INTEGERS.iter().find(|s| t.kind == Kind::Literal && t.text.ends_with(*s)).map(|s| (*s).to_owned());
+    if let Some(ty) = domain.iter().filter(|_| plain).find_map(|t| suffix(t).or_else(|| of(t))) {
+        return Some(ty);
     }
-    "u64".to_owned()
+    let name = a.params[k].0.as_str();
+    let own = |t: &Token| a.params.iter().any(|(p, _)| *p == t.text);
+    a.guard.iter().chain([&a.body]).filter(|_| !rebound(a, name)).find_map(|code| {
+        let is = |i: Option<usize>, any: &[&str]| i.and_then(|i| code.get(i)).is_some_and(|t| any.iter().any(|w| t.is(w)));
+        let whole = |i: usize| !is(i.checked_sub(1), &[".", "::"]) && !is(Some(i + 1), &["as", ".", "[", "(", "::"]);
+        (0..code.len()).filter(|&i| code[i].kind == Kind::Ident && code[i].text == name && whole(i)).find_map(|i| {
+            let beside = [i.checked_sub(2).filter(|_| is(i.checked_sub(1), &MEETS)), is(Some(i + 1), &MEETS).then_some(i + 2)];
+            let met = beside.into_iter().flatten().filter(|&j| j < code.len() && whole(j) && !own(&code[j])).find_map(|j| suffix(&code[j]).or_else(|| of(&code[j])));
+            met.or_else(|| argument(program, code, i))
+        })
+    })
+}
+
+/// The operators whose two sides have one type.
+const MEETS: [&str; 23] = ["+", "-", "*", "/", "%", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+
+/// The type of the parameter that `code[i]` alone is the argument for, in a call of one of the file's functions.
+fn argument(program: &Program, code: &Tokens, i: usize) -> Option<String> {
+    if !code.get(i + 1)?.is(",") && !code[i + 1].is(")") {
+        return None;
+    }
+    let (mut depth, mut place) = (0, 0);
+    let open = (0..i).rev().find(|&j| {
+        let t = &code[j];
+        depth += i32::from([")", "]", "}"].iter().any(|w| t.is(w))) - i32::from(["(", "[", "{"].iter().any(|w| t.is(w)));
+        place += usize::from(depth == 0 && t.is(","));
+        depth < 0
+    })?;
+    let before = if place == 0 { open + 1 == i } else { code[i - 1].is(",") };
+    let called = code.get(open.checked_sub(1)?).filter(|t| code[open].is("(") && before && t.kind == Kind::Ident)?;
+    let free = open < 2 || !code[open - 2].is(".") && !code[open - 2].is("::");
+    let item = program.rust_items.iter().find(|item| free && item.keyword == "fn" && item.name.as_deref() == Some(called.text.as_str()))?;
+    let from = item.body.iter().position(|t| t.is("("))? + 1;
+    let mut depth = 0;
+    let to = from + item.body[from..].iter().position(|t| {
+        depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+        depth < 0
+    })?;
+    let param = crate::sugar::split_top(&item.body[from..to], ",").into_iter().nth(place)?;
+    let ty = render(&param[param.iter().position(|t| t.is(":"))? + 1..]);
+    INTEGERS.contains(&ty.as_str()).then_some(ty)
+}
+
+/// Whether the code of `a` may give `name` to something else as well.
+fn rebound(a: &Action, name: &str) -> bool {
+    let in_pattern = |t: &Token| t.kind == Kind::Ident || ["(", ")", ",", "&", "_"].iter().any(|w| t.is(w));
+    a.guard.iter().chain([&a.body]).any(|code| {
+        (0..code.len()).filter(|&i| code[i].kind == Kind::Ident && code[i].text == name).any(|i| {
+            let from = code[..i].iter().rposition(|t| ["let", "for", "=", "in", ";", "{", "}"].iter().any(|w| t.is(w)));
+            let bound = from.is_some_and(|j| code[j].is("let") || code[j].is("for"));
+            let arm = code[i..].iter().find(|t| ["=>", ";", "{", "}"].iter().any(|w| t.is(w))).is_some_and(|t| t.is("=>"));
+            let left = code[..i].iter().rev().find(|t| !in_pattern(t)).is_some_and(|t| t.is("|"));
+            let right = code[i..].iter().find(|t| !in_pattern(t)).is_some_and(|t| t.is("|") || t.is(":"));
+            bound || arm || left && right
+        })
+    })
 }
 
 /// Whether a value of type `ty` is `Copy`: numbers, `bool`, `char`, arrays and tuples of them, and

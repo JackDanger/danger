@@ -278,10 +278,6 @@ Where one does not hold yet, the gap is a request below.
   the explorer, so a protocol's liveness (SharedMergeTree `part_lifecycle.dg`: `retired`,
   `debts_drain`, `blobs_freed`) holds only at the model's size. Done when one with weak fairness
   proves for every length, as `leads_to` above asks for counts of processes.
-- **Prove a spec in `check --prove` and `danger test`.** `danger prove --spec NAME` proves a spec's
-  invariants by induction, but `check --prove` and `test` leave every spec and `refines` to the
-  explorer, and in a file with both `panic` stays unproved. Done when `check --prove --spec NAME` gives
-  the same proofs, and a refinement is checked by the explorer while the rest still proves.
 - **Prove a spec whose action runs a whole protocol step.** A spec over the SharedMergeTree world
   (`[u64; 1184]`) whose action is `world = turn(world, 0)`, through six step functions of
   `[u64; 128]` to `[u64; 529]`, did not finish in 15 minutes: with the world symbolic, every branch on

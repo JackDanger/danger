@@ -141,3 +141,45 @@ fn a_file_of_several_specs_names_the_one_to_prove() {
     assert!(text.contains("invariant `z_small`: proved"), "{text}");
     assert!(dir.proof("One").is_some());
 }
+
+#[test]
+fn a_check_with_a_proof_proves_a_spec_and_leaves_the_rest_to_the_search() {
+    let dir = Dir::new("checked", TWO);
+    let (code, text) = dir.run("check", &["--prove", "--spec", "Two"]);
+    assert_eq!(code, 0, "{text}");
+    let answer = |text: &str, id: &str| text.lines().find_map(|l| l.strip_prefix("  ok ")?.trim_start().strip_prefix(id)?.trim_start().split_once(' ').map(|a| a.0.to_owned()));
+    assert_eq!(answer(&text, "le").as_deref(), Some("proved,"), "{text}");
+    assert_eq!(answer(&text, "overflow").as_deref(), Some("checked,"), "{text}");
+    let dir = Dir::new("checked_open", &TWO.replace("invariant le: y <= N;", "invariant le: y != N + 1;"));
+    let (_, text) = dir.run("check", &["--prove", "--spec", "Two"]);
+    assert!(!text.contains("spec_state"), "the lowering does not show: {text}");
+}
+
+#[test]
+fn a_refinement_is_searched_while_the_rest_is_proved() {
+    let refined = |action: &str, map: &str| format!("spec One {{ var z: u64 = 0; action a(k: u64 in 1..3) when z < 2 {{ {action} }} }}\nshared n: u64 = 0;\nproc p {{ store n = 1; store n = 2; }}\nrefines One {{ z: {map} }}\ninvariant small: n <= 2;\n");
+    let dir = Dir::new("refined", &refined("z += k;", "n"));
+    let (code, text) = dir.run("check", &["--prove"]);
+    assert_eq!(code, 0, "{text}");
+    let line = |text: &str, id: &str| text.lines().find(|l| l.starts_with("  ") && l.split_whitespace().nth(1) == Some(id)).unwrap_or_default().to_owned();
+    assert!(line(&text, "One").contains("checked"), "{text}");
+    for id in ["small", "panic", "overflow", "deadlock"] {
+        assert!(line(&text, id).contains("proved"), "{id}: {text}");
+    }
+    for (action, map, id) in [("z = z + 1 / (k - 1);", "n", "panic"), ("z += k;", "n - 1", "overflow"), ("z = z + k - 2;", "n", "overflow")] {
+        let dir = Dir::new(&format!("refined_{id}_{}", map.len() + action.len()), &refined(action, map));
+        let (_, text) = dir.run("check", &["--prove"]);
+        assert!(!line(&text, id).contains("proved"), "{action} {map}: {text}");
+    }
+}
+
+#[test]
+fn a_parameter_that_only_meets_numbers_needs_its_type() {
+    let spec = |param: &str| format!("spec Odd {{\n    var x: u64 = 0;\n    action a({param} in 0..3) when k - 1 < 0 {{ x = 5; }}\n    invariant zero: x == 0;\n}}\n");
+    let dir = Dir::new("untyped", &spec("k"));
+    let (code, text) = dir.run("prove", &[]);
+    assert_ne!(code, 0, "{text}");
+    assert!(text.contains("nothing says the integer type of `k` in `a`: write it, as in `k: u64 in"), "{text}");
+    let text = Dir::new("typed", &spec("k: i32")).prove(&[], 1);
+    assert!(text.contains("`zero` is not proved: a run reaches a state that violates it"), "{text}");
+}

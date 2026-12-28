@@ -246,9 +246,6 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         if !(invocation.command == "check" && (is_dg || is_cargo) || builds && is_dg) {
             return Err("--prove requires `danger check` on a .dg file or a Cargo package with .dg models, or `danger build` or `danger run` on a .dg file".into());
         }
-        if invocation.spec.is_some() {
-            return Err("--prove does not yet support --spec".into());
-        }
         if invocation.trace.is_some() {
             return Err("--prove proves every schedule; a recorded trace replays one. Run them separately.".into());
         }

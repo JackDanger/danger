@@ -404,11 +404,19 @@ not_inductive: it may be true, but it is not inductive across the step of `up` a
 
 A claim that a run breaks gets the run, action by action. The helper facts go
 to `FILE.SPEC.proof`. An action parameter takes the type written after its
-name, or the type of what bounds its domain, or `u64`; an empty range leaves
+name, or that of what bounds its domain, or of a variable, a param or a function's parameter that it
+meets. Where nothing says the type, as for `k in 0..3` in `k - 1 < 0`, write `k: u64 in 0..3`; an empty range leaves
 the action disabled, as the explorer has it. Variables of any type the prover
 reads may be used, and arrays of a few thousand words and calls to the file's
 pure functions, whose loops over literal ranges are unrolled, go into the
 query. `property` claims of a spec stay with `danger check --spec NAME`.
+
+`danger check FILE.dg --prove --spec NAME` gives the same proofs of the invariants, beside the search
+of the spec at the model's values, which answers for the other claims.
+
+Beside `refines NAME`, the search checks that each step of the program is a step of the spec, and
+the proof covers the rest. The explorer runs the mapping and every action of the spec in each state,
+so `panic` and `overflow` are proved only if none of those can fail there.
 
 ## Saved facts
 
