@@ -1,5 +1,10 @@
 //! The Rust expressions a model step may evaluate, parsed from tokens.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::rc::Rc;
+
 use crate::lexer::{Kind, Token};
 
 #[derive(Clone, Debug)]
@@ -101,6 +106,49 @@ const LEVELS: &[&[&str]] = &[
     &["+", "-"],
     &["*", "/", "%"],
 ];
+
+/// What was parsed lately. A proof evaluates the same claims at every step, tens of thousands of
+/// times, and takes longer to parse one than to evaluate it.
+struct Parsed<X>(HashMap<u64, Vec<Known<X>>>);
+
+/// Tokens, their line, and what they say.
+type Known<X> = (Vec<Token>, u32, Rc<X>);
+
+const PARSED: usize = 4096;
+
+impl<X> Parsed<X> {
+    fn get(&mut self, tokens: &[Token], line: u32, parse: fn(&[Token], u32) -> Result<X>) -> Result<Rc<X>> {
+        let mut hasher = DefaultHasher::new();
+        (tokens.len(), line).hash(&mut hasher);
+        tokens.iter().for_each(|t| t.text.hash(&mut hasher));
+        let hash = hasher.finish();
+        let same = |a: &[Token]| a.len() == tokens.len() && a.iter().zip(tokens).all(|(a, b)| a.line == b.line && a.kind == b.kind && a.text == b.text);
+        if let Some((.., found)) = self.0.get(&hash).and_then(|all| all.iter().find(|(t, l, _)| *l == line && same(t))) {
+            return Ok(found.clone());
+        }
+        let new = Rc::new(parse(tokens, line)?);
+        if self.0.len() >= PARSED {
+            self.0.clear();
+        }
+        self.0.entry(hash).or_default().push((tokens.to_vec(), line, new.clone()));
+        Ok(new)
+    }
+}
+
+thread_local! {
+    static EXPRESSIONS: RefCell<Parsed<Expr>> = RefCell::new(Parsed(HashMap::new()));
+    static STATEMENTS: RefCell<Parsed<Block>> = RefCell::new(Parsed(HashMap::new()));
+}
+
+/// [`expression`], parsed once.
+pub fn known_expression(tokens: &[Token], line: u32) -> Result<Rc<Expr>> {
+    EXPRESSIONS.with(|all| all.borrow_mut().get(tokens, line, expression))
+}
+
+/// [`statements`], parsed once.
+pub fn known_statements(tokens: &[Token], line: u32) -> Result<Rc<Block>> {
+    STATEMENTS.with(|all| all.borrow_mut().get(tokens, line, statements))
+}
 
 pub fn expression(tokens: &[Token], line: u32) -> Result<Expr> {
     let mut p = Parser::new(tokens, line);

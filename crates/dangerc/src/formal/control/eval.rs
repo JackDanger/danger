@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::syntax::{expression, refuse, statements, Block, Expr, ExprKind, Item, Pattern, Refusal, Result, MUTABLY};
+use super::syntax::{expression, known_expression, known_statements, refuse, Block, Expr, ExprKind, Item, Pattern, Refusal, Result, MUTABLY};
 use super::term::{Scalar, Sort, Terms, BOOL, T};
 use crate::ast::{Op, Rhs, Stmt, StmtKind, Tokens};
 use crate::lexer::{render, Token};
@@ -384,7 +384,20 @@ const NAMED: usize = 8;
 /// How many values a choice may have whose integer type is not written.
 const UNTYPED: i128 = 32;
 
+/// [`read_ty`], read once: the same few types are asked for at every step.
 pub fn parse_ty(text: &str) -> Ty {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashMap<String, Ty>> = std::cell::RefCell::default();
+    }
+    if let Some(ty) = KNOWN.with(|all| all.borrow().get(text).cloned()) {
+        return ty;
+    }
+    let ty = read_ty(text);
+    KNOWN.with(|all| all.borrow_mut().insert(text.to_owned(), ty.clone()));
+    ty
+}
+
+fn read_ty(text: &str) -> Ty {
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = text.trim();
     let int = |w, s| Ty::Int(w, s);
@@ -1893,7 +1906,7 @@ impl<'w> Eval<'w> {
     }
 
     pub fn typed_tokens(&mut self, tokens: &[Token], ty: &Ty, line: u32) -> Result<Val> {
-        let e = expression(tokens, line)?;
+        let e = known_expression(tokens, line)?;
         self.typed(&e, ty)
     }
 
@@ -1904,7 +1917,7 @@ impl<'w> Eval<'w> {
     }
 
     pub fn tokens(&mut self, tokens: &[Token], line: u32) -> Result<Val> {
-        let e = expression(tokens, line)?;
+        let e = known_expression(tokens, line)?;
         self.expr(&e)
     }
 
@@ -2759,7 +2772,7 @@ impl<'w> Eval<'w> {
             }
             scope.insert(param.clone(), v);
         }
-        let body = statements(&f.body, line)?;
+        let body = known_statements(&f.body, line)?;
         let no = self.terms.bool(false);
         let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
         let flags = (
@@ -3338,7 +3351,7 @@ impl<'w> Eval<'w> {
         self.ghost = true;
         let ran = match target {
             Some((_, ty)) => self.typed_tokens(tokens, ty, line).map(Some),
-            None => statements(tokens, line).and_then(|b| self.block(&b, None)).map(|_| None),
+            None => known_statements(tokens, line).and_then(|b| self.block(&b, None)).map(|_| None),
         };
         self.ghost = false;
         match (ran, target) {
@@ -3466,7 +3479,7 @@ impl<'w> Eval<'w> {
                     let empty = self.zero(ty, name);
                     return self.set_local(name, empty, line);
                 }
-                let b = statements(tokens, line)?;
+                let b = known_statements(tokens, line)?;
                 if let ([Item::Unpack { pattern, ty, value, .. }], None) = (b.stmts.as_slice(), &b.value) {
                     return self.unpack(pattern, ty.as_deref(), value, line);
                 }
