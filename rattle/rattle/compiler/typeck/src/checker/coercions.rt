@@ -119,6 +119,11 @@ impl Checker<'_> {
         if let Some((needs, target)) = self.as_reference(to)
             && can_reborrow(has, needs)
         {
+            if let Some(unsized_ref) =
+                self.coerce_slice_tail_ref(expr, has, pointee, needs, to, target)
+            {
+                return Some(unsized_ref);
+            }
             return Some(self.reborrow(expr, pointee, needs, to, target));
         }
 
@@ -271,6 +276,78 @@ impl Checker<'_> {
         let callee = Callee::Item(id, self.cx.add_types(type_args));
         let operands = self.cx.add_exprs(args);
         Some(self.cx.add(ExprKind::Call(callee, operands), result_ty, span))
+    }
+
+    fn coerce_slice_tail_ref(
+        &mut self,
+        expr: Expr,
+        has: Access,
+        pointee: Ty,
+        needs: Access,
+        to: Ty,
+        target: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx pointee × HasTy self.old.cx to × HasTy self.old.cx target }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if !self.cx.settings().unsized_syntax {
+            return None;
+        }
+        let Head::Named(from_id) = self.head(pointee) else {
+            return None;
+        };
+        let Head::Named(to_id) = self.head(target) else {
+            return None;
+        };
+        if from_id != to_id {
+            return None;
+        }
+        let item = self.cx.items().find_known(from_id)?;
+        let maybe_sized = item.generics().maybe_sized();
+        if maybe_sized.is_empty() {
+            return None;
+        }
+        let from_children = base::SmallVec::from_slice(self.cx.children(pointee));
+        let to_children = base::SmallVec::from_slice(self.cx.children(target));
+        if from_children.len() != to_children.len() {
+            return None;
+        }
+        let mut unsized_count = 0usize;
+        let mut pairs: base::SmallVec<(Ty, Ty)> = base::SmallVec::new();
+        for index in 0..from_children.len() {
+            let fc = from_children.as_slice()[index];
+            let tc = to_children.as_slice()[index];
+            if maybe_sized.contains(&(index as u32))
+                && self.head(fc) == Head::Array
+                && let Some((Access::Shared, to_elem)) = self.cx.as_slice(tc)
+                && let Some(&from_elem) = self.cx.children(fc).first()
+                && self.cx.may_unify(from_elem, to_elem)
+            {
+                unsized_count += 1;
+                pairs.push((from_elem, to_elem));
+            } else if self.cx.may_unify(fc, tc) {
+                pairs.push((fc, tc));
+            } else {
+                return None;
+            }
+        }
+        if unsized_count == 0 {
+            return None;
+        }
+        let span = self.cx.span(expr);
+        for &(a, b) in pairs.as_slice() {
+            self.expect(span, a, b);
+        }
+        let (helper, arg) = match (has, needs) {
+            (Access::Unique, Access::Unique) => ("__mut_retype", expr),
+            (Access::Unique, Access::Shared) => {
+                let place = self.pointee(expr, pointee);
+                ("__ref_retype", self.borrow(Access::Shared, place))
+            }
+            (Access::Shared, Access::Shared) => ("__ref_retype", expr),
+            _ => return None,
+        };
+        self.call_core_ptr(span, helper, &[pointee, target], arg, to)
     }
 
     fn coerce_tail_dst(&mut self, expr: Expr, to: Ty) -> Option<Expr>

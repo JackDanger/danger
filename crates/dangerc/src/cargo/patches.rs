@@ -13,7 +13,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("half", &["2.7.1"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
-    ("ndarray", &["0.17.2"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
     ("zerovec", &["0.11.5", "0.11.6", "0.11.8", "0.11.9"]),
@@ -449,28 +448,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "core::mem::transmute::<*mut dyn CloneAny, *mut _>(raw)",
                 "core::mem::transmute::<*mut dyn CloneAny, *mut ($t)>(raw)",
-            ),
-        ],
-    },
-    CrateRewrite {
-        package: "ndarray",
-        markers: &[
-            "+ DimMax<<Self as Dimension>::Smaller, Output = Self>",
-            "Some(sum / aview0(&axis_length))",
-            "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
-        ],
-        replacements: &[
-            (
-                "Some(sum / aview0(&axis_length))",
-                "Some(sum.mapv_into(|v| v / axis_length.clone()))",
-            ),
-            (
-                "    + DimMax<Ix0, Output = Self>\n    + DimMax<Self, Output = Self>\n    + DimMax<IxDyn, Output = IxDyn>\n    + DimMax<<Self as Dimension>::Smaller, Output = Self>\n    + DimMax<<Self as Dimension>::Larger, Output = <Self as Dimension>::Larger>\n    + DimAdd<Self>\n    + DimAdd<<Self as Dimension>::Smaller>\n    + DimAdd<<Self as Dimension>::Larger>\n    + DimAdd<Ix0, Output = Self>\n    + DimAdd<Ix1, Output = <Self as Dimension>::Larger>\n    + DimAdd<IxDyn, Output = IxDyn>",
-                "",
-            ),
-            (
-                "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
-                "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize; 0]>;",
             ),
         ],
     },
