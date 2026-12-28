@@ -1361,6 +1361,42 @@ fn only_a_proved_range_reaches_the_native_build() {
 }
 
 #[test]
+fn what_one_process_uses_at_a_time_needs_no_atomic_step_and_no_lock() {
+    let source = "shared m: Mutex<u64> = 0; shared own: Mutex<u64> = 0; shared x: u64 = 0; shared y: u64 = 0; shared t: [u64; 4] = [0; 4]; shared done: u64 = 0;
+        proc p[i in 0..2] {
+            lock g = m { let was: u64 = fetch x += 3; *g += was; let r = cas x: 9 => 1; let s: u64 = swap x = 8; store x = s; }
+            fetch t[i] += 2; fetch y |= 1; fetch done += 1;
+        }
+        proc last { load done until |d| d == 2; lock g = own { *g += 5; let a: u64 = load t[0]; log!(\"{g} {a}\"); } }
+        invariant ok: true;";
+    let (plain, _) = compiles(source);
+    assert!(!plain.contains("__Alone") && !plain.contains("__in_range") && !plain.contains("__Plain"));
+    let none = |program: &crate::ast::Program| {
+        let mut facts = crate::facts::Facts::assumed(program);
+        facts.alone.words.retain(|w| w == "x");
+        facts.alone.locks.retain(|l| l == "own");
+        facts
+    };
+    let (fast, model) = compile_with(source, none).unwrap();
+    assert!(!model.contains("__Alone") && !model.contains("__in_range"));
+    assert!(fast.contains("pub own: __Alone<u64>") && fast.contains("pub m: std::sync::Mutex<u64>"));
+    assert!(fast.contains("pub x: __Plain_x,") && fast.contains("pub y: std::sync::atomic::AtomicU64,"));
+    assert!(fast.contains("__in_range(&__g.t"));
+    let dir = tempfile_dir("alone");
+    let input = dir.join("alone.rs");
+    std::fs::write(&input, &fast).unwrap();
+    for release in [false, true] {
+        let output = dir.join(format!("alone{release}{}", std::env::consts::EXE_SUFFIX));
+        Build { source: &input, project_root: None, crate_name: "alone", variants: &[], backend: Backend::Rustc, target: Target::host(), release, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: &output }
+            .run()
+            .unwrap();
+        let run = std::process::Command::new(&output).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "5 2\n");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn pack_a_slot_beside_processes_that_cannot_see_it() {
     let source = "param END: u32 = 500; model { END = 2; }
         shared other: u64 = 0; shared data: u32 = 0; shared full: bool = false;

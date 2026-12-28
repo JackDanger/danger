@@ -538,6 +538,20 @@ only if arithmetic wraps everywhere in the proof, the order is sequentially
 consistent, no assumption remains, no panic is left open, and each param is
 unconstrained or equal to the built value.
 
+If every operation of the program is sequentially consistent, such a proof also removes checks and
+synchronization (`crates/dangerc/src/{facts,alone}.rs`):
+
+- **An index of a shared array is not checked** once it is proved that no process panics.
+- **A word is a plain variable** if no run comes to a state where two processes are both about to access
+  it and one of them writes. Then every run orders those accesses by other operations.
+- **A `Mutex` is not locked** if no process comes to it while another is there or in its region.
+
+Danger states the last two claims itself, for each word and lock where the text does not already show
+them. There is nothing to write in the source, and a claim that is not proved changes nothing. `load until`,
+a lock with `until`, and an array of locks always keep their synchronization. So does a debug build, and a
+verdict build, which proves the generated code on its own.
+[Three programs](../bench/native/README.md#what-a-proof-removes) show the difference.
+
 ## Holding the engines to real runs
 
 `formal::soundness` proves random programs and runs every interleaving of

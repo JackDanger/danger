@@ -213,6 +213,13 @@ const FORMS: [(&str, &str, &str); 7] = [
     ("fold", FOLD, "2u64 =>"),
 ];
 
+/// What a proof lets a release build leave out: a check of each index, atomic operations, and a lock.
+const PROVED: [(&str, &str, &str); 3] = [
+    ("index", include_str!("../../../bench/native/proved/index.dg"), "__in_range(&__g."),
+    ("writer", include_str!("../../../bench/native/proved/writer.dg"), "pub count: __Plain_count"),
+    ("lock", include_str!("../../../bench/native/proved/lock.dg"), "pub pool: __Alone<u64>"),
+];
+
 /// Each daemon would keep its program's build in memory for minutes, and no program is built twice.
 fn danger() -> Command {
     let mut danger = start::with_toolchain();
@@ -227,6 +234,17 @@ fn printed(danger_args: &[&str], source: &Path, program: &Path, target: &str) ->
     let ran = backends::start(program, target).output().unwrap();
     assert!(ran.status.success(), "{name} {danger_args:?}: {}", String::from_utf8_lossy(&ran.stderr));
     String::from_utf8(ran.stdout).unwrap()
+}
+
+/// The native source that the last build of `source` wrote.
+fn built_source(source: &Path) -> String {
+    let name = source.file_stem().unwrap().to_str().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/danger");
+    let written = fs::read_dir(root).unwrap().filter_map(|d| {
+        let file = d.unwrap().path().join(format!("{name}.rs"));
+        Some((fs::metadata(&file).ok()?.modified().ok()?, file))
+    });
+    fs::read_to_string(written.max().unwrap().1).unwrap()
 }
 
 fn native_source(source: &Path) -> String {
@@ -299,6 +317,27 @@ fn the_other_forms_print_what_a_debug_build_prints() {
         for (build, target) in builds() {
             let answer = printed(&build, &source, &root.join("built"), target);
             assert_eq!(answer, expected, "{name} {build:?}");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "needs a Rattle toolchain and Z3"]
+fn a_build_that_relies_on_a_proof_prints_what_a_debug_build_prints() {
+    let root = std::env::temp_dir().join(format!("danger-proved-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    for (name, text, form) in PROVED {
+        let source = root.join(format!("proved_{name}_{}.dg", std::process::id()));
+        fs::write(&source, text.replace("300_000_000", "1_000").replace("100_000", "100")).unwrap();
+        let debug = danger().args(["run", "--backend", "rustc"]).arg(&source).output().unwrap();
+        assert!(debug.status.success(), "{name}: {}", String::from_utf8_lossy(&debug.stderr));
+        let expected = String::from_utf8(debug.stdout).unwrap();
+        assert!(!expected.is_empty(), "{name} prints nothing to compare");
+        for (build, target) in [(vec!["--backend", "rustc"], std::env::consts::ARCH)].into_iter().chain(builds().into_iter().map(|(b, t)| (b.to_vec(), t))) {
+            let answer = printed(&[&build[..], &["--prove"]].concat(), &source, &root.join("built"), target);
+            assert_eq!(answer, expected, "{name} {build:?}");
+            assert!(built_source(&source).contains(form), "{name} {build:?}: the proof changes nothing");
         }
     }
     fs::remove_dir_all(root).unwrap();

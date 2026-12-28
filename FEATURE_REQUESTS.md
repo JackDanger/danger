@@ -47,13 +47,6 @@ Where one does not hold yet, the gap is a request below.
   that 40 ms is `rustc` reading the generated Rust, and the rest its code generation and the linker. Generate
   less Rust, link faster, or build with the fast back end.
 
-### Release build
-
-- **Use every proved fact.** `build --prove --release` gives LLVM proved number ranges only
-  (`crates/dangerc/src/facts.rs`). "Only one writer", "this lock is held" and "this index is in
-  range" could remove atomics, locks and bounds checks. Done when a program runs measurably faster
-  for each kind of fact.
-
 ### Superset of Rust and Rattle
 
 - **Every crate builds unchanged.** `crates/dangerc/src/cargo/patches.rs` edits the source of

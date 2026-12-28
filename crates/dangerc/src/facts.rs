@@ -6,6 +6,8 @@
 //! An optimization asks a typed question, such as `range`. To add one, answer
 //! it here from the proved conjuncts and let the emitter fall back to the
 //! source operation when there is no answer.
+use crate::alone::{self, Alone};
+use crate::backend::{self, Backend};
 use crate::ast::*;
 use crate::flow;
 use crate::formal::{Analysis, Arithmetic, Certificate, MemoryOrder, ParamScope};
@@ -16,6 +18,9 @@ use danger_rt::claims;
 #[derive(Clone, Default)]
 pub struct Facts {
     conjuncts: Vec<Tokens>,
+    /// No process panics, so every index of a shared array is in range.
+    pub in_range: bool,
+    pub alone: Alone,
 }
 
 impl Facts {
@@ -52,27 +57,45 @@ impl Facts {
             .filter(|c| c.kind == claims::Kind::Invariant && covers(c, program, &invocation.variants))
             .map(|c| c.invariant.as_str())
             .collect();
+        let in_range = analysis.report.all_findings().filter_map(|f| f.certificate.as_ref()).any(|c| c.kind == claims::Kind::Panic && covers(c, program, &invocation.variants));
         analysis.ensure_current()?;
-        Ok(Facts::of(program, &licensed))
+        let mut facts = Facts::of(program, &licensed);
+        // A verdict proves the generated code from its own text, which does not carry these reasons.
+        let backend = invocation.backend.unwrap_or(Backend::Rustc);
+        let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
+        let verdict = invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release));
+        if invocation.release && !verdict && ordered(program) {
+            let mut model = program.for_build(Only::Model);
+            model.apply_model(None).map_err(|e| e.to_string())?;
+            facts.in_range = in_range;
+            facts.alone = alone::find(&model, &source.file, &invocation.variants, |c| covers(c, program, &invocation.variants));
+            analysis.ensure_current()?;
+        }
+        Ok(facts)
     }
 
     /// Weak orderings let a process combine values that no single state
     /// holds, and a function outside the processes can write unseen.
     fn of(program: &Program, licensed: &[&str]) -> Facts {
-        if !flow::Flow::of(program, &[]).interleaved || program.requires_mir_explorer().is_some() {
+        if !ordered(program) {
             return Facts::default();
         }
         let conjuncts = program.invariants.iter().filter(|i| licensed.contains(&i.name.as_str())).flat_map(|i| {
             let parts = sugar::split_top(&i.expr, "&&");
             if parts.is_empty() { vec![i.expr.clone()] } else { parts }
         });
-        Facts { conjuncts: conjuncts.collect() }
+        Facts { conjuncts: conjuncts.collect(), ..Facts::default() }
     }
 
     #[cfg(test)]
     pub fn assumed(program: &Program) -> Facts {
         let every: Vec<&str> = program.invariants.iter().map(|i| i.name.as_str()).collect();
-        Facts::of(program, &every)
+        let mut facts = Facts::of(program, &every);
+        if ordered(program) {
+            facts.in_range = true;
+            facts.alone = alone::assumed(&program.for_build(Only::Model));
+        }
+        facts
     }
 
     /// Comparisons with a constant that every value of an integer word
@@ -104,6 +127,11 @@ impl Facts {
             .collect();
         (!bounds.is_empty()).then(|| bounds.join(" && "))
     }
+}
+
+/// Whether every run of the native program is an interleaving that the checker knows.
+fn ordered(program: &Program) -> bool {
+    flow::Flow::of(program, &[]).interleaved && program.requires_mir_explorer().is_none()
 }
 
 /// Whether a proof holds of every execution of the release build of `native`.
@@ -163,6 +191,23 @@ mod tests {
         assert!(!licenses("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a;", none), "no overflow");
         assert!(!licenses("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a; accept overflow: \"it wraps too rarely to matter\";", none), "an accepted overflow");
         assert!(!licenses("shared x: u8 = 1; proc p { fetch@relaxed x |= 1; } invariant low: x >= 1;", none), "a weak ordering");
+    }
+
+    #[test]
+    fn a_proof_that_nothing_panics_covers_every_index() {
+        if !crate::formal::live_z3() {
+            return;
+        }
+        let in_range = |source: &str| {
+            let native = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
+            let mut model = native.for_build(Only::Model);
+            model.apply_model(None).unwrap();
+            let found = crate::formal::inductive("test", &model, &[]);
+            found.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.kind == claims::Kind::Panic && covers(c, &native, &[]))
+        };
+        let source = |first: &str| format!("shared at: u8 = {first}; shared t: [u8; 4] = [0; 4]; proc p {{ let k = load at; store t[k as usize] = 1; }} invariant low: at <= 4;");
+        assert!(in_range(&source("3")));
+        assert!(!in_range(&source("4")));
     }
 
     #[test]

@@ -37,6 +37,20 @@ Danger beat the previous compiler in all 100 rounds and the manually tuned
 Rust version in 48. This optimization does not apply to a contended mutex.
 See the [samples](lock.csv) or run `python3 bench/native/run.py --task ordinary_lock`.
 
+## What a proof removes
+
+`danger build --prove --release` also relies on what was proved. These programs do the same work with
+and without `--prove`.
+
+| Program | Proved | Without | With `--prove` |
+|---|---|---:|---:|
+| [`index.dg`](proved/index.dg) | Each index is in range | 337.7 ms | 294.3 ms |
+| [`writer.dg`](proved/writer.dg) | One process at a time uses the words | 448.8 ms | 14.8 ms |
+| [`lock.dg`](proved/lock.dg) | Nobody waits for the lock | 617.2 ms | 16.1 ms |
+
+These are medians of 40 pairs in random order with `--backend rustc`, on a busy Core i9-14900K with Linux
+and Rust 1.99.1. The proved build was faster in 37, 40 and 40 pairs.
+
 ## Reproduce
 
 From the repository root with Python 3 and Rust installed, run

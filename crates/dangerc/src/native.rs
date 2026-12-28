@@ -182,6 +182,73 @@ fn bulk_producer<'a>(proc: &'a Proc, program: &Program, fifo: &BTreeSet<String>)
     Some(Burst { target: &to.text, var, iter: render(iter), limit: &limit.text, message: render(message) })
 }
 
+/// An index that a proof keeps in range. A debug build checks it all the same.
+const IN_RANGE: &str = "#[inline(always)]
+fn __in_range<T>(all: &[T], at: usize) -> &T {
+    if cfg!(debug_assertions) { &all[at] } else { unsafe { all.get_unchecked(at) } }
+}
+";
+
+/// A lock that is never waited for. A debug build takes it all the same.
+const ALONE: &str = "#[cfg(debug_assertions)]
+use std::sync::Mutex as __Alone;
+#[cfg(not(debug_assertions))]
+pub struct __Alone<T>(std::cell::UnsafeCell<T>);
+#[cfg(not(debug_assertions))]
+unsafe impl<T: Send> Sync for __Alone<T> {}
+#[cfg(not(debug_assertions))]
+impl<T> __Alone<T> {
+    pub fn new(value: T) -> Self { __Alone(std::cell::UnsafeCell::new(value)) }
+    #[inline(always)]
+    pub fn lock(&self) -> Result<&mut T, ()> { Ok(unsafe { &mut *self.0.get() }) }
+}
+";
+
+/// A word that no two processes use at once. It has the methods of an atomic one, whose orderings
+/// have nothing to order. A debug build has the atomic one.
+fn plain(prims: &BTreeSet<&str>) -> String {
+    let mut out = String::from("#[cfg(not(debug_assertions))]
+pub struct __Plain<T>(std::cell::UnsafeCell<T>);
+#[cfg(not(debug_assertions))]
+unsafe impl<T: Send> Sync for __Plain<T> {}
+#[cfg(not(debug_assertions))]
+impl<T: Copy + PartialEq> __Plain<T> {
+    pub fn new(value: T) -> Self { __Plain(std::cell::UnsafeCell::new(value)) }
+    #[inline(always)]
+    pub fn load(&self, _: std::sync::atomic::Ordering) -> T { unsafe { *self.0.get() } }
+    #[inline(always)]
+    pub fn store(&self, value: T, _: std::sync::atomic::Ordering) { unsafe { *self.0.get() = value; } }
+    #[inline(always)]
+    pub fn swap(&self, value: T, order: std::sync::atomic::Ordering) -> T { let old = self.load(order); self.store(value, order); old }
+    #[inline(always)]
+    pub fn compare_exchange(&self, old: T, new: T, order: std::sync::atomic::Ordering, _: std::sync::atomic::Ordering) -> Result<T, T> {
+        let found = self.load(order);
+        if found == old { self.store(new, order); Ok(found) } else { Err(found) }
+    }
+    #[inline(always)]
+    pub fn compare_exchange_weak(&self, old: T, new: T, order: std::sync::atomic::Ordering, failure: std::sync::atomic::Ordering) -> Result<T, T> {
+        self.compare_exchange(old, new, order, failure)
+    }
+}
+");
+    for prim in prims {
+        writeln!(out, "#[cfg(not(debug_assertions))]\nimpl __Plain<{prim}> {{").unwrap();
+        for kind in [FetchOp::Add, FetchOp::Sub, FetchOp::And, FetchOp::Or, FetchOp::Xor] {
+            let new = match kind {
+                FetchOp::Add | FetchOp::Sub if *prim == "bool" => continue,
+                FetchOp::Add => "old.wrapping_add(value)",
+                FetchOp::Sub => "old.wrapping_sub(value)",
+                FetchOp::And => "old & value",
+                FetchOp::Or => "old | value",
+                FetchOp::Xor => "old ^ value",
+            };
+            writeln!(out, "    #[inline(always)]\n    pub fn {}(&self, value: {prim}, order: std::sync::atomic::Ordering) -> {prim} {{ let old = self.load(order); self.store({new}, order); old }}", kind.method()).unwrap();
+        }
+        out.push_str("}\n");
+    }
+    out
+}
+
 pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str) -> String {
     let mut out = String::from(gen::LINT_ALLOWS);
     out.push_str("use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n");
@@ -210,11 +277,30 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
             writeln!(out, "#[repr(align({align}))]\npub struct __Aligned_{}<T>(pub T);", s.name).unwrap();
         }
     }
+    if facts.in_range {
+        out.push_str(IN_RANGE);
+    }
+    if !facts.alone.locks.is_empty() {
+        out.push_str(ALONE);
+    }
+    let alone = |s: &Shared| facts.alone.words.contains(&s.name);
+    let cell = |s: &Shared, prim: &str| if alone(s) { format!("__Plain_{}", s.name) } else { atomic_type(prim) };
+    let words: Vec<(&str, &str)> = program.shared.iter().filter(|s| alone(s)).filter_map(|s| match &s.kind {
+        SharedKind::Atomic { prim } | SharedKind::AtomicArray { prim, .. } => Some((s.name.as_str(), prim.as_str())),
+        SharedKind::Mutex { .. } => None,
+    }).collect();
+    if !words.is_empty() {
+        out.push_str(&plain(&words.iter().map(|(_, prim)| *prim).collect()));
+        for (name, prim) in words {
+            writeln!(out, "#[cfg(debug_assertions)]\ntype __Plain_{name} = {};\n#[cfg(not(debug_assertions))]\ntype __Plain_{name} = __Plain<{prim}>;", atomic_type(prim)).unwrap();
+        }
+    }
     out.push_str("\npub struct __Globals {\n");
     for s in &program.shared {
         let ty = match &s.kind {
-            SharedKind::Atomic { prim } => atomic_type(prim),
-            SharedKind::AtomicArray { prim, len } => format!("[{}; {}]", atomic_type(prim), render(len)),
+            SharedKind::Atomic { prim } => cell(s, prim),
+            SharedKind::AtomicArray { prim, len } => format!("[{}; {}]", cell(s, prim), render(len)),
+            SharedKind::Mutex { inner, len: None } if facts.alone.locks.contains(&s.name) => format!("__Alone<{}>", render(inner)),
             SharedKind::Mutex { inner, len } => gen::array_of(format!("std::sync::Mutex<{}>", render(inner)), len),
         };
         let ty = match s.align {
@@ -231,13 +317,14 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
     for s in &program.shared {
         let init = render(&s.init);
         let value = match &s.kind {
-            SharedKind::Atomic { prim } => format!("{}::new({init})", atomic_type(prim)),
+            SharedKind::Atomic { prim } => format!("{}::new({init})", cell(s, prim)),
             SharedKind::AtomicArray { prim, .. } if s.init_by_index() => {
-                format!("std::array::from_fn(|__k| {}::new(({init})(__k)))", atomic_type(prim))
+                format!("std::array::from_fn(|__k| {}::new(({init})(__k)))", cell(s, prim))
             }
             SharedKind::AtomicArray { prim, len } => {
-                format!("{{ let values: [{prim}; {}] = {init}; values.map(|value| {}::new(value)) }}", render(len), atomic_type(prim))
+                format!("{{ let values: [{prim}; {}] = {init}; values.map(|value| {}::new(value)) }}", render(len), cell(s, prim))
             }
+            SharedKind::Mutex { len: None, .. } if facts.alone.locks.contains(&s.name) => format!("__Alone::new({init})"),
             SharedKind::Mutex { len: None, .. } => format!("std::sync::Mutex::new({init})"),
             SharedKind::Mutex { inner, len: len @ Some(_) } if !s.init_by_index() => {
                 format!("{{ let values: {} = {init}; values.map(std::sync::Mutex::new) }}", gen::array_of(render(inner), len))
@@ -421,6 +508,7 @@ impl Emitter<'_> {
     fn place(&self, place: &Place) -> String {
         let root = if self.aligned.contains(&place.name) { format!("__g.{}.0", place.name) } else { format!("__g.{}", place.name) };
         match &place.index {
+            Some(index) if self.facts.in_range => format!("__in_range(&{root}, ({}) as usize)", render(index)),
             Some(index) => format!("{root}[({}) as usize]", render(index)),
             None => root,
         }
