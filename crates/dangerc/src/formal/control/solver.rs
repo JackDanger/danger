@@ -2,12 +2,14 @@
 //! failure. Searches are limited in units of work, which Z3 counts alike on every machine.
 
 mod answers;
+mod fruitless;
 mod own;
 pub mod second;
 mod talk;
 mod tiring;
 mod whole;
 
+use fruitless::Fruitless;
 pub use tiring::Tiring;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -377,7 +379,7 @@ impl Solver {
     /// if it came from a tactic that does not say.
     pub fn core(&mut self) -> Result<Option<Vec<usize>>, Halt> {
         if self.answered == OWN {
-            let core = self.own.core(CORE, MOST);
+            let core = self.own.core(&self.script, CORE, MOST);
             self.written += self.own.work() / SCALE;
             if core.is_some() {
                 return Ok(core);
@@ -500,8 +502,13 @@ impl Solver {
         if self.off {
             return Ok(None);
         }
-        let found = self.own.check(&self.script, MOST);
-        meter.charge(self.own.work() / SCALE)?;
+        let before = Fruitless::of(&self.script, MOST);
+        let (found, work) = before.as_ref().and_then(Fruitless::known).unwrap_or_else(|| {
+            let said = (self.own.check(&self.script, MOST), self.own.work());
+            before.iter().for_each(|b| b.learn(said));
+            said
+        });
+        meter.charge(work / SCALE)?;
         let verdict = match found {
             Some(true) if self.alone != Alone::None => Verdict::Sat,
             Some(false) if self.alone != Alone::Shown => Verdict::Unsat,

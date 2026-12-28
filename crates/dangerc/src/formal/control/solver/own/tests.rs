@@ -116,7 +116,7 @@ fn a_core_has_no_answer_and_needs_each_of_its_parts() {
         if own.check(&script(&|_| true), u64::MAX) != Some(false) {
             continue;
         }
-        let core = own.core(u64::MAX, u64::MAX).expect("nothing limits it");
+        let core = own.core(&script(&|_| true), u64::MAX, u64::MAX).expect("nothing limits it");
         some += usize::from(core.len() > 1);
         assert_eq!(Own::new().check(&script(&|n| n == 0 || core.contains(&n)), u64::MAX), Some(false));
         for gone in &core {

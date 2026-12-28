@@ -194,10 +194,12 @@ impl Own {
         Some(Some(model))
     }
 
-    /// The numbers of a few named assertions that no assignment satisfies together with those that
+    /// The numbers of a few named assertions of `script` that no assignment satisfies together with those that
     /// have no name. None if that is not known after `most` work. Each try to do without one more takes
     /// `each_most` at most.
-    pub fn core(&mut self, most: u64, each_most: u64) -> Option<Vec<usize>> {
+    pub fn core(&mut self, script: &str, most: u64, each_most: u64) -> Option<Vec<usize>> {
+        // Nothing read the end of it if the answer was kept.
+        self.listen(script);
         let all = || self.scopes.iter().flatten();
         let plain: Vec<N> = all().filter(|(_, name)| name.is_none()).map(|(n, _)| *n).collect();
         let (mut named, names): (Vec<N>, Vec<usize>) = all().filter_map(|(n, name)| Some((*n, (*name)?))).unzip();

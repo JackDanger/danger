@@ -399,6 +399,8 @@ pub struct Search<'s, 'a> {
     /// Whether a claim says that something exists in a range, so that the locals that name cells
     /// matter even where the program no longer reads them.
     seeks: bool,
+    /// Whether nothing is looked for. Then z3 has to agree to everything, and may have before.
+    rechecks: bool,
     /// States of small real runs.
     reached: States,
     /// One arbitrary message of each kind.
@@ -583,13 +585,14 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, rechecks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new() }
     }
 }
 
 impl Search<'_, '_> {
     fn go(&mut self, overflow: Overflow, plan: &Plan, mut failures: BTreeMap<usize, Failure>) -> Result<Outcome, Halt> {
         let system = self.system;
+        self.rechecks = matches!(&plan.source, Source::Given(facts) if facts.is_empty());
         // How many guesses at the front of the pool are proved by themselves.
         let mut firm = 0;
         let pool = match &plan.source {
@@ -1271,6 +1274,7 @@ impl Search<'_, '_> {
         let spare = self.solvers.lock().unwrap().pop();
         let mut z3 = spare.map_or_else(|| Solver::start(self.meter.guard()), Ok)?;
         z3.alone = Alone::Shown;
+        z3.off |= self.rechecks;
         Ok(z3)
     }
 
