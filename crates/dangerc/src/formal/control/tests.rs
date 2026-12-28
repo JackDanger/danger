@@ -711,36 +711,70 @@ fn a_claim_that_needs_too_much_leaves_the_others_proved() {
     assert!(!report.proved);
 }
 
-/// Outside a claim nothing errs on the safe side: a search that finds no cell is no answer.
+/// A step that searches a range which it loads goes on with either outcome, and with what that says.
 #[test]
-fn a_search_through_a_range_in_a_step_is_refused() {
+fn a_step_takes_both_outcomes_of_a_search() {
     if !live_z3() {
         return;
     }
-    let source = |step: &str| format!("shared x: u64 = 3;\nshared y: u8 = 0;\nproc p {{ let v = load x;\n{step} }}\ninvariant never: y == 0;");
-    for step in [
-        "let mut ok: bool = (0..v).any(|j| j == 1); if ok { store y = 1; }",
-        "let mut ok: bool = !(0..v).all(|j| j != 1); if ok { store y = 1; }",
-        "let mut ok: bool = (0..v).all(|j| j < 3); if ok { store y = 1; }",
-        "if (0..v).any(|j| j == 1) { store y = 1; }",
-        "load x until |w| (0..w).any(|j| j == 1); store y = 1;",
-        "assert!((0..v).any(|j| j == 1)); store y = 1;",
-        "assert!(!(0..v).all(|j| j != 1)); store y = 1;",
+    let source = |step: &str| format!("fn some(v: u64, at: u64) -> bool {{ (0..v).any(|j| j == at) }}\nshared x: u64 = 3;\nshared y: u8 = 0;\nproc p {{ let v = load x;\n{step} }}\ninvariant never: y == 0;");
+    for (step, other) in [
+        ("let mut ok: bool = (0..v).any(|j| j == 7); if ok { store y = 1; }", ("7", "1")),
+        ("let mut ok: bool = !(0..v).all(|j| j != 7); if ok { store y = 1; }", ("7", "2")),
+        ("let mut ok: bool = (0..v).all(|j| j < 3); if !ok { store y = 1; }", ("< 3", "< 2")),
+        ("if !(0..v).any(|j| j == 1) { store y = 1; }", ("1)", "3)")),
+        ("if (0..=v).any(|j| j == v + 1) { store y = 1; }", ("v + 1", "v")),
+        ("if !(1..v).any(|j| j + 1 == v) { store y = 1; }", ("1..v", "3..v")),
+        ("if some(v, 3) { store y = 1; }", ("3", "2")),
+        ("if !some(v, 0) { store y = 1; }", ("0", "3")),
+        ("load x until |w| (0..w).any(|j| j == 5); store y = 1;", ("5", "2")),
+        ("assert!((0..v).any(|j| j == 5)); store y = 1;", ("5", "1")),
+        ("assert!(!(0..v).all(|j| j != 5)); store y = 1;", ("5", "0")),
+        ("if (0..v).any(|j| (0..j).any(|k| k == 2)) { store y = 1; }", ("k == 2", "k == 1")),
     ] {
-        refused(&source(step), 4, "has to be exact");
+        assert!(proves(&source(step), &[]), "{step}");
+        let wrong = source(&step.replacen(other.0, other.1, 1));
+        assert!(!proves(&wrong, &[]), "{wrong}");
+        // Neither outcome is said to be that of a run.
+        let found = attempt(&wrong, &[]).unwrap().findings;
+        assert!(!found.iter().any(|f| f.message.contains("a run reaches")), "{found:?}");
     }
-    for (step, what) in [
-        ("let mut ok: bool = (0..v).position(|j| j == 1).is_some(); if ok { store y = 1; }", "position"),
-        ("let mut ok: bool = false; for j in 0..v { if j == 1 { ok = true; } } if ok { store y = 1; }", "may take more than 512 turns"),
-    ] {
-        refused(&source(step), 4, what);
+    let panics = |step: &str| settled(&source(step), "panic");
+    assert_eq!(panics("assert!((0..v).any(|j| j == 1));"), "whole");
+    assert_ne!(panics("assert!((0..v).any(|j| j == 3));"), "whole");
+    assert_ne!(panics("let a: [u8; 3] = [0; 3]; if (0..=v).any(|j| a[j as usize] == 1) { store y = 0; }"), "whole");
+    assert_eq!(panics("let a: [u8; 3] = [0; 3]; if (0..v).any(|j| a[j as usize] == 1) { store y = 0; }"), "whole");
+    for (at, waits) in [(2, false), (3, true)] {
+        let found = attempt(&source(&format!("load x until |w| (0..w).any(|j| j == {at});")), &[]).unwrap().findings;
+        assert!(waits || !found.iter().any(|f| f.message.contains("no process can step")), "{found:?}");
+        assert!(!waits || !found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "deadlock")), "{found:?}");
     }
+    refused(&source("let mut ok: bool = (0..v).position(|j| j == 1).is_some(); if ok { store y = 1; }"), 5, "position");
+    refused(&source("let mut ok: bool = false; for j in 0..v { if j == 1 { ok = true; } } if ok { store y = 1; }"), 5, "may take more than 512 turns");
     let within = |at: u64| source(&format!("let mut ok: bool = (0..v).contains(&{at}); if ok {{ store y = 1; }}"));
     assert!(proves(&within(3), &[]) && !proves(&within(2), &[]));
-    let function = "fn some(v: u64) -> bool { (0..v).any(|j| j == 1) }\nshared x: u64 = 3; shared y: u8 = 0;\nproc p { let v = load x; if some(v) { store y = 1; } }\ninvariant never: y == 0;";
-    refused(function, 1, "has to be exact");
-    assert!(proves(&source("assert!((0..v).all(|j| j < 3)); store x = 2;").replace("y == 0", "x <= 3"), &[]));
     assert!(!proves(&source("if (0..3).any(|j| j == v - 2) { store y = 1; }"), &[]));
+}
+
+/// The same inside a claim, where a comparison, a cast or a `let` needs the outcome itself.
+#[test]
+fn a_claim_compares_the_outcome_of_a_search() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| {
+        format!("param N: usize = 3;\nshared n: u64 = 3; shared b: bool = false; shared a: [bool; N] = [false; N];\nproc p[i in 0..N] {{ store b = true; store a[i] = true; }}\ninvariant c: {claim};")
+    };
+    for (claim, wrong) in [
+        ("(0..n).any(|j| j == 1) == true", "(0..n).any(|j| j == 3) == true"),
+        ("{ let some: bool = (0..n).all(|j| j < 3); some }", "{ let some: bool = (0..n).all(|j| j < 2); some }"),
+        ("((0..n).any(|j| j == 5) as u8) == 0", "((0..n).any(|j| j == 2) as u8) == 0"),
+        ("((exists i in 0..N { p[i].done() }) as u8) <= 1", "((exists i in 0..N { p[i].done() }) as u8) == 0"),
+        ("b || (0..N).any(|k| a[k]) == false", "(0..N).any(|k| a[k]) == false"),
+    ] {
+        assert!(proves(&source(claim), &[]), "{claim}");
+        assert!(!proves(&source(wrong), &[]), "{wrong}");
+    }
 }
 
 /// A search in a claim may miss only where that makes the claim harder to prove, and what stands
@@ -1044,15 +1078,15 @@ fn a_message_that_exists_may_come_from_any_process() {
     }
 }
 
-/// The answer's only field has no value that a proof knows, so the reply itself is refused.
+/// The answer's only field has no value that a proof knows, which leaves both.
 #[test]
-fn a_reply_that_is_refused_is_not_skipped() {
+fn a_reply_with_an_unknown_field_is_not_skipped() {
     let source = "enum Ask {{ Now }}\nenum Answer {{ Yes {{ b: bool }} }}\nshared x: u64 = 0;\n\
         proc c[i in 0..2] mailbox<Answer> { send to s: Ask::Now; receive { Answer::Yes { b } => { store x = 1; } } }\n\
         proc s mailbox<Ask, reply Answer> { let n: u64 = load x; receive { Ask::Now from who => { send to who: Answer::Yes { b: (0..n).any(|k| k == 3) }; } } }\n\
         invariant claim: x == 0;".replace("{{", "{").replace("}}", "}");
     assert!(!proves_unseen(&source));
-    refused(&source, 5, "has to be exact");
+    assert!(attempt(&source, &[]).is_ok());
 }
 
 /// What a claim's proofs cover, or the line and reason of the gap.

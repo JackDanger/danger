@@ -261,7 +261,14 @@ pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>
     let assumed = matches!(e.reading, Reading::Assume(_));
     e.lenient = !assumed && !goal.helper && overflow == Overflow::Excluded && quantifiers(system, goal) > 0;
     let v = e.predicate(goal.expr, goal.line)?;
-    let holds = e.truth(v, goal.line)?;
+    let mut holds = e.truth(v, goal.line)?;
+    if !e.facts.is_empty() {
+        let given = std::mem::take(&mut e.facts);
+        let given = e.terms.and(&given);
+        holds = if assumed { e.terms.and(&[given, holds]) } else { e.terms.implies(given, holds) };
+        e.sought = true;
+        e.partial |= matches!(e.reading, Reading::Seen);
+    }
     let (mut overflows, mut panics): (Vec<Site>, Vec<Site>) =
         std::mem::take(&mut e.sites).into_iter().partition(|s| s.kind == Kind::Overflow);
     let mut spared = std::mem::take(&mut e.spared);

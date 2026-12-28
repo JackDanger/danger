@@ -224,9 +224,6 @@ Where one does not hold yet, the gap is a request below.
 - **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
   number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
   of `mutex` is 4.4 s of it. Done when the first run takes 2 s.
-- **Prove programs that search a range they load.** `(0..v).any(..)` in a step, or in a claim under
-  `==`, a cast or a `let`, is refused, and with it every claim of the file. In the soundness fuzzer
-  that stops 80 of 900 programs. Done when a step takes both outcomes, each with what it implies.
 - **Look further for a witness.** For `exists` over a range that is not literal, a proof tries only
   the cells that the step names. It says so when it fails, but not which cell it lacked.
 - **Search for the facts that built-in claims need.** `panic`, `overflow` and `deadlock` are proved

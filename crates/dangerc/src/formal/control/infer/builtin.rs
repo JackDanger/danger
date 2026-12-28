@@ -10,7 +10,7 @@ use super::super::eval::{Kind, Reading, Site, State, Val};
 use super::super::solver::{Halt, Solver, Verdict};
 use super::super::steps::witness::{count_name, ghostly, inside, size, INDEX};
 use super::super::steps::{element, held, Locks, System};
-use super::super::term::{Env, Set, Sort, Terms, Value, T};
+use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
 use super::super::facts::{view, Atom, Fact, Keys, Order, Shape, Who, Word};
 use super::{all_instances, claim, Case, Goal, Overflow, Search};
 
@@ -681,6 +681,7 @@ impl Search<'_, '_> {
             seed ^= seed >> 7;
             seed ^= seed << 17;
             match sort {
+                Sort::Scalar(Scalar::Bool) => Value::Word(seed & 1),
                 Sort::Scalar(_) => Value::Word(seed % 4),
                 Sort::Array(_) => Value::Words(Arc::default(), 0),
                 Sort::Map(_) => unreachable!("[`super::super::beside`] answers for such programs"),
@@ -716,7 +717,7 @@ impl Search<'_, '_> {
                 continue;
             }
             let set = system.state.slots[stop.slot].set;
-            moves |= self.guesses(stop.enabled) || self.terms.word(stop.enabled, &mut env, pick) == 1;
+            moves |= stop.drawn || self.guesses(stop.enabled) || self.terms.word(stop.enabled, &mut env, pick) == 1;
             waits |= !system.daemons[set] || self.terms.word(stop.locked, &mut env, pick) == 1;
             let mut drawn = env.clone();
             if stop.drawn || stop.facts.iter().any(|t| self.guesses(*t)) || !stop.facts.iter().all(|t| self.terms.word(*t, &mut drawn, pick) == 1) {

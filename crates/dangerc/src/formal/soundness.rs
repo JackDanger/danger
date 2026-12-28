@@ -317,7 +317,7 @@ fn searches_of_unknown_ranges_prove_nothing_false() {
         }
     }
     println!("searches: {count} programs, {refused} refused, {proved} claims proved, {lies} are false, {clean} times no panic or no overflow");
-    assert!(proved * 20 > count && lies > 0 && refused > 0 && clean * 20 > count, "too few to mean anything: {proved}, {lies}, {refused} of {count}");
+    assert!(proved * 20 > count && lies > 0 && refused * 20 <= count && clean * 20 > count, "too few to mean anything: {proved}, {lies}, {refused} of {count}");
 }
 
 /// Holds the claims that one proof attempt settles, or says that a run breaks, against every run

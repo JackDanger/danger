@@ -321,6 +321,8 @@ pub struct Eval<'w> {
     /// The message that the step receives.
     pub incoming: Option<super::mail::Incoming>,
     pub(super) scopes: Vec<BTreeMap<String, Val>>,
+    /// In how many searches that may end either way it is.
+    settling: usize,
     /// How many `while` and `loop` it is in, whose end the limits of the params may decide.
     repeating: usize,
     pub(super) in_function: usize,
@@ -368,6 +370,8 @@ const UNROLL: usize = 512;
 /// of a few thousand words, such as a model's whole world, word by word.
 const FOR_UNROLL: i128 = 4096;
 const ENDLESS: &str = "a loop without an interleaving point that may take more than 512 turns: its bound has to be a literal, or a param that a `constraint` keeps below one, as in `constraint N <= 8;`";
+/// How many members that its body names a search is tried at.
+const NAMED: usize = 8;
 /// How many values a choice may have whose integer type is not written.
 const UNTYPED: i128 = 32;
 
@@ -455,6 +459,7 @@ impl<'w> Eval<'w> {
             partial: false,
             incoming: None,
             scopes: Vec::new(),
+            settling: 0,
             repeating: 0,
             in_function: 0,
             borrowed: Vec::new(),
@@ -2976,8 +2981,11 @@ impl<'w> Eval<'w> {
         if let Some((set, as_process)) = set {
             let symbolic = self.world.procs[set].symbolic;
             if symbolic {
-                let Some(positive) = self.positive.filter(|_| self.stated) else { return refuse(line, INEXACT) };
+                if !self.stated {
+                    return refuse(line, INEXACT);
+                }
                 self.drawn = true;
+                let Some(positive) = self.positive else { return self.settled_by_some(set, as_process, all, var, body, line) };
                 if matches!(self.reading, Reading::Assume(_)) && all != positive {
                     return Ok(Val::Bool(self.terms.fresh("quantifier", BOOL)));
                 }
@@ -3053,13 +3061,13 @@ impl<'w> Eval<'w> {
             let int = Ty::Int(32, true);
             (lo, hi, w, signed) = (self.end(*first, &int, line)?, self.end(*last, &int, line)?, 32, true);
         }
-        let Some(positive) = self.positive else { return refuse(line, INEXACT) };
+        let Some(positive) = self.positive else { return self.settled((lo, hi, inclusive, signed), all, var, body, line) };
         let skolem = match self.reading {
             Reading::Claim(_) | Reading::Seen => all == positive,
             Reading::Assume(_) => all != positive,
         };
         if !skolem && !self.stated {
-            return refuse(line, INEXACT);
+            return self.unsigned(|s| s.settled((lo, hi, inclusive, signed), all, var, body, line));
         }
         self.hazy += 1;
         self.drawn = true;
@@ -3112,6 +3120,136 @@ impl<'w> Eval<'w> {
         }
         self.seeking -= usize::from(!skolem);
         Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
+    }
+
+    /// The outcome of a search through a range that is not literal, where nothing may err. It is either:
+    /// if the search ends early, at some member that ends it, and if not, none of the members that the
+    /// code around it names does. Both are true of a real run, whichever it is.
+    fn settled(&mut self, (lo, hi, inclusive, signed): (T, T, bool, bool), all: bool, var: &str, body: &Expr, line: u32) -> Result<Val> {
+        if !self.stated && self.me.is_none() || self.settling >= 2 {
+            return refuse(line, INEXACT);
+        }
+        self.drawn = true;
+        let sort = Sort::Scalar(Scalar::Bv(self.terms.width(lo)));
+        let mut named = vec![lo, hi];
+        let one = self.terms.bv(self.terms.width(hi), 1);
+        named.push(self.terms.bin("bvsub", hi, one));
+        named.extend(self.named(body, signed, self.terms.width(lo)));
+        if let (true, Reading::Claim(known) | Reading::Assume(known)) = (self.stated, self.reading.clone()) {
+            named.extend(known.into_iter().map(|t| self.terms.resize(t, self.terms.width(lo), false)));
+        }
+        let mut seen = BTreeSet::new();
+        named.retain(|t| seen.insert(*t));
+        let at = match self.reading {
+            Reading::Claim(_) if self.stated => self.skolem(var, Scalar::Bv(self.terms.width(lo))),
+            _ => self.terms.fresh(var, sort),
+        };
+        let found = self.terms.fresh("found", BOOL);
+        let mut ends = |s: &mut Self, t: T| -> Result<(T, T)> {
+            let (lt, le) = if signed { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
+            let above = s.terms.cmp(le, lo, t);
+            let below = s.terms.cmp(if inclusive { le } else { lt }, t, hi);
+            let inside = s.terms.and(&[above, below]);
+            let v = s.through(all, false, |s| s.under(inside, true, |s| s.applied(var, Val::Int { signed, t }, body, None)))?;
+            let v = s.truth(v, line)?;
+            Ok((inside, if all { s.terms.not(v) } else { v }))
+        };
+        self.settle(found, at, &named, sort, &mut ends)?;
+        Ok(Val::Bool(if all { self.terms.not(found) } else { found }))
+    }
+
+    /// Says of `found` that the member `at` ends the search if it is true, and none of `named` if not.
+    /// What a run evaluates before the search ends is any member at all, and its sites are kept.
+    pub(super) fn settle(&mut self, found: T, at: T, named: &[T], sort: Sort, ends: &mut Ends<'_, 'w>) -> Result<()> {
+        let any = self.terms.fresh("member", sort);
+        let around = std::mem::replace(&mut self.probing, self.stated);
+        self.settling += 1;
+        let fails = ends(self, any);
+        self.probing = around;
+        let kept = (self.sites.len(), self.risks.len(), self.spared.len());
+        let out = fails.and_then(|_| {
+            let (inside, ends_it) = ends(self, at)?;
+            let some = self.terms.and(&[inside, ends_it]);
+            let fact = self.terms.implies(found, some);
+            self.facts.push(fact);
+            let none = self.terms.not(found);
+            for t in named {
+                let (inside, ends_it) = ends(self, *t)?;
+                let passed = self.terms.not(ends_it);
+                let fact = self.terms.implies(inside, passed);
+                let fact = self.terms.implies(none, fact);
+                self.facts.push(fact);
+            }
+            Ok(())
+        });
+        self.settling -= 1;
+        self.sites.truncate(kept.0);
+        self.risks.truncate(kept.1);
+        self.spared.truncate(kept.2);
+        out
+    }
+
+    /// The numbers of `width` bits that `body` names, as members that a search may end at.
+    fn named(&mut self, body: &Expr, signed: bool, width: u32) -> Vec<T> {
+        let (mut names, mut numbers) = (BTreeSet::new(), BTreeSet::new());
+        visit(body, &mut |e| match &*e.kind {
+            ExprKind::Name(name) => drop(names.insert(name.clone())),
+            ExprKind::Int(n, _) if fits(*n, width, signed) => drop(numbers.insert(*n)),
+            _ => {}
+        });
+        let mut out: Vec<T> = numbers.into_iter().take(NAMED).map(|n| self.terms.bv(width, n as u64)).collect();
+        for name in names {
+            if let Ok(Val::Int { t, .. }) = self.lookup(&name, 0) {
+                if self.terms.width(t) == width {
+                    out.push(t);
+                }
+            }
+        }
+        out.truncate(NAMED);
+        out
+    }
+
+    /// The same for the processes of a set whose size is not known. One that no name stands for may
+    /// have ended the search.
+    fn settled_by_some(&mut self, set: usize, as_process: bool, all: bool, var: &str, body: &Expr, line: u32) -> Result<Val> {
+        if self.settling >= 2 {
+            return refuse(line, INEXACT);
+        }
+        let found = self.terms.fresh("found", BOOL);
+        let none = self.terms.not(found);
+        let before = std::mem::take(&mut self.depth);
+        let mut inner = 0;
+        self.settling += 1;
+        for k in 0..self.state.slots.len() {
+            let slot = &self.state.slots[k];
+            if slot.set != set {
+                continue;
+            }
+            let (exists, index) = (slot.exists, slot.index);
+            let v = if as_process { Val::Proc(k) } else { Val::Int { signed: false, t: index } };
+            self.depth = 0;
+            let around = std::mem::replace(&mut self.probing, true);
+            let v = self.through(all, false, |s| s.under(exists, true, |s| s.applied(var, v, body, None))).and_then(|v| self.truth(v, line));
+            self.probing = around;
+            inner = inner.max(self.depth);
+            let v = match v {
+                Ok(v) => v,
+                Err(refusal) => {
+                    self.settling -= 1;
+                    return Err(refusal);
+                }
+            };
+            let passed = if all { v } else { self.terms.not(v) };
+            let fact = self.terms.implies(exists, passed);
+            let fact = self.terms.implies(none, fact);
+            self.facts.push(fact);
+        }
+        self.settling -= 1;
+        self.depth = before + inner + 1;
+        if self.depth > 2 && !matches!(self.reading, Reading::Assume(_)) {
+            return refuse(line, "a claim that relates more than two processes of sets with a symbolic size");
+        }
+        Ok(Val::Bool(if all { none } else { found }))
     }
 
     fn end(&mut self, v: Val, ty: &Ty, line: u32) -> Result<T> {
@@ -3460,6 +3598,8 @@ fn slides(e: &Expr) -> bool {
 
 /// What a run knows where it leaves a block: the state, the names in scope, whether it has stopped the
 /// loop, skipped the turn or returned, and with what value.
+/// Whether a term is a member of what is searched, and whether the search ends at it.
+pub(super) type Ends<'e, 'a> = dyn FnMut(&mut Eval<'a>, T) -> Result<(T, T)> + 'e;
 type Paused = (State, Vec<BTreeMap<String, Val>>, T, T, T, Val);
 
 /// Whether `e` is a literal that takes the type it is cast to, or a block that ends in one.
