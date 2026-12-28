@@ -1367,8 +1367,8 @@ impl<'w> Eval<'w> {
     }
 
     /// A literal shifted by a word: one literal for each amount the word may hold, so that the
-    /// result still takes the type of its use. An amount of 64 or more, or one that shifts bits
-    /// past `u64::MAX`, overflows in every type that this engine gives a literal.
+    /// result still takes the type of its use. An amount of 64 or more overflows in every type that
+    /// this engine gives a literal. What a shift drops at the top depends on the type.
     fn shifted(&mut self, op: &str, a: Val, by: T, line: u32) -> Result<Val> {
         let x = need(&a);
         let options = self.options(a);
@@ -1386,10 +1386,7 @@ impl<'w> Eval<'w> {
                         numbers.push((vec![*p, is], v));
                         needs = needs.max(Need::step(op, *n, k as i128, v));
                     }
-                    None => {
-                        let lost = self.terms.and(&[*p, is]);
-                        self.site(lost, line, Kind::Overflow);
-                    }
+                    None => return refuse(line, format!("`{n} {op}` by a number that only a run knows, where nothing says the integer type of `{n}`: write it, as in `{n}u64`")),
                 }
             }
         }
@@ -3438,8 +3435,14 @@ fn loose(e: &Expr) -> bool {
         ExprKind::Unary('!' | '-', e) => loose(e),
         ExprKind::Binary(op, a, _) if matches!(op.as_str(), "<<" | ">>") => loose(a),
         ExprKind::Binary(op, a, b) => !COMPARES.contains(&op.as_str()) && loose(a) && loose(b),
+        ExprKind::If(_, then, Some(otherwise)) => ends(then, loose) && loose(otherwise),
+        ExprKind::Block(b) => ends(b, loose),
         _ => false,
     }
+}
+
+fn ends(b: &Block, is: fn(&Expr) -> bool) -> bool {
+    b.value.as_ref().is_some_and(is)
 }
 
 /// Whether an operand in `e` is a literal, moved by a number that is not one: only the type of the
@@ -3449,6 +3452,8 @@ fn slides(e: &Expr) -> bool {
         ExprKind::Unary('!' | '-', e) => slides(e),
         ExprKind::Binary(op, a, b) if matches!(op.as_str(), "<<" | ">>") => slides(a) || loose(a) && !loose(b),
         ExprKind::Binary(op, a, b) => !COMPARES.contains(&op.as_str()) && (slides(a) || slides(b)),
+        ExprKind::If(_, then, Some(otherwise)) => ends(then, slides) || slides(otherwise),
+        ExprKind::Block(b) => ends(b, slides),
         _ => false,
     }
 }

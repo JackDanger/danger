@@ -731,7 +731,7 @@ fn a_search_through_a_range_in_a_step_is_refused() {
     }
     for (step, what) in [
         ("let mut ok: bool = (0..v).position(|j| j == 1).is_some(); if ok { store y = 1; }", "position"),
-        ("let mut ok: bool = false; for j in 0..v { if j == 1 { ok = true; } } if ok { store y = 1; }", "not literal"),
+        ("let mut ok: bool = false; for j in 0..v { if j == 1 { ok = true; } } if ok { store y = 1; }", "may take more than 512 turns"),
     ] {
         refused(&source(step), 4, what);
     }
@@ -1697,10 +1697,12 @@ fn a_shift_moves_by_a_variable() {
         ("store x = (1 << (v + 28)) as u64;", "x != 2147483648"),
         ("if w & (1 << v) != 0 { store x = 1; }", "x <= 1 && (x & (1 << k)) <= 1"),
         ("store x = 1; store y = 40 >> v;", "y == 0 || y == 40 || y == 5"),
+        ("if v == 3 { store x = (if w == 5 { 3 } else { 1 }) << (v + 60); }", "x == 0 || x == 1 << 63"),
     ] {
         assert!(proves(&source(step, claim), &[]), "{step} {claim}");
         assert!(!proves(&source(step, "x == 0 && y == 0"), &[]), "{step}");
     }
+    refused(&source("let n = if w == 5 { 3 } else { 1 }; let m: u64 = { let l = 3; l << v };", "x == 0"), 3, "nothing says the integer type of `3`");
     let overflows = |step: &str| settled(&source(step, "k <= 3"), "overflow") != "whole";
     assert!(!overflows("store x = 1 << (v + 60);"));
     assert!(overflows("store x = 1 << (v + 61);"));

@@ -37,8 +37,8 @@ enum Cond {
     /// One of two literals, moved left by a number, compared with a term.
     Pick(Box<Cond>, u64, u64, u64, Term),
     /// A literal moved by a term and a number, compared with a term, or with a literal: the `i32` that
-    /// Rust gives both then.
-    Slide { n: u64, left: bool, by: Term, more: u64, to: Term },
+    /// Rust gives both then. It may be one of two literals.
+    Slide { n: u64, or: Option<(Box<Cond>, u64)>, left: bool, by: Term, more: u64, to: Term },
     Not(Box<Cond>),
     Both(Box<Cond>, Box<Cond>),
     Either(Box<Cond>, Box<Cond>),
@@ -203,7 +203,8 @@ impl Cond {
             3 => Cond::Pick(inner(rng), rng.pick(&[0, 1, 2]), rng.pick(&[1, 3, 100]), rng.pick(&[0, 0, 1]), word(rng)),
             18 | 19 => {
                 let (more, to) = if rng.chance(40) { (rng.pick(&[0, 0, 29, 30]), small(rng)) } else { (rng.pick(&[0, 0, 61, 62]), word(rng)) };
-                Cond::Slide { n: rng.pick(&[0, 1, 1, 2, 5]), left: rng.chance(70), by: word(rng), more, to }
+                let or = rng.chance(40).then(|| (inner(rng), rng.pick(&[0, 1, 3])));
+                Cond::Slide { n: rng.pick(&[0, 1, 1, 2, 5]), or, left: rng.chance(70), by: word(rng), more, to }
             }
             4 | 5 => Cond::Not(inner(rng)),
             6 => Cond::Both(inner(rng), inner(rng)),
@@ -244,7 +245,8 @@ impl Cond {
                 let moved = if *by == 0 { picked } else { format!("({picked} << {by})") };
                 format!("({moved} == ({}))", t.text())
             }
-            Cond::Slide { n, left, by, more, to } => {
+            Cond::Slide { n, or, left, by, more, to } => {
+                let n = or.as_ref().map_or(n.to_string(), |(c, m)| format!("(if {} {{ {n} }} else {{ {m} }})", c.text()));
                 format!("(({n} {} (({}) + {more})) == ({}))", if *left { "<<" } else { ">>" }, by.text(), to.text())
             }
             Cond::Not(c) => format!("!({})", c.text()),
@@ -291,7 +293,11 @@ impl Cond {
             Cond::Flag => env.state.flag,
             Cond::Compare(a, op, b) => compare(op, a.value(env)?, b.value(env)?),
             Cond::Pick(c, a, b, by, t) => (if c.holds(env)? { *a } else { *b }) << by == t.value(env)?,
-            Cond::Slide { n, left, by, more, to } => {
+            Cond::Slide { n, or, left, by, more, to } => {
+                let n = match or {
+                    Some((c, m)) if !c.holds(env)? => m,
+                    _ => n,
+                };
                 let narrow = matches!(to, Term::Number(_));
                 let (by, to) = (by.value(env)? + more, to.value(env)?);
                 if by >= if narrow { 32 } else { 64 } {
