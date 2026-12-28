@@ -448,7 +448,28 @@ fn subject<'a>(
     ensures has { IfOk result (Has types.new.table) }
 {
     if let Some(bounds) = scope.bare_dyn(written.self_type()) {
-        if written.trait_path().is_some() {
+        if let Some(path) = written.trait_path() {
+            if scope.settings().unsized_syntax
+                && let Ok(trait_item) = scope.trait_named(path)
+                && trait_needs_mut_slice(scope.definitions(), trait_item.id())
+                && is_promotable_written_members(written, trait_item, true)
+            {
+                if !scope.definitions().is_last_resort() {
+                    return Err((written.self_type().span(), Error::Unavailable));
+                }
+                let mut_dyn = scope.unique_dyn(types, written.self_type().span(), bounds)?;
+                if !has_conflicting_ref_impl(
+                    scope.definitions(),
+                    types,
+                    impl_id,
+                    trait_item.id(),
+                    mut_dyn,
+                    true,
+                ) {
+                    scope.has_unsized_self = true;
+                    return Ok(mut_dyn);
+                }
+            }
             scope.has_unsized_self = true;
             return scope.shared_dyn(types, written.self_type().span(), bounds);
         }
@@ -780,30 +801,33 @@ fn is_promotable_written_members(
     let mut written_fns = 0usize;
     for index in 0..members.len() {
         match members.element(index).kind() {
-            Written::TypeAlias { .. } => continue,
+            Written::TypeAlias { generics, .. } if generics.is_empty() => continue,
             Written::Function(func) => {
                 written_fns += 1;
-                let Some(syntax::Parameter::Receiver { access, .. }) = func.parameters().get(0)
-                else {
-                    return false;
+                let (has_shared_recv, first_pattern) = match func.parameters().get(0) {
+                    Some(syntax::Parameter::Receiver { access, .. }) => {
+                        let ok_access = match access_of(access) {
+                            Some(Access::Shared) => true,
+                            Some(Access::Unique) => allow_mut,
+                            _ => false,
+                        };
+                        if !ok_access {
+                            return false;
+                        }
+                        (access_of(access) == Some(Access::Shared), 1usize)
+                    }
+                    _ => (false, 0usize),
                 };
-                let ok_access = match access_of(access) {
-                    Some(Access::Shared) => true,
-                    Some(Access::Unique) => allow_mut,
-                    _ => false,
-                };
-                if !ok_access {
-                    return false;
-                }
                 if let Some(result) = func.result()
                     && mentions_self_type(result, true)
+                    && !(has_shared_recv && is_shared_ref_to_self(result))
                 {
                     return false;
                 }
-                for p_idx in 1..func.parameters().len() {
+                for p_idx in first_pattern..func.parameters().len() {
                     if let syntax::Parameter::Pattern { ty: Some(param_ty), .. } =
                         func.parameters().element(p_idx)
-                        && !is_shared_ref_to_self(param_ty)
+                        && !(first_pattern == 1 && is_shared_ref_to_self(param_ty))
                         && (references_unsized_self(param_ty, written.self_type())
                             || mentions_self_type(param_ty, false))
                     {
@@ -832,7 +856,7 @@ fn is_promotable_unsized_impl(
     }
     let items = definitions.items();
     let self_lang = items.find(self_id).and_then(|it| it.lang());
-    let is_mut_slice = self_lang == Some(LangItem::MutSlice);
+    let is_mut = matches!(self_lang, Some(LangItem::MutSlice | LangItem::MutDyn));
     let is_ref_type = matches!(
         self_lang,
         Some(
@@ -841,6 +865,7 @@ fn is_promotable_unsized_impl(
                 | LangItem::MutSlice
                 | LangItem::RefCStr
                 | LangItem::RefDyn
+                | LangItem::MutDyn
         )
     ) || definitions
         .forms
@@ -852,7 +877,7 @@ fn is_promotable_unsized_impl(
     let Some(trait_item) = items.find(trait_id) else {
         return false;
     };
-    if !is_promotable_written_members(written, trait_item, is_mut_slice) {
+    if !is_promotable_written_members(written, trait_item, is_mut) {
         return false;
     }
     let ItemKind::Trait(tr) = trait_item.kind() else {
@@ -876,7 +901,7 @@ fn is_promotable_unsized_impl(
             if written_fns.contains(&m_item.name()) {
                 continue;
             }
-            if !is_promotable_trait_method(m_item, is_mut_slice) {
+            if !is_promotable_trait_method(m_item, is_mut) {
                 return false;
             }
         }
@@ -895,7 +920,7 @@ fn is_promotable_supertraits(
     let items = definitions.items();
     let mut stack = Vec::new();
     let mut seen = Vec::new();
-    if !push_self_supertraits(root, &mut stack) {
+    if !push_self_supertraits(items, root, &mut stack) {
         return false;
     }
     while let Some(super_id) = stack.pop() {
@@ -933,7 +958,7 @@ fn is_promotable_supertraits(
                 return false;
             }
         }
-        if !push_self_supertraits(super_item, &mut stack) {
+        if !push_self_supertraits(items, super_item, &mut stack) {
             return false;
         }
     }
@@ -965,7 +990,7 @@ fn has_unpromoted_unsized_impl(
     false
 }
 
-fn push_self_supertraits(trait_item: &Item, stack: &mut Vec<ItemId>) -> bool {
+fn push_self_supertraits(items: &Items, trait_item: &Item, stack: &mut Vec<ItemId>) -> bool {
     let ItemKind::Trait(tr) = trait_item.kind() else {
         return false;
     };
@@ -974,7 +999,13 @@ fn push_self_supertraits(trait_item: &Item, stack: &mut Vec<ItemId>) -> bool {
         let Some(part) = tr.parts().get(index) else {
             return false;
         };
-        if matches!(part, Part::Type(_)) {
+        if matches!(part, Part::Type(_))
+            || matches!(
+                part,
+                Part::Family(id)
+                    if items.find(*id).is_some_and(|it| it.name().contains(crate::headers::RESULT))
+            )
+        {
             continue;
         }
         let Part::Witness(bound) = part else {

@@ -37,8 +37,32 @@ use walk::Preorder;
 /// It ends the name of the first family. Source can't spell it.
 pub(crate) const RESULT: &str = "-result";
 
+pub(super) fn returns_shared_self_ref(member: syntax::Item<'_>) -> bool {
+    let Written::Function(func) = member.kind() else {
+        return false;
+    };
+    if func.body().is_some() || member.is_async() || returns_impl_trait(func) {
+        return false;
+    }
+    let Some(syntax::Parameter::Receiver { access, .. }) = func.parameters().get(0) else {
+        return false;
+    };
+    if access.is_mutable() || access.is_pinned() {
+        return false;
+    }
+    let Some(result) = func.result() else {
+        return false;
+    };
+    matches!(
+        result.kind(),
+        syntax::TypeKind::Reference { access, target, .. }
+            if !access.is_mutable() && !access.is_pinned() && crate::scope::is_self(target)
+    )
+}
+
 pub(super) fn hides_result(member: syntax::Item<'_>) -> bool {
     matches!(member.kind(), Written::Function(it) if member.is_async() || returns_impl_trait(it))
+        || returns_shared_self_ref(member)
 }
 
 /// Such a method is resolved with the free functions, since its result copies a trait's methods.
@@ -144,7 +168,7 @@ fn type_family<'a>(
 {
     let own = scope.add_parameter(types, Generic::OwnWitness);
     let subject = types.make(Head::Part(FAMILY_TYPE), &[], &[own]);
-    if !entry.item.is_async() {
+    if !entry.item.is_async() && returns_impl_trait(written) {
         assume_written(scope, types, subject, only_impl_type(written)?.1, false)?;
     }
 
@@ -174,7 +198,7 @@ fn own_bounds<'a>(
     }
 
     scope.open_trait(types, id);
-    assume_promised(scope, types, entry.item.is_async(), written, subject)?;
+    assume_promised(scope, types, entry.item, written, subject)?;
     if scope.implicit_drop().is_some() {
         scope.assume_drop(types, subject);
     }
@@ -187,7 +211,7 @@ fn own_bounds<'a>(
 fn assume_promised<'a>(
     scope: &mut Scope<'a>,
     types: &mut Inference,
-    is_async: bool,
+    member: syntax::Item<'a>,
     written: Function<'a>,
     subject: Ty,
 ) -> Outcome<()>
@@ -195,7 +219,20 @@ fn assume_promised<'a>(
     requires has { Has types.old.table subject }
     ensures { Declares scope.old scope.new types.old types.new }
 {
-    if !is_async {
+    if returns_shared_self_ref(member) {
+        let result_ty = scope.ty(types, written.result().unwrap())?;
+        let lt = types
+            .lifetimes(result_ty)
+            .first()
+            .copied()
+            .unwrap_or(Lifetime::Inferred);
+        let self_ty = types.leaf(Head::Parameter(0));
+        return at(
+            written.name().span(),
+            assume_self_ref_deref(scope, types, subject, lt, self_ty),
+        );
+    }
+    if !member.is_async() {
         return assume_written(scope, types, subject, only_impl_type(written)?.1, true);
     }
     let output = match written.result() {
@@ -209,6 +246,39 @@ fn assume_promised<'a>(
         written.name().span(),
         assume_future(scope, types, subject, output),
     )
+}
+
+fn assume_self_ref_deref(
+    scope: &mut Scope<'_>,
+    types: &mut Inference,
+    subject: Ty,
+    lifetime: Lifetime,
+    self_ty: Ty,
+) -> Result<(), Error>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table subject × Has types.old.table self_ty }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    let trait_id = ItemId::root("core").child("str").child("__SelfRefDeref");
+    if scope.items().find_known(trait_id).is_none() {
+        return Ok(());
+    }
+    let parts = [subject, scope.fix(types, trait_id, "Target", self_ty)?];
+    let head = Head::Bound {
+        trait_id,
+        binds: 0,
+        has_self: true,
+    };
+    let bound = TraitBound {
+        trait_id,
+        ty: types.make(
+            scope.items().counted(types, head, parts.len()),
+            &[lifetime],
+            &parts,
+        ),
+    };
+    scope.assume(types, bound);
+    Ok(())
 }
 
 fn assume_future(

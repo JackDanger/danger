@@ -356,7 +356,7 @@ impl Solver<'_> {
         index >= function.generics().inherited()
             && function.generics().maybe_sized().contains(&index)
             && can_mut
-            && only_borrows_mut(self.items(), function, index)
+            && self.only_borrows_mut_for(function, index, Some(reference))
     }
 
     fn mut_target_at(&self, function: &Item, place: u32) -> Option<u32>
@@ -421,8 +421,13 @@ impl Solver<'_> {
 
     /// Whether a non-library trait has a promoted unsized impl for this wide reference head.
     fn has_promoted_unsized_impl(&self, trait_id: ItemId, reference: Head) -> bool {
-        for &id in self.impls().for_head(trait_id, reference) {
-            if let Some((item, _)) = candidate(self.items(), id, trait_id)
+        let target_trait = self
+            .items()
+            .as_family(trait_id)
+            .map(|family| family.outer().id())
+            .unwrap_or(trait_id);
+        for &id in self.impls().for_head(target_trait, reference) {
+            if let Some((item, _)) = candidate(self.items(), id, target_trait)
                 && let ItemKind::Impl(it) = item.kind()
                 && it.implements().is_some()
                 && it.unsized_trait().is_some()
@@ -442,6 +447,29 @@ impl Solver<'_> {
         let (table, mut is_result) = (function.table(), true);
         for &part in table.children_at(signature.ty()) {
             if mentions(table, part, index) && (is_result || !is_reference_to(table, part, index)) {
+                return false;
+            }
+            is_result = false;
+        }
+        self.has_plain_bounds_for(function, index, reference)
+    }
+
+    fn only_borrows_mut_for(&self, function: &Item, index: u32, reference: Option<Head>) -> bool
+        requires { IsIn self.now.items.now function.now }
+    {
+        let ItemKind::Function(signature) = function.kind() else {
+            return false;
+        };
+        let (table, mut is_result) = (function.table(), true);
+        for &part in table.children_at(signature.ty()) {
+            if mentions(table, part, index)
+                && (is_result
+                    || !matches!(
+                        table.head_at(part),
+                        Head::Reference(Access::Shared | Access::Unique)
+                    )
+                    || !starts_with(table, part, index))
+            {
                 return false;
             }
             is_result = false;
@@ -482,6 +510,21 @@ impl Solver<'_> {
             return false;
         };
         let table = item.table();
+        if let Some(trait_id) = trait_on(table, bound, index) {
+            if !tells_types_apart(self.items(), trait_id)
+                && self.has_promoted_unsized_impl(trait_id, ref_head)
+            {
+                for &argument in table.children_at(bound) {
+                    if table.head_at(argument) != Head::Parameter(index)
+                        && mentions(table, argument, index)
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
         for &argument in table.children_at(bound) {
             let head = table.head_at(argument);
             if head != Head::Parameter(index)
@@ -490,11 +533,7 @@ impl Solver<'_> {
                 return false;
             }
         }
-        if let Some(trait_id) = trait_on(table, bound, index) {
-            !has_associated_type(self.items(), trait_id)
-                && !tells_types_apart(self.items(), trait_id)
-                && self.has_promoted_unsized_impl(trait_id, ref_head)
-        } else if let Head::Bound { trait_id, .. } = table.head_at(bound)
+        if let Head::Bound { trait_id, .. } = table.head_at(bound)
             && !has_associated_type(self.items(), trait_id)
             && !tells_types_apart(self.items(), trait_id)
             && let Some(trait_item) = self.items().find(trait_id)
@@ -541,7 +580,7 @@ impl Solver<'_> {
 
 fn has_outlives_on(item: &Item, index: u32) -> bool {
     for outlives in item.generics().outlives() {
-        if let types::Outlives::Type(ty, _) = outlives
+        if let types::Outlives::Type(ty, types::Lifetime::Static) = outlives
             && mentions(item.table(), *ty, index)
         {
             return true;

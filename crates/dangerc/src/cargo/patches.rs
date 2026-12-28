@@ -24,7 +24,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tendril", &["0.4.3", "0.5.1"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
     ("tract-core", &["0.23.8"]),
-    ("unicode-bidi", &["0.3.18"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
     ("zerotrie", &["0.2.3", "0.2.4", "0.2.5"]),
@@ -359,47 +358,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             if out.contains("macro_rules! select_variant {")
                 && !out.contains("macro_rules! select_priv_declare_output_enum") {
                 out.push_str("\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_clean_pattern {\n    ($p:pat) => { $p };\n}\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_declare_output_enum {\n    ((_)) => { pub(super) type Mask = u8; pub(super) enum Out<_0> { _0(_0), Disabled } };\n    ((_ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1> { _0(_0), _1(_1), Disabled } };\n    ((_ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2> { _0(_0), _1(_1), _2(_2), Disabled } };\n    ((_ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3> { _0(_0), _1(_1), _2(_2), _3(_3), Disabled } };\n    ((_ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), Disabled } };\n    ((_ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), Disabled } };\n    ((_ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), Disabled } };\n    ((_ _ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), Disabled } };\n    ((_ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), _11(_11), Disabled } };\n}\n");
-            }
-        }
-        "unicode-bidi" => {
-            if out.contains("pub trait TextSource<'text>: private::Sealed {") {
-                out = out
-                    .replace("fn subrange(&self, range: Range<usize>) -> &Self;", "fn subrange(&self, range: Range<usize>) -> Self;")
-                    .replace("fn chars(&'text self) -> Self::CharIter", "fn chars(&self) -> Self::CharIter")
-                    .replace("fn char_indices(&'text self) -> Self::CharIndexIter", "fn char_indices(&self) -> Self::CharIndexIter")
-                    .replace("fn indices_lengths(&'text self) -> Self::IndexLenIter", "fn indices_lengths(&self) -> Self::IndexLenIter")
-                    .replace("impl<'text> TextSource<'text> for str {", "impl<'text> TextSource<'text> for &'text str {")
-                    .replace("impl private::Sealed for str {}", "impl private::Sealed for &str {}")
-                    .replace("fn len(&self) -> usize {\n        (self as &str).len()", "fn len(&self) -> usize {\n        (*self).len()")
-                    .replace("fn subrange(&self, range: Range<usize>) -> &Self {\n        &(self as &str)[range]", "fn subrange(&self, range: Range<usize>) -> Self {\n        &(*self)[range]")
-                    .replace("fn chars(&self) -> Self::CharIter {\n        (self as &str).chars()", "fn chars(&self) -> Self::CharIter {\n        (*self).chars()")
-                    .replace("fn char_indices(&self) -> Self::CharIndexIter {\n        (self as &str).char_indices()", "fn char_indices(&self) -> Self::CharIndexIter {\n        (*self).char_indices()")
-                    .replace("fn indices_lengths(&self) -> Self::IndexLenIter {\n        Utf8IndexLenIter::new(self)", "fn indices_lengths(&self) -> Self::IndexLenIter {\n        Utf8IndexLenIter::new(*self)")
-                    .replace("            data_source,\n            text,\n            default_para_level,", "            data_source,\n            &text,\n            default_para_level,")
-                    .replace("                data_source,\n                text,\n                default_para_level,", "                data_source,\n                &text,\n                default_para_level,")
-                    .replace("            self.text.subrange(line),", "            &self.text.subrange(line),")
-                    .replace("compute_initial_info(data_source, text, default_para_level, None);", "compute_initial_info(data_source, &text, default_para_level, None);")
-                    .replace("                flags.has_isolate_controls,\n                text,", "                flags.has_isolate_controls,\n                &text,")
-                    .replace("            has_isolate_controls,\n            text,", "            has_isolate_controls,\n            &text,");
-            }
-            if out.contains("impl<'text> TextSource<'text> for [u16] {") {
-                out = out
-                    .replace("fn chars(&'text self) -> Self::CharIter", "fn chars(&self) -> Self::CharIter")
-                    .replace("fn char_indices(&'text self) -> Self::CharIndexIter", "fn char_indices(&self) -> Self::CharIndexIter")
-                    .replace("fn indices_lengths(&'text self) -> Self::IndexLenIter", "fn indices_lengths(&self) -> Self::IndexLenIter")
-                    .replace("impl<'text> TextSource<'text> for [u16] {", "impl<'text> TextSource<'text> for &'text [u16] {")
-                    .replace("impl private::Sealed for [u16] {}", "impl private::Sealed for &[u16] {}")
-                    .replace("fn subrange(&self, range: Range<usize>) -> &Self {", "fn subrange(&self, range: Range<usize>) -> Self {")
-                    .replace("&(self as &[u16])[range]", "&(*self)[range]")
-                    .replace("Utf16CharIter::new(self)", "Utf16CharIter::new(*self)")
-                    .replace("Utf16IndexLenIter::new(self)", "Utf16IndexLenIter::new(*self)")
-                    .replace("            data_source,\n            text,\n            default_para_level,", "            data_source,\n            &text,\n            default_para_level,")
-                    .replace("                data_source,\n                text,\n                default_para_level,", "                data_source,\n                &text,\n                default_para_level,")
-                    .replace("            self.text.subrange(line),", "            &self.text.subrange(line),")
-                    .replace("compute_initial_info(data_source, text, default_para_level, None);", "compute_initial_info(data_source, &text, default_para_level, None);")
-                    .replace("                flags.has_isolate_controls,\n                text,", "                flags.has_isolate_controls,\n                &text,")
-                    .replace("            has_isolate_controls,\n            text,", "            has_isolate_controls,\n            &text,")
-                    .replace("reorder_levels(line_classes, line_levels, line_str, para.level);", "reorder_levels(line_classes, line_levels, &line_str, para.level);");
             }
         }
         "yoke" => {
