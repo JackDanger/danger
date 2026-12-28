@@ -137,7 +137,7 @@ fn without(
     let mut left = few.clone();
     left.remove(&item);
     if z3.missed() {
-        ahead(search, meter, needs.iter().filter(|n| n.owner != Some(item) && n.used.contains(&item)).map(|n| (n, left.clone())).collect());
+        ahead(search, meter, needs.iter().filter(|n| n.owner != Some(item) && n.used.contains(&item)).map(|n| (n, left.clone())).collect(), &Cost { needed: &left, text });
     }
     let mut changed: BTreeMap<usize, BTreeSet<Item>> = BTreeMap::new();
     loop {
@@ -180,7 +180,7 @@ fn grown<'k>(search: &Search<'_, '_>, z3: &mut Solver, kept: &'k Kept<'k>, from:
         while !batch.is_empty() {
             if !asked && z3.missed() {
                 let cost = Cost { needed, text };
-                ahead(search, kept.meter, batch.iter().map(|need| (need, known(search, need, from, &cost).unwrap_or_else(|| from.clone()))).collect());
+                ahead(search, kept.meter, batch.iter().map(|need| (need, known(search, need, from, &cost).unwrap_or_else(|| from.clone()))).collect(), &cost);
                 asked = true;
             }
             let Some(mut need) = batch.pop_front() else { break };
@@ -296,11 +296,13 @@ fn known(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>, cost: 
     Some(out)
 }
 
-/// Asks for the cores that are about to be asked for, several at a time. What comes of it is only that
-/// their answers are kept: see `infer/ahead.rs`. Nothing after a claim that falls is asked.
-fn ahead(search: &Search<'_, '_>, meter: &Meter, all: Vec<(&Need<'_>, BTreeSet<Item>)>) {
+/// Asks for what several steps rest on, several at a time. What comes of it is only that
+/// their answers are kept: see `infer/ahead.rs`. Nothing after a claim that falls is
+/// asked. Without mailboxes what a step rests on depends on the steps before it, so that only some of the
+/// answers serve.
+fn ahead(search: &Search<'_, '_>, meter: &Meter, all: Vec<(&Need<'_>, BTreeSet<Item>)>, cost: &Cost<'_>) {
     let workers = std::thread::available_parallelism().map_or(1, usize::from).min(ABREAST).min(all.len());
-    if workers < 2 || search.system.world.mail.families.is_empty() {
+    if workers < 2 {
         return;
     }
     let meter = Meter::new(meter.left(), meter.guard());
@@ -313,7 +315,7 @@ fn ahead(search: &Search<'_, '_>, meter: &Meter, all: Vec<(&Need<'_>, BTreeSet<I
                     let n = next.fetch_add(1, Relaxed);
                     let Some((need, among)) = all.get(n).filter(|_| n < end.load(Relaxed)) else { break };
                     let is_claim = |o: Item| matches!(o, Item::Goal(g) if !search.goals[g].helper);
-                    if matches!(core(search, &mut z3, &meter, need, among)?, Core::Fails) && need.owner.is_none_or(is_claim) {
+                    if support(search, &mut z3, &meter, need, among, cost)?.is_none() && need.owner.is_none_or(is_claim) {
                         end.fetch_min(n, Relaxed);
                     }
                 }
@@ -324,7 +326,7 @@ fn ahead(search: &Search<'_, '_>, meter: &Meter, all: Vec<(&Need<'_>, BTreeSet<I
     });
 }
 
-/// How many cores are asked for at a time.
+/// How many steps are asked about at a time.
 const ABREAST: usize = 8;
 
 /// What the solver says that a step rests on.
