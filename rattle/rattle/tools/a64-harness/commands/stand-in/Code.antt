@@ -1,0 +1,218 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Machine code, as a tree of pieces. Each node has its size, which `is_valid` checks.
+
+from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.object.specs.Code use little_endian
+from RattleMiniA64.A64.Encoding use encode
+from RattleMiniA64.A64.Instructions use
+    Access, Add, AddSub, AddSubExtended, AddSubImm, B, BCond, Bytes1, Bytes2, Bytes4, Bytes8,
+    Condition, Instruction, Ldr, LoadStore, Offset, Register, SP, Size64, Str, Sub, Unscaled, Unsigned, Uxtx,
+    X16, X17, invert, load_constant
+from std.Option use Option, none, some
+from RattleIntegers.Integer use negative, negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from RattleMiniA64.Item use Item
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+
+mutual
+  pub data Code : Type 0 where
+    of_size : (size : ℕ) → Parts → Code
+
+  pub data Parts : Type 0 where
+    bytes_in : ℕ → Parts  -- the number's low bytes, lowest first
+    both : (first second : Code) → Parts
+    need : Item → Parts  -- no bytes, but the executable needs this item
+    failure : Parts
+
+abbrev pub piece : (size number : ℕ) → Code
+piece size n = of_size size (bytes_in n)
+
+abbrev pub mention : Item → Code
+mention item = of_size 0 (need item)
+
+-- What can't be compiled.
+abbrev pub invalid : Code
+invalid = of_size 0 failure
+
+abbrev pub size_of : Code → ℕ
+size_of (of_size size _) = size
+
+unfoldable pub is_valid : Code → Bool
+is_valid (of_size _ (bytes_in _)) = true
+is_valid (of_size size (both first second)) = elim (eqb size (size_of first + size_of second)) [
+  | true ↦ elim (is_valid first) [ true ↦ is_valid second | false ↦ false ]
+  | false ↦ false
+]
+is_valid (of_size size (need _)) = eqb size 0
+is_valid (of_size _ failure) = false
+
+unfoldable pub bytes_before : Code → (rest : List ℕ) → List ℕ
+bytes_before (of_size size (bytes_in n)) rest = append (little_endian size n) rest
+bytes_before (of_size _ (both first second)) rest = bytes_before first (bytes_before second rest)
+bytes_before _ rest = rest
+
+abbrev pub bytes_of : Code → List ℕ
+bytes_of code = bytes_before code []
+
+unfoldable pub mentions_before : Code → (rest : List Item) → List Item
+mentions_before (of_size _ (both first second)) rest =
+    mentions_before first (mentions_before second rest)
+mentions_before (of_size _ (need item)) rest = item ∷ rest
+mentions_before _ rest = rest
+
+abbrev pub merged : (size low high : ℕ) → ℕ
+merged size low high = let unit = 256 ^ size in low % unit + unit * high
+
+-- A piece takes in the code before it, until it is this long.
+abbrev pub longest_piece : ℕ
+longest_piece = 200
+
+-- `whole` is `first` and then `rest`.
+unfoldable pub ahead_of : (size n : ℕ) (first rest whole : Code) → Parts
+ahead_of size n (of_size more (bytes_in high)) rest whole = elim (compare more longest_piece) [
+  | Ordering.lt ↦ both (piece (size + more) (merged size n high)) rest
+  | _ ↦ both (piece size n) whole
+]
+ahead_of size n _ _ whole = both (piece size n) whole
+
+unfoldable pub before : (size n : ℕ) → Code → Parts
+before size n (of_size more (bytes_in high)) = elim (compare more longest_piece) [
+  | Ordering.lt ↦ bytes_in (merged size n high)
+  | _ ↦ both (piece size n) (piece more high)
+]
+before size n (of_size total (both first rest)) =
+    ahead_of size n first rest (of_size total (both first rest))
+before size n other = both (piece size n) other
+
+unfoldable pub parts_of : Code → Code → Parts
+parts_of (of_size size (bytes_in n)) b = before size n b
+parts_of a b = both a b
+
+infixr 65 ◌++◌
+unfoldable pub ◌++◌ : Code → Code → Code
+a ++ b = of_size (size_of a + size_of b) (parts_of a b)
+
+unfoldable pub nothing : Code
+nothing = piece 0 0
+
+abbrev pub concat : List Code → Code
+concat [] = nothing
+concat (first ∷ rest) = first ++ concat rest
+
+unfoldable pub given : Bool → Code → Code
+given true code = code
+given false _ = invalid
+
+-- ---- PLACEHOLDER (scratch only, P1.6): a minimal stand-in for P1.4's section-3 forms.
+
+unfoldable pub emit : Instruction → Code
+emit i = elim (encode i) [ some w ↦ piece 4 w | none ↦ invalid ]
+
+abbrev pub assemble : List Instruction → Code
+assemble [] = nothing
+assemble (first ∷ rest) = emit first ++ assemble rest
+
+abbrev pub access_of : Width → Access
+access_of Bits8 = Bytes1
+access_of Bits16 = Bytes2
+access_of Bits32 = Bytes4
+access_of Bits64 = Bytes8
+
+abbrev pub bytes_of_width : Width → ℕ
+bytes_of_width Bits8 = 1
+bytes_of_width Bits16 = 2
+bytes_of_width Bits32 = 4
+bytes_of_width Bits64 = 8
+
+pub record Place : Type 0 where
+  pub base : Register
+  pub offset : ℤ
+
+abbrev pub above : Register → (offset : ℕ) → Place
+above base offset = record { base = base; offset = pos offset }
+
+abbrev pub below : Register → (offset : ℕ) → Place
+below base offset = record { base = base; offset = negative offset }
+
+abbrev pub plus : ℤ → ℕ → ℤ
+plus (pos n) more = pos (n + more)
+plus (negsuc n) more = elim (ltb n more) [ true ↦ pos (more - n - 1) | false ↦ negsuc (n - more) ]
+
+abbrev pub further : Place → ℕ → Place
+further p more = record p { offset = plus p.offset more }
+
+unfoldable pub set_number : Register → ℕ → Code
+set_number r n = assemble (load_constant r (n % 2 ^ 64))
+
+unfoldable pub add_magnitude : AddSub → (rd rn : Register) → ℕ → Code
+add_magnitude op rd rn m = elim (ltb m 4096) [
+  | true ↦ emit (AddSubImm op false Size64 rd rn m)
+  | false ↦ elim (ltb m (2 ^ 24)) [
+    | true ↦ emit (AddSubImm op false Size64 rd rn (m / 4096 * 4096))
+             ++ emit (AddSubImm op false Size64 rd rd (m % 4096))
+    | false ↦ set_number X17 m ++ emit (AddSubExtended op false Size64 rd rn X17 Uxtx 0)
+  ]
+]
+
+unfoldable pub add_offset : (rd rn : Register) → ℤ → Code
+add_offset rd rn (pos m) = add_magnitude Add rd rn m
+add_offset rd rn (negsuc m) = add_magnitude Sub rd rn (suc m)
+
+abbrev pub point_to : Register → Place → Code
+point_to rd p = add_offset rd p.base p.offset
+
+unfoldable pub mode : (size : ℕ) → ℤ → Bool
+mode size (pos n) = elim (eqb (n % size) 0) [ true ↦ ltb (n / size) 4096 | false ↦ false ]
+mode _ (negsuc _) = false
+
+unfoldable pub short : ℤ → Bool
+short (pos n) = ltb n 256
+short (negsuc n) = ltb n 256
+
+unfoldable pub transfer_at : (size : ℕ) → (make : Register → ℤ → Instruction) → Place → Code
+transfer_at size make p = elim (mode size p.offset) [
+  | true ↦ emit (make p.base p.offset)
+  | false ↦ elim (short p.offset) [
+    | true ↦ emit (make p.base p.offset)
+    | false ↦ add_offset X16 p.base p.offset ++ emit (make X16 (pos 0))
+  ]
+]
+
+unfoldable pub offset_form : (size : ℕ) → ℤ → Offset
+offset_form size (pos n) = elim (mode size (pos n)) [ true ↦ Unsigned n | false ↦ Unscaled (pos n) ]
+offset_form _ z = Unscaled z
+
+unfoldable pub load_from : Width → (rt : Register) → Place → Code
+load_from w rt p =
+    let s = bytes_of_width w in
+    transfer_at s (λ base off. LoadStore (Ldr (access_of w)) rt base (offset_form s off)) p
+
+unfoldable pub store_into : Width → Place → (rt : Register) → Code
+store_into w p rt =
+    let s = bytes_of_width w in
+    transfer_at s (λ base off. LoadStore (Str (access_of w)) rt base (offset_form s off)) p
+
+unfoldable pub jump : (distance : ℕ) → Code
+jump distance = given (eqb (distance % 4) 0) (emit (B (pos (distance + 4))))
+
+unfoldable pub jump_if : Condition → (distance : ℕ) → Code
+jump_if c distance = given (eqb (distance % 4) 0) (elim (ltb (distance + 4) (2 ^ 20)) [
+  | true ↦ emit (BCond c (pos (distance + 4)))
+  | false ↦ emit (BCond (invert c) (pos 8)) ++ emit (B (pos (distance + 4)))
+])
+
+unfoldable pub jump_back : (distance : ℕ) → Code
+jump_back distance =
+    given (eqb (distance % 4) 0 && ltb 3 distance) (emit (B (negative (distance - 4))))
+
+abbrev pub jump_size : ℕ
+jump_size = 4
+
+abbrev pub jump_if_size : ℕ
+jump_if_size = 4

@@ -1219,3 +1219,72 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/third_party/rust/logic/semantics/language/src/Proofs/Sizes.antt`
 - `rattle/third_party/rust/logic/semantics/language/src/Proofs/Usable/Arrangements.antt`
 - `rattle/third_party/rust/logic/sep/src/Places/Plans.antt`
+
+## Incorporated from punnerud/rattle-mpe (2026-12-28)
+
+The following third-party portions from [`punnerud/rattle-mpe`](https://github.com/punnerud/rattle-mpe)
+at commit `c73d5b356e5aa86ecaa33cd294446b705ea4f343` (Apache-2.0, an independent fork of
+`anthropics/rattle`) are incorporated **unmodified** into this fork; each file keeps its existing
+Apache-2.0 license and copyright header. Where models or tools are platform-bound to Apple Silicon,
+the CHANGES.md note below records the Linux port status; no source file was modified for this
+incorporation.
+
+Added directories (entire contents, unmodified):
+
+- `hotswap/` — in-memory hot-swap state-migration model: `src/{Example,Lib,Swap}.antt` checked in
+  AnTT (migration between two program versions one store-unit at a time, with rollback, requests
+  in between, lens-pair handling of new/removed state), plus the `live/` demo (Python driver and
+  sample programs). Immediate use: design prototype for Danger's verified state migration work.
+- `rattle/rattle/tools/x86-oracle/` — x86 instruction oracle over Rattle's formal x86 model:
+  `oracle.py` (AnTT-backed driver), `ref.py` (independent second reference from the Intel SDM,
+  used only to cross-check the model), `gen_vectors.py` (fact checks + vector generation,
+  every case cross-compared with `ref.py`), `vectors/*.jsonl` (per-family expected-result
+  vectors: add, sub, adc, sbb, and, or, xor, cmp, test, neg, imul, mul, div, idiv, shl, shr,
+  sar, setcc, cmov, mov, movabs, cqo, zeroextend, signextend, rorx, bits, divfit, idivfit),
+  `replay/` (replay of vectors against the x86-to-A64 lowering natively). Immediate use:
+  independent expected-result corpus for translation validation of compiled machine code.
+- `rattle/rattle/tools/a64-harness/` — A64 machine-code test-case harness: `gen_cases.py`
+  (writes AnTT cases + C expected-value table), `build.sh`/`runword.c` (runs A64 machine
+  words natively with a preset register file — Apple Silicon only today: MAP_JIT mmap +
+  `pthread_jit_write_protect_np` + `libkern` icache flush; a Linux aarch64 port is a small
+  follow-up: plain executable mmap with W^X toggling and `__builtin___clear_cache`),
+  `cases.c`/`run-cases.sh` (runs every case against `bootstrap/backend-a64` of upstream).
+  Run on this Linux box: demonstrated unmodified source does NOT build here
+  (`libkern/OSCacheControl.h` missing); kept unmodified, integration port logged below.
+
+Added documentation files (unmodified):
+
+- `rattle/rattle/docs/HOTSWAP.md` — explains the hot-swap model and the `rattle-live` demo.
+- `rattle/rattle/docs/RMPE.md` — RMPE protocol: programs their users can change, with changes
+  shared and combined. Immediate use: design input for Danger's verified migration.
+- `rattle/rattle/docs/BENCHMARKS.md` + `rattle/rattle/docs/assets/benchmarks.svg` — upstream
+  benchmark methodology and results (upstream hardware). Baselines only; Danger re-measures.
+- `rattle/rattle/docs/UPSTREAM.md` — how rattle-mpe relates to anthropics/rattle (provenance).
+- `rattle/rattle/docs/FFI-REVIEW.md` — upstream FFI review. Immediate use: input on foreign-code
+  contracts (Danger's own FFI review is tracked separately).
+- `rattle/rattle/docs/STATUS.md` — detailed status of the Apple Silicon port (what works,
+  what is proved, what remains) — context for the deferred arm64-port adoption below.
+- `rattle/rattle/docs/ARM64-MACOS.md` — the methodology of the upstream ARM64 mac port.
+
+Deferred from rattle-mpe, with reasons (not incorporated yet):
+
+- `rattle/tools/arm64-port/` (2125 files), the A64 backend (`bootstrap/backend-a64`) and the
+  ~915 *modified* upstream files (incl. 1310 new backend proof/spec files under
+  `compiler/backend/`): adoption is a compiler-integration project, and 76 files are true
+  three-way conflicts with this fork's own modifications (codegen, ABI/FFI, optimization
+  passes, refinement/threads proofs). Tracked as the Phase-3 verified-ARM64 work; not a copy-paste.
+- `rattle/tools/{rattle-mac,release,cargo,python}/` (macOS installer/CI plumbing).
+- `rattle/tools/rattle-wasm/` (WebAssembly support marked experimental and not verified upstream).
+- `rattle/tools/variant-b-llvm/` (experimental alternative LLVM backend; compare with this
+  fork's `tools/mir-llvm` before deciding).
+- `rattle/tools/{agent-experiments,modal,ci-proofs}/` (upstream ops/experiment tooling).
+- `rattle/docs/{MACOS-STD,MACOS-PORTS,PARALLEL-AGENTS}.md` (macOS plumbing and upstream
+  agent-ops docs).
+- `rattle/docs/THREAT_MODEL.md` and `THREAT_MODEL_DETAILS.md`: rattle-mpe modified both, and so
+  did this fork; their changes must be merged by hand, not copied (true three-way conflicts).
+
+Context notes: the incorporated tools default to upstream macOS paths (`cargo-mac`, Apple
+Silicon). On this Linux/aarch64 box the oracle driver runs with `ANTT` pointing at a Linux
+antt build; the harness builds with `cc -O2` (no `-arch arm64`; MAP_JIT is Apple-specific and
+an equivalent mmap with W^X toggling applies on Linux). These port notes are deliberately
+kept here in CHANGES.md rather than by modifying the upstream files.

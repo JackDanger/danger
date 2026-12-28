@@ -1,0 +1,91 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The x86 model as an oracle. `outcomes` runs one instruction's semantics (a `Sem Unit` such as
+-- `Arithmetic.run i`) from the given registers and flags, and answers the model's open questions in
+-- each of eight ways: either vendor, every choice other than an undefined result shown or not, and
+-- every open number its least or its greatest value. An undefined result (`Choice.free`) is always
+-- any value, so it comes out as all zeros under the least answers and all ones under the greatest:
+-- what differs between the eight is what the model leaves open. The driver
+-- (`tools/x86-oracle/oracle.py`) reads them.
+use X86.Base.Bits
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel, Vendor}
+use X86.Init.{Bool, List, Nat, [], false, true, if◌then◌else◌, ◌++◌, ◌∷◌}
+use X86.Machine.Prog.{Exit, Prog}
+use X86.Machine.Request.{Req}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem}
+use X86.State.Interrupt.{Exception-vector}
+use X86.State.Regs.{Gpr, Gpr-number, Regs}
+use X86.State.Regs.Gpr.{
+  r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp,
+}
+use X86.Std.List
+
+-- How the open questions are answered.
+pub record Policy : Type 0 where
+  pub vendor : Vendor
+  -- A choice other than an undefined result is shown.
+  pub shown : Bool
+  -- An open number is its bound, and otherwise zero.
+  pub high : Bool
+
+unfoldable pub isFree : Choice → Bool
+isFree (Choice.free _) = true
+isFree _ = false
+
+-- How a run ends: with a value, an early exit, or a request that the oracle does not answer.
+pub data Ending (α : Type 0) : Type 0 where
+  done : (a : α) → Ending α
+  ended : (x : Exit) → Ending α
+  asked : (q : Req) → Ending α
+
+unfoldable pub drive : {α : Type 0} (p : Policy) → Prog α → Ending α
+drive p (Prog.ret a) = Ending.done a
+drive p (Prog.exit x) = Ending.ended x
+drive p (Prog.ask (Req.any bound) k) = drive p (k (if p.high then bound else 0))
+drive p (Prog.ask (Req.choice d) k) = drive p (k (if isFree d then true else p.shown))
+drive p (Prog.ask q k) = Ending.asked q
+
+unfoldable pub bit : Bool → Nat
+bit b = if b then 1 else 0
+
+unfoldable pub order : List Gpr
+order = [ rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15 ]
+
+-- 0, then the sixteen registers, then CF PF AF ZF SF OF DF; 1 and the vector of a fault; 2 for
+-- another exit; 3 for a request that is not answered.
+unfoldable pub encode : Ending Regs → List Nat
+encode (Ending.done r) =
+    0 ∷ (List.map (λ g. Bits.toNat (Table.get r.gpr g)) order
+      ++ [ bit r.flags.cf, bit r.flags.pf, bit r.flags.af, bit r.flags.zf, bit r.flags.sf,
+          bit r.flags.of, bit r.flags.df ])
+encode (Ending.ended (Exit.raise e)) = [ 1, Bits.toNat (Exception-vector e) ]
+encode (Ending.ended _) = [ 2 ]
+encode (Ending.asked _) = [ 3 ]
+
+-- The registers `r` with these sixteen values (in `order`) and the flags CF PF AF ZF SF OF.
+unfoldable pub setup : (r : Regs) (values : List Nat) (cf pf af zf sf of : Bool) → Regs
+setup r values cf pf af zf sf of = record r {
+  gpr = Table.ofFn λ g. Bits.ofNat 64 (List.getD values (Gpr-number g) 0);
+  flags = record { cf = cf; pf = pf; af = af; zf = zf; sf = sf; of = of; df = false };
+}
+
+unfoldable pub policies : List Policy
+policies = [
+  record { vendor = Vendor.intel; shown = false; high = false },
+  record { vendor = Vendor.intel; shown = false; high = true },
+  record { vendor = Vendor.intel; shown = true; high = false },
+  record { vendor = Vendor.intel; shown = true; high = true },
+  record { vendor = Vendor.amd; shown = false; high = false },
+  record { vendor = Vendor.amd; shown = false; high = true },
+  record { vendor = Vendor.amd; shown = true; high = false },
+  record { vendor = Vendor.amd; shown = true; high = true },
+]
+
+-- The CPU model `c` is left open but for its vendor, so that what else an instruction asks of it
+-- stays visible in the normal form, as does what it reads of `r` beyond the registers and flags.
+unfoldable pub outcomes : (c : CpuModel) (m : Sem Unit) (r : Regs) → List (List Nat)
+outcomes c m r =
+    List.map (λ p. encode (drive p (Sem.run m (record c { vendor = p.vendor }) r))) policies

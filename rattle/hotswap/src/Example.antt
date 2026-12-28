@@ -1,0 +1,348 @@
+-- The example pair: v1 {count : u32, name} to v2 {count : u64, first, last}.
+-- Text is a list of character codes; 32 is the space.
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌, ◌∙◌, ap
+from hotswap.Swap use
+    Ev, Good, Move, Pair, Putback, Roundtrip, SimOut, SimState, Stable, abstract, abstract-old,
+    apply_move, at_key, edits, edits-survive, exact-restore, fin1, fin2, migrate, move, moves,
+    moves-view, new, old, req, rollback, rollback_all, run1, run2, serve, serve_old, set,
+    start-strong, switch-ready, trace-refines, undo, up, ups
+
+pub record V1 : Type 0 where
+  pub count : ℕ
+  pub name : List ℕ
+
+pub record V2 : Type 0 where
+  pub count : ℕ
+  pub first : List ℕ
+  pub last : List ℕ
+
+-- a name is cut at its first space: before it, after it, and whether there was one
+pub cut : List ℕ → List ℕ × List ℕ × Bool
+cut [] = ([], [], false)
+cut (c ∷ cs) = cond (eqb c 32) ([], cs, true) (c ∷ (cut cs).0, (cut cs).1, (cut cs).2)
+
+-- f, a space, then l
+pub glue : List ℕ → List ℕ → List ℕ
+glue [] l = 32 ∷ l
+glue (c ∷ f) l = c ∷ glue f l
+
+pub join : List ℕ → List ℕ → Bool → List ℕ
+join f l b = cond b (glue f l) f
+
+pub nospace : List ℕ → Bool
+nospace [] = true
+nospace (c ∷ cs) = not (eqb c 32) && nospace cs
+
+pub isnil : List ℕ → Bool
+isnil [] = true
+isnil (c ∷ cs) = false
+
+-- the pair. Forward forgets whether the name had a space when nothing follows it
+-- ("Ada" and "Ada " both go to first "Ada", last ""); rex keeps exactly that bit.
+pub fwd : V1 → V2
+fwd x = record { count = x.count; first = (cut x.name).0; last = (cut x.name).1 }
+
+pub rex : V1 → Bool
+rex x = (cut x.name).2
+
+pub inv : V2 → Bool → V1
+inv y r = record { count = y.count; name = join y.first y.last r }
+
+-- a unit born under v2 goes down with a guess for the bit, and a count clamped to u32
+pub down : V2 → V1
+down y = record { count = cond (ltb y.count (2 ^ 32)) y.count (2 ^ 32 - 1); name = join y.first y.last (not (isnil y.last)) }
+
+pub pair : Pair V1 V2 Bool
+pair = record { fwd = fwd; rex = rex; inv = inv; down = down }
+
+-- the invariants: v1 counts are u32; v2 counts are u64 and a first name has no space
+pub Inv1 : V1 → Type 0
+Inv1 x = x.count < 2 ^ 32
+
+pub Inv2 : V2 → Type 0
+Inv2 y = (y.count < 2 ^ 64) × (nospace y.first ≡ true)
+
+-- the pair's image: a v2 unit and a residual that some v1 unit migrates to.
+-- `fits` is the check that the runtime can run; `Fits` is what it means.
+pub fits : V2 → Bool → Bool
+fits y r = ltb y.count (2 ^ 32) && nospace y.first && (r || isnil y.last)
+
+pub Fits : V2 → Bool → Type 0
+Fits y r = fits y r ≡ true
+
+-- the list facts
+pub join-cut : (n : List ℕ) → join (cut n).0 (cut n).1 (cut n).2 ≡ n
+unfolding join cut glue
+join-cut [] = refl
+join-cut (c ∷ cs) = grind (join-cut cs)
+
+pub nospace-cut : (n : List ℕ) → nospace (cut n).0 ≡ true
+unfolding nospace cut
+nospace-cut [] = refl
+nospace-cut (c ∷ cs) = grind (nospace-cut cs)
+
+pub cut-flag : (n : List ℕ) → ((cut n).2 || isnil (cut n).1) ≡ true
+unfolding cut isnil
+cut-flag [] = refl
+cut-flag (c ∷ cs) = grind (cut-flag cs)
+
+pub cut-glue : (f l : List ℕ) → nospace f ≡ true → cut (glue f l) ≡ (f, l, true)
+unfolding cut glue nospace
+cut-glue [] l h = refl
+cut-glue (c ∷ f) l h = grind (cut-glue f l)
+
+pub cut-plain : (f : List ℕ) → nospace f ≡ true → cut f ≡ (f, [], false)
+unfolding cut nospace
+cut-plain [] h = refl
+cut-plain (c ∷ f) h = grind (cut-plain f)
+
+pub cut-join : (f l : List ℕ) (r : Bool) → nospace f ≡ true → (r || isnil l) ≡ true
+    → cut (join f l r) ≡ (f, l, r)
+unfolding join isnil
+cut-join f l true h1 h2 = cut-glue f l h1
+cut-join f [] false h1 h2 = cut-plain f h1
+cut-join f (c ∷ l) false h1 h2 = grind
+
+-- Theorem 1: the lens laws for the example
+pub roundtrip : Roundtrip pair
+unfolding pair fwd rex inv
+roundtrip x = ap {B = V1} (λ n. record { count = x.count; name = n }) (join-cut x.name)
+
+pub putback : Putback pair Fits
+unfolding pair fwd rex inv Fits fits
+putback y r h =
+    let e : cut (join y.first y.last r) ≡ (y.first, y.last, r) = cut-join y.first y.last r grind grind in
+    (rw e refl, ap (λ t. t.2) e)
+
+-- forward really loses: two v1 states go to one v2 state, and only rex tells them apart
+pub ada : V1
+ada = record { count = 1; name = [ 65, 100, 97 ] }
+
+pub ada_space : V1
+ada_space = record { count = 1; name = [ 65, 100, 97, 32 ] }
+
+pub forward-loses : (fwd ada ≡ fwd ada_space) × ((rex ada ≡ rex ada_space) → ⊥)
+unfolding fwd rex cut ada_space ada
+forward-loses = (refl, λ h. grind)
+
+-- Theorem 5 for the example: v1's invariant goes over to v2's, and a rollback that fits, or a
+-- unit born under v2 that goes down, gives a valid v1 unit
+pub inv-transfer : (x : V1) → Inv1 x → Inv2 (fwd x)
+unfolding Inv1 Inv2 fwd
+inv-transfer x h = (omega, nospace-cut x.name)
+
+pub fits-fwd : (x : V1) → Inv1 x → Fits (fwd x) (rex x)
+unfolding Inv1 Fits fits fwd rex
+fits-fwd x h = grind (nospace-cut x.name, cut-flag x.name)
+
+pub rollback-valid : (y : V2) (r : Bool) → Fits y r → Inv1 (inv y r)
+unfolding Inv1 Fits fits inv
+rollback-valid y r h = grind
+
+pub down-valid : (y : V2) → Inv1 (down y)
+unfolding Inv1 down
+down-valid y = grind
+
+pub nil-or : (l : List ℕ) → (not (isnil l) || isnil l) ≡ true
+unfolding isnil
+nil-or [] = refl
+nil-or (c ∷ l) = refl
+
+-- down is exact on what fits its own guess ...
+pub down-exact : (y : V2) → y.count < 2 ^ 32 → nospace y.first ≡ true → fwd (down y) ≡ y
+unfolding fwd down
+down-exact y hc hn =
+    let g : (not (isnil y.last) || isnil y.last) ≡ true = nil-or y.last in
+    let e = cut-join y.first y.last (not (isnil y.last)) hn g in
+    let c : cond (ltb y.count (2 ^ 32)) y.count (2 ^ 32 - 1) ≡ y.count = grind in
+    rw (e, c) refl
+
+-- ... and lossy elsewhere: a count past u32 is clamped
+pub big : V2
+big = record { count = 2 ^ 32; first = [ 65, 100, 97 ]; last = [] }
+
+pub down-lossy : (fwd (down big) ≡ big) → ⊥
+unfolding fwd down big
+down-lossy h = grind (ap (λ (v : V2). v.count) h)
+
+-- the requests that both versions serve; each answers with the count
+pub data Req : Type 0 where
+  bump : Req
+  peek : Req
+  rename : List ℕ → Req
+
+-- a u32 count that stops at its top, as both versions do
+pub sat : ℕ → ℕ
+sat c = cond (ltb (suc c) (2 ^ 32)) (suc c) c
+
+-- spaces taken out of a new first name
+pub clean : List ℕ → List ℕ
+clean [] = []
+clean (c ∷ cs) = cond (eqb c 32) (clean cs) (c ∷ clean cs)
+
+pub nospace-clean : (f : List ℕ) → nospace (clean f) ≡ true
+unfolding nospace clean
+nospace-clean [] = refl
+nospace-clean (c ∷ cs) = grind (nospace-clean cs)
+
+pub step1 : V1 → Req → V1 × ℕ
+step1 x bump = (record x { count = sat x.count }, sat x.count)
+step1 x peek = (x, x.count)
+step1 x (rename f) = (record x { name = join (clean f) (cut x.name).1 (cut x.name).2 }, x.count)
+
+pub step2 : V2 → Req → V2 × ℕ
+step2 y bump = (record y { count = sat y.count }, sat y.count)
+step2 y peek = (y, y.count)
+step2 y (rename f) = (record y { first = clean f }, y.count)
+
+pub renamed : (x : V1) (f : List ℕ)
+    → cut (join (clean f) (cut x.name).1 (cut x.name).2) ≡ (clean f, (cut x.name).1, (cut x.name).2)
+renamed x f = cut-join (clean f) (cut x.name).1 (cut x.name).2 (nospace-clean f) (cut-flag x.name)
+
+-- the refinement condition holds for the example ...
+pub sim-state : SimState pair step1 step2
+unfolding pair fwd step1 step2
+sim-state x bump = refl
+sim-state x peek = refl
+sim-state x (rename f) = rw (renamed x f) refl
+
+pub sim-out : SimOut pair step1 step2
+unfolding pair fwd step1 step2
+sim-out x bump = refl
+sim-out x peek = refl
+sim-out x (rename f) = refl
+
+-- ... and no request changes what forward loses
+pub stable : Stable pair step1 step2
+unfolding pair rex step1
+stable x bump = refl
+stable x peek = refl
+stable x (rename f) = ap (λ t. t.2) (renamed x f)
+
+-- every v2 request keeps a unit inside the pair's image
+pub keeps-fit : (y : V2) (r : Bool) (e : Req) → Fits y r → Fits (step2 y e).0 r
+unfolding Fits fits step2 sat
+keeps-fit y r bump h = grind
+keeps-fit y r peek h = h
+keeps-fit y r (rename f) h = grind (nospace-clean f)
+
+-- The general theorems, for the example.
+
+-- 2: any interleaving of migration and rollback steps leaves the v1 view of a v1 store alone
+pub ex-invisible : (ms : List Move) (st : ℕ → V1)
+    → abstract pair (moves pair ms (λ j. old (st j))) ≡ st
+ex-invisible ms st = moves-view pair roundtrip ms (λ j. old (st j)) ∙ abstract-old pair st
+
+-- 3: the swapping program, with or without the read barrier, answers as v1 alone, for any
+-- interleaving of requests, migrations and rollbacks, and ends in v1's state
+pub ex-refines : (b : Bool) (t : List (Ev Req)) (st : ℕ → V1)
+    → (run2 pair step1 step2 b (λ j. old (st j)) t ≡ run1 pair step1 step2 st t)
+      × (abstract pair (fin2 pair step1 step2 b (λ j. old (st j)) t) ≡ fin1 pair step1 step2 st t)
+ex-refines b t st =
+    trace-refines pair step1 step2 roundtrip sim-state sim-out stable b t (λ j. old (st j)) st
+      (start-strong pair st)
+
+-- 4: full rollback with no edits restores the exact store ...
+pub ex-restore : (ms : List Move) (st : ℕ → V1)
+    → rollback_all pair (moves pair ms (λ j. old (st j))) ≡ (λ j. old (st j))
+ex-restore ms st = exact-restore pair roundtrip ms st
+
+-- ... and v2 edits made after migrating survive a rollback: migrating again gives them back
+pub ex-edits : (x : V1) → Inv1 x → (es : List Req)
+    → migrate pair (rollback pair (new (edits step2 es (fwd x)) (rex x)))
+      ≡ new (edits step2 es (fwd x)) (rex x)
+ex-edits x h es = edits-survive pair putback step2 keeps-fit es (fwd x) (rex x) (fits-fwd x h)
+
+-- 5: at the switch and through any migration, Old units hold Inv1 and New ones Inv2
+pub ex-switch : (ks : List ℕ) (st : ℕ → V1) → ((j : ℕ) → Inv1 (st j))
+    → (j : ℕ) → Good pair Inv1 Inv2 (moves pair (ups ks) (λ j. old (st j)) j)
+unfolding Good pair
+ex-switch ks st h = switch-ready pair Inv1 Inv2 inv-transfer ks (λ j. old (st j)) h
+
+-- Worked by computation. "Ada Lovelace", count 7, migrated; v2 sets the last name to "Byron"
+-- (an edit v1 cannot even express); a rollback gives "Ada Byron".
+pub set_last : V2 → List ℕ → V2
+set_last y l = record y { last = l }
+
+pub lovelace : V1
+lovelace = record { count = 7; name = [ 65, 100, 97, 32, 76, 111, 118, 101, 108, 97, 99, 101 ] }
+
+pub byron : List ℕ
+byron = [ 66, 121, 114, 111, 110 ]
+
+pub demo-fits : fits (set_last (fwd lovelace) byron) (rex lovelace) ≡ true
+unfolding fits set_last fwd rex lovelace byron cut nospace isnil
+demo-fits = refl
+
+pub demo-carried : rollback pair (new (set_last (fwd lovelace) byron) (rex lovelace))
+    ≡ old (record { count = 7; name = [ 65, 100, 97, 32, 66, 121, 114, 111, 110 ] })
+unfolding rollback pair inv set_last fwd rex lovelace byron cut join glue
+demo-carried = refl
+
+-- "Grace", with no space: v2 setting a last name leaves the image (the bit says "no space"),
+-- `fits` says no, and a rollback by the residual would drop the edit
+pub grace : V1
+grace = record { count = 3; name = [ 71, 114, 97, 99, 101 ] }
+
+pub hopper : List ℕ
+hopper = [ 72, 111, 112, 112, 101, 114 ]
+
+pub demo-refused : fits (set_last (fwd grace) hopper) (rex grace) ≡ false
+unfolding fits set_last fwd rex grace hopper cut nospace isnil
+demo-refused = refl
+
+pub demo-dropped : rollback pair (new (set_last (fwd grace) hopper) (rex grace)) ≡ old grace
+unfolding rollback pair inv set_last fwd rex grace hopper cut join
+demo-dropped = refl
+
+-- so putback needs its condition: without it the law is false
+pub fits-needed : ((y : V2) (r : Bool) → fwd (inv y r) ≡ y) → ⊥
+unfolding fwd inv set_last grace hopper cut join
+fits-needed h = grind (ap (λ (v : V2). v.last) (h (set_last (fwd grace) hopper) false))
+
+-- a short trace run by computation: bump, migrate, rename (served by v2), roll back, peek
+pub demo-trace : List (Ev Req)
+demo-trace = [ req 0 bump, move (up 0), req 0 (rename [ 65, 110, 110 ]), move (undo 0), req 0 peek ]
+
+pub demo-run : run2 pair step1 step2 true (λ j. old lovelace) demo-trace ≡ [ 8, 8, 8 ]
+unfolding run2 serve serve_old apply_move at_key set step2 step1 sat pair fwd rex inv lovelace
+  demo-trace migrate rollback
+demo-run = refl
+
+-- A v2-only edit may introduce the first surname. Preserve an existing separator
+-- (including a trailing space) and insert one only for a nonempty surname.
+pub repair : V2 → Bool → Bool
+repair y r = r || not (isnil y.last)
+
+pub repair-stable : (y : V2) (r : Bool) → Fits y r → repair y r ≡ r
+unfolding repair Fits fits
+repair-stable y r h = grind
+
+-- Repair succeeds exactly when some residual could work.
+pub repair-complete : (y : V2) (r s : Bool) → Fits y s → Fits y (repair y r)
+unfolding repair Fits fits
+repair-complete y r s h = grind
+
+pub surname-fits : (y : V2) (r : Bool) (l : List ℕ) → Fits y r
+    → Fits (set_last y l) (repair (set_last y l) r)
+unfolding repair Fits fits set_last
+surname-fits y r l h = grind
+
+-- After the edit and repair, any sequence of ordinary v2 requests can
+-- precede rollback. Remigration recovers both the data and the separator.
+pub surname-survives : (y : V2) (r : Bool) (l : List ℕ) (es : List Req) → Fits y r
+    → migrate pair (rollback pair (new (edits step2 es (set_last y l)) (repair (set_last y l) r)))
+      ≡ new (edits step2 es (set_last y l)) (repair (set_last y l) r)
+surname-survives y r l es h =
+    edits-survive pair putback step2 keeps-fit es (set_last y l) (repair (set_last y l) r)
+      (surname-fits y r l h)
+
+pub demo-repaired : rollback pair (new (set_last (fwd grace) hopper)
+    (repair (set_last (fwd grace) hopper) (rex grace)))
+    ≡ old (record { count = 3; name = [ 71, 114, 97, 99, 101, 32, 72, 111, 112, 112, 101, 114 ] })
+unfolding rollback pair inv repair isnil set_last fwd rex grace hopper cut join glue
+demo-repaired = refl

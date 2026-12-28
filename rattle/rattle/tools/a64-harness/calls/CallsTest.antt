@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- P1.7's call test: a small image for `calls.c` (run.sh copies this file into a backend-a64 tree as
+-- `src/CallsTest.antt`). Its items:
+--
+--   0       Overflow: x0 = x6 = 0x77, then ret
+--   64      a function of 9 word arguments with a 24-byte result (Panic's place, so that
+--           `address_of` finds it): r0 = a0 + 3a2 + ... + 9a8, r1 = a8 - a0, r2 = *a1; it gives a8
+--   4096    a stub
+--   8192    a caller of no arguments with a 24-byte result: it calls the function at 64 with
+--           1000, &7, 3, 4, 5, 6, 1000, 8, 2^40 + 9, copies its result to its own and gives its a8
+--   12288   the same caller with a frame of 2^25 bytes
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use Ty, u128, u64
+from RattleLanguage.Types use Concrete, scalar
+from RattleMiniA64.A64.Instructions use MovWide, Movz, Size64, X0, X6, ret
+from RattleMiniA64.Code use Code, assemble, bytes_of, given, is_valid, piece, size_of, ◌++◌
+from RattleMiniA64.Commands use command_code
+from RattleMiniA64.Frames use Home, Plan
+from RattleMiniA64.Item use Places, routine_item
+from RattleMiniA64.Statements.Calls use
+    Passed, a_number, address_at, call_code, keep_result, leave, prologue, put, stub, word_at
+from RattleMiniA64.Words use
+    Command, Word, add, address_of, below, binary, copy, load, multiply, number, skip, store,
+    subtract, ◌⨾◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+abbrev pub callee_at : ℕ
+callee_at = 64
+
+abbrev pub stub_at : ℕ
+stub_at = 4096
+
+abbrev pub caller_at : ℕ
+caller_at = 8192
+
+abbrev pub big_at : ℕ
+big_at = 12288
+
+abbrev pub big_size : ℕ
+big_size = 2 ^ 25
+
+abbrev pub places : Places
+places (routine_item Runtime.Overflow) = some 0
+places (routine_item Runtime.Panic) = some callee_at
+places _ = none
+
+abbrev pub word : Concrete
+word = scalar (Ty.int u64)
+
+abbrev pub word_home : (depth : ℕ) → Home
+word_home depth = record { depth = depth; size = 8; type = word }
+
+-- ---- The function of 9 arguments
+
+abbrev pub callee_plan : Plan
+callee_plan = record {
+  home = λ index. only_if (ltb index 9) (word_home (72 + 8 * index));
+  homes_end = 136;
+  limit = 136;
+  size = 144;
+}
+
+abbrev pub arg : ℕ → Word
+arg index = load Bits64 (below (72 + 8 * index))
+
+abbrev pub times : ℕ → Word → Word
+times k w = binary multiply (number k) w
+
+abbrev pub sum : Word
+sum = binary add (arg 0) (
+    binary add (times 3 (arg 2)) (
+      binary add (times 4 (arg 3)) (
+        binary add (times 5 (arg 4)) (
+          binary add (times 6 (arg 5))
+            (binary add (times 7 (arg 6)) (binary add (times 8 (arg 7)) (times 9 (arg 8))))))))
+
+abbrev pub result_word : ℕ → Word
+result_word index = binary add (load Bits64 (below 16)) (number (8 * index))
+
+abbrev pub callee_body : Command
+callee_body =
+    store Bits64 (result_word 0) sum
+    ⨾ store Bits64 (result_word 1) (binary subtract (arg 8) (arg 0))
+    ⨾ store Bits64 (result_word 2) (load Bits64 (arg 1))
+    ⨾ skip
+
+abbrev pub callee : Code
+callee =
+    prologue places callee_plan 9 callee_at
+    ++ command_code places callee_body
+    ++ put X6 (word_at 136)
+    ++ leave
+
+-- ---- The caller
+
+abbrev pub caller_plan : (size : ℕ) → Plan
+caller_plan size = record { home = λ _. none; homes_end = 128; limit = 128; size = size }
+
+abbrev pub passed : List Passed
+passed = [ word_at 72, address_at 80, a_number 3, a_number 4, a_number 5, a_number 6, word_at 72,
+    a_number 8, a_number (2 ^ 40 + 9) ]
+
+abbrev pub result_home : Home
+result_home = record { depth = 128; size = 24; type = scalar (Ty.int u128) }
+
+abbrev pub caller : (size start : ℕ) → Code
+caller size start =
+    prologue places (caller_plan size) 0 start
+    ++ command_code places
+        (store Bits64 (below 72) (number 1000) ⨾ store Bits64 (below 80) (number 7) ⨾ skip)
+    ++ call_code places (caller_plan size) (address_of (routine_item Runtime.Panic)) passed
+        result_home
+    ++ keep_result (word_home 88)
+    ++ command_code places (copy 24 (load Bits64 (below 16)) (below 128) ⨾ skip)
+    ++ put X6 (word_at 88)
+    ++ leave
+
+-- ---- The image
+
+abbrev pub overflow : Code
+overflow = assemble [ MovWide Movz Size64 X0 119 0, MovWide Movz Size64 X6 119 0, ret ]
+
+abbrev pub padded_to : Code → (start end : ℕ) → Code
+padded_to code start end =
+    given (leb (start + size_of code) end) (code ++ piece (end - (start + size_of code)) 0)
+
+abbrev pub image : Code
+image =
+    padded_to overflow 0 callee_at
+    ++ padded_to callee callee_at stub_at
+    ++ padded_to (stub places stub_at) stub_at caller_at
+    ++ padded_to (caller 160 caller_at) caller_at big_at
+    ++ caller big_size big_at
+
+-- For the listing only (run.sh disassembles it into extras.txt): the prologue of a frame of 64
+-- bytes at offset 0, a call with 8 arguments in a frame of 80, `leave` and a stub.
+abbrev pub small_plan : (size : ℕ) → Plan
+small_plan size = record { home = λ _. none; homes_end = 64; limit = 64; size = size }
+
+abbrev pub eight : List Passed
+eight = [ a_number 0, a_number 1, a_number 2, a_number 3, a_number 4, a_number 5, word_at 72,
+    address_at 80 ]
+
+abbrev pub extras : Code
+extras =
+    prologue places (small_plan 64) 0 0
+    ++ call_code places (small_plan 80) (load Bits64 (below 64)) eight result_home
+    ++ leave
+    ++ stub places 4096
+
+abbrev pub flag : Bool → ℕ
+flag true = 1
+flag false = 0
+
+-- The facts that run.sh prints, and the image's bytes.
+abbrev pub facts : List ℕ
+facts = [ flag (is_valid image), size_of image, size_of callee, size_of (caller 160 caller_at),
+    size_of (caller big_size big_at), size_of (stub (λ _. some 0) 0),
+    size_of (prologue places (caller_plan 64) 0 0),
+    size_of (prologue places (caller_plan big_size) 0 0), flag (is_valid extras) ]
+
+abbrev pub image_bytes : List ℕ
+image_bytes = bytes_of image
+
+abbrev pub extras_bytes : List ℕ
+extras_bytes = bytes_of extras
