@@ -21,7 +21,7 @@ use crate::cli::quoted;
 use crate::lexer::{self, Kind, Token};
 use crate::{quick, write_if_changed, Source};
 
-const USAGE: &str = "usage: danger audit FILE.dg --mutate f,g [--only PREFIX] [--limit N] [--jobs N] [--no-explore] [--variant NAME]... [--model NAME] [--json]";
+const USAGE: &str = "usage: danger audit FILE.dg --mutate f,g [--only PREFIX] [--limit N] [--jobs N] [--no-explore] [--variant NAME]... [--model NAME] [--json | --brief]";
 
 #[derive(Default)]
 struct Request {
@@ -53,7 +53,7 @@ fn request(args: &[OsString]) -> Result<Request, String> {
             "--limit" => out.limit = Some(count("a positive integer")?),
             "--jobs" => out.jobs = Some(count("a positive integer")?),
             "--no-explore" => out.explore = false,
-            "--json" => out.json = true,
+            "--json" | "--brief" => out.json = true,
             "--variant" => out.variants.push(value("a name")?),
             "--model" => out.model = Some(value("a name")?),
             flag if flag.starts_with('-') => return Err(format!("`--mutate` takes no `{flag}`. {USAGE}")),
@@ -492,11 +492,11 @@ impl Base<'_> {
 }
 
 pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
-    let json = args.iter().any(|a| a == "--json");
+    let json = args.iter().filter_map(|a| a.to_str()).any(crate::cli::brief::asks_for_json);
     match request(args).and_then(|request| mutate(&request).map(|out| (request, out))) {
         Ok((request, (text, code))) => {
             if request.json {
-                println!("{text}");
+                crate::cli::brief::emit(&text);
             } else {
                 print!("{text}");
             }

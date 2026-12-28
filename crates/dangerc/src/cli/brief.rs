@@ -46,6 +46,9 @@ fn reduced(report: &str, full: &str) -> String {
         out.put("closed", (breaks.len() - breaks.iter().filter(|b| todo(b)).count()).to_string());
         out.some("breaks", breaks.iter().filter(|b| todo(b)).map(|b| pick(b, &["id", "line", "break", "status", "next"])).collect());
     }
+    let left = |m: &&Json| !matches!(m.get("outcome").text(), "killed" | "equivalent" | "invalid");
+    out.copy(&all, &["score", "totals"]);
+    out.some("mutants", all.get("mutants").array().iter().filter(left).map(|m| pick(m, &["site", "line", "outcome", "claims", "reason"])).collect());
     out.some("tries", all.get("tries").array().iter().map(whole).collect());
     let unproved = all.get("unproved").array();
     out.some("unproved", unproved.iter().map(|u| pick(u, &["claim", "reason"])).collect());
