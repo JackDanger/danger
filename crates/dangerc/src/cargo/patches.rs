@@ -17,7 +17,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("flagset", &["0.4.7"]),
     ("half", &["2.7.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
-    ("hcl-rs", &["0.19.10", "0.19.8", "0.19.9", "0.20.0", "0.20.1", "0.20.2"]),
     ("hmac", &["0.13.0"]),
     ("hybrid-array", &["0.4.10", "0.4.15"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
@@ -125,73 +124,10 @@ fn rewrite_half_zerocopy(text: String) -> String {
 }
 
 fn rewrite_hcl_edit(text: String) -> String {
-    if !text.contains("StrContext::Label(\"expression\")")
-            && !text.contains("pub(super) fn prefix_decorated")
-            && !text.contains("unique attribute key; found redefined attribute")
-            && !text.contains("let existing_span = lit.span().unwrap();")
-            && !text.contains("preceded('#', till_line_ending)")
-            && !text.contains("digit1.try_map(|s: &str| u64::from_str(s))")
-            && !text.contains("EscapedMarker::Interpolation")
-    {
+    if !text.contains("EscapedMarker::Interpolation") {
         return text;
     }
     text.replace(
-        "            _ => cut_err(fail)\n                .context(StrContext::Label(\"expression\"))",
-        "            _ => cut_err(fail::<Input<'_>, (), winnow::error::ErrMode<ContextError>>)\n                .context(StrContext::Label(\"expression\"))",
-    )
-    .replace(
-        "cut_err(fail)",
-        "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
-    )
-    .replace(
-        "    digit1.try_map(|s: &str| u64::from_str(s)).parse_next(input)",
-        "    digit1::<Input<'_>, winnow::error::ErrMode<ContextError>>.try_map(|s: &str| u64::from_str(s)).parse_next(input)",
-    )
-    .replace(
-        "        one_of(b\"eE\"),",
-        "        one_of::<Input<'_>, _, winnow::error::ErrMode<ContextError>>(b\"eE\"),",
-    )
-    .replace(
-        "        multispace0.void(),",
-        "        multispace0::<Input<'_>, winnow::error::ErrMode<ContextError>>.void(),",
-    )
-    .replace(
-        "        space0.void(),",
-        "        space0::<Input<'_>, winnow::error::ErrMode<ContextError>>.void(),",
-    )
-    .replace(
-        "        void(repeat(",
-        "        void(repeat::<Input<'_>, ((), (), ()), (), winnow::error::ErrMode<ContextError>, _>(",
-    )
-    .replace(
-        "repeat::<Input<'_>, ((), (), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (comment,",
-        "repeat::<Input<'_>, ((), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (comment,",
-    )
-    .replace(
-        "repeat::<Input<'_>, ((), (), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (inline_comment,",
-        "repeat::<Input<'_>, ((), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (inline_comment,",
-    )
-    .replace(
-        "        opt(one_of(b\"+-\")),",
-        "        opt(one_of::<Input<'_>, _, winnow::error::ErrMode<ContextError>>(b\"+-\")),",
-    )
-    .replace(
-        "        cut_err(digit1).context(",
-        "        cut_err(digit1::<Input<'_>, winnow::error::ErrMode<ContextError>>).context(",
-    )
-    .replace(
-        "        cut_err(line_ending).context(",
-        "        cut_err(line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>).context(",
-    )
-    .replace(
-        "                    line_ending.map(|_| state.borrow_mut().on_line_ending()),\n                    eof.map(|_| state.borrow_mut().on_eof()),",
-        "                    line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>.map(|_| state.borrow_mut().on_line_ending()),\n                    eof::<Input<'_>, winnow::error::ErrMode<ContextError>>.map(|_| state.borrow_mut().on_eof()),",
-    )
-    .replace(
-        "    terminated(\n",
-        "    terminated::<Input<'_>, _, _, winnow::error::ErrMode<ContextError>, _, _>(\n",
-    )
-    .replace(
         r#"fn hexescape<const N: usize>(input: &mut Input) -> ModalResult<char> {
     let parse_hex =
         take_while(1..=N, |c: char| c.is_ascii_hexdigit()).verify(|hex: &str| hex.len() == N);
@@ -203,85 +139,13 @@ fn rewrite_hcl_edit(text: String) -> String {
         r#"fn hexescape<const N: usize>(input: &mut Input) -> ModalResult<char> {
     let hex: &str = take_while(1..=N, |c: char| c.is_ascii_hexdigit()).parse_next(input)?;
     if hex.len() != N {
-        return fail::<Input<'_>, char, winnow::error::ErrMode<ContextError>>.parse_next(input);
+        return fail.parse_next(input);
     }
     let val = u32::from_str_radix(hex, 16)
         .map_err(|_| winnow::error::ErrMode::Backtrack(ContextError::new()))?;
     std::char::from_u32(val)
         .ok_or_else(|| winnow::error::ErrMode::Backtrack(ContextError::new()))
 }"#,
-    )
-    .replace(
-        "(comment, multispace0.void())",
-        "(comment, multispace0::<Input<'_>, winnow::error::ErrMode<ContextError>>.void())",
-    )
-    .replace(
-        "(inline_comment, space0.void())",
-        "(inline_comment, space0::<Input<'_>, winnow::error::ErrMode<ContextError>>.void())",
-    )
-    .replace(
-        "    preceded('#', till_line_ending).void().parse_next(input)",
-        "    preceded('#', till_line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>).void().parse_next(input)",
-    )
-    .replace(
-        "    preceded(\"//\", till_line_ending).void().parse_next(input)",
-        "    preceded(\"//\", till_line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>).void().parse_next(input)",
-    )
-    .replace(
-        "dec_uint.map(|index: u64| TraversalOperator::LegacyIndex(index.into()))",
-        "dec_uint::<Input<'_>, u64, winnow::error::ErrMode<ContextError>>.map(|index: u64| TraversalOperator::LegacyIndex(index.into()))",
-    )
-    .replace(
-        "empty.value(",
-        "empty::<Input<'_>, winnow::error::ErrMode<ContextError>>.value(",
-    )
-    .replace(
-        "                '\\r' => crlf\n                    .value(ObjectValueTerminator::Newline)",
-        "                '\\r' => crlf::<Input<'_>, winnow::error::ErrMode<ContextError>>\n                    .value(ObjectValueTerminator::Newline)",
-    )
-    .replace(
-        "                '\\n' => newline\n                    .value(ObjectValueTerminator::Newline)",
-        "                '\\n' => newline::<Input<'_>, winnow::error::ErrMode<ContextError>>\n                    .value(ObjectValueTerminator::Newline)",
-    )
-    .replace(
-        "                    line_ending\n",
-        "                    line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>\n",
-    )
-    .replace(
-        "            ',' => empty.value(Trailer::Comma),\n            '.' => cut_tag(\"..\").value(Trailer::Ellipsis),\n            _ => fail,",
-        "            ',' => empty::<Input<'_>, winnow::error::ErrMode<ContextError>>.value(Trailer::Comma),\n            '.' => cut_tag(\"..\").value(Trailer::Ellipsis),\n            _ => fail::<Input<'_>, Trailer, winnow::error::ErrMode<ContextError>>,",
-    )
-    .replace(
-        "    (prefix.span(), spanned(inner), suffix.span()).map(|(prefix, mut value, suffix)| {",
-        "    (prefix.span(), spanned(inner), suffix.span()).map(|(prefix, mut value, suffix): (_, O2, _)| {",
-    )
-    .replace(
-        "    (prefix.span(), spanned(inner)).map(|(prefix, mut value)| {",
-        "    (prefix.span(), spanned(inner)).map(|(prefix, mut value): (_, O2)| {",
-    )
-    .replace(
-        "    (spanned(inner), suffix.span()).map(|(mut value, suffix)| {",
-        "    (spanned(inner), suffix.span()).map(|(mut value, suffix): (O1, _)| {",
-    )
-    .replace(
-        "                    return cut_err(fail)\n",
-        "                    return cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)\n",
-    )
-    .replace(
-        "                return cut_err(fail)\n                    .context(StrContext::Label(\"structure\"))",
-        "                return cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)\n                    .context(StrContext::Label(\"structure\"))",
-    )
-    .replace(
-        "        let heredoc_end = (line_ending, space0, delim, not(one_of(is_id_continue))).take();",
-        "        let heredoc_end = (line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>, space0::<Input<'_>, winnow::error::ErrMode<ContextError>>, delim, not(one_of(is_id_continue))).take();",
-    )
-    .replace(
-        "        opt((elements(literal), line_ending.with_span()).map(",
-        "        opt::<Input<'_>, Template, winnow::error::ErrMode<ContextError>, _>((elements(literal), line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>.with_span()).map(",
-    )
-    .replace(
-        "            |(mut elements, (line_ending, line_ending_span))| {",
-        "            |(mut elements, (line_ending, line_ending_span)): (Vec<Element>, (&str, core::ops::Range<usize>))| {",
     )
 }
 
@@ -1311,58 +1175,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "Self(Box::new(RefCell::new(event_handler)))",
                 "Self(RefCell::new(Box::new(event_handler)))",
-            ),
-        ],
-    },
-    CrateRewrite {
-        package: "hcl-rs",
-        markers: &[
-            "Conditional::new(value.cond_expr,",
-            "Block::builder(value.ident)",
-            "value.if_expr.cond_expr.into()",
-        ],
-        replacements: &[
-            (
-                "Conditional::new(value.cond_expr, value.true_expr, value.false_expr)",
-                "Conditional::new(value.cond_expr.clone(), value.true_expr.clone(), value.false_expr.clone())",
-            ),
-            (
-                "        let intro = value.intro;\n        ForExpr {\n            key_var: intro.key_var.map(Into::into),\n            value_var: intro.value_var.into(),\n            collection_expr: intro.collection_expr.into(),\n            key_expr: value.key_expr.map(Into::into),\n            value_expr: value.value_expr.into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.map(|cond| cond.expr.into()),",
-                "        let intro = &value.intro;\n        ForExpr {\n            key_var: intro.key_var.clone().map(Into::into),\n            value_var: intro.value_var.clone().into(),\n            collection_expr: intro.collection_expr.clone().into(),\n            key_expr: value.key_expr.clone().map(Into::into),\n            value_expr: value.value_expr.clone().into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.as_ref().map(|cond| cond.expr.clone().into()),",
-            ),
-            (
-                "            name: value.name.into(),\n            args: value.args.into_iter().map(Into::into).collect(),",
-                "            name: value.name.clone().into(),\n            args: value.args.clone().into_iter().map(Into::into).collect(),",
-            ),
-            (
-                "UnaryOp::new(value.operator.value_into(), value.expr)",
-                "UnaryOp::new(value.operator.clone().value_into(), value.expr.clone())",
-            ),
-            (
-                "BinaryOp::new(value.lhs_expr, value.operator.value_into(), value.rhs_expr)",
-                "BinaryOp::new(value.lhs_expr.clone(), value.operator.clone().value_into(), value.rhs_expr.clone())",
-            ),
-            ("delimiter: value.delimiter.into(),", "delimiter: value.delimiter.clone().into(),"),
-            (
-                "Traversal::new(value.expr, value.operators)",
-                "Traversal::new(value.expr.clone(), value.operators.clone())",
-            ),
-            (
-                "            key: value.key.into(),\n            expr: value.value.into(),",
-                "            key: value.key.clone().into(),\n            expr: value.value.clone().into(),",
-            ),
-            (
-                "        Block::builder(value.ident)\n            .add_labels(value.labels)\n            .add_structures(value.body)",
-                "        Block::builder(value.ident.clone())\n            .add_labels(value.labels.clone())\n            .add_structures(value.body.clone())",
-            ),
-            ("expr: value.expr.into(),", "expr: value.expr.clone().into(),"),
-            (
-                "            cond_expr: value.if_expr.cond_expr.into(),\n            true_template: value.if_expr.template.into(),\n            false_template: value.else_expr.map(|expr| expr.template.into()),",
-                "            cond_expr: value.if_expr.cond_expr.clone().into(),\n            true_template: value.if_expr.template.clone().into(),\n            false_template: value.else_expr.as_ref().map(|expr| expr.template.clone().into()),",
-            ),
-            (
-                "        let for_expr = value.for_expr;\n        let endfor_expr = value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.map(Into::into),\n            value_var: for_expr.value_var.into(),\n            collection_expr: for_expr.collection_expr.into(),\n            template: for_expr.template.into(),",
-                "        let for_expr = &value.for_expr;\n        let endfor_expr = &value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.clone().map(Into::into),\n            value_var: for_expr.value_var.clone().into(),\n            collection_expr: for_expr.collection_expr.clone().into(),\n            template: for_expr.template.clone().into(),",
             ),
         ],
     },
