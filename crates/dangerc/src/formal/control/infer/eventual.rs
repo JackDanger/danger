@@ -541,14 +541,14 @@ impl Search<'_, '_> {
                 }
                 Level::Table(table) => {
                     let mut all = Vec::new();
-                    for k in 0..groups[table.group].slots.len() {
+                    for (k, slot) in groups[table.group].slots.iter().enumerate() {
                         let mut rank = self.terms.bv(16, 0);
                         for (at, n) in table.ranks.iter().filter(|(_, n)| **n > 0) {
                             let here = place(self, table.group, k, &table.atoms, *at);
                             let n = self.terms.bv(16, *n);
                             rank = self.terms.ite(here, n, rank);
                         }
-                        all.push((Some(groups[table.group].slots[k]), rank));
+                        all.push((Some(*slot), rank));
                     }
                     all
                 }
