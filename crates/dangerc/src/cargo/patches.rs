@@ -13,10 +13,8 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("anymap3", &["1.1.0"]),
     ("bytemuck", &["1.25.2"]),
     ("cmov", &["0.5.4"]),
-    ("deadpool-postgres", &["0.14.2"]),
     ("digest", &["0.11.3"]),
     ("dyn-hash", &["1.0.0"]),
-    ("erased-serde", &["0.4.10"]),
     ("flagset", &["0.4.7"]),
     ("half", &["2.7.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
@@ -404,30 +402,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "$crate::block_api::FixedOutputCore::finalize_fixed_core(core, buffer, out);",
                         "$crate::block_api::FixedOutputCore::finalize_fixed_core(core, unsafe { &mut *(buffer as *mut _ as *mut _) }, out);",
                     );
-            }
-        }
-        "erased-serde" => {
-            if out.contains("$crate::serialize(self, serializer)") {
-                out = out.replace(
-                    "$crate::serialize(self, serializer)",
-                    "$crate::ser::serialize_dyn(self, serializer)",
-                );
-            }
-            if out.contains("pub fn serialize<T, S>(value: &T, serializer: S)") {
-                out = out
-                    .replace(
-                        "serialize_trait_object!(Serialize);",
-                        "pub fn serialize_dyn<S: serde::Serializer>(value: &dyn Serialize, serializer: S) -> Result<S::Ok, S::Error> {\n    let mut erased = erase::Serializer::new(serializer);\n    match value.do_erased_serialize(&mut erased) {\n        Ok(()) | Err(ShortCircuit) => {}\n        Err(ErrorImpl::Custom(msg)) => return Err(serde::ser::Error::custom(msg)),\n    }\n    match erased {\n        erase::Serializer::Complete(ok) => Ok(ok),\n        erase::Serializer::Error(err) => Err(err),\n        _ => unreachable!(),\n    }\n}\nstruct DynSerialize<'a>(&'a dyn Serialize);\nimpl<'a> serde::Serialize for DynSerialize<'a> {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {\n        serialize_dyn(self.0, serializer)\n    }\n}\nserialize_trait_object!(Serialize);",
-                    )
-                    .replace("serializer.serialize_element(value)", "serializer.serialize_element(&DynSerialize(value))")
-                    .replace("serializer.serialize_field(value)", "serializer.serialize_field(&DynSerialize(value))")
-                    .replace("serializer.serialize_key(key)", "serializer.serialize_key(&DynSerialize(key))")
-                    .replace("serializer.serialize_value(value)", "serializer.serialize_value(&DynSerialize(value))")
-                    .replace("serializer.serialize_entry(key, value)", "serializer.serialize_entry(&DynSerialize(key), &DynSerialize(value))")
-                    .replace("serializer.serialize_field(key, value)", "serializer.serialize_field(key, &DynSerialize(value))")
-                    .replace("serialize_some(value)", "serialize_some(&DynSerialize(value))")
-                    .replace("serialize_newtype_struct(name, value)", "serialize_newtype_struct(name, &DynSerialize(value))")
-                    .replace("            variant,\n            value,\n        )", "            variant,\n            &DynSerialize(value),\n        )");
             }
         }
         "flagset" => {
@@ -942,33 +916,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out = out.replace("Some(free_boxed_value::<T>),", "None,");
             }
             if out.contains("impl<T: ToSql + ToOwned + ?Sized> ToSql for Cow<'_, T>") {
-                out = out
-                    .replace(
-                        "impl<T: ToSql + ToOwned + ?Sized> ToSql for Cow<'_, T> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        self.as_ref().to_sql()\n    }\n}",
-                        "impl ToSql for Cow<'_, str> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for Cow<'_, [u8]> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_ref())))\n    }\n}",
-                    )
-                    .replace("impl<T: ?Sized> ToSql for &'_ T", "impl<T> ToSql for &'_ T")
-                    .replace(
-                        "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_str()))\n    }\n}\n\nimpl ToSql for str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_slice()))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(&self[..]))\n    }\n}\n\nimpl ToSql for [u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}",
-                        "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &dyn ToSql {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (*self).to_sql()\n    }\n}\n\nimpl ToSql for Box<dyn ToSql> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (**self).to_sql()\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl ToSql for &[u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self)))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::from(self)))\n    }\n}",
-                    );
-            }
-            if out.contains("macro_rules! params {") && out.contains("[$(&$param as &dyn $crate::ToSql),+]") {
                 out = out.replace(
-                    "    ($($param:expr),+ $(,)?) => {\n        [$(&$param as &dyn $crate::ToSql),+]\n    };",
-                    "    ($($param:expr),+ $(,)?) => {\n        &[$(&$param as &dyn $crate::ToSql),+] as &[&dyn $crate::ToSql]\n    };",
-                );
-            }
-            if out.contains("impl Params for &[&dyn ToSql] {") {
-                out = out.replace(
-                    "impl Params for &[&dyn ToSql] {\n    #[inline]\n    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<()> {\n        stmt.bind_parameters(self)\n    }\n}",
-                    "impl Params for &[&dyn ToSql] {\n    #[inline]\n    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<()> {\n        stmt.ensure_parameter_count(self.len())?;\n        for (i, p) in self.iter().enumerate() {\n            stmt.bind_parameter(*p, i + 1)?;\n        }\n        Ok(())\n    }\n}",
-                );
-            }
-            if out.contains("fn bind_parameter<P: ?Sized + ToSql>(&self, param: &P, ndx: usize) -> Result<()> {") {
-                out = out.replace(
-                    "fn bind_parameter<P: ?Sized + ToSql>(&self, param: &P, ndx: usize) -> Result<()> {",
-                    "pub(crate) fn bind_parameter(&self, param: &dyn ToSql, ndx: usize) -> Result<()> {",
+                    "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_str()))\n    }\n}\n\nimpl ToSql for str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_slice()))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(&self[..]))\n    }\n}\n\nimpl ToSql for [u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}",
+                    "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &dyn ToSql {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (*self).to_sql()\n    }\n}\n\nimpl ToSql for Box<dyn ToSql> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (**self).to_sql()\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl ToSql for &[u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self)))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::from(self)))\n    }\n}",
                 );
             }
         }
@@ -1054,12 +1004,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "tokio-postgres" => {
-            if out.contains("pub trait ToStatement: Sealed {")
-                && !out.contains("impl ToStatement for &str") {
-                out.push_str(
-                    "\nimpl ToStatement for &str { fn __convert(&self) -> ToStatementType<'_> { ToStatementType::Query(self) } }\nimpl Sealed for &str {}\nimpl ToStatement for &String { fn __convert(&self) -> ToStatementType<'_> { ToStatementType::Query(self) } }\nimpl Sealed for &String {}\nimpl ToStatement for &Statement { fn __convert(&self) -> ToStatementType<'_> { ToStatementType::Statement(self) } }\nimpl Sealed for &Statement {}\n",
-                );
-            }
             if out.contains("CopyData(CopyData<Box<dyn Buf + Send>>),") {
                 out = out.replace(
                     "pub enum FrontendMessage {\n    Raw(Bytes),\n    CopyData(CopyData<Box<dyn Buf + Send>>),\n}",
@@ -1534,18 +1478,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         _ => {}
-    }
-    if matches!(package, "deadpool-postgres" | "tokio-postgres") && out.contains("T: ?Sized + ToStatement") {
-        out = out
-            .replace("statement: &T,", "statement: T,")
-            .replace("statement: &T)", "statement: T)")
-            .replace("T: ?Sized + ToStatement", "T: ToStatement");
-    }
-    if matches!(package, "deadpool-postgres" | "tokio-postgres") && out.contains("T : ? Sized + ToStatement") {
-        out = out
-            .replace("query : & 'life1 T", "query : T")
-            .replace("statement : & 'life1 T", "statement : T")
-            .replace("T : ? Sized + ToStatement", "T : ToStatement");
     }
 
     out
