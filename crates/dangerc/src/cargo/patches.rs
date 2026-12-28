@@ -13,7 +13,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("aes", &["0.8.4"]),
     ("anymap3", &["1.1.0"]),
     ("bytemuck", &["1.25.2"]),
-    ("chacha20", &["0.10.0", "0.10.2"]),
     ("cmov", &["0.5.4"]),
     ("deadpool-postgres", &["0.14.2"]),
     ("deranged", &["0.5.8", "0.5.9"]),
@@ -123,7 +122,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
     let text = match package {
         "tokio-util" => rewrite_tokio_util_reusable_box(text),
         "hcl-edit" => rewrite_hcl_edit(text),
-        "chacha20" => rewrite_chacha20_compile_error(text),
         "half" => rewrite_half_zerocopy(text),
         _ => text,
     };
@@ -318,25 +316,6 @@ fn rewrite_hcl_edit(text: String) -> String {
     .replace(
         "            |(mut elements, (line_ending, line_ending_span))| {",
         "            |(mut elements, (line_ending, line_ending_span)): (Vec<Element>, (&str, core::ops::Range<usize>))| {",
-    )
-}
-
-fn rewrite_chacha20_compile_error(text: String) -> String {
-    if !text.contains("chacha20_backend = \"avx512\"`")
-    {
-        return text;
-    }
-    text.replace(
-        "`chacha20_backend = \"avx512\"`",
-        "`chacha20_backend = \\\"avx512\\\"`",
-    )
-    .replace(
-        "`chacha20_backend = \"avx2\"`",
-        "`chacha20_backend = \\\"avx2\\\"`",
-    )
-    .replace(
-        "`chacha20_backend = \"sse2\"`",
-        "`chacha20_backend = \\\"sse2\\\"`",
     )
 }
 
