@@ -229,10 +229,12 @@ Where one does not hold yet, the gap is a request below.
 - **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
   whole script sent again, though only one function changed. Not measured. Done when mutants share one
   session with `push`/`pop` and the terms of everything the change does not reach.
-- **State a cost budget as one claim.** `budget reads <= c * acked + d;` over ghost counters is
-  what a protocol's performance shape needs. Today it has to be split into linear invariants by
-  hand, because z3 gives up on the nonlinear amortized lemma. Done when a budget form proves
-  amortized bounds over `aux` counters, ideally without the "until the first overflow" scope.
+- **Find the credit of an amortized budget.** `ios <= (C + 1) * acked` proves for every `C` once a lemma
+  says what is saved up, as `ios + C * *buf <= (C + 1) * acked`. Without it, `danger prove` suggests nothing
+  that helps. Done when it offers such a lemma, read off runs at two values of `C`.
+- **Count in `aux` without a limit.** A budget over `aux` counters of `usize` is proved up to the first
+  overflow of a counter that no build keeps. Done when an `aux` counter can be a number of any size, so that
+  such a claim has no limit.
 - **Prove more bounds on steps.** `danger prove` settles `P leads_to Q within K` for single processes and
   small sets that share memory (`formal/control/response.rs`). Of random programs with a bound it proves about
   a third (`tests/soundness.rs`): long loops beside locks run out of work, since each combination of
@@ -248,7 +250,3 @@ Where one does not hold yet, the gap is a request below.
   a slot's procedure and part is live. Actions that call `begin`, `crash_family` and a release loop over
   the same world prove in 10 s. Done when such a query is split by the branches that a lemma decides,
   or the slots' words are given by lemmas that the search proposes.
-- **Keep linear steps linear beside a product.** With `2 * exc` in context, z3 gave up on
-  additive ghost updates that it settles without it, and the outcome changed from run to run
-  (SharedMergeTree `shapes/lifecycle.dg`, counters rewritten additively). Done when a step's query
-  omits products it does not read, and a fixed seed makes the outcome repeatable.

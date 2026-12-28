@@ -1548,7 +1548,9 @@ impl Search<'_, '_> {
                 let exactly = self.exactly(*g, claim, step);
                 let mut found = None;
                 if let Some((exactly, _)) = exactly {
-                    found = stuck::explain(&mut z3, &mut self.terms, system, names, self.meter, &hypotheses, (&case.given, &asked), exactly, step)?;
+                    let mut with = hypotheses.clone();
+                    with.push(self.terms.not(exactly));
+                    found = stuck::explain(&mut z3, &mut self.terms, system, names, self.meter, &with, (&case.given, &asked), claim, step)?;
                 }
                 let tried = exactly.filter(|_| found.is_none()).map_or(Vec::new(), |e| e.1);
                 if found.is_none() {

@@ -708,6 +708,8 @@ mod tests {
     struct Maker {
         dice: u64,
         width: u64,
+        /// Sums, two products of theirs and a quotient of one have names.
+        named: bool,
     }
 
     impl Maker {
@@ -734,6 +736,7 @@ mod tests {
                 }
                 1 if !half => format!("(select {} {})", self.of(&["m", "k", "g"]), self.of(&["a", "b"])),
                 1..=3 if half => self.of(&["e", "f"]).to_owned(),
+                1..=3 if self.named && self.roll(2) == 0 => self.of(&["s", "t", "p", "o", "q"]).to_owned(),
                 1..=3 => self.of(&["a", "b", "c", "d"]).to_owned(),
                 4..=13 => {
                     let op = self.of(&["bvadd", "bvadd", "bvadd", "bvsub", "bvsub", "bvmul", "bvand", "bvor", "bvxor", "bvshl", "bvlshr", "bvurem", "bvudiv", "bvsdiv", "bvsrem"]);
@@ -779,7 +782,7 @@ mod tests {
                 meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
                 z3 = Solver::start(meter.guard()).unwrap();
             }
-            let mut make = Maker { dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, width: 0 };
+            let mut make = Maker { dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, width: 0, named: false };
             make.width = [4, 6, 8, 16, 64][make.roll(5) as usize];
             let (w, half) = (make.width, make.width / 2);
             let mut text = String::new();
@@ -791,6 +794,15 @@ mod tests {
                 text.push_str(&format!("(declare-const {name} (Array (_ BitVec {w}) (_ BitVec {w})))\n"));
             }
             text.push_str(&format!("(define-fun g () (Array (_ BitVec {w}) (_ BitVec {w})) (lambda ((b (_ BitVec {w}))) {}))\n", make.word(false, 1).replace("(select g ", "(select m ")));
+            if make.roll(3) == 0 {
+                let mut parts = |all: &[&'static str]| (make.of(all), make.of(all));
+                let any = ["a", "b", "c", "s", "t", "u"];
+                let ((a, b), (c, d), (x, y), (z, _)) = (parts(&["a", "b", "c", "(_ bv1 W)"]), parts(&["a", "b", "s", "(_ bv3 W)"]), parts(&any), parts(&any));
+                for (name, is) in [("s", format!("(bvadd {a} {b})")), ("t", format!("(bvsub {c} {d})")), ("u", format!("(ite (bvult a b) {c} s)")), ("p", format!("(bvmul {x} {y})")), ("o", format!("(bvmul {z} {y})")), ("q", format!("(bvudiv p {y})"))] {
+                    text.push_str(&format!("(define-fun {name} () (_ BitVec {w}) {is})\n").replace('W', &w.to_string()));
+                }
+                make.named = true;
+            }
             for _ in 0..2 + make.roll(7) {
                 let deep = 1 + make.roll(2) as u32;
                 text.push_str(&format!("(assert {})\n", make.truth(deep)));

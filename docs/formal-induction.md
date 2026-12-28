@@ -178,6 +178,10 @@ Such claims are decided side by side, one solver for each core up to 16, and bes
 - A claim that fails names the values that break it, small ones if there are any. The explorer
   repeats the run at those values before the claim is called broken. A param above 64 is run only if
   it sizes nothing: no process, array, range or step reads it.
+- A budget with a price is one claim, as `ios <= C * acked + D` over `aux` counters. A step adds to both
+  sides, so the prover takes `C * acked` as one number, and `C * (acked + 1)` as that number and `C`. Where a
+  few operations pay for the rest, state what is saved up as a lemma, as `ios + C * *buf <= (C + 1) * acked`
+  for a buffer that is written out when it is full. This is the proof for every `C`.
 - Where a claim multiplies two params, the prover first bounds the product by the ranges of its
   factors, tries the factors of a product that must be a known number, and splits a param by its high
   bits. Limits on the params, in the claim or in a `constraint`, make that work.
@@ -321,8 +325,8 @@ In a saved fact, `transfer[a].__at_source` is the index that `lock source = bank
 It refuses these by line: `if let`, dormant processes, unwinding, contracts and a claim over more than
 two processes of a set of unknown size. A refusal proves nothing. For an `exists` over a range
 whose bounds are not literals, the proof tries the cells that the step and the
-state before it name, both ends of the range, and what a comparison in the body asks for, as `N - 1` for
-`exists j in 0..N { j + 1 == N }`. If none of these fits but some other member does, the answer is that the proof
+state before it name, what a comparison in the body asks for, as `N - 1` for
+`exists j in 0..N { j + 1 == N }`, and both ends of the range unless the body reads a cell there. If none of these fits but some other member does, the answer is that the proof
 does not find it, with the member if it is a small one.
 
 A `let` or a pattern may give a second name to a `&mut` parameter or to a lock's data, as in

@@ -660,16 +660,15 @@ impl Terms {
             }
         }
         sides.sort_unstable();
-        let (mut out, wanted) = (Vec::new(), Set::from_iter([t]));
-        let reads = |terms: &Terms, of: T| terms.below(&[of]).0.intersection(&wanted).next().is_some();
+        let mut out = Vec::new();
         for (mut side, mut other, equal) in sides {
-            if self.sort(side) != self.sort(t) || !reads(self, side) || reads(self, other) {
+            if self.sort(side) != self.sort(t) || !self.reads(side, t) || self.reads(other, t) {
                 continue;
             }
             while side != t {
                 let Node::App(op, args) = self.nodes[side as usize].0.clone() else { break };
                 let [a, b] = args[..] else { break };
-                (side, other) = match (op.as_str(), reads(self, a), reads(self, b)) {
+                (side, other) = match (op.as_str(), self.reads(a, t), self.reads(b, t)) {
                     ("bvadd", true, false) => (a, self.bin("bvsub", other, b)),
                     ("bvadd", false, true) => (b, self.bin("bvsub", other, a)),
                     ("bvsub", true, false) => (a, self.bin("bvadd", other, b)),
@@ -688,6 +687,11 @@ impl Terms {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// Whether `t` is `of` or below it.
+    pub fn reads(&self, of: T, t: T) -> bool {
+        self.below(&[of]).0.contains(&t)
     }
 
     /// Every term below `roots`, and those that a lambda binds.

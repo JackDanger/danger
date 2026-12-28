@@ -3205,7 +3205,9 @@ impl<'w> Eval<'w> {
         let v = v?;
         let one = self.terms.bv(w, 1);
         let last = if inclusive { hi } else { self.terms.bin("bvsub", hi, one) };
-        let mut out = vec![lo, last];
+        // Which cell fits is up to the steps. The cells at the ends would only draw guesses to them.
+        let cells = self.terms.indexes(&[v]).into_iter().any(|at| self.terms.reads(at, t));
+        let mut out = if cells { Vec::new() } else { vec![lo, last] };
         out.extend(self.terms.solutions(v, t));
         out.truncate(NAMED);
         Ok(out)

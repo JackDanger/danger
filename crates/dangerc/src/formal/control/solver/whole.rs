@@ -5,7 +5,7 @@
 //! allow every model of the words and perhaps more: if they allow none, neither do the words, and
 //! what they do allow is tried on the words before anything believes it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 /// Parts of the script, which holds the text.
@@ -149,10 +149,48 @@ struct Reader<'c, 's> {
     /// The one name that stands for an index while what it holds is read.
     bound: Option<(&'s str, Read)>,
     divides: bool,
+    /// Names given to a sum or a choice, and those that only rename.
+    parts: HashMap<String, Parts>,
+    renamed: HashMap<String, String>,
+    products: Vec<Product>,
+    /// The numbers that each word is compared with.
+    beside: HashMap<String, BTreeSet<u128>>,
+    /// For the text of a word that is a product: its factors, and what they come to over integers.
+    exact: HashMap<String, [String; 3]>,
 }
 
 /// Each multiple of one divisor is compared with every other, so there is a limit to them.
 const MULTIPLES: usize = 16;
+/// The same for products of two words that are not numbers.
+const PRODUCTS: usize = 16;
+/// The most numbers that each factor of a product is measured by.
+const MEASURES: usize = 6;
+/// The most sums and choices inside a factor that a product is spread over.
+const SPREAD: usize = 6;
+
+/// `one + other` or `one - other` brought back below `all`, or `one` if `when` holds and `other` if not.
+#[derive(Clone)]
+struct Parts {
+    of: Of,
+    one: String,
+    other: String,
+}
+
+#[derive(Clone)]
+enum Of {
+    Sum { less: bool, all: u128 },
+    Choice { when: String },
+}
+
+/// The exact product of two words, neither of them a number.
+struct Product {
+    factors: [String; 2],
+    name: String,
+    /// It is given by the products of the parts of a factor.
+    spread: bool,
+    /// Two factors below this have a product below the modulus.
+    half: u128,
+}
 
 pub struct Whole {
     pub script: String,
@@ -184,6 +222,7 @@ pub fn read(script: &str) -> Option<Whole> {
     for command in scopes.iter().flatten() {
         r.command(command.list())?;
     }
+    r.measure();
     (!(r.compared && r.even)).then_some(Whole { script: r.out, words: r.words, divides: r.divides })
 }
 
@@ -208,8 +247,19 @@ impl<'c, 's> Reader<'c, 's> {
                         self.given.insert(name, (over.list().first()?.atom(), holds));
                     }
                 }
+                let parts = self.parts(body);
                 match self.expr(body) {
-                    Some((text, is)) if is == s => writeln!(self.out, "(define-fun {name} () {} {text})", written(s)).ok()?,
+                    Some((text, is)) if is == s => {
+                        writeln!(self.out, "(define-fun {name} () {} {text})", written(s)).ok()?;
+                        if let Some(product) = self.exact.get(&text).cloned() {
+                            self.exact.insert(name.to_owned(), product);
+                        }
+                        if let Some(parts) = parts {
+                            self.parts.insert(name.to_owned(), parts);
+                        } else if matches!(s, Sort::Word(_)) && !text.starts_with('(') {
+                            self.renamed.insert(name.to_owned(), text);
+                        }
+                    }
                     Some(_) => return None,
                     None => self.declare(name, s),
                 }
@@ -333,6 +383,10 @@ impl<'c, 's> Reader<'c, 's> {
     fn words(&mut self, op: &str, a: &str, b: &str, w: u32) -> Option<Read> {
         let (all, half) = (range(w), range(w - 1));
         let number = |t: &str| t.parse::<u128>().ok();
+        if let ("bvult" | "bvule", (Some(n), None), of) | ("bvult" | "bvule", (None, Some(n)), of) = (op, (number(a), number(b)), if number(a).is_some() { b } else { a }) {
+            let of = self.renamed.get(of).map_or(of, String::as_str).to_owned();
+            self.beside.entry(of).or_default().insert(n);
+        }
         let signed = |t: &str| format!("(ite (< {t} {half}) {t} (- {t} {all}))");
         let text = match (op, number(a), number(b)) {
             ("bvult", ..) => return Some((format!("(< {a} {b})"), Sort::Bool)),
@@ -341,7 +395,8 @@ impl<'c, 's> Reader<'c, 's> {
             ("bvsle", ..) => return Some((format!("(<= {} {})", signed(a), signed(b)), Sort::Bool)),
             ("bvadd", ..) => format!("(let ((sum (+ {a} {b}))) (ite (< sum {all}) sum (- sum {all})))"),
             ("bvsub", ..) => format!("(let ((rest (- {a} {b}))) (ite (< rest 0) (+ rest {all}) rest))"),
-            ("bvmul", Some(_), _) | ("bvmul", _, Some(_)) => format!("(mod (* {a} {b}) {all})"),
+            ("bvmul", ..) => self.product(a, b, w),
+            ("bvudiv", _, None) => self.quotient(a, b, w),
             ("bvudiv", _, Some(n)) if n > 0 => format!("(div {a} {n})"),
             ("bvurem", _, Some(n)) if n > 0 => format!("(mod {a} {n})"),
             ("bvand", _, Some(n)) if (n + 1).is_power_of_two() => format!("(mod {a} {})", n + 1),
@@ -358,6 +413,116 @@ impl<'c, 's> Reader<'c, 's> {
             }
         };
         Some((text, Sort::Word(w)))
+    }
+
+    /// The sum or choice that `body` is, if its parts have names.
+    fn parts(&mut self, body: &'c Node<'s>) -> Option<Parts> {
+        let named = |n: &Node<'_>| matches!(n, Node::Atom(_)) || value(n).is_some();
+        let (op, rest) = body.list().split_first()?;
+        let (when, one, other) = match (op.atom(), rest) {
+            ("bvadd" | "bvsub", [one, other]) => (None, one, other),
+            ("ite", [when, one, other]) if named(when) => (Some(self.expr(when)?.0), one, other),
+            _ => return None,
+        };
+        if !named(one) || !named(other) {
+            return None;
+        }
+        let ((one, Sort::Word(w)), (other, _)) = (self.expr(one)?, self.expr(other)?) else { return None };
+        let of = when.map_or(Of::Sum { less: op.atom() == "bvsub", all: range(w) }, |when| Of::Choice { when });
+        Some(Parts { of, one, other })
+    }
+
+    /// A product brought back below its modulus: what is taken off is a multiple of that.
+    fn product(&mut self, a: &str, b: &str, w: u32) -> String {
+        let exact = self.exactly(a, b, range(w / 2), SPREAD);
+        let out = self.unknown(Sort::Word(w));
+        let over = self.count();
+        writeln!(self.out, "(assert (= {exact} (+ {out} (* {} {over}))))", range(w)).unwrap();
+        self.exact.insert(out.clone(), [a.to_owned(), b.to_owned(), exact]);
+        out
+    }
+
+    /// A number that is not negative.
+    fn count(&mut self) -> String {
+        let name = format!("unknown!{}", self.fresh);
+        self.fresh += 1;
+        writeln!(self.out, "(declare-const {name} Int)\n(assert (<= 0 {name}))").unwrap();
+        name
+    }
+
+    /// What `a * b` comes to over integers. It is one unknown to a linear solver, which learns that a
+    /// product with a sum is the sum of the products, the same of a choice, and how products of larger factors compare.
+    fn exactly(&mut self, a: &str, b: &str, half: u128, left: usize) -> String {
+        let named = |t: &str| self.renamed.get(t).map_or(t, String::as_str).to_owned();
+        let mut factors = [named(a), named(b)];
+        factors.sort_unstable();
+        let [a, b] = &factors;
+        match (a.parse::<u128>(), b.parse::<u128>()) {
+            (Ok(n), Ok(m)) => return (n * m).to_string(),
+            (Ok(0), _) | (_, Ok(0)) => return "0".to_owned(),
+            (Ok(_), _) | (_, Ok(_)) => return format!("(* {a} {b})"),
+            _ => {}
+        }
+        if let Some(known) = self.products.iter().find(|p| p.factors == factors) {
+            return known.name.clone();
+        }
+        let name = self.count();
+        writeln!(self.out, "(assert (ite (or (= {a} 0) (= {b} 0)) (= {name} 0) (and (<= {a} {name}) (<= {b} {name}))))").unwrap();
+        let parts = [(a, b), (b, a)].into_iter().find_map(|(whole, by)| Some((self.parts.get(whole)?.clone(), whole.clone(), by.clone())));
+        let parts = parts.filter(|_| left > 0);
+        self.compare(&factors, &name, parts.is_some());
+        self.products.push(Product { factors: factors.clone(), name: name.clone(), spread: parts.is_some(), half });
+        if let Some((Parts { of, one, other }, whole, by)) = parts {
+            let (first, second) = (self.exactly(&one, &by, half, left - 1), self.exactly(&other, &by, half, left - 1));
+            let is = match of {
+                Of::Choice { when } => format!("(ite {when} {first} {second})"),
+                Of::Sum { less, all } => {
+                    let (op, back) = if less { ("-", "+") } else { ("+", "-") };
+                    format!("(ite (= {whole} ({op} {one} {other})) ({op} {first} {second}) ({back} ({op} {first} {second}) (* {all} {by})))")
+                }
+            };
+            writeln!(self.out, "(assert (= {name} {is}))").unwrap();
+        }
+        name
+    }
+
+    /// Bounds each product by what one factor would come to beside a number that the other is compared
+    /// with. Half the bits of a word are always tried, since two such factors stay below its modulus.
+    fn measure(&mut self) {
+        for Product { factors: [a, b], name, half, .. } in &self.products {
+            for (x, y) in [(a, b), (b, a)] {
+                for n in self.beside.get(x).into_iter().flatten().copied().filter(|n| *n > 1).take(MEASURES).chain([*half]) {
+                    writeln!(self.out, "(assert (ite (<= {x} {n}) (<= {name} (* {n} {y})) (<= (* {n} {y}) {name})))").unwrap();
+                }
+            }
+        }
+    }
+
+    /// Orders a new product and the ones before it by their factors. Two that are spread are compared
+    /// by their parts.
+    fn compare(&mut self, [a, b]: &[String; 2], name: &str, spread: bool) {
+        for other in self.products.iter().filter(|p| !(p.spread && spread)).take(PRODUCTS) {
+            let [c, d] = &other.factors;
+            let same = [(a, b, c, d), (a, b, d, c), (b, a, c, d), (b, a, d, c)].into_iter().find(|(x, _, y, _)| x == y);
+            let text = match same {
+                Some((by, x, _, y)) => format!("(ite (= {x} {y}) (= {name} {0}) (ite (< {x} {y}) (<= (+ {name} {by}) {0}) (<= (+ {0} {by}) {name})))", other.name),
+                None => format!("(and (=> (and (<= {a} {c}) (<= {b} {d})) (<= {name} {0})) (=> (and (<= {c} {a}) (<= {d} {b})) (<= {0} {name})))", other.name),
+            };
+            writeln!(self.out, "(assert {text})").unwrap();
+        }
+    }
+
+    /// The quotient by something that is not a number. A product divided by one of its factors tells
+    /// whether it was brought back below the modulus.
+    fn quotient(&mut self, a: &str, b: &str, w: u32) -> String {
+        let out = self.unknown(Sort::Word(w));
+        writeln!(self.out, "(assert (=> (< 0 {b}) (<= {out} {a})))").unwrap();
+        if let Some([x, y, exact]) = self.exact.get(a) {
+            if let Some(other) = if x == b { Some(y) } else { (y == b).then_some(x) } {
+                writeln!(self.out, "(assert (=> (< 0 {b}) (ite (< {exact} {}) (= {out} {other}) (< {out} {other}))))", range(w)).unwrap();
+            }
+        }
+        out
     }
 
     /// The remainder of a division by something that is not a number. What it takes from `a` is a
@@ -404,6 +569,11 @@ mod tests {
         assert!(xor.script.contains("unknown!0"), "{}", xor.script);
         let each = read("(define-fun m () (Array (_ BitVec 8) (_ BitVec 8)) (lambda ((k (_ BitVec 8))) (bvadd k #x01)))\n(declare-const a (_ BitVec 8))\n(assert (= (select m a) #x00))\n").unwrap();
         assert!(each.script.contains("(+ a 1)") && !each.script.contains("(select"), "{}", each.script);
+        // `C * (n + 1)` is `C * n + C`, and the division tells that none of it was cut off.
+        let words = "(declare-const c (_ BitVec 64))\n(declare-const n (_ BitVec 64))\n(define-fun p () (_ BitVec 64) (bvmul c n))\n\
+            (define-fun m () (_ BitVec 64) (bvadd n (_ bv1 64)))\n(define-fun q () (_ BitVec 64) (bvmul c m))\n(assert (= c (bvudiv q m)))\n";
+        let spread = read(words).unwrap();
+        assert!(spread.script.contains("(ite (= m (+ n 1)) (+ ") && spread.script.contains("(= unknown!6 c) (< unknown!6 c)"), "{}", spread.script);
         let ring = read("(declare-const a (_ BitVec 8))\n(declare-const n (_ BitVec 8))\n(assert (= (bvurem a n) (bvurem (bvadd a #x01) n)))\n").unwrap();
         assert!(ring.script.contains("(<= (+ unknown!1 n n) unknown!3)"), "{}", ring.script);
     }

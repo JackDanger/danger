@@ -821,6 +821,43 @@ fn a_claim_that_something_exists_names_what_it_did_not_find() {
     assert!(broken.contains("a real run breaks it"), "{broken}");
 }
 
+/// What a protocol may spend for each thing that it finishes. A step adds to both sides, so the
+/// product counts as one number.
+#[test]
+fn a_budget_with_a_product_is_proved_for_every_price() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| {
+        format!(
+            "param C: usize = 3;\nparam D: usize = 2;\nmodel {{ constraint C <= 1000 && D <= 1000; }}\nshared n: usize = 0;\naux reads: usize = 0;\naux acked: usize = 0;\n\
+             proc p[i in 0..2] {{\n    loop {{\n        fetch n += 1;\n        aux {{ acked += 1; reads += C; }}\n        fetch n -= 1;\n    }}\n}}\ninvariant c: {claim};"
+        )
+    };
+    for claim in ["reads <= C * acked + D", "reads <= C * acked", "C * acked <= reads", "2 * reads <= 2 * (C * acked) + D"] {
+        let found = attempt(&source(claim), &[]).unwrap();
+        assert!(found.proved && found.held.is_empty(), "{claim}: {:?}", found.findings);
+    }
+    for wrong in ["reads < C * acked + 1 && reads != 3 * C", "reads <= C * acked - 1"] {
+        assert!(!proves(&source(wrong), &[]), "{wrong}");
+    }
+    let additive = "shared exc: usize = 0;\naux reads: usize = 0;\naux acked: usize = 0;\naux tries: usize = 0;\nproc p[i in 0..2] {\n    loop {\n        fetch exc += 1;\n        aux { tries += 1; }\n        \
+        choose {\n            a => { fetch exc -= 1; aux { reads += 2; acked += 1; } }\n            b => { fetch exc -= 1; aux { acked += 1; } }\n        }\n    }\n}\n\
+        lemma tried: acked + exc == tries;\ninvariant budget: reads <= 2 * acked;\ninvariant held: exc <= 2;\ninvariant cost: reads + 2 * exc <= 2 * tries + 4;";
+    assert!(proves(additive, &[]));
+    let flush = |claim: &str| {
+        format!(
+            "param C: usize = 5;\nparam B: usize = 4;\nmodel {{ constraint C <= 100 && B >= 1 && B <= 100; }}\nshared buf: Mutex<usize> = 0;\naux ios: usize = 0;\naux acked: usize = 0;\n\
+             proc writer[i in 0..2] {{\n    loop {{\n        lock g = buf {{\n            let n: usize = *g + 1;\n            if n == B {{ *g = 0; aux {{ ios += 1 + C * B; acked += 1; }} }}\n            \
+             else {{ *g = n; aux {{ ios += 1; acked += 1; }} }}\n        }}\n    }}\n}}\n\
+             lemma full: *buf < B;\nlemma credit: ios + C * *buf <= (C + 1) * acked;\ninvariant budget: {claim};"
+        )
+    };
+    let found = attempt(&flush("ios <= (C + 1) * acked"), &[]).unwrap();
+    assert!(found.proved && found.held.is_empty(), "{:?}", found.findings);
+    assert!(!proves(&flush("ios <= C * acked"), &[]));
+}
+
 /// A step that searches a range which it loads goes on with either outcome, and with what that says.
 #[test]
 fn a_step_takes_both_outcomes_of_a_search() {
