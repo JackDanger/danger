@@ -143,6 +143,102 @@ fn is_lifetime_only_predicates(predicates: List<'_, Predicate<'_>>) -> bool {
 }
 
 /// Adds two items for each generic associated type of a trait or an impl.
+pub(crate) const REF_FAMILY: &str = "-ref";
+
+pub(super) fn ref_family_name(written: syntax::Trait<'_>, member: syntax::Item<'_>) -> Option<String> {
+    let Written::TypeAlias {
+        name,
+        generics,
+        bounds,
+        ty: None,
+        ..
+    } = member.kind()
+    else {
+        return None;
+    };
+    if !generics.is_empty() {
+        return None;
+    }
+    let mut has_maybe_sized = false;
+    for index in 0..bounds.len() {
+        if matches!(
+            crate::scope::sizes::named_sized(bounds.element(index)),
+            Some((_, true))
+        ) {
+            has_maybe_sized = true;
+        } else {
+            return None;
+        }
+    }
+    if !has_maybe_sized {
+        return None;
+    }
+    let assoc = name.as_str();
+    let mut returned_by_ref = false;
+    for index in 0..written.members().len() {
+        if let Written::Function(f) = written.members().element(index).kind()
+            && let Some(result) = f.result()
+            && type_has_ref_to_self_assoc(result, assoc)
+        {
+            returned_by_ref = true;
+            break;
+        }
+    }
+    if !returned_by_ref {
+        return None;
+    }
+    Some(format!("{assoc}{REF_FAMILY}"))
+}
+
+fn type_has_ref_to_self_assoc(ty: Type<'_>, assoc: &str) -> bool {
+    match ty.kind() {
+        syntax::TypeKind::Reference { access, target, .. } => {
+            if !access.is_mutable() && is_self_assoc(target, assoc) {
+                return true;
+            }
+            type_has_ref_to_self_assoc(target, assoc)
+        }
+        syntax::TypeKind::Path(path) => {
+            for index in 0..path.segments().len() {
+                if let syntax::SegmentArguments::Angle(args) = path.segments().element(index).arguments() {
+                    for arg_index in 0..args.len() {
+                        if let syntax::GenericArgument::Type(inner) = args.element(arg_index)
+                            && type_has_ref_to_self_assoc(inner, assoc)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        syntax::TypeKind::Tuple(fields) => {
+            for index in 0..fields.len() {
+                if type_has_ref_to_self_assoc(fields.element(index), assoc) {
+                    return true;
+                }
+            }
+            false
+        }
+        syntax::TypeKind::Array { element, .. } | syntax::TypeKind::Slice(element) => {
+            type_has_ref_to_self_assoc(element, assoc)
+        }
+        _ => false,
+    }
+}
+
+fn is_self_assoc(ty: Type<'_>, assoc: &str) -> bool {
+    let syntax::TypeKind::Path(path) = ty.kind() else {
+        return false;
+    };
+    path.qualifier().is_none()
+        && path.segments().len() == 2
+        && path.segments().element(0).name().as_str() == "Self"
+        && matches!(path.segments().element(0).arguments(), syntax::SegmentArguments::None)
+        && path.segments().element(1).name().as_str() == assoc
+        && matches!(path.segments().element(1).arguments(), syntax::SegmentArguments::None)
+}
+
 pub(crate) fn push_families<'s>(owner: &Declared<'s>, found: &mut Vec<Declared<'s>>) {
     let may_have_any = match owner.item.kind() {
         Written::Trait(_) => true,
@@ -166,6 +262,12 @@ pub(crate) fn push_families<'s>(owner: &Declared<'s>, found: &mut Vec<Declared<'
             found.push(hidden(owner, origin, &bounds_name(written.name)));
         } else if owner.kind == Kind::Trait
             && let Some(name) = result_name(member)
+        {
+            found.push(hidden(owner, origin, &name));
+            found.push(hidden(owner, origin, &bounds_name(&name)));
+        } else if owner.kind == Kind::Trait
+            && let Written::Trait(tr) = owner.item.kind()
+            && let Some(name) = ref_family_name(tr, member)
         {
             found.push(hidden(owner, origin, &name));
             found.push(hidden(owner, origin, &bounds_name(&name)));
@@ -208,6 +310,12 @@ pub(crate) fn family<'a>(
 {
     if let Written::Function(method) = entry.item.kind() {
         return result_family(definitions, types, entry, owner, method);
+    }
+    if let Written::TypeAlias { name, generics, .. } = entry.item.kind()
+        && generics.is_empty()
+        && entry.kind == Kind::Trait
+    {
+        return ref_family_trait(definitions, types, entry, owner, name.as_str());
     }
 
     let written = Declaration::of(entry.item).ok_or((entry.item.span(), Error::MisplacedItem))?;
@@ -255,6 +363,162 @@ fn type_family<'a>(
     let mut parts = vec![Part::Type(Name::new("Self"))];
     push_plain(Part::Type(Name::new(written.name)), &mut parts);
     hidden_trait(scope.items(), entry, table, generics, parts)
+}
+
+fn ref_family_trait<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    owner: ItemId,
+    assoc_name: &str,
+) -> Outcome<Item> {
+    let span = entry.item.span();
+    let ref_name = format!("{assoc_name}{REF_FAMILY}");
+    let first = owner.child(&ref_name);
+    let is_first = entry.path.id() == first;
+    if !definitions.has_owner(&entry.home) || (!is_first && !definitions.is_local(first)) {
+        return Err((span, Error::Unavailable));
+    }
+    let mut scope = scope_in_owner(definitions, types, entry);
+    let inherited = scope.own_arguments(types);
+    let ref_lt = scope.add_lifetime("_");
+    let self_ty = types.leaf(Head::Parameter(0));
+    scope.push_outlives(self_ty, ref_lt);
+    if let Some(assoc_part) = definitions.part_named(owner, assoc_name)
+        && let Some(outer) = scope.facts().iter().find(|f| f.trait_id == owner).copied()
+    {
+        let assoc_ty = types.make(Head::Part(assoc_part), &[], &[outer.witness]);
+        scope.push_outlives(assoc_ty, ref_lt);
+    }
+    if is_first {
+        scope.add_parameter(types, Generic::OwnWitness);
+        let (table, generics) = scope.export(types);
+        let mut parts = vec![Part::Type(Name::new("Self"))];
+        push_plain(Part::Type(Name::new(&ref_name)), &mut parts);
+        hidden_trait(scope.items(), entry, table, generics, parts)
+    } else {
+        at(span, definitions.check_finished(owner))?;
+        let of_type = scope
+            .items()
+            .as_family(first)
+            .ok_or((span, Error::Unavailable))?;
+        let subject = applied_type(&scope, types, &inherited, of_type.index());
+        scope.add_parameter(types, Generic::OwnWitness);
+        let mut bounds = Vec::new();
+        for lang in [types::LangItem::Copy, types::LangItem::Drop] {
+            if let Some(id) = scope.items().lang(lang) {
+                bounds.push(TraitBound {
+                    trait_id: id,
+                    ty: types.make(
+                        Head::Bound {
+                            trait_id: id,
+                            binds: 0,
+                            has_self: true,
+                        },
+                        &[],
+                        &[subject],
+                    ),
+                });
+            }
+        }
+        bounds_item(&scope, types, entry, &bounds)
+    }
+}
+
+pub(crate) fn ref_family_impls<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    owner: &Declared<'a>,
+    written: syntax::Impl<'a>,
+) -> Vec<Item> {
+    let mut out = Vec::new();
+    if written.trait_path().is_none() || written.polarity() != Polarity::Positive {
+        return out;
+    }
+    let Some(owner_item) = definitions.items().find(owner.path.id()) else {
+        return out;
+    };
+    let ItemKind::Impl(it) = owner_item.kind() else {
+        return out;
+    };
+    let Some(bound) = it.implements() else {
+        return out;
+    };
+    let Head::Bound { trait_id, .. } = owner_item.own_table().head_at(bound) else {
+        return out;
+    };
+    for origin in owner.origin.members() {
+        let Written::TypeAlias {
+            name,
+            generics,
+            ty: Some(rhs),
+            ..
+        } = origin.item().kind()
+        else {
+            continue;
+        };
+        if !generics.is_empty() {
+            continue;
+        }
+        let ref_name = format!("{}{}", name.as_str(), REF_FAMILY);
+        let Some(family) = definitions.items().as_family(trait_id.child(&ref_name)) else {
+            continue;
+        };
+        let Some(second) = definitions.items().bounds_family(family.id()) else {
+            continue;
+        };
+        let type_entry = hidden(owner, origin, &ref_name);
+        let bounds_entry = hidden(owner, origin, &bounds_name(&ref_name));
+        let mut scope = scope_in_owner(definitions, types, &type_entry);
+        let Some(outer) = scope
+            .facts()
+            .iter()
+            .find(|f| f.trait_id == trait_id && matches!(types.head(f.witness), Head::Impl(_)))
+            .copied()
+        else {
+            continue;
+        };
+        let Some(self_ty) = scope.self_ty() else {
+            continue;
+        };
+        let ref_lt = scope.add_lifetime("_");
+        scope.push_outlives(self_ty, ref_lt);
+        let value = if let syntax::TypeKind::Slice(elem) = rhs.kind() {
+            scope.ty(types, elem).and_then(|e| {
+                let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+                if scope.items().find_known(marker).is_some() {
+                    let plain = types.make(Head::Named(marker), &[], &[e]);
+                    scope.push_outlives(plain, ref_lt);
+                }
+                scope.wide_reference(types, rhs.span(), ref_lt, types::Access::Shared, Some(e))
+            })
+        } else if scope.is_str(rhs) {
+            scope.wide_reference(types, rhs.span(), ref_lt, types::Access::Shared, None)
+        } else if let Ok(Some(forwarded)) = scope.ref_family_of_path(types, ref_lt, rhs) {
+            if let Ok(plain) = scope.ty(types, rhs) {
+                scope.push_outlives(plain, ref_lt);
+            }
+            Ok(forwarded)
+        } else {
+            scope.ty(types, rhs).map(|t| {
+                scope.push_outlives(t, ref_lt);
+                types.make(Head::Reference(types::Access::Shared), &[ref_lt], &[t])
+            })
+        };
+        let mut arguments = Arguments::of_trait(types, outer.bound, outer.witness);
+        arguments.lifetimes.push(ref_lt);
+        if let Ok(item) = hidden_impl(&scope, types, &bounds_entry, second.id(), &arguments) {
+            out.push(item);
+        }
+        if let Ok(val) = value {
+            let inside = under_binder(types, val);
+            arguments.push(types.make(Head::Binding(FAMILY_TYPE), &[], &[inside]));
+            if let Ok(item) = hidden_impl(&scope, types, &type_entry, family.id(), &arguments) {
+                out.push(item);
+            }
+        }
+    }
+    out
 }
 
 /// Like any trait, this takes two turns, and has no bounds after the first.

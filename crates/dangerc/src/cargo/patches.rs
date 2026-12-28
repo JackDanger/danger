@@ -15,10 +15,8 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("half", &["2.7.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
-    ("icu_locale_core", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
     ("iri-string", &["0.7.10"]),
-    ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
     ("ndarray", &["0.17.2"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
@@ -183,14 +181,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
         }
-        "icu_locale_core" => {
-            if out.contains("fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&Self::Slice> {") {
-                out = out.replace(
-                    "fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&Self::Slice> {",
-                    "fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&[(K, V)]> {",
-                );
-            }
-        }
         "icu_properties" => {
             if out.contains("pub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}") {
                 out = out.replace(
@@ -280,35 +270,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "write_with_masked_password(f, self.iri_ref.as_str(), pw_range.clone(), alt)",
                         "write_with_masked_password(f, self.iri_ref, pw_range.clone(), alt)",
                     );
-            }
-        }
-        "litemap" => {
-            if out.contains("pub trait StoreSlice<K: ?Sized, V: ?Sized>: Store<K, V> {") {
-                out = out.replace(
-                    "pub trait StoreSlice<K: ?Sized, V: ?Sized>: Store<K, V> {\n    type Slice: ?Sized;\n\n    fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice>;\n}",
-                    "pub trait StoreSlice<K, V>: Store<K, V> {\n    type Slice: ?Sized;\n\n    fn lm_get_range(&self, range: Range<usize>) -> Option<&[(K, V)]>;\n}",
-                );
-            }
-            if out.contains("pub fn get_indexed_range(&self, range: Range<usize>) -> Option<LiteMap<K, V, &S::Slice>> {") {
-                out = out.replace(
-                    "impl<K: ?Sized, V: ?Sized, S> LiteMap<K, V, S>\nwhere\n    S: StoreSlice<K, V>,\n{",
-                    "impl<K, V, S> LiteMap<K, V, S>\nwhere\n    S: StoreSlice<K, V>,\n{",
-                ).replace(
-                    "pub fn get_indexed_range(&self, range: Range<usize>) -> Option<LiteMap<K, V, &S::Slice>> {",
-                    "pub fn get_indexed_range(&self, range: Range<usize>) -> Option<LiteMap<K, V, &[(K, V)]>> {",
-                ).replace(
-                    "pub fn as_sliced(&self) -> LiteMap<K, V, &S::Slice> {",
-                    "pub fn as_sliced(&self) -> LiteMap<K, V, &[(K, V)]> {",
-                ).replace(
-                    "pub fn as_slice(&self) -> &S::Slice {",
-                    "pub fn as_slice(&self) -> &[(K, V)] {",
-                );
-            }
-            if out.contains("fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice> {") {
-                out = out.replace(
-                    "fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice> {",
-                    "fn lm_get_range(&self, range: Range<usize>) -> Option<&[(K, V)]> {",
-                );
             }
         }
         "nu-ansi-term" => {
