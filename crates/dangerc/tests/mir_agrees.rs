@@ -184,3 +184,22 @@ fn a_claim_is_judged_between_a_release_and_the_change_of_a_local_behind_it() {
     ];
     answers("mir_release", &bodies.map(model));
 }
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn one_run_of_the_mir_explorer_finds_every_claim_that_breaks() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_failures");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("several.dg");
+    let source = "shared x: u8 = 0;\nproc p[i in 0..2] { store x = 1; store x = 2; let v: u8 = load x; assert!(v != 1); }\n\
+                  invariant one: x != 1;\ninvariant two: x != 2;\ninvariant holds: x <= 2;\n";
+    std::fs::write(&file, source).unwrap();
+    let (code, text) = checked(&file, &folder.join("cache"), "mir", &[]);
+    assert_eq!(code, Some(1), "{text}");
+    let says = |claim: &str, word: &str| text.lines().any(|l| l.split_whitespace().take(2).eq([word, claim]));
+    for claim in ["one", "two", "panic"] {
+        assert!(says(claim, "BROKEN"), "{claim}: {text}");
+    }
+    assert!(says("holds", "OPEN"), "{text}");
+    assert_eq!(text.matches("Counterexample:").count(), 3, "{text}");
+}

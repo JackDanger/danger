@@ -1048,10 +1048,7 @@ impl<'a> Report<'a> {
         println!("  {mark}  {name:<12}  {mode:<6}  {verdict}{states}{timing}");
         if !ok {
             for name in &unbroken {
-                match self.explorer_of(module) {
-                    "mir" => println!("    `{name}` wasn't tested: the MIR explorer stops at its first failure. Give `{name}` an `expect` of its own, on a variant that breaks it alone."),
-                    _ => println!("    No run that this search made breaks `{name}`."),
-                }
+                println!("    No run that this search made breaks `{name}`.");
             }
             if outcome.retry_limit.is_none() || self.inv.verbose {
                 let combined = format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end());

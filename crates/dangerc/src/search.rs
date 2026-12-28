@@ -439,10 +439,13 @@ fn relay_text(text: &str) {
     relay(text.as_bytes());
 }
 
+/// What separates two failures in what the MIR explorer prints.
+const NEXT_FAILURE: &str = "\nANOTHER FAILURE\n";
+
 /// Reads an answer for every claim from what the MIR explorer prints.
 ///
-/// It stops at the first failure and names it, and otherwise speaks of all claims at once. `source`
-/// is absent for a Rust or Rattle program, which makes only the built-in claims.
+/// It gives each failure it finds a report of its own, and otherwise speaks of all claims at once.
+/// `source` is absent for a Rust or Rattle program, which makes only the built-in claims.
 pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(&Source, &Case)>) {
     let read = Outcome::read(output);
     if read.only_replayed(inv, output) {
@@ -470,7 +473,7 @@ pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(
             Answers { claims: claims.collect(), ..Answers::default() }
         }
         "fail" => {
-            let kind = match &read.verdict {
+            let kind = |part: &str| match &crate::verdict_of(part) {
                 Some(Verdict::Violates(names)) => report.ids().find(|(_, id)| names.iter().any(|n| n == id)).map(|(kind, id)| (kind, id.to_owned())),
                 Some(Verdict::Assertion) => Some((Kind::Panic, Kind::Panic.slug().to_owned())),
                 Some(Verdict::Overflow) => Some((Kind::Overflow, Kind::Overflow.slug().to_owned())),
@@ -478,16 +481,25 @@ pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(
                 Some(Verdict::Leak | Verdict::Barrier) => Some((Kind::Leak, Kind::Leak.slug().to_owned())),
                 _ => None,
             };
-            let broken = kind.as_ref().map_or("a claim it does not name", |(_, id)| id.as_str());
-            let why = format!("the search stopped at the run that breaks `{broken}`, before it saw every state");
-            let mut answers = unanswered(&report, &why, &format!("fix `{broken}`, then check again"));
-            match &kind {
-                Some((kind, id)) => {
-                    answers.claims.retain(|c| c.id != *id);
-                    let trace = Status::Broken { trace: Some(output.stdout.clone()) };
-                    answers.claims.push(answer(*kind, id, trace, "a run breaks it", ""));
+            let mut broken: Vec<(Kind, String, &str)> = Vec::new();
+            let mut unnamed = false;
+            for part in output.stdout.split(NEXT_FAILURE) {
+                match kind(part) {
+                    Some((_, id)) if broken.iter().any(|(_, known, _)| *known == id) => {}
+                    Some((kind, id)) => broken.push((kind, id, part)),
+                    None => unnamed = true,
                 }
-                None => report.failed_without_a_name("the MIR explorer found a failing run, and its output does not name the claim it breaks"),
+            }
+            let names = broken.iter().map(|(_, id, _)| format!("`{id}`")).collect::<Vec<_>>().join(" and ");
+            let names = if names.is_empty() { "a claim it does not name".to_owned() } else { names };
+            let why = format!("no run that the search made breaks it, but a program that breaks {names} does not pass");
+            let mut answers = unanswered(&report, &why, &format!("fix {names}, then check again"));
+            for (kind, id, part) in broken {
+                answers.claims.retain(|c| c.id != id);
+                answers.claims.push(answer(kind, &id, Status::Broken { trace: Some(part.to_owned()) }, "a run breaks it", ""));
+            }
+            if unnamed {
+                report.failed_without_a_name("the MIR explorer found a failing run, and its output does not name the claim it breaks");
             }
             answers
         }

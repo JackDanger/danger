@@ -801,6 +801,7 @@ impl Explore<'_> {
             if no_liveness {
                 script += "explore_opts=$(printf '%s\\n' \"$explore_opts\" | sed -E 's/--leads-to [^ ]+//g; s/--eventually-always [^ ]+//g')\n";
             }
+            script += "if [[ -n ${danger_until:-} && $rattle_help == *--until* ]]; then explore_opts+=\" --until $danger_until\"; fi\n";
             script += "read -r -a parsed_opts <<< \"$explore_opts\"\n";
         } else {
             script += "parsed_opts=()\n";

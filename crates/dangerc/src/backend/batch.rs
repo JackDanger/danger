@@ -3,6 +3,7 @@
 //! contain anything, including newlines, NULs and the marker itself.
 use super::{shell_quote, validate_feature_name, BuildHost, Capture, ExploreOutput};
 use crate::cli::report::Case;
+use crate::Verdict;
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -72,7 +73,12 @@ impl BuildHost {
         setup.push_str(DRIVER);
         writeln!(setup, "danger_check() {{\n{run}\n}}").unwrap();
         for (index, case) in cases.iter().enumerate() {
-            write!(setup, "danger_case {index}").unwrap();
+            let until = match &case.expected {
+                Verdict::Pass | Verdict::Proved { .. } => String::new(),
+                Verdict::Violates(names) => names.join(","),
+                other => other.to_string(),
+            };
+            write!(setup, "danger_until={}\ndanger_case {index}", shell_quote(&until)).unwrap();
             for word in features(
                 program,
                 &case.variants,

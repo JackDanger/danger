@@ -45,7 +45,9 @@ or at 20,000 if that is more.
 - An invariant that panics is not asked again. It stays undecided, as does whichever of `panic` and
   `overflow` is not broken yet.
 - `danger test` stops once each failure that a case expects has been found, or as soon as the first
-  one is another. The MIR explorer always stops at its first failure.
+  one is another.
+- The MIR explorer goes on in the same way and for as long. Its verdict on what holds is one for the whole
+  program, so the claims that nothing broke stay undecided until the others are fixed.
 
 ## A search that cannot end
 

@@ -1190,13 +1190,15 @@ fn prove_into(output: &mut backend::ExploreOutput, analysis: Option<&formal::Ana
 
 fn verdict_of(output: &str) -> Option<Verdict> {
     let mut replay = false;
-    for line in output.lines() {
+    let mut lines = output.lines().peekable();
+    while let Some(line) = lines.next() {
         // The MIR interpreter indents the ending under the replay trace.
         if line == "Replay:" { replay = true; }
         let line = if replay { line.strip_prefix("  ").unwrap_or(line) } else { line };
         for kind in ["INVARIANT", "TRANSITION", "REFINEMENT", "LIVENESS", "TRACE"] {
             if let Some(rest) = line.strip_prefix(&format!("{kind} VIOLATED: `")) {
                 let name = rest.split('`').next().unwrap_or_default();
+                let name = name.strip_prefix("eventually always ").unwrap_or(name);
                 let name = name.split('[').next().unwrap_or_default();
                 let name = name.split(' ').next().unwrap_or_default();
                 let name = name.split(',').next().unwrap_or_default();
@@ -1224,6 +1226,10 @@ fn verdict_of(output: &str) -> Option<Verdict> {
             return Some(Verdict::Barrier);
         }
         if line.starts_with("OVERFLOW") || line.contains("with overflow") || line.contains("Overflow") || line.contains("overflowed") {
+            return Some(Verdict::Overflow);
+        }
+        // Rust writes what a panic says on the line after its place.
+        if line.contains("panicked at") && lines.peek().is_some_and(|said| said.trim_start().starts_with("attempt to ") && said.contains("overflow")) {
             return Some(Verdict::Overflow);
         }
         if line.starts_with("ASSERTION FAILED") || line.contains("panicked at") || line.starts_with("Panic") {

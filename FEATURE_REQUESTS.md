@@ -109,9 +109,6 @@ Where one does not hold yet, the gap is a request below.
   the ends. If `proc p { set(3); .. }` stands before `proc q { let n = count(); .. }` over one file, the
   first sample has written the 3 already, every later read agrees, and the model passes. Done when
   both orders of the two processes are refused, and a program that only writes a log is not.
-- **Find every failure in one run of the MIR explorer.** The local checker goes on past a failure
-  and gives each broken claim a trace. The MIR explorer stops at its first, so an agent needs one
-  run per bug there.
 - **Settle every claim past the first break.** After the first broken invariant the local checker
   searches only about 20,000 more states, and every claim it has not broken by then is `unchecked`
   (SharedMergeTree `shapes/retire_at_cover.dg`, `--variant no_fence --model grow`: `space` broken, the

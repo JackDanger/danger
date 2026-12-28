@@ -401,8 +401,7 @@ explorers only when their selected verdicts agree.
 **Verdicts**
 - `pass`
 - `violates NAME, ..`: an invariant, transition, property, monitor or `refines` (named by its spec).
-  A run must break each claim you name, and the first failure found must be one of them. The MIR
-  explorer stops at its first failure, so it can confirm only one name
+  A run must break each claim you name, and the first failure found must be one of them
 - `assertion`: including panics and unhandled messages
 - `deadlock`
 - `proved CLAIM` or `proved CLAIM given CLAIM, ..`: [a proof](claims.md#expecting-a-proof) that rests on exactly those claims

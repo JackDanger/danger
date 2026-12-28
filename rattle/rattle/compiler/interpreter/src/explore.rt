@@ -23,6 +23,7 @@ use crate::program::Program;
 use crate::run::Options;
 use base::ItemId;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
 
 /// A refinement, as `check.rs` checks one: `map` sends each state to an image, which `init` must
 /// accept in the first state, and every step must leave unchanged or take to one that `next`
@@ -53,6 +54,10 @@ pub struct Exploration {
     /// Functions that take no arguments, or a reference to `state`, and return a `bool` that must
     /// hold in every state. Each has a name for reports.
     pub invariants: Vec<(String, ItemId)>,
+    /// The invariants that `model` judges, each to be judged alone where that one names another.
+    pub named: Vec<(String, ItemId)>,
+    /// The claims that a search stops at once each is broken, or as soon as another is.
+    pub until: Option<Vec<String>>,
     /// `p ~> q` properties, each a name and two predicates of the kind `invariants` are: whenever
     /// `p` holds, `q` holds then or later, on every run that is weakly fair to the fair threads.
     pub properties: Vec<(String, ItemId, ItemId)>,
@@ -106,6 +111,8 @@ impl Exploration {
             max_states: None,
             step_budget: 10_000_000,
             invariants: Vec::new(),
+            named: Vec::new(),
+            until: None,
             properties: Vec::new(),
             persistence: Vec::new(),
             refinements: Vec::new(),
@@ -196,6 +203,14 @@ struct Node {
 
 const ROOT: usize = usize::MAX;
 
+/// How many states a search may see once something is broken, if that is more than twice what it had
+/// by then, as in `danger check`'s own, and how many failures it reports.
+const PAST_FAILURE: usize = 20_000;
+const MOST_FAILURES: usize = 32;
+
+/// What separates two failures in a report.
+const NEXT_FAILURE: &str = "\nANOTHER FAILURE\n";
+
 /// A machine after replaying a script. `ending` is how the run ended, if it did, and `stopped` is
 /// whether it stopped at a state with no thread that could move.
 #[derive(Drop)]
@@ -280,6 +295,13 @@ struct Explorer<'p> {
     /// The proc of each thread that waits before its first step is over, so that nothing on its
     /// stack names it. A thread's proc is the same in every run.
     waiting_procs: HashMap<ThreadId, String>,
+    /// The claims that some run breaks, each with its first report, and how many states had been
+    /// seen at the first one.
+    failures: Vec<(String, String)>,
+    first_failure: usize,
+    most: usize,
+    /// Whether an invariant that the model names may stand behind one that is broken.
+    hides_invariants: bool,
     /// The threads seen running a proc, and those of them running a fair one, as bits.
     in_procs: u64,
     in_fair_procs: u64,
@@ -315,15 +337,28 @@ impl Program {
     /// explored again with all of it.
     pub fn explore(&self, entry: ItemId, options: &Options, exploration: &Exploration) -> Explored {
         if exploration.replay.is_none() && (exploration.ignores_main || exploration.reduces) {
-            let (explored, has_crossed) = self.explored(entry, options, exploration, true);
-            if !has_crossed || explored.verdict == Verdict::Fail {
+            let (explored, has_crossed) = self.explored(entry, options, exploration, true, usize::MAX);
+            if !has_crossed {
                 return explored;
             }
+            if explored.verdict == Verdict::Fail {
+                let most = (explored.states as usize).saturating_mul(4).max(PAST_FAILURE);
+                let (more, _) = self.explored(entry, options, exploration, false, most);
+                return if more.verdict == Verdict::Fail { more } else { explored };
+            }
         }
-        self.explored(entry, options, exploration, false).0
+        self.explored(entry, options, exploration, false, usize::MAX).0
     }
 
-    fn explored(&self, entry: ItemId, options: &Options, exploration: &Exploration, skips_own: bool) -> (Explored, bool) {
+    /// Explores, giving up at `most` states, and says whether what `skips_own` rests on fell.
+    fn explored(
+        &self,
+        entry: ItemId,
+        options: &Options,
+        exploration: &Exploration,
+        skips_own: bool,
+        most: usize,
+    ) -> (Explored, bool) {
         let mut explorer = Explorer {
             program: self,
             entry,
@@ -354,6 +389,10 @@ impl Program {
             atomic_words: HashSet::new(),
             plain_words: HashSet::new(),
             waiting_procs: HashMap::new(),
+            failures: Vec::new(),
+            first_failure: 0,
+            most,
+            hides_invariants: false,
             in_procs: 0,
             in_fair_procs: 0,
             images: Vec::new(),
@@ -362,10 +401,17 @@ impl Program {
             por_pruned: 0,
             profile: HashMap::new(),
         };
-        let (verdict, report) = match &exploration.replay {
+        let mut found = match &exploration.replay {
             Some(script) => explorer.replay_only(script.clone()),
             None => explorer.search(),
         };
+        if !explorer.failures.is_empty() {
+            if found.0 == Verdict::Fail {
+                explorer.failures.push((String::new(), found.1));
+            }
+            found = explorer.failed(true);
+        }
+        let (verdict, report) = found;
         explorer.print_profile();
         let explored = Explored {
             verdict,
@@ -656,11 +702,10 @@ impl<'p> Explorer<'p> {
                     }
                 }
                 let to = self.images.get(id).cloned().unwrap_or_default();
-                if let Err(why) = self.refines(&mut reached.machine, parent, &to) {
-                    self.keep(reached.machine, reached.is_shared);
+                for (name, why) in self.refines(&mut reached.machine, parent, &to) {
                     let mut script = self.path(parent);
                     script.extend_from_slice(&picks);
-                    return Err((Verdict::Fail, self.counterexample(&why, script, Expect::Nothing)));
+                    self.fail(name, &why, script, Expect::Nothing);
                 }
             }
             self.keep(reached.machine, reached.is_shared);
@@ -670,6 +715,9 @@ impl<'p> Explorer<'p> {
         // under --preemptions needs expanding again even at the exact limit.
         if found.is_none() && self.exploration.max_states.is_some_and(|n| self.seen.len() as u64 >= n) {
             self.keep(reached.machine, reached.is_shared);
+            if !self.failures.is_empty() {
+                return Err(self.failed(true));
+            }
             let why = format!("stopped after {} states, the bound that --max-states sets", self.seen.len());
             // Older drivers discover model options in the output of a small
             // bounded run. Preserve its replay even for a one-state budget.
@@ -702,9 +750,8 @@ impl<'p> Explorer<'p> {
         }
         frontier.push_back(id);
 
-        if let Some((name, why)) = self.violated(&mut reached.machine) {
-            self.keep(reached.machine, reached.is_shared);
-            return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Invariant(name))));
+        for (name, why) in self.violated(&mut reached.machine) {
+            self.fail(name.clone(), &why, self.path(id), Expect::Invariant(name));
         }
         if !self.exploration.refinements.is_empty() {
             let images = match self.images_of(&mut reached.machine) {
@@ -714,15 +761,14 @@ impl<'p> Explorer<'p> {
                     return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Nothing)));
                 }
             };
-            let checked = if parent == ROOT {
+            let broken = if parent == ROOT {
                 self.starts(&mut reached.machine, &images)
             } else {
                 self.refines(&mut reached.machine, parent, &images)
             };
             self.images.push(images);
-            if let Err(why) = checked {
-                self.keep(reached.machine, reached.is_shared);
-                return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Nothing)));
+            for (name, why) in broken {
+                self.fail(name, &why, self.path(id), Expect::Nothing);
             }
         }
         if self.graph.is_some() {
@@ -743,9 +789,9 @@ impl<'p> Explorer<'p> {
         Ok(Some(id))
     }
 
-    /// The report of a liveness property that fails, with the script that reaches it and says how
-    /// much of it loops.
-    fn lasso(&mut self, name: &str, violation: Violation) -> String {
+    /// Reports a liveness property that fails, with the script that reaches it and says how much of
+    /// it loops.
+    fn lasso(&mut self, name: &str, violation: Violation) {
         let mut script = self.path(violation.trigger);
         let looped = violation.looped.map(|picks| match picks {
             1 => String::from("; the script's last pick repeats forever"),
@@ -753,7 +799,7 @@ impl<'p> Explorer<'p> {
         });
         script.extend(violation.picks);
         let why = format!("LIVENESS VIOLATED: `{name}`: {}{}", violation.why, looped.unwrap_or_default());
-        self.counterexample(&why, script, Expect::Nothing)
+        self.fail(String::from(name), &why, script, Expect::Nothing);
     }
 
     /// Prints the functions that ran the most statements in steps, on stderr.
@@ -792,31 +838,36 @@ impl<'p> Explorer<'p> {
         Ok(images)
     }
 
-    /// Whether the first state's images are ones each refinement's `init` accepts.
-    fn starts(&self, machine: &mut Machine<'p>, images: &[Vec<Byte>]) -> Result<(), String> {
+    /// The refinements whose `init` rejects the first state's image, each with why.
+    fn starts(&self, machine: &mut Machine<'p>, images: &[Vec<Byte>]) -> Vec<(String, String)> {
         let exploration = self.exploration;
+        let mut broken = Vec::new();
         for (refinement, image) in exploration.refinements.iter().zip(images) {
             let name = &refinement.name;
             match machine.judge_images(refinement.init, &[image], exploration.step_budget) {
                 Ok(true) => {}
-                Ok(false) => {
-                    return Err(format!(
+                Ok(false) => broken.push((
+                    name.clone(),
+                    format!(
                         "REFINEMENT VIOLATED: `{name}`: the first state maps to {}, which `init` rejects",
                         shown(image)
-                    ));
+                    ),
+                )),
+                Err(outcome) => {
+                    broken.push((name.clone(), format!("REFINEMENT `{name}`: `init` could not be judged: {outcome}")));
                 }
-                Err(outcome) => return Err(format!("REFINEMENT `{name}`: `init` could not be judged: {outcome}")),
             }
         }
-        Ok(())
+        broken
     }
 
-    /// Whether a step from `parent` to a state with these images keeps to every refinement: each
-    /// image is unchanged, a stutter, or `next` accepts the change.
-    fn refines(&mut self, machine: &mut Machine<'p>, parent: usize, images: &[Vec<Byte>]) -> Result<(), String> {
+    /// The refinements that a step from `parent` to a state with these images breaks, each with why.
+    /// A step keeps to one if the image is unchanged, a stutter, or `next` accepts the change.
+    fn refines(&mut self, machine: &mut Machine<'p>, parent: usize, images: &[Vec<Byte>]) -> Vec<(String, String)> {
         let exploration = self.exploration;
+        let mut broken = Vec::new();
         let Some(before) = self.images.get(parent).cloned() else {
-            return Ok(());
+            return broken;
         };
         for (idx, ((refinement, from), to)) in exploration
             .refinements
@@ -825,7 +876,7 @@ impl<'p> Explorer<'p> {
             .zip(images.iter())
             .enumerate()
         {
-            if from == to {
+            if from == to || self.is_broken(&refinement.name) {
                 continue;
             }
             let key = plain_bytes(from).zip(plain_bytes(to));
@@ -841,17 +892,62 @@ impl<'p> Explorer<'p> {
                         self.refines_cache.insert((idx, f, t));
                     }
                 }
-                Ok(false) => {
-                    return Err(format!(
+                Ok(false) => broken.push((
+                    name.clone(),
+                    format!(
                         "REFINEMENT VIOLATED: `{name}`: the last step maps {} to {}, which is neither a stutter nor a `next` step",
                         shown(from),
                         shown(to)
-                    ));
+                    ),
+                )),
+                Err(outcome) => {
+                    broken.push((name.clone(), format!("REFINEMENT `{name}`: `next` could not be judged: {outcome}")));
                 }
-                Err(outcome) => return Err(format!("REFINEMENT `{name}`: `next` could not be judged: {outcome}")),
             }
         }
-        Ok(())
+        broken
+    }
+
+    fn is_broken(&self, claim: &str) -> bool {
+        self.failures.iter().any(|(name, _)| claim_name(name) == claim_name(claim))
+    }
+
+    /// Keeps the first run that breaks each claim.
+    fn fail(&mut self, claim: String, why: &str, script: Vec<u32>, expect: Expect) {
+        if self.is_broken(&claim) {
+            return;
+        }
+        if self.failures.is_empty() {
+            self.first_failure = self.seen.len();
+        }
+        let report = self.counterexample(why, script, expect);
+        self.failures.push((claim, report));
+    }
+
+    /// Whether the search has gone on past its first failure for long enough.
+    fn has_failed_enough(&self) -> bool {
+        if let Some(until) = &self.exploration.until
+            && (self.failures.iter().any(|(name, _)| !until.contains(&claim_name(name)))
+                || !until.is_empty() && until.iter().all(|claim| self.failures.iter().any(|(name, _)| claim_name(name) == *claim)))
+        {
+            return true;
+        }
+        self.failures.len() >= MOST_FAILURES
+            || !self.failures.is_empty() && self.seen.len() >= self.first_failure.saturating_mul(2).max(PAST_FAILURE)
+    }
+
+    /// The verdict of a search that found failures, once it is over or `stops` early.
+    fn failed(&mut self, stops: bool) -> (Verdict, String) {
+        let reports: Vec<String> = mem::take(&mut self.failures).into_iter().map(|(_, report)| report).collect();
+        let states = self.seen.len();
+        let end = if stops {
+            format!("searched on past the failure to {states} states, and stopped there\n")
+        } else if self.hides_invariants {
+            format!("searched on past the failure: {states} distinct states, but not every claim was judged in each\n")
+        } else {
+            format!("searched on past the failure: {states} distinct states, {} transitions\n{}", self.transitions, self.bounds())
+        };
+        (Verdict::Fail, format!("{}\n{end}", reports.join(NEXT_FAILURE)))
     }
 
     /// Whether each property's `p` and `q` hold in the state, and each `eventually always`
@@ -898,14 +994,17 @@ impl<'p> Explorer<'p> {
         script: Vec<u32>,
         outcome: Outcome,
     ) -> Option<(Verdict, String)> {
-        if let Some((name, why)) = self.violated(machine) {
-            let expect = Expect::FinalInvariant(outcome, name);
-            return Some((Verdict::Fail, self.counterexample(&why, script, expect)));
+        for (name, why) in self.violated(machine) {
+            let expect = Expect::FinalInvariant(outcome, name.clone());
+            self.fail(name, &why, script.clone(), expect);
         }
         if !self.exploration.refinements.is_empty() {
-            let checked = self.images_of(machine).and_then(|images| self.refines(machine, current, &images));
-            if let Err(why) = checked {
-                return Some((Verdict::Fail, self.counterexample(&why, script, Expect::Ending(outcome))));
+            let images = match self.images_of(machine) {
+                Ok(images) => images,
+                Err(why) => return Some((Verdict::Fail, self.counterexample(&why, script, Expect::Ending(outcome)))),
+            };
+            for (name, why) in self.refines(machine, current, &images) {
+                self.fail(name, &why, script.clone(), Expect::Ending(outcome));
             }
         }
         if self.graph.is_some() {
@@ -913,16 +1012,19 @@ impl<'p> Explorer<'p> {
                 Ok(judged) => judged,
                 Err(why) => return Some((Verdict::Fail, self.counterexample(&why, script, Expect::Ending(outcome)))),
             };
-            if let Some(k) = persists.iter().position(|holds| !holds) {
+            for (k, holds) in persists.iter().enumerate() {
+                if *holds {
+                    continue;
+                }
                 let name = self.exploration.persistence.get(k).map_or("", |it| it.0.as_str());
                 let why = format!("LIVENESS VIOLATED: `{name}`: the run ends where it does not hold");
-                return Some((Verdict::Fail, self.counterexample(&why, script, Expect::Ending(outcome))));
+                self.fail(String::from(name), &why, script.clone(), Expect::Ending(outcome));
             }
             for (k, (p, q)) in truths.iter().enumerate() {
                 if *p && !*q {
                     let name = self.exploration.properties.get(k).map_or("", |it| it.0.as_str());
                     let why = format!("LIVENESS VIOLATED: `{name}`: the run ends where it holds and the goal does not");
-                    return Some((Verdict::Fail, self.counterexample(&why, script, Expect::Ending(outcome))));
+                    self.fail(String::from(name), &why, script.clone(), Expect::Ending(outcome));
                 }
                 if !*q {
                     if let Some(graph) = &mut self.graph {
@@ -979,51 +1081,74 @@ impl<'p> Explorer<'p> {
         }
     }
 
-    /// The first property that fails on the explored graph, as a report.
-    fn live(&mut self) -> Option<String> {
-        let graph = self.graph.take()?;
+    /// Judges each property on the explored graph.
+    fn live(&mut self) {
+        let Some(graph) = self.graph.take() else {
+            return;
+        };
         let fair = self.fair_threads();
         let exploration = self.exploration;
         for (k, (name, _, _)) in exploration.properties.iter().enumerate() {
             if let Some(violation) = graph.check(k, fair) {
-                return Some(self.lasso(name, violation));
+                self.lasso(name, violation);
             }
         }
         for (k, (name, _)) in exploration.persistence.iter().enumerate() {
             if let Some(violation) = graph.check_persistent(k, fair) {
-                return Some(self.lasso(name, violation));
+                self.lasso(name, violation);
             }
         }
-        None
     }
 
-    /// The first invariant that is false in this state, or can't be judged, as a report's reason.
-    fn violated(&self, machine: &mut Machine<'p>) -> Option<(String, String)> {
+    /// The invariants that are false in this state and in none before it, or can't be judged, each
+    /// with a report's reason. The model names only the first of its own that is false, so where it
+    /// names one the others are judged too.
+    fn violated(&mut self, machine: &mut Machine<'p>) -> Vec<(String, String)> {
+        let mut found = self.false_ones(machine, true);
+        found.retain(|(name, _)| !self.is_broken(name));
+        found
+    }
+
+    fn false_ones(&mut self, machine: &mut Machine<'p>, skips_broken: bool) -> Vec<(String, String)> {
         let exploration = self.exploration;
+        let mut found = Vec::new();
         if let Some(hook) = exploration.model {
             match machine.judge_name(hook, exploration.step_budget) {
                 Ok(None) => {}
                 Ok(Some(name)) => {
+                    for (path, predicate) in exploration.named.iter() {
+                        let claim = claim_name(path);
+                        if claim == name || skips_broken && self.is_broken(&claim) {
+                            continue;
+                        }
+                        if machine.judge(*predicate, exploration.state, exploration.step_budget) == Ok(false) {
+                            found.push((claim.clone(), format!("INVARIANT VIOLATED: `{claim}`")));
+                        }
+                    }
+                    self.hides_invariants |= exploration.named.is_empty();
                     let why = format!("INVARIANT VIOLATED: `{name}`");
-                    return Some((name, why));
+                    found.push((name, why));
                 }
                 Err(outcome) => {
                     let why = format!("the model's invariants could not be judged: {outcome}");
-                    return Some((String::from("model"), why));
+                    found.push((String::from("model"), why));
                 }
             }
         }
         for (name, predicate) in exploration.invariants.iter() {
+            if skips_broken && self.is_broken(name) {
+                continue;
+            }
             match machine.judge(*predicate, exploration.state, exploration.step_budget) {
                 Ok(true) => continue,
-                Ok(false) => return Some((name.clone(), format!("INVARIANT VIOLATED: `{name}`"))),
+                Ok(false) => found.push((name.clone(), format!("INVARIANT VIOLATED: `{name}`"))),
                 Err(outcome) => {
                     let why = format!("INVARIANT `{name}` could not be judged: {outcome}");
-                    return Some((name.clone(), why));
+                    found.push((name.clone(), why));
                 }
             }
         }
-        None
+        found
     }
 
     /// What every verdict but a failure rests on besides the program: the bounds the search kept
@@ -1126,6 +1251,12 @@ impl<'p> Explorer<'p> {
                 break;
             };
             if self.has_crossed {
+                return (Verdict::Incomplete, String::new());
+            }
+            if self.has_failed_enough() {
+                return self.failed(true);
+            }
+            if self.seen.len() >= self.most {
                 return (Verdict::Incomplete, String::new());
             }
             if current % 10_000 == 0 && current > 0 {
@@ -1282,9 +1413,8 @@ impl<'p> Explorer<'p> {
                                 labels(&machine, &blocked)
                             );
                             let expect = Expect::BlockedAtEnd(outcome);
-                            return (Verdict::Fail, self.counterexample(&why, script, expect));
-                        }
-                        if let Some(failure) = self.judge_end(&mut machine, current, script, outcome) {
+                            self.fail(String::from("BLOCKED FOREVER"), &why, script, expect);
+                        } else if let Some(failure) = self.judge_end(&mut machine, current, script, outcome) {
                             return failure;
                         }
                         self.endings += 1;
@@ -1297,8 +1427,9 @@ impl<'p> Explorer<'p> {
                         };
                         let mut script = if entry.is_some() { self.path(current) } else { Vec::new() };
                         script.extend_from_slice(&reached.picks);
-                        let expect = Expect::Ending(outcome);
-                        return (Verdict::Fail, self.counterexample(&why, script, expect));
+                        let claim = format!("{why}: {}", reached.machine.last_words());
+                        self.keep(reached.machine, reached.is_shared);
+                        self.fail(claim, &why, script, Expect::Ending(outcome));
                     }
                     None => match self.admit(reached, current, length, child_sleep, use_por, &mut frontier) {
                         Err(report) => return report,
@@ -1341,8 +1472,9 @@ impl<'p> Explorer<'p> {
             "rebuilding states replayed {} steps and {} of the {} statements",
             self.rebuilt_steps, self.rebuilt_statements, self.statements
         );
-        if let Some(report) = self.live() {
-            return (Verdict::Fail, report);
+        self.live();
+        if !self.failures.is_empty() {
+            return self.failed(false);
         }
         let mode = if self.exploration.is_fine { "fine" } else { "coarse" };
         if self.is_bounded {
@@ -1398,7 +1530,9 @@ impl<'p> Explorer<'p> {
         } else {
             String::from("every thread has ended")
         };
-        Some((Verdict::Fail, self.counterexample(&why, script, Expect::Deadlock)))
+        self.keep(machine, reached.is_shared);
+        self.fail(String::from("DEADLOCK"), &why, script, Expect::Deadlock);
+        None
     }
 
     /// Whether some thread can take a step from where the machine is, which it leaves there.
@@ -1457,7 +1591,7 @@ impl<'p> Explorer<'p> {
                 && (exploration.model.is_some() || !exploration.invariants.is_empty())
             {
                 let saved = machine.pause_for_predicate();
-                violation = self.violated(&mut machine).map(|(_, why)| why);
+                violation = self.violated(&mut machine).into_iter().next().map(|(_, why)| why);
                 machine.resume_after_predicate(saved);
             }
             if ending.is_some() || stuck || machine.picks_made() >= length {
@@ -1570,8 +1704,8 @@ impl<'p> Explorer<'p> {
         }
     }
 
-    fn violates(&self, machine: &mut Machine<'p>, name: &str) -> bool {
-        self.violated(machine).is_some_and(|(found, _)| found == name)
+    fn violates(&mut self, machine: &mut Machine<'p>, name: &str) -> bool {
+        self.false_ones(machine, false).iter().any(|(found, _)| found == name)
     }
 }
 
@@ -1612,6 +1746,20 @@ fn splitting(exploration: &Exploration) -> Vec<String> {
         .filter(|path| !NEVER_HOLDING.contains(&path.as_str()))
         .cloned()
         .collect()
+}
+
+/// A claim's name as its model writes it, from what a report calls it.
+fn claim_name(shown: &str) -> String {
+    let path = shown.trim_start_matches("eventually always ").split([' ', ',']).next().unwrap_or(shown);
+    let item = path.rsplit("::").next().unwrap_or(path);
+    let prefixes = ["__dg_invariant__", "__dg_from__", "__dg_to__", "__dg_refines_map__"];
+    match prefixes.iter().find_map(|prefix| item.strip_prefix(*prefix)) {
+        Some(name) => match name.rsplit_once("__") {
+            Some((base, digits)) if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) => String::from(base),
+            _ => String::from(name),
+        },
+        None => String::from(shown),
+    }
 }
 
 /// Runs a machine by its script until it has made the first `length` picks, and then `more` steps.

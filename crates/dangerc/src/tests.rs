@@ -1227,6 +1227,8 @@ fn verdict_of_handles_mir_explorer_outputs() {
         crate::verdict_of("thread 'main' panicked at 'attempt to add with overflow'"),
         Some(Verdict::Overflow)
     );
+    assert_eq!(crate::verdict_of("panicked at m.dg:9:5:\nattempt to subtract with overflow\n"), Some(Verdict::Overflow));
+    assert_eq!(crate::verdict_of("panicked at m.dg:9:5:\nassertion failed: a != 2\n"), Some(Verdict::Assertion));
     assert_eq!(crate::verdict_of("RESULT: PASS, 42 states, 80 transitions"), Some(Verdict::Pass));
 }
 
