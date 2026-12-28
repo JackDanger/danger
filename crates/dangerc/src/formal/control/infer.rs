@@ -1499,8 +1499,10 @@ impl Search<'_, '_> {
         out.into_iter().collect()
     }
 
-    /// The state of the model that `z3` holds.
-    fn example(&self, z3: &mut Solver, declared: &mut Set) -> Result<Option<String>, Halt> {
+    /// The state of the model that `z3` holds. What it declares goes with the scope of the question, so
+    /// `declared` stays as it is.
+    fn example(&self, z3: &mut Solver, declared: &Set) -> Result<Option<String>, Halt> {
+        let mut declared = declared.clone();
         let mut asked: Vec<T> = Vec::new();
         stuck::state(&self.terms, self.system, &self.names, &mut |t| {
             asked.push(t);
@@ -1508,7 +1510,7 @@ impl Search<'_, '_> {
         });
         let mut text = String::new();
         for t in &asked {
-            self.terms.declare(*t, declared, &mut text);
+            self.terms.declare(*t, &mut declared, &mut text);
         }
         z3.send(&text)?;
         if z3.check(self.meter)? != Verdict::Sat {

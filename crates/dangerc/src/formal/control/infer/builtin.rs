@@ -485,7 +485,7 @@ impl Search<'_, '_> {
             let safe = self.terms.not(site.when);
             let example = match self.refute(&mut z3, &[safe], &mut declared) {
                 Ok(Verdict::Unsat) => None,
-                Ok(Verdict::Sat) if shown => Some(self.example(&mut z3, &mut declared).ok().flatten()),
+                Ok(Verdict::Sat) if shown => Some(self.example(&mut z3, &declared).ok().flatten()),
                 Ok(_) | Err(Halt::Work) => Some(None),
                 Err(halt) => return Err(halt),
             };
@@ -668,7 +668,7 @@ impl Search<'_, '_> {
                         free = true;
                         break;
                     }
-                    Ok(Verdict::Sat) => example = self.example(&mut z3, &mut declared).ok().flatten(),
+                    Ok(Verdict::Sat) => example = self.example(&mut z3, &declared).ok().flatten(),
                     Ok(Verdict::Unknown) | Err(Halt::Work) => {}
                     Err(halt) => return Err(halt),
                 }
