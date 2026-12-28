@@ -1,0 +1,80 @@
+name: backends
+on:
+  schedule:
+    - cron: "41 7 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: First seed, to repeat a run that failed
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: backends
+jobs:
+  compare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      RATTLE: ${{ github.workspace }}/rattle/rattle/build/fast/rattle
+      RATTLE_SOURCES: ${{ github.workspace }}/rattle/rattle
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install what the toolchain's build and the LLVM back end need
+        run: |
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/llvm.asc > /dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-19.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19 pkg-config file qemu-user
+          env -C rattle/antt rustup target add x86_64-unknown-linux-musl
+      - name: Fetch the last released toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir seed
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'danger-rattle-*-x86_64-unknown-linux-gnu.tar.gz' --dir seed
+          tar -xzf seed/*.tar.gz -C seed
+      - name: Build the toolchain of this commit with it
+        run: |
+          env -C rattle/rattle bash dev/fastloop.sh "$(find "$GITHUB_WORKSPACE/seed" -type f -name rattle -perm -111 | head -n 1)"
+          bash scripts/build-toolchain.sh
+      - name: Build what runs on ARM hardware
+        run: |
+          bash scripts/arm-hardware.sh build arm
+          cp scripts/arm-hardware.sh arm/
+          tar -czf arm.tar.gz -C arm .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm
+          path: arm.tar.gz
+          if-no-files-found: error
+      - name: Compare the optimizer's output and the runtime's messages on every back end
+        env:
+          GIVEN: ${{ inputs.seed }}
+          RUN: ${{ github.run_number }}
+          DANGER_OPTIMIZER_PROGRAMS: 25
+        run: |
+          [[ "$GIVEN" =~ ^[0-9]*$ ]]
+          export DANGER_SOUNDNESS_SEED="${GIVEN:-$((1000000 + RUN * 1000))}"
+          echo "First seed: $DANGER_SOUNDNESS_SEED" >> "$GITHUB_STEP_SUMMARY"
+          cargo test --release -p dangerc --test optimizer --test out_of_stack -- --ignored --nocapture
+
+  arm:
+    needs: compare
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arm
+      - name: Look for an outcome that the orderings forbid
+        shell: bash
+        run: |
+          mkdir arm
+          tar -xzf arm.tar.gz -C arm
+          lscpu | tee -a "$GITHUB_STEP_SUMMARY"
+          bash arm/arm-hardware.sh run arm | tee -a "$GITHUB_STEP_SUMMARY"

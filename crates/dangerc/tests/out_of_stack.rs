@@ -5,12 +5,13 @@
 //! `rattle`, `rattle-o3` and `llvm`, and `TARGETS` to some of `x86-64` and `aarch64`.
 #![cfg(target_os = "linux")]
 
+#[path = "support/backends.rs"]
+mod backends;
 #[path = "support/start.rs"]
 mod start;
 
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
-use std::process::Command;
 
 const PROGRAM: &str = r#"use std::hint::black_box;
 
@@ -50,11 +51,6 @@ const MEMORY: &str = "the program ran out of memory, or used a type that is too 
 const SIGILL: i32 = 4;
 const SIGTRAP: i32 = 5;
 
-fn chosen<'a>(name: &str, all: &[&'a str]) -> Vec<&'a str> {
-    let wanted = std::env::var(name).ok();
-    all.iter().copied().filter(|it| wanted.as_ref().is_none_or(|w| w.split(',').any(|w| w == *it))).collect()
-}
-
 #[test]
 #[ignore = "needs a Rattle toolchain"]
 fn the_runtime_names_what_ran_out() {
@@ -62,16 +58,16 @@ fn the_runtime_names_what_ran_out() {
     fs::create_dir_all(&root).unwrap();
     let source = root.join("empty.rs");
     fs::write(&source, PROGRAM).unwrap();
-    for backend in chosen("BACKENDS", &["rattle", "rattle-o3", "llvm"]) {
-        for target in chosen("TARGETS", &["x86-64", "aarch64"]) {
+    for backend in backends::chosen("BACKENDS", &["rattle", "rattle-o3", "llvm"]) {
+        for target in backends::chosen("TARGETS", &["x86-64", "aarch64"]) {
             let program = root.join(format!("{backend}-{target}"));
             let built = start::with_toolchain()
+                .env("DANGER_NO_DAEMON", "1")
                 .args(["build", "--unproved", "--backend", backend, "--target", target, "-o"])
                 .args([&program, &source])
                 .output()
                 .unwrap();
             assert!(built.status.success(), "{backend} {target}: {}", String::from_utf8_lossy(&built.stderr));
-            let native = target.replace('-', "_") == std::env::consts::ARCH;
             for (case, signal, says) in [
                 ("deep", Some(SIGTRAP), STACK),
                 ("wide", Some(SIGTRAP), STACK),
@@ -80,14 +76,7 @@ fn the_runtime_names_what_ran_out() {
                 ("panic", Some(SIGILL), "on purpose"),
                 ("none", None, ""),
             ] {
-                let mut run = if native {
-                    Command::new(&program)
-                } else {
-                    let mut run = Command::new(format!("qemu-{}", target.replace('-', "_")));
-                    run.arg(&program);
-                    run
-                };
-                let ended = run.arg(case).output().unwrap();
+                let ended = backends::start(&program, target).arg(case).output().unwrap();
                 let printed = String::from_utf8_lossy(&ended.stderr);
                 assert_eq!(ended.status.signal(), signal, "{backend} {target} {case}: {printed}");
                 assert!(printed.contains(says), "{backend} {target} {case}: {printed}");

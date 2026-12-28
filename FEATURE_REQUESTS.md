@@ -53,8 +53,6 @@ Where one does not hold yet, the gap is a request below.
   (`crates/dangerc/src/facts.rs`). "Only one writer", "this lock is held" and "this index is in
   range" could remove atomics, locks and bounds checks. Done when a program runs measurably faster
   for each kind of fact.
-- **Check the optimizer on every back end.** `flow.rs` and `reduction.rs` are tested through rustc.
-  Their output through the LLVM and Rattle back ends is not tested.
 
 ### Superset of Rust and Rattle
 

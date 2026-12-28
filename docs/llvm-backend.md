@@ -571,6 +571,11 @@ ends and the interpreter's checksum, so the spike emits no debug info.
 
 ## Differential tests
 
+`cargo test --release -p dangerc --test optimizer -- --ignored` compares what Danger's own optimizer
+writes for a `.dg` file: random counting loops against answers worked out by the test, and one program
+for each other short form. It builds each with rustc, Rattle, Rattle O3 and LLVM, for x86-64 and
+AArch64. `BACKENDS` and `TARGETS` limit it. The `backends` workflow runs it each day on new seeds.
+
 `tools/mir-llvm/differential.sh` runs each program in `tools/mir-llvm/tests/programs/` through:
 
 - Rattle dev
