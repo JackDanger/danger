@@ -166,7 +166,7 @@ impl Talk {
         for k in 0..self.owed.len() {
             match self.owed[k].clone() {
                 Answer::Lines(lines) => lines.iter().try_for_each(|line| differ(line, &self.hear(guard)?))?,
-                Answer::Values(values) => differ(&values.join(" "), &self.model(guard)?.join(" "))?,
+                Answer::Values(values) => differ(&values.join(" "), &pairs(&self.model(guard)?).join(" "))?,
             }
         }
         self.owed.clear();
@@ -201,13 +201,13 @@ impl Talk {
         Ok(line)
     }
 
-    /// Reads the values of a model up to a line that says `end`.
-    fn model(&mut self, guard: Instant) -> Result<Vec<String>, Halt> {
+    /// Reads what Z3 says of a model up to a line that says `end`.
+    fn model(&mut self, guard: Instant) -> Result<String, Halt> {
         let mut text = String::new();
         loop {
             let line = self.hear(guard)?;
             if line == "end" {
-                return Ok(pairs(&text));
+                return Ok(text);
             }
             text.push_str(&line);
             text.push(' ');
@@ -220,9 +220,10 @@ impl Talk {
         if !self.known.is_empty() {
             return Ok(std::mem::take(&mut self.known).into());
         }
-        self.heard = self.model(guard)?;
+        let said = self.model(guard)?;
+        self.heard = pairs(&said);
         if self.heard.len() != count {
-            return Err(Halt::Failed(format!("unexpected z3 model of {count} terms: {}", self.heard.join(" "))));
+            return Err(Halt::Failed(format!("unexpected z3 model of {count} terms: {}", said.chars().take(400).collect::<String>())));
         }
         self.understood()?;
         Ok(std::mem::take(&mut self.heard))

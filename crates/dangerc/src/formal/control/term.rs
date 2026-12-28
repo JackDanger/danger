@@ -582,7 +582,7 @@ impl Terms {
         out.into_iter().map(|(_, map, key)| (map, key)).collect()
     }
 
-    /// The constants that `t` depends on.
+    /// The constants that `t` depends on, and what a `lambda` in it binds.
     pub fn free(&self, t: T) -> Vec<T> {
         let (mut seen, mut out, mut stack) = (Set::default(), Vec::new(), vec![t]);
         while let Some(t) = stack.pop() {
@@ -1228,6 +1228,19 @@ mod tests {
                 assert_eq!(terms.word(read, &mut memo, &mut pick), terms.word(plain, &mut memo, &mut pick), "seed {seed} at J={a} c={b}");
             }
         }
+    }
+
+    /// A script declares no such constant, so Z3 refuses a whole question that asks for its value.
+    #[test]
+    fn what_a_lambda_binds_is_no_constant() {
+        let mut terms = Terms::default();
+        let word = Sort::Scalar(Scalar::Bv(64));
+        let (k, n, at) = (terms.fresh("k", word), terms.fresh("n", word), terms.fresh("at", word));
+        let body = terms.bin("bvadd", k, n);
+        let array = terms.lambda(k, body);
+        let same = terms.eq(array, array);
+        let read = terms.select(array, at);
+        assert_eq!(terms.constants(&[same, read]), [n, at]);
     }
 
     #[test]

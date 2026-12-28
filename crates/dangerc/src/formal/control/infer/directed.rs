@@ -1131,9 +1131,8 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             Verdict::Unknown => Answer::Unknown,
             Verdict::Sat => {
                 let state: Set = stage.before.asked.iter().map(|a| a.0).collect();
-                let mut drawn: Vec<T> = query.given.iter().chain(&query.shown).flat_map(|t| search.terms.free(*t)).collect();
-                drawn.sort_unstable();
-                drawn.dedup();
+                // Not what a `lambda` binds: Z3 refuses the whole question if it names one.
+                let mut drawn = search.terms.constants(&query.given.iter().chain(&query.shown).copied().collect::<Vec<T>>());
                 drawn.retain(|t| !state.contains(t) && !search.terms.is_array(*t));
                 let asked = stage.before.asked.iter().chain(&stage.after.asked).map(|(t, _)| t).chain(&drawn);
                 let names: Vec<String> = asked.map(|t| search.terms.text(*t)).collect();
