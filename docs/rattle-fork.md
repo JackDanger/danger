@@ -499,6 +499,23 @@ them into one workflow.
 - **Effect:** editing a predicate rebuilds only the predicate, and editing one process rebuilds
   only its step table.
 
+### Incremental builds
+
+`rattle build --incremental` has to give what a build from nothing gives, and it changes two things
+for that to take 10 to 50 ms in a package of 100,000 lines:
+
+- **Computed values are kept** (`driver/src/evaluate/remembered.rt`). A constant or a static that took
+  many steps to compute is kept with the MIR that it leads to. A later round that has the same MIR
+  takes the value. Nothing tracks which edits matter: the comparison itself decides.
+- **More edits are made in place** (`resolve/src/update.rt`). An edit of the statements around the
+  items in a function's body only moves those items. The crate resolves again if an edit changes such
+  an item, the blocks around it, or a variable that could hide a name from it.
+
+To check a change to either, build `compiler/driver/tests/random_edits` and the program that
+`tests/generate` writes. It edits three crates at random and compares each rebuild with a clean one.
+`crates/dangerc/tests/incremental.rs` covers the same through `danger build`, and
+`crates/dangerc/tests/edit_speed.rs` holds edits of large packages to 100 ms.
+
 ### F6: proofs
 
 **What the existing proofs already cover:**

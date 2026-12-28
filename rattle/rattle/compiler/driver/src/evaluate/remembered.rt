@@ -1,0 +1,188 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! The values that earlier rounds of an incremental build computed.
+//!
+//! An edit has more lowered again than it changes, up to the whole crate, and computing one table may
+//! take longer than all the rest of the round. A value depends on nothing but the MIR that its entry
+//! leads to, so it is kept with that MIR. A round that gets the same MIR takes the value.
+
+use super::Target;
+use super::program::PartialProgram;
+use crate::back::mentions::{add_of_constant, add_terms};
+use base::ItemId;
+use limits::MIN_REMEMBERED_STEPS;
+use mir::{
+    AllStatements, Declaration, FunctionRef, ImplConstant, PackedDeclaration, PackedFunction, Rvalue,
+    Statement,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+#[derive(Drop)]
+pub struct Remembered {
+    by_static: Mutex<HashMap<ItemId, Arc<Value>>>,
+}
+
+#[derive(Drop)]
+pub(super) struct Value {
+    target: Target,
+    entry: PackedFunction,
+    /// All that the program had of what the entry leads to. The entry's own MIR names the first.
+    used: Vec<(ItemId, Mir)>,
+    pub(super) steps: u64,
+    pub(super) declaration: PackedDeclaration,
+    pub(super) has_chosen_nan: bool,
+}
+
+/// What a program has for an id.
+#[derive(Clone, Drop)]
+pub(super) enum Mir {
+    Function(PackedFunction),
+    Declaration(PackedDeclaration),
+}
+
+impl Mir {
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Mir::Function(a), Mir::Function(b)) => a.is_same(b),
+            (Mir::Declaration(a), Mir::Declaration(b)) => a.is_same(b),
+            _ => false,
+        }
+    }
+
+    fn add_named(&self, out: &mut Vec<ItemId>) {
+        match self {
+            Mir::Function(it) => add_named_in(it, out),
+            Mir::Declaration(it) => add_named_by(&it.get(), out),
+        }
+    }
+}
+
+/// A value that may be the one to compute now, and how much of its MIR has been loaded.
+#[derive(Drop)]
+pub(super) struct Candidate {
+    value: Arc<Value>,
+    next: usize,
+}
+
+impl Candidate {
+    pub(super) fn steps(&self) -> u64 {
+        self.value.steps
+    }
+
+    /// The next id that the program has to have.
+    pub(super) fn next_missing(&mut self, program: &PartialProgram) -> Option<ItemId> {
+        while let Some((id, _)) = self.value.used.get(self.next) {
+            self.next += 1;
+            if program.mir(*id).is_none() {
+                return Some(*id);
+            }
+        }
+        None
+    }
+
+    /// The value, if the program has the same MIR for it.
+    pub(super) fn confirm(self, program: &PartialProgram) -> Option<Arc<Value>> {
+        let is_same = self
+            .value
+            .used
+            .iter()
+            .all(|(id, old)| matches!(program.mir(*id), Some(new) if new.is_same(old)));
+        is_same.then_some(self.value)
+    }
+}
+
+impl Remembered {
+    pub fn new() -> Self {
+        Remembered {
+            by_static: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(super) fn find(&self, target: Target, entry: &PackedFunction) -> Option<Candidate> {
+        let value = self.by_static.lock().get(&target.id)?.clone();
+        let is_same = value.target.writable == target.writable
+            && value.target.may_read_cells == target.may_read_cells
+            && value.entry.is_same(entry);
+        is_same.then_some(Candidate { value, next: 0 })
+    }
+
+    /// Leaves out a value that is as quick to compute as to look up.
+    pub(super) fn add(
+        &self,
+        target: Target,
+        entry: PackedFunction,
+        program: &PartialProgram,
+        steps: u64,
+        declaration: &PackedDeclaration,
+        has_chosen_nan: bool,
+    ) {
+        if steps < MIN_REMEMBERED_STEPS {
+            return;
+        }
+        let value = Value {
+            target,
+            used: all_used(target.id, &entry, program),
+            entry,
+            steps,
+            declaration: declaration.clone(),
+            has_chosen_nan,
+        };
+        self.by_static.lock().insert(target.id, Arc::new(value));
+    }
+}
+
+/// The interpreter makes up no id, so it reads nothing but what this finds.
+fn all_used(own: ItemId, entry: &PackedFunction, program: &PartialProgram) -> Vec<(ItemId, Mir)> {
+    let (mut used, mut ids, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+    seen.insert(own);
+    add_named_in(entry, &mut ids);
+    while let Some(id) = ids.pop() {
+        if seen.insert(id)
+            && let Some(mir) = program.mir(id)
+        {
+            mir.add_named(&mut ids);
+            used.push((id, mir.clone()));
+        }
+    }
+    used
+}
+
+fn add_named_in(function: &PackedFunction, out: &mut Vec<ItemId>) {
+    let function = function.get();
+    add_terms(function.generics.terms.clone(), out);
+    for statement in AllStatements::new(function.body.clone()) {
+        match statement {
+            Statement::Call(_, FunctionRef::Function(id, _), _)
+            | Statement::Assign(_, Rvalue::FunctionPointer(FunctionRef::Function(id, _)))
+            | Statement::Assign(_, Rvalue::CFunctionPointer(id))
+            | Statement::Assign(_, Rvalue::StaticPointer(id))
+            | Statement::Assign(_, Rvalue::ThreadLocalPointer(id)) => out.push(id),
+            Statement::WithWitness(_, _, terms, _, _) => add_terms(terms, out),
+            _ => {}
+        }
+    }
+}
+
+fn add_named_by(declaration: &Declaration<'_>, out: &mut Vec<ItemId>) {
+    match declaration {
+        Declaration::Type(it) => add_terms(it.generics.terms.clone(), out),
+        Declaration::ThreadLocal(it) => add_terms(it.terms.clone(), out),
+        Declaration::Static(it) => {
+            add_terms(it.terms.clone(), out);
+            add_of_constant(&it.initial, out);
+        }
+        Declaration::Impl(it) => {
+            add_terms(it.generics.terms.clone(), out);
+            for method in it.methods.clone() {
+                out.push(method.function);
+            }
+            for constant in it.constants.clone() {
+                if let ImplConstant::InStatic(id) = constant {
+                    out.push(id);
+                }
+            }
+        }
+    }
+}

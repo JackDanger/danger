@@ -1,11 +1,13 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Computes an item's values, by running their MIR in the interpreter. What a run needs is lowered on
 //! demand and outside the engine, so any pass on any thread can ask for a value.
 
 pub mod drops;
 mod program;
+pub mod remembered;
 
 use crate::checked::{Output, name_of};
 use crate::constants::Site;
@@ -23,6 +25,7 @@ use limits::{Limit, MIN_LOADING_STEPS, TRIAL_CREDIT, TRIAL_STEPS};
 use lower::{Context, Lowered};
 use mir::{AbortKind, Constant, Declaration, PackedDeclaration, PackedFunction};
 use program::PartialProgram;
+use remembered::Candidate;
 use std::collections::{HashMap, HashSet};
 use types::{ItemKind, Items, LangItem, Tested, WideBits};
 
@@ -63,7 +66,7 @@ impl Loaded {
     pub fn new(scope: &Scope) -> Self {
         Loaded {
             outputs: HashMap::new(),
-            program: PartialProgram::new(scope.computing.limits),
+            program: program_for(scope),
             simple_types: SimpleTypes::new(),
             allowance: None,
             with_chosen_nans: HashSet::new(),
@@ -129,6 +132,10 @@ pub struct Run {
     /// In reverse order.
     pending: Vec<Pending>,
     current: Option<Target>,
+    /// The function that computes the current one, if its value may be remembered.
+    entry: Option<PackedFunction>,
+    /// What an earlier round gave the current one.
+    candidate: Option<Candidate>,
     /// The first of the owner's declarations in the output that the program lacks.
     first_new: usize,
     /// The first of the owner's functions in the output.
@@ -161,6 +168,8 @@ impl Run {
             owner,
             pending: statics,
             current: None,
+            entry: None,
+            candidate: None,
             first_new: first,
             first_function,
             next_kept: 0,
@@ -179,7 +188,7 @@ impl Run {
 
     /// Keeps its statics from other runs.
     pub fn isolate(&mut self, scope: &Scope) {
-        self.private = Some(Box::new(PartialProgram::new(scope.computing.limits)));
+        self.private = Some(Box::new(PartialProgram::new(scope.computing.limits, false)));
     }
 
     /// Adds the statics to `out`, or gives an item to lower and pass to [`Run::end_loading`] first.
@@ -193,6 +202,12 @@ impl Run {
     ) -> Result<Option<&'a Site>, Error> {
         while let Some(target) = self.target(scope, scratch, loaded, out) {
             self.is_blocked = false;
+            if let Some(site) = self.load_for_candidate(scope, scratch, tested, loaded, out) {
+                return Ok(Some(site));
+            }
+            if self.recall(loaded, target, out) {
+                continue;
+            }
             if let Some(site) = self.load_ahead(scope, scratch, tested, loaded) {
                 return Ok(Some(site));
             }
@@ -223,7 +238,10 @@ impl Run {
                     scratch.evaluation_reads.push(target.id);
                     match self.find_kept(scope, target.id) {
                         Some(declaration) => out.declare_packed(target.id, declaration),
-                        None => self.start(loaded, target, function, out),
+                        None => {
+                            self.note_entry(scope, loaded, target, &function);
+                            self.start(loaded, target, function, out);
+                        }
                     }
                 }
             }
@@ -247,6 +265,72 @@ impl Run {
             }
         }
         None
+    }
+
+    /// The interpreter needn't run at all if an earlier round ran this on the same MIR.
+    fn note_entry(
+        &mut self,
+        scope: &Scope,
+        loaded: &Loaded,
+        target: Target,
+        function: &PackedFunction,
+    ) {
+        (self.entry, self.candidate) = (None, None);
+        if let Some(remembered) = &scope.computing.remembered
+            && self.private.is_none()
+        {
+            self.entry = Some(function.clone());
+            // Loading for an item that is itself loaded ahead would lose count of what that may cost.
+            if loaded.allowance.is_none() {
+                self.candidate = remembered.find(target, function);
+            }
+        }
+    }
+
+    /// Loads what the candidate's value came from, or drops the candidate. It may cost as much as it saves.
+    fn load_for_candidate<'a>(
+        &mut self,
+        scope: &'a Scope,
+        scratch: &mut Scratch,
+        tested: &mut Tested<'_>,
+        loaded: &mut Loaded,
+        out: &Lowered,
+    ) -> Option<&'a Site> {
+        let mut candidate = self.candidate.take()?;
+        while let Some(id) = candidate.next_missing(&loaded.program) {
+            if self.load_own(loaded, id, out) {
+                continue;
+            }
+            if owner_of(scope, scratch, id) == self.owner {
+                return None;
+            }
+            match self.load(scope, scratch, tested, loaded, id) {
+                Ok(Some(site)) if scratch.loading.insert(site.member.id) => {
+                    loaded.allowance = Some(self.credit.saturating_add(candidate.steps()));
+                    self.candidate = Some(candidate);
+                    return Some(site);
+                }
+                Ok(None) => {}
+                _ => return None,
+            }
+        }
+        self.candidate = Some(candidate);
+        None
+    }
+
+    fn recall(&mut self, loaded: &mut Loaded, target: Target, out: &mut Lowered) -> bool {
+        let Some(candidate) = self.candidate.take() else {
+            return false;
+        };
+        let Some(value) = candidate.confirm(&loaded.program) else {
+            return false;
+        };
+        if value.has_chosen_nan {
+            loaded.with_chosen_nans.insert(target.id);
+        }
+        out.declare_packed(target.id, value.declaration.clone());
+        self.current = None;
+        true
     }
 
     fn start(&mut self, loaded: &mut Loaded, target: Target, entry: PackedFunction, out: &Lowered) {
@@ -302,6 +386,12 @@ impl Run {
                 return Err(stopped(Stop::Unrepeatable));
             }
             Ok(declaration) => {
+                if let Some(entry) = self.entry.take()
+                    && let Some(remembered) = &scope.computing.remembered
+                {
+                    let program = &loaded.program;
+                    remembered.add(target, entry, program, steps, &declaration, has_chosen_nan);
+                }
                 out.declare_packed(target.id, declaration);
                 if has_chosen_nan {
                     loaded.with_chosen_nans.insert(target.id);
@@ -429,6 +519,11 @@ impl Run {
         }
         Ok(())
     }
+}
+
+fn program_for(scope: &Scope) -> PartialProgram {
+    let computing = &scope.computing;
+    PartialProgram::new(computing.limits, computing.remembered.is_some())
 }
 
 fn options_for(items: &Items, target: Target) -> Options {

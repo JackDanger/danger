@@ -1,10 +1,12 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Applying an edit to one file's plain functions, without resolving the crate again.
 //!
-//! A plain function is in a module or an inherent impl, isn't `async`, `const` or a test, has no item in
-//! its body and returns no `impl Trait`. No header depends on one, unless it is imported.
+//! A plain function is in a module or an inherent impl, isn't `async`, `const` or a test, and returns no
+//! `impl Trait`. No header depends on one, unless it is imported. The items in a function's body have to
+//! stay as they are, but what is around them may change.
 //!
 //! `file` handles more kinds of edit, at more cost, and `dependencies` those to other crates.
 
@@ -19,7 +21,7 @@ mod moved;
 ghost { from Rattle.resolve.specs.Terms use HasItem };
 ghost { from RattleLemmas.Options use IfSome };
 
-use crate::collect::blocks::body_with_items;
+use crate::collect::blocks::{body_with_items, moved_items};
 use crate::collect::{Declared, FileId, Kind, Source, check_attributes, visibility};
 use crate::definitions::Home;
 use crate::inferred::with_implied_lifetimes;
@@ -27,6 +29,7 @@ use crate::names::{Binding, Namespace, Target};
 use crate::resolver::interfaces::is_in_doubt;
 use crate::{Changes, Definitions, Error, Location, attributes, headers};
 use base::{ItemId, Name, Span};
+use changes::MovedInside;
 use std::collections::{HashMap, HashSet};
 use syntax::ItemKind as Written;
 use types::proved::Inference;
@@ -46,6 +49,7 @@ impl Definitions {
         let edit = Edit::plan(self, old, located, new)?;
         let mut changes = Changes::none();
         changes.is_of_functions = true;
+        changes.moved_inside = edit.moved_inside;
 
         for &id in &edit.removed {
             changes.add(id);
@@ -97,6 +101,7 @@ struct Edit<'s> {
     /// Each inherent impl, with its members now.
     impls: Vec<Item>,
     locations: Vec<Location<'s>>,
+    moved_inside: Vec<MovedInside>,
 }
 
 impl<'s> Edit<'s> {
@@ -106,12 +111,12 @@ impl<'s> Edit<'s> {
         located: &[(ItemId, Span)],
         new: Source<'s>,
     ) -> Option<Edit<'s>> {
-        let (before, after) = (Contents::of(old)?, Contents::of(new)?);
+        let (before, after) = (Contents::of(definitions, old)?, Contents::of(definitions, new)?);
         if before.has_extern_block() || after.has_extern_block() || definitions.changes_claim(new) {
             return None;
         }
 
-        if definitions.depends_on_macros(old) || definitions.depends_on_macros(new) {
+        if definitions.has_line_or_rename(old) || definitions.has_line_or_rename(new) {
             return None;
         }
 
@@ -123,7 +128,9 @@ impl<'s> Edit<'s> {
         }
 
         let by_start = before.match_others(&after)?;
+        let moved_inside = before.match_hoisting(&after)?;
         let mut edit = Edit {
+            moved_inside,
             removed: Vec::new(),
             defined: Vec::new(),
             impls: Vec::new(),
@@ -330,6 +337,15 @@ fn check_unimported(definitions: &Definitions, home: Home, name: &str) -> Option
 struct Contents<'s> {
     functions: Vec<Entry<'s>>,
     others: Vec<Entry<'s>>,
+    /// The functions that have items in their bodies, which are sources of their own.
+    hoisting: Vec<Hoisting>,
+}
+
+/// An index into the plain functions, or else into the other items.
+#[derive(Clone, Copy, PartialEq)]
+enum Hoisting {
+    Plain(usize),
+    Other(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -367,16 +383,17 @@ impl<'s> Contents<'s> {
         found
     }
 
-    fn of(source: Source<'s>) -> Option<Self> {
+    fn of(definitions: &Definitions, source: Source<'s>) -> Option<Self> {
         let mut contents = Contents {
             functions: Vec::new(),
             others: Vec::new(),
+            hoisting: Vec::new(),
         };
-        contents.add_all(source)?;
+        contents.add_all(definitions, source)?;
         Some(contents)
     }
 
-    fn add_all(&mut self, source: Source<'s>) -> Option<()> {
+    fn add_all(&mut self, definitions: &Definitions, source: Source<'s>) -> Option<()> {
         let mut walk = crate::collect::nested::Nested::new(
             source.items(),
             (source.module(), None, true),
@@ -392,23 +409,27 @@ impl<'s> Contents<'s> {
                 header: "",
             };
             let (body, members, inner, is_plain_inside) = match item.kind() {
-                _ if source.needs_expanding(item) || body_with_items(item).is_some() => {
+                // An expansion has the whole of it, or a constant's value may depend on it.
+                _ if source.needs_expanding(item)
+                    || definitions.expands_early(item)
+                    || (item.is_const() && matches!(item.kind(), Written::Function(_))) =>
+                {
                     (None, None, module, false)
                 }
                 Written::Function(it)
                     if may_be_plain
                         && !headers::returns_impl_trait(it)
                         && !item.is_async()
-                        && !item.is_const()
                         && attributes::find(item.attributes(), "lang").is_none()
                         && attributes::find(item.attributes(), "test").is_none() => {
                     let body = it.body().map(|body| body.span());
                     entry.header = text_before(source.text(), item.span(), body)?;
+                    if body_with_items(item).is_some() {
+                        self.hoisting.push(Hoisting::Plain(self.functions.len()));
+                    }
                     self.functions.push(entry);
                     continue;
                 }
-                // A constant's value may depend on this body.
-                Written::Function(_) if item.is_const() => (None, None, module, false),
                 Written::Function(it) => (it.body().map(|body| body.span()), None, module, false),
                 Written::Module { name, items } => (None, items, module.child(name.as_str()), true),
                 Written::Impl(it) => (None, Some(it.members()), module, it.trait_path().is_none()),
@@ -423,6 +444,9 @@ impl<'s> Contents<'s> {
             entry.header = text_before(source.text(), item.span(), inside)?;
 
             let position = self.others.len();
+            if body.is_some() && body_with_items(item).is_some() {
+                self.hoisting.push(Hoisting::Other(position));
+            }
             self.others.push(entry);
             if members.is_some() {
                 walk.enter(origin.members(), (inner, Some(position), is_plain_inside));
@@ -445,6 +469,45 @@ impl<'s> Contents<'s> {
             }
         }
         order
+    }
+
+    /// Where the items in functions' bodies have moved to, if an edit did no more to any of them. The
+    /// other items have to match.
+    fn match_hoisting(&self, after: &Contents<'_>) -> Option<Vec<MovedInside>> {
+        if self.hoisting.len() != after.hoisting.len() {
+            return None;
+        }
+
+        let mut all = Vec::new();
+        for index in 0..self.hoisting.len() {
+            let (was, is) = (self.hoisting[index], after.hoisting[index]);
+            let (old, new) = (self.hoisted_from(was)?, after.hoisted_from(is)?);
+            let is_same = match (was, is) {
+                (Hoisting::Plain(_), Hoisting::Plain(_)) => old.key() == new.key(),
+                _ => was == is,
+            };
+            if !is_same {
+                return None;
+            }
+            if old.item.written().as_str() == new.item.written().as_str() {
+                continue;
+            }
+            for (from, to) in moved_items(old.item, new.item)? {
+                all.push(MovedInside {
+                    function: old.item.span().start(),
+                    from,
+                    to,
+                });
+            }
+        }
+        Some(all)
+    }
+
+    fn hoisted_from(&self, at: Hoisting) -> Option<Entry<'s>> {
+        match at {
+            Hoisting::Plain(index) => self.functions.get(index).copied(),
+            Hoisting::Other(index) => self.others.get(index).copied(),
+        }
     }
 
     /// If the other items are all the same, this gives the index of each by where it starts here.

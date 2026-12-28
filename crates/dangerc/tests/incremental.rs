@@ -232,6 +232,207 @@ fn incremental_cargo_edit_error_recovery_and_features() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Every file below `dir`, by its place there.
+fn files_below(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let (mut found, mut folders) = (std::collections::BTreeMap::new(), vec![dir.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap().flatten() {
+            if entry.path().is_dir() {
+                folders.push(entry.path());
+            } else {
+                found.insert(entry.path().strip_prefix(dir).unwrap().to_owned(), fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// The staged crates of the only package that was built with this target folder.
+fn staged(target: &Path) -> PathBuf {
+    let only = |dir: PathBuf| {
+        let mut all: Vec<PathBuf> = fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0)
+    };
+    only(only(target.join("danger-cargo")).join("inc-stage")).join("units")
+}
+
+/// A crate with a build script is staged, so an edit has to reach the copy. That must neither prepare
+/// the package again nor leave anything that preparing it afresh would not.
+#[test]
+fn an_edit_of_a_staged_crate_restages_one_file() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::create_dir_all(pkg.join("src/deep")).unwrap();
+    let write = |name: &str, text: &str| fs::write(pkg.join(name), text).unwrap();
+    write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n");
+    write("build.rs", "fn main() { println!(\"cargo:rerun-if-changed=note.txt\"); println!(\"cargo:rustc-env=NOTE={}\", std::fs::read_to_string(\"note.txt\").unwrap().trim()); }\n");
+    write("note.txt", "a\n");
+    write("src/deep/more.txt", "x");
+    let main = |value: u32| format!("mod deep;\n#[cfg(test)]\nmod tests {{ fn unused() {{}} }}\nfn main() {{ println!(\"{{}}:{{}}:{{}}\", env!(\"NOTE\"), deep::value(), {value}); }}\n");
+    write("src/main.rs", &main(1));
+    write("src/deep/mod.rs", "pub fn value() -> u32 { 10 }\n");
+
+    let build = |expected: &str, is_planned: bool| {
+        let out = run_danger(&["build", "--backend", "rattle", "--unproved", "--verbose"], &pkg, &target, &[]);
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{errors}");
+        let run = Command::new(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+        assert_eq!(errors.contains("fast plan hit"), is_planned, "{expected}: {errors}");
+    };
+    build("a:10:1", false);
+    build("a:10:1", true);
+    write("src/main.rs", &main(2));
+    build("a:10:2", true);
+    write("src/deep/mod.rs", "pub fn value() -> u32 { 20 }\n");
+    build("a:20:2", true);
+
+    let fresh = dir.join("fresh");
+    let out = run_danger(&["build", "--backend", "rattle", "--unproved"], &pkg, &fresh, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(files_below(&staged(&target)), files_below(&staged(&fresh)));
+
+    // These need more than the file that was edited.
+    write("src/deep/mod.rs", "pub fn value() -> usize { include_str!(\"more.txt\").len() }\n");
+    build("a:1:2", false);
+    write("src/deep/more.txt", "xyz");
+    build("a:3:2", false);
+    write("note.txt", "b\n");
+    build("b:3:2", false);
+    write("src/main.rs", &main(3));
+    build("b:3:3", true);
+
+    for target in [&target, &fresh] {
+        let _ = run_danger(&["daemon", "stop"], &pkg, target, &[]);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A table that the compiler computes is kept for as long as all that it is made of is the same.
+#[test]
+fn a_computed_table_outlives_edits_of_other_code() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    let write = |name: &str, text: &str| fs::write(pkg.join(name), text).unwrap();
+    write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let table = |start: u64, factor: u64, step: &str| {
+        format!(
+            "const START: u64 = {start};\n\
+             pub struct Mix {{ factor: u64 }}\n\
+             impl Mix {{ const fn next(&self, x: u64) -> u64 {{ x.wrapping_mul(self.factor) {step} }} }}\n\
+             static MIX: Mix = Mix {{ factor: {factor} }};\n\
+             const fn filled() -> [u64; 512] {{\n\
+             let mix = Mix {{ factor: {factor} }};\n\
+             let (mut all, mut i, mut x) = ([0; 512], 0, START);\n\
+             while i < 512 {{ let mut k = 0; while k < 400 {{ x = mix.next(x); k += 1; }} all[i] = x; i += 1; }}\n\
+             all }}\n\
+             pub static TABLE: [u64; 512] = filled();\n\
+             pub fn again() -> u64 {{ let mut x = START; let mut k = 0; while k < 512 * 400 {{ x = MIX.next(x); k += 1; }} x }}\n"
+        )
+    };
+    let main = |value: u32| {
+        format!(
+            "mod table;\nfn promoted() -> &'static [u32; 2] {{ &[{value}, 7] }}\n\
+             fn main() {{ const HERE: u32 = {value}; assert_eq!(promoted()[0], HERE);\n\
+             println!(\"{{HERE}} {{}}\", table::TABLE[511] == table::again()); }}\n"
+        )
+    };
+    write("src/table.rs", &table(1, 3, "^ 5"));
+    write("src/main.rs", &main(1));
+
+    let build = |expected: &str| {
+        let started = std::time::Instant::now();
+        let out = run_danger(&["build", "--backend", "rattle", "--unproved"], &pkg, &target, &[]);
+        let taken = started.elapsed();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+        taken
+    };
+    build("1 true");
+    let computed = [(2, 3, "^ 5"), (2, 11, "^ 5"), (2, 11, "^ 6")].map(|(start, factor, step)| {
+        write("src/table.rs", &table(start, factor, step));
+        build("1 true")
+    });
+    let kept = [2, 3, 4].map(|value| {
+        write("src/main.rs", &main(value));
+        build(&format!("{value} true"))
+    });
+    // The quickest of each, since the machine may be busy.
+    let (computed, kept) = (computed.iter().min().unwrap(), kept.iter().min().unwrap());
+    assert!(*kept < *computed / 2, "{kept:?} with the table kept, {computed:?} with it computed");
+
+    let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An edit of the statements around an item in a body moves the item. Each build after it has to give
+/// what a build from nothing does: the program's output, or the errors and where they are.
+#[test]
+fn edits_around_items_in_bodies_match_fresh_builds() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let mut text = String::from(
+        "macro_rules! constant { ($n:ident) => { const $n: u32 = 9; } }\n\
+         fn outer(x: u32) -> u32 { x + 1 }\n\
+         fn early() -> u32 {\n    constant!(NINE);\n    // early\n    NINE\n}\n\
+         fn sums(start: u32) -> u32 {\n    let mut sum = start;\n    // before\n\
+             \x20   const FACTOR: u32 = 3;\n\
+             \x20   fn inner(x: u32) -> u32 { outer(x) * FACTOR }\n\
+             \x20   // between\n\
+             \x20   if sum > 0 {\n        // deep\n        struct Pair(u32, u32);\n        let pair = Pair(1, FACTOR);\n        sum += pair.0 + pair.1;\n    }\n\
+             \x20   sum + inner(start)\n}\n\
+         fn main() { println!(\"{} {}\", sums(1), early()); }\n",
+    );
+    let build = |target: &Path| {
+        let out = run_danger(&["build", "--backend", "rattle", "--unproved"], &pkg, target, &[]);
+        if out.status.success() {
+            let run = Command::new(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim()).output().unwrap();
+            return String::from_utf8(run.stdout).unwrap();
+        }
+        let errors = String::from_utf8(out.stderr).unwrap();
+        errors.lines().filter(|line| !line.starts_with("danger: ")).map(|line| format!("{line}\n")).collect()
+    };
+    fs::write(pkg.join("src/main.rs"), &text).unwrap();
+    assert_eq!(build(&target).trim(), "11 9");
+    let edits = [
+        ("// before", "sum += 1;\n    sum += 1;", "13 9"),
+        ("outer(x: u32)", "outer(x: u64)", "main.rs:13:"),
+        ("// between", "sum += 2;\n", "main.rs:13:"),
+        ("outer(x: u64)", "outer(x: u32)", "15 9"),
+        ("// deep", "sum += 5;", "20 9"),
+        ("// early", "let _ = 1;", "20 9"),
+        ("sum += 5;", "let outer = 1; sum += outer;", "16 9"),
+        ("sum += 1;\n    sum += 1;", "let outer = 1; sum += outer;", "can't use the variables around it"),
+        ("let outer = 1; sum += outer;\n    const", "{ const EXTRA: u32 = 7; sum += EXTRA; }\n    const", "21 9"),
+        ("* FACTOR", "* FACTOR + 1", "22 9"),
+    ];
+    for (at, (old, new, expected)) in edits.into_iter().enumerate() {
+        assert!(text.contains(old), "{old}");
+        text = text.replacen(old, new, 1);
+        fs::write(pkg.join("src/main.rs"), &text).unwrap();
+        let (rebuilt, fresh) = (build(&target), build(&dir.join(format!("fresh{at}"))));
+        assert!(fresh.contains(expected), "{new}: {fresh}");
+        assert_eq!(rebuilt, fresh, "{new}");
+        let _ = run_danger(&["daemon", "stop"], &pkg, &dir.join(format!("fresh{at}")), &[]);
+    }
+    let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn incremental_standalone_rs_edits() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {

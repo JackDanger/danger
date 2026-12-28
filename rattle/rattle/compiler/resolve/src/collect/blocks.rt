@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Items in a function's body, or in the value of a constant or a static.
 //!
@@ -16,6 +17,7 @@ use crate::collect::{Collector, bind};
 use crate::error::Outcome;
 use crate::macros::{Site, SiteKind};
 use crate::names::{Namespace, Target};
+use crate::resolver::variables_near_items;
 use base::{ItemId, Span};
 use expansion::Origins;
 use std::collections::BTreeMap;
@@ -62,6 +64,15 @@ impl Blocks {
             }
         }
         None
+    }
+
+    fn has_same_paths(&self, other: &Self) -> bool {
+        self.modules.len() == other.modules.len()
+            && self
+                .modules
+                .iter()
+                .zip(other.modules.iter())
+                .all(|(a, b)| a.path.id() == b.path.id())
     }
 
     fn next_module(&self, function: &FullName, span: Span) -> BlockModule {
@@ -122,6 +133,46 @@ pub(crate) fn body_with_items<'s>(item: Item<'s>) -> Option<(Body<'s>, u32)> {
     } else {
         Some((body, written.span().start()))
     }
+}
+
+/// Where each item in a function's body started and starts, counted from the function's own start. It is
+/// `None` unless an edit left all of them, the blocks around them and the variables that could hide a
+/// function from them as they were.
+pub(crate) fn moved_items(old: Item<'_>, new: Item<'_>) -> Option<Vec<(u32, u32)>> {
+    let ((before, before_start), (after, after_start)) =
+        (body_with_items(old)?, body_with_items(new)?);
+    let any = FullName::root("body");
+    let blocks_before = Blocks::new(&any, before.block().all_with_items());
+    let blocks_after = Blocks::new(&any, after.block().all_with_items());
+    let (items_before, items_after) = (before.items(), after.items());
+    if !blocks_before.has_same_paths(&blocks_after)
+        || items_before.len() != items_after.len()
+        || variables_near_items(text_from(old, before_start)?, &before, &blocks_before)
+            != variables_near_items(text_from(new, after_start)?, &after, &blocks_after)
+    {
+        return None;
+    }
+
+    let mut moved = Vec::with_capacity(items_before.len());
+    for (was, is) in items_before.iter().zip(items_after.iter()) {
+        let (from, to) = (was.span().start(), is.span().start());
+        if was.written().as_str() != is.written().as_str()
+            || blocks_before.at(from).map(FullName::id) != blocks_after.at(to).map(FullName::id)
+        {
+            return None;
+        }
+        moved.push((
+            before_start.checked_add(from)?.checked_sub(old.span().start())?,
+            after_start.checked_add(to)?.checked_sub(new.span().start())?,
+        ));
+    }
+    Some(moved)
+}
+
+/// The item's text, from this position in the file on.
+fn text_from<'s>(item: Item<'s>, position: u32) -> Option<&'s str> {
+    let offset = position.checked_sub(item.span().start())?;
+    item.written().as_str().get(offset as usize..)
 }
 
 /// `item` starts `offset` into a function, which starts at `origin`.
