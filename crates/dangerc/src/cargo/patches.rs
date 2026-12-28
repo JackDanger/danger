@@ -705,10 +705,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "    fn as_bytes(&self) -> &[u8] {\n        unsafe { slice::from_raw_parts(self as *const Self as *const u8, mem::size_of_val(self)) }\n    }",
                         "    fn as_bytes(&self) -> &[u8] {\n        unreachable!(\"VarULE::as_bytes\")\n    }",
-                    )
-                    .replace(
-                        "        let bytesvec = self.as_bytes().to_owned().into_boxed_slice();\n        let bytesvec = mem::ManuallyDrop::new(bytesvec);\n        unsafe {\n            // Get the pointer representation\n            let ptr: *mut Self = Self::from_bytes_unchecked(&bytesvec) as *const Self as *mut Self;\n            assert_eq!(Layout::for_value(&*ptr), Layout::for_value(&**bytesvec));\n            // Transmute the pointer to an owned pointer\n            Box::from_raw(ptr)\n        }",
-                        "        unreachable!(\"VarULE::to_boxed\")",
                     );
             }
             if out.contains("assert_eq!(size_of::<*const V>(), size_of::<(*const u8, usize)>());") {
@@ -775,17 +771,12 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "mem::transmute::<&[u8], &Self>(bytes)",
                     )
                     .replace(
-                        "<VarZeroLengthlessSlice<[u8], Format>>::parse_bytes(LEN as u32, slice).map(|_| ())",
-                        "Ok(())",
-                    )
-                    .replace(
                         "unsafe impl EncodeAsVarULE<[u8]> for BlankSliceEncoder {",
                         "unsafe impl EncodeAsVarULE<&'static [u8]> for BlankSliceEncoder {\n    fn encode_var_ule_as_slices<R>(&self, _: impl FnOnce(&[&[u8]]) -> R) -> R { unreachable!() }\n    fn encode_var_ule_len(&self) -> usize { self.0 }\n    fn encode_var_ule_write(&self, _dst: &mut [u8]) {}\n}\n\nunsafe impl EncodeAsVarULE<[u8]> for BlankSliceEncoder {",
                     );
             }
             if out.contains("VarZeroSlice::fmt(self, f)") {
                 out = out
-                    .replace("VarZeroSlice::fmt(self, f)", "f.write_str(\"VarZeroVec\")")
                     .replace(
                         "let borrowed = VarZeroSlice::<T, F>::parse_bytes(slice)?;",
                         "let borrowed = VarZeroSlice::parse_bytes(slice)?;",
@@ -1007,27 +998,13 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "tract-core",
         markers: &[
             "anymap3::Map<dyn std::any::Any + Send>",
-            "pub fn new_with_options(",
-            "crate::plan::SimplePlan::new_with_options(self, options)",
             "type Param: ?Sized;",
             "type Param = [usize];",
-            "TypedOp::declutter_with_session",
-            "output.slice_mut(slice_info.as_ref()).assign(&input);",
-            "std::mem::transmute(Cow::Borrowed(c))",
-            "<Graph<F, O>>::is_source(",
         ],
         replacements: &[
             (
                 "anymap3::Map<dyn std::any::Any + Send>",
                 "anymap3::Map<Box<dyn std::any::Any + Send>>",
-            ),
-            (
-                "    pub fn new_with_options(",
-                "    pub fn build_arc(model: Arc<Graph<F, O>>, options: &RunOptions) -> TractResult<Arc<SimplePlan<F, O>>> {\n        Self::build(model, options).map(Arc::new)\n    }\n    pub fn new_with_options(",
-            ),
-            (
-                "crate::plan::SimplePlan::new_with_options(self, options)",
-                "crate::plan::SimplePlan::build_arc(Arc::new(self), options)",
             ),
             (
                 "    type Param: ?Sized;\n    fn resolve(&self, param: &Self::Param) -> TractResult<Concrete>;",
@@ -1043,22 +1020,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             ("Option<&S::Param>", "Option<&[usize]>"),
             ("    type Param = [usize];\n", ""),
-            (
-                "TypedOp::declutter_with_session",
-                "|op, s, m, n| op.declutter_with_session(s, m, n)",
-            ),
-            (
-                "output.slice_mut(slice_info.as_ref()).assign(&input);",
-                "output.slice_mut(slice_info).assign(&input);",
-            ),
-            (
-                "std::mem::transmute(Cow::Borrowed(c))",
-                "std::mem::transmute::<Cow<'_, TVec<usize>>, Cow<'_, TVec<isize>>>(Cow::Borrowed(c))",
-            ),
-            (
-                "<Graph<F, O>>::is_source(",
-                "<Graph<F, O> as SpecialOps<F, O>>::is_source(",
-            ),
         ],
     },
 ];
