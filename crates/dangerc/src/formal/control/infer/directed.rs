@@ -43,6 +43,8 @@ const AGAIN: usize = 50;
 const ROUNDS: [(u32, usize); 8] = [(5, 3), (7, 3), (7, 6), (9, 6), (9, 12), (12, 12), (12, 24), (16, 48)];
 /// The array cells at which a state of a real run is read.
 const SEEN: u64 = 5;
+/// The states of real runs that are laid out at a time.
+const POINTS: usize = 4096;
 const MOST_ATOMS: usize = 6000;
 const MOST_COVERS: usize = 200;
 /// The rows that one wrong clause adds to its table, and those kept for the next state.
@@ -1057,9 +1059,9 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         };
         let mut pupils: Vec<(Vec<Read>, Rows, &mut Family)> = families.iter_mut().map(|f| (f.sources(), Rows::default(), f)).collect();
         // A point takes far more memory than the state it comes from, so there are never many.
-        for part in std::mem::take(&mut search.reached).split() {
-            let some: Vec<Point> = part.iter().map(&mut point).collect();
-            drop(part);
+        let states = std::mem::take(&mut search.reached);
+        for first in (0..states.len()).step_by(POINTS) {
+            let some: Vec<Point> = (first..states.len()).take(POINTS).map(|k| point(states.get(k))).collect();
             let left = Mutex::new(pupils.iter_mut());
             std::thread::scope(|scope| {
                 for _ in 0..std::thread::available_parallelism().map_or(1, usize::from).min(BATCH) {
@@ -1070,6 +1072,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                 }
             });
         }
+        drop(states);
         for (_, _, family) in pupils {
             family.real.shrink();
             family.reached = family.real.len();

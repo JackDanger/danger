@@ -1,42 +1,45 @@
-//! The states of real runs. All have the same terms, so only their values are kept, end to end.
+//! The states of real runs. All have the same terms, so a state is a row of their values.
 
-use std::hash::BuildHasher as _;
-use std::sync::Arc;
+use std::collections::HashMap;
 
 use super::super::term::{Env, Known as _, Memo, Numbered, Value, T};
-
-/// How many states one allocation has. A reader takes them one part at a time, and frees each part then.
-const PART: usize = 4096;
-const NONE: u32 = u32::MAX;
+use super::rows::Rows;
 
 #[derive(Clone, Default)]
 pub(super) struct States {
     /// Each term once, in order.
-    terms: Arc<[T]>,
+    terms: Vec<T>,
     /// Where each value that [`States::insert`] is given goes.
     order: Vec<usize>,
-    parts: Vec<Vec<Option<Value>>>,
-    count: usize,
-    /// Numbers of states since the last [`States::forget`], each at the first free place from the
-    /// one that its hash names.
-    places: Vec<u32>,
-    first: usize,
+    /// The word of each term, or zero if nothing is known of it, and then a bit for each that is.
+    rows: Rows,
+    /// The arrays and maps. A row has their numbers, and `whole` says for which terms.
+    others: Vec<Value>,
+    numbers: HashMap<Value, u64, Numbered>,
+    whole: Vec<bool>,
 }
 
 /// One of the states.
 #[derive(Clone, Copy)]
 pub(super) struct State<'s> {
-    terms: &'s [T],
-    values: &'s [Option<Value>],
+    all: &'s States,
+    row: &'s [u64],
 }
 
 impl State<'_> {
-    pub fn get(&self, t: T) -> Option<&Value> {
-        self.values[self.terms.binary_search(&t).ok()?].as_ref()
+    fn at(&self, k: usize) -> Option<Value> {
+        if self.row[self.all.terms.len() + k / 64] >> (k % 64) & 1 == 0 {
+            return None;
+        }
+        Some(if self.all.whole[k] { self.all.others[self.row[k] as usize].clone() } else { Value::Word(self.row[k]) })
+    }
+
+    pub fn get(&self, t: T) -> Option<Value> {
+        self.at(self.all.terms.binary_search(&t).ok()?)
     }
 
     fn known(&self) -> impl Iterator<Item = (T, Value)> + '_ {
-        self.terms.iter().zip(self.values).filter_map(|(t, v)| Some((*t, v.clone()?)))
+        self.all.terms.iter().enumerate().filter_map(|(k, t)| Some((*t, self.at(k)?)))
     }
 
     pub fn env(&self) -> Env {
@@ -57,98 +60,73 @@ impl States {
         terms.sort_unstable();
         terms.dedup();
         let order = order.iter().filter_map(|t| terms.binary_search(t).ok()).collect();
-        States { terms: terms.into(), order, ..States::default() }
+        States { whole: vec![false; terms.len()], terms, order, ..States::default() }
     }
 
-    fn values(&self, k: usize) -> &[Option<Value>] {
-        &self.parts[k / PART][k % PART * self.terms.len()..][..self.terms.len()]
+    pub fn len(&self) -> usize {
+        self.rows.len()
     }
 
     pub fn get(&self, k: usize) -> State<'_> {
-        State { terms: &self.terms, values: self.values(k) }
+        State { all: self, row: self.rows.row(k) }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = State<'_>> {
-        (0..self.count).map(|k| self.get(k))
-    }
-
-    /// Where the number of a state with these values is, or where it would go.
-    fn place(&self, values: &[Option<Value>]) -> usize {
-        let last = self.places.len() - 1;
-        let mut at = (Numbered::default().hash_one(values).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & last;
-        while self.places[at] != NONE && self.values(self.places[at] as usize) != values {
-            at = (at + 1) & last;
-        }
-        at
+        (0..self.len()).map(|k| self.get(k))
     }
 
     /// The number of the state with these values, and whether it is new.
     pub fn insert(&mut self, given: impl Iterator<Item = Option<Value>>) -> (usize, bool) {
-        let mut values = vec![None; self.terms.len()];
+        let count = self.terms.len();
+        let mut row = vec![0; count + count.div_ceil(64)];
         for (at, v) in self.order.iter().zip(given) {
-            if v.is_some() {
-                values[*at] = v;
-            }
+            let Some(v) = v else { continue };
+            row[count + at / 64] |= 1 << (at % 64);
+            row[*at] = match v {
+                Value::Word(w) => w,
+                other => {
+                    self.whole[*at] = true;
+                    *self.numbers.entry(other).or_insert_with_key(|v| {
+                        self.others.push(v.clone());
+                        self.others.len() as u64 - 1
+                    })
+                }
+            };
         }
-        if 4 * (self.count - self.first + 1) > 3 * self.places.len() {
-            let places = (2 * self.places.len()).max(64);
-            self.places.clear();
-            self.places.resize(places, NONE);
-            for k in self.first..self.count {
-                let at = self.place(self.values(k));
-                self.places[at] = k as u32;
-            }
-        }
-        let at = self.place(&values);
-        if self.places[at] != NONE {
-            return (self.places[at] as usize, false);
-        }
-        self.places[at] = u32::try_from(self.count).expect("fewer states than numbers for them");
-        if self.count.is_multiple_of(PART) {
-            self.parts.push(Vec::new());
-        }
-        self.parts[self.count / PART].append(&mut values);
-        self.count += 1;
-        (self.count - 1, true)
+        self.rows.find(&row)
     }
 
     /// Takes every state from here on for new, whatever was there before.
     pub fn forget(&mut self) {
-        self.places = Vec::new();
-        self.first = self.count;
-    }
-
-    /// The same states, some at a time.
-    pub fn split(self) -> impl Iterator<Item = States> {
-        let (terms, count) = (self.terms, self.count);
-        self.parts.into_iter().enumerate().map(move |(n, part)| {
-            States { terms: terms.clone(), parts: vec![part], count: (count - n * PART).min(PART), ..States::default() }
-        })
+        self.rows.forget();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{States, Value, PART};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::{States, Value};
 
     #[test]
     fn keeps_each_state_once_until_told_to_forget() {
-        let mut all = States::of(&[7, 3, 5, 3]);
-        let word = |n: usize| Some(Value::Word(n as u64));
-        let mut add = |n: usize| all.insert([word(n), word(1), None, word(n / 2)].into_iter());
-        for n in 0..2 * PART + 10 {
-            assert_eq!(add(n), (n, true));
+        let mut all = States::of(&[7, 3, 5, 3, 9]);
+        let word = |n: u64| Some(Value::Word(n));
+        let array = |n: u64| Some(Value::Words(Arc::new(BTreeMap::from([(n % 3, n)])), 0));
+        let mut add = |n: u64| all.insert([word(n), word(1), None, word(n / 2), array(n % 10)].into_iter());
+        for n in 0..5000 {
+            assert_eq!(add(n), (n as usize, true));
         }
-        assert_eq!(add(5), (5, false));
-        assert_eq!((all.get(5).get(7), all.get(5).get(3), all.get(5).get(5)), (word(5).as_ref(), word(2).as_ref(), None));
-        assert_eq!(all.get(5).env().len(), 2);
+        assert_eq!(add(25), (25, false));
+        let state = all.get(25);
+        assert_eq!([7, 3, 5, 9].map(|t| state.get(t)), [word(25), word(12), None, array(5)]);
+        assert_eq!(state.env().len(), 3);
+        assert_eq!(all.others.len(), 10);
         all.forget();
-        let again = [word(5), None, None, word(2)];
-        assert_eq!(all.insert(again.clone().into_iter()), (2 * PART + 10, true));
-        assert_eq!(all.insert(again.into_iter()), (2 * PART + 10, false));
-        let first: Vec<Option<Value>> = all.iter().map(|s| s.get(7).cloned()).collect();
-        let parts: Vec<Vec<Option<Value>>> = all.split().map(|p| p.iter().map(|s| s.get(7).cloned()).collect()).collect();
-        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [PART, PART, 11]);
-        assert_eq!(parts.concat(), first);
+        let again = [word(25), None, None, word(12), array(5)];
+        assert_eq!(all.insert(again.clone().into_iter()), (5000, true));
+        assert_eq!(all.insert(again.into_iter()), (5000, false));
+        assert_eq!(all.iter().filter(|s| s.get(7) == word(25)).count(), 2);
     }
 }

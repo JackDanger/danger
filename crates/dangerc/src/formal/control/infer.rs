@@ -636,7 +636,7 @@ impl Search<'_, '_> {
                 Word::Param(_) | Word::Cell(_) | Word::Number(_) => return false,
                 _ => return true,
             };
-            let values: BTreeSet<u64> = leaf.iter().flat_map(|l| reached.iter().filter_map(|state| state.get(l.0).map(Value::word))).collect();
+            let values: BTreeSet<u64> = leaf.iter().flat_map(|l| reached.iter().filter_map(|state| state.get(l.0).map(|v| v.word()))).collect();
             values.len() > KINDS
         };
         fact.any.iter().any(|atom| match atom {
@@ -1537,7 +1537,7 @@ impl Search<'_, '_> {
         let mut pick = Value::zero;
         for state in self.reached.iter() {
             state.show(&mut memo);
-            let places: Vec<u64> = system.state.slots.iter().map(|s| state.get(s.pc).map_or(0, Value::word)).collect();
+            let places: Vec<u64> = system.state.slots.iter().map(|s| state.get(s.pc).map_or(0, |v| v.word())).collect();
             let mut apply = |checks: Option<&Vec<Check>>| {
                 for fact in checks.into_iter().flatten() {
                     let here = fact.also.is_none_or(|(slot, at)| places[slot] == at);

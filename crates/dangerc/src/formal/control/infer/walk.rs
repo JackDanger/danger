@@ -141,7 +141,7 @@ impl Search<'_, '_> {
             if ended || system.shape.iter().any(|t| terms.word(*t, &mut memo, &mut |s| dice.pick(s)) == 0) {
                 continue;
             }
-            if self.reached.iter().next().is_none() {
+            if self.reached.len() == 0 {
                 let order: Vec<T> = fixed.iter().map(|(t, _)| *t).chain(vars.iter().flatten().copied()).collect();
                 self.reached = States::of(&order);
             }
@@ -167,7 +167,7 @@ impl Search<'_, '_> {
                                 if terms.word(*unreadable, &mut memo, &mut |s| dice.pick(s)) == 1 {
                                     example.push_str("\n        where reading the claim panics: an index is outside its array, or a value is missing");
                                 }
-                                let values = system.params.iter().map(|(name, t, _)| (name.clone(), here.get(*t).map_or(0, Value::word))).collect();
+                                let values = system.params.iter().map(|(name, t, _)| (name.clone(), here.get(*t).map_or(0, |v| v.word()))).collect();
                                 failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, stuck: None });
                             }
                         }

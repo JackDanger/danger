@@ -9,14 +9,15 @@ const NONE: u32 = u32::MAX;
 
 /// Rows in the order in which they came. A search keeps hundreds of thousands, so none has an
 /// allocation of its own, and what finds one again is its number.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Rows {
     words: Vec<u64>,
     /// The words of a row.
     size: usize,
     count: usize,
-    /// Numbers of rows, each at the first free place from the one that its hash names.
+    /// Numbers of rows from `first` on, each at the first free place from the one that its hash names.
     places: Vec<u32>,
+    first: usize,
 }
 
 impl Rows {
@@ -24,7 +25,7 @@ impl Rows {
         self.count
     }
 
-    fn row(&self, k: usize) -> &[u64] {
+    pub fn row(&self, k: usize) -> &[u64] {
         &self.words[k * self.size..][..self.size]
     }
 
@@ -49,7 +50,7 @@ impl Rows {
     fn index(&mut self, places: usize) {
         self.places.clear();
         self.places.resize(places, NONE);
-        for k in 0..self.count {
+        for k in self.first..self.count {
             let at = self.place(self.row(k));
             self.places[at] = k as u32;
         }
@@ -57,27 +58,39 @@ impl Rows {
 
     /// Adds `row` unless it is there, and says whether it was not.
     pub fn insert(&mut self, row: &[u64]) -> bool {
+        self.find(row).1
+    }
+
+    /// The number of `row`, and whether it had to be added.
+    pub fn find(&mut self, row: &[u64]) -> (usize, bool) {
         if self.count == 0 {
             self.size = row.len();
         }
         assert_eq!(self.size, row.len());
-        if 4 * (self.count + 1) > 3 * self.places.len() {
+        if 4 * (self.count - self.first + 1) > 3 * self.places.len() {
             self.index((2 * self.places.len()).max(16));
         }
         let at = self.place(row);
         if self.places[at] != NONE {
-            return false;
+            return (self.places[at] as usize, false);
         }
         self.places[at] = u32::try_from(self.count).expect("fewer rows than numbers for them");
         self.words.extend_from_slice(row);
         self.count += 1;
-        true
+        (self.count - 1, true)
     }
 
-    /// Forgets all but the first `count` rows.
+    /// Takes every row from here on for new, whatever was there before.
+    pub fn forget(&mut self) {
+        self.places = Vec::new();
+        self.first = self.count;
+    }
+
+    /// Drops all but the first `count` rows.
     pub fn truncate(&mut self, count: usize) {
         if count < self.count {
             self.count = count;
+            self.first = self.first.min(count);
             self.words.truncate(count * self.size);
             self.index(self.places.len());
         }
