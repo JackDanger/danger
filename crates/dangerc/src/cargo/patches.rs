@@ -1048,22 +1048,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        Self::Compound(items.iter().map(|item| Self::from(item.clone())).collect::<alloc::vec::Vec<_>>().into_boxed_slice())\n    }",
                 );
             }
-            if out.contains("impl Parsable for [BorrowedFormatItem<'_>] {}")
-                && !out.contains("pub(crate) struct SliceFormat") {
-                out = out.replace(
-                    "impl Parsable for [BorrowedFormatItem<'_>] {}",
-                    "pub(crate) struct SliceFormat<'a>(pub(crate) &'a [BorrowedFormatItem<'a>]);\nimpl sealed::Sealed for SliceFormat<'_> {\n    #[inline]\n    fn parse_into<'a>(\n        &self,\n        input: &'a [u8],\n        parsed: &mut Parsed,\n    ) -> Result<&'a [u8], error::Parse> {\n        <[BorrowedFormatItem<'_>] as sealed::Sealed>::parse_into(self.0, input, parsed)\n    }\n}\nimpl Parsable for SliceFormat<'_> {}\n\nimpl Parsable for [BorrowedFormatItem<'_>] {}",
-                );
-            }
-            if out.contains("Date::parse(value, &DATE_FORMAT)") {
-                out = out
-                    .replace("Date::parse(value, &DATE_FORMAT)", "Date::parse(value, &crate::parsing::parsable::SliceFormat(DATE_FORMAT))")
-                    .replace("OffsetDateTime::parse(value, &OFFSET_DATE_TIME_FORMAT)", "OffsetDateTime::parse(value, &crate::parsing::parsable::SliceFormat(OFFSET_DATE_TIME_FORMAT))")
-                    .replace("PrimitiveDateTime::parse(value, &PRIMITIVE_DATE_TIME_FORMAT)", "PrimitiveDateTime::parse(value, &crate::parsing::parsable::SliceFormat(PRIMITIVE_DATE_TIME_FORMAT))")
-                    .replace("UtcDateTime::parse(value, &UTC_DATE_TIME_FORMAT)", "UtcDateTime::parse(value, &crate::parsing::parsable::SliceFormat(UTC_DATE_TIME_FORMAT))")
-                    .replace("Time::parse(value, &TIME_FORMAT)", "Time::parse(value, &crate::parsing::parsable::SliceFormat(TIME_FORMAT))")
-                    .replace("UtcOffset::parse(value, &UTC_OFFSET_FORMAT)", "UtcOffset::parse(value, &crate::parsing::parsable::SliceFormat(UTC_OFFSET_FORMAT))");
-            }
         }
         "tokio" => {
             if out.contains("macro_rules! select_variant {")

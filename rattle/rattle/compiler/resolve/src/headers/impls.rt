@@ -659,7 +659,14 @@ fn whole_bound<'a>(
                 ));
             }
         }
-        if is_promotable_unsized_impl(scope.definitions(), written, plain.trait_id, self_id) {
+        if is_promotable_unsized_impl(
+            scope.definitions(),
+            types,
+            written,
+            plain.trait_id,
+            self_id,
+            self_ty,
+        ) {
             if !scope.definitions().is_last_resort() {
                 return Err((written.self_type().span(), Error::Unavailable));
             }
@@ -685,10 +692,14 @@ fn whole_bound<'a>(
 
 fn is_promotable_unsized_impl(
     definitions: &Definitions,
+    types: &Inference,
     written: syntax::Impl<'_>,
     trait_id: ItemId,
     self_id: ItemId,
-) -> bool {
+    self_ty: Ty,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
     if written.polarity() != Polarity::Positive || written.name().is_some() {
         return false;
     }
@@ -712,49 +723,8 @@ fn is_promotable_unsized_impl(
     if !tr.constants().is_empty() || !tr.final_methods().is_empty() {
         return false;
     }
-    for index in 1..tr.parts().len() {
-        let Some(part) = tr.parts().get(index) else {
-            return false;
-        };
-        if matches!(part, Part::Type(_)) {
-            continue;
-        }
-        let Part::Witness(bound) = part else {
-            return false;
-        };
-        if !matches!(
-            trait_item
-                .own_table()
-                .children_at(*bound)
-                .first()
-                .map(|&s| trait_item.own_table().head_at(s)),
-            Some(Head::Parameter(0))
-        ) {
-            continue;
-        }
-        let Some(super_id) = trait_of(trait_item.own_table().head_at(*bound)) else {
-            return false;
-        };
-        let Some(super_item) = items.find(super_id) else {
-            return false;
-        };
-        if super_item.lang() == Some(LangItem::Drop) {
-            continue;
-        }
-        let ItemKind::Trait(super_tr) = super_item.kind() else {
-            return false;
-        };
-        if !super_tr.methods().is_empty()
-            || !super_tr.final_methods().is_empty()
-            || !super_tr.constants().is_empty()
-        {
-            return false;
-        }
-        for s_idx in 1..super_tr.parts().len() {
-            if !matches!(super_tr.parts().get(s_idx), Some(Part::Witness(_))) {
-                return false;
-            }
-        }
+    if !is_promotable_supertraits(definitions, types, trait_item, self_ty) {
+        return false;
     }
     let members = written.members();
     let mut written_fns = Vec::new();
@@ -771,14 +741,15 @@ fn is_promotable_unsized_impl(
                     return false;
                 }
                 if let Some(result) = func.result()
-                    && has_elided_reference(result)
+                    && mentions_self_type(result, true)
                 {
                     return false;
                 }
                 for p_idx in 1..func.parameters().len() {
                     if let syntax::Parameter::Pattern { ty: Some(param_ty), .. } =
                         func.parameters().element(p_idx)
-                        && references_unsized_self(param_ty, written.self_type())
+                        && (references_unsized_self(param_ty, written.self_type())
+                            || mentions_self_type(param_ty, false))
                     {
                         return false;
                     }
@@ -792,56 +763,242 @@ fn is_promotable_unsized_impl(
     {
         return false;
     }
-    if written_fns.len() < tr.methods().len() && !is_str_or_byte_slice(written.self_type()) {
-        return false;
+    if written_fns.len() < tr.methods().len() {
+        for &m_id in tr.methods() {
+            let Some(m_item) = items.find(m_id) else {
+                continue;
+            };
+            if written_fns.contains(&m_item.name()) {
+                continue;
+            }
+            if !is_promotable_trait_method(m_item) {
+                return false;
+            }
+        }
     }
     true
 }
 
-fn is_str_or_byte_slice(ty: syntax::Type<'_>) -> bool {
-    match ty.kind() {
-        syntax::TypeKind::Path(path) => {
-            path.segments().len() == 1 && path.segments().element(0).name().as_str() == "str"
-        }
-        syntax::TypeKind::Slice(elem) => match elem.kind() {
-            syntax::TypeKind::Path(path) => {
-                path.segments().len() == 1 && path.segments().element(0).name().as_str() == "u8"
-            }
-            _ => false,
-        },
-        _ => false,
+fn is_promotable_supertraits(
+    definitions: &Definitions,
+    types: &Inference,
+    root: &Item,
+    self_ty: Ty,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
+    let items = definitions.items();
+    let mut stack = Vec::new();
+    let mut seen = Vec::new();
+    if !push_self_supertraits(root, &mut stack) {
+        return false;
     }
+    while let Some(super_id) = stack.pop() {
+        if seen.contains(&super_id) {
+            continue;
+        }
+        seen.push(super_id);
+        let Some(super_item) = items.find(super_id) else {
+            return false;
+        };
+        if super_item.lang() == Some(LangItem::Drop) {
+            continue;
+        }
+        let ItemKind::Trait(super_tr) = super_item.kind() else {
+            return false;
+        };
+        if super_item.is_in_library() {
+            if super_tr.is_marker()
+                || has_matching_ref_impl(definitions, types, super_id, self_ty)
+            {
+                continue;
+            }
+            return false;
+        }
+        if !super_tr.final_methods().is_empty() || !super_tr.constants().is_empty() {
+            return false;
+        }
+        if has_unpromoted_unsized_impl(definitions, types, super_id, self_ty) {
+            return false;
+        }
+        for &m_id in super_tr.methods() {
+            if let Some(m_item) = items.find(m_id)
+                && !is_promotable_trait_method(m_item)
+            {
+                return false;
+            }
+        }
+        if !push_self_supertraits(super_item, &mut stack) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_unpromoted_unsized_impl(
+    definitions: &Definitions,
+    types: &Inference,
+    trait_id: ItemId,
+    self_ty: Ty,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
+    let items = definitions.items();
+    for &id in definitions
+        .impls(Some(trait_id), crate::definitions::index::UNSIZED)
+        .as_slice()
+    {
+        if may_match(
+            items.present(id).own_table(),
+            items.present_impl(id).self_ty(),
+            types,
+            self_ty,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_self_supertraits(trait_item: &Item, stack: &mut Vec<ItemId>) -> bool {
+    let ItemKind::Trait(tr) = trait_item.kind() else {
+        return false;
+    };
+    let table = trait_item.own_table();
+    for index in 1..tr.parts().len() {
+        let Some(part) = tr.parts().get(index) else {
+            return false;
+        };
+        if matches!(part, Part::Type(_)) {
+            continue;
+        }
+        let Part::Witness(bound) = part else {
+            return false;
+        };
+        if !table.has(*bound) {
+            return false;
+        }
+        if !matches!(
+            table.children_at(*bound).first().map(|&s| table.head_at(s)),
+            Some(Head::Parameter(0))
+        ) {
+            continue;
+        }
+        let Some(super_id) = trait_of(table.head_at(*bound)) else {
+            return false;
+        };
+        stack.push(super_id);
+    }
+    true
+}
+
+fn is_promotable_trait_method(m_item: &Item) -> bool {
+    let ItemKind::Function(sig) = m_item.kind() else {
+        return false;
+    };
+    if sig.receiver() != Some(types::Receiver::Reference(Access::Shared)) {
+        return false;
+    }
+    !method_mentions_self_param(m_item.own_table(), sig.ty())
+}
+
+fn method_mentions_self_param(table: &Table, fn_ty: Ty) -> bool {
+    if !table.has(fn_ty) {
+        return true;
+    }
+    let children = table.children_at(fn_ty);
+    if children.is_empty() {
+        return false;
+    }
+    if ty_mentions_param0(table, children[0]) {
+        return true;
+    }
+    for &param in children.get(2..).unwrap_or(&[]) {
+        if ty_mentions_param0(table, param) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ty_mentions_param0(table: &Table, root: Ty) -> bool {
+    let mut stack = vec![root];
+    while let Some(ty) = stack.pop() {
+        if !table.has(ty) {
+            continue;
+        }
+        if table.head_at(ty) == Head::Parameter(0) {
+            return true;
+        }
+        for &child in table.children_at(ty) {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn has_matching_ref_impl(
+    definitions: &Definitions,
+    types: &Inference,
+    trait_id: ItemId,
+    self_ty: Ty,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
+    let items = definitions.items();
+    let self_head = types.head(self_ty);
+    for &head in &[self_head, Head::Parameter(0)] {
+        for &id in definitions.impls(Some(trait_id), head).as_slice() {
+            if may_match(
+                items.present(id).own_table(),
+                items.present_impl(id).self_ty(),
+                types,
+                self_ty,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn references_unsized_self(param_ty: syntax::Type<'_>, self_ty: syntax::Type<'_>) -> bool {
     let syntax::TypeKind::Reference { target, .. } = param_ty.kind() else {
         return false;
     };
-    match (target.kind(), self_ty.kind()) {
-        (syntax::TypeKind::Slice(_), syntax::TypeKind::Slice(_)) => true,
-        (syntax::TypeKind::Path(a), syntax::TypeKind::Path(b)) => {
-            a.segments().len() == 1
-                && b.segments().len() == 1
-                && a.segments().element(0).name().as_str()
-                    == b.segments().element(0).name().as_str()
+    same_unsized_head(target, self_ty)
+}
+
+fn same_unsized_head(a: syntax::Type<'_>, b: syntax::Type<'_>) -> bool {
+    match (a.kind(), b.kind()) {
+        (syntax::TypeKind::Slice(ea), syntax::TypeKind::Slice(eb)) => same_unsized_head(ea, eb),
+        (syntax::TypeKind::Path(pa), syntax::TypeKind::Path(pb)) => {
+            let (sa, sb) = (pa.segments(), pb.segments());
+            sa.len() > 0
+                && sa.len() == sb.len()
+                && sa.element(sa.len() - 1).name().as_str()
+                    == sb.element(sb.len() - 1).name().as_str()
         }
         _ => false,
     }
 }
 
-fn has_elided_reference(root: syntax::Type<'_>) -> bool {
+fn mentions_self_type(root: syntax::Type<'_>, reject_elided_ref: bool) -> bool {
     let mut stack = vec![root];
     while let Some(ty) = stack.pop() {
         match ty.kind() {
             syntax::TypeKind::Reference {
                 lifetime, target, ..
             } => {
-                if lifetime.map(|l| l.as_str() == "'_").unwrap_or(true) {
+                if reject_elided_ref && lifetime.map(|l| l.as_str() == "'_").unwrap_or(true) {
                     return true;
                 }
                 stack.push(target);
             }
             syntax::TypeKind::Path(path) => {
+                if path.as_ident().is_some_and(|n| n.as_str() == "Self") {
+                    return true;
+                }
                 if let Some(q) = path.qualifier() {
                     stack.push(q.ty());
                 }
@@ -858,11 +1015,6 @@ fn has_elided_reference(root: syntax::Type<'_>) -> bool {
                                         ty: inner,
                                         ..
                                     } => stack.push(inner),
-                                    syntax::GenericArgument::Lifetime(l)
-                                        if l.as_str() == "'_" =>
-                                    {
-                                        return true;
-                                    }
                                     _ => {}
                                 }
                             }
