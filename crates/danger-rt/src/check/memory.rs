@@ -1,11 +1,35 @@
 //! How much memory a search may still take without hurting the machine it runs on.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 const GIB: u64 = 1 << 30;
 
 /// Whether `more` bytes fit twice over while a quarter of the machine, or 1 GiB, stays free. Searches
 /// that run side by side each ask again before they grow. `false` where the system does not say.
 pub(super) fn has_room_for(more: u64) -> bool {
     free().is_some_and(|free| fits(more, free))
+}
+
+/// What `DANGER_STATE_MEMORY_MB` leaves the tree of rows, and what the tree has taken of it.
+static TREE_BUDGET: AtomicU64 = AtomicU64::new(0);
+static TREE_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Gives the tree of the search that starts now `bytes` in all.
+pub(super) fn budget_tree(bytes: u64) {
+    TREE_BUDGET.store(bytes, Ordering::Relaxed);
+    TREE_TAKEN.store(0, Ordering::Relaxed);
+}
+
+/// Whether the tree may take `more` bytes: they fit in what `budget_tree` gave it, and the machine
+/// has room for them as `has_room_for` says. What a table gives back when it grows is not counted
+/// back, so the tree takes less than its budget, never more. Only the search's own thread grows it.
+pub(super) fn tree_may_take(more: u64) -> bool {
+    let taken = TREE_TAKEN.load(Ordering::Relaxed);
+    if taken.saturating_add(more) > TREE_BUDGET.load(Ordering::Relaxed) || !has_room_for(more) {
+        return false;
+    }
+    TREE_TAKEN.store(taken + more, Ordering::Relaxed);
+    true
 }
 
 /// What is free now, and out of how much.
@@ -75,6 +99,8 @@ fn of_vm_stat(text: &str, of: u64) -> Option<Free> {
 mod tests {
     use super::*;
 
+    const MIB: u64 = 1 << 20;
+
     #[test]
     fn a_quarter_of_the_machine_stays_free() {
         let free = |bytes, of| Free { bytes: bytes * GIB, of: of * GIB };
@@ -82,6 +108,17 @@ mod tests {
         assert!(!fits(GIB + 1, free(6, 16)));
         assert!(!fits(1, free(1, 2)), "1 GiB stays free on a small machine");
         assert!(!fits(u64::MAX, free(6, 16)));
+    }
+
+    #[test]
+    fn a_budgeted_tree_takes_no_more_than_its_budget() {
+        budget_tree(0);
+        assert!(!tree_may_take(1), "no budget, no tree");
+        budget_tree(3 * MIB);
+        // The machine running the tests may say it has no room; the budget never gives more.
+        let taken = (0..8).filter(|_| tree_may_take(MIB)).count();
+        assert!(taken <= 3, "{taken} MiB of 3");
+        budget_tree(0);
     }
 
     #[test]

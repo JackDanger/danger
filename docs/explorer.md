@@ -193,8 +193,9 @@ round. They step them, cut the rows and check the invariants, and this thread th
 in breadth-first order, so state numbers, counts and traces are the same for any number of threads.
 A spec's action makes all of its steps at once (`Model::steps`), so the
 threads take them from one call instead of one call each. A state with more than 4,096 steps goes on in this thread, so a search still stops at its bound or
-first failure inside one wide `choose`. `DANGER_STATE_ROWS=0`, `DANGER_STATE_MEMORY_MB`, or a
-machine without room for the tree, turns it off and the checker replays as below.
+first failure inside one wide `choose`. `DANGER_STATE_MEMORY_MB` gives the tree half of its budget, as
+long as the machine has room too. `DANGER_STATE_ROWS=0`, or a tree that runs out of room, turns it off
+and the checker replays as below, in one thread.
 
 A hash selects a bucket. For every matching fingerprint, the checker
 compares the full state with `Eq`, reconstructing it if necessary. A

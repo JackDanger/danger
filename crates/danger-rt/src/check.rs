@@ -1268,6 +1268,12 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
 const SHARE: usize = 16;
 const BATCH: usize = 256;
 
+/// The bytes that `DANGER_STATE_MEMORY_MB` sets aside for the states kept, when it is set.
+fn tree_budget() -> Option<u64> {
+    let mb: u64 = std::env::var("DANGER_STATE_MEMORY_MB").ok()?.trim().parse().ok()?;
+    Some(mb.saturating_mul(1 << 20))
+}
+
 /// The threads that expand states: `DANGER_CHECK_THREADS`, or one for each core.
 fn threads() -> usize {
     std::env::var("DANGER_CHECK_THREADS").ok().and_then(|n| n.parse().ok())
@@ -1604,10 +1610,15 @@ impl<M: Model> Explorer<M> {
             symmetry: if options.symmetry && !checks_liveness { Symmetry::of::<M>() } else { Symmetry::none() },
             found: RefCell::default(),
             rows: Self::writes_rows().map(|(rows, width)| {
-                // A budget of its own is for the discovery log alone, and states are then replayed.
-                let may_take: fn(u64) -> bool = match std::env::var_os("DANGER_STATE_MEMORY_MB") {
+                // A budget of its own bounds the tree too: half of it, so that the tree and the
+                // discovery log that takes over once the tree is full stay within one and a half
+                // budgets. Without the tree, states are replayed in this thread alone.
+                let may_take: fn(u64) -> bool = match tree_budget() {
                     None => memory::has_room_for,
-                    Some(_) => |_| false,
+                    Some(bytes) => {
+                        memory::budget_tree(bytes / 2);
+                        memory::tree_may_take
+                    }
                 };
                 Kept { rows, tree: tree::Tree::new(width, may_take), roots: Vec::new(), index: tree::Index::new() }
             }),

@@ -87,7 +87,8 @@ time they double, and a limit on the process's control group counts too.
 After that it writes older discovery records to a private temporary file.
 To use a specific volume, set `DANGER_STATE_DIR` to an existing directory
 on it. `DANGER_STATE_MEMORY_MB` sets a fixed approximate budget for the
-visited index and snapshot cache in MiB instead. On Windows, where Danger
+visited index and snapshot cache in MiB instead, and the tree of states that
+the checker's threads share takes at most half of it. On Windows, where Danger
 does not read the free memory, the budget is 256. Liveness graphs, the model,
 replay paths and compiler memory are additional. `DANGER_STATE_DISK_MB`
 optionally caps the temporary file in MiB. Set it to 0 to forbid spilling.

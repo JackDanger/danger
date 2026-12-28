@@ -256,3 +256,28 @@ fn an_expect_confirms_every_claim_that_it_names() {
     assert!(text.contains("named twice"), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A fixed state budget no longer keeps the search on one thread: the tree of rows takes half of
+/// it, and the threads share the states it keeps. The states, the steps and the verdict are the
+/// same with the tree or without it, and for any number of threads.
+#[test]
+fn a_state_budget_and_any_number_of_threads_find_the_same_states() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/quorum_ack.dg");
+    let run = |settings: &[(&str, &str)]| {
+        let output = start::prover().args(["check", path.to_str().unwrap()]).envs(settings.iter().copied()).output().expect("danger runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let explored = stdout.lines().find(|l| l.starts_with("explored ")).unwrap_or_else(|| panic!("{settings:?}:\n{stdout}")).to_owned();
+        let result = stdout.lines().find(|l| l.starts_with("RESULT")).unwrap_or_else(|| panic!("{settings:?}:\n{stdout}")).to_owned();
+        (output.status.code(), explored, result)
+    };
+    let alone = run(&[("DANGER_CHECK_THREADS", "1")]);
+    assert!(alone.2.starts_with("RESULT: PASS"), "{alone:?}");
+    for settings in [
+        &[("DANGER_CHECK_THREADS", "4")][..],
+        &[("DANGER_CHECK_THREADS", "1"), ("DANGER_STATE_MEMORY_MB", "64")],
+        &[("DANGER_CHECK_THREADS", "4"), ("DANGER_STATE_MEMORY_MB", "64")],
+        &[("DANGER_CHECK_THREADS", "4"), ("DANGER_STATE_MEMORY_MB", "64"), ("DANGER_STATE_ROWS", "0")],
+    ] {
+        assert_eq!(run(settings), alone, "{settings:?}");
+    }
+}

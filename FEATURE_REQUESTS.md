@@ -50,6 +50,11 @@ Where one does not hold yet, the gap is a request below.
 
 ### Superset of Rust and Rattle
 
+- **Infer the type of a name bound to `!` of a literal.** `let m = !255; store x = v & m;` with `x: u64` is
+  rejected by `danger check` with "mismatched types (expected `bool`, found integer)", and `danger prove`
+  refuses it as a value "whose type is not known"; rustc infers `m: u64`. `x & !255` written in place works
+  in both. Done when both take the type from the use, as rustc does.
+
 - **Every crate builds unchanged.** `crates/dangerc/src/cargo/patches.rs` edits the source of
   listed third-party crates so that they build. Each patch marks a Rust feature Danger lacks. Done
   when that table is empty.
@@ -151,11 +156,16 @@ Where one does not hold yet, the gap is a request below.
   Rewritten by hand to take `&[u64; WN]` (and the guard to read `&self.w`), the checker runs 13% faster
   on merge to 1M states (14.1 -> 12.2 s user); by reference alone, 5%. Done when the generated Rust passes
   an array parameter that is never assigned by reference, and calls pass `&`.
-- **Keep the tree under a memory budget.** `DANGER_STATE_MEMORY_MB` turns the tree off, and when the
-  machine runs short (`memory::has_room_for`: a quarter of it or of the control group must stay free) the
-  tree stops growing; the log is then made whole again from the tree, and the search goes back to
-  finding states by fingerprints and replaying them from the root, which on newengine drop went from
-  about 20,000 states a second to under 1,000. Done when the tree spills to disk as the log does.
+- **Spill the tree to disk.** `DANGER_STATE_MEMORY_MB` gives the tree half of its budget. When that is
+  spent, or the machine runs short (`memory::has_room_for`: a quarter of it or of the control group must
+  stay free), the tree stops growing; the log is then made whole again from the tree, and the search goes
+  back to finding states by fingerprints and replaying them from the root, in one thread, which on
+  newengine drop went from about 20,000 states a second to under 1,000. Done when the tree spills to disk
+  as the log does, and the threads go on reading it.
+- **Expand states on every thread without the tree.** The threads only share states that the tree keeps
+  (`Explorer::expand_from`), so a model whose state has no fixed word form (`M::rows()` is `None`),
+  `DANGER_STATE_ROWS=0`, or a tree that is full, searches in one thread at 100% of a core. Done when a
+  `Send` state read back by the search thread is expanded by the pool too, with the same state numbers.
 - **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
 - **Take `--model` after the other options.** Reported: `--model` after `--no-liveness` or `--max-states`
