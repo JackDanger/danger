@@ -407,6 +407,8 @@ then proves those facts again in one pass and searches only if they fall
 short.
 
 ```text
+solver "z3 5.5.0";
+
 proof exclusion {
     fact next >= serving;
     fact forall a in 0..N { !worker[a].at(critical) || worker[a].mine == serving };
@@ -436,7 +438,8 @@ nothing and names the claim and what it needs to know.
 
 `proof [torn] exclusion { .. }` is a proof of the variant `torn`. `hold CAP;`
 says that the proof keeps `CAP` at the model's value. `given overflow;` says
-that the proof stops at the first overflow.
+that the proof stops at the first overflow. `solver "z3 5.5.0";` names the solver that checked the
+proofs below it, and `--check` warns when it runs another one.
 
 After an edit run `danger prove lock.dg` again. It starts from every fact that
 still holds and prints which ones it added and removed.

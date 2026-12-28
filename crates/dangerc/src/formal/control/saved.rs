@@ -129,6 +129,13 @@ pub struct Block {
     /// The claims without which the proof says nothing. It is only compared with what a proof rests on.
     pub given: Vec<String>,
     pub facts: Vec<Fact>,
+    /// The solver that checked it, if the file says so.
+    pub solver: Option<String>,
+}
+
+/// The solver that this run checks proofs with, as a file names it.
+pub fn solver() -> String {
+    format!("z3 {}", crate::formal::z3::Z3_REQUIRED_VERSION)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -179,8 +186,16 @@ impl Book {
         };
         let mut at = 0;
         let mut count = 0;
+        let mut solver = None;
         while at < tokens.len() {
             let line = tokens[at].line;
+            if let [word, name, end, ..] = &tokens[at..] {
+                if let (true, true, Some(name)) = (word.is("solver"), end.is(";"), super::syntax::quoted(&name.text)) {
+                    solver = Some(name);
+                    at += 3;
+                    continue;
+                }
+            }
             let Some((mut block, open)) = header(&tokens, at) else {
                 book.problems.push((line, format!("expected `proof CLAIM {{ .. }}`, found `{}`", tokens[at].text)));
                 at += 1;
@@ -190,6 +205,7 @@ impl Book {
                 continue;
             };
             at = open + 1;
+            block.solver.clone_from(&solver);
             loop {
                 let Some(first) = tokens.get(at) else {
                     book.problems.push((line, format!("the block of `{}` is not closed", block.claim)));
@@ -228,7 +244,12 @@ impl Book {
             "// Helper facts for {name}, written by `danger prove {name}`. Every check proves them again\n\
              // from the program, so a wrong fact can fail or cost time but never prove a false claim.\n"
         );
+        let mut solver = &None;
         for block in &self.blocks {
+            if let Some(name) = block.solver.as_ref().filter(|_| block.solver != *solver) {
+                out.push_str(&format!("\nsolver \"{name}\";\n"));
+            }
+            solver = &block.solver;
             let variants = if block.variants.is_empty() { String::new() } else { format!("[{}] ", block.variants.join(", ")) };
             out.push_str(&format!("\nproof {variants}{} {{\n", block.claim));
             for param in &block.held {
@@ -252,6 +273,7 @@ impl Book {
         for block in self.blocks.iter().filter(|b| b.variants == wanted) {
             let all = seeds.get_or_insert_with(Seeds::default);
             all.held.extend(block.held.iter().cloned());
+            all.solvers.extend(block.solver.iter().cloned());
             all.claims.entry(block.claim.clone()).or_default().extend(block.given.iter().cloned());
             all.add(&block.facts);
         }
@@ -279,6 +301,8 @@ pub struct Seeds {
     pub held: BTreeSet<String>,
     /// Each claim that the file has a proof of, and what it says the proof rests on.
     pub claims: BTreeMap<String, BTreeSet<String>>,
+    /// The solvers that the file says checked them.
+    pub solvers: BTreeSet<String>,
 }
 
 impl Seeds {
@@ -377,7 +401,7 @@ fn header(tokens: &[Token], at: usize) -> Option<(Block, usize)> {
         at += 1;
     }
     let claim = tokens.get(at).filter(|t| t.is_ident())?.text.clone();
-    tokens.get(at + 1)?.is("{").then(|| (Block { variants: sorted(&variants), claim, held: Vec::new(), given: Vec::new(), facts: Vec::new() }, at + 1))
+    tokens.get(at + 1)?.is("{").then(|| (Block { variants: sorted(&variants), claim, held: Vec::new(), given: Vec::new(), facts: Vec::new(), solver: None }, at + 1))
 }
 
 /// The end of the statement at `at`: its `;`, or the bracket that closes the block around it.

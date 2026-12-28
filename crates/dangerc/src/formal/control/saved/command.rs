@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use danger_rt::claims::{Claims, Outcome, Status};
 
-use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
+use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
 use crate::ast::{Only, Program};
@@ -16,6 +16,9 @@ use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
 const USAGE: &str = "usage: danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--fresh] [--json]";
+
+/// How many characters of a reason the list of unproved claims keeps.
+const MOST_REASON: usize = 160;
 
 const SETTLED: u8 = 0;
 const BROKEN: u8 = 1;
@@ -33,6 +36,8 @@ struct Request {
     check: bool,
     fresh: bool,
     json: bool,
+    /// The work that may go into the suggested facts before the whole search starts from them.
+    offering: u64,
 }
 
 /// ` --spec NAME` when this command proves a spec.
@@ -49,7 +54,7 @@ pub fn try_line(path: &Path, variants: &[String], model: Option<&str>, facts: &[
 }
 
 fn parse(args: &[OsString]) -> Result<Request, String> {
-    let mut out = Request::default();
+    let mut out = Request { offering: OFFERING, ..Request::default() };
     let mut args = args.iter().map(|a| a.to_str().ok_or("arguments must be UTF-8"));
     while let Some(arg) = args.next() {
         let arg = arg?;
@@ -255,17 +260,23 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     }
     let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, model: request.model.as_deref(), ..Job::new(module, program, &request.variants, scale(BUDGET)) };
     if request.check {
-        return Ok(checked(request, &job, book.as_ref()));
+        let mut out = checked(request, &job, book.as_ref());
+        let others: Vec<&String> = seeds.iter().flat_map(|s| &s.solvers).filter(|s| **s != super::solver()).collect();
+        if !others.is_empty() {
+            out.notes.push(format!("warning: {} was checked with {}, and this run uses {}", file.display(), listed(others), super::solver()));
+        }
+        return Ok(out);
     }
     let mut out = Answer::default();
     if !request.tries.is_empty() {
         for effort in [Effort::None, Effort::Quick, Effort::Full] {
-            (job.search, job.most) = (effort, OFFERING);
+            (job.search, job.most) = (effort, request.offering);
             let report = match entire(&job) {
                 Ok(report) => report,
+                Err(Halt::Failed(_) | Halt::Work) => continue,
                 Err(halt) => return Ok(Answer { code: REFUSED, headline: halt.to_string(), ..Answer::default() }),
             };
-            out.tries = report.fates.iter().filter(|(f, _)| f.tried).map(|(fact, fate)| judged(fact, fate, &report)).collect();
+            out.tries = tried(&report);
             out.runs = report.fates.iter().filter_map(|(fact, fate)| Some((fact.text.clone(), contradicting(fate)?))).collect();
             if report.proved {
                 return settle(request, out, report, book, program);
@@ -282,9 +293,14 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     }
     (job.search, job.most) = (Effort::Full, scale(BUDGET));
     match entire(&job) {
-        Err(halt) => Ok(Answer { code: if matches!(halt, super::super::Halt::Failed(_)) { REFUSED } else { UNDECIDED }, headline: halt.to_string(), ..out }),
-        Ok(report) if report.proved => settle(request, out, report, book, program),
+        Err(halt) => Ok(Answer { code: if matches!(halt, Halt::Failed(_)) { REFUSED } else { UNDECIDED }, headline: halt.to_string(), ..out }),
         Ok(report) => {
+            if out.tries.is_empty() {
+                out.tries = tried(&report);
+            }
+            if report.proved {
+                return settle(request, out, report, book, program);
+            }
             for (_, result, _) in out.tries.iter_mut().filter(|t| t.1 == "holds") {
                 *result = "insufficient";
             }
@@ -377,6 +393,10 @@ fn contradicting(fate: &Fate) -> Option<Vec<(String, u64)>> {
     }
 }
 
+fn tried(report: &Report) -> Vec<(String, &'static str, String)> {
+    report.fates.iter().filter(|(f, _)| f.tried).map(|(fact, fate)| judged(fact, fate, report)).collect()
+}
+
 fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, String) {
     let (result, why) = match fate {
         Fate::Proved if !report.proved => ("holds", "it holds in every run".to_owned()),
@@ -429,7 +449,7 @@ fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>
         let lemma = program.lemmas.iter().any(|l| l.name == goal.name);
         if !lemma || !mine.is_empty() {
             let given = on.get(goal.name).into_iter().flatten().cloned().collect();
-            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine });
+            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine, solver: Some(super::solver()) });
         }
     }
     out.facts = blocks.iter().map(|b| (b.claim.clone(), b.facts.iter().map(|f| f.text.clone()).collect())).collect();
@@ -575,8 +595,24 @@ impl Answer {
         let tries = self.tries.iter().map(|(fact, result, why)| format!("{{\"fact\":{},\"result\":{},\"reason\":{}}}", quoted(fact), quoted(result), quoted(why)));
         let facts = self.facts.iter().map(|(claim, facts)| format!("{{\"claim\":{},\"facts\":{}}}", quoted(claim), list(facts)));
         let open = self.open.iter().map(|o| format!("{{\"claim\":{},\"given\":{},\"reason\":{}}}", quoted(&o.claim), list(&o.given), quoted(&o.why)));
+        // Last and short, so that whoever keeps only the end of the output has each of them.
+        let mut unproved: Vec<(Option<&str>, &str)> = Vec::new();
+        for f in self.findings.iter().filter(|f| f.severity != Severity::Pass && f.severity != Severity::Info) {
+            unproved.push(f.subject.as_ref().map_or((None, &f.message), |about| (Some(&about.id), &about.reason)));
+        }
+        for open in &self.open {
+            if !unproved.iter().any(|(id, _)| *id == Some(&open.claim)) {
+                unproved.push((Some(&open.claim), &open.why));
+            }
+        }
+        let unproved = unproved.into_iter().map(|(id, reason)| {
+            let reason = reason.lines().next().unwrap_or_default();
+            let short: String = reason.chars().take(MOST_REASON).collect();
+            let more = if short.len() < reason.len() { "…" } else { "" };
+            format!("{{\"claim\":{},\"reason\":{}}}", id.map_or_else(|| "null".into(), quoted), quoted(&format!("{short}{more}")))
+        });
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{}}}",
+            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"unproved\":[{}]}}",
             quoted(status),
             self.code,
             quoted(&self.headline),
@@ -591,6 +627,28 @@ impl Answer {
             list(&self.notes),
             self.offer.as_ref().map_or_else(|| "null".into(), |o| format!("{{\"fact\":{},\"proved\":{}}}", quoted(&o.fact), o.holds)),
             self.next.as_ref().map_or_else(|| "null".into(), |n| quoted(n)),
+            unproved.collect::<Vec<_>>().join(","),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_too_costly_to_try_by_themselves_start_the_whole_search() {
+        if !super::super::super::super::live_z3() {
+            return;
+        }
+        let source = "shared a: u32 = 0; shared b: u32 = 0; proc p { loop { fetch a += 2; fetch b += 2; } } invariant seven: a != 7 && b != 7;";
+        let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap().for_build(Only::Model);
+        let tries = ["a % 2 == 0", "b % 2 == 0"].map(|f| Fact { tried: true, ..Fact::parse(f).unwrap() });
+        let file = std::env::temp_dir().join(format!("danger-costly-{}.dg", std::process::id()));
+        let request = Request { file: file.clone(), tries: tries.to_vec(), offering: 1, ..Request::default() };
+        let answer = decide(&request, "test", &program).unwrap();
+        std::fs::remove_file(beside(&file)).unwrap();
+        assert_eq!((answer.code, answer.headline.as_str()), (SETTLED, "every claim is proved"));
+        assert!(answer.tries.len() == 2 && answer.tries.iter().all(|t| t.1 == "completes"), "{:?}", answer.tries);
     }
 }

@@ -108,6 +108,47 @@ fn a_proof_is_saved_rechecked_and_kept_current() {
     dir.prove(&["--check"], 2);
 }
 
+#[test]
+fn a_saved_proof_names_the_solver_that_checked_it() {
+    let dir = Dir::new("solver", &TWICE.replace("n <= 2;", "n != 7;").replace("fetch n += 1;", "loop { fetch n += 2; }").replace("    label up;\n", ""));
+    dir.prove(&["--try", "n % 2 == 0"], 0);
+    let saved = dir.proof().unwrap();
+    let line = saved.lines().find(|l| l.starts_with("solver \"z3 ")).unwrap_or_else(|| panic!("{saved}")).to_owned();
+    assert!(!dir.prove(&["--check"], 0).contains("was checked with"), "{saved}");
+    dir.write("m.proof", &saved.replace(&line, "solver \"z3 4.8.0\";"));
+    let other = dir.prove(&["--check"], 0);
+    assert!(other.contains("m.proof was checked with `z3 4.8.0`, and this run uses z3 "), "{other}");
+    assert!(dir.prove(&["--check", "--json"], 0).contains("m.proof was checked with `z3 4.8.0`"));
+    dir.prove(&[], 0);
+    assert_eq!(dir.proof().unwrap(), saved);
+    dir.write("m.proof", &saved.replace(&format!("{line}\n"), ""));
+    assert!(!dir.prove(&["--check"], 0).contains("was checked with"), "a file that names no solver is as good as before");
+}
+
+/// No search finds `n % 2 == 0` for this program, so only what the file says can complete the proof.
+#[test]
+fn a_search_starts_from_the_saved_facts_that_still_hold() {
+    let odd = TWICE.replace("n <= 2;", "n != 7;").replace("fetch n += 1;", "loop { fetch n += 2; }").replace("    label up;\n", "");
+    let dir = Dir::new("seeded", &odd);
+    dir.prove(&["--fresh"], 2);
+    dir.write("m.proof", "proof two { fact n < 4; fact n % 2 == 0; fact n != 6; fact gone == 1; }");
+    let kept = dir.prove(&[], 0);
+    assert!(kept.contains("every claim is proved"), "{kept}");
+    let saved = dir.proof().unwrap();
+    assert!(saved.contains("fact n % 2 == 0;") && saved.matches("    fact ").count() == 1, "{saved}");
+    dir.write("m.dg", &format!("shared other: u8 = 0;\nproc q {{ store other = 1; }}\n{}", odd.replace("expect", "invariant low: other <= 1;\nexpect")));
+    assert!(dir.prove(&[], 0).contains("every claim is proved"));
+}
+
+#[test]
+fn the_end_of_the_json_names_each_claim_that_is_not_proved() {
+    let dir = Dir::new("end", "shared n: u32 = 0;\nshared m: u8 = 0;\nproc p[i in 0..2] { loop { fetch n += 2; store m = 1; } }\ninvariant seven: n != 7;\ninvariant nine: n != 9;\ninvariant fine: m <= 1;\n");
+    let json = dir.prove(&["--json"], 2);
+    let end = json.lines().next().unwrap().split("\"unproved\":").nth(1).unwrap_or_else(|| panic!("{json}"));
+    assert!(end.contains("{\"claim\":\"seven\",\"reason\":\"") && end.contains("{\"claim\":\"nine\",\"reason\":\"") && !end.contains("\"fine\""), "{end}");
+    assert!(end.len() < 1500 && end.ends_with("]}"), "{end}");
+}
+
 /// The counters of a ticket lock wrap, and it still excludes for as many processes as they can count.
 #[test]
 fn a_proof_that_outlives_an_overflow_settles_its_claim() {

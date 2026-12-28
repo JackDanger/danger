@@ -321,9 +321,6 @@ Where one does not hold yet, the gap is a request below.
 - **Check a proof with a second solver.** A proof that a project builds on rests on one z3 build.
   Done when `danger prove --check --solver cvc5` (or a second z3 version) replays a `.proof` file's
   queries, and a claim counts as proved only when both say `unsat`.
-- **Record the solver in a `.proof` file.** Two z3 versions give different scopes for the same
-  file, and the file does not say which one proved it. Done when a `.proof` file names the z3
-  version and `--check` warns when the running one differs.
 - **Make claims about another file's functions.** A project that keeps its decisions in one `.dg`
   file and its claims in another has to paste the functions in front of the claims with a script,
   and check by hand that the pasted bodies are the ones that ship. Done when a claims file can
@@ -351,16 +348,10 @@ Where one does not hold yet, the gap is a request below.
   Done when any `if variant` in a process body selects one side in the proof.
 - **Bounded response.** "retired within k steps of the last release" has no claim form. Done when
   a bounded `leads_to` can be checked and proved.
-- **Seed `--generate` with known facts.** A fresh `danger prove` does not rediscover facts that a
-  saved `.proof` has, so regenerating one file's proof fails where replaying it passes. Done when
-  `prove` can start from an existing `.proof` or `--try` facts and keep the ones that still hold.
 - **Type literals that only meet each other.** `(1 << 40) == 0`, whose literals nothing types,
   is proved, but rustc makes them `i32` and rejects the shift. A step whose need exceeds what the
   compared values show is refused, so the gap is only where the values do not fit `i32` either
   (`formal/control/eval.rs`, `unseen`). Done when such a comparison checks the type rustc infers.
-- **Show every unproved claim in a long `prove --json`.** A caller that keeps the tail of the
-  output (a 4000-character window) loses most claims' reasons. Done when `prove` prints a short
-  one-line-per-claim summary after the JSON, or the JSON leads with the failures.
 - **Prove `property` claims.** `danger prove` leaves every `property` (`eventually`, `~>`) to
   the explorer, so a protocol's liveness (SharedMergeTree `part_lifecycle.dg`: `retired`,
   `debts_drain`, `blobs_freed`) holds only at the model's size. Done when one with weak fairness
@@ -375,9 +366,6 @@ Where one does not hold yet, the gap is a request below.
   a slot's procedure and part is live. Actions that call `begin`, `crash_family` and a release loop over
   the same world prove in 10 s. Done when such a query is split by the branches that a lemma decides,
   or the slots' words are given by lemmas that the search proposes.
-- **Take several `--try` facts together.** Facts each accepted alone are refused together as
-  "given facts could not be checked"; written as `lemma`s they work. Done when `--try A --try B`
-  behaves like the two lemmas.
 - **Keep linear steps linear beside a product.** With `2 * exc` in context, z3 gave up on
   additive ghost updates that it settles without it, and the outcome changed from run to run
   (SharedMergeTree `shapes/lifecycle.dg`, counters rewritten additively). Done when a step's query
