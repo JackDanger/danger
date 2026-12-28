@@ -158,9 +158,6 @@ Where one does not hold yet, the gap is a request below.
   about 20,000 states a second to under 1,000. Done when the tree spills to disk as the log does.
 - **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
-- **Check a spec's variants.** `danger check --spec S --variant V` on a file with only specs is
-  "unsupported option", so a variant of a spec runs only under `danger prove --variant`. Done when
-  `check` takes it.
 - **Take `--model` after the other options.** Reported: `--model` after `--no-liveness` or `--max-states`
   fails with "unsupported option --model for this input". Not reproduced with this commit's `danger`:
   `check pl.dg --max-states 10 --no-liveness --model pin` runs, as does `--no-liveness --spec Engine
@@ -307,6 +304,15 @@ Where one does not hold yet, the gap is a request below.
   minute, and a case with a counterexample takes 30-85 s of minimization on top of that, so round 1
   takes hours. Done when such a round finishes in minutes, for example by building one step for
   all values of a split and asking the solver once per case.
+- **Find the run behind a deep counterexample to induction.** A variant with a bug many steps from
+  the start ends "not inductive" in a proof by cases, which never searches for runs, and in the
+  general engine whenever its random walks (240 steps, 24 rounds, words picked from 0..4) miss it:
+  `proof_objects.dg --variant no_session_sync` gives counterexamples to `safe` but no run, and
+  `danger check --spec ObjectLife --variant no_session_sync` did not finish in 900 s. A shallow one
+  is found: a 4-step bug in a 2-word spec comes back as "a run reaches a state that violates it". The
+  explorer does not judge lemmas, so `check --only` cannot settle a broken lemma. Done when a broken
+  claim of a spec comes with a run where one exists within, say, 30 steps: a bounded unrolling from
+  the start states in z3, or walks that the counterexample's words steer.
 - **Prove a spec's built-in claims.** In `proof_objects.dg` (spec ObjectLife), `--only panic`,
   `--only overflow` and `--only deadlock` with all 18 of its claims assumed still end "the search for
   helper facts spent its work limit", after 6-17 s and 22 MB, and they name no site that stays
