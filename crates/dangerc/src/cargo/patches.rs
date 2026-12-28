@@ -13,10 +13,8 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("anymap3", &["1.1.0"]),
     ("bytemuck", &["1.25.2"]),
     ("half", &["2.7.1"]),
-    ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
-    ("iri-string", &["0.7.10"]),
     ("ndarray", &["0.17.2"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
@@ -80,7 +78,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
         return text;
     }
     let text = match package {
-        "hcl-edit" => rewrite_hcl_edit(text),
         "half" => rewrite_half_zerocopy(text),
         _ => text,
     };
@@ -100,32 +97,6 @@ fn rewrite_half_zerocopy(text: String) -> String {
         out.push_str(line);
     }
     out
-}
-
-fn rewrite_hcl_edit(text: String) -> String {
-    if !text.contains("EscapedMarker::Interpolation") {
-        return text;
-    }
-    text.replace(
-        r#"fn hexescape<const N: usize>(input: &mut Input) -> ModalResult<char> {
-    let parse_hex =
-        take_while(1..=N, |c: char| c.is_ascii_hexdigit()).verify(|hex: &str| hex.len() == N);
-
-    let parse_u32 = parse_hex.try_map(|hex: &str| u32::from_str_radix(hex, 16));
-
-    parse_u32.verify_map(std::char::from_u32).parse_next(input)
-}"#,
-        r#"fn hexescape<const N: usize>(input: &mut Input) -> ModalResult<char> {
-    let hex: &str = take_while(1..=N, |c: char| c.is_ascii_hexdigit()).parse_next(input)?;
-    if hex.len() != N {
-        return fail.parse_next(input);
-    }
-    let val = u32::from_str_radix(hex, 16)
-        .map_err(|_| winnow::error::ErrMode::Backtrack(ContextError::new()))?;
-    std::char::from_u32(val)
-        .ok_or_else(|| winnow::error::ErrMode::Backtrack(ContextError::new()))
-}"#,
-    )
 }
 
 fn patch_blocks(package: &str, mut out: String) -> String {
@@ -233,14 +204,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "ZeroSlice::from_ule_slice(&[])",
                         "core::slice::CustomDstRef(&[], core::marker::PhantomData)",
                     );
-            }
-        }
-        "iri-string" => {
-            if out.contains("if let Some(len) = writer.decoder.flush(&mut buf).map(|v| usize::from(v.get())) {") {
-                out = out.replace(
-                    "if let Some(len) = writer.decoder.flush(&mut buf).map(|v| usize::from(v.get())) {",
-                    "let mut decoder = writer.decoder;\n    if let Some(len) = decoder.flush(&mut buf).map(|v| usize::from(v.get())) {",
-                );
             }
         }
         "nu-ansi-term" => {

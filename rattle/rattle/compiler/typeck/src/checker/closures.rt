@@ -50,6 +50,7 @@ pub(super) struct Enclosing {
     frame: Frame,
     names: usize,
     was_unreachable: bool,
+    unwraps: Option<Run>,
 }
 
 /// A closure, apart from its body.
@@ -492,7 +493,7 @@ impl<'src> Checker<'src> {
             None => (None, 0, None),
         };
 
-        let (types, typed) = self.parameter_types(
+        let (types, typed) = self.closure_parameter_types(
             source.parameters(),
             expectation,
             expectation.is_none(),
@@ -505,16 +506,18 @@ impl<'src> Checker<'src> {
         };
         let written_result = self.annotate(source.result(), result);
 
-        let outer = self.enter_body(Frame {
+        let mut outer = self.enter_body(Frame {
             written_result,
             ..self.new_frame(result, false)
         });
+        let (parameters, unwraps) = self.closure_parameters(typed.as_slice());
+        outer.unwraps = unwraps;
         let begun = OpenClosure {
             span,
             is_move: source.is_move(),
             kind,
             binds,
-            parameters: self.closure_parameters(typed.as_slice()),
+            parameters,
             types: self.cx.add_types(types.as_slice()),
             result,
             written_result,
@@ -540,6 +543,13 @@ impl<'src> Checker<'src> {
         if let Some(written) = begun.written_result {
             body = self.with_lifetimes_of(body, written);
         }
+        if let Some(statements) = outer.unwraps {
+            body = self.cx.add(
+                ExprKind::Block(statements, body),
+                self.cx.ty(body),
+                self.cx.span(body),
+            );
+        }
         let is_pointed_to = self.becomes_pointer(begun.is_kept_as_dyn, outer.names, begun.span);
         self.leave_body(outer);
 
@@ -564,6 +574,7 @@ impl<'src> Checker<'src> {
             frame: self.cx.frame(),
             names: self.cx.names().len(),
             was_unreachable: self.is_unreachable,
+            unwraps: None,
         };
         self.cx.set_frame(frame);
         outer
@@ -598,21 +609,49 @@ impl<'src> Checker<'src> {
         for index in 0..written.len() {
             let parameter = written.element(index);
             let expected = self.field_or_fresh(of_bound, index);
-            let (ty, annotated) = self.parameter_type(parameter, expected, binds_elided, binds);
+            let (ty, annotated, _) =
+                self.parameter_type(parameter, expected, binds_elided, binds, false);
             types.push(ty);
             typed.push((parameter, ty, annotated));
         }
         (types, typed)
     }
 
-    /// With the written type, if that names a lifetime.
+    fn closure_parameter_types(
+        &mut self,
+        written: List<'src, Parameter<'src>>,
+        expectation: Option<Expectation>,
+        binds_elided: bool,
+        binds: &mut u32,
+    ) -> (SmallVec<Ty>, SmallVec<(Parameter<'src>, Ty, Option<Ty>, Option<Ty>)>)
+        requires { IfSome expectation (HasExpectation self.old.cx) }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × HasTys self.new.cx result.0
+            × All (λ it. HasTy self.new.cx it.1 × HasAnyTy self.new.cx it.2) result.1
+        }
+    {
+        let of_bound = self.expected_parameters(expectation, written.len());
+        let (mut types, mut typed) = (SmallVec::new(), SmallVec::new());
+        for index in 0..written.len() {
+            let parameter = written.element(index);
+            let expected = self.field_or_fresh(of_bound, index);
+            let (ty, annotated, unwrapped) =
+                self.parameter_type(parameter, expected, binds_elided, binds, true);
+            types.push(ty);
+            typed.push((parameter, ty, annotated, unwrapped));
+        }
+        (types, typed)
+    }
+
     fn parameter_type(
         &mut self,
         parameter: Parameter<'src>,
         ty: Ty,
         binds_elided: bool,
         binds: &mut u32,
-    ) -> (Ty, Option<Ty>)
+        allow_stand_in: bool,
+    ) -> (Ty, Option<Ty>, Option<Ty>)
         requires { HasTy self.old.cx ty }
         ensures {
             Grows self.old.cx self.new.cx
@@ -620,19 +659,57 @@ impl<'src> Checker<'src> {
             × HasAnyTy self.new.cx result.1
         }
     {
+        if allow_stand_in
+            && let Parameter::Pattern { ty: Some(source), .. } = parameter
+            && let Some((Access::Shared, pointee)) = self.cx.as_reference(ty)
+            && matches!(self.cx.head(pointee), Head::Unknown(_))
+        {
+            let written = self.resolve_type(source);
+            if self.is_stand_in_ref(written) {
+                self.expect(self.at(source.span()), written, pointee);
+                return (ty, None, Some(written));
+            }
+            self.expect(self.at(source.span()), written, ty);
+            let annotated = if self.cx.names_lifetime_or_level(written) {
+                Some(written)
+            } else {
+                None
+            };
+            if binds_elided {
+                return (
+                    self.cx.bind_elided(annotated.unwrap_or(ty), binds),
+                    annotated,
+                    None,
+                );
+            }
+            return (ty, annotated, None);
+        }
+
         let annotated = match parameter {
             Parameter::Pattern { ty: annotation, .. } => self.annotate(annotation, ty),
             Parameter::Receiver { .. } => None,
         };
 
-        // `|x: &u8|` takes a reference of any lifetime.
         if binds_elided {
             return (
                 self.cx.bind_elided(annotated.unwrap_or(ty), binds),
                 annotated,
+                None,
             );
         }
-        (ty, annotated)
+        (ty, annotated, None)
+    }
+
+    fn is_stand_in_ref(&self, ty: Ty) -> bool {
+        matches!(
+            self.lang_of(ty),
+            Some(LangItem::RefStr | LangItem::RefSlice | LangItem::RefCStr)
+        ) || matches!(
+            self.cx.head(ty),
+            Head::Named(id)
+                if id == ItemId::root("std").child("path").child("RefPath")
+                    || id == ItemId::root("std").child("ffi").child("os_string").child("RefOsStr")
+        )
     }
 
     /// A bound with another number of parameters says nothing of them.
@@ -658,23 +735,48 @@ impl<'src> Checker<'src> {
         }
     }
 
-    /// Each comes with its type, and with its written type if that names a lifetime.
-    fn closure_parameters(&mut self, typed: &[(Parameter<'src>, Ty, Option<Ty>)]) -> Run
+    fn closure_parameters(
+        &mut self,
+        typed: &[(Parameter<'src>, Ty, Option<Ty>, Option<Ty>)],
+    ) -> (Run, Option<Run>)
         requires { All (λ it. HasTy self.old.cx it.1 × HasAnyTy self.old.cx it.2) typed.now }
-        ensures { Grows self.old.cx self.new.cx × HasRun self.new.cx Column.subpatterns result }
+        ensures { Grows self.old.cx self.new.cx × HasRun self.new.cx Column.subpatterns result.0 }
     {
         let first_name = self.cx.names().len();
 
         let mut patterns = SmallVec::new();
-        for &(source, ty, annotated) in typed {
-            let pattern = self.parameter(source, ty, first_name);
-            if let Some(written) = annotated {
-                self.cx
-                    .set_written_type(pattern, Variance::Invariant, written);
-            }
+        let mut unwraps = SmallVec::new();
+        for &(source, ty, annotated, unwrapped) in typed {
+            let pattern = if let Some(unwrapped_ty) = unwrapped {
+                let span = match source {
+                    Parameter::Pattern { pattern, .. } => pattern.span(),
+                    Parameter::Receiver { name, .. } => name.span(),
+                };
+                let (raw_pat, raw_expr) = self.unnamed(span, ty, false);
+                let bound_pat = self.parameter(source, unwrapped_ty, first_name);
+                unwraps.push(Statement::Let {
+                    pattern: bound_pat,
+                    written: None,
+                    value: Some(self.pointee(raw_expr, unwrapped_ty)),
+                    otherwise: None,
+                });
+                raw_pat
+            } else {
+                let pattern = self.parameter(source, ty, first_name);
+                if let Some(written) = annotated {
+                    self.cx
+                        .set_written_type(pattern, Variance::Invariant, written);
+                }
+                pattern
+            };
             patterns.push((checked::to_u32(patterns.len()), pattern));
         }
-        self.cx.add_subpatterns(patterns.as_slice())
+        let unwraps = if unwraps.is_empty() {
+            None
+        } else {
+            Some(self.cx.add_statements(unwraps.as_slice()))
+        };
+        (self.cx.add_subpatterns(patterns.as_slice()), unwraps)
     }
 
     /// Gives the written type, if it names a lifetime.
