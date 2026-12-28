@@ -12,6 +12,29 @@ pub struct Home {
     pub toolchain: Option<PathBuf>,
 }
 
+mod hashing {
+    include!("runtime_hash.rs");
+}
+
+/// The hash of the runtime sources that this binary was built with.
+pub(crate) const RUNTIME_HASH: &str = env!("DANGER_RUNTIME_HASH");
+
+/// That the runtime under `root` is the one this binary was built with: a model compiled against
+/// another one may not build, or may mean something else.
+fn same_runtime(root: &Path) -> Result<(), String> {
+    let dir = root.join("crates").join("danger-rt");
+    let found = hashing::runtime_hash(&dir).map(|h| format!("{h:016x}"));
+    if found.as_deref() == Some(RUNTIME_HASH) {
+        return Ok(());
+    }
+    Err(format!(
+        "the runtime in {} (sources {}) is not the one this danger was built with (sources {RUNTIME_HASH}).\n  \
+         Point DANGER_HOME at the checkout, or a `git archive` of the commit, that built this binary, or unset it.",
+        dir.display(),
+        found.unwrap_or_else(|| "unreadable".into())
+    ))
+}
+
 fn runtime_in(dir: &Path) -> bool {
     dir.join("crates")
         .join("danger-rt")
@@ -76,6 +99,7 @@ impl Home {
                 }
             }
         };
+        same_runtime(&root)?;
         let work = match std::env::var_os("DANGER_TARGET_DIR").filter(|d| !d.is_empty()) {
             Some(dir) => PathBuf::from(dir),
             None if checkout(&root) => root.join("target"),

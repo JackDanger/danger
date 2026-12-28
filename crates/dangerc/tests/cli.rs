@@ -2906,3 +2906,19 @@ fn a_reader_who_stops_reading_ends_the_command_quietly() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stderr).matches("panicked").count(), 0, "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn a_runtime_that_this_binary_was_not_built_with_is_refused() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let other = std::env::temp_dir().join(format!("danger-cli-other-runtime-{}", std::process::id()));
+    let rt = other.join("crates").join("danger-rt");
+    fs::create_dir_all(rt.join("src")).unwrap();
+    fs::copy(root.join("crates/danger-rt/Cargo.toml"), rt.join("Cargo.toml")).unwrap();
+    fs::write(rt.join("src/lib.rs"), "pub struct Older;\n").unwrap();
+    fs::write(other.join("m.dg"), "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant small: x <= 1;\n").unwrap();
+    let out = start::danger().current_dir(&other).env("DANGER_HOME", &other).args(["check", "m.dg"]).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&other);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("is not the one this danger was built with"), "{text}");
+}
