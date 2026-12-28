@@ -91,6 +91,12 @@ pub(super) fn covers(proof: &Certificate, program: &Program) -> String {
     if proof.order == MemoryOrder::Weaker {
         out.push_str(", whatever value a read weaker than `seqcst` returns");
     }
+    if proof.arithmetic == Arithmetic::UntilOverflow {
+        out.push_str(", up to the first integer overflow");
+    }
+    if !proof.outlives_panics {
+        out.push_str(", up to the first panic");
+    }
     out
 }
 

@@ -109,7 +109,7 @@ pub(super) fn settle(
         (scalar, false)
     };
     join(program, &mut findings, beside::settle(&mut all, job.seeds));
-    let told = response::settle(&job, &findings);
+    let told = response::settle(&job, &findings, &all.helpers);
     findings.extend(told);
     let problems = book.iter().flat_map(|b| &b.problems);
     findings.extend(problems.map(|(line, why)| {
@@ -531,7 +531,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut terms = Terms::default();
         let (witnesses, most) = match plan.source {
             Source::Witnessed(_, most, _) => (true, most),
-            Source::Sifted => (true, None),
+            Source::Sifted | Source::Eventual(_) => (true, None),
             _ => (false, None),
         };
         let asked = self.asked(seeds);
@@ -1141,11 +1141,12 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
             facts.values().for_each(|f| seeds.add(f));
             seeds
         });
+        let found = all.helpers.clone();
         if kept.is_some() {
             all.helpers.clear();
         }
         join(job.program, &mut report.findings, beside::settle(&mut all, kept.as_ref().or(job.seeds)));
-        let told = response::settle(job, &report.findings);
+        let told = response::settle(&Job { seeds: kept.as_ref().or(job.seeds), ..*job }, &report.findings, &found);
         report.findings.extend(told);
     }
     Ok(report)
@@ -1155,7 +1156,7 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
 /// engine proves the declared ones.
 fn alongside(job: &Job<'_>) -> Vec<Finding> {
     let mut findings = Attempts::new(job).map_or_else(|_| Vec::new(), |mut all| beside::settle(&mut all, None));
-    findings.extend(response::settle(job, &findings));
+    findings.extend(response::settle(job, &findings, &[]));
     findings
 }
 
@@ -1554,6 +1555,8 @@ pub(super) fn findings(program: &Program, budget: u64) -> Vec<Finding> {
     let mut all = Attempts::new(&job).unwrap();
     let mut out = search(&mut all).map_or_else(|_| Vec::new(), |r| r.findings);
     join(program, &mut out, beside::settle(&mut all, None));
+    let told = response::settle(&job, &out, &all.helpers);
+    out.extend(told);
     out
 }
 

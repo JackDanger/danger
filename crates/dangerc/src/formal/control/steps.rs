@@ -354,6 +354,8 @@ pub struct System<'a> {
     pub graphs: Vec<Graph>,
     /// The sets whose processes may wait forever.
     pub daemons: Vec<bool>,
+    /// The sets whose processes move at last if they stay able to.
+    pub fair: Vec<bool>,
     pub params: Vec<(String, T, Option<u64>)>,
     /// The values of the params held at the model's.
     pub pinned: Vec<T>,
@@ -475,6 +477,11 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         if met(terms, &params, holds) { &mut bounds } else { &mut assumed }.push(text);
     }
     let stated = shape.len();
+    if let Some(promise) = setup.promise.filter(|p| !p.mine.is_empty()) {
+        let me = terms.fresh(super::response::ME, Sort::Scalar(Scalar::Bv(64)));
+        world.constants.insert(super::response::ME.to_owned(), Val::Int { signed: false, t: me });
+        world.me = Some((me, promise.mine.clone()));
+    }
 
     let (mut locations, mut lates) = (Vec::new(), Vec::new());
     for proc in &program.procs {
@@ -602,7 +609,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         }
     }
     let graphs: Vec<Graph> = locations.iter().zip(&lates).map(|(all, late)| witness::graph(&world, terms, all, late)).collect();
-    let mut witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms) } else { Witnesses::default() };
+    let mut witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms, setup.promise.is_some_and(|p| p.limit.is_none())) } else { Witnesses::default() };
     if setup.asked.iter().any(|t| t.iter().any(|t| t.is("count"))) {
         let any = arbitrary(program, &world, terms, &types, &tallied, &init)?;
         let other = arbitrary(program, &world, terms, &types, &tallied, &init)?;
@@ -636,9 +643,12 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
     witnesses.assemble(&world, terms, &mut init)?;
     let mut limit = None;
     if let Some(promise) = setup.promise {
-        let other = [!program.fine, !world.weak.is_empty(), !program.recoveries.is_empty(), program.procs.iter().any(|p| p.mailbox.is_some()), world.procs.iter().any(|p| p.symbolic)];
+        let other = [!world.weak.is_empty(), !program.recoveries.is_empty(), program.procs.iter().any(|p| p.mailbox.is_some())];
         if other.contains(&true) {
-            return refuse(promise.line, "a bound on steps, except between single processes and sets of a fixed size that share memory in one order");
+            return refuse(promise.line, "a promise, except between processes that share memory in one order");
+        }
+        if promise.limit.is_some() && (!program.fine || world.procs.iter().any(|p| p.symbolic)) {
+            return refuse(promise.line, "a bound on steps, except between single processes and sets of a fixed size");
         }
         limit = promise.limit(&world, terms, &init)?;
         let late = promise.late(&world, terms, &init, None)?;
@@ -717,6 +727,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
     }
     let indexes = program.procs.iter().filter_map(|p| p.index.as_ref()).map(|(var, _, _)| var.clone()).collect();
     let daemons = program.procs.iter().map(|p| p.daemon).collect();
+    let fair = program.procs.iter().map(|p| !p.unfair).collect();
     let system = System {
         world,
         locations,
@@ -732,6 +743,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         witnesses,
         graphs,
         daemons,
+        fair,
         params,
         pinned,
         offsets,
@@ -1123,7 +1135,8 @@ fn slots(world: &World, terms: &mut Terms, shape: &mut Vec<T>) -> Vec<Slot> {
         }
         let first = out.len();
         for k in 0..REPRESENTATIVES {
-            let index = terms.fresh(&format!("{} index {}", p.name, k), Sort::Scalar(Scalar::Bv(64)));
+            let me = world.me.as_ref().filter(|(_, mine)| k + 1 == REPRESENTATIVES && mine.contains(&p.name)).map(|me| me.0);
+            let index = me.unwrap_or_else(|| terms.fresh(&format!("{} index {}", p.name, k), Sort::Scalar(Scalar::Bv(64))));
             let exists = terms.fresh(&format!("{} exists {}", p.name, k), super::term::BOOL);
             let (above, below) = (terms.cmp("bvule", p.lo, index), terms.cmp("bvult", index, p.hi));
             let mut facts = vec![above, below];
@@ -1134,6 +1147,9 @@ fn slots(world: &World, terms: &mut Terms, shape: &mut Vec<T>) -> Vec<Slot> {
             }
             let facts = terms.and(&facts);
             shape.push(terms.implies(exists, facts));
+            if me.is_some() {
+                shape.push(exists);
+            }
             out.push(Slot { set, index, exists, pc, locals: BTreeMap::new() });
         }
     }

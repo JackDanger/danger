@@ -46,7 +46,7 @@ struct Node {
 }
 
 /// The leaves of `state`, which is `v`, in the order of `like`.
-fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<Option<T>> {
+pub fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<Option<T>> {
     let mut out: Vec<Option<T>> = Vec::new();
     out.extend(like.globals.keys().map(|k| v.globals.get(k).map(|l| l.0)));
     let whole = v.whole();

@@ -80,6 +80,8 @@ pub struct Witnesses {
     pub takes: Vec<(usize, String, String)>,
     /// Counts of the processes of a set that pass a filter on their locals.
     pub passing: Vec<(usize, Filter)>,
+    /// The words that steps only raise by one.
+    raised: Vec<String>,
     sets: usize,
 }
 
@@ -129,6 +131,30 @@ pub fn graph(world: &World, terms: &mut Terms, locations: &[Location<'_>], late:
         out.insert(from as u64, ends);
     }
     out
+}
+
+/// The words that the processes of a set may read again and again, doing nothing else.
+fn spun(locations: &[Location<'_>], graph: &Graph) -> BTreeSet<String> {
+    let load = |at: &u64| match locations.get(*at as usize).map(|l| &l.head) {
+        Some(Head::Op(Op::Load { place, .. }, _)) => Some(place),
+        _ => None,
+    };
+    let again = |at: u64| {
+        let (mut seen, mut open) = (BTreeSet::new(), vec![at]);
+        while let Some(from) = open.pop() {
+            for to in graph.get(&from).into_iter().flatten().filter(|to| load(to).is_some()) {
+                if *to == at {
+                    return true;
+                }
+                if seen.insert(*to) {
+                    open.push(*to);
+                }
+            }
+        }
+        false
+    };
+    let words = graph.keys().filter_map(|at| Some((at, load(at)?)));
+    words.filter(|(at, place)| place.index.is_none() && again(**at)).map(|(_, place)| place.name.clone()).collect()
 }
 
 /// What each location of a set adds to each word, when only constants are ever added.
@@ -189,7 +215,7 @@ impl Witnesses {
         widths.min().filter(|w| *w < 64)
     }
 
-    pub fn plan(program: &Program, world: &World, locations: &[Vec<Location<'_>>], graphs: &[Graph], init: &State, terms: &mut Terms) -> Self {
+    pub fn plan(program: &Program, world: &World, locations: &[Vec<Location<'_>>], graphs: &[Graph], init: &State, terms: &mut Terms, spins: bool) -> Self {
         let mut out = Witnesses { sets: world.procs.len(), literals: literals(program), ..Witnesses::default() };
         out.count(program, world, locations, graphs, init, terms);
         let mut waited: BTreeSet<String> = BTreeSet::new();
@@ -206,12 +232,19 @@ impl Witnesses {
                 _ => {}
             }
         }
+        if spins {
+            waited.extend(locations.iter().zip(graphs).flat_map(|(all, graph)| spun(all, graph)));
+        }
         waited.retain(|w| matches!(init.globals.get(w), Some(Val::Int { .. } | Val::Bool(_))));
         let kind = |w: &String| match init.globals.get(w) {
             Some(Val::Int { signed: false, t }) => Some(terms.width(*t)),
             _ => None,
         };
-        for up in out.counts.iter().filter(|c| c.down.is_none() && c.scale == 1).filter_map(|c| c.up.as_ref()) {
+        let mut ups: Vec<&String> = out.counts.iter().filter(|c| c.down.is_none() && c.scale == 1).filter_map(|c| c.up.as_ref()).collect();
+        if spins {
+            ups.extend(out.raised.iter().filter(|w| !ups.contains(w)).collect::<Vec<_>>());
+        }
+        for up in ups {
             let paired = |w: &String| out.counts.iter().any(|c| c.up.as_ref() == Some(up) && c.down.as_ref() == Some(w));
             let moves = waited.iter().filter(|w| *w != up && kind(w).is_some() && kind(w) == kind(up) && !paired(w));
             out.lines.extend(moves.map(|w| (up.clone(), w.clone())));
@@ -255,6 +288,8 @@ impl Witnesses {
             all.insert(set, effects(world, terms, &locations[set], &graphs[set], &mut words));
         }
         let changed: BTreeSet<&str> = all.values().flat_map(|e| e.values().map(|(w, _)| w.as_str())).filter(|w| words.contains(w)).collect();
+        let by_one = |w: &&&str| all.values().flat_map(|e| e.values()).all(|(word, by)| word != **w || *by == 1);
+        self.raised = changed.iter().filter(by_one).map(|w| (*w).to_owned()).collect();
         let kinds: BTreeMap<&str, _> = changed
             .iter()
             .filter_map(|w| match init.globals.get(*w) {

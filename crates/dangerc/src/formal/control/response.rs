@@ -1,21 +1,30 @@
-//! Proves that `P leads_to Q within K` holds in runs of every length.
+//! Proves that `P leads_to Q`, and `P leads_to Q within K`, hold in runs of every length.
 //!
-//! The steps count how long the oldest `P` waits for its `Q`. That the count stays at `K` or below is
+//! Without a bound the proof is a measure of what is left to do, see [`super::infer::eventual`].
+//!
+//! With one, the steps count how long the oldest `P` waits for its `Q`. That the count stays at `K` or below is
 //! an invariant like any other. With it, some process has to be able to step whenever one waits, or a
 //! run could end there. No fairness is assumed, as `within` counts the steps of every process.
 
-use super::super::Finding;
+use super::super::{claims, Arithmetic, Finding};
 use super::eval::{Eval, State, Ty, Val, World};
+use super::facts::Fact;
 use super::infer::{Goal, Source};
+use super::saved::Seeds;
 use super::solver::{Halt, Meter};
 use super::steps::LATE;
 use super::syntax::{refuse, Result as Parsed};
 use super::term::{Terms, T};
 use super::{Attempts, Job, Overflow, Plan, Say, TRYING};
-use crate::ast::{Property, Temporal, Tokens};
-use super::super::claims;
-use crate::lexer::{lex, render};
+use crate::ast::{Proc, Program, Property, Temporal, Tokens};
+use crate::lexer::{lex, render, Token};
 use danger_rt::claims::Kind;
+
+/// The process that a promise to each of a set speaks of.
+pub const ME: &str = "__me";
+
+/// A range this short is proved for one after the other of its members.
+const FEW: u64 = 6;
 
 /// What the steps count.
 #[derive(Clone, Debug)]
@@ -25,8 +34,11 @@ pub struct Promise {
     pub answers: Tokens,
     /// Only the first answer counts.
     pub once: bool,
-    pub limit: Tokens,
+    /// Without one, the steps only keep whether an answer is due.
+    pub limit: Option<Tokens>,
     pub line: u32,
+    /// The sets of which [`ME`] is a member.
+    pub mine: Vec<String>,
 }
 
 impl Promise {
@@ -44,7 +56,7 @@ impl Promise {
             None => fresh,
             Some(before) => {
                 let idle = terms.eq(before, zero);
-                let more = terms.bin("bvadd", before, one);
+                let more = if self.limit.is_some() { terms.bin("bvadd", before, one) } else { one };
                 terms.ite(idle, fresh, more)
             }
         };
@@ -64,10 +76,21 @@ impl Promise {
     }
 
     pub fn limit(&self, world: &World, terms: &mut Terms, state: &State) -> Parsed<Option<u64>> {
+        let Some(limit) = &self.limit else { return Ok(None) };
         let mut e = Eval::new(world, terms, state.clone());
-        let v = e.typed_tokens(&self.limit, &Ty::Int(64, false), self.line);
+        let v = e.typed_tokens(limit, &Ty::Int(64, false), self.line);
         Ok(v.ok().and_then(|v| if let Val::Int { t, .. } = v { e.terms.as_bv(t) } else { None }))
     }
+}
+
+fn promise(formula: &Temporal, limit: Option<Tokens>, line: u32) -> Option<Promise> {
+    let (asks, answers, once) = match formula {
+        Temporal::LeadsTo { p, q } => (Some(p.clone()), q.clone(), false),
+        Temporal::AlwaysEventually { p } => (None, p.clone(), false),
+        Temporal::Eventually { p } => (None, p.clone(), true),
+        _ => return None,
+    };
+    Some(Promise { asks, answers, once, limit, line, mine: Vec::new() })
 }
 
 /// What `property` counts, and the claim that the count stays within its limit and never wraps.
@@ -77,13 +100,7 @@ fn counted(property: &Property) -> Option<(Promise, Tokens)> {
         return None;
     }
     let line = property.formula.parts().first().and_then(|p| p.first()).map_or(1, |t| t.line);
-    let limit = steps.clone();
-    let promise = match &**formula {
-        Temporal::LeadsTo { p, q } => Promise { asks: Some(p.clone()), answers: q.clone(), once: false, limit, line },
-        Temporal::AlwaysEventually { p } => Promise { asks: None, answers: p.clone(), once: false, limit, line },
-        Temporal::Eventually { p } => Promise { asks: None, answers: p.clone(), once: true, limit, line },
-        _ => return None,
-    };
+    let promise = promise(formula, Some(steps.clone()), line)?;
     let mut claim = lex(&format!("{LATE} <= ({}) as u64 && {LATE} < {}", render(steps), u64::MAX)).ok()?;
     claim.iter_mut().for_each(|t| t.line = line);
     Some((promise, claim))
@@ -91,17 +108,148 @@ fn counted(property: &Property) -> Option<(Promise, Tokens)> {
 
 /// What to say of each `property` with a bound on its steps, given what became of the other claims.
 /// The count is of the steps of `--fine`, whichever ones those claims were proved with.
-pub(super) fn settle(job: &Job<'_>, findings: &[Finding]) -> Vec<Finding> {
+pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> Vec<Finding> {
+    let mut out = eventually(job, findings, facts);
     let promises: Vec<_> = job.program.properties.iter().filter_map(|p| Some((p, counted(p)?))).collect();
     if promises.is_empty() {
-        return Vec::new();
+        return out;
     }
     let mut fine = job.program.clone();
     crate::moments::defer(&mut fine);
     let job = Job { program: &fine, seeds: None, reduce: None, ..*job };
-    let Ok(all) = Attempts::new(&job) else { return Vec::new() };
+    let Ok(all) = Attempts::new(&job) else { return out };
     let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
-    promises.iter().filter_map(|(property, (promise, claim))| one(&all, property, promise, claim, &proved)).collect()
+    out.extend(promises.iter().filter_map(|(property, (promise, claim))| one(&all, property, promise, claim, &proved)));
+    out
+}
+
+/// What to say of each `property` with no bound, if weak fairness is enough for it.
+fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> Vec<Finding> {
+    let line = |p: &Property| p.formula.parts().first().and_then(|p| p.first()).map_or(1, |t| t.line);
+    let promises: Vec<_> = job.program.properties.iter().filter_map(|p| Some((p, promise(&p.formula, None, line(p))?))).collect();
+    // A process that may panic and stop there promises nothing.
+    if promises.is_empty() || job.program.procs.iter().any(|p| p.may_panic) {
+        return Vec::new();
+    }
+    let seeds = job.seeds;
+    let mut fine = job.program.clone();
+    crate::moments::defer(&mut fine);
+    let job = Job { program: &fine, seeds: None, reduce: None, ..*job };
+    let Ok(mut all) = Attempts::new(&job) else { return Vec::new() };
+    all.helpers = facts.to_vec();
+    let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
+    promises.iter().filter_map(|(property, promise)| at_last(&all, property, promise, seeds, &proved)).collect()
+}
+
+/// The promises that together are `property`, each to one process: to an arbitrary one, or to every
+/// one of a range of few.
+fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[String], arbitrary: bool) -> Option<Vec<Promise>> {
+    let Some((var, range)) = &property.forall else { return (!arbitrary).then(|| vec![promise.clone()]) };
+    let to = |who: &str| {
+        let who = lex(who).unwrap_or_default();
+        let named = |all: &Tokens| -> Tokens { all.iter().flat_map(|t| if t.is(var) { who.iter().map(|w| Token { line: t.line, ..w.clone() }).collect() } else { vec![t.clone()] }).collect() };
+        Promise { asks: promise.asks.as_ref().map(named), answers: named(&promise.answers), ..promise.clone() }
+    };
+    if !arbitrary {
+        let mut terms = Terms::default();
+        let mut world = World::default();
+        for p in program.params.iter().filter(|p| pinned.contains(&p.name)) {
+            let v = Eval::new(&world, &mut terms, State::default()).tokens(&p.value, promise.line).ok()?;
+            world.constants.insert(p.name.clone(), v);
+        }
+        let mut e = Eval::new(&world, &mut terms, State::default());
+        let ends = range.iter().position(|t| t.is("..") || t.is("..="))?;
+        let mut end = |tokens: &[Token]| {
+            let v = e.typed_tokens(tokens, &Ty::Int(64, false), promise.line).ok()?;
+            if let Val::Int { t, .. } = v { e.terms.as_bv(t) } else { None }
+        };
+        let (lo, hi) = (end(&range[..ends])?, end(&range[ends + 1..])?.checked_add(u64::from(range[ends].is("..=")))?);
+        return (hi > lo && hi - lo <= FEW).then(|| (lo..hi).map(|k| to(&k.to_string())).collect());
+    }
+    let mut one = to(ME);
+    let within = lex(&format!("({}).contains(&{ME})", render(range))).ok()?;
+    let asks = match one.asks {
+        Some(asks) => lex(&format!("({}) && ({})", render(&within), render(&asks))).ok()?,
+        None => within,
+    };
+    let said: Vec<&Token> = asks.iter().chain(&one.answers).collect();
+    let mine = program.procs.iter().filter(|p| said.windows(4).any(|w| w[0].is(&p.name) && w[1].is("[") && w[2].is(ME) && w[3].is("]")));
+    let same = |p: &Proc| p.index.as_ref().is_some_and(|(_, lo, hi)| render(range) == render(&[&lo[..], &lex("..").unwrap_or_default()[..], &hi[..]].concat()));
+    let mine: Vec<&Proc> = mine.collect();
+    if !mine.iter().all(|p| same(p)) {
+        return None;
+    }
+    one.mine = mine.into_iter().map(|p| p.name.clone()).collect();
+    one.asks = Some(asks.into_iter().map(|t| Token { line: promise.line, ..t }).collect());
+    Some(vec![one])
+}
+
+fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, holds: &dyn Fn(&str) -> bool) -> Option<Finding> {
+    let (program, sure) = (all.job.program, lex("true").ok()?);
+    let mine = Goal { name: &property.name, line: promise.line, expr: &sure, step: false, lemma: false, helper: false, given: false };
+    let goals: Vec<Goal<'_>> = all.goals.iter().filter(|g| (g.lemma || holds(g.name)) && !g.step).copied().chain([mine]).collect();
+    let pins = all.pins.params.clone();
+    let every: Vec<String> = program.params.iter().map(|p| p.name.clone()).collect();
+    let mut turns: Vec<(&[String], bool)> = vec![(&[], true), (&[], false)];
+    if !pins.is_empty() {
+        turns.extend([(pins.as_slice(), true), (pins.as_slice(), false)]);
+    }
+    if every.len() > pins.len() {
+        turns.push((&every, false));
+    }
+    let meter = Meter::new(5 * TRYING, all.guard);
+    for (pinned, arbitrary) in turns {
+        let Some(promises) = each(program, property, promise, pinned, arbitrary) else { continue };
+        for overflow in [Overflow::Wraps, Overflow::Excluded] {
+            let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, overflow, seeds, &meter)).collect();
+            match found {
+                Ok(found) => return together(found, property, program),
+                Err(Halt::Failed(_)) => {}
+                Err(Halt::Clock | Halt::Work) => return None,
+            }
+        }
+    }
+    None
+}
+
+/// What proves the last of `goals`, a promise. A claim that does not hold on its own steps says
+/// nothing, and is left out.
+fn shown(all: &Attempts<'_, '_>, goals: &[Goal<'_>], promise: &Promise, pinned: &[String], overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Finding, Halt> {
+    let mut goals = goals.to_vec();
+    loop {
+        let own = all.promised(goals.clone(), promise);
+        let plan = Plan { source: Source::Eventual(own.helpers.clone()), reduce: None, say: Say::Names };
+        let mut tried = own.once(pinned, &plan, overflow, seeds, meter)?;
+        let last = goals.len() - 1;
+        if tried.missed == 0 {
+            return Ok(tried.findings.swap_remove(last));
+        }
+        if let Some(failure) = tried.failed.get(&last) {
+            return Err(Halt::Failed(failure.reason.clone()));
+        }
+        let mut k = 0..;
+        goals.retain(|_| k.next().is_some_and(|k| !tried.failed.contains_key(&k)));
+    }
+}
+
+/// One finding for the promises to each process, which holds as far as all of theirs do.
+fn together(found: Vec<Finding>, property: &Property, program: &Program) -> Option<Finding> {
+    let mut found = found.into_iter();
+    let mut out = found.next()?;
+    let whole = out.certificate.as_mut()?;
+    for other in found {
+        let other = other.certificate?;
+        whole.outlives_panics &= other.outlives_panics;
+        if whole.arithmetic == Arithmetic::Wraps {
+            whole.arithmetic = other.arithmetic;
+        }
+        let more: Vec<String> = other.given.into_iter().filter(|g| !whole.given.contains(g)).collect();
+        whole.given.extend(more);
+    }
+    whole.kind = Kind::LeadsTo;
+    whole.params.retain(|(name, _)| name != ME);
+    out.message = format!("`{}`: {}", property.name, claims::covers(whole, program));
+    Some(out)
 }
 
 fn one(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, claim: &Tokens, holds: &dyn Fn(&str) -> bool) -> Option<Finding> {

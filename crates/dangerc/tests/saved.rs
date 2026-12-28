@@ -130,18 +130,18 @@ fn a_saved_proof_names_the_solver_that_checked_it() {
     assert!(!dir.prove(&["--check"], 0).contains("was checked with"), "a file that names no solver is as good as before");
 }
 
-/// Induction proves the invariants of this file and never looks at its `property`.
+/// The prover answers for one `property` of this file, and has no proof of what goes on for ever.
 #[test]
 fn a_proof_names_the_claims_that_it_never_looked_at() {
-    let dir = Dir::new("others", PETERSON);
+    let dir = Dir::new("others", &format!("{PETERSON}\nproperty still: eventually always turn == 0;\n"));
     for text in [dir.prove(&[], 0), dir.prove(&["--check"], 0)] {
-        assert!(text.contains("not checked: `no_starvation`") && !text.contains("every claim"), "{text}");
+        assert!(text.contains("not settled here: `still`") && text.contains("`no_starvation`: proved") && !text.contains("every claim"), "{text}");
     }
     let first = dir.prove(&[], 0);
     assert!(first.contains("every invariant is proved") && first.contains("next: danger check m.dg --prove"), "{first}");
     for form in ["--json", "--brief"] {
         let json = dir.prove(&[form], 0);
-        assert!(json.contains("\"not_checked\":[\"no_starvation\""), "{json}");
+        assert!(json.contains("\"not_checked\":[\"still\""), "{json}");
     }
 }
 
@@ -461,7 +461,7 @@ fn a_folder_proves_each_of_its_models_and_checks_each_saved_proof() {
     dir.write("lag.dg", &varied);
     dir.write("lag.proof", "proof [slow] lag { fact a == 9; }\n");
     let (code, text) = ask(&[]);
-    assert!(code == 2 && text.contains("m.dg: every invariant is proved\n") && text.contains("lag.dg: every claim has a proof") && text.contains("lag.dg --variant slow: ") && !text.contains("plain.dg"), "{text}");
+    assert!(code == 2 && text.contains("m.dg: every claim is proved\n") && text.contains("lag.dg: every claim has a proof") && text.contains("lag.dg --variant slow: ") && !text.contains("plain.dg"), "{text}");
     let (code, text) = ask(&["--check"]);
     assert!(code == 0 && text.contains("3 of 3 saved proofs are current"), "{text}");
     dir.write("gone.proof", "proof x { fact 1 == 1; }\n");

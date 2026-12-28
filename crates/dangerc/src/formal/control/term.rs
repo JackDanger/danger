@@ -765,6 +765,51 @@ impl Terms {
         out
     }
 
+    /// `t` with each term that `into` lists in place of the one it is listed for.
+    pub fn moved(&mut self, t: T, into: &mut HashMap<T, T>) -> T {
+        if let Some(&known) = into.get(&t) {
+            return known;
+        }
+        // The parts of a term are older than it is.
+        let mut all: Vec<T> = self.below(&[t]).0.into_iter().filter(|t| !into.contains_key(t)).collect();
+        all.sort_unstable();
+        for t in all {
+            let out = match self.nodes[t as usize].0.clone() {
+                Node::Bool(_) | Node::Bv(..) | Node::Var(_) => t,
+                Node::Constant(v) if self.is_array(t) => self.constant_array(into[&v]),
+                Node::Constant(v) => self.constant_map(into[&v]),
+                Node::Lambda(bound, body) => self.lambda(bound, into[&body]),
+                Node::App(op, args) => {
+                    let args: Vec<T> = args.iter().map(|a| into[a]).collect();
+                    self.again(t, &op, &args)
+                }
+            };
+            into.insert(t, out);
+        }
+        into[&t]
+    }
+
+    /// The operation of `t` on other arguments.
+    fn again(&mut self, t: T, op: &str, args: &[T]) -> T {
+        match (op, args) {
+            ("not", [a]) => self.not(*a),
+            ("and", _) => self.and(args),
+            ("or", _) => self.or(args),
+            ("ite", [c, a, b]) => self.ite(*c, *a, *b),
+            ("=", [a, b]) => self.eq(*a, *b),
+            ("bvult" | "bvule" | "bvslt" | "bvsle", [a, b]) => self.cmp(op, *a, *b),
+            ("select", [a, k]) => self.select(*a, *k),
+            ("store", [a, k, v]) => self.store(*a, *k, *v),
+            ("get", [map, key @ ..]) => self.get(*map, key),
+            ("put", [map, key @ .., v]) => self.put(*map, key, *v),
+            (name, [a, b]) if name.starts_with("bv") => self.bin(op, *a, *b),
+            _ => {
+                let sort = self.sort(t);
+                self.app(op, args, sort)
+            }
+        }
+    }
+
     /// Whether `t` is `of` or below it.
     pub fn reads(&self, of: T, t: T) -> bool {
         self.below(&[of]).0.contains(&t)

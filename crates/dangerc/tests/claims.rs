@@ -1047,6 +1047,30 @@ refines Count { n: n }
 }
 
 #[test]
+fn an_answer_that_comes_at_last_is_proved_and_shown() {
+    if !start::live_z3() {
+        return;
+    }
+    let project = Project::new("at-last");
+    let source = "param N: u64 = 3;
+shared turn: u64 = 0;
+proc p { let mut i: u64 = 0; while i < N { store turn = 1; i += 1; } label out; store turn = 0; }
+proc q { loop { if load turn == 1 { break; } } }
+property ends: eventually p.at(out);
+";
+    let run = project.run(source, &["prove"]);
+    assert!(run.code == 0 && run.text.contains("`ends`: proved for runs of every length") && run.text.contains("every claim is proved"), "{}", run.text);
+    let run = project.run(source, &["check", "--json", "--prove"]);
+    assert_eq!((run.code, run.claim("ends").as_str()), (0, "settled proved"), "{}", run.text);
+    // `q` may look too late, and then waits for ever.
+    let wrong = format!("{source}property seen: always eventually q.done();\n");
+    let run = project.run(&wrong, &["prove"]);
+    assert!(run.code == 2 && run.text.contains("`ends`: proved") && run.text.contains("open: `seen`, nothing proves it"), "{}", run.text);
+    let run = project.run(&format!("{wrong}invariant low: turn <= 1;\n"), &["prove"]);
+    assert!(run.code == 0 && run.text.contains("not settled here: `seen`"), "{}", run.text);
+}
+
+#[test]
 fn a_bound_on_steps_is_the_most_that_a_run_needs() {
     let project = Project::new("bound");
     let source = "shared flag: u32 = 0;

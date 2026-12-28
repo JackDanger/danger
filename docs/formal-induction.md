@@ -349,6 +349,23 @@ Several claims are proved together, and may rest on each other. If that takes to
 much, each gets an equal part of the work. A claim that needs no helper fact is
 proved again beside each later one, which may rest on it.
 
+### Answers that come at last
+
+`P leads_to Q`, `always eventually P` and `eventually P` are proved for runs of every length and, where
+the program allows it, every value of the params, also `for i in 0..N` with any `N`. The one assumption is
+[weak fairness](claims.md#a-process-that-waits-for-ever): a process that is not `unfair` moves if it stays
+able to.
+
+The prover looks for a measure of what is left to do. It is a list of words and of numbers for each place of
+each process, read off every state of small instances. The solver then shows for the program itself that
+while an answer is due no step makes the measure larger, and that some fair process can step, stays able to,
+and makes it smaller. So a claim that rests on two processes in turn needs no hint.
+
+The proof may rest on the declared `invariant`s and `lemma`s. If a promise is left open, state what is true
+while the answer is due, such as who holds the ticket that is served. For `for i in RANGE` with a param, write
+the same range as the `proc` that the claim names. The prover declines `eventually always`, mailboxes, reads
+weaker than `seqcst`, a `recovery` and `#[may_panic]`. `danger check` still answers for the model's values.
+
 ### Bounds on steps
 
 `property retired: released leads_to retired within K;` and `eventually P within K` become an invariant. The

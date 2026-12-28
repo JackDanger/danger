@@ -495,6 +495,19 @@ fn lowered(source: &Source, audit: &mut Audit, claims: &[Suggestion]) -> Result<
     crate::model::generated(&broken.program, &symbols, &infos, &constraints, &source.stem, Some(&code)).map_err(at)
 }
 
+/// What the explorer says of `program` as it stands: a line that starts with `original`.
+#[cfg(test)]
+pub fn judged(program: &crate::ast::Program) -> Result<String, String> {
+    let plain = |e| format!("{e:?}");
+    let mut program = program.clone();
+    let constraints = program.apply_model(None).map_err(plain)?;
+    let (symbols, mut infos) = sema::analyze(&program).map_err(plain)?;
+    let broken = breaks::all(&program, &symbols, &mut infos, &[], true);
+    let code = gen::code(&program, &infos, &broken, &std::collections::HashSet::new());
+    let text = crate::model::generated(&broken.program, &symbols, &infos, &constraints, "random", Some(&code)).map_err(plain)?;
+    crate::interpret::answers(&text, &[], &["--max-states", "60000", "--no-suggest", "--only", "none"])
+}
+
 fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -> Result<PathBuf, String> {
     let plain = build == Build::Quick;
     let dir = source.crate_dir.join(if plain { "audit-quick" } else { "audit" });

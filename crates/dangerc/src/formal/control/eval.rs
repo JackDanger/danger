@@ -214,6 +214,8 @@ pub struct World {
     pub functions: BTreeMap<String, Function>,
     /// Params, variants and constants.
     pub constants: BTreeMap<String, Val>,
+    /// An arbitrary process that a promise speaks of, and the sets of which it is the last slot.
+    pub me: Option<(T, Vec<String>)>,
     /// The most that a param may be, where a constraint says so.
     pub limits: BTreeMap<T, u64>,
     pub auxes: Vec<String>,

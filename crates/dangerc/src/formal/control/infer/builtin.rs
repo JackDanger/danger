@@ -10,11 +10,14 @@ use super::super::eval::{Eval, Kind, Reading, Site, State, Val};
 use super::super::mail::{group, Seen};
 use super::super::solver::{Halt, Solver, Verdict};
 use super::super::steps::witness::{count_name, ghostly, inside, size, INDEX};
-use super::super::steps::{element, held, Locks, Stop, System};
+use super::super::response::ME;
+use super::super::steps::{element, held, Locks, Stop, System, LATE};
 use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
 use super::super::facts::{view, watched, Atom, Fact, Keys, Order, Shape, Who, Word};
 use super::{all_instances, claim, instances, Assumed, Case, Goal, Overflow, Search};
 
+/// The numbers that a word is compared with while an answer is due.
+const LITERALS: usize = 6;
 /// Orders of two processes that a stuck state must show beside the one that waits.
 const BESIDE: usize = 2;
 const PICKS: usize = 4;
@@ -127,6 +130,63 @@ pub(super) fn exclusion(system: &System<'_>) -> Vec<Fact> {
                         for theirs in regions(system, *other, by).filter(|(l, _)| l == lock).map(|(_, w)| w) {
                             let Word::Local(_, theirs) = theirs else { continue };
                             put(&[*who, *beside], &[at, by], &[Atom::Compare(Order::Ne, index.clone(), Word::Local(1, theirs))]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Guesses that nothing is due while the process that a promise speaks of is at some place, or while
+/// a shared word has some value.
+pub(super) fn due(terms: &Terms, system: &System<'_>) -> Vec<Fact> {
+    let late = || Atom::Compare(Order::Eq, Word::Global(LATE.to_owned()), Word::Number(0));
+    let mut out = vec![Fact::new(Vec::new(), Vec::new(), vec![late()])];
+    for (name, (_, shape)) in view(terms, &system.state).globals.iter().filter(|(n, _)| !ghostly(n) && *n != LATE) {
+        let word = Word::Global(name.clone());
+        let told: Vec<Atom> = match shape {
+            Shape::Bool => [true, false].map(|on| Atom::Is(word.clone(), on)).into(),
+            Shape::Int(width, _) => {
+                let numbers = system.witnesses.literals.iter().filter(|n| *width == 64 || **n < 1 << *width).take(LITERALS);
+                numbers.flat_map(|n| [Order::Eq, Order::Ne].map(|op| Atom::Compare(op, word.clone(), Word::Number(*n)))).collect()
+            }
+        };
+        out.extend(told.into_iter().map(|told| Fact::new(Vec::new(), Vec::new(), vec![late(), told])));
+    }
+    for (set, who) in whos(system) {
+        let mine = system.world.me.as_ref().filter(|(_, sets)| sets.contains(&system.world.procs[set].name));
+        let other = mine.map(|_| Atom::Compare(Order::Ne, Word::Local(0, INDEX.into()), Word::Param(ME.to_owned())));
+        for at in places(system, set) {
+            out.push(Fact::new(vec![who], Vec::new(), [Atom::Here(0, at, false), late()].into_iter().chain(other.clone()).collect()));
+        }
+    }
+    out
+}
+
+/// Guesses about the processes in a line: each has a number of its own, from the one that is served up
+/// to the last one given.
+pub(super) fn queued(system: &System<'_>) -> Vec<Fact> {
+    let mut out = Vec::new();
+    let whos = whos(system);
+    let global = |name: &str| Word::Global(name.to_owned());
+    for (up, down) in &system.witnesses.lines {
+        out.push(Fact::new(Vec::new(), Vec::new(), vec![Atom::Compare(Order::Le, global(down), global(up))]));
+        let takes: Vec<(usize, &String)> = system.witnesses.takes.iter().filter(|(_, w, _)| w == up).map(|(set, _, x)| (*set, x)).collect();
+        for (set, who) in &whos {
+            for (_, x) in takes.iter().filter(|(s, _)| s == set) {
+                let mine = Word::Local(0, (*x).clone());
+                for at in places(system, *set) {
+                    for told in [Atom::Compare(Order::Lt, mine.clone(), global(up)), Atom::Compare(Order::Le, global(down), mine.clone()), Atom::Compare(Order::Eq, mine.clone(), global(down))] {
+                        out.push(Fact::new(vec![*who], Vec::new(), vec![Atom::Here(0, at, false), told]));
+                    }
+                    for (other, beside) in &whos {
+                        for (_, y) in takes.iter().filter(|(s, _)| s == other) {
+                            for by in places(system, *other).into_iter().filter(|by| other != set || at <= *by) {
+                                let apart = Atom::Compare(Order::Ne, mine.clone(), Word::Local(1, (*y).clone()));
+                                out.push(Fact::new(vec![*who, *beside], Vec::new(), vec![Atom::Here(0, at, false), Atom::Here(1, by, false), apart]));
+                            }
                         }
                     }
                 }
@@ -414,7 +474,7 @@ impl Search<'_, '_> {
     /// Like [`Self::holds`] where only some messages and members of sets are looked at: those that
     /// `roots` or the message that `mover` takes name, and those that what is known of them names. It
     /// says less than what is true, never more. Those messages are left in `keys`.
-    fn around(&mut self, state: &State, mover: Option<&Stop>, known: &Known<'_>, roots: &[T], overflow: Overflow, keys: &mut Keys) -> Result<Vec<T>, Halt> {
+    pub(super) fn around(&mut self, state: &State, mover: Option<&Stop>, known: &Known<'_>, roots: &[T], overflow: Overflow, keys: &mut Keys) -> Result<Vec<T>, Halt> {
         let system = self.system;
         if !system.partial() {
             return self.holds(state, known, roots);
@@ -683,7 +743,7 @@ impl Search<'_, '_> {
     }
 
     /// What a state in which no process can step says of the messages in `keys`, and of how many wait.
-    fn unanswered(&mut self, state: &State, keys: &Keys) -> Result<Vec<T>, Halt> {
+    pub(super) fn unanswered(&mut self, state: &State, keys: &Keys) -> Result<Vec<T>, Halt> {
         let system = self.system;
         let mut out = Vec::new();
         for stop in &system.stops {
@@ -699,7 +759,7 @@ impl Search<'_, '_> {
 
     /// Adds what a stuck state says of the counts: a set none of whose processes can be outside
     /// the counted locations is in them as a whole.
-    fn saturate(&mut self, z3: &mut Solver, given: &mut Vec<T>) -> Result<(), Halt> {
+    pub(super) fn saturate(&mut self, z3: &mut Solver, given: &mut Vec<T>) -> Result<(), Halt> {
         let system = self.system;
         let mut open: Vec<(usize, usize, bool)> =
             system.witnesses.counts.iter().enumerate().flat_map(|(k, c)| c.within.keys().flat_map(move |s| [(k, *s, true), (k, *s, false)])).collect();
@@ -735,7 +795,7 @@ impl Search<'_, '_> {
 
     /// Ways to choose which processes the slots of a stuck state show, and which value each
     /// pointer was asked about. Any one of them that is impossible rules the state out.
-    fn arrangements(&mut self, state: &State) -> Vec<Vec<T>> {
+    pub(super) fn arrangements(&mut self, state: &State) -> Vec<Vec<T>> {
         let system = self.system;
         let pointers = &system.witnesses.pointers;
         let symbolic = system.world.procs.iter().any(|p| p.symbolic);

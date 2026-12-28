@@ -821,6 +821,70 @@ fn a_claim_that_something_exists_names_what_it_did_not_find() {
     assert!(broken.contains("a real run breaks it"), "{broken}");
 }
 
+/// How each `property` of `source` is proved.
+fn promised(source: &str) -> Vec<Certificate> {
+    let all = findings(&model(source), BUDGET).into_iter().filter_map(|f| f.certificate);
+    all.filter(|c| c.kind == danger_rt::claims::Kind::LeadsTo).collect()
+}
+
+/// Whoever takes a number is served at last, however many wait. The solver shows it for every number of
+/// processes by the distance to the number that is served.
+#[test]
+fn a_ticket_lock_serves_every_process_at_last() {
+    if !live_z3() {
+        return;
+    }
+    let source = "param N: usize = 2;\nshared next: usize = 0;\nshared serving: usize = 0;\nproc worker[i in 0..N] {\n    loop {\n        label idle;\n        let my: usize = fetch next += 1;\n        \
+                  loop { if load serving == my { break; } }\n        label cs;\n        store serving = my + 1;\n    }\n}\nproperty served for i in 0..N: worker[i].at(idle) leads_to worker[i].at(cs);";
+    let proofs = promised(source);
+    assert_eq!(proofs.len(), 1);
+    assert!(proofs[0].params == [("N".to_owned(), ParamScope::Every)] && proofs[0].arithmetic == Arithmetic::UntilOverflow, "{:?}", proofs[0]);
+    for (from, to) in [
+        ("store serving = my + 1", "store serving = my"),
+        ("worker[i in 0..N] {", "worker[i in 0..N] unfair {"),
+        ("for i in 0..N:", "for i in 0..N + 1:"),
+    ] {
+        assert!(source.contains(from));
+        assert_eq!(promised(&source.replace(from, to)), [], "{to}");
+    }
+}
+
+/// Two processes that give way to each other, a loop that ends, and a lock that each takes once.
+#[test]
+fn an_answer_that_comes_at_last_is_proved_with_weak_fairness_alone() {
+    if !live_z3() {
+        return;
+    }
+    let every = |source: &str| {
+        let proofs = promised(source);
+        assert!(!proofs.is_empty() && proofs.iter().all(|c| c.params.iter().all(|(_, s)| *s == ParamScope::Every)), "{proofs:?}\n{source}");
+        proofs.len()
+    };
+    let peterson = "shared flag: [bool; 2] = [false, false];\nshared turn: usize = 0;\nproc w[i in 0..2] {\n    loop {\n        label idle;\n        store flag[i] = true;\n        store turn = 1 - i;\n        \
+                    loop { if !load flag[1 - i] { break; } if load turn == i { break; } }\n        label cs;\n        store flag[i] = false;\n    }\n}\n\
+                    invariant alone: !(w[0].at(cs) && w[1].at(cs));\nproperty enters for i in 0..2: w[i].at(idle) leads_to w[i].at(cs);";
+    assert_eq!(every(peterson), 1);
+    assert_eq!(promised(&peterson.replace("store turn = 1 - i", "store turn = i")), []);
+    assert_eq!(every("param N: u32 = 5;\nshared total: u32 = 0;\nproc p { let mut i: u32 = 0; while i < N { fetch total += 1; i += 1; } label out; store total = 0; }\nproperty ends: eventually p.at(out);\nproperty back: always eventually total == 0;"), 2);
+    let once = "param N: usize = 2;\nshared m: Mutex<u64> = 0;\nshared done: u64 = 0;\nproc w[i in 0..N] { lock g = m { *g = 1; } label out; store done = 1; }\nproperty ends for i in 0..N: eventually w[i].at(out);";
+    assert_eq!(every(once), 1);
+    // One that takes the lock again and again may do so whenever another could.
+    assert_eq!(promised(&once.replace("{ lock g = m { *g = 1; }", "{ loop { lock g = m { *g = 1; } if i > 0 { break; } }")), []);
+    // One of the two that wait can always go on, but neither stays able to.
+    let turns = "shared x: u8 = 0;\nshared done: u8 = 0;\nproc flip daemon { loop { store x = 1; store x = 0; } }\nproc w[i in 0..2] { if i == 0 { load x until |v| v == 0; } else { load x until |v| v == 1; } store done = 1; }\nproperty ends: eventually done == 1;";
+    assert_eq!(promised(turns), []);
+    // How much of the program the prover looks at first depends on its size.
+    for more in 0..8 {
+        let _blind = super::blind(true);
+        let idle: String = (0..more).map(|k| format!("shared y{k}: u8 = 0;\n")).collect();
+        assert_eq!(promised(&format!("{idle}{turns}")), [], "{more}");
+    }
+    assert_eq!(every(&turns.replace("loop { store x = 1; store x = 0; }", "store x = 1;")), 1);
+    // A process that may stop at a panic promises nothing.
+    let stops = "#![panic(unwind)]\nshared a: u8 = 0;\n#[may_panic]\nproc p { let v: u8 = load a; assert!(v == 0); store a = 1; }\nproperty p1: eventually a == 1;";
+    assert_eq!(promised(stops), []);
+}
+
 /// What a protocol may spend for each thing that it finishes. A step adds to both sides, so the
 /// product counts as one number.
 #[test]

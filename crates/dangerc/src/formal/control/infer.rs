@@ -9,6 +9,7 @@ mod ahead;
 mod ask;
 mod builtin;
 mod directed;
+mod eventual;
 mod measured;
 mod messages;
 mod plain;
@@ -440,6 +441,9 @@ pub enum Source {
     /// These, plain ones, and how late every place is, for a claim that counts steps. It also needs that
     /// some process can step while the count runs.
     Timed(Vec<Fact>),
+    /// These, plain ones, and what the witnesses say, for a promise with no bound. The attempt also looks
+    /// for a measure of what is left to do.
+    Eventual(Vec<Fact>),
     /// These, plain ones, and what the witnesses in the system say. The attempt also decides the
     /// claims that every program makes, for at most this many processes in each set.
     /// Last come the plain guesses that a [`Source::Sifted`] attempt over the same model proved, if one did.
@@ -639,19 +643,30 @@ impl Search<'_, '_> {
                 self.sift(&mut pool, overflow, 0)?;
                 return Ok(Outcome { failures, helpers: pool, open: BTreeSet::new(), facts: None, builtins: Vec::new() });
             }
-            Source::Witnessed(facts, most, sifted) => {
+            Source::Witnessed(facts, ..) | Source::Eventual(facts) => {
+                let (most, sifted) = match &plan.source {
+                    Source::Witnessed(_, most, sifted) => (*most, sifted.as_ref()),
+                    _ => (None, None),
+                };
                 let mail = !system.world.mail.families.is_empty();
                 let mut pool = self.spoken(mail);
                 let mut more = builtin::exclusion(system);
                 more.extend(builtin::witnessed(&mut self.terms, system));
                 more.extend(builtin::answered(system));
+                if matches!(plan.source, Source::Eventual(_)) {
+                    more.extend(builtin::queued(system));
+                    more.extend(builtin::due(&self.terms, system));
+                    if !mail {
+                        more.extend(self.measured(true)?);
+                    }
+                }
                 self.walk(FEW, &mut failures)?;
                 for some in [&mut pool, &mut more] {
                     some.retain(|g| builtin::telling(system, g, overflow));
                 }
                 self.unrefuted(&mut more)?;
                 // No run refutes what is proved.
-                let known: BTreeSet<&Fact> = sifted.iter().flatten().collect();
+                let known: BTreeSet<&Fact> = sifted.into_iter().flatten().collect();
                 let (mut sure, mut rest): (Vec<Fact>, Vec<Fact>) = pool.into_iter().partition(|g| known.contains(g));
                 // The same attempt would refute the others again.
                 if sifted.is_none() || overflow == Overflow::Excluded || most.is_some() {
@@ -719,6 +734,12 @@ impl Search<'_, '_> {
             let last = self.goals.len() - 1;
             let reason = "nothing shows that some process can step before the answer".to_owned();
             failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None });
+        }
+        if matches!(plan.source, Source::Eventual(_)) && !failures.keys().any(|g| !self.goals[*g].helper) {
+            if let Some(reason) = self.eventually(&builtin::Known { pool: &pool, alive: &alive, proving: &proving }, overflow)? {
+                let last = self.goals.iter().rposition(|g| !g.helper).unwrap_or(0);
+                failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None });
+            }
         }
         let builtins = if matches!(plan.source, Source::Witnessed(..)) { self.builtins(&start, &cases, &pool, &alive, &proving, overflow)? } else { Vec::new() };
         let open = if builtins.is_empty() {

@@ -7,6 +7,7 @@ mod naming;
 mod placing;
 mod refining;
 mod searches;
+mod waiting;
 #[path = "../../tests/support/faults.rs"]
 mod faults;
 
@@ -428,7 +429,8 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
 }
 
 /// The checker of the program with these values of its params.
-fn checker(source: &str, values: &[(String, u64)]) -> String {
+/// The program with these values for its params.
+fn valued(source: &str, values: &[(String, u64)]) -> crate::ast::Program {
     let mut program = parse(source);
     let mut chosen = program.models.iter().find(|m| m.name.is_none()).cloned().unwrap_or(crate::ast::ModelConfig { name: None, values: Vec::new(), constraints: Vec::new(), line: 0 });
     for (name, v) in values {
@@ -436,6 +438,11 @@ fn checker(source: &str, values: &[(String, u64)]) -> String {
         chosen.values.push((name.clone(), crate::sugar::toks(&v.to_string(), 0)));
     }
     program.models = vec![chosen];
+    program
+}
+
+fn checker(source: &str, values: &[(String, u64)]) -> String {
+    let mut program = valued(source, values);
     let constraints = program.apply_model(None).unwrap();
     let (symbols, infos) = crate::sema::analyze(&program).unwrap();
     crate::model::generated(&program, &symbols, &infos, &constraints, "random", None).unwrap()
@@ -812,4 +819,49 @@ fn a_spec_is_proved_as_it_runs() {
     }
     println!("specs: {count} programs, {proved} claims proved, {lies} are false, {clean} times no panic or no overflow beside a refinement, {faulty} have one, {refused} refused");
     assert!(proved * 5 > count && lies > 0 && clean * 5 > count && faulty * 5 > count && refused * 3 < count * 2, "too few to mean anything: {proved}, {lies}, {clean}, {faulty}, {refused} of {count}");
+}
+
+/// An answer that is proved to come at last does so in every fair run of the explorer, whatever the
+/// number of processes.
+#[test]
+fn a_promise_that_is_proved_is_kept_in_every_fair_run() {
+    let count = setting("DANGER_SOUNDNESS_PROMISES", 100);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 4]);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed >= first + count {
+                        return;
+                    }
+                    let made = waiting::Waiting::random(&mut Rng::new(seed));
+                    let blind = control::blind(seed % 4 != 0);
+                    let found = control::findings(&parse(&made.source), 4_000_000);
+                    drop(blind);
+                    let proof = found.into_iter().filter_map(|f| f.certificate).find(|c| c.kind == Kind::LeadsTo);
+                    let every = proof.as_ref().is_some_and(|p| p.params.iter().all(|(_, s)| *s == ParamScope::Every));
+                    let mut kept = true;
+                    for n in if made.sized && every { 1..=3 } else { 2..=2 } {
+                        let values = if made.sized { vec![("N".to_owned(), n)] } else { Vec::new() };
+                        let said = crate::audit::judged(&valued(&made.source, &values)).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", made.source));
+                        let broken = said.lines().any(|l| l.starts_with("original\tbroken\tp\t"));
+                        assert!(proof.is_none() || !broken, "seed {seed}: {proof:?} is proved, and a fair run of {n} breaks it\n{}", made.source);
+                        kept &= said.starts_with("original\tpass");
+                        tally[3].fetch_add(u64::from(broken), Ordering::Relaxed);
+                    }
+                    if kept && proof.is_none() {
+                        println!("seed {seed}: kept, and not proved\n{}", made.source);
+                    }
+                    tally[0].fetch_add(u64::from(proof.is_some()), Ordering::Relaxed);
+                    tally[1].fetch_add(u64::from(proof.is_some() && made.sized && every), Ordering::Relaxed);
+                    tally[2].fetch_add(u64::from(kept), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let [proved, sized, kept, broken] = tally.map(AtomicU64::into_inner);
+    println!("promises: {count} programs, {proved} proved, {sized} for every number of processes, {kept} kept, {broken} broken");
+    assert!(proved * 10 > count && sized * 40 > count && broken * 10 > count, "too few to mean anything: {proved}, {sized}, {broken} of {count}");
 }

@@ -233,8 +233,6 @@ Where one does not hold yet, the gap is a request below.
 - **Search for the facts that built-in claims need.** `panic`, `overflow` and `deadlock` are proved
   from fixed guesses and the facts that the declared claims needed, in `formal/control/infer/builtin.rs`.
   Work back from the step that is stuck, as for a declared claim, and save those facts in the `.proof`.
-- **Prove `leads_to` for every number of processes.** `peterson.dg` settles `no_starvation` by
-  search, for the model's values only. Rank the states under weak fairness.
 - **Show more overflows that need billions of steps.** The engine follows one process that repeats a
   loop, in programs without arrays or weak orderings. Two processes that take turns, or a counter in
   an array, leave `overflow` unproved.
@@ -297,10 +295,11 @@ Where one does not hold yet, the gap is a request below.
   a third (`tests/soundness.rs`): long loops beside locks run out of work, since each combination of
   places gets its own guesses. Mailboxes, weak reads and sets of any size are declined. Done when `K` may grow
   with a `param`, such as `within 3 * N`.
-- **Prove `property` claims.** `danger prove` leaves every `property` (`eventually`, `~>`) to
-  the explorer, so a protocol's liveness (SharedMergeTree `part_lifecycle.dg`: `retired`,
-  `debts_drain`, `blobs_freed`) holds only at the model's size. Done when one with weak fairness
-  proves for every length, as `leads_to` above asks for counts of processes.
+- **Prove promises beside weak orderings and mailboxes.** `danger prove` settles `leads_to` and `eventually`
+  for processes that share `seqcst` memory and locks (`formal/control/infer/eventual.rs`), and declines
+  `gzippy_ring.dg`, `mpmc_queue.dg` and `termination.dg`. A read that is too old brings nothing nearer, but
+  no fair run reads so for ever. SharedMergeTree's `part_lifecycle.dg` (`retired`, `debts_drain`,
+  `blobs_freed`) was not at hand to try. Done when one example of each kind is proved.
 - **Expect a spec's lemma to be proved.** `check --spec NAME --prove` and `danger test` (with
   `expect [] => proved CLAIM;` of a spec's invariant) prove a spec's invariants, but an `expect` of a
   spec's `lemma` names no claim, since the explorer does not judge lemmas, and `split on` is left out
