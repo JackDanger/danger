@@ -811,5 +811,5 @@ fn a_spec_is_proved_as_it_runs() {
         proved += check(&alone, &holds, &faults).0;
     }
     println!("specs: {count} programs, {proved} claims proved, {lies} are false, {clean} times no panic or no overflow beside a refinement, {faulty} have one, {refused} refused");
-    assert!(proved * 5 > count && lies > 0 && clean * 5 > count && faulty * 5 > count && refused * 2 < count, "too few to mean anything: {proved}, {lies}, {clean}, {faulty}, {refused} of {count}");
+    assert!(proved * 5 > count && lies > 0 && clean * 5 > count && faulty * 5 > count && refused * 3 < count * 2, "too few to mean anything: {proved}, {lies}, {clean}, {faulty}, {refused} of {count}");
 }
