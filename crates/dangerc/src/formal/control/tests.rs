@@ -1052,6 +1052,38 @@ fn a_set_known_only_in_part_answers_nothing_exactly() {
     assert!(proves_unseen(&source("", "seen.iter().all(|s| *s <= u64::MAX) && !(seen.iter().any(|s| *s > u64::MAX))")));
 }
 
+/// A step or a claim that needs the outcome itself of a question about a set known only in part goes on
+/// with both, and with what each says of the members that the text names.
+#[test]
+fn a_question_about_a_set_known_in_part_has_both_outcomes() {
+    if !live_z3() {
+        return;
+    }
+    let source = |step: &str, claim: &str| {
+        format!(
+            "shared x: u64 = 0;\nshared y: u8 = 0;\naux seen: BTreeSet<u64> = BTreeSet::new();\naux flag: bool = false;\naux most: u64 = 0;\n\
+             proc p[i in 0..2] {{ loop {{ let v = load x; store x = v ^ 5; aux {{ seen.insert(v); {step} }} }} }}\ninvariant c: {claim};"
+        )
+    };
+    for (step, claim, wrong) in [
+        ("flag = seen.iter().any(|s| *s == 5);", "!flag || seen.contains(&5)", "!flag || seen.contains(&4)"),
+        ("flag = seen.is_empty();", "!flag", "flag"),
+        ("flag = !seen.iter().any(|s| *s == v);", "!flag", "flag || x == 0"),
+        ("flag = seen.iter().all(|s| *s != v);", "!flag", "flag || seen.is_empty()"),
+        ("if seen.iter().any(|s| *s == v) { most = 1; } else { most = 2; }", "most <= 1", "most == 0"),
+        ("most = seen.len() as u64;", "most > 0 || seen.is_empty()", "most <= 1"),
+        ("flag = seen.len() < 1;", "!flag", "flag || most == 0 && seen.is_empty()"),
+        ("most = 0;", "(seen.len() == 0) == !(seen.iter().any(|s| *s == *s))", "(seen.len() == 0) == (seen.iter().any(|s| *s == *s))"),
+        ("most = 0;", "(seen.iter().any(|s| *s == 5) as u8) <= (seen.contains(&5) as u8)", "(seen.iter().any(|s| *s == 5) as u8) < 1"),
+    ] {
+        assert!(proves(&source(step, claim), &[]), "{step} {claim}");
+        assert!(!proves(&source(step, wrong), &[]), "{step} {wrong}");
+    }
+    let panics = |body: &str| settled(&source(&format!("flag = seen.iter().any(|s| {body});"), "true"), "panic");
+    assert_ne!(panics("100 / *s == 1"), "whole");
+    assert_ne!(panics("seen.iter().any(|t| 100 / (*s + *t) == 1)"), "whole");
+}
+
 /// The server hears from one sender, and the claim is about all of them.
 #[test]
 fn a_message_that_exists_may_come_from_any_process() {

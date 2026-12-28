@@ -1114,6 +1114,13 @@ impl Eval<'_> {
             return self.whether(&asked, &families, line);
         }
         let all = asked.how == How::Forall;
+        if self.positive.is_none() {
+            let mut any = |s: &mut Self| {
+                s.positive = Some(all != matches!(s.reading, Reading::Assume(_)));
+                s.messages(body, line).map(drop)
+            };
+            return self.either(line, &mut any, &mut |s| s.messages(body, line));
+        }
         let mut found = Vec::new();
         for k in families {
             self.read_at_each(&asked, k, &mut found, line)?;

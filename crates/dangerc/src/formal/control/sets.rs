@@ -8,9 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::eval::{names, parse_ty, span, unwritten, visit, Eval, Kind, Reached, Reading, Site, State, Ty, Val, World};
+use super::eval::{names, Reach, parse_ty, span, unwritten, visit, Eval, Kind, Reached, Reading, Site, State, Ty, Val, World};
+use super::mail::scalars;
 use super::syntax::{refuse, Expr, ExprKind, Pattern, Result};
-use super::term::{Terms, T};
+use super::term::{Scalar, Sort, Terms, T};
 use crate::ast::{Program, StmtKind, Tokens};
 use crate::lexer::{render, Token};
 use crate::sugar::split_top;
@@ -226,6 +227,10 @@ struct Elements {
 }
 
 const MANY: u64 = 64;
+/// How many words of each kind [`Eval::either`] puts in a member.
+const REACHED: usize = 6;
+/// What a quantifier says of one member.
+type Holds<'h, 'w> = dyn FnMut(&mut Eval<'w>, Val) -> Result<T> + 'h;
 
 impl Captured {
     /// Whether `body` may read a name bound around the closure, or one that its parameter hides.
@@ -342,7 +347,7 @@ pub fn placed(world: &World, terms: &mut Terms, state: &State, locations: &[Vec<
     (out, refused)
 }
 
-impl Eval<'_> {
+impl<'w> Eval<'w> {
     fn captured(&self) -> Captured {
         Captured { scopes: self.scopes.clone(), in_function: self.in_function }
     }
@@ -465,7 +470,7 @@ impl Eval<'_> {
 
     /// `forall` or `exists` over a set, an array or a chain.
     pub fn over(&mut self, domain: Val, all: bool, pattern: &Pattern, body: &Expr, line: u32) -> Result<Val> {
-        self.quantify(&domain, all, line, &mut |s, e| {
+        self.quantify_near(&domain, Some(body), all, line, &mut |s, e| {
             let mut bound = BTreeMap::new();
             let fits = s.fits(pattern, &e, &mut bound, line)?;
             if s.terms.as_bool(fits) != Some(true) {
@@ -487,7 +492,12 @@ impl Eval<'_> {
         })
     }
 
-    fn quantify(&mut self, domain: &Val, all: bool, line: u32, holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>) -> Result<Val> {
+    fn quantify(&mut self, domain: &Val, all: bool, line: u32, holds: &mut Holds<'_, 'w>) -> Result<Val> {
+        self.quantify_near(domain, None, all, line, holds)
+    }
+
+    /// [`Eval::quantify`], where `body` may name members to look at.
+    fn quantify_near(&mut self, domain: &Val, body: Option<&Expr>, all: bool, line: u32, holds: &mut Holds<'_, 'w>) -> Result<Val> {
         let generic = self.arbitrary(all);
         let hazy = self.hazy;
         let needed = self.needed;
@@ -496,7 +506,20 @@ impl Eval<'_> {
         self.needed = needed;
         let found = found?;
         if generic.is_none() && !found.exact {
-            return refuse(line, "a set, or a count, that a proof knows only in part, where its value has to be exact");
+            let reach = self.reach(domain, body);
+            let around = self.reached.replace(reach);
+            let holds = std::cell::RefCell::new(holds);
+            let mut any = |s: &mut Self| {
+                let path = s.path.len();
+                for e in s.kept(domain, all, true, line)?.all {
+                    s.part(e, (all, false), path, *holds.borrow_mut())?;
+                }
+                Ok(())
+            };
+            let mut read = |s: &mut Self| s.quantify(domain, all, line, *holds.borrow_mut());
+            let out = self.either(line, &mut any, &mut read);
+            self.reached = around;
+            return out;
         }
         let looked = !found.exact && generic == Some(false);
         self.hazy += usize::from(!found.exact);
@@ -523,6 +546,97 @@ impl Eval<'_> {
         Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
     }
 
+    /// The words that a proof may name in the elements of `domain`: those in scope, and the numbers in
+    /// `body` and in what filters or maps `domain`.
+    fn reach(&self, domain: &Val, body: Option<&Expr>) -> Reach {
+        let mut out = Reach::default();
+        let mut bodies: Vec<&Expr> = body.into_iter().collect();
+        let mut at = domain;
+        while let Val::Seq(seq) = at {
+            at = match &**seq {
+                Seq::Filter(inner, _, body, _) | Seq::Map(inner, _, body, _) => {
+                    bodies.push(body);
+                    inner
+                }
+                Seq::MapBy(inner, _) | Seq::Collected(inner) | Seq::Count(inner) => inner,
+            };
+        }
+        for body in bodies {
+            visit(body, &mut |e| {
+                if let ExprKind::Int(n, _) = &*e.kind {
+                    out.numbers.insert(*n as u64);
+                }
+            });
+        }
+        let locals = self.me.map(|me| self.state.slots[me].locals.values());
+        for v in self.scopes.iter().rev().flat_map(BTreeMap::values).chain(locals.into_iter().flatten()) {
+            match v {
+                Val::Int { t, .. } => drop(out.words.insert(*t)),
+                Val::Pid { set, index } => out.words.extend([*set, *index]),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The elements that `reach` can write for the scalars of a key, a few of them.
+    fn within_reach(&mut self, reach: &Reach, key: &[Scalar]) -> Vec<Vec<T>> {
+        let mut out = vec![Vec::new()];
+        for scalar in key {
+            let options: Vec<T> = match scalar {
+                Scalar::Bool => vec![self.terms.bool(false), self.terms.bool(true)],
+                Scalar::Bv(w) => {
+                    let words: Vec<T> = reach.words.iter().copied().filter(|t| self.terms.width(*t) == *w).take(REACHED).collect();
+                    let numbers: BTreeSet<T> = reach.numbers.iter().take(REACHED).map(|n| self.terms.bv(*w, *n)).collect();
+                    numbers.into_iter().chain(words).collect()
+                }
+            };
+            out = out.iter().flat_map(|key: &Vec<T>| options.iter().map(move |o| [key.as_slice(), &[*o]].concat())).take(REACHED * REACHED).collect();
+        }
+        out
+    }
+
+    /// The outcome of a quantifier that a proof knows only in part, where nothing may err. It is either
+    /// true or false, each with what that implies: what an assumption of it says, and one of the
+    /// opposite. `any` evaluates a member as a run may, and only where that fails is kept.
+    pub(super) fn either(&mut self, line: u32, any: &mut dyn FnMut(&mut Self) -> Result<()>, read: &mut dyn FnMut(&mut Self) -> Result<Val>) -> Result<Val> {
+        if self.settling >= 2 {
+            return refuse(line, "a set, or a count, that a proof knows only in part, where its value has to be exact");
+        }
+        self.drawn = true;
+        let found = self.terms.fresh("found", Sort::Scalar(Scalar::Bool));
+        let (lenient, positive, needed) = (self.lenient, self.positive, self.needed);
+        (self.lenient, self.needed) = (false, false);
+        self.settling += 1;
+        self.seeking += 1;
+        let ran = any(self);
+        self.seeking -= 1;
+        let reading = self.reading.clone();
+        self.reading = Reading::Assume(match &reading {
+            Reading::Claim(known) | Reading::Assume(known) => known.clone(),
+            Reading::Seen => Vec::new(),
+        });
+        let kept = (self.sites.len(), self.risks.len(), self.spared.len());
+        let sides = ran.and_then(|()| {
+            for side in [true, false] {
+                self.positive = Some(side);
+                let v = read(self)?;
+                let t = self.truth(v, line)?;
+                let fact = if side { self.terms.implies(found, t) } else { self.terms.implies(t, found) };
+                self.facts.push(fact);
+            }
+            Ok(())
+        });
+        self.settling -= 1;
+        self.sites.truncate(kept.0);
+        self.risks.truncate(kept.1);
+        self.spared.truncate(kept.2);
+        (self.reading, self.lenient, self.positive, self.needed) = (reading, lenient, positive, needed);
+        self.hazy += 1;
+        sides?;
+        Ok(Val::Bool(found))
+    }
+
     /// The elements of what a quantifier goes through, whose filters err on its safe side.
     fn kept(&mut self, domain: &Val, all: bool, generic: bool, line: u32) -> Result<Elements> {
         let positive = self.positive;
@@ -534,7 +648,7 @@ impl Eval<'_> {
 
     /// What a quantifier says of one element. Computing the element fails only in a run that gets to
     /// it, past what `path` has gathered since the quantifier began.
-    fn part(&mut self, e: Element, (all, whole): (bool, bool), path: usize, holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>) -> Result<T> {
+    fn part(&mut self, e: Element, (all, whole): (bool, bool), path: usize, holds: &mut Holds<'_, 'w>) -> Result<T> {
         let mut over = Vec::new();
         for mut site in e.fails {
             let mut when = self.path[path..].to_vec();
@@ -642,7 +756,13 @@ impl Eval<'_> {
         let mut keys = if generic {
             vec![self.arbitrary_key(key, name, line)?]
         } else {
-            self.known.get(name).cloned().unwrap_or_default()
+            let mut keys = self.known.get(name).cloned().unwrap_or_default();
+            if let (Some(reach), Some(key)) = (self.reached.clone(), scalars(world, key)) {
+                keys.extend(self.within_reach(&reach, &key));
+                let mut seen = BTreeSet::new();
+                keys.retain(|k| seen.insert(k.clone()));
+            }
+            keys
         };
         let mut exact = false;
         if let Some(domains) = domains.filter(|d| keys.first().is_none_or(|k| k.len() == d.len())) {
@@ -701,6 +821,9 @@ impl Eval<'_> {
     pub fn number(&mut self, v: Val, line: u32) -> Result<Val> {
         let Val::Seq(seq) = &v else { return Ok(v) };
         let Seq::Count(of) = &**seq else { return Ok(v) };
+        if !self.stated && self.gathers(of).is_some() {
+            return self.size(&v, line);
+        }
         let unknown = "a count of unknown candidates compared with something other than zero or one";
         let Val::Seq(seq) = of else { return refuse(line, unknown) };
         let Seq::Filter(Val::Range(lo, hi, false), pattern, body, captured) = &**seq else { return refuse(line, unknown) };
@@ -716,6 +839,45 @@ impl Eval<'_> {
             Some(n) => Ok(n.clone()),
             None => refuse(line, world.uncounted.get(&key).map_or(unknown, String::as_str)),
         }
+    }
+
+    /// The set whose elements the chain `v` counts, each at most once.
+    fn gathers<'v>(&self, v: &'v Val) -> Option<&'v Ty> {
+        match v {
+            Val::Set { key, .. } => Some(key),
+            Val::Seq(seq) => match &**seq {
+                Seq::Filter(inner, ..) => self.gathers(inner),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The count `v` in a step, where a proof knows only some of the elements: a number that is 0, or
+    /// at most 1, just when that many elements are possible, and no more than the values of a key.
+    fn size(&mut self, v: &Val, line: u32) -> Result<Val> {
+        let n = self.terms.fresh("count", Sort::Scalar(Scalar::Bv(64)));
+        for most in [0, 1] {
+            let few = self.unsigned(|s| s.counted("<=", v.clone(), Val::lit(most), line))?;
+            let few = self.truth(few, line)?;
+            let bound = self.terms.bv(64, most as u64);
+            let below = self.terms.cmp("bvule", n, bound);
+            let same = self.terms.eq(few, below);
+            self.facts.push(same);
+        }
+        let Val::Seq(seq) = v else { unreachable!() };
+        let Seq::Count(of) = &**seq else { unreachable!() };
+        let bits: u32 = match self.gathers(of).and_then(|key| scalars(self.world, key)) {
+            Some(all) => all.iter().map(|s| if let Scalar::Bv(w) = s { *w } else { 1 }).sum(),
+            None => 64,
+        };
+        if bits < 63 {
+            let bound = self.terms.bv(64, 1 << bits);
+            let fits = self.terms.cmp("bvule", n, bound);
+            self.facts.push(fits);
+        }
+        self.drawn = true;
+        Ok(Val::Int { signed: false, t: n })
     }
 
     /// The number of true conditions, as a `usize`.

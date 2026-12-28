@@ -117,7 +117,7 @@ fn question(system: &System<'_>, terms: &mut Terms, params: &Set, place: usize, 
 /// What a proved lemma about params says, for the proofs that may need it.
 pub(super) fn known(system: &System<'_>, terms: &mut Terms, lemma: &Goal<'_>) -> Option<T> {
     let says = claim(system, terms, (&system.state, None), lemma, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])).ok()?;
-    says.skolems.is_empty().then_some(says.holds)
+    (says.skolems.is_empty() && !says.sought).then_some(says.holds)
 }
 
 struct Asker<'s, 'a> {

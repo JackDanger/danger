@@ -321,6 +321,9 @@ It names both ends of the range, and the numbers and names in the body. So does 
 compares or casts such a quantifier, or names it with `let`. Where a proof needs another member, join
 the quantifier to the rest of the claim with `&&`, `||`, `!`, or in a branch of `if`.
 
+The same holds of a question about an `aux` set or about messages, such as `seen.iter().any(..)` or
+`seen.is_empty()`. In a step, `seen.len()` is some number that fits them: 0, 1 or more elements.
+
 Several claims are proved together, and may rest on each other. If that takes too
 much, each gets an equal part of the work. A claim that needs no helper fact is
 proved again beside each later one, which may rest on it.

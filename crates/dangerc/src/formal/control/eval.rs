@@ -283,6 +283,13 @@ pub enum Reading {
     Assume(Vec<T>),
 }
 
+/// Numbers and terms that the text around a quantifier names.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Reach {
+    pub numbers: BTreeSet<u64>,
+    pub words: BTreeSet<T>,
+}
+
 /// A name for the data of a lock while a process has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guard {
@@ -322,7 +329,9 @@ pub struct Eval<'w> {
     pub incoming: Option<super::mail::Incoming>,
     pub(super) scopes: Vec<BTreeMap<String, Val>>,
     /// In how many searches that may end either way it is.
-    settling: usize,
+    pub(super) settling: usize,
+    /// The words from which such a search through a set takes members to look at.
+    pub(super) reached: Option<Reach>,
     /// How many `while` and `loop` it is in, whose end the limits of the params may decide.
     repeating: usize,
     pub(super) in_function: usize,
@@ -340,7 +349,7 @@ pub struct Eval<'w> {
     /// predicate: there a value must be exact.
     pub(super) positive: Option<bool>,
     /// Whether it reads a predicate, and not what a program does.
-    stated: bool,
+    pub(super) stated: bool,
     /// Whether a part of a claim that overflows makes the claim say nothing, instead of leaving the
     /// overflow in `sites`. A run ends there, or stops before it for a reason of its own.
     pub lenient: bool,
@@ -460,6 +469,7 @@ impl<'w> Eval<'w> {
             incoming: None,
             scopes: Vec::new(),
             settling: 0,
+            reached: None,
             repeating: 0,
             in_function: 0,
             borrowed: Vec::new(),
@@ -681,6 +691,10 @@ impl<'w> Eval<'w> {
 
     pub fn coerce(&mut self, v: Val, ty: &Ty, line: u32) -> Result<Val> {
         match (v, ty) {
+            (v @ Val::Seq(_), Ty::Int(..)) if !self.stated => match self.number(v, line)? {
+                Val::Seq(_) => refuse(line, MISTYPED),
+                v => self.coerce(v, ty, line),
+            },
             (Val::Lit(n, need), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.literal(n, need, *w, *signed, line)? }),
             (Val::Lits(all, need), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, need, *w, *signed, line)? }),
             (Val::Int { signed, t }, Ty::Int(w, declared)) if signed != *declared || self.terms.width(t) != *w => refuse(line, MISTYPED),
@@ -3155,6 +3169,7 @@ impl<'w> Eval<'w> {
             Ok((inside, if all { s.terms.not(v) } else { v }))
         };
         self.settle(found, at, &named, sort, &mut ends)?;
+        self.hazy += 1;
         Ok(Val::Bool(if all { self.terms.not(found) } else { found }))
     }
 
@@ -3245,6 +3260,7 @@ impl<'w> Eval<'w> {
             self.facts.push(fact);
         }
         self.settling -= 1;
+        self.hazy += 1;
         self.depth = before + inner + 1;
         if self.depth > 2 && !matches!(self.reading, Reading::Assume(_)) {
             return refuse(line, "a claim that relates more than two processes of sets with a symbolic size");
