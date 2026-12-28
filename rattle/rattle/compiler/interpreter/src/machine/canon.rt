@@ -16,8 +16,10 @@
 //! thread falls between. A view's count records how many of the thread's runs it holds.
 
 use crate::denotation::frame::{Frame, ScopeKind};
+use crate::denotation::live::live;
 use crate::language::bytes::{Byte, Range};
 use crate::language::value::{BlockId, Pointer, Provenance, Symbol, Value};
+use crate::machine::history::Atomic;
 use crate::machine::lazy_statics::{FIRST_STATIC, start_of};
 use crate::machine::memory::{Block, BlockKind, CHUNK, Name, Part};
 use crate::machine::view::{AccessId, ThreadId, View};
@@ -90,6 +92,8 @@ pub(crate) struct Digests {
     /// without keeping its blocks alive, even when other caches are cleared.
     read_only: Option<(usize, Weak<Part>, u64, Vec<u64>)>,
     by_type: HashMap<Concrete, u64>,
+    /// The locals still read from each place in the program, which stays loaded.
+    live: HashMap<Vec<u64>, Arc<Vec<bool>>>,
 }
 
 impl Digests {
@@ -233,6 +237,18 @@ impl<'t, 'a> Canon<'t, 'a> {
         match self.runs.get(thread) {
             Some(ends) => ends.partition_point(|end| *end <= count) as u64,
             None => 0,
+        }
+    }
+
+    fn holds_none(&self, view: &View) -> bool {
+        view.counts.iter().enumerate().all(|(thread, count)| self.runs_held(thread, *count) == 0)
+    }
+
+    /// Whether the atomic's one message says only what memory holds, as if nobody had written it.
+    fn is_blank(&self, atomic: &Atomic) -> bool {
+        match atomic.messages.as_slice() {
+            [only] => only.access.count == 0 && self.holds_none(&only.view),
+            _ => false,
         }
     }
 
@@ -474,7 +490,9 @@ impl<'t, 'a> Canon<'t, 'a> {
         }
     }
 
-    pub(crate) fn frame(&mut self, frame: &Frame<'_>) {
+    /// A local that nothing reads again is left out, and so is where the last call's result went
+    /// unless the frame `is_calling`. Where it `can_unwind`, a call may end without a result.
+    pub(crate) fn frame(&mut self, frame: &Frame<'_>, is_calling: bool, can_unwind: bool) {
         let start = self.words.len();
         self.word(frame.id().to_bits());
         self.word(match frame.entry {
@@ -483,7 +501,7 @@ impl<'t, 'a> Canon<'t, 'a> {
         });
         let result = self.type_key(frame.result);
         self.word(result);
-        self.word(frame.destination as u64);
+        self.word(if is_calling { frame.destination as u64 } else { u64::MAX });
         self.word(frame.landed as u64);
         self.environment(&frame.context.environment);
         self.word(frame.scopes.len() as u64);
@@ -508,13 +526,36 @@ impl<'t, 'a> Canon<'t, 'a> {
             self.word(scope.rest.byte_len() as u64);
         }
         self.word(frame.context.locals.len() as u64);
-        for variable in frame.context.locals.iter() {
+        let live = self.live(frame, is_calling && !can_unwind);
+        for (variable, is_live) in frame.context.locals.iter().zip(live.iter()) {
             match &variable.value {
-                Some(value) => self.value(value),
-                None => self.word(40),
+                Some(value) if *is_live => self.value(value),
+                _ => self.word(40),
             }
         }
         self.fold(start);
+    }
+
+    /// Which locals the frame may still read, worked out once for each place in the program.
+    fn live(&mut self, frame: &Frame<'_>, has_result: bool) -> Arc<Vec<bool>> {
+        let count = frame.context.locals.len();
+        if !matches!(frame.entry, Entry::Start) {
+            return Arc::new(vec![true; count]);
+        }
+        let pending = if has_result { Some(frame.destination) } else { None };
+        let mut place: Vec<u64> = vec![count as u64, pending.map_or(u64::MAX, |local| local as u64)];
+        for scope in frame.scopes.iter() {
+            place.push(scope.rest.address() as u64);
+            place.push(scope.rest.byte_len() as u64);
+            place.push(scope.body.address() as u64);
+            place.push(matches!(scope.kind, ScopeKind::Loop | ScopeKind::Block) as u64);
+        }
+        if let Some(known) = self.digests.live.get(&place) {
+            return known.clone();
+        }
+        let found = Arc::new(live(frame, count, pending));
+        self.digests.live.insert(place, found.clone());
+        found
     }
 
     fn environment(&mut self, environment: &layout::Environment) {
@@ -845,6 +886,9 @@ impl<'t, 'a> Canon<'t, 'a> {
                         ]);
                     }
                     for atomic in line.atomics.iter() {
+                        if self.is_blank(atomic) {
+                            continue;
+                        }
                         atomics.push((
                             number,
                             atomic.addresses.start.wrapping_sub(start),
@@ -890,6 +934,9 @@ impl<'t, 'a> Canon<'t, 'a> {
         } else {
             let mut keyed = Vec::with_capacity(world.history.woken.len());
             for (address, view) in world.history.woken.iter() {
+                if self.holds_none(view) {
+                    continue;
+                }
                 let before = self.words.len();
                 self.address(*address);
                 self.view(view);

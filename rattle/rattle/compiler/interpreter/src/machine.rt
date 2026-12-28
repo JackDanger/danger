@@ -30,10 +30,10 @@ use crate::denotation::context::{Evaluator, or_abort};
 use crate::denotation::frame::{Frame, Invocation, Next};
 use crate::language::bytes::Byte;
 use crate::language::integer::Integer;
-use crate::language::value::{Callee, Pointer, Provenance, Value};
+use crate::language::value::{BlockId, Callee, Pointer, Provenance, Value};
 use crate::machine::lazy_statics::LazyStatics;
 use crate::machine::view::{ThreadId, View};
-use crate::machine::world::{Spawned, World};
+use crate::machine::world::{Spawned, Touched, World};
 use crate::outcome::{Fault, Outcome, require};
 use crate::program::Program;
 use crate::run::{BacktraceLine, Computation, Options, Run};
@@ -103,6 +103,9 @@ const DANGER_AUX: &str = "std::danger_aux::";
 /// `shared` atomic for it.
 const AUX_CODE: [&str; 2] = ["std::danger_aux::impl-Aux-T::with", "std::danger_aux::peek"];
 
+/// The crates that `std::danger` is made of. Code that it calls back is in none of them.
+const LIBRARY: [&str; 6] = ["core::", "alloc::", "heap::", "global::", "os::", "std::"];
+
 /// Where the standard library's locks are, which code outside the model takes.
 const LOCKS: [&str; 3] = ["os::lock", "std::sync::", "std::lang::rust::sync"];
 
@@ -124,16 +127,12 @@ pub(crate) enum Reduction {
 pub(crate) enum Kind {
     /// One operation another process sees or waits on, and the only one of its step: a model
     /// build's `operation`, a send to a FIFO mailbox, a receive, a lock, a gate, finishing, a
-    /// spin, or reading the model.
+    /// spin, leaving a label, or reading the model.
     Operation,
-    /// `model::leave`, which a model build calls just before a mailbox, lock or gate operation:
-    /// it starts that operation's step without being an operation itself.
-    Opens,
     /// A left mover, which joins the step before it, and after which the step takes no
     /// operation: an unlock.
     Moves,
-    /// `model::note` and `Word::word`, which record a local that a predicate reads, and `model::not_yet`: part of
-    /// the step around it, under every reduction.
+    /// `model::not_yet` and `model::at_label`: part of the step around it, under every reduction.
     Notes,
     /// Nothing another process sees, such as `Pid::new`, `choose` or a held lock's data.
     Local,
@@ -144,10 +143,9 @@ impl Reduction {
     pub(crate) fn kind(self, function: &str) -> Kind {
         let last = function.rsplit("::").next().unwrap_or(function);
         match last.split('#').next().unwrap_or(last) {
-            "operation" | "send" | "receive" | "lock" | "wait" | "open" | "is_open" | "finish"
-            | "is_at" | "is_done" | "variable" => Kind::Operation,
-            "leave" => Kind::Opens,
-            "note" | "word" | "not_yet" => Kind::Notes,
+            "operation" | "send" | "receive" | "lock" | "wait" | "open" | "is_open" | "finish" | "leave"
+            | "is_at" | "is_done" => Kind::Operation,
+            "not_yet" | "at_label" => Kind::Notes,
             "drop" if self == Reduction::LeftMoversButUnlocks => Kind::Operation,
             "drop" => Kind::Moves,
             _ => Kind::Local,
@@ -512,6 +510,21 @@ impl<'a> Machine<'a> {
             .count()
     }
 
+    /// Leaves what only one thread touches out of the history, until `has_crossed` says that
+    /// another touched it.
+    pub(crate) fn skip_own(&mut self, skips: bool) {
+        self.evaluator.world.history.skips_own = skips;
+    }
+
+    /// The words touched since this was last asked, by the block's name and whether atomically.
+    pub(crate) fn take_touched(&mut self) -> Vec<Touched> {
+        mem::take(&mut self.evaluator.world.touched)
+    }
+
+    pub(crate) fn has_crossed(&self) -> bool {
+        self.evaluator.world.history.has_crossed
+    }
+
     /// The threads that can take a step: those that haven't ended and aren't asleep with no timeout.
     /// One asleep with a timeout can take a step, in which its time is up.
     pub(crate) fn runnable(&self) -> Vec<ThreadId> {
@@ -555,14 +568,19 @@ impl<'a> Machine<'a> {
         world.sleepers.retain(|sleeper| sleeper.thread != me);
         world.received = None;
         world.is_held = false;
+        world.is_put_off = false;
+        world.has_shown = false;
         world.ran = None;
         world.step_reads.clear();
         world.step_writes.clear();
         world.step_dirty = false;
         self.swap_view(me);
         let ended = self.run_step(me, is_fine && !ignores_main, splitting, opaque, reduction, budget, ignores_main);
+        self.evaluator.world.has_released = false;
+        self.evaluator.world.is_put_off = false;
         self.evaluator.world.choices.is_opaque_step = false;
         self.evaluator.world.history.is_aux = false;
+        self.evaluator.world.history.is_guarded = false;
         self.swap_view(me);
         let takes_latest = self.evaluator.world.choices.takes_latest();
         let mut views: Vec<&View> = Vec::with_capacity(self.threads.len());
@@ -596,7 +614,8 @@ impl<'a> Machine<'a> {
     /// `aux` code or a note behind an unlock, also one of the standard library, starts a step under
     /// every reduction: another process may take the lock at once and go on first. `aux` code and
     /// notes that no operation of the step comes before are a step of their own, since
-    /// predicates read what they write.
+    /// predicates read what they write. The same holds for a store to a variable that predicates
+    /// read, however the code reaches it.
     fn run_step(
         &mut self,
         me: ThreadId,
@@ -618,6 +637,7 @@ impl<'a> Machine<'a> {
         let mut is_in_danger_opaque = self.is_in_danger_opaque(me);
         let mut is_in_danger_aux = self.is_in_danger_aux(me);
         let mut is_in_aux_code = self.is_in_aux_code(me);
+        let mut is_in_runtime = self.is_in_runtime(me, ignores_main);
         let mut is_in_opaque = self.is_inside(me, opaque);
         let mut is_in_splitting = self.is_inside(me, splitting);
         let mut is_finishing =
@@ -659,10 +679,13 @@ impl<'a> Machine<'a> {
             self.evaluator.world.choices.is_opaque_step =
                 is_in_opaque || is_in_danger_aux || is_in_danger_opaque || is_main || is_finishing;
             self.evaluator.world.history.is_aux = is_in_aux_code;
+            self.evaluator.world.history.is_guarded = is_in_runtime;
+            self.evaluator.world.has_released = has_released && !is_main && !is_finishing;
             thread.step(self.program, &mut self.evaluator, self.max_call_depth)?;
-            if self.evaluator.world.is_held {
+            if self.evaluator.world.is_held || self.evaluator.world.is_put_off {
                 return Ok(());
             }
+            has_shown |= self.evaluator.world.has_shown;
             if let Some(spawned) = self.evaluator.types.take_spawned() {
                 self.evaluator.world.step_dirty = true;
                 self.start_spawned(spawned)?;
@@ -684,6 +707,7 @@ impl<'a> Machine<'a> {
                 is_in_danger_opaque = self.is_in_danger_opaque(me);
                 is_in_danger_aux = self.is_in_danger_aux(me);
                 is_in_aux_code = self.is_in_aux_code(me);
+                is_in_runtime = self.is_in_runtime(me, ignores_main);
                 is_in_opaque = self.is_inside(me, opaque);
                 is_in_splitting = self.is_inside(me, splitting);
                 is_main = ignores_main && me == 0 && !self.is_in_wait_for(me);
@@ -711,9 +735,9 @@ impl<'a> Machine<'a> {
                     }
                 } else if is_in_danger && !was_in_danger {
                     match reduction.kind(self.danger_call(me)) {
-                        Kind::Operation | Kind::Opens if has_acted || has_shown => return Ok(()),
+                        Kind::Operation if has_acted || has_shown => return Ok(()),
                         Kind::Operation | Kind::Moves => has_acted = true,
-                        Kind::Opens | Kind::Notes | Kind::Local => {}
+                        Kind::Notes | Kind::Local => {}
                     }
                 }
             }
@@ -746,6 +770,13 @@ impl<'a> Machine<'a> {
                 was_opaque = is_in_splitting;
             }
         }
+    }
+
+    /// Whether `main` waits for a thread to end.
+    pub(crate) fn is_joining(&self) -> bool {
+        self.threads.get(0).is_some_and(|main| {
+            main.frames.iter().any(|frame| frame.name().starts_with("std::lang::rust::thread::impl-JoinHandle-T::join"))
+        })
     }
 
     fn is_in_wait_for(&self, thread: ThreadId) -> bool {
@@ -825,6 +856,28 @@ impl<'a> Machine<'a> {
         })
     }
 
+    /// Whether the thread runs the code of a mailbox, a lock or a gate itself, and none that it
+    /// calls back. With `ignores_main`, all that a lowered Danger model's `main` does after the
+    /// first spawn is of that kind, and so is what starts and ends a thread around its process.
+    fn is_in_runtime(&self, thread: ThreadId, ignores_main: bool) -> bool {
+        if ignores_main && thread == 0 {
+            return true;
+        }
+        let Some(found) = self.threads.get(thread) else {
+            return false;
+        };
+        let own = found
+            .frames
+            .iter()
+            .rev()
+            .map(|frame| frame.name())
+            .find(|name| name.starts_with(DANGER) || !LIBRARY.iter().any(|path| name.starts_with(path)));
+        match own {
+            Some(name) => name.starts_with(DANGER) && !name.ends_with("::operation"),
+            None => ignores_main,
+        }
+    }
+
     fn visible(&self, is_fine: bool) -> u64 {
         let world = &self.evaluator.world;
         if is_fine {
@@ -860,8 +913,8 @@ impl<'a> Machine<'a> {
             if thread.frames.is_empty() {
                 continue;
             }
-            for frame in thread.frames.iter() {
-                canon.frame(frame);
+            for (depth, frame) in thread.frames.iter().enumerate() {
+                canon.frame(frame, depth + 1 < thread.frames.len(), self.program.unwind_facts().is_some());
             }
             canon.word(thread.panics.len() as u64);
             for panic in thread.panics.iter() {
@@ -1460,6 +1513,24 @@ fn received_from(function: &str, value: &Value) -> Option<u64> {
     }
 }
 
+/// The block of the variable that a call of `std::danger_aux::expose` lets predicates read, which
+/// is the last field of what it returned.
+fn exposed_by(function: &str, value: &Value) -> Option<BlockId> {
+    if function.split('#').next()? != "std::danger_aux::expose" {
+        return None;
+    }
+    let Value::Aggregate(_, _, fields, _, _) = value else {
+        return None;
+    };
+    match fields.get(2) {
+        Some(Value::Pointer(pointer)) => match pointer.provenance {
+            Provenance::Block(block) => Some(block),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl<'a> Thread<'a> {
     fn new(view: View) -> Self {
         Thread {
@@ -1629,7 +1700,12 @@ impl<'a> Thread<'a> {
     {
         let frame = self.frames.last_mut().unwrap();
         match frame.step(evaluator)? {
-            Next::Continue => Ok(()),
+            Next::Continue => {
+                if evaluator.world.is_put_off {
+                    frame.repeat();
+                }
+                Ok(())
+            }
             Next::Call(_) if self.frames.len() >= max_call_depth => Err(Outcome::Aborted(
                 AbortKind::StackOverflow,
             )),
@@ -1637,6 +1713,11 @@ impl<'a> Thread<'a> {
             Next::Return(value) => {
                 if let Some(sender) = self.frames.last().and_then(|returning| received_from(returning.name(), &value)) {
                     evaluator.world.received = Some(sender);
+                }
+                if let Some(block) = self.frames.last().and_then(|returning| exposed_by(returning.name(), &value))
+                    && !evaluator.world.claimed.contains(&block)
+                {
+                    evaluator.world.claimed.push(block);
                 }
                 if self.frames.last().is_some_and(|returning| returning.name().split('#').next() == Some("std::danger::model::not_yet")) {
                     evaluator.world.is_held = true;

@@ -387,7 +387,7 @@ fn the_other_explorers_prose_settles_no_more_than_it_says() {
 }
 
 /// What a toolchain prints whose explorer passed the comparison.
-const COMPARED: &str = "  - this explorer runs models by version 2 of Danger\u{27}s rules";
+const COMPARED: &str = "  - this explorer runs models by version 3 of Danger\u{27}s rules";
 
 /// A build host that answers every check with these lines.
 fn host(lines: &[&str], code: i32) -> String {

@@ -270,7 +270,7 @@ pub fn label(name: &str) {
 pub mod model {
     use core::ops::Range;
     use core::sync::atomic::{AtomicU64, Ordering};
-    use crate::sync::{OnceLock, futex};
+    use crate::sync::OnceLock;
     use crate::vec::Vec;
     use super::Mailboxes;
 
@@ -344,26 +344,21 @@ pub mod model {
     #[partial]
     #[unconfined]
     fn deliver<M>(boxes: &Mailboxes<M>, to: usize, from: usize, message: M) {
-        let (queue, sends) = &boxes.boxes[to];
-        {
-            let mut queue = queue.lock().unwrap();
-            let at = queue.iter().position(|(sender, _)| *sender > from).unwrap_or(queue.len());
-            queue.insert(at, (from, message));
-        }
-        sends.fetch_add(1, Ordering::Release);
-        futex::wake_all(sends);
+        let mut queue = boxes.boxes[to].0.lock().unwrap();
+        let at = queue.iter().position(|(sender, _)| *sender > from).unwrap_or(queue.len());
+        queue.insert(at, (from, message));
     }
 
     /// A model build's receive: it takes any sender's first message that `wanted` accepts, or any
-    /// such message of an `unordered` mailbox. With `gives_up`, taking none is always possible.
+    /// such message of an `unordered` mailbox. With `gives_up`, taking none is always possible. No
+    /// count of the sends is kept, as it would tell apart states that are the same.
     #[partial]
     #[unconfined]
     pub fn receive<M, F: Fn(&M) -> bool>(boxes: &Mailboxes<M>, network: u8, me: usize, wanted: F, gives_up: bool) -> Option<(usize, M)> {
-        let (queue, sends) = &boxes.boxes[me];
+        let mut attempt = 64u32;
         loop {
-            let seen = sends.load(Ordering::Acquire);
             {
-                let mut queue = queue.lock().unwrap();
+                let mut queue = boxes.boxes[me].0.lock().unwrap();
                 let mut found: Vec<usize> = Vec::new();
                 let mut last: Option<usize> = None;
                 for (at, (sender, message)) in queue.iter().enumerate() {
@@ -381,42 +376,30 @@ pub mod model {
                     };
                 }
             }
-            futex::wait(sends, seen);
+            not_yet();
+            super::spin_wait(&mut attempt);
         }
     }
 
     static CHECKER: OnceLock<fn() -> Option<&'static str>> = OnceLock::new();
 
     /// What a model build of a Danger program keeps beside its shared state: for each process, the
-    /// label it stands at, as `label_id` names it, or 0, until it starts its next operation; and
-    /// the value of each of its variables that a predicate reads.
+    /// label it stands at, as `label_id` names it, or 0, until it starts its next operation.
     pub struct Model {
         positions: Vec<AtomicU64>,
-        variables: Vec<AtomicU64>,
-        per_process: usize,
         panicked: Vec<AtomicU64>,
     }
 
     impl Model {
         #[partial]
-        pub fn new(processes: usize, per_process: usize) -> Model {
+        pub fn new(processes: usize) -> Model {
             let mut positions = Vec::new();
-            let mut variables = Vec::new();
             let mut panicked = Vec::new();
             for _ in 0..processes {
                 positions.push(AtomicU64::new(0));
                 panicked.push(AtomicU64::new(0));
-                for _ in 0..per_process {
-                    variables.push(AtomicU64::new(0));
-                }
             }
-            Model { positions, variables, per_process, panicked }
-        }
-
-        /// A model build's `label NAME;` stores `label_id(NAME)` in its process's slot itself, so
-        /// that the store is a step of the process that the explorer stops after.
-        pub fn positions(&self) -> &[AtomicU64] {
-            &self.positions
+            Model { positions, panicked }
         }
     }
 
@@ -430,64 +413,26 @@ pub mod model {
         if hash == 0 { 1 } else { hash }
     }
 
-    /// Before an operation of a process that has labels: it leaves the label it stood at. With
-    /// `std::danger` opaque, this is part of the operation's step.
+    /// Each message that waits in a mailbox, with its receiver and its sender. Predicates ask, and
+    /// no step ends inside a mailbox.
     #[partial]
-    pub fn leave(model: &Model, process: usize) {
-        if let Some(slot) = model.positions.get(process) {
-            slot.store(0, Ordering::Relaxed);
-        }
-    }
-
-    /// Where a process declares or assigns its `k`th variable that a predicate reads: the new value.
-    /// This belongs to the step that the code around it belongs to.
-    #[partial]
-    pub fn note(model: &Model, process: usize, k: usize, value: u64) {
-        if let Some(slot) = model.variables.get(process * model.per_process + k) {
-            slot.store(value, Ordering::Relaxed);
-        }
-    }
-
-    /// `node[i].active` in a predicate: the process's `k`th variable.
-    #[partial]
-    pub fn variable(model: &Model, process: usize, k: usize) -> u64 {
-        match model.variables.get(process * model.per_process + k) {
-            Some(slot) => slot.load(Ordering::Relaxed),
-            None => 0,
-        }
-    }
-
-    /// A value that a process variable a predicate reads can hold, as one word of the model.
-    pub trait Word: Copy {
-        fn word(self) -> u64;
-        fn from_word(word: u64) -> Self;
-    }
-
-    impl Word for bool {
-        fn word(self) -> u64 {
-            if self { 1 } else { 0 }
-        }
-        fn from_word(word: u64) -> bool {
-            word != 0
-        }
-    }
-
-    macro_rules! integer_words {
-        ($($t:ty),*) => {
-            $(impl Word for $t {
-                #[partial]
-                fn word(self) -> u64 {
-                    self as u64
-                }
-                #[partial]
-                fn from_word(word: u64) -> $t {
-                    word as $t
-                }
-            })*
+    pub fn waiting<M>(boxes: Option<&'static Mailboxes<M>>) -> Vec<(usize, usize, &'static M)> {
+        let mut found = Vec::new();
+        let Some(boxes) = boxes else {
+            return found;
         };
+        for (to, (queue, _)) in boxes.boxes.iter().enumerate() {
+            let queue = match queue.try_lock() {
+                Ok(queue) => queue,
+                Err(_) => panic!("a claim was judged while a mailbox was in use"),
+            };
+            for (from, message) in queue.iter() {
+                // SAFETY: the boxes are never dropped, and nothing changes them while a predicate runs.
+                found.push((to, *from, unsafe { &*(message as *const M) }));
+            }
+        }
+        found
     }
-
-    integer_words!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
     /// Runs one atomic operation of a process, with what the model records before it, as one
     /// call into `std::danger`, so that the explorer ends the step before it and keeps the code
@@ -514,6 +459,20 @@ pub mod model {
         if let Some(slot) = model.positions.get(process) {
             slot.store(FINISHED, Ordering::Relaxed);
         }
+    }
+
+    /// At a `label`, where a step ends: `worker[i].at(NAME)` holds until the process goes on.
+    #[partial]
+    pub fn at_label(model: &Model, process: usize, label: u64) {
+        if let Some(slot) = model.positions.get(process) {
+            slot.store(label, Ordering::Relaxed);
+        }
+    }
+
+    /// The next step of a process that stands at a `label`.
+    #[partial]
+    pub fn leave(model: &Model, process: usize) {
+        at_label(model, process, 0);
     }
 
     /// `worker[i].done()` in a predicate.

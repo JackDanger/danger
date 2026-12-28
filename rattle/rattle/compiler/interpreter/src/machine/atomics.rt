@@ -112,7 +112,24 @@ fn choose_age_for(op: &AtomicOp, messages: &[Message], view: &View, choices: &mu
 }
 
 impl World {
-    fn record_atomic(&mut self, location: Location, writes: bool) -> Result<AccessId, Fault> {
+    /// While every atomic operation is `SeqCst`, each finds the latest message, so only that is
+    /// kept, and which of the operations a thread has seen says nothing.
+    fn skips_order(&mut self, order: Ordering) -> bool {
+        if !self.history.skips_own
+            || !self.history.has_spawned
+            || self.history.is_judging
+            || self.history.is_aux
+            || self.history.is_guarded
+        {
+            return false;
+        }
+        if order != Ordering::SeqCst {
+            self.history.has_crossed = true;
+        }
+        order == Ordering::SeqCst
+    }
+
+    fn record_atomic(&mut self, location: Location, writes: bool, skips_order: bool) -> Result<AccessId, Fault> {
         if !self.choices.is_opaque_step && !self.history.is_judging {
             let addr = location.addresses.start;
             if writes {
@@ -123,14 +140,16 @@ impl World {
                 self.step_reads.push(addr);
             }
         }
-        self.history.record_access(
-            self.me,
-            Access {
-                location,
-                writes,
-                is_atomic: true,
-            },
-        )
+        let access = Access {
+            location,
+            writes,
+            is_atomic: true,
+        };
+        if skips_order {
+            self.note_touched(location, true);
+            return self.history.check_atomic(access);
+        }
+        self.history.record_access(self.me, access)
     }
 
     /// Gives the bytes that the operation found.
@@ -155,6 +174,7 @@ impl World {
             }
             return Ok(current);
         }
+        let skips_order = self.skips_order(order);
         if matches!(op, AtomicOp::Load) {
             if self.history.is_judging {
                 return Ok(current);
@@ -163,12 +183,13 @@ impl World {
                 self.history.advance(self.me);
                 return Ok(current);
             }
-            if self.choices.takes_latest() {
+            if self.choices.takes_latest() || self.history.is_guarded || skips_order {
                 if order == Ordering::SeqCst {
                     self.history.learn_fenced();
                 }
                 self.history.learn_latest(location);
-                self.record_atomic(location, false)?;
+                self.is_own(location.block);
+                self.record_atomic(location, false, skips_order)?;
                 return Ok(current);
             }
         }
@@ -188,7 +209,7 @@ impl World {
 
         // Recording a write erases the messages that it overlaps, so these are taken out first.
         let mut messages = self.history.take_messages(location, &current);
-        let age = if self.history.is_judging { 0 } else { choose_age_for(op, &messages, &view, &mut self.choices) };
+        let age = if self.history.is_judging || self.history.is_guarded || skips_order { 0 } else { choose_age_for(op, &messages, &view, &mut self.choices) };
         let found = messages[age].bytes.clone();
         if op.reads() {
             view.join(&messages[age].view);
@@ -196,7 +217,9 @@ impl World {
         }
 
         let written = op.written(&found)?;
-        let access = self.record_atomic(location, written.is_some())?;
+        self.is_own(location.block);
+        let recorded = self.record_atomic(location, written.is_some(), skips_order)?;
+        let access = if self.history.is_guarded { AccessId::default() } else { recorded };
         if let Some(bytes) = written {
             // Memory always holds a location's latest message.
             if age == 0 {
@@ -216,6 +239,9 @@ impl World {
             );
         }
 
+        if skips_order {
+            messages.truncate(1);
+        }
         self.history.restore_messages(location, messages);
         Ok(found)
     }
@@ -241,7 +267,8 @@ impl World {
         let age = choose_age(&messages, &view, &mut self.choices);
         let held = bytes::read_number(&messages[age].bytes)?;
         self.history.restore_messages(location, messages);
-        self.record_atomic(location, false)?;
+        self.skips_order(Ordering::AcquireRelease);
+        self.record_atomic(location, false, false)?;
 
         if held == expected as u128 {
             self.step_dirty = true;

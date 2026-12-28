@@ -1,5 +1,6 @@
 use super::glue::{Arm, receive};
 use super::map::{copied, region};
+use super::messages::{self, Asked, End, Seen};
 use super::program::{Program, SharedKind, Takes};
 use super::{Errors, Refusal, end_of, padded, refuse, text_at};
 use base::Span;
@@ -18,13 +19,10 @@ pub(crate) struct Renderer<'p, 'a> {
     pub(crate) fresh: usize,
     pub(crate) errors: Errors,
     aux_depth: usize,
-    has_labels: bool,
-    preludes: Vec<String>,
     is_predicate: bool,
     quantified: Vec<String>,
     quantified_sets: Vec<Option<usize>>,
     is_transition: bool,
-    noted: Vec<(String, usize, usize)>,
     inserts: Vec<(usize, String)>,
     pub(crate) shadowed: Vec<String>,
     /// The names that patterns bind around the code that is being collected.
@@ -35,6 +33,9 @@ pub(crate) struct Renderer<'p, 'a> {
     /// names its surroundings bind to something else.
     hidden: Vec<(u32, Vec<String>)>,
     pub(crate) wanted: Vec<(usize, String, Span)>,
+    /// The messages that a predicate asks about, each as an enum's variant or a type.
+    pub(crate) asked: Vec<(Seen, String)>,
+    pub(crate) asks_started: bool,
 }
 
 fn ordering_named(name: &str) -> Option<&'static str> {
@@ -90,9 +91,14 @@ fn label_number(name: &str) -> u64 {
     if hash == 0 { 1 } else { hash }
 }
 
-/// Records the value of a variable that a predicate reads.
-pub(crate) fn note(name: &str, k: usize) -> String {
-    format!("::std::danger::model::note(&__dg_g.__dg_model, __dg_me, {k}, ::std::danger::model::Word::word({name})); ")
+/// Lets predicates read a variable of a process where it is, as long as it is, so that they see
+/// every change, through a reference too. After that they read the value it had last.
+pub(crate) fn expose(program: &Program, process: usize, name: &str) -> String {
+    let set = program.processes[process].name.as_str();
+    let slot = program.slot(process, name);
+    format!(
+        "let _{slot} = ::std::danger_aux::expose(&__dg_g.__dg_aux, __dg_g.__dg_aux.with(|__dg_aux: &mut __DgAux| &raw mut __dg_aux.{slot}[__dg_me - __dg_base_{set}()]), &raw const {name}); "
+    )
 }
 
 /// The name a `let` pattern binds, without `mut`.
@@ -190,19 +196,18 @@ impl<'p, 'a> Renderer<'p, 'a> {
             in_handler: false,
             closures: 0,
             aux_depth: 0,
-            has_labels: false,
-            preludes: Vec::new(),
             is_predicate: false,
             quantified: Vec::new(),
             quantified_sets: Vec::new(),
             is_transition: false,
-            noted: Vec::new(),
             inserts: Vec::new(),
             shadowed: Vec::new(),
             bound: Vec::new(),
             aux_code: 0,
             hidden: Vec::new(),
             wanted: Vec::new(),
+            asked: Vec::new(),
+            asks_started: false,
             levels: Vec::new(),
             fresh,
             errors: Vec::new(),
@@ -274,47 +279,39 @@ impl<'p, 'a> Renderer<'p, 'a> {
         self.note_variables(body.block());
         let mut nodes = Vec::new();
         self.collect_block(body.block(), &mut nodes);
-        self.has_labels = self.program.is_model
-            && self.process.is_some()
-            && nodes.iter().any(|it| matches!(it.kind(), ExprKind::Label(_)));
         self.render(&nodes, 0, text.len(), 0)
     }
 
-    /// The variables of this process that a predicate reads, each with where it is in scope from:
-    /// after its `let` at the top of a `proc`'s body, or throughout a machine's handler. Its `let`
-    /// notes the value at once, as each assignment does.
+    /// Lets predicates read the variables that the top of a `proc`'s body declares. One without a
+    /// value gets the value that predicates read until then.
     fn note_variables(&mut self, block: Block<'_>) {
         let Some(process) = self.process else {
             return;
         };
-        if !self.program.is_model {
+        if !self.program.is_model || self.in_handler {
             return;
         }
         let statements = block.statements();
-        for observed in &self.program.observed {
-            if observed.process != process {
-                continue;
-            }
-            let Some(k) = self.program.observed_at(process, observed.name.as_str()) else {
+        for index in 0..statements.len() {
+            let StatementKind::Let { pattern, ty, value, .. } = statements.element(index).kind() else {
                 continue;
             };
-            let mut after = if self.in_handler { Some(0) } else { None };
-            for index in 0..statements.len() {
-                if let StatementKind::Let { pattern, value, .. } = statements.element(index).kind()
-                    && bound_name(text_at(self.text, pattern.span())) == observed.name.as_str()
-                {
-                    let end = end_of(value.map_or(pattern.span(), |it| it.span()));
-                    after = Some(end);
-                    if value.is_some()
-                        && let Some(semicolon) = self.text[end..].find(';')
-                    {
-                        self.inserts.push((end + semicolon + 1, note(observed.name.as_str(), k)));
-                    }
+            let written = text_at(self.text, pattern.span());
+            let name = bound_name(written);
+            if self.program.observed_at(process, name).is_none() {
+                continue;
+            }
+            let end = end_of(value.map_or(ty.map_or(pattern.span(), |it| it.span()), |it| it.span()));
+            let Some(semicolon) = self.text[end..].find(';') else {
+                continue;
+            };
+            if value.is_none() {
+                if name == written.trim() {
+                    self.inserts.push((pattern.span().start() as usize, String::from("mut ")));
                 }
+                self.inserts.push((end, format!(" = {}", self.program.blank_of(process, name))));
             }
-            if let Some(after) = after {
-                self.noted.push((observed.name.clone(), k, after));
-            }
+            self.inserts.push((end + semicolon + 1, expose(self.program, process, name)));
         }
     }
 
@@ -359,30 +356,6 @@ impl<'p, 'a> Renderer<'p, 'a> {
         }
         out.push_str(copied(&self.text[at..end], origin + at).as_str());
         out
-    }
-
-    /// The variables that a predicate reads among those an assignment to `place` changes.
-    fn assigned(&self, place: Expr<'_>) -> Vec<(String, usize)> {
-        let at = place.span().start() as usize;
-        let mut found = Vec::new();
-        match place.kind() {
-            ExprKind::Path(path) => {
-                if let Some(name) = path.as_ident() {
-                    for (noted, k, after) in &self.noted {
-                        if noted.as_str() == name.as_str() && *after <= at {
-                            found.push((noted.clone(), *k));
-                        }
-                    }
-                }
-            }
-            ExprKind::Tuple(list) | ExprKind::Array(list) => {
-                for index in 0..list.len() {
-                    found.append(&mut self.assigned(list.element(index)));
-                }
-            }
-            _ => {}
-        }
-        found
     }
 
     fn first_at(nodes: &[Expr<'_>], start: usize) -> usize {
@@ -565,9 +538,6 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 self.collect(place, nodes)
             }
             ExprKind::Assign { place, value, .. } => {
-                if !self.assigned(place).is_empty() {
-                    nodes.push(expr);
-                }
                 self.collect(place, nodes);
                 self.collect(value, nodes);
             }
@@ -616,7 +586,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 self.collect_list(arguments, nodes);
             }
             ExprKind::MethodCall { receiver, method, arguments } => {
-                if self.is_predicate && (method.name().as_str() == "at" || method.name().as_str() == "done") {
+                if self.is_predicate && matches!(method.name().as_str(), "at" | "done" | "started") {
                     nodes.push(expr);
                     if let ExprKind::Index { index, .. } = receiver.kind() {
                         self.collect(index, nodes);
@@ -646,7 +616,8 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 self.bound.truncate(outside);
             }
             ExprKind::Macro { path, .. } => {
-                if text_at(self.text, path.span()) == "log" || self.program.is_model && (!self.program.aux.is_empty() || self.aux_code > 0) {
+                let is_form = self.is_predicate && messages::is_form(text_at(self.text, path.span()));
+                if is_form || text_at(self.text, path.span()) == "log" || self.program.is_model && (self.is_predicate || !self.program.aux.is_empty() || self.aux_code > 0) {
                     self.hidden.push((expr.span().start(), self.bound.clone()));
                     nodes.push(expr);
                 }
@@ -1028,17 +999,145 @@ impl<'p, 'a> Renderer<'p, 'a> {
         if !self.program.is_model {
             return String::from("false");
         }
-        match self.program.observed_at(process, field.as_str()) {
-            Some(k) => {
-                let ty = self.program.observed.iter().find(|it| it.process == process && it.name.as_str() == field.as_str()).map_or(String::from("bool"), |it| it.ty.clone());
-                format!("<{ty} as ::std::danger::model::Word>::from_word(::std::danger::model::variable(&__dg_g.__dg_model, {pid}, {k}))")
+        if self.program.observed_at(process, field.as_str()).is_some() {
+            let set = self.program.processes[process].name.as_str();
+            return format!("__dg_aux.{}[{pid} - __dg_base_{set}()].now()", self.program.slot(process, field.as_str()));
+        }
+        let placed = Span::new(field.span().start() + self.origin, field.span().len());
+        self.wanted.push((process, String::from(field.as_str()), placed));
+        String::from("false")
+    }
+
+    /// Part of a predicate that a macro's arguments hold, as a block.
+    fn nested(&mut self, (from, to): (usize, usize), names: &[String]) -> String {
+        let wrapped = format!("{{{}}}", &self.text[from..to]);
+        let origin = (self.origin as usize + from).saturating_sub(1) as u32;
+        let mut inner = Renderer::predicate(wrapped.as_str(), origin, self.program, self.fresh);
+        inner.quantified = self.quantified.clone();
+        inner.quantified_sets = self.quantified_sets.clone();
+        inner.shadowed = self.shadowed.clone();
+        for name in names {
+            inner.shadowed.push(name.clone());
+        }
+        let out = inner.whole_body();
+        self.fresh = inner.fresh;
+        self.errors.append(&mut inner.errors);
+        self.wanted.append(&mut inner.wanted);
+        self.asked.append(&mut inner.asked);
+        self.asks_started = self.asks_started || inner.asks_started;
+        out
+    }
+
+    /// Whether the process that `pid` names is the one that stands after `from` or `to`.
+    fn is_end(&mut self, pid: &str, end: &End, is_pattern: bool, names: &[String]) -> String {
+        let set = end.name.as_str();
+        let inside = format!("{pid} >= __dg_base_{set}() && {pid} < __dg_base_{set}() + __dg_count_{set}()");
+        match end.index {
+            Some(index) if !is_pattern => {
+                let index = self.nested(index, names);
+                format!("({inside} && {} == ({index} as usize))", self.member(set, pid))
             }
-            None => {
-                let placed = Span::new(field.span().start() + self.origin, field.span().len());
-                self.wanted.push((process, String::from(field.as_str()), placed));
-                String::from("false")
+            _ => format!("({inside})"),
+        }
+    }
+
+    /// The index of a process in its set.
+    fn member(&self, set: &str, pid: &str) -> String {
+        let low = self.program.process_named(set).map_or("0", |it| it.low.as_str());
+        let low = if low.is_empty() { "0" } else { low };
+        format!("({pid} - __dg_base_{set}() + (({low}) as usize))")
+    }
+
+    /// `sent(M)` and its like, and `forall M in sent { .. }` and its like.
+    fn about_messages(&mut self, span: Span, form: &str) -> String {
+        let (start, end) = (span.start() as usize, end_of(span));
+        let from = start + form.len() + "!(".len();
+        let Some(asked) = messages::asked(self.text, form, from, end - 1) else {
+            self.refuse(span, Refusal::PredicateForm);
+            return String::from("false");
+        };
+        self.asked.push((asked.seen, asked.path.clone()));
+        let hidden = self.hidden.iter().find(|it| it.0 == span.start()).map(|it| it.1.clone()).unwrap_or_default();
+        for end in [&asked.from, &asked.to].into_iter().flatten() {
+            if self.program.process_named(end.name.as_str()).is_none() {
+                self.refuse(span, Refusal::UnknownProcess);
+                return String::from("false");
             }
         }
+        let is_pattern = asked.is_forall.is_some();
+        let ty = asked.type_name();
+        let mut to = String::new();
+        for process in &self.program.processes {
+            let is_named = asked.to.as_ref().is_none_or(|it| it.name == process.name);
+            if is_named && process.message.as_deref() == Some(ty) {
+                let index = asked.to.as_ref().and_then(|it| it.index);
+                let end = End { name: process.name.clone(), index };
+                let or = if to.is_empty() { "" } else { " || " };
+                let one = self.is_end("__dg_to", &end, is_pattern, &hidden);
+                to.push_str(format!("{or}{one}").as_str());
+            }
+        }
+        if to.is_empty() {
+            self.refuse(span, Refusal::ReceiveNoMailbox);
+            return String::from("false");
+        }
+        let mut ends = format!("({to})");
+        if let Some(from) = &asked.from {
+            let one = self.is_end("__dg_from", from, is_pattern, &hidden);
+            ends.push_str(format!(" && {one}").as_str());
+        }
+        let all = match asked.seen {
+            Seen::Sent => "::std::danger_aux::recalled(&__dg_aux.__dg_sent)",
+            Seen::Received => "::std::danger_aux::recalled(&__dg_aux.__dg_received)",
+            Seen::Waiting => "::std::danger::model::waiting(__dg_g.__dg_mail.get().copied())",
+        };
+        let entry = "(__dg_to, __dg_from, __dg_m): (usize, usize, &__DgMessage)";
+        let peek = format!("<{ty} as __DgEnvelope>::__dg_peek(__dg_m)");
+        if let Some(earlier) = &asked.earlier {
+            let later = asked.path.as_str();
+            return format!(
+                "{{ let __dg_all = {all}; __dg_all.iter().enumerate().any(|(__dg_at, &(__dg_to, __dg_from, __dg_m)): (usize, &(usize, usize, &__DgMessage))| {ends} && matches!({peek}, {later} {{ .. }}) && __dg_all[..__dg_at].iter().any(|&(__dg_to0, __dg_from0, __dg_m): &(usize, usize, &__DgMessage)| __dg_to0 == __dg_to && __dg_from0 == __dg_from && matches!({peek}, {earlier} {{ .. }}))) }}"
+            );
+        }
+        let Some(is_forall) = asked.is_forall else {
+            let test = format!("{ends} && {}", self.has_fields(&asked, peek.as_str(), &hidden));
+            return match asked.seen {
+                Seen::Waiting => format!("({all}.into_iter().filter(|&(__dg_to, __dg_from, __dg_m): &(usize, usize, &__DgMessage)| {test}).count())"),
+                _ => format!("({all}.into_iter().any(|{entry}| {test}))"),
+            };
+        };
+        let mut names = hidden.clone();
+        let mut members = String::new();
+        for (end, pid) in [(&asked.from, "__dg_from"), (&asked.to, "__dg_to")] {
+            if let Some(End { name, index: Some((from, to)) }) = end {
+                let index = String::from(self.text[*from..*to].trim());
+                members.push_str(format!("let {index}: usize = {}; ", self.member(name.as_str(), pid)).as_str());
+                names.push(index);
+            }
+        }
+        names.extend(asked.names.iter().cloned());
+        let pattern = if asked.has_fields {
+            String::from(&self.text[asked.message.0..asked.message.1])
+        } else {
+            format!("{} {{ .. }}", asked.path)
+        };
+        let body = self.nested(asked.body, &names);
+        let method = if is_forall { "all" } else { "any" };
+        format!(
+            "({all}.into_iter().{method}(|{entry}| if {ends} {{ match {peek}.clone() {{ {pattern} => {{ {members}{body} }} _ => {is_forall}, }} }} else {{ {is_forall} }}))"
+        )
+    }
+
+    /// Whether the message at `peek` is of the kind and has the field values that a predicate gives.
+    fn has_fields(&mut self, asked: &Asked, peek: &str, names: &[String]) -> String {
+        let mut binds = String::new();
+        let mut holds = String::from("true");
+        for (k, (field, value)) in asked.fields.iter().enumerate() {
+            let value = self.nested(*value, names);
+            binds.push_str(format!("{field}: __dg_f{k}, ").as_str());
+            holds.push_str(format!(" && *__dg_f{k} == ({value})").as_str());
+        }
+        format!("match {peek} {{ {} {{ {binds}.. }} => {holds}, _ => false }}", asked.path)
     }
 
     fn check_call(&mut self, span: Span, name: &str) {
@@ -1119,47 +1218,11 @@ impl<'p, 'a> Renderer<'p, 'a> {
         self.process
     }
 
-    fn generate(&mut self, nodes: &[Expr<'_>], index: usize) -> String {
-        let node = nodes[index];
-        let is_atomic = matches!(
-            node.kind(),
-            ExprKind::Load { .. } | ExprKind::Update { .. } | ExprKind::Cas { .. } | ExprKind::Fence(_)
-        );
-        let is_library = matches!(
-            node.kind(),
-            ExprKind::Send { .. } | ExprKind::Receive { .. } | ExprKind::Lock { .. } | ExprKind::Start { .. }
-        );
-        if !is_atomic && !is_library {
-            return self.generate_form(nodes, index);
-        }
-        let before = self.prelude();
-        if is_atomic {
-            self.preludes.push(before);
-            let generated = self.generate_form(nodes, index);
-            self.preludes.pop();
-            return generated;
-        }
-        let generated = self.generate_form(nodes, index);
-        if before.is_empty() {
-            return generated;
-        }
-        format!("{{ ::std::danger::model::operation(|| {{ {before}}}); {generated} }}")
-    }
-
-    fn prelude(&self) -> String {
-        if self.has_labels {
-            String::from("::std::danger::model::leave(&__dg_g.__dg_model, __dg_me); ")
-        } else {
-            String::new()
-        }
-    }
-
     fn operation(&self, operation: String) -> String {
         if !self.program.is_model {
             return operation;
         }
-        let before = self.preludes.last().map(String::as_str).unwrap_or("");
-        format!("::std::danger::model::operation(|| {{ {before}{operation} }})")
+        format!("::std::danger::model::operation(|| {{ {operation} }})")
     }
 
     fn bound_place(&mut self, place: String) -> (String, String) {
@@ -1185,7 +1248,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
         format!("__dg_aux.{}", name.as_str())
     }
 
-    fn generate_form(&mut self, nodes: &[Expr<'_>], index: usize) -> String {
+    fn generate(&mut self, nodes: &[Expr<'_>], index: usize) -> String {
         let node = nodes[index];
         let span = node.span();
         let node_end = end_of(span);
@@ -1225,6 +1288,11 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 if method.name().as_str() == "done" && arguments.len() == 0 {
                     let process = self.process_index(nodes, receiver);
                     return format!("::std::danger::model::is_done(&__dg_g.__dg_model, {process})");
+                }
+                if method.name().as_str() == "started" && arguments.len() == 0 {
+                    self.asks_started = true;
+                    let process = self.process_index(nodes, receiver);
+                    return format!("__dg_aux.__dg_started[{process}]");
                 }
                 if method.name().as_str() != "at" || arguments.len() != 1 {
                     self.refuse(method.name().span(), Refusal::PredicateForm);
@@ -1269,7 +1337,19 @@ impl<'p, 'a> Renderer<'p, 'a> {
             }
             ExprKind::Macro { path, .. } => {
                 let written = text_at(self.text, path.span());
+                if self.is_predicate && messages::is_form(written) {
+                    return self.about_messages(span, written);
+                }
                 let rest = &self.text[end_of(path.span())..node_end];
+                if self.is_predicate
+                    && written == "matches"
+                    && let Some((from, to)) = messages::first_argument(self.text, end_of(path.span()) + 1, node_end)
+                {
+                    let start = span.start();
+                    let hidden = self.hidden.iter().find(|it| it.0 == start).map(|it| it.1.clone()).unwrap_or_default();
+                    let value = self.nested((from, to), &hidden);
+                    return format!("matches!({value}{}", self.macro_text(&self.text[to..node_end], &hidden));
+                }
                 let rest = if self.aux_depth > 0 {
                     let start = span.start();
                     let hidden = self.hidden.iter().find(|it| it.0 == start).map(|it| it.1.clone()).unwrap_or_default();
@@ -1277,7 +1357,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 } else {
                     String::from(rest)
                 };
-                if written == "log" { format!("println{rest}") } else { format!("{written}{rest}") }
+                if written == "log" && self.program.is_model { format!("if false {{ println{rest} }}") } else if written == "log" { format!("println{rest}") } else { format!("{written}{rest}") }
             }
             ExprKind::Call { callee, arguments } => {
                 let name = String::from(text_at(self.text, callee.span()));
@@ -1339,7 +1419,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
             }
             ExprKind::Label(name) => match self.process {
                 Some(_) if self.program.is_model => format!(
-                    "__dg_g.__dg_model.positions()[__dg_me].store({}u64, ::std::sync::atomic::Ordering::Relaxed)",
+                    "{{ ::std::danger::model::at_label(&__dg_g.__dg_model, __dg_me, {}u64); ::std::danger::model::leave(&__dg_g.__dg_model, __dg_me) }}",
                     label_number(name.as_str())
                 ),
                 _ => format!("::std::danger::label(\"{}\")", name.as_str()),
@@ -1397,13 +1477,21 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 }
                 let target = self.target(nodes, target);
                 let message = self.sub(nodes, message);
+                let (kept, record) = if self.program.remembers(Seen::Sent) {
+                    (
+                        "let __dg_kept = if __dg_remembers_sent(&__dg_message) { Some(__dg_message.clone()) } else { None }; ",
+                        " if let Some(__dg_kept) = __dg_kept { __dg_g.__dg_aux.with(|__dg_aux: &mut __DgAux| ::std::danger_aux::remember(&mut __dg_aux.__dg_sent, (__dg_to, __dg_me, __dg_kept))); }",
+                    )
+                } else {
+                    ("", "")
+                };
                 let send = if self.program.is_model {
                     let repeating = if self.program.repeats() { "repeating::" } else { "" };
                     format!("::std::danger::model::{repeating}send(__dg_boxes, __dg_network(__dg_to), __dg_to, __dg_me, __dg_message)")
                 } else {
                     String::from("__dg_boxes.send(__dg_to, __dg_me, __dg_message)")
                 };
-                format!("{{ let (__dg_to, __dg_message) = __dg_addressed({target}, {message}); {send}; }}")
+                format!("{{ let (__dg_to, __dg_message) = __dg_addressed({target}, {message}); {kept}{send};{record} }}")
             }
             ExprKind::Start { name, index } => self.start(nodes, node, name, index),
             ExprKind::Goto(state) => {
@@ -1427,14 +1515,6 @@ impl<'p, 'a> Renderer<'p, 'a> {
                         String::from("()")
                     }
                 }
-            }
-            ExprKind::Assign { place, .. } => {
-                let mut out = format!("{{ {}; ", self.render(nodes, span.start() as usize, node_end, index + 1));
-                for (name, k) in self.assigned(place) {
-                    out.push_str(note(name.as_str(), k).as_str());
-                }
-                out.push('}');
-                out
             }
             ExprKind::Lock { guard, place, until, body } => self.lock(nodes, node, guard, place, until, body),
             ExprKind::Choose { arms } => self.choose(nodes, node, arms),
@@ -1748,6 +1828,6 @@ impl<'p, 'a> Renderer<'p, 'a> {
         if process.message.is_none() {
             self.refuse(node.span(), Refusal::ReceiveNoMailbox);
         }
-        receive(process, &arms, &defers, &timeout, self.program.is_model)
+        receive(process, &arms, &defers, &timeout, self.program)
     }
 }

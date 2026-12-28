@@ -87,12 +87,30 @@ pub(crate) struct World {
     pub(crate) received: Option<u64>,
     /// Whether the step waits for what does not hold yet, so that the thread cannot take it.
     pub(crate) is_held: bool,
+    /// The blocks of the variables that predicates read where they are, by `std::danger_aux::expose`.
+    pub(crate) claimed: Vec<BlockId>,
+    /// Whether the step has released a lock, so that a store to one of these waits for the next.
+    pub(crate) has_released: bool,
+    /// Whether the last statement was such a store, and left everything as it was.
+    pub(crate) is_put_off: bool,
+    /// Whether the step has stored to one of these.
+    pub(crate) has_shown: bool,
     /// The proc that the thread was in at some time in the step, which it may have left.
     pub(crate) ran: Option<String>,
     /// Addresses read/written by user atomics in the current step, for sleep-set POR.
     pub(crate) step_reads: Vec<u64>,
     pub(crate) step_writes: Vec<u64>,
     pub(crate) step_dirty: bool,
+    /// See `note_touched`.
+    pub(crate) touched: Vec<Touched>,
+}
+
+/// A word of a block, by the block's name, that a step touched by an atomic operation or not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Touched {
+    pub(crate) block: (u64, u64, u64),
+    pub(crate) word: u64,
+    pub(crate) is_atomic: bool,
 }
 
 impl World {
@@ -122,10 +140,15 @@ impl World {
             models_heap: options.models_heap,
             received: None,
             is_held: false,
+            claimed: Vec::new(),
+            has_released: false,
+            is_put_off: false,
+            has_shown: false,
             ran: None,
             step_reads: Vec::new(),
             step_writes: Vec::new(),
             step_dirty: false,
+            touched: Vec::new(),
         }
     }
 
@@ -197,6 +220,43 @@ impl World {
         self.memory.lazy.id_of(block).is_none() && !self.empty_blocks.contains(&block)
     }
 
+    /// Whether the running thread allocated the block, so that its access needs no record while no
+    /// other thread touches it. `main`'s blocks are always recorded, as it makes what is shared.
+    pub(crate) fn is_own(&mut self, block: BlockId) -> bool {
+        let history = &self.history;
+        if !history.skips_own || !history.has_spawned || history.is_judging || history.is_aux || history.is_guarded {
+            return false;
+        }
+        let owner = match self.memory.find(block) {
+            Some(found) if found.kind == BlockKind::Stack && found.name.kind == 0 => found.name.owner,
+            _ => 0,
+        };
+        if owner != 0 && owner != self.me as u64 {
+            self.history.has_crossed = true;
+        }
+        owner != 0 && owner == self.me as u64
+    }
+
+    /// Notes which words a step touches by atomic operations that go unrecorded, or by the plain
+    /// accesses that might race with one.
+    pub(crate) fn note_touched(&mut self, location: Location, is_atomic: bool) {
+        let history = &self.history;
+        if !history.skips_own || !history.has_spawned || history.is_judging || history.is_aux || history.is_guarded {
+            return;
+        }
+        let Some(found) = self.memory.find(location.block) else {
+            return;
+        };
+        let start = location.addresses.start.wrapping_sub(found.addresses.start);
+        for word in start / 8..start.saturating_add(location.addresses.size).div_ceil(8) {
+            let name = found.name;
+            let touched = Touched { block: (name.kind, name.owner, name.id), word, is_atomic };
+            if !self.touched.contains(&touched) {
+                self.touched.push(touched);
+            }
+        }
+    }
+
     fn record_plain(&mut self, pointer: Pointer, size: u64, writes: bool) -> Result<(), Fault> {
         if size > 0 {
             if self.history.has_spawned {
@@ -216,6 +276,10 @@ impl World {
                     self.step_reads.push(addr);
                 }
             }
+            if self.is_own(location.block) {
+                return Ok(());
+            }
+            self.note_touched(location, false);
             self.history.record_access(
                 self.me,
                 Access {
@@ -247,6 +311,17 @@ impl World {
         align: u64,
         bytes: &[Byte],
     ) -> Result<(), Fault> {
+        if let Provenance::Block(block) = pointer.provenance
+            && !bytes.is_empty()
+            && self.claimed.contains(&block)
+        {
+            if self.has_released {
+                self.is_put_off = true;
+                return Ok(());
+            }
+            self.has_shown = true;
+            self.step_dirty = true;
+        }
         self.memory.store(pointer, align, bytes)?;
         self.record_plain(pointer, bytes.len() as u64, true)
     }
@@ -260,7 +335,9 @@ impl World {
         };
         let block = self.memory.allocate(kind, size, align, &mut self.choices, naming)?;
         if size > 0 {
-            self.history.add_block(self.me, block);
+            if !self.is_own(block.block) {
+                self.history.add_block(self.me, block);
+            }
         } else if self.is_computing {
             self.empty_blocks.insert(block.block);
         }
@@ -298,6 +375,12 @@ impl World {
     }
 
     fn free(&mut self, kind: BlockKind, pointer: Pointer, size: u64) -> Result<(), Fault> {
+        if let Provenance::Block(block) = pointer.provenance
+            && size > 0
+            && !self.is_own(block)
+        {
+            self.note_touched(Location::new(pointer, size)?, false);
+        }
         self.memory.deallocate(kind, pointer, size)?;
         self.record_free(pointer, size)
     }
@@ -307,6 +390,9 @@ impl World {
     }
 
     pub(crate) fn unmap_pages(&mut self, pointer: Pointer, size: u64) -> Result<(), Fault> {
+        if size > 0 {
+            self.note_touched(Location::new(pointer, size)?, false);
+        }
         self.memory.unmap(pointer, size)?;
         self.record_free(pointer, size)
     }

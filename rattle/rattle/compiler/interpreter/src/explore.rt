@@ -269,6 +269,17 @@ struct Explorer<'p> {
     sleep: Vec<Vec<(ThreadId, Footprint)>>,
     /// Number of redundant independent transitions pruned by sleep-set POR.
     por_pruned: u64,
+    /// Whether a thread's accesses to what no other thread touches are left out of the history, and
+    /// whether some run turned out to have another touch it.
+    skips_own: bool,
+    has_crossed: bool,
+    /// The words that some run touched by an atomic operation, and by a plain access. No word is
+    /// both, or else `has_crossed`, as the order of the atomic operations is not kept.
+    atomic_words: HashSet<((u64, u64, u64), u64)>,
+    plain_words: HashSet<((u64, u64, u64), u64)>,
+    /// The proc of each thread that waits before its first step is over, so that nothing on its
+    /// stack names it. A thread's proc is the same in every run.
+    waiting_procs: HashMap<ThreadId, String>,
     /// The threads seen running a proc, and those of them running a fair one, as bits.
     in_procs: u64,
     in_fair_procs: u64,
@@ -298,7 +309,21 @@ struct Cached<'p> {
 
 impl Program {
     /// Explores every run of `entry`, a `main` that takes nothing, in breadth-first order.
+    ///
+    /// A lowered Danger model's processes share little, so what each does to its own memory is
+    /// first left out of the history. If a thread touches what another allocated, the runs are
+    /// explored again with all of it.
     pub fn explore(&self, entry: ItemId, options: &Options, exploration: &Exploration) -> Explored {
+        if exploration.replay.is_none() && (exploration.ignores_main || exploration.reduces) {
+            let (explored, has_crossed) = self.explored(entry, options, exploration, true);
+            if !has_crossed || explored.verdict == Verdict::Fail {
+                return explored;
+            }
+        }
+        self.explored(entry, options, exploration, false).0
+    }
+
+    fn explored(&self, entry: ItemId, options: &Options, exploration: &Exploration, skips_own: bool) -> (Explored, bool) {
         let mut explorer = Explorer {
             program: self,
             entry,
@@ -324,6 +349,11 @@ impl Program {
             digests: Digests::default(),
             graph: (!exploration.properties.is_empty() || !exploration.persistence.is_empty())
                 .then(|| Graph::new(exploration.properties.len(), exploration.persistence.len())),
+            skips_own,
+            has_crossed: false,
+            atomic_words: HashSet::new(),
+            plain_words: HashSet::new(),
+            waiting_procs: HashMap::new(),
             in_procs: 0,
             in_fair_procs: 0,
             images: Vec::new(),
@@ -337,13 +367,14 @@ impl Program {
             None => explorer.search(),
         };
         explorer.print_profile();
-        Explored {
+        let explored = Explored {
             verdict,
             states: explorer.seen.len() as u64,
             transitions: explorer.transitions,
             statements: explorer.statements,
             report,
-        }
+        };
+        (explored, explorer.has_crossed)
     }
 }
 
@@ -360,6 +391,7 @@ impl<'p> Explorer<'p> {
         let steps = self.options.limits.max_interpreted_steps;
         let mut machine = Machine::new(self.program, self.options, steps);
         self.digests.forget_types();
+        machine.skip_own(self.skips_own);
         if self.exploration.is_profiled {
             machine.start_profile();
         }
@@ -535,6 +567,17 @@ impl<'p> Explorer<'p> {
             None => (Vec::new(), Vec::new(), None, false),
         };
         self.has_read_clock |= machine.has_read_clock();
+        self.has_crossed |= machine.has_crossed();
+        for touched in machine.take_touched() {
+            let word = (touched.block, touched.word);
+            let (these, others) = if touched.is_atomic {
+                (&mut self.atomic_words, &self.plain_words)
+            } else {
+                (&mut self.plain_words, &self.atomic_words)
+            };
+            these.insert(word);
+            self.has_crossed |= others.contains(&word);
+        }
         for (name, count) in machine.take_profile() {
             let total = self.profile.entry(name).or_insert(0);
             *total = total.saturating_add(count);
@@ -898,8 +941,17 @@ impl<'p> Explorer<'p> {
         !daemons.is_empty()
             && (1..machine.thread_count()).all(|thread| {
                 !machine.is_alive(thread)
-                    || machine.proc_name(thread).is_some_and(|name| daemons.contains(&name))
+                    || machine
+                        .proc_name(thread)
+                        .or_else(|| self.waiting_procs.get(&thread).cloned())
+                        .is_some_and(|name| daemons.contains(&name))
             })
+    }
+
+    fn note_waiting(&mut self, machine: &Machine<'p>) {
+        if let (Some(thread), Some(name)) = (machine.last_thread(), machine.ran()) {
+            self.waiting_procs.insert(thread, name.clone());
+        }
     }
 
     /// Whether the last step ran a proc that `strong` names.
@@ -1022,7 +1074,7 @@ impl<'p> Explorer<'p> {
             ));
         }
         if exploration.ignores_main || self.reduction != Reduction::None {
-            lines.push(String::from("this explorer runs models by version 2 of Danger's rules"));
+            lines.push(String::from("this explorer runs models by version 3 of Danger's rules"));
         }
         if self.por_pruned > 0 {
             lines.push(format!(
@@ -1073,6 +1125,9 @@ impl<'p> Explorer<'p> {
             let Some(current) = next else {
                 break;
             };
+            if self.has_crossed {
+                return (Verdict::Incomplete, String::new());
+            }
             if current % 10_000 == 0 && current > 0 {
                 eprintln!(
                     "explored {} states, {} transitions, {} waiting",
@@ -1141,8 +1196,12 @@ impl<'p> Explorer<'p> {
                     }
                     break;
                 }
-                let next = next_extension(&reached.picks, &reached.counts, length);
+                let mut next = next_extension(&reached.picks, &reached.counts, length);
+                if self.is_wait_of_main(&reached, length) {
+                    next = None;
+                }
                 if reached.machine.is_held() && reached.ending.is_none() {
+                    self.note_waiting(&reached.machine);
                     self.keep(reached.machine, reached.is_shared);
                     match next {
                         Some(more) => {
@@ -1309,6 +1368,19 @@ impl<'p> Explorer<'p> {
         (Verdict::Pass, report)
     }
 
+    /// Whether a lowered Danger model's `main` took this step, chose nothing in it and still waits
+    /// for a process to end. No process and no claim can tell when it does that, so what the
+    /// others could do instead is left for after it.
+    fn is_wait_of_main(&self, reached: &Replayed<'p>, from: usize) -> bool {
+        self.exploration.ignores_main
+            && self.exploration.max_preemptions.is_none()
+            && reached.ending.is_none()
+            && !reached.machine.is_held()
+            && reached.machine.last_thread() == Some(0)
+            && reached.counts.get(from.saturating_add(1)..).is_some_and(|rest| rest.iter().all(|count| *count <= 1))
+            && reached.machine.is_joining()
+    }
+
     /// Judges a state in which no thread can take a step: a run may end there if only daemons are left.
     fn judge_stuck(&mut self, reached: Replayed<'p>, current: usize) -> Option<(Verdict, String)> {
         let mut machine = reached.machine;
@@ -1330,7 +1402,7 @@ impl<'p> Explorer<'p> {
     }
 
     /// Whether some thread can take a step from where the machine is, which it leaves there.
-    fn can_move(&self, machine: &mut Machine<'p>) -> bool {
+    fn can_move(&mut self, machine: &mut Machine<'p>) -> bool {
         if machine.runnable().is_empty() {
             return false;
         }
@@ -1346,6 +1418,9 @@ impl<'p> Explorer<'p> {
             machine.follow(extension, self.exploration.is_sequential);
             let (ending, _) = run(machine, self.exploration, &self.splitting, self.reduction, 0, 1, None);
             found |= ending.is_some() || !machine.is_held();
+            if !found {
+                self.note_waiting(machine);
+            }
             let next = machine.take_script().and_then(|script| next_extension(&script.picks, &script.counts, 0));
             match next {
                 Some(more) if !found => extension = more,
@@ -1398,7 +1473,8 @@ impl<'p> Explorer<'p> {
             return (Verdict::Incomplete, text);
         }
         let blocked = self.blocked_at_end(&reached.machine);
-        let is_stuck = reached.ending.is_none() && reached.machine.alive_count() > 0 && !self.can_move(&mut reached.machine);
+        let is_stuck = reached.ending.is_none() && reached.machine.alive_count() > 0 && !self.can_move(&mut reached.machine)
+            && !self.only_daemons_left(&reached.machine);
         let ending = match (reached.ending, &violation) {
             (_, Some(why)) => why.clone(),
             (Some(outcome), _) if ends_well(outcome) && !blocked.is_empty() => format!(
@@ -1473,7 +1549,7 @@ impl<'p> Explorer<'p> {
         }
     }
 
-    fn reproduces(&self, reached: &mut Replayed<'p>, expect: Expect) -> bool {
+    fn reproduces(&mut self, reached: &mut Replayed<'p>, expect: Expect) -> bool {
         match expect {
             Expect::Nothing => true,
             Expect::Ending(outcome) => reached.ending == Some(outcome),

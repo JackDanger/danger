@@ -476,7 +476,7 @@ impl Program {
     #[allow(dead_code)]
     pub fn lining_up(rng: &mut Rng) -> Vec<Program> {
         let counts = vec![1 + rng.below(2), 1];
-        let mut maker = Maker { rng, counts: counts.clone(), points: 0 };
+        let mut maker = Maker { rng, borrows: false, counts: counts.clone(), points: 0 };
         let send = |maker: &mut Maker<'_>| Stmt::Send(1, Index::Const(0), maker.rng.below(3), Expr::Num(0), true);
         let mut sends: Vec<Stmt> = (0..4 - counts[0]).map(|_| send(&mut maker)).collect();
         if maker.rng.chance(30) {

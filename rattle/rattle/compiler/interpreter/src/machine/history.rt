@@ -277,6 +277,16 @@ pub(crate) struct History {
     /// Whether the running thread is in a Danger model's `aux` code, which the program does not
     /// have. What it does goes unrecorded, so it neither races nor lets a thread see more.
     pub(crate) is_aux: bool,
+    /// Whether the running thread is in the code of a mailbox, a lock or a gate. A mutex guards
+    /// all that this touches, so no access of its own races and none is recorded. Its atomics take
+    /// the latest message, the only one kept: a stale one would only make the lock try again.
+    pub(crate) is_guarded: bool,
+    /// Whether a thread's accesses to what only it has ever touched go unrecorded: none of them
+    /// races, and each would tell apart states that are the same.
+    pub(crate) skips_own: bool,
+    /// Whether a thread touched what another allocated, or an atomic operation was not `SeqCst`, so
+    /// that what was skipped may matter.
+    pub(crate) has_crossed: bool,
 }
 
 
@@ -305,6 +315,9 @@ impl History {
             woken: Arc::new(HashMap::new()),
             is_judging: false,
             is_aux: false,
+            is_guarded: false,
+            skips_own: false,
+            has_crossed: false,
         }
     }
 
@@ -386,10 +399,9 @@ impl History {
             return Ok(AccessId::default());
         }
         let id = self.view.advance(me);
-        if !self.has_spawned || self.is_judging {
+        if !self.has_spawned || self.is_judging || self.is_guarded {
             return Ok(id);
         }
-
         for line in new.location.first_line()..new.location.end_line() {
             let view = &self.view;
             if let Some(found) = self.lines.get_or_insert_default((new.location.block, line)) {
@@ -399,13 +411,23 @@ impl History {
         Ok(id)
     }
 
+    /// Checks an atomic access that goes unrecorded against the plain ones that are.
+    pub(crate) fn check_atomic(&mut self, new: Access) -> Result<AccessId, Fault> {
+        if let Some(line) = self.lines.get(&(new.location.block, new.location.first_line())) {
+            for (old_id, old) in line.accesses.iter() {
+                require(!old.conflicts(new) || self.view.contains(*old_id), Fault::DataRace)?;
+            }
+        }
+        Ok(AccessId::default())
+    }
+
     /// A new block's history starts with a write to all of it.
     pub(crate) fn add_block(&mut self, me: ThreadId, location: Location) {
         if self.is_aux {
             return;
         }
         let id = self.view.advance(me);
-        if !self.has_spawned || self.is_judging {
+        if !self.has_spawned || self.is_judging || self.is_guarded {
             return;
         }
 
@@ -444,7 +466,7 @@ impl History {
         if freed.addresses.size > 0 && !self.is_aux {
             self.view.advance(me);
         }
-        if self.has_spawned && !self.is_unseen() && freed.addresses.size > 0 {
+        if self.has_spawned && !self.is_unseen() && !self.is_guarded && freed.addresses.size > 0 {
             let write = Access {
                 location: freed,
                 writes: true,
@@ -546,7 +568,7 @@ impl History {
         requires { 0 < length messages }
     {
         if self.has_spawned && !self.is_judging {
-            messages.truncate(limits::MAX_ATOMIC_MESSAGES);
+            messages.truncate(if self.is_guarded { 1 } else { limits::MAX_ATOMIC_MESSAGES });
             let atomic = Atomic {
                 addresses: location.addresses,
                 messages,

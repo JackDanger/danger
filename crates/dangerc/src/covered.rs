@@ -19,7 +19,7 @@ use std::path::Path;
 
 /// The line in which the explorer says how it runs a model. Its number changes with every change to
 /// the steps of a model, to what its claims see or to what its operations may do.
-const VERSION: &str = "- this explorer runs models by version 2 of Danger's rules";
+const VERSION: &str = "- this explorer runs models by version 3 of Danger's rules";
 
 /// Why a pass is withheld, how that comes about, and what to do instead.
 pub(crate) struct Withheld {
@@ -144,6 +144,7 @@ fn uncovered(program: &Program) -> Option<String> {
             let claim = |name: &str, claimed: &Tokens| {
                 let mut names = all.clone();
                 names.extend(claimed.windows(3).filter(|w| w[0].is("|") && w[2].is("|")).map(|w| &w[1].text));
+                names.extend(&bound(claimed));
                 stray(claimed, &names).map(|found| format!("{found} in `{name}`"))
             };
             let live = |p: &Property| {
@@ -189,10 +190,13 @@ fn spec(spec: &Spec) -> Option<String> {
 /// What no random program has together: a lock or a mailbox beside anything that the programs of
 /// plain operations are for, and an ordering beside another strength or a claim about whole runs.
 fn together(program: &Program) -> Option<String> {
-    let (mut blocks, mut weak, mut strong, mut more) = (program.procs.iter().any(|p| p.mailbox.is_some()), None, false, None);
+    let (mut blocks, mut weak, mut strong, mut more, mut label) = (program.procs.iter().any(|p| p.mailbox.is_some()), None, false, None, None);
     for p in &program.procs {
         crate::ast::walk(&p.body, &mut |s| {
             blocks |= matches!(s.kind, StmtKind::Lock { .. } | StmtKind::Receive { .. });
+            if let StmtKind::Label(name) = &s.kind {
+                label.get_or_insert_with(|| format!("`label {name}`"));
+            }
             let Some(op) = s.op() else { return };
             let said = |word: &str| format!("a `{word}` at line {}", s.line);
             match op {
@@ -218,6 +222,9 @@ fn together(program: &Program) -> Option<String> {
     let beside = |what: Option<String>, other: &str| what.map(|what| format!("{what} beside {other}"));
     if blocks {
         return beside(weak.or(more).or(whole), "a lock or a mailbox");
+    }
+    if let Some(label) = label {
+        return Some(format!("{label} without a lock or a mailbox"));
     }
     weak.as_ref()?;
     beside(whole, "a weak ordering").or_else(|| beside(weak.filter(|_| strong), "a sequentially consistent operation"))
@@ -386,6 +393,17 @@ fn access(word: &str, place: &Place, order: Ordering, more: &str) -> String {
     format!("`{word}{order} {}{index}{more}`", place.name)
 }
 
+/// The names that `forall MESSAGE from p[i] to q[j] in sent { .. }` binds.
+fn bound(claimed: &Tokens) -> Vec<String> {
+    let starts = claimed.iter().enumerate().filter(|(_, t)| t.is(crate::messages::MACRO)).map(|(k, _)| k + 2);
+    let asked = starts.filter_map(|open| crate::messages::Asked::read(&claimed[open + 1..crate::sugar::matching_close(claimed, open)?], 0));
+    let ends = asked.filter(|a| a.how == crate::messages::How::Forall).flat_map(|a| {
+        let ends = [a.from, a.to].into_iter().flatten().filter_map(|end| end.index);
+        std::iter::once(a.message).chain(ends).flatten()
+    });
+    ends.filter(|t| t.is_ident() && t.text.starts_with(char::is_lowercase)).map(|t| t.text).collect()
+}
+
 /// The first word of an expression that the random programs do not use. `forall x in s { .. }` is
 /// `(s).into_iter().all(|x| { .. })` by now.
 fn stray(tokens: &Tokens, names: &Names) -> Option<String> {
@@ -393,17 +411,20 @@ fn stray(tokens: &Tokens, names: &Names) -> Option<String> {
         "==", "!=", "<=", ">=", "<", "|", "||", "&&", "!", "+", "%", "=", "(", ")", "[", "]", "{", "}", ",", ";", ".", "::", ":", "..", "_",
     ];
     let is = |k: Option<usize>, word: &str| k.and_then(|k| tokens.get(k)).is_some_and(|t| t.is(word));
+    let head = |k: usize, back: usize| is(k.checked_sub(back), crate::messages::MACRO);
     tokens.iter().enumerate().find_map(|(k, t)| {
         let before = k.checked_sub(1);
         let covered = match t.kind {
-            Kind::Ident if is(Some(k + 1), "(") || is(Some(k + 1), "!") => (t.is("done") || t.is("into_iter") || t.is("all")) && is(before, ".") || t.is("assert") && is(Some(k + 1), "!") || t.is("__dg_choose") && k == 2 && is(before, "="),
+            Kind::Ident if head(k, 0) => ["is", "behind", "forall"].iter().any(|how| is(Some(k + 3), how)),
+            Kind::Ident if head(k, 3) || head(k, 4) => true,
+            Kind::Ident if is(Some(k + 1), "(") || is(Some(k + 1), "!") => (t.is("done") || t.text.starts_with("at_") || t.is("into_iter") || t.is("all")) && is(before, ".") || t.is("assert") && is(Some(k + 1), "!") || t.is("__dg_choose") && k == 2 && is(before, "="),
             Kind::Ident => names.0.contains(&t.text) || ["true", "false", "_"].contains(&t.text.as_str()),
             Kind::Literal => number(t),
             _ if t.is("*") => before.is_none_or(|k| !tokens[k].is_ident() && tokens[k].kind != Kind::Literal && !tokens[k].is(")") && !tokens[k].is("]")),
             _ => SIGNS.iter().any(|s| t.is(s)),
         };
         (!covered).then(|| match t.text.trim_start_matches("__dg_") {
-            "messages" => "what was sent, received or waits".to_owned(),
+            "messages" => "`exists` over messages".to_owned(),
             word => format!("`{word}`"),
         })
     })
@@ -453,7 +474,15 @@ mod tests {
             "loop { lock v = m { if a != 1 { continue; } break; } }",
             "send to p[i]: Msg::A { n: a }; receive { Msg::A { n: k } from who if a < k => { a = k; } _ => {} defer Msg::B { .. }; else => { break_; } }".replace("break_;", "a = 1;").as_str(),
         ] {
-            for claim in ["invariant c: g != 1 || p[0].a <= 2;", "invariant c: forall q in p { !q.done() || q.a == 1 };"] {
+            for claim in [
+                "invariant c: g != 1 || p[0].a <= 2;",
+                "invariant c: forall q in p { !q.done() || q.a == 1 };",
+                "invariant c: !received(Msg::B from p[1]) || sent(Msg::A { n: 1, .. } to p);",
+                "invariant c: waiting(Msg::A { .. }) <= 1;",
+                "invariant c: !behind(Msg::A, Msg::B from p[1] to p[0]);",
+                "invariant c: !p[1].at(l) || g == 0;",
+                "invariant c: forall Msg::A { n: m, .. } from p[k] in received { p[k].a == m || m != 1 };",
+            ] {
                 assert_eq!(first_uncovered(&model(body, claim)), None, "{body}");
             }
         }
@@ -524,7 +553,8 @@ mod tests {
             ("", "spec S { var v: u8 = 0; fair action go() { v = 1; } }", "the `fair` of `go`"),
             ("", "spec S { var v: u8 = 0; action go() { v = 0; } invariant i: v == 0; }", "a claim in `spec S`"),
             ("", "spec S { var v: bool = false; action go() { v = true; } }", "the state of `spec S`"),
-            ("", "invariant c: !sent(Msg::B);", "what was sent, received or waits in `c`"),
+            ("", "invariant c: exists Msg::B in sent { x == 1 };", "`exists` over messages in `c`"),
+            ("", "invariant c: forall Msg::A { n } in sent { n < 300 };", "`300` in `c`"),
         ] {
             let source = model(body, more);
             let Ok(program) = crate::parser::parse(lex(&source).unwrap()) else { panic!("{body}{more}: {:?}", crate::parser::parse(lex(&source).unwrap()).err()) };

@@ -1,0 +1,342 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which of a frame's locals the rest of its function may still read. The others hold what no run
+//! can tell, so a state is the same without them.
+//!
+//! The matches here have no `_`, so that a new form of MIR does not compile until somebody says
+//! what it reads.
+
+use crate::denotation::frame::{Frame, ScopeKind};
+use mir::{
+    Body, FunctionRef, GenericArg, List, Local, Mask, Operand, Place, Projection, Rvalue,
+    Statement, VectorOp,
+};
+
+/// A set of locals, or on a path that nothing takes, all of them.
+#[derive(Clone, Drop)]
+struct Locals {
+    is_all: bool,
+    words: Vec<u64>,
+}
+
+impl Locals {
+    fn none() -> Self {
+        Locals { is_all: false, words: Vec::new() }
+    }
+
+    fn all() -> Self {
+        Locals { is_all: true, words: Vec::new() }
+    }
+
+    fn contains(&self, local: Local) -> bool {
+        self.is_all
+            || self
+                .words
+                .get(local as usize / 64)
+                .is_some_and(|word| word >> (local as usize % 64) & 1 == 1)
+    }
+
+    fn insert(&mut self, local: Local) {
+        let index = local as usize / 64;
+        if self.words.len() <= index {
+            self.words.resize(index + 1, 0);
+        }
+        if let Some(word) = self.words.get_mut(index) {
+            *word |= 1u64 << (local as usize % 64);
+        }
+    }
+
+    /// Keeps those that are in both.
+    fn meet(&mut self, other: &Locals) {
+        if other.is_all {
+            return;
+        }
+        if self.is_all {
+            *self = other.clone();
+            return;
+        }
+        self.words.truncate(other.words.len());
+        for (word, kept) in self.words.iter_mut().zip(other.words.iter()) {
+            *word &= *kept;
+        }
+    }
+}
+
+/// The locals read before they are written, from where a frame is.
+#[derive(Drop)]
+struct Reads {
+    found: Locals,
+    /// The locals written on every path to here.
+    written: Locals,
+    /// For each block and loop around here, what is written on every path that leaves for it.
+    targets: Vec<Locals>,
+}
+
+impl Reads {
+    fn operand(&mut self, operand: Operand) {
+        match operand {
+            Operand::Copy(local) => {
+                if !self.written.contains(local) {
+                    self.found.insert(local);
+                }
+            }
+            Operand::Constant(_, _) | Operand::WideConstant(_, _) => {}
+        }
+    }
+
+    fn operands(&mut self, operands: &List<'_, Operand>) {
+        for operand in operands.clone() {
+            self.operand(operand);
+        }
+    }
+
+    fn generic(&mut self, argument: GenericArg) {
+        match argument {
+            GenericArg::Known(_) => {}
+            GenericArg::FromTable(table) | GenericArg::TablePart(table, _) => self.operand(table),
+        }
+    }
+
+    fn generics(&mut self, arguments: &List<'_, GenericArg>) {
+        for argument in arguments.clone() {
+            self.generic(argument);
+        }
+    }
+
+    fn place(&mut self, place: &Place<'_>) {
+        self.operand(place.pointer);
+        for projection in place.projections.clone() {
+            match projection {
+                Projection::Element(index) | Projection::Further(index) => self.operand(index),
+                Projection::Field(_, _) | Projection::Unaligned => {}
+            }
+        }
+    }
+
+    fn function(&mut self, function: &FunctionRef<'_>) {
+        match function {
+            FunctionRef::Function(_, arguments) => self.generics(arguments),
+            FunctionRef::Method(witness, _, _, arguments) => {
+                self.generic(*witness);
+                self.generics(arguments);
+            }
+            FunctionRef::Indirect(pointer) | FunctionRef::IndirectC(pointer) => self.operand(*pointer),
+        }
+    }
+
+    fn rvalue(&mut self, rvalue: &Rvalue<'_>) {
+        match rvalue {
+            Rvalue::Operand(one)
+            | Rvalue::Unary(_, _, one)
+            | Rvalue::Cast(_, _, one)
+            | Rvalue::TruncatingCast(_, _, one)
+            | Rvalue::SaturatingCast(_, _, one)
+            | Rvalue::BitCast(_, _, one)
+            | Rvalue::RoundingCast(_, _, _, one)
+            | Rvalue::ChooseBits(_, one)
+            | Rvalue::Extract(one, _, _)
+            | Rvalue::VariantOf(one) => self.operand(*one),
+            Rvalue::Binary(_, _, one, two) => {
+                self.operand(*one);
+                self.operand(*two);
+            }
+            Rvalue::MulAdd(_, _, one, two, three) => {
+                self.operand(*one);
+                self.operand(*two);
+                self.operand(*three);
+            }
+            Rvalue::Construct(_, _, fields) => self.operands(fields),
+            Rvalue::Load(place) | Rvalue::AddressOf(place) | Rvalue::VariantAt(place) => self.place(place),
+            Rvalue::SizeFrom(argument) | Rvalue::AlignFrom(argument) => self.generic(*argument),
+            Rvalue::IsSame(one, two) => {
+                self.generic(*one);
+                self.generic(*two);
+            }
+            Rvalue::FunctionPointer(function) => self.function(function),
+            Rvalue::SizeOf(_)
+            | Rvalue::AlignOf(_)
+            | Rvalue::ConstValue(_)
+            | Rvalue::CFunctionPointer(_)
+            | Rvalue::TablePointer(_)
+            | Rvalue::StaticPointer(_)
+            | Rvalue::ThreadLocalPointer(_) => {}
+            Rvalue::Intrinsic(_, arguments) => self.operands(arguments),
+        }
+    }
+
+    fn mask(&mut self, mask: Mask) {
+        match mask {
+            Mask::TrueLanes(lanes) | Mask::TopBits(lanes) | Mask::SetBits(lanes) | Mask::FirstLanes(lanes) => {
+                self.operand(lanes);
+            }
+        }
+    }
+
+    fn vector(&mut self, vector: &VectorOp<'_>) {
+        match vector {
+            VectorOp::EachLane(rvalue) | VectorOp::AllOnesIf(rvalue) => self.rvalue(rvalue),
+            VectorOp::LaneIndices => {}
+            VectorOp::Select(mask, one, two)
+            | VectorOp::MaskedLoad(mask, one, two)
+            | VectorOp::Gather(mask, one, two)
+            | VectorOp::MaskedStore(mask, one, two)
+            | VectorOp::Scatter(mask, one, two) => {
+                self.mask(*mask);
+                self.operand(*one);
+                self.operand(*two);
+            }
+            VectorOp::Fold(_, one, two)
+            | VectorOp::GetLane(one, two)
+            | VectorOp::Shuffle(one, two, _)
+            | VectorOp::Swizzle(_, one, two)
+            | VectorOp::Sha256Rounds(one, two) => {
+                self.operand(*one);
+                self.operand(*two);
+            }
+            VectorOp::SetLane(one, two, three) | VectorOp::ShuffleBy(one, two, three) => {
+                self.operand(*one);
+                self.operand(*two);
+                self.operand(*three);
+            }
+            VectorOp::ToBools(mask) => self.mask(*mask),
+            VectorOp::ToBitmask(one)
+            | VectorOp::FromArray(one)
+            | VectorOp::ToArray(one)
+            | VectorOp::Reinterpret(one)
+            | VectorOp::Sha256Schedule(one) => self.operand(*one),
+        }
+    }
+
+    /// Goes to the end of an enclosing block or the top of an enclosing loop. A block ends where
+    /// every path to its end has written; a loop's top was reached before with less.
+    fn exit(&mut self, depth: u32) {
+        let written = std::mem::replace(&mut self.written, Locals::all());
+        let index = self.targets.len().checked_sub(depth as usize + 1);
+        if let Some(target) = index.and_then(|at| self.targets.get_mut(at)) {
+            target.meet(&written);
+        }
+    }
+
+    /// One way of several, each from here.
+    #[partial]
+    fn branch(&mut self, body: Body<'_>, before: &Locals, after: &mut Locals) {
+        self.written = before.clone();
+        self.body(body);
+        after.meet(&self.written);
+    }
+
+    #[partial]
+    fn body(&mut self, body: Body<'_>) {
+        for statement in body {
+            match statement {
+                Statement::Assign(target, rvalue) => {
+                    self.rvalue(&rvalue);
+                    self.written.insert(target);
+                }
+                Statement::Store(place, source) => {
+                    self.place(&place);
+                    self.operand(source);
+                }
+                Statement::Vector(target, vector) => {
+                    self.vector(&vector);
+                    self.written.insert(target);
+                }
+                Statement::Bulk(target, _, operands) => {
+                    self.operands(&operands);
+                    self.written.insert(target);
+                }
+                Statement::Call(target, function, arguments) => {
+                    self.function(&function);
+                    self.operands(&arguments);
+                    self.written.insert(target);
+                }
+                Statement::ReadConstant(target, witness, _, _) => {
+                    self.generic(witness);
+                    self.written.insert(target);
+                }
+                Statement::WithStorage(target, _, inner) => {
+                    self.written.insert(target);
+                    self.body(inner);
+                }
+                Statement::WithWitness(table, _, _, _, inner) => {
+                    self.operand(table);
+                    self.body(inner);
+                }
+                Statement::Cond(condition, on_true, on_false) => {
+                    self.operand(condition);
+                    let before = self.written.clone();
+                    let mut after = Locals::all();
+                    self.branch(on_true, &before, &mut after);
+                    self.branch(on_false, &before, &mut after);
+                    self.written = after;
+                }
+                Statement::Switch(number, arms, last) => {
+                    self.operand(number);
+                    let before = self.written.clone();
+                    let mut after = Locals::all();
+                    for arm in arms {
+                        self.branch(arm.body, &before, &mut after);
+                    }
+                    self.branch(last, &before, &mut after);
+                    self.written = after;
+                }
+                Statement::Block(inner) => {
+                    self.targets.push(Locals::all());
+                    self.body(inner);
+                    self.end_block();
+                }
+                Statement::Loop(inner) => {
+                    self.targets.push(Locals::all());
+                    self.body(inner);
+                    self.targets.pop();
+                    self.written = Locals::all();
+                }
+                Statement::Exit(depth) => self.exit(depth),
+                Statement::Return(result) => {
+                    self.operand(result);
+                    self.written = Locals::all();
+                }
+                Statement::Label(_) => {}
+                Statement::Abort(_) | Statement::Unreachable => self.written = Locals::all(),
+            }
+        }
+    }
+
+    fn end_block(&mut self) {
+        if let Some(target) = self.targets.pop() {
+            self.written.meet(&target);
+        }
+    }
+}
+
+/// For each of `count` locals, whether the frame may still read what it holds. A call that is still
+/// running writes `pending` when it returns.
+#[partial]
+pub(crate) fn live(frame: &Frame<'_>, count: usize, pending: Option<Local>) -> Vec<bool> {
+    let mut reads = Reads { found: Locals::none(), written: Locals::none(), targets: Vec::new() };
+    for scope in frame.scopes.iter() {
+        match &scope.kind {
+            ScopeKind::Block | ScopeKind::Loop => reads.targets.push(Locals::all()),
+            ScopeKind::Plain | ScopeKind::Storage(_, _) | ScopeKind::Witness(_) | ScopeKind::Tail => {}
+        }
+    }
+    if let Some(target) = pending {
+        reads.written.insert(target);
+    }
+    for scope in frame.scopes.iter().rev() {
+        reads.body(scope.rest.copy());
+        match &scope.kind {
+            ScopeKind::Block => reads.end_block(),
+            ScopeKind::Loop => {
+                reads.end_block();
+                reads.targets.push(Locals::all());
+                reads.body(scope.body.copy());
+                reads.targets.pop();
+                reads.written = Locals::all();
+            }
+            ScopeKind::Plain | ScopeKind::Storage(_, _) | ScopeKind::Witness(_) | ScopeKind::Tail => {}
+        }
+    }
+    (0..count).map(|local| reads.found.contains(local as Local)).collect()
+}

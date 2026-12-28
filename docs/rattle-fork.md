@@ -298,11 +298,10 @@ release binary carries none of this.
   `aux` code belongs to the step of its process's last operation. `std::danger_aux` stays out of
   `std::danger` for the same reason, and the options mark it, `std::lang::rust::sync`,
   `std::sync::mutex` and `os::lock` opaque, so `Aux::with` and its lock run inside the step.
-- `label NAME;` stores `model::label_id("NAME")` in its process's atomic slot of
-  `std::danger::model::Model`, in the program's own code, so the explorer stops after it; a
-  process with labels calls `model::leave` inside each operation's call, and before a mailbox,
-  `lock` or gate operation in a call of its own just before it. `p[i].at(NAME)` therefore holds from the
-  label until the process takes its next operation, at every step boundary in between. The
+- `label NAME;` calls `model::at_label`, which stores `model::label_id("NAME")` in its process's
+  slot of `std::danger::model::Model`, and then `model::leave`, which clears it. A step ends
+  between the two, so `p[i].at(NAME)` holds while the process stands at the label, as in
+  `danger check`. The
   lowering works out each label's number itself, so no step hashes a name. A `proc` whose body
   returns calls `model::finish`, and `p[i].done()` holds from then on; `p[0]` names a `proc`
   with no index.
@@ -317,13 +316,20 @@ release binary carries none of this.
   it with `std::danger::model::publish` before it starts a process. Each is also the crate's
   `__dg_invariant__NAME() -> bool`, which `--invariant` can name so that a report names it.
 - A predicate may read a process's own variable, `node[i].active`, `n.active` for `n` over a
-  process set, or `p.active` for a single process. The variable must be declared with `let` at
-  the top of the `proc`'s body, with a type or a `bool` or suffixed integer value, or be a
-  machine's `var`; its type must be `std::danger::model::Word`, as `bool` and the integers are.
-  With each operation after its declaration, the process calls `model::note` with its value,
-  as it does `model::leave`, so at every step boundary a
-  predicate reads the value the process had when it took its last operation. Until a process's
-  first operation after the declaration it reads 0, or `false`.
+  process set, or `p.active` for a single process. The variable must be declared at the top of the
+  `proc`'s body, with a type or a value that shows it, or be a machine's `var`; its type must be
+  `Copy`. After the declaration `danger_aux::expose` puts the variable's address in a
+  `danger_aux::Slot` of `__DgAux`, so a predicate reads the variable itself, however the process
+  changes it. Before the declaration a predicate reads a blank value, 0, `false`, the first variant
+  or `Default`'s, and after the process it reads the last value.
+- `sent(M from p[i] to q[j])`, `received(..)`, `waiting(..)`, `behind(K, M)` and `forall M in sent
+  { .. }` are no forms of the syntax, so `danger/messages.rt` rewrites each to a macro of the same
+  length before the file is parsed, which keeps every span. Claims about what was sent or received read sets in
+  `__DgAux`, which the process adds to in the step of its `send` or `receive`. Only variants that
+  some claim asks about are kept, in order, so that runs which differ only in when a message was
+  sent reach one state. An unordered mailbox forgets who sent a message, so only a claim about what
+  was sent may ask that of one. `waiting` reads the mailboxes. To compare and keep messages, a model build derives `Clone`,
+  `PartialEq` and `PartialOrd` on their types. A `lemma` is for `danger prove`, so it is erased.
 - Each `property` gives the crate one function per side, judged as an invariant is:
   `P leads_to Q` is `__dg_from__NAME` and `__dg_to__NAME`, `always eventually P` is
   `true leads_to P`, `eventually always P` is `__dg_to__NAME` alone, and `eventually P` leads to

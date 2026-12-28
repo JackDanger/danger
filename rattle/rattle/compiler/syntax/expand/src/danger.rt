@@ -1,6 +1,8 @@
 mod body;
+mod derives;
 mod glue;
 mod map;
+mod messages;
 mod program;
 
 pub use map::SourceMap;
@@ -248,9 +250,14 @@ pub fn lower_danger_in(
         refuse(&mut errors, Span::new(0, 0), Refusal::PrivateCharacters);
         return Err(errors);
     }
+    let rewritten = messages::rewritten(text);
+    let text = rewritten.as_deref().unwrap_or(text);
     let file = syntax::parse_file(text);
     if !file.errors().is_empty() {
-        return Ok(None);
+        if rewritten.is_none() {
+            return Ok(None);
+        }
+        return Err(file.errors().iter().map(|(span, error)| (*span, Error::Syntax(error.clone()))).collect());
     }
     let mut errors = Vec::new();
     let mut program = Program::of(text, &file, is_model, features, is_root, &mut errors);
@@ -273,6 +280,12 @@ pub fn lower_danger_in(
     while let Some(item) = walk.next() {
         let span = item.span();
         let original = text_at(text, span);
+        if let Some(derives) = derives::missing(text, &file, &program, item) {
+            let start = span.start() as usize;
+            out.push_str(map::copied(&text[at..start], at).as_str());
+            out.push_str(map::region(derives.as_str(), start, 1).as_str());
+            at = start;
+        }
         let replacement = match program.unit_of(item) {
             Unit::Kept => match item.kind() {
                 ItemKind::Function(function) => match function.body() {
@@ -324,7 +337,7 @@ pub fn lower_danger_in(
     if !errors.is_empty() {
         return Err(errors);
     }
-    for (start, written) in observed_predicates(text, &file, program.is_model) {
+    for (start, written) in if program.is_model { Vec::new() } else { observed_predicates(text, &file) } {
         let wrapped = format!("{{{written}}}");
         let mut renderer = Renderer::predicate(wrapped.as_str(), start.saturating_sub(1), &program, fresh);
         renderer.check_predicate();
@@ -456,11 +469,21 @@ fn survey(text: &str, file: &syntax::File<'_>, program: &mut Program, errors: &m
         }
     }
     let mut wanted = Vec::new();
+    let mut program_asked = Vec::new();
+    let mut asks_started = false;
     for predicate in &predicates {
         let wrapped = format!("{{{}}}", predicate.holds);
         let mut renderer = Renderer::predicate(wrapped.as_str(), predicate.start.saturating_sub(1), program, 0);
         let _ = renderer.whole_body();
         wanted.append(&mut renderer.wanted);
+        program_asked.append(&mut renderer.asked);
+        asks_started = asks_started || renderer.asks_started;
+    }
+    program.asks_started = asks_started;
+    for asked in program_asked {
+        if !program.asked.contains(&asked) {
+            program.asked.push(asked);
+        }
     }
     for (process, name, span) in wanted {
         let process_name = program.processes[process].name.clone();
@@ -530,14 +553,13 @@ fn literal_type(value: &str) -> Option<String> {
     None
 }
 
-/// Where each predicate that the build checks without lowering starts, and its text: every
-/// `property` and `refines` mapping, and the `invariant`s too unless the model build lowers them.
-fn observed_predicates(text: &str, file: &syntax::File<'_>, is_model: bool) -> Vec<(u32, String)> {
+/// Where each predicate that the native build checks without lowering starts, and its text.
+fn observed_predicates(text: &str, file: &syntax::File<'_>) -> Vec<(u32, String)> {
     let mut exprs = Vec::new();
     let items = file.items();
     for index in 0..items.len() {
         match items.element(index).kind() {
-            ItemKind::Invariant { holds, .. } if !is_model => exprs.push(holds),
+            ItemKind::Invariant { holds, .. } => exprs.push(holds),
             ItemKind::Property { holds, target, .. } => {
                 exprs.push(holds);
                 if let Some(target) = target {

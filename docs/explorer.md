@@ -65,7 +65,8 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
    plain access after the first spawn. A call into `std::danger` (a mailbox's send or receive, a
    `lock` block, a gate) is one visible operation: the step ends where the call starts, and the next
    runs the whole call, the locks and futexes inside it folded in, unless it blocks. `aux` code behind an
-   unlock starts a step too, since another process may take the lock first. In a Danger model `--fine`
+   unlock starts a step too, and so does a change of a local that a claim reads, since another process
+   may take the lock first. In a Danger model `--fine`
    ends no step at a plain access, which would part `aux` code from the operation before it.
 4. **Predicates as MIR functions:** the interim form above.
 
@@ -331,6 +332,29 @@ block across all dynamic partitions. Both fields retain multiplicity. Accesses
 replicated across history lines are sorted and deduplicated. Atomic write
 messages retain their order. Each wake carries both the address and its view.
 
+What no later step can tell apart stays out of the key:
+
+- **A dead local.** `denotation/live.rt` finds the locals that a frame may read before it writes
+  them again. Its matches name every form of MIR, so a new form does not compile until it says
+  what it reads. Where a panic can unwind, a call may leave its destination as it was, so the
+  destination counts as read.
+- **The library's own accesses.** The code of a mailbox, lock or gate is trusted, so its accesses
+  are not recorded, and only the newest of its messages is kept. So it is for the main thread and
+  for a thread that is starting or ending.
+- **What `log!` prints.** A model build does not run a `log!`, so the lock of the standard output
+  does not order the threads that print.
+- **A thread's accesses to its own stack**, which cannot race before another thread touches the
+  block, and **the order of `SeqCst` operations**, each of which finds the latest message.
+
+The last holds only for some programs. `skips_own` turns it on for the first search. A thread that
+touches another's stack, an atomic operation that is not `SeqCst`, or a word that some run touches
+by an atomic operation and some run by a plain access sets `has_crossed`. Then the program is
+explored again with every access recorded. A failure found before that stands, since it is a real
+run. The words are collected over the whole search, not in a state, so merging states loses none.
+
+A lowered model's `main` starts its processes, waits for each to end and then exits. No claim sees
+how far it has come, so where it can go on to the next wait, the search takes that step alone.
+
 Valid function and table pointers carry their target's structural key.
 Separate labels record address equality across symbol occurrences, in
 frame, read-only block, remaining block and history order. Two copies of one pointer share a
@@ -579,9 +603,8 @@ the start of the next operation. A `std::danger` call is sorted by its name
 (`Reduction::kind` in `machine.rt`):
 
 - an operation: the model build's `operation`, `send`, `receive`, `lock`, a gate's `wait`, `open`
-  and `is_open`, `spin_wait`, `finish`, and the model reads `is_at`, `is_done` and `variable`;
-- `leave`, which the lowering calls just before a mailbox, lock or gate operation, opens that
-  operation's step without being one;
+  and `is_open`, `spin_wait`, `finish`, `leave`, and the model reads `is_at` and `is_done`;
+- `at_label` joins the step before it. A step ends at a label, since `leave` follows at once;
 - an unlock, `Locked`'s `drop`, is a left mover, and the step takes no operation after it;
   under a liveness property it is an operation, as `check.rs` splits it (`Lassos.antt`);
 - anything else, such as `Pid::new`, `choose` or a held lock's `deref`, is the process's own
@@ -650,7 +673,8 @@ A failure that the MIR explorer reports is a real run. A pass is only as good as
   version of its rules in its report. No released toolchain does, so none of their passes stand.
 - **The comparison covers the model.** Every one of its programs has `u8` words, `aux` code that reads
   and asserts about them, and `choose(0..n)`. Beside those, a program has one of these:
-  - `Mutex<u8>` locks with `until`, every kind of mailbox, `load`, `store` and invariants;
+  - `Mutex<u8>` locks with `until`, every kind of mailbox, `load`, `store` and invariants, also about
+    what was `sent`, `received` or is `waiting`;
   - `load`, `load .. until`, `store`, `swap`, `fetch` and `cas`, with an invariant, a liveness property under
     each kind of fairness, or a `refines` of a one-number `spec`;
   - the same operations with acquire and release alone, and an invariant.

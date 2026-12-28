@@ -1,0 +1,109 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! The traits that the model build gives a program's own types, because predicates compare or copy
+//! messages, or read a variable that a process has yet to declare.
+
+use super::program::Program;
+use super::text_at;
+use syntax::{FieldKind, Fields, Item, ItemKind};
+
+fn words(text: &str) -> Vec<&str> {
+    text.split(|it: char| it != '_' && !it.is_alphanumeric()).filter(|it| !it.is_empty()).collect()
+}
+
+/// The name of a type without parameters.
+fn declared<'a>(item: Item<'a>) -> Option<&'a str> {
+    match item.kind() {
+        ItemKind::Struct(it) if it.generics().len() == 0 => Some(it.name().as_str()),
+        ItemKind::Enum(it) if it.generics().len() == 0 => Some(it.name().as_str()),
+        _ => None,
+    }
+}
+
+/// Whether these types are or hold the type `name`.
+fn reach(text: &str, file: &syntax::File<'_>, from: Vec<String>, name: &str) -> bool {
+    let mut found = from;
+    let mut at = 0;
+    while at < found.len() {
+        if found[at].as_str() == name {
+            return true;
+        }
+        let items = file.items();
+        for index in 0..items.len() {
+            let item = items.element(index);
+            if declared(item).is_some_and(|it| it == found[at].as_str()) {
+                for word in words(text_at(text, item.span())) {
+                    if !found.iter().any(|it| it.as_str() == word) {
+                        found.push(String::from(word));
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    false
+}
+
+/// What to write before an item of the model build.
+pub(crate) fn missing(text: &str, file: &syntax::File<'_>, program: &Program, item: Item<'_>) -> Option<String> {
+    if !program.is_model || program.asked.is_empty() && program.observed.is_empty() {
+        return None;
+    }
+    let name = declared(item)?;
+    let attributes = item.attributes();
+    let has = |wanted: &str| {
+        let mut derived = false;
+        for index in 0..attributes.len() {
+            let attribute = attributes.element(index);
+            let arguments = attribute.arguments();
+            for at in 0..arguments.len() {
+                derived |= attribute.name().as_str() == "derive" && words(text_at(text, arguments.element(at).span())).contains(&wanted);
+            }
+        }
+        derived || text.contains(format!("{wanted} for {name}").as_str())
+    };
+    let mut derives: Vec<&str> = Vec::new();
+    if !program.asked.is_empty() && reach(text, file, program.messages.clone(), name) {
+        derives.extend(["Clone", "PartialEq", "PartialOrd"].into_iter().filter(|it| !has(it)));
+    }
+    let mut out = String::new();
+    let read = program.observed.iter().flat_map(|it| words(it.ty.as_str())).map(String::from).collect();
+    if !has("Default") && reach(text, file, read, name) {
+        match item.kind() {
+            ItemKind::Enum(it) => {
+                let value = first_variant(name, it.variants().get(0)?);
+                out.push_str(format!("impl ::core::default::Default for {name} {{ fn default() -> {name} {{ {value} }} }} ").as_str());
+            }
+            _ => derives.push("Default"),
+        }
+    }
+    if !derives.is_empty() {
+        out.push_str(format!("#[derive({})] ", derives.join(", ")).as_str());
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The first variant of an enum, with each field at its default.
+fn first_variant(name: &str, variant: syntax::Variant<'_>) -> String {
+    let blank = "::core::default::Default::default()";
+    let mut values = String::new();
+    let variant_name = variant.name().as_str();
+    match variant.fields() {
+        Fields::Unit => format!("{name}::{variant_name}"),
+        Fields::Tuple(fields) => {
+            for _ in 0..fields.len() {
+                values.push_str(format!("{blank}, ").as_str());
+            }
+            format!("{name}::{variant_name}({values})")
+        }
+        Fields::Named(fields) => {
+            for index in 0..fields.len() {
+                if let FieldKind::Real { name: Some(name), .. } = fields.element(index).kind() {
+                    values.push_str(format!("{}: {blank}, ", name.as_str()).as_str());
+                }
+            }
+            format!("{name}::{variant_name} {{ {values} }}")
+        }
+    }
+}

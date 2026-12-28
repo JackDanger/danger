@@ -31,6 +31,76 @@ impl<T> Aux<T> {
     }
 }
 
+/// Where predicates read a variable of a process: in the process while it has the variable, and
+/// before and after that, here.
+pub struct Slot<T> {
+    at: *const T,
+    last: T,
+}
+
+// SAFETY: a slot is only used under the lock of the `Aux` that holds it, or by a predicate, which
+// runs while no process does.
+unsafe impl<T: Send> Send for Slot<T> {}
+
+impl<T: Copy> Slot<T> {
+    pub fn new(blank: T) -> Slot<T> {
+        Slot { at: core::ptr::null(), last: blank }
+    }
+
+    pub fn now(&self) -> T {
+        if self.at.is_null() {
+            self.last
+        } else {
+            // SAFETY: `Exposed` takes the place back before the variable ends.
+            unsafe { *self.at }
+        }
+    }
+}
+
+/// Keeps a slot reading a variable that was declared before it, until it is dropped.
+pub struct Exposed<'a, A, T: Copy> {
+    state: &'a Aux<A>,
+    slot: *mut Slot<T>,
+    at: *const T,
+}
+
+#[partial]
+pub fn expose<'a, A, T: Copy>(state: &'a Aux<A>, slot: *mut Slot<T>, at: *const T) -> Exposed<'a, A, T> {
+    // SAFETY: the slot is part of the state, which outlives every process and doesn't move.
+    state.with(|_| unsafe { (*slot).at = at });
+    Exposed { state, slot, at }
+}
+
+impl<A, T: Copy> Drop for Exposed<'_, A, T> {
+    #[partial]
+    fn drop(&mut self) {
+        let (slot, at) = (self.slot, self.at);
+        // SAFETY: as above, and the variable was declared first, so it still exists.
+        self.state.with(|_| unsafe {
+            if (*slot).at == at {
+                (*slot).last = *at;
+                (*slot).at = core::ptr::null();
+            }
+        });
+    }
+}
+
+/// Adds what a predicate asks about to the set of all such, in order, so that runs which differ
+/// only in when each was added reach one state.
+#[partial]
+pub fn remember<T: PartialOrd>(all: &mut crate::vec::Vec<T>, new: T) {
+    let at = all.iter().position(|it| *it >= new).unwrap_or(all.len());
+    if at == all.len() || all[at] != new {
+        all.insert(at, new);
+    }
+}
+
+/// The messages that were remembered, each with its receiver and its sender.
+#[partial]
+pub fn recalled<M>(all: &crate::vec::Vec<(usize, usize, M)>) -> crate::vec::Vec<(usize, usize, &M)> {
+    all.iter().map(|(to, from, message)| (*to, *from, message)).collect()
+}
+
 /// Atomic state holder for standalone TLA+ `spec` exploration: each action executes lock,
 /// guard/successor evaluation, choice, state update, and notification as a single explorer step.
 pub struct SpecCell<T> {

@@ -52,12 +52,16 @@ enum Stmt {
     Loop(Vec<Stmt>),
     Break,
     Continue,
+    /// `label here;`, at most once in a process.
+    Label,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Atom {
     Is(Cond),
     Sent(bool),
+    /// Whether the process stands at its label.
+    At(usize, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +70,8 @@ enum Code {
     Start,
     /// The moment after a release.
     After,
+    /// Where a process stands at its label.
+    Here,
     Load(usize, usize),
     Store(usize, Expr),
     Send,
@@ -83,7 +89,7 @@ enum Code {
 
 impl Code {
     fn begins(&self) -> bool {
-        matches!(self, Code::Start | Code::After | Code::Load(..) | Code::Store(..) | Code::Send | Code::Receive | Code::Lock(..) | Code::Unlock(_))
+        matches!(self, Code::Start | Code::After | Code::Here | Code::Load(..) | Code::Store(..) | Code::Send | Code::Receive | Code::Lock(..) | Code::Unlock(_))
     }
 }
 
@@ -201,6 +207,18 @@ impl Maker<'_> {
     }
 }
 
+/// Puts a label somewhere in the body, or in one inside it.
+fn place_label(rng: &mut Rng, body: &mut Vec<Stmt>) -> bool {
+    let at = rng.below(body.len() + 1);
+    match body.get_mut(at) {
+        Some(Stmt::Lock(.., inner) | Stmt::If(_, inner, _) | Stmt::Loop(inner)) if rng.chance(70) => place_label(rng, inner),
+        _ => {
+            body.insert(at, Stmt::Label);
+            true
+        }
+    }
+}
+
 /// The code around a statement: the loops, each with where it starts, the jumps out of it and how
 /// many locks were held outside, and the locks held.
 #[derive(Default)]
@@ -219,6 +237,7 @@ fn compile(stmts: &[Stmt], code: &mut Vec<Code>, outside: &mut Outside) {
             Stmt::Store(w, e) => code.push(Code::Store(*w, *e)),
             Stmt::Load(k, w) => code.push(Code::Load(*k, *w)),
             Stmt::Send => code.push(Code::Send),
+            Stmt::Label => code.push(Code::Here),
             Stmt::Lock(lock, until, put, body) => {
                 code.push(Code::Lock(*lock, *until));
                 code.extend(put.map(|n| Code::Put(*lock, n)));
@@ -293,7 +312,7 @@ impl Program {
         let receiver = rng.chance(45).then(|| (rng.below(3) as u8, rng.chance(40).then(|| rng.below(3) as u8)));
         let mut maker = Maker { rng };
         let around = Around { depth: 3, free: 0, looped: false, sends: receiver.is_some() };
-        let procs = (0..2)
+        let mut procs: Vec<Vec<Stmt>> = (0..2)
             .map(|_| {
                 let mut body = maker.body(around, 3);
                 if maker.rng.chance(60) {
@@ -305,7 +324,11 @@ impl Program {
                 body
             })
             .collect();
+        let labelled: Vec<usize> = (0..2).filter(|&p| maker.rng.chance(30) && place_label(maker.rng, &mut procs[p])).collect();
         let atom = |maker: &mut Maker<'_>| {
+            if !labelled.is_empty() && maker.rng.chance(35) {
+                return Atom::At(maker.rng.pick(&labelled), maker.rng.chance(20));
+            }
             if receiver.is_some() && maker.rng.chance(25) {
                 return Atom::Sent(maker.rng.chance(50));
             }
@@ -315,7 +338,8 @@ impl Program {
         let claims = (0..CANDIDATES).map(|_| (0..1 + maker.rng.below(3)).map(|_| atom(&mut maker)).collect()).collect();
         let mut program = Program { procs, receiver, claims };
         let start = program.first();
-        program.claims.retain(|c| c.iter().any(|a| start.says(a)));
+        let codes = program.codes();
+        program.claims.retain(|c| c.iter().any(|a| start.says(&codes, a)));
         if let (Some(all), Some(coarse)) = (program.run(true, CHOSEN_FROM), program.run(false, CHOSEN_FROM)) {
             let last = 1 + 2 * usize::from(rng.chance(50));
             let kinds = all.broken.iter().zip(&coarse.broken).map(|(a, b)| match (a, b) {
@@ -363,7 +387,7 @@ impl Program {
         let mut left = VecDeque::from([start]);
         while let Some(state) = left.pop_front() {
             for (claim, broken) in self.claims.iter().zip(&mut out.broken) {
-                *broken |= !claim.iter().any(|a| state.says(a));
+                *broken |= !claim.iter().any(|a| state.says(&codes, a));
             }
             let mut moved = false;
             for (me, code) in codes.iter().enumerate() {
@@ -424,6 +448,7 @@ impl Program {
                     writeln!(out, "{gap}    break;\n{gap}}}").unwrap();
                 }
                 Stmt::Break => writeln!(out, "{gap}break;").unwrap(),
+                Stmt::Label => writeln!(out, "{gap}label here;").unwrap(),
                 Stmt::Continue => writeln!(out, "{gap}continue;").unwrap(),
             }
         }
@@ -466,6 +491,7 @@ impl Program {
             let atoms: Vec<String> = claim.iter().map(|a| match a {
                 Atom::Is(c) => cond(*c),
                 Atom::Sent(said) => format!("{}sent(Msg::Go)", if *said { "" } else { "!" }),
+                Atom::At(p, said) => format!("{}p{p}[0].at(here)", if *said { "" } else { "!" }),
             }).collect();
             writeln!(out, "invariant c{n}: {};", atoms.join(" || ")).unwrap();
         }
@@ -474,10 +500,11 @@ impl Program {
 }
 
 impl State {
-    fn says(&self, atom: &Atom) -> bool {
+    fn says(&self, codes: &[Vec<Code>], atom: &Atom) -> bool {
         match atom {
             Atom::Is(c) => self.holds(0, *c),
             Atom::Sent(said) => self.sent == *said,
+            Atom::At(p, said) => matches!(codes[*p].get(self.at[*p]), Some(Code::Here)) == *said,
         }
     }
 

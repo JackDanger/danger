@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// What a toolchain prints whose explorer passed the comparison.
-const RULES: &str = "- this explorer runs models by version 2 of Danger's rules";
+const RULES: &str = "- this explorer runs models by version 3 of Danger's rules";
 
 struct Project(PathBuf);
 impl Project {

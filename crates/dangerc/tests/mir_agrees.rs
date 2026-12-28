@@ -39,8 +39,8 @@ fn checked(file: &Path, target: &Path, explorer: &str, mode: &[&str]) -> (Option
 }
 
 /// A program for this seed, whether some run of it fails, and what such a run needs. Nothing where the run is
-/// too long, or the claim asks what was sent, received or is waiting, which the MIR explorer refuses. One in
-/// four of those with messages fails only because a mailbox loses or repeats them. `kind` is a place in `KINDS`.
+/// too long. One in four of those with messages fails only because a mailbox loses or repeats them. `kind` is a
+/// place in `KINDS`.
 fn chosen(kind: usize, seed: u64) -> Option<(String, bool, String)> {
     let mut rng = programs::Rng::new(seed);
     if kind > 1 {
@@ -58,19 +58,14 @@ fn chosen(kind: usize, seed: u64) -> Option<(String, bool, String)> {
             messages::Outcome::Holds { stopped } => Some(stopped),
         };
         if seed.is_multiple_of(2) {
-            let only_by_network = |p: &messages::Program| !asks(&p.source()) && fails(p) == Some(true) && fails(&p.delivered()) == Some(false);
+            let only_by_network = |p: &messages::Program| fails(p) == Some(true) && fails(&p.delivered()) == Some(false);
             let program = (0..200).map(|_| messages::Program::random(&mut rng, true)).find(only_by_network)?;
             return Some((program.source(), true, program.needs()));
         }
         let program = messages::Program::random(&mut rng, false);
         (program.source(), fails(&program)?, program.needs())
     };
-    (!asks(&source)).then_some((source, fails, needs))
-}
-
-/// Whether the claim asks about messages.
-fn asks(source: &str) -> bool {
-    ["sent", "received", "waiting"].iter().any(|word| source.lines().any(|l| l.starts_with("invariant") && l.contains(word)))
+    Some((source, fails, needs))
 }
 
 /// The comparisons of one kind of program in one mode, by how they ended.
@@ -136,22 +131,13 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
     assert!(sum(|t| &t.found) > 0 && sum(|t| &t.passed) > 0, "too few to mean anything");
 }
 
-#[test]
-#[ignore = "needs a Rattle toolchain"]
-fn no_claim_is_judged_at_a_choose_or_at_what_a_held_lock_guards() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_local");
+/// Whether both explorers in both modes say that `c` is broken in just the models that are said to fail.
+fn answers(name: &str, models: &[(String, bool)]) {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&folder).unwrap();
-    let bodies = [
-        ("lock v = m { aux { g = 1; } a = choose(0..2); aux { g = 2; } }", false),
-        ("store x = 1; aux { g = 1; } a = choose(0..2); aux { g = 2; }", false),
-        ("lock v = m { aux { g = 1; } *v = 2; a = *v; aux { g = 2; } }", false),
-        ("lock v = m { aux { g = 1; } a = choose(0..2); store x = 1; aux { g = 2; } }", true),
-        ("lock v = m { aux { g = 1; } a = choose(0..2); } aux { g = 2; }", true),
-    ];
-    for (n, (body, fails)) in bodies.iter().enumerate() {
-        let source = format!("use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\nshared x: u8 = 0;\naux g: u8 = 0;\nproc p {{\n    let mut a: u8 = 0;\n    {body}\n}}\ninvariant c: g != 1;\n");
-        let file = folder.join(format!("c{n}.dg"));
-        std::fs::write(&file, &source).unwrap();
+    for (n, (source, fails)) in models.iter().enumerate() {
+        let file = folder.join(format!("a{n}.dg"));
+        std::fs::write(&file, source).unwrap();
         for explorer in ["local", "mir"] {
             for mode in [&[][..], &["--fine"]] {
                 let (_, text) = checked(&file, &folder.join("cache"), explorer, mode);
@@ -160,4 +146,41 @@ fn no_claim_is_judged_at_a_choose_or_at_what_a_held_lock_guards() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn no_claim_is_judged_at_a_choose_or_at_what_a_held_lock_guards() {
+    let model = |(body, fails): (&str, bool)| {
+        let source = format!("use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\nshared x: u8 = 0;\naux g: u8 = 0;\nproc p {{\n    let mut a: u8 = 0;\n    {body}\n}}\ninvariant c: g != 1;\n");
+        (source, fails)
+    };
+    let bodies = [
+        ("lock v = m { aux { g = 1; } a = choose(0..2); aux { g = 2; } }", false),
+        ("store x = 1; aux { g = 1; } a = choose(0..2); aux { g = 2; }", false),
+        ("lock v = m { aux { g = 1; } *v = 2; a = *v; aux { g = 2; } }", false),
+        ("lock v = m { aux { g = 1; } a = choose(0..2); store x = 1; aux { g = 2; } }", true),
+        ("lock v = m { aux { g = 1; } a = choose(0..2); } aux { g = 2; }", true),
+    ];
+    answers("mir_local", &bodies.map(model));
+}
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn a_claim_is_judged_between_a_release_and_the_change_of_a_local_behind_it() {
+    let set = |n: u8| format!("{{ let v: u8 = {n}; let r = &mut a; *r = v; }}");
+    let model = |(body, fails): (String, bool)| {
+        let source = format!("use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\nshared y: u8 = 0;\nproc p {{\n    let mut a: u8 = 0;\n    let mut b: u8 = 0;\n    {body}\n}}\ninvariant c: p[0].a != 2;\n");
+        (source, fails)
+    };
+    let bodies = [
+        ("lock v = m { a = 2; } a = 0;".to_owned(), true),
+        (format!("lock v = m {{ {} }} {}", set(2), set(0)), true),
+        ("lock v = m { a = 2; } b = 1; (a, b) = (0, b);".to_owned(), true),
+        ("lock v = m { b = 1; } a = 2; store y = 1; a = 0;".to_owned(), true),
+        (format!("lock v = m {{ b = 1; }} {} store y = 1; a = 0;", set(2)), true),
+        ("store y = 1; a = 2; a = 0;".to_owned(), false),
+        ("lock v = m { a = 2; a = 0; }".to_owned(), false),
+    ];
+    answers("mir_release", &bodies.map(model));
 }

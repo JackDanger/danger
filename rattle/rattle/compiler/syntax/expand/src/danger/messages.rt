@@ -1,0 +1,365 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Claims about messages, and the `lemma`s and `accept`s of a `.dg` file.
+//!
+//! The syntax has no form for any of these. So before a file is parsed, `lemma`s, which only a proof
+//! reads, and `accept`s are blanked, and each predicate about messages becomes a macro call of the same length, which leaves
+//! every other span as it was: `sent(M)` is `snt!(M)`, and `forall M in sent { BODY }` is
+//! `foral!(M in sent ; BODY )`. `behind(K, M)` is `behin!(K, M)`.
+
+use syntax::Token;
+
+/// A token's text, and where it starts.
+type Word = (usize, String);
+
+/// Which messages a predicate goes through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    Sent,
+    Received,
+    Waiting,
+}
+
+impl Seen {
+    fn of(word: &str) -> Option<Seen> {
+        match word {
+            "sent" | "snt" => Some(Seen::Sent),
+            "received" | "receive" => Some(Seen::Received),
+            "waiting" | "waitin" | "behin" => Some(Seen::Waiting),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a macro of this name stands for a predicate about messages.
+pub(crate) fn is_form(name: &str) -> bool {
+    matches!(name, "snt" | "receive" | "waitin" | "behin" | "foral" | "exist")
+}
+
+/// What stands after `from` or `to`: a process set, and where its index is.
+#[derive(Drop)]
+pub(crate) struct End {
+    pub(crate) name: String,
+    pub(crate) index: Option<(usize, usize)>,
+}
+
+/// A predicate about messages, taken apart. Each pair is where a part starts and ends.
+#[derive(Drop)]
+pub(crate) struct Asked {
+    pub(crate) seen: Seen,
+    /// `Enum::Variant`, or the message type.
+    pub(crate) path: String,
+    pub(crate) message: (usize, usize),
+    pub(crate) has_fields: bool,
+    /// Each field by name or position, with its value; none for a `_`.
+    pub(crate) fields: Vec<(String, (usize, usize))>,
+    pub(crate) from: Option<End>,
+    pub(crate) to: Option<End>,
+    /// `Some(true)` for `forall` and `Some(false)` for `exists`, which have a body.
+    pub(crate) is_forall: Option<bool>,
+    /// For `behind(K, M)`, the path of `M`, whose ends are those of `K`.
+    pub(crate) earlier: Option<String>,
+    pub(crate) body: (usize, usize),
+    /// The names that the pattern binds.
+    pub(crate) names: Vec<String>,
+}
+
+impl Asked {
+    pub(crate) fn type_name(&self) -> &str {
+        match self.path.find("::") {
+            Some(end) => &self.path[..end],
+            None => self.path.as_str(),
+        }
+    }
+}
+
+fn words(text: &str, from: usize, to: usize) -> Vec<Word> {
+    let mut found = Vec::new();
+    let mut at = from;
+    while at < to {
+        let (start, token) = Token::after(text, at);
+        if start >= to {
+            break;
+        }
+        match token {
+            Some(token) => {
+                let spelling = token.spelling();
+                at = start + spelling.len();
+                found.push((start, String::from(spelling)));
+            }
+            None => {
+                at = start + 1;
+                while at < text.len() && !text.is_char_boundary(at) {
+                    at += 1;
+                }
+            }
+        }
+    }
+    found
+}
+
+fn is(words: &[Word], at: usize, text: &str) -> bool {
+    words.get(at).is_some_and(|it| it.1.as_str() == text)
+}
+
+fn starts_name(words: &[Word], at: usize) -> bool {
+    words.get(at).is_some_and(|it| it.1.starts_with(|first: char| first == '_' || first.is_alphabetic()))
+}
+
+fn starts_type(words: &[Word], at: usize) -> bool {
+    words.get(at).is_some_and(|it| it.1.starts_with(|first: char| first.is_uppercase()))
+}
+
+/// Which word closes the bracket that word `open` opens.
+fn closing(words: &[Word], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    for at in open..words.len() {
+        match words[at].1.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The word after a path that starts with a type's name.
+fn path_end(words: &[Word], at: usize) -> Option<usize> {
+    if !starts_type(words, at) {
+        return None;
+    }
+    let mut end = at + 1;
+    while is(words, end, "::") && starts_name(words, end + 1) {
+        end += 2;
+    }
+    Some(end)
+}
+
+/// The word after `PATH FIELDS [from PROC] [to PROC]`.
+fn message_end(words: &[Word], at: usize) -> Option<usize> {
+    let mut end = path_end(words, at)?;
+    if is(words, end, "{") || is(words, end, "(") {
+        end = closing(words, end)? + 1;
+    }
+    for word in ["from", "to"] {
+        if is(words, end, word) && starts_name(words, end + 1) {
+            end += 2;
+            if is(words, end, "[") {
+                end = closing(words, end)? + 1;
+            }
+        }
+    }
+    Some(end)
+}
+
+fn put(bytes: &mut [u8], at: usize, text: &str) {
+    for (offset, byte) in text.bytes().enumerate() {
+        bytes[at + offset] = byte;
+    }
+}
+
+/// Turns the predicates about messages among these words into macro calls.
+fn mark(bytes: &mut [u8], words: &[Word]) {
+    for at in 0..words.len() {
+        if at > 0 && (is(words, at - 1, ".") || is(words, at - 1, "::") || is(words, at - 1, "fn")) {
+            continue;
+        }
+        let (start, word) = (words[at].0, words[at].1.as_str());
+        let call = match word {
+            "sent" => "snt!",
+            "received" => "receive!",
+            "waiting" => "waitin!",
+            "behind" => "behin!",
+            "forall" => "foral!",
+            "exists" => "exist!",
+            _ => continue,
+        };
+        if word == "behind" {
+            let later = if is(words, at + 1, "(") { path_end(words, at + 2) } else { None };
+            let end = later.filter(|end| is(words, *end, ",")).and_then(|end| message_end(words, end + 1));
+            if end.is_some_and(|end| is(words, end, ")")) {
+                put(bytes, start, call);
+            }
+            continue;
+        }
+        if Seen::of(word).is_some() {
+            let is_plain = is(words, at + 3, ")") || is(words, at + 3, ",");
+            if is(words, at + 1, "(") && !is_plain && message_end(words, at + 2).is_some_and(|end| is(words, end, ")")) {
+                put(bytes, start, call);
+            }
+            continue;
+        }
+        let Some(end) = message_end(words, at + 1) else {
+            continue;
+        };
+        let is_seen = words.get(end + 1).is_some_and(|it| Seen::of(it.1.as_str()).is_some());
+        if !is(words, end, "in") || !is_seen || !is(words, end + 2, "{") || !bytes[start + word.len()].is_ascii_whitespace() {
+            continue;
+        }
+        if let Some(close) = closing(words, end + 2) {
+            put(bytes, start, call);
+            put(bytes, start + word.len(), "(");
+            put(bytes, words[end + 2].0, ";");
+            put(bytes, words[close].0, ")");
+        }
+    }
+}
+
+/// The file with only forms that the syntax has, or nothing if it is one already.
+pub(crate) fn rewritten(text: &str) -> Option<String> {
+    let words = words(text, 0, text.len());
+    let mut bytes = text.as_bytes().to_vec();
+    let mut depth = 0;
+    let mut at = 0;
+    while at < words.len() {
+        match words[at].1.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "lemma" | "accept" | "invariant" | "property" if depth == 0 && starts_name(&words, at + 1) => {
+                let mut end = at + 2;
+                while end < words.len() && words[end].1.as_str() != ";" {
+                    end = match words[end].1.as_str() {
+                        "(" | "[" | "{" => closing(&words, end)? + 1,
+                        _ => end + 1,
+                    };
+                }
+                if end == words.len() {
+                    return None;
+                }
+                mark(&mut bytes, &words[at + 2..end]);
+                if matches!(words[at].1.as_str(), "lemma" | "accept") && is(&words, at + 2, ":") {
+                    for byte in &mut bytes[words[at].0..words[end].0 + 1] {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
+                }
+                at = end;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    if bytes.as_slice() == text.as_bytes() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn end_named(words: &[Word], at: &mut usize, word: &str) -> Option<End> {
+    if !is(words, *at, word) || !starts_name(words, *at + 1) {
+        return None;
+    }
+    let name = words[*at + 1].1.clone();
+    *at += 2;
+    let mut index = None;
+    if is(words, *at, "[")
+        && let Some(close) = closing(words, *at)
+    {
+        index = Some((words[*at].0 + 1, words[close].0));
+        *at = close + 1;
+    }
+    Some(End { name, index })
+}
+
+/// The names that a pattern binds: each word that is neither a field's name before its pattern nor
+/// a path, a call or a literal.
+fn bound(words: &[Word], names: &mut Vec<String>) {
+    for (at, (_, word)) in words.iter().enumerate() {
+        let is_name = word.starts_with(|first: char| first == '_' || first.is_lowercase());
+        let is_other = matches!(word.as_str(), "_" | "true" | "false" | "ref" | "mut" | "box");
+        let is_path = is(words, at + 1, "::") || is(words, at + 1, ":") || is(words, at + 1, "(") || at > 0 && is(words, at - 1, "::");
+        if is_name && !is_other && !is_path {
+            names.push(word.clone());
+        }
+    }
+}
+
+/// Where the first of the arguments is in a macro call, whose bracket opens at `from`.
+pub(crate) fn first_argument(text: &str, from: usize, to: usize) -> Option<(usize, usize)> {
+    let words = words(text, from, to);
+    let close = closing(&words, 0)?;
+    let mut at = 1;
+    while at < close && !is(&words, at, ",") {
+        let is_open = matches!(words[at].1.as_str(), "(" | "[" | "{");
+        at = if is_open { closing(&words, at)? + 1 } else { at + 1 };
+    }
+    if at < close { Some((words[0].0 + 1, words[at].0)) } else { None }
+}
+
+/// Takes apart the arguments of the macro `form`, which stand between these places.
+pub(crate) fn asked(text: &str, form: &str, from: usize, to: usize) -> Option<Asked> {
+    let words = words(text, from, to);
+    let place = |at: usize| words.get(at).map_or(to, |it| it.0);
+    let mut at = path_end(&words, 0)?;
+    let path: String = words[..at].iter().map(|it| it.1.as_str()).collect();
+    let mut earlier = None;
+    if form == "behin" {
+        let start = at + 1;
+        at = path_end(&words, start)?;
+        earlier = Some(words[start..at].iter().map(|it| it.1.as_str()).collect::<String>());
+        if is(&words, at, "{") || is(&words, at, "(") {
+            return None;
+        }
+    }
+    let mut end = words[at - 1].0 + words[at - 1].1.len();
+    let mut fields = Vec::new();
+    let mut names = Vec::new();
+    let has_fields = is(&words, at, "{") || is(&words, at, "(");
+    if has_fields {
+        let close = closing(&words, at)?;
+        let is_named = is(&words, at, "{");
+        bound(&words[at + 1..close], &mut names);
+        let mut start = at + 1;
+        let mut position = 0;
+        while start < close {
+            let mut stop = start;
+            while stop < close && !is(&words, stop, ",") {
+                let is_open = matches!(words[stop].1.as_str(), "(" | "[" | "{");
+                stop = if is_open { closing(&words, stop)? + 1 } else { stop + 1 };
+            }
+            let (name, value) = if is_named && is(&words, start + 1, ":") {
+                (words[start].1.clone(), start + 2)
+            } else if is_named {
+                (words[start].1.clone(), start)
+            } else {
+                (format!("{position}"), start)
+            };
+            let is_any = value + 1 == stop && is(&words, value, "_");
+            if !is(&words, start, "..") && !is_any {
+                fields.push((name, (place(value), place(stop))));
+            }
+            position += 1;
+            start = stop + 1;
+        }
+        end = words[close].0 + 1;
+        at = close + 1;
+    }
+    let message = (place(0), end);
+    let from = end_named(&words, &mut at, "from");
+    let end = end_named(&words, &mut at, "to");
+    let mut asked = Asked { seen: Seen::Sent, path, message, has_fields, fields, from, to: end, is_forall: None, earlier, body: (to, to), names };
+    match form {
+        "foral" | "exist" => {
+            if !is(&words, at, "in") || !is(&words, at + 2, ";") {
+                return None;
+            }
+            asked.seen = Seen::of(words[at + 1].1.as_str())?;
+            asked.is_forall = Some(form == "foral");
+            asked.body = (words[at + 2].0 + 1, to);
+        }
+        _ => {
+            if at != words.len() {
+                return None;
+            }
+            asked.seen = Seen::of(form)?;
+        }
+    }
+    Some(asked)
+}

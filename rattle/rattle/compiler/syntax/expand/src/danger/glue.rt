@@ -1,5 +1,6 @@
-use super::body::{Renderer, note};
-use super::program::{Process, Program, SharedKind, Temporal};
+use super::body::{Renderer, expose};
+use super::messages::Seen;
+use super::program::{Process, Program, SharedKind, Temporal, blank};
 use super::{Errors, Refusal, newlines, refuse, text_at};
 use syntax::{BodyText, Item, ItemKind, List, Member};
 
@@ -16,8 +17,9 @@ pub(crate) fn receive(
     arms: &[Arm],
     defers: &[String],
     timeout: &Option<(Option<String>, String)>,
-    is_model: bool,
+    program: &Program,
 ) -> String {
+    let is_model = program.is_model;
     let message = process.message_type();
     let filter = if defers.is_empty() {
         String::from("|__dg_m: &__DgMessage| true")
@@ -41,8 +43,14 @@ pub(crate) fn receive(
     } else {
         format!("__dg_boxes.receive(__dg_me, {filter}, {wait})")
     };
+    let record = if program.remembers(Seen::Received) {
+        let from = if process.network & 1 != 0 { "usize::MAX" } else { "__dg_from" };
+        format!("if __dg_remembers_received(&__dg_m) {{ let __dg_kept = __dg_m.clone(); __dg_g.__dg_aux.with(|__dg_aux: &mut __DgAux| ::std::danger_aux::remember(&mut __dg_aux.__dg_received, (__dg_me, {from}, __dg_kept))); }} ")
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "match {taken} {{ Some((__dg_from, __dg_m)) => match <{message} as __DgEnvelope>::__dg_unwrap(__dg_m) {{ "
+        "match {taken} {{ Some((__dg_from, __dg_m)) => {{ {record}match <{message} as __DgEnvelope>::__dg_unwrap(__dg_m) {{ "
     );
     for arm in arms {
         let from = match &arm.sender {
@@ -64,7 +72,7 @@ pub(crate) fn receive(
     }
     out.push_str(
         format!(
-            "_ => panic!(\"{} received a message no arm handles\"), }}, ",
+            "_ => panic!(\"{} received a message no arm handles\"), }} }} ",
             process.name
         )
         .as_str(),
@@ -77,14 +85,19 @@ pub(crate) fn receive(
     out
 }
 
-fn header(process: &Process) -> String {
+fn header(program: &Program, process: &Process) -> String {
     let index = match &process.index {
         Some(name) => format!(", {name}: usize"),
         None => String::new(),
     };
     let wait = if process.is_dormant { "__dg_gates.wait(__dg_me); " } else { "" };
+    let begun = if program.is_model && program.asks_started {
+        "__dg_g.__dg_aux.with(|__dg_aux: &mut __DgAux| __dg_aux.__dg_started[__dg_me] = true); "
+    } else {
+        ""
+    };
     format!(
-        "fn proc_{}(__dg_g: &'static __DgGlobals, __dg_boxes: &'static ::std::danger::Mailboxes<__DgMessage>, __dg_gates: &'static ::std::danger::Gates, __dg_me: usize{index}) {{ {wait}let me = ::std::danger::Pid::<{}>::new(__dg_me); ",
+        "fn proc_{}(__dg_g: &'static __DgGlobals, __dg_boxes: &'static ::std::danger::Mailboxes<__DgMessage>, __dg_gates: &'static ::std::danger::Gates, __dg_me: usize{index}) {{ {wait}{begun}let me = ::std::danger::Pid::<{}>::new(__dg_me); ",
         process.name,
         process.message_type()
     )
@@ -155,9 +168,9 @@ fn machine(
                         .as_str(),
                     );
                     if program.is_model
-                        && let Some(k) = program.observed_at(index, name.as_str())
+                        && program.observed_at(index, name.as_str()).is_some()
                     {
-                        locals.push_str(note(name.as_str(), k).as_str());
+                        locals.push_str(expose(program, index, name.as_str()).as_str());
                     }
                 }
                 None => refuse(errors, name.span(), Refusal::MissingInitializer),
@@ -232,13 +245,13 @@ fn machine(
         let run = if state.arms.is_empty() && state.defers.is_empty() && state.timeout.is_none() {
             String::from("return;")
         } else {
-            receive(process, &state.arms, &state.defers, &state.timeout, program.is_model)
+            receive(process, &state.arms, &state.defers, &state.timeout, program)
         };
         dispatch.push_str(format!("if __dg_state == {at} {{ {run} }}").as_str());
     }
     format!(
         "{}{locals}let mut __dg_state: u32 = {start}; let mut __dg_entered: bool = false; loop {{ if !__dg_entered {{ __dg_entered = true; {entries} }} else {{ {dispatch} }} }} }}",
-        header(process)
+        header(program, process)
     )
 }
 
@@ -253,7 +266,7 @@ pub(crate) fn process(
     match item.kind() {
         ItemKind::Proc { body, .. } => {
             let before = &text[item.span().start() as usize..body.span().start() as usize];
-            let mut out = header(&program.processes[index]);
+            let mut out = header(program, &program.processes[index]);
             for _ in 0..newlines(before) {
                 out.push('\n');
             }
@@ -300,14 +313,8 @@ impl PropertyPart {
 
 /// A function that judges `body` in the published state, or gives `unpublished` before `main`
 /// publishes it.
-fn judging(program: &Program, signature: &str, bound: &str, unpublished: &str, body: &str) -> String {
-    let judged = if program.aux.is_empty() {
-        format!("{{ {bound}{body} }}")
-    } else {
-        format!(
-            "__dg_g.__dg_aux.peek(|__dg_aux: &mut __DgAux| {{ let _ = &__dg_aux; {bound}{body} }})"
-        )
-    };
+fn judging(signature: &str, bound: &str, unpublished: &str, body: &str) -> String {
+    let judged = format!("__dg_g.__dg_aux.peek(|__dg_aux: &mut __DgAux| {{ let _ = &__dg_aux; {bound}{body} }})");
     format!(
         "{signature} {{ let Some(__dg_g) = __DG_PUBLISHED.get() else {{ return {unpublished}; }}; let __dg_g: &'static __DgGlobals = *__dg_g; {judged} }}\n"
     )
@@ -322,7 +329,7 @@ fn violated(program: &Program, model: &ModelParts) -> String {
     let mut out = String::from(
         "static __DG_PUBLISHED: ::std::sync::OnceLock<&'static __DgGlobals> = ::std::sync::OnceLock::new();\n",
     );
-    out.push_str(judging(program, "fn __dg_violated() -> Option<&'static str>", "", "None", checks.as_str()).as_str());
+    out.push_str(judging("fn __dg_violated() -> Option<&'static str>", "", "None", checks.as_str()).as_str());
     out
 }
 
@@ -330,7 +337,7 @@ fn violated(program: &Program, model: &ModelParts) -> String {
 fn properties(program: &Program, model: &ModelParts) -> String {
     let mut out = String::new();
     for (name, holds) in &model.invariants {
-        out.push_str(judging(program, format!("pub fn __dg_invariant__{name}() -> bool").as_str(), "", "true", holds.as_str()).as_str());
+        out.push_str(judging(format!("pub fn __dg_invariant__{name}() -> bool").as_str(), "", "true", holds.as_str()).as_str());
     }
     for property in &model.properties {
         let suffix = property.suffix();
@@ -346,10 +353,10 @@ fn properties(program: &Program, model: &ModelParts) -> String {
         };
         if !from.is_empty() {
             out.push_str(
-                judging(program, format!("pub fn __dg_from__{suffix}() -> bool").as_str(), bound.as_str(), from_unpublished, from.as_str()).as_str(),
+                judging(format!("pub fn __dg_from__{suffix}() -> bool").as_str(), bound.as_str(), from_unpublished, from.as_str()).as_str(),
             );
         }
-        out.push_str(judging(program, format!("pub fn __dg_to__{suffix}() -> bool").as_str(), bound.as_str(), "false", to.as_str()).as_str());
+        out.push_str(judging(format!("pub fn __dg_to__{suffix}() -> bool").as_str(), bound.as_str(), "false", to.as_str()).as_str());
     }
     out
 }
@@ -577,7 +584,6 @@ fn refinements(program: &Program, model: &ModelParts) -> String {
         let body = format!("::std::danger_aux::SpecImage::from_vec((__DgSpec_{spec_name} {{ {fields}}}).__dg_encode())");
         out.push_str(
             judging(
-                program,
                 format!("pub fn __dg_refines_map__{spec_name}() -> ::std::danger_aux::SpecImage").as_str(),
                 "",
                 "::std::danger_aux::SpecImage::empty()",
@@ -742,9 +748,34 @@ fn globals(program: &Program) -> String {
     let mut values = String::new();
     let mut wrappers = String::new();
     if program.is_model {
-        let per_process = program.observed_per_process();
         let mut aux_fields = String::new();
         let mut aux_values = String::new();
+        for observed in &program.observed {
+            let slot = program.slot(observed.process, observed.name.as_str());
+            let set = program.processes[observed.process].name.as_str();
+            aux_fields.push_str(format!("pub {slot}: ::std::vec::Vec<::std::danger_aux::Slot<{}>>, ", observed.ty).as_str());
+            aux_values.push_str(
+                format!(
+                    "{slot}: (0..__dg_count_{set}()).map(|_| ::std::danger_aux::Slot::new({})).collect(), ",
+                    blank(observed.ty.as_str())
+                )
+                .as_str(),
+            );
+        }
+        for (seen, field) in [(Seen::Sent, "__dg_sent"), (Seen::Received, "__dg_received")] {
+            if program.remembers(seen) {
+                aux_fields.push_str(format!("pub {field}: ::std::vec::Vec<(usize, usize, __DgMessage)>, ").as_str());
+                aux_values.push_str(format!("{field}: ::std::vec::Vec::new(), ").as_str());
+            }
+        }
+        if program.asks_started {
+            aux_fields.push_str("pub __dg_started: ::std::vec::Vec<bool>, ");
+            aux_values.push_str("__dg_started: ::std::vec![false; __dg_total()], ");
+        }
+        if program.remembers(Seen::Waiting) {
+            fields.push_str("pub __dg_mail: ::std::sync::OnceLock<&'static ::std::danger::Mailboxes<__DgMessage>>, ");
+            values.push_str("__dg_mail: ::std::sync::OnceLock::new(), ");
+        }
         for aux in &program.aux {
             aux_fields.push_str(format!("pub {}: {}, ", aux.name, aux.ty).as_str());
             aux_values.push_str(format!("{}: {}, ", aux.name, aux.init).as_str());
@@ -753,7 +784,7 @@ fn globals(program: &Program) -> String {
         fields.push_str("pub __dg_aux: ::std::danger_aux::Aux<__DgAux>, pub __dg_model: ::std::danger::model::Model, ");
         values.push_str(
             format!(
-                "__dg_aux: ::std::danger_aux::Aux::new(__DgAux {{ {aux_values}}}), __dg_model: ::std::danger::model::Model::new(__dg_total(), {per_process}), "
+                "__dg_aux: ::std::danger_aux::Aux::new(__DgAux {{ {aux_values}}}), __dg_model: ::std::danger::model::Model::new(__dg_total()), "
             )
             .as_str(),
         );
@@ -804,7 +835,13 @@ fn envelope(program: &Program) -> String {
     for (at, message) in program.messages.iter().enumerate() {
         variants.push_str(format!("__Dg{at}({message}), ").as_str());
     }
-    let derives = if program.is_model && program.repeats() { "#[derive(Clone)] " } else { "" };
+    let derives = if program.is_model && !program.asked.is_empty() {
+        "#[derive(Clone, PartialEq, PartialOrd)] "
+    } else if program.is_model && program.repeats() {
+        "#[derive(Clone)] "
+    } else {
+        ""
+    };
     let mut out = format!(
         "{derives}pub enum __DgMessage {{ {variants}}}\npub trait __DgEnvelope: Sized {{ fn __dg_wrap(self) -> __DgMessage; fn __dg_peek(m: &__DgMessage) -> &Self; fn __dg_unwrap(m: __DgMessage) -> Self; }}\n"
     );
@@ -816,6 +853,19 @@ fn envelope(program: &Program) -> String {
             )
             .as_str(),
         );
+    }
+    for (seen, word) in [(Seen::Sent, "sent"), (Seen::Received, "received")] {
+        if program.remembers(seen) {
+            let mut arms = String::new();
+            for (at, message) in program.messages.iter().enumerate() {
+                for (_, path) in program.asked.iter().filter(|it| it.0 == seen) {
+                    if path.split("::").next() == Some(message.as_str()) {
+                        arms.push_str(format!("__DgMessage::__Dg{at}({path} {{ .. }}) => true, ").as_str());
+                    }
+                }
+            }
+            out.push_str(format!("fn __dg_remembers_{word}(m: &__DgMessage) -> bool {{ match m {{ {arms}_ => false }} }}\n").as_str());
+        }
     }
     out.push_str("fn __dg_addressed<M: __DgEnvelope>(to: ::std::danger::Pid<M>, message: M) -> (usize, __DgMessage) { (to.index(), message.__dg_wrap()) }\n");
     out
@@ -898,7 +948,13 @@ fn main_function(program: &Program, name: &str, model: &ModelParts) -> String {
         }
     }
     out.push_str(
-        "let __dg_boxes: &'static ::std::danger::Mailboxes<__DgMessage> = ::std::boxed::Box::leak(::std::boxed::Box::new(::std::danger::Mailboxes::new(__dg_total()))); let __dg_gates: &'static ::std::danger::Gates = ::std::boxed::Box::leak(::std::boxed::Box::new(::std::danger::Gates::new(__dg_total()))); let mut __dg_waited: ::std::vec::Vec<::std::thread::JoinHandle<()>> = ::std::vec::Vec::new(); let mut __dg_dormant: ::std::vec::Vec<(usize, ::std::thread::JoinHandle<()>)> = ::std::vec::Vec::new(); ",
+        "let __dg_boxes: &'static ::std::danger::Mailboxes<__DgMessage> = ::std::boxed::Box::leak(::std::boxed::Box::new(::std::danger::Mailboxes::new(__dg_total()))); ",
+    );
+    if program.remembers(Seen::Waiting) {
+        out.push_str("let _ = __dg_g.__dg_mail.set(__dg_boxes); ");
+    }
+    out.push_str(
+        "let __dg_gates: &'static ::std::danger::Gates = ::std::boxed::Box::leak(::std::boxed::Box::new(::std::danger::Gates::new(__dg_total()))); let mut __dg_waited: ::std::vec::Vec<::std::thread::JoinHandle<()>> = ::std::vec::Vec::new(); let mut __dg_dormant: ::std::vec::Vec<(usize, ::std::thread::JoinHandle<()>)> = ::std::vec::Vec::new(); ",
     );
     for process in &program.processes {
         let name = process.name.as_str();
