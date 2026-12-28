@@ -181,9 +181,6 @@ Where one does not hold yet, the gap is a request below.
 - **Confirm `mpmc_queue` with cvc5.** `danger prove examples/mpmc_queue.dg --check --solver cvc5` confirms 325 of
   its 336 questions, and 11 of them, which divide by a param, get no answer in a minute. The other
   examples with a saved proof are confirmed whole.
-- **Carry every settled claim to the next.** When all claims together are too much, each gets a part
-  of the work, and one that needed no helper fact is assumed for those after it, proved again beside
-  them. One that needed facts is not carried. Done when it is, with its facts, and `given` names it.
 - **Read facts about signed words off runs.** A stuck `danger prove` finds remainders, sums and narrow
   bounds of unsigned words only (`formal/control/infer/measured.rs`), so `shared n: i32` with
   `fetch n += 2` still waits for `--try 'n % 2 == 0'`.

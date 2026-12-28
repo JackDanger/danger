@@ -277,6 +277,10 @@ over each step.
 invariant. One induction proves them together with the declared claims, so none rests on another.
 What stays open is named in the `given` of the rest.
 
+If all claims together need more work than there is, each gets a part of it. One that is proved then stands
+beside the later ones with the facts that prove it, and those left over are tried once more beside
+all that were proved.
+
 - `panic` covers each `assert!`, explicit panic, `unwrap`, index, division and `choose` over an empty
   range, in processes, in claims and in the initial state.
 - `overflow` covers the same places. When it is open, the engine lets the arithmetic wrap and proves

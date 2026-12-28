@@ -329,6 +329,26 @@ struct Tried {
     answers: Vec<Answer>,
 }
 
+impl Tried {
+    fn proves(&self, goal: usize) -> bool {
+        self.findings[goal].severity == super::Severity::Pass
+    }
+
+    /// Keeps the facts of the proof `alone` too.
+    fn adopt(&mut self, alone: Tried, few: &mut ByClaim) {
+        for (claim, facts) in alone.facts.few.into_iter().flatten() {
+            let of = few.entry(claim).or_default();
+            let new: Vec<Fact> = facts.into_iter().filter(|f| !of.iter().any(|o| o.text == f.text)).collect();
+            of.extend(new);
+        }
+        let new: Vec<Fact> = alone.facts.all.into_iter().filter(|f| !self.facts.all.iter().any(|o| o.text == f.text)).collect();
+        self.facts.all.extend(new);
+        self.facts.chosen.extend(alone.facts.chosen);
+        self.facts.held = alone.facts.held;
+        self.helpers.extend(alone.helpers);
+    }
+}
+
 fn every_token<'p>(program: &'p Program, visit: &mut dyn FnMut(&'p [Token])) {
     for item in &program.rust_items {
         visit(&item.body);
@@ -874,8 +894,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let goals = self.goals.clone();
         let bare = Plan { source: Source::Given(Vec::new()), reduce: self.job.reduce, say: Say::Steps };
         let attempts: Vec<(&[String], Plan)> = [(&[][..], bare)].into_iter().chain(attempts.iter().cloned()).collect();
-        let passes = |f: &Finding| f.severity == super::Severity::Pass;
-        let (settled, rest): (Vec<usize>, Vec<usize>) = (0..goals.len()).partition(|g| passes(&tried.findings[*g]));
+        let (settled, rest): (Vec<usize>, Vec<usize>) = (0..goals.len()).partition(|g| tried.proves(*g));
         let mut carried: Vec<Goal<'_>> = settled.iter().map(|g| goals[*g]).collect();
         let mut few: ByClaim = settled.iter().map(|g| (goals[*g].name.to_owned(), Vec::new())).collect();
         let mut holds = false;
@@ -911,22 +930,60 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 carried.push(goals[g]);
                 (ready, most) = (VecDeque::new(), 1);
             }
-            for (claim, facts) in alone.facts.few.into_iter().flatten() {
-                let of = few.entry(claim).or_default();
-                let new: Vec<Fact> = facts.into_iter().filter(|f| !of.iter().any(|o| o.text == f.text)).collect();
-                of.extend(new);
-            }
-            let new: Vec<Fact> = alone.facts.all.into_iter().filter(|f| !tried.facts.all.iter().any(|o| o.text == f.text)).collect();
-            tried.facts.all.extend(new);
-            tried.facts.chosen.extend(alone.facts.chosen);
-            tried.facts.held = alone.facts.held;
-            tried.helpers.extend(alone.helpers);
+            tried.adopt(alone, &mut few);
         }
+        self.left = share;
+        self.resting(tried, &mut few, &attempts, seeds, &mut holds)?;
         self.refuted.clone_from(&tried.refuted);
         self.helpers.clone_from(&tried.helpers);
         tried.facts.few = Some(few);
         tried.over = tried.failed.values().all(|f| f.real);
         Ok(holds)
+    }
+
+    /// Tries each claim that is left once more, beside all those proved and with the facts that
+    /// proved them, for as long as that proves another. These have to share the work that is left.
+    /// `holds` says whether a proof held the params, and then every later one may.
+    fn resting(&mut self, tried: &mut Tried, few: &mut ByClaim, attempts: &[(&[String], Plan)], seeds: Option<&Seeds>, holds: &mut bool) -> Result<(), Halt> {
+        let goals = self.goals.clone();
+        let mut open: VecDeque<usize> = (0..goals.len()).filter(|g| !tried.proves(*g) && !tried.refuted.contains_key(g)).collect();
+        let mut since = 0;
+        while let Some(g) = open.pop_front().filter(|_| !tried.helpers.is_empty() && self.left > 0) {
+            let beside = (0..goals.len()).filter(|k| *k != g && tried.proves(*k)).chain([g]).map(|k| goals[k]).collect::<Vec<_>>();
+            let place = beside.len() - 1;
+            let mut known = seeds.cloned().unwrap_or_default();
+            few.values().for_each(|facts| known.add(facts));
+            let held = attempts.iter().map(|(pinned, _)| *pinned).find(|pinned| *holds != pinned.is_empty()).unwrap_or(&[]);
+            let helpers = if few.values().all(Vec::is_empty) { tried.helpers.clone() } else { Vec::new() };
+            let given = Plan { source: Source::Given(helpers), reduce: self.job.reduce, say: Say::Steps };
+            let mut own = Attempts { goals: beside, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), promise: None, ..*self };
+            own.left = self.left / (open.len() as u64 + 1);
+            let before = own.left;
+            let best = match own.attempt(held, &given, Some(&known), before.min(self.job.most)) {
+                Ok(done) if done.missed == 0 => Some((done, held)),
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                _ => own.first(attempts, Some(&known))?.0,
+            };
+            self.left = self.left.saturating_sub(before - own.left.min(before));
+            match best {
+                Some((mut alone, pinned)) if alone.missed == 0 => {
+                    *holds |= !pinned.is_empty();
+                    tried.findings[g] = alone.findings.swap_remove(place);
+                    tried.failed.remove(&g);
+                    tried.missed -= 1;
+                    tried.adopt(alone, few);
+                    since = 0;
+                }
+                _ => {
+                    open.push_back(g);
+                    since += 1;
+                }
+            }
+            if since >= open.len() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// What to go on from when no attempt says anything of any claim.

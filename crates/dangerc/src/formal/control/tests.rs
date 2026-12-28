@@ -765,6 +765,27 @@ fn a_claim_that_needs_too_much_leaves_the_others_proved() {
     assert!(!report.proved);
 }
 
+/// The first claim is proved from facts that the last does not find in its own part of the work.
+#[test]
+fn a_claim_rests_on_one_that_needed_facts() {
+    if !live_z3() {
+        return;
+    }
+    let source = "param N: usize = 2;\nshared taken: bool = false;\nshared held: u64 = 0;\nshared a: u64 = 0;\nshared b: u64 = 0;\nshared c: u64 = 0;\n\
+        proc p[w in 0..N] {\n    loop {\n        let was = swap taken = true;\n        if !was {\n            store held = 1;\n            label cs;\n            store held = 0;\n            store taken = false;\n        }\n    }\n}\n\
+        proc h[i in 0..2] { loop { fetch a += 1; fetch b += 1; fetch c += 1; } }\n\
+        invariant one: forall i in 0..N { forall j in 0..N { i == j || !(p[i].at(cs) && p[j].at(cs)) } };\n\
+        invariant hard: a * b <= (c + 2) * (c + 2);\n\
+        invariant set: forall i in 0..N { !p[i].at(cs) || held == 1 };\n";
+    let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
+    let report = prove(&Job::new("test", &program, &[], 88_000_000)).unwrap();
+    let finding = |name: &str| report.findings.iter().find(|f| f.message.contains(&format!("`{name}`"))).unwrap();
+    let (pass, error) = (Severity::Pass, Severity::Error);
+    assert_eq!(["one", "hard", "set"].map(|name| finding(name).severity), [pass, error, pass], "{:?}", report.findings);
+    let rests = &finding("set").certificate.as_ref().unwrap().given;
+    assert!(rests.is_empty(), "one induction proves both, so neither waits for the other: {rests:?}");
+}
+
 /// A step that searches a range which it loads goes on with either outcome, and with what that says.
 #[test]
 fn a_step_takes_both_outcomes_of_a_search() {
