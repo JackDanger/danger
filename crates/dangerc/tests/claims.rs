@@ -947,3 +947,25 @@ fn a_claim_in_brackets_is_made_only_with_its_variants() {
         assert_eq!((refuted.code, refuted.claim("two").as_str()), (1, "broken broken"), "{}", refuted.text);
     }
 }
+
+/// `--fine` makes a step of each operation, so it sees what a step taken too large would hide.
+#[test]
+fn a_send_before_a_loop_that_must_run_hides_nothing() {
+    let p = Project::new("before-a-loop");
+    let mut counts = [0, 0];
+    for (first, bound, seen) in [("0", "most()", 1), ("0", "N", 1), ("1", "most()", 1), ("0", "most()", 2), ("0", "N", 2), ("1", "most()", 2)] {
+        for claim in ["n.done() || !got[0].done() || flag", "!flag || got[0].done()", "!flag || got[0].n >= 1"] {
+            let source = format!(
+                "param N: usize = 1;\nshared flag: bool = false;\nfn most() -> usize {{ N / 2 + 1 }}\nenum Msg {{ Hi }}\nproc n {{\n    send to got[0]: Msg::Hi;\n    let mut k: usize = {first};\n    while k < {bound} {{ yield_now(); k += 1; }}\n    aux {{ told += 1; }}\n    store flag = true;\n}}\nproc got[i in 0..1] mailbox<Msg> {{ let mut n: u8 = 0; receive {{ Msg::Hi => {{ n = 1; }} }} store seen = {seen}; }}\nshared seen: u8 = 0;\naux told: u8 = 0;\ninvariant c: {claim};\ninvariant d: told == 0 || seen < {seen} || flag;\n"
+            )
+            .replace("n.done()", "n[0].done()")
+            .replace("yield_now();", "let _x: u8 = load seen;");
+            let (coarse, fine) = (p.run(&source, &["check", "--json"]), p.run(&source, &["check", "--json", "--fine"]));
+            for id in ["c", "d", "panic", "deadlock"] {
+                assert_eq!(coarse.claim(id), fine.claim(id), "{id}: {source}\n{}\n{}", coarse.text, fine.text);
+                counts[usize::from(coarse.claim(id).starts_with("broken"))] += 1;
+            }
+        }
+    }
+    assert!(counts.iter().all(|n| *n > 5), "{counts:?}");
+}

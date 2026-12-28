@@ -56,6 +56,8 @@ struct Placer {
     /// What a process has beyond its own: the locals that claims, `aux` code and functions read as a
     /// field of a process, guards, and all that is declared outside of processes.
     names: BTreeSet<String>,
+    /// The loops of the process that run at least once.
+    once: crate::once::Loops,
 }
 
 /// Makes a step of each `send` and `start` that must be one.
@@ -94,8 +96,10 @@ pub fn place(program: &mut Program) {
         });
     }
     let messages = crate::messages::claims(program).into_iter().any(|c| !crate::messages::asked(c).is_empty());
-    let placer = Placer { messages, started: names.contains("started"), names };
-    for p in &mut program.procs {
+    let mut placer = Placer { messages, started: names.contains("started"), names, once: Default::default() };
+    let once: Vec<_> = program.procs.iter().map(|p| crate::once::loops(program, p)).collect();
+    for (p, once) in program.procs.iter_mut().zip(once) {
+        placer.once = once;
         placer.block(&mut p.body, Rest::default());
         if matches!(p.body.first(), Some(Stmt { kind: StmtKind::Pause, .. })) {
             p.body.remove(0);
@@ -192,14 +196,15 @@ impl Placer {
     /// Places the steps inside one statement, and returns what `block` does.
     fn statement(&self, s: &mut Stmt, rest: Rest) -> (Doing, Option<Stmt>) {
         let own = self.own(s);
+        let runs = matches!(s.kind, StmtKind::While { .. }) && self.once.contains(&(s.line, s.source.clone()));
         let inner = Rest { joins: false, later: rest.does.stops, held: true, ..rest };
         match &mut s.kind {
             StmtKind::While { body, .. } | StmtKind::Loop { body } | StmtKind::For { body, .. } => {
                 let past = own.or(rest.does);
                 let once = Rest { does: past, out: (rest.does, past), joins: false, later: past.stops, held: false };
                 let again = past.or(self.block(&mut body.clone(), once).0);
-                self.block(body, Rest { does: again, out: (rest.does, again), joins: false, later: again.stops, held: false });
-                (again, None)
+                let start = self.block(body, Rest { does: again, out: (rest.does, again), joins: false, later: again.stops, held: false }).0;
+                (if runs { own.or(start) } else { again }, None)
             }
             StmtKind::Break => (rest.out.0, None),
             StmtKind::Continue => (rest.out.1, None),

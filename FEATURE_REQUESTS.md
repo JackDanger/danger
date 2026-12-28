@@ -259,9 +259,6 @@ Where one does not hold yet, the gap is a request below.
   the prover and for the explorer, which never judges a lemma. `check examples/termination.dg` took
   114,707 states and 2 s without that, and 635,298 states and 12 s with it. Done when the explorer
   takes the steps that its own claims need and both still agree on transitions.
-- **Notice that a loop runs at least once.** `moments.rs` follows a `while` as if its condition could
-  fail at once, so `examples/paxos.dg` gets steps it does not need: 6,855,668 states, not 4,725,817.
-  Done when the count is back.
 - **Prove that no transfer waits for ever in a long array of locks.** An array of up to 8 locks has a
   known holder for each. In a longer one, or one whose length is a param, `deadlock` stays open.
 - **Follow a second name for a mutable reference.** `let s = r; *s -= 1;`, where `r` is a lock's data or
