@@ -801,27 +801,6 @@ impl Answer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn facts_too_costly_to_try_by_themselves_start_the_whole_search() {
-        if !super::super::super::super::live_z3() {
-            return;
-        }
-        let source = "shared a: u32 = 0; shared b: u32 = 0; proc p { loop { fetch a += 2; fetch b += 2; } } invariant seven: a != 7 && b != 7;";
-        let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap().for_build(Only::Model);
-        let tries = ["a % 2 == 0", "b % 2 == 0"].map(|f| Fact { tried: true, ..Fact::parse(f).unwrap() });
-        let file = std::env::temp_dir().join(format!("danger-costly-{}.dg", std::process::id()));
-        let request = Request { file: file.clone(), tries: tries.to_vec(), offering: 1, ..Request::default() };
-        let answer = decide(&request, "test", &program).unwrap();
-        std::fs::remove_file(beside(&file)).unwrap();
-        assert_eq!((answer.code, answer.headline.as_str()), (SETTLED, "every invariant is proved"));
-        assert!(answer.tries.len() == 2 && answer.tries.iter().all(|t| t.1 == "completes"), "{:?}", answer.tries);
-    }
-}
-
 /// `danger prove --spec` case by case: see [`super::super::cases`].
 fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spec_proof::Plan, spec: &str) -> Result<Answer, String> {
     use super::super::cases::Fate;
@@ -986,5 +965,26 @@ impl Ledger {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = write(path, &(all.join("\n") + "\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_too_costly_to_try_by_themselves_start_the_whole_search() {
+        if !super::super::super::super::live_z3() {
+            return;
+        }
+        let source = "shared a: u32 = 0; shared b: u32 = 0; proc p { loop { fetch a += 2; fetch b += 2; } } invariant seven: a != 7 && b != 7;";
+        let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap().for_build(Only::Model);
+        let tries = ["a % 2 == 0", "b % 2 == 0"].map(|f| Fact { tried: true, ..Fact::parse(f).unwrap() });
+        let file = std::env::temp_dir().join(format!("danger-costly-{}.dg", std::process::id()));
+        let request = Request { file: file.clone(), tries: tries.to_vec(), offering: 1, ..Request::default() };
+        let answer = decide(&request, "test", &program).unwrap();
+        std::fs::remove_file(beside(&file)).unwrap();
+        assert_eq!((answer.code, answer.headline.as_str()), (SETTLED, "every invariant is proved"));
+        assert!(answer.tries.len() == 2 && answer.tries.iter().all(|t| t.1 == "completes"), "{:?}", answer.tries);
     }
 }

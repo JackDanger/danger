@@ -92,12 +92,15 @@ impl Cti {
     }
 }
 
+/// The words that are not 0 in a state, or why there is none to show.
+type Before = Result<Vec<(String, u64)>, String>;
+
 /// The outcome of a proof by cases.
 pub(crate) struct Outcome {
     /// For each claim, its name, line, whether it is a lemma, and its fate.
     pub claims: Vec<(String, u32, bool, Fate)>,
     /// Each cover of a split that did not hold: the action, its split, and the state before.
-    pub covers: Vec<(String, String, Result<Vec<(String, u64)>, String>)>,
+    pub covers: Vec<(String, String, Before)>,
     /// A panic that a step may reach: the case, the line, and the state.
     pub panics: Vec<Cti>,
     pub notes: Vec<String>,
