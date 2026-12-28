@@ -37,11 +37,16 @@ pub fn claim_work() -> u64 {
 
 /// `limit` grown as `DANGER_PROVE_WORK` grows the work of a claim.
 pub fn scale(limit: u64) -> u64 {
-    let work = claim_work();
-    if work == DEFAULT_WORK {
+    grown(limit, claim_work(), DEFAULT_WORK)
+}
+
+/// The arithmetic of [`scale`], on the two inputs a test can name: identity at the default work,
+/// linear growth otherwise, saturated at [`u64::MAX`], never below one.
+pub fn grown(limit: u64, work: u64, default: u64) -> u64 {
+    if work == default {
         return limit;
     }
-    u64::try_from(u128::from(limit) * u128::from(work) / u128::from(DEFAULT_WORK)).unwrap_or(u64::MAX).max(1)
+    u64::try_from(u128::from(limit) * u128::from(work) / u128::from(default)).unwrap_or(u64::MAX).max(1)
 }
 
 thread_local! {
@@ -401,7 +406,9 @@ impl Solver {
     }
 
     fn ask(&mut self, meter: &Meter, command: &str, most: u64) -> Result<Verdict, Halt> {
-        let most = if most == REST { meter.limit.saturating_sub(meter.spent()) } else { most };
+        // Every rung grows with `DANGER_PROVE_WORK` like the doc at `scale` promises; `REST` stays
+        // the claim's own remainder.
+        let most = if most == REST { meter.limit.saturating_sub(meter.spent()) } else { scale(most) };
         if most == 0 {
             return Err(Halt::Work);
         }
@@ -527,6 +534,19 @@ mod tests {
         let text = "((v1 #x0a) ((select v2 #x00) true) (v3 ((as const (Array A B)) #b1)))";
         assert_eq!(pairs(text), ["#x0a", "true", "((as const (Array A B)) #b1)"]);
         assert_eq!(number("#x0a"), Some(10));
+    }
+
+    #[test]
+    fn every_limit_grows_with_the_work_of_a_claim() {
+        // At the default work a rung is what it was: `DANGER_PROVE_WORK` unset changes nothing.
+        assert_eq!(grown(1_000_000, DEFAULT_WORK, DEFAULT_WORK), 1_000_000);
+        assert_eq!(grown(12_000_000, DEFAULT_WORK, DEFAULT_WORK), 12_000_000);
+        // Ten times the work, ten times the rung: the scaled ladder the whole-lock-region asks need.
+        assert_eq!(grown(1_000_000, 10 * DEFAULT_WORK, DEFAULT_WORK), 10_000_000);
+        assert_eq!(grown(3_000_000, 10 * DEFAULT_WORK, DEFAULT_WORK), 30_000_000);
+        // The grow is saturation-safe and never below one.
+        assert_eq!(grown(u64::MAX, u64::MAX, DEFAULT_WORK), u64::MAX);
+        assert_eq!(grown(1, u64::MAX, DEFAULT_WORK), u64::MAX / DEFAULT_WORK);
     }
 
     #[test]
