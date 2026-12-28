@@ -571,6 +571,8 @@ impl<'s, 'a> Search<'s, 'a> {
 impl Search<'_, '_> {
     fn go(&mut self, overflow: Overflow, plan: &Plan, mut failures: BTreeMap<usize, Failure>) -> Result<Outcome, Halt> {
         let system = self.system;
+        // How many guesses at the front of the pool are proved by themselves.
+        let mut firm = 0;
         let pool = match &plan.source {
             Source::Plain | Source::Measured { .. } => {
                 let few = matches!(plan.source, Source::Measured { all: false });
@@ -631,6 +633,7 @@ impl Search<'_, '_> {
                 }
                 if mail {
                     self.sift(&mut pool, overflow)?;
+                    firm = pool.len();
                 }
                 pool.extend(more);
                 pool.extend(facts.iter().filter(|f| builtin::fits(system, f)).cloned());
@@ -654,11 +657,11 @@ impl Search<'_, '_> {
         self.possible(&start)?;
         let mut round = 0;
         if alone {
-            self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()])?;
+            self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
         }
         loop {
             if !alone {
-                self.settle(&start, &cases, &mut alive, &covers, &proving)?;
+                self.settle(&start, &cases, &mut alive, &covers, &proving, firm)?;
             }
             let alive = standing(&alive, &covers);
             if round == 0 && !system.world.mail.families.is_empty() {
@@ -712,7 +715,7 @@ impl Search<'_, '_> {
         let (cases, start) = (self.cases(pool, overflow, true)?, self.start(pool, overflow)?);
         let covers = messages::covers(pool);
         let mut alive = vec![true; pool.len()];
-        self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()])?;
+        self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()], 0)?;
         let mut alive = alive.into_iter();
         pool.retain(|_| alive.next() == Some(true));
         Ok(())
@@ -1319,8 +1322,9 @@ impl Search<'_, '_> {
     }
 
     /// Drops guesses until those left hold at the start and across every step. Nothing needs to
-    /// prove a guess while one of those that `covers` lists for it stands.
-    fn settle(&mut self, start: &Case, cases: &[Case], alive: &mut [bool], covers: &[Vec<usize>], proving: &[bool]) -> Result<(), Halt> {
+    /// prove a guess while one of those that `covers` lists for it stands, nor any of the first `firm`,
+    /// which hold with no other's help.
+    fn settle(&mut self, start: &Case, cases: &[Case], alive: &mut [bool], covers: &[Vec<usize>], proving: &[bool], firm: usize) -> Result<(), Halt> {
         for case in cases.iter().chain([start]) {
             for (k, after) in case.after.iter().enumerate() {
                 alive[k] &= after.is_some();
@@ -1343,7 +1347,8 @@ impl Search<'_, '_> {
                             let mut z3 = this.solver()?;
                             let mut lost = BTreeSet::new();
                             while let Some(case) = all.get(next.fetch_add(1, Relaxed)) {
-                                let wanted = this.wanted(case, shared);
+                                let mut wanted = this.wanted(case, shared);
+                                wanted.retain(|(k, _)| *k >= firm);
                                 if !wanted.is_empty() {
                                     let own = if proving.contains(&true) { case.given.len() } else { case.own };
                                     let hypotheses = this.hypotheses(case, case.given[..own].to_vec(), shared, proving);
@@ -1397,9 +1402,10 @@ impl Search<'_, '_> {
         let mut z3 = self.solver()?;
         let all: Vec<&Case> = [start].into_iter().chain(cases).collect();
         let mut asked_ahead = false;
-        for (n, case) in all.iter().copied().enumerate() {
+        let first = matches!(names, Some((_, false)));
+        'all: for (n, case) in all.iter().copied().enumerate() {
             if !asked_ahead && z3.missed() {
-                self.ask_ahead(&ahead::Checked { all: &all, alive, proving }, n);
+                self.ask_ahead(&ahead::Checked { all: &all, alive, proving, first }, n);
                 asked_ahead = true;
             }
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
@@ -1477,6 +1483,9 @@ impl Search<'_, '_> {
                         at.insert(g, n);
                     }
                     out.insert(g, failure);
+                    if first && !goal.helper {
+                        break 'all;
+                    }
                 }
             }
         }

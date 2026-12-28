@@ -27,6 +27,8 @@ pub(super) struct Checked<'c> {
     pub all: &'c [&'c Case],
     pub alive: &'c [bool],
     pub proving: &'c [bool],
+    /// Whether the check ends at the first claim that fails.
+    pub first: bool,
 }
 
 /// The places where one step may overflow or panic, or the start.
@@ -60,6 +62,8 @@ impl Search<'_, '_> {
         let meter = Meter::new(self.meter.left(), self.meter.guard());
         // Where each claim first failed. The check does not ask about it again after that.
         let failed: Vec<AtomicUsize> = self.goals.iter().map(|_| AtomicUsize::new(usize::MAX)).collect();
+        // The first place at which the check may end.
+        let end = AtomicUsize::new(usize::MAX);
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -67,7 +71,9 @@ impl Search<'_, '_> {
                     let mut own = self.apart(&meter);
                     let mut z3 = own.solver()?;
                     while let Some(errand) = errands.get(next.fetch_add(1, Relaxed)) {
-                        own.run(&mut z3, checked, errand, &failed)?;
+                        if errand.place <= end.load(Relaxed) {
+                            own.run(&mut z3, checked, errand, (&failed, &end))?;
+                        }
                     }
                     Ok(())
                 });
@@ -137,8 +143,8 @@ impl Search<'_, '_> {
         }
     }
 
-    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, failed: &[AtomicUsize]) -> Result<(), Halt> {
-        let Checked { all, alive, proving } = *checked;
+    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize)) -> Result<(), Halt> {
+        let Checked { all, alive, proving, first } = *checked;
         let case = all[errand.place];
         let mut declared = Set::default();
         let (mut ready, mut told) = (false, false);
@@ -162,6 +168,9 @@ impl Search<'_, '_> {
             };
             if verdict != Verdict::Unsat {
                 failed[g].fetch_min(errand.place, Relaxed);
+                if first && !self.goals[g].helper {
+                    end.fetch_min(errand.place, Relaxed);
+                }
             }
         }
         Ok(())
