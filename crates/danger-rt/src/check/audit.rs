@@ -8,11 +8,10 @@
 //!
 //! A break that no claim notices is a gap if something in the program can tell: a process that
 //! reads what it never read at that step or has values it never had there, two processes at one
-//! label that never were or that have values they never had together where they stand, a different end, or progress
-//! that is lost. A load counts whether or not
-//! the program goes on to use its value, because a claim can. Told apart from these are new shared
-//! values that no process ever reads, and breaks that only take ends away or leave other messages
-//! waiting.
+//! label that never were or that have values they never had together where they stand, a different
+//! end, or progress that is lost. A load counts whether or not the program goes on to use its value,
+//! because a claim can. Told apart from these are new shared values that no process ever reads, and
+//! breaks that only take ends away or leave other messages waiting.
 
 use std::cell::{Cell as Slot, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -622,6 +621,13 @@ enum Failure {
 }
 
 impl<S: Clone + Eq + Hash> Original<S> {
+    /// The states in which it ends.
+    fn ends(&self) -> impl Iterator<Item = &S> {
+        (0..self.expanded as u32)
+            .filter(|&id| !self.outside[id as usize] && (0..self.processes).all(|pid| self.links(id, pid).is_empty()))
+            .map(|id| &self.states[id as usize])
+    }
+
     fn explore<M: Audited<State = S>>(limit: usize) -> Result<Self, Failure> {
         let claims = Claims::of::<M>();
         let init = M::init();
@@ -764,7 +770,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
     }
 
     /// Whether the claim of that name, which a break has changed, still holds.
-    fn with_claim<M: Audited<State = S>>(&self, claims: &Claims<S>, name: &str) -> Answer<S> {
+    fn with_claim(&self, claims: &Claims<S>, name: &str) -> Answer<S> {
         let noticed = || Answer::Noticed { claim: name.to_string(), run: Vec::new() };
         for claim in claims.invariants.iter().filter(|i| i.name == name) {
             if !self.states.iter().all(|s| matches!(quietly(|| (claim.holds)(s)), Ok(true))) {
@@ -841,6 +847,8 @@ struct Gap<S> {
     run: Vec<Shown>,
     /// States only the broken program reaches, the one that shows the difference first.
     states: Vec<S>,
+    /// The state it ends in, as the original never does, though it may pass through it.
+    ended: Option<S>,
     lost: Option<Goal>,
     /// The values the difference was put in words with, as a claim names them.
     odd: Vec<String>,
@@ -1239,6 +1247,7 @@ impl<'a, M: Audited> Search<'a, M> {
             Shows::View(pid) => odd.first().and_then(|cell| self.held_here(self.state(witness), pid, cell)),
             _ => None,
         };
+        let ended = matches!(shows, Shows::End | Shows::Last | Shows::Whole).then(|| self.state(witness).clone());
         let mut states = Vec::new();
         if witness >= base {
             states.push(self.state(witness).clone());
@@ -1254,7 +1263,7 @@ impl<'a, M: Audited> Search<'a, M> {
             },
             _ => String::new(),
         };
-        let gap = Gap { differs: what, run, states, lost, odd, here, hint };
+        let gap = Gap { differs: what, run, states, ended, lost, odd, here, hint };
         if nobody { Answer::Unread(gap) } else { Answer::Unnoticed(gap) }
     }
 
@@ -1368,11 +1377,11 @@ impl<'a, M: Audited> Search<'a, M> {
                 let stands: Vec<String> = pids.iter().map(|&pid| stand(pid)).collect();
                 self.odd(s, there, &stands.join(" and "), |cell| cell.what == What::Local && own.iter().any(|o| cell.of.starts_with(o)))
             }
-            Shows::End => self.odd(s, self.ends(), "the program ends", |cell| matches!(cell.what, What::Shared | What::Aux)),
-            Shows::Last => self.odd(s, self.ends(), "the program ends", |cell| cell.what == What::Local),
+            Shows::End => self.odd(s, self.original.ends(), "the program ends", |cell| matches!(cell.what, What::Shared | What::Aux)),
+            Shows::Last => self.odd(s, self.original.ends(), "the program ends", |cell| cell.what == What::Local),
             Shows::Whole => {
                 let place = "no process reads it, but the program ends";
-                self.odd(s, self.ends(), place, |cell| matches!(cell.what, What::Shared | What::Aux | What::Local))
+                self.odd(s, self.original.ends(), place, |cell| matches!(cell.what, What::Shared | What::Aux | What::Local))
             }
             &Shows::View(pid) => {
                 let (name, at) = (M::process_name(pid), M::location(s, pid));
@@ -1381,13 +1390,6 @@ impl<'a, M: Audited> Search<'a, M> {
                 self.odd(s, there, &format!("{name} is at {at}"), |cell| cell.what == What::Local && cell.of.starts_with(&own))
             }
         }
-    }
-
-    /// The states in which the original ends.
-    fn ends(&self) -> impl Iterator<Item = &M::State> {
-        (0..self.original.expanded as u32)
-            .filter(|&id| !self.original.outside[id as usize] && (0..self.original.processes).all(|pid| self.original.links(id, pid).is_empty()))
-            .map(|id| self.state(id))
     }
 
     /// Says which value a state has that none of the `others` has, or else which few values none of
@@ -1800,7 +1802,7 @@ where
                 answer @ (Answer::Noticed { .. } | Answer::Undecided(_) | Answer::Unreached | Answer::Refused(_)) => answer,
                 _ => Answer::Untested,
             },
-            Some(name) => original.with_claim::<M>(claims, name),
+            Some(name) => original.with_claim(claims, name),
             None => search.answer(if options.quick { 0 } else { DIVES }),
         };
         crate::hb::take();
@@ -1838,7 +1840,7 @@ where
     if options.suggest && !gaps.is_empty() {
         for claim in suggest::claims::<M>(&original, &gaps) {
             let numbers: Vec<String> = claim.breaks.iter().map(u32::to_string).collect();
-            println!("{}\t{}\t{}\t{}\t{}", if claim.spare { "spare" } else { "claim" }, claim.kind, numbers.join(","), field(&claim.name), field(&claim.expr));
+            println!("{}\t{}\t{}\t{}\t{}", claim.turn, claim.kind, numbers.join(","), field(&claim.name), field(&claim.expr));
         }
     }
 }
@@ -1908,9 +1910,12 @@ fn returning<M: Audited>(original: &Original<M::State>) -> Vec<Goal> {
 const RETURNING: usize = 4;
 const VALUES: usize = 32;
 
+/// Those that a program must reach, and those that it can only always still reach.
+type Goals = (Vec<Goal>, Vec<Goal>);
+
 /// The goals that every fair run of the original reaches again and again, those that it can only
 /// always still reach, or a claim about whole runs that it breaks.
-fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<(Vec<Goal>, Vec<Goal>), Stop>, String> {
+fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Goals, Stop>, String> {
     let claims = Claims::of::<M>();
     let rows: Vec<Vec<Edge>> = (0..original.states.len() as u32)
         .map(|id| {

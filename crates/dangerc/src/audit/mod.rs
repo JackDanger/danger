@@ -73,7 +73,36 @@ pub struct Suggestion {
     pub line: String,
     /// The line of the file it goes before, or nothing when it is an item of its own.
     pub before: Option<u32>,
+    /// The lines that need a label ahead of them, which the claim names [`label`].
+    pub labels: Vec<Mark>,
     pub breaks: Vec<usize>,
+}
+
+/// A statement or a state of a machine that a suggested claim asks about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    line: u32,
+    state: bool,
+}
+
+impl Mark {
+    fn read(text: &str) -> Option<Self> {
+        let line = text.strip_prefix('s');
+        Some(Mark { line: line.unwrap_or(text).parse().ok()?, state: line.is_some() })
+    }
+
+    fn label(self) -> String {
+        format!("{SUGGESTED}at_{}", self.line)
+    }
+
+    /// What to write for it, and where.
+    fn code(self) -> String {
+        if self.state { format!("entry {{ label {}; }}", self.label()) } else { format!("label {};", self.label()) }
+    }
+
+    pub fn told(self) -> String {
+        format!("`{}` {} line {}", self.code(), if self.state { "after" } else { "before" }, self.line)
+    }
 }
 
 /// Something about the claims themselves that a reader can see without running anything.
@@ -97,6 +126,7 @@ pub struct Audit {
     pub suggestions: Vec<Suggestion>,
     /// Claims to try for a break whose suggestion does not stand.
     spares: Vec<Suggestion>,
+    lasts: Vec<Suggestion>,
     pub remarks: Vec<Remark>,
     /// Why the original itself could not be audited: `broken`, `refused`, `vacuous` or `undecided`, the
     /// claim, and the reason.
@@ -235,7 +265,7 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     }
     let hint = source.crate_dir.join(format!("audit-long-{}-{}", audit.variants.join("+"), audit.model.as_deref().unwrap_or_default()));
     audit.long = !request.quick && hint.exists();
-    let output = checker(source, &mut audit, &[], &options)?;
+    let output = checker(source, &mut audit, &[], &options, None)?;
     read(&output, &mut audit)?;
     if audit.long && Duration::from_secs_f64(audit.run_seconds) < SOON / 4 {
         let _ = std::fs::remove_file(&hint);
@@ -246,16 +276,23 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     if request.quick {
         audit.suggestions.clear();
         audit.spares.clear();
+        audit.lasts.clear();
     }
     audit.name_apart(&source.text);
-    let first = std::mem::take(&mut audit.suggestions);
-    confirm(source, &mut audit, first, &options);
-    let mut spares = std::mem::take(&mut audit.spares);
-    for spare in &mut spares {
-        spare.breaks.retain(|k| !audit.suggestions.iter().any(|s| s.breaks.contains(k)));
+    let turns = [(std::mem::take(&mut audit.suggestions), false), (std::mem::take(&mut audit.spares), false), (std::mem::take(&mut audit.lasts), true)];
+    for (mut turn, last) in turns {
+        for claim in &mut turn {
+            claim.breaks.retain(|k| !audit.suggestions.iter().any(|s| s.breaks.contains(k)));
+        }
+        turn.retain(|s| !s.breaks.is_empty());
+        let labels = turn.iter().filter(|s| !s.labels.is_empty()).cloned();
+        let labelled: Vec<Suggestion> = labels.map(|s| Suggestion { line: String::new(), before: None, ..s }).collect();
+        confirm(source, &mut audit, turn, &options);
+        if last {
+            let claims = beside_labels(source, &audit, labelled, &options);
+            confirm(source, &mut audit, claims, &options);
+        }
     }
-    spares.retain(|s| !s.breaks.is_empty());
-    confirm(source, &mut audit, spares, &options);
     Ok(audit)
 }
 
@@ -302,10 +339,11 @@ impl Audit {
             }
         }
         let open = |k: &usize| self.findings[*k].accepted.is_none();
-        for suggestion in self.suggestions.iter_mut().chain(&mut self.spares) {
+        for suggestion in self.suggestions.iter_mut().chain(&mut self.spares).chain(&mut self.lasts) {
             suggestion.breaks.retain(open);
         }
         self.spares.retain(|s| !s.breaks.is_empty());
+        self.lasts.retain(|s| !s.breaks.is_empty());
         self.suggestions.retain(|s| !s.breaks.is_empty());
     }
 
@@ -313,7 +351,7 @@ impl Audit {
     fn name_apart(&mut self, text: &str) {
         let number = |rest: &str| rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<usize>().ok());
         let taken = text.split(SUGGESTED).skip(1).filter_map(number).max().unwrap_or(0);
-        for suggestion in self.suggestions.iter_mut().chain(&mut self.spares) {
+        for suggestion in self.suggestions.iter_mut().chain(&mut self.spares).chain(&mut self.lasts) {
             let Some((before, rest)) = suggestion.line.split_once(SUGGESTED) else { continue };
             let Some(k) = number(rest) else { continue };
             suggestion.line = format!("{before}{SUGGESTED}{}{}", k + taken, &rest[k.to_string().len()..]);
@@ -322,21 +360,48 @@ impl Audit {
 
 }
 
+/// Claims for the breaks that have none yet, found in the program that has the labels already. A label
+/// adds states, and a claim worked out without it may fail in those.
+fn beside_labels(source: &Source, audit: &Audit, mut labelled: Vec<Suggestion>, options: &[String]) -> Vec<Suggestion> {
+    labelled.retain(|s| !s.breaks.iter().any(|k| audit.suggestions.iter().any(|s| s.breaks.contains(k))));
+    let mut found = Vec::new();
+    for with in writable(source, labelled) {
+        let ids: Vec<String> = with.breaks.iter().map(|&k| audit.findings[k].made.id.clone()).collect();
+        let mut again = Audit { variants: audit.variants.clone(), model: audit.model.clone(), long: audit.long, ..Audit::default() };
+        if checker(source, &mut again, std::slice::from_ref(&with), options, Some((&ids, true))).and_then(|output| read(&output, &mut again)).is_err() {
+            continue;
+        }
+        again.name_apart(&source.text);
+        let claims = again.suggestions.into_iter().chain(again.spares).chain(again.lasts).filter(|s| s.before.is_none() && s.labels.is_empty());
+        let first = found.len() + 1;
+        found.extend(claims.enumerate().map(|(k, claim)| {
+            let line = claim.line.replacen(SUGGESTED, &format!("{SUGGESTED}{}_", first + k), 1);
+            Suggestion { line, labels: with.labels.clone(), before: None, breaks: with.breaks.clone() }
+        }));
+    }
+    found
+}
+
+/// The claims whose assertions and labels can stand where they are meant to.
+fn writable(source: &Source, mut claims: Vec<Suggestion>) -> Vec<Suggestion> {
+    let starts = |line: u32| source.text.lines().nth(line as usize - 1).unwrap_or_default().split_whitespace().next();
+    claims.retain(|s| s.before.into_iter().chain(s.labels.iter().filter(|mark| !mark.state).map(|mark| mark.line)).all(|line| !matches!(starts(line), Some("proc" | "machine" | "daemon" | "unfair" | "fn"))));
+    let brace = |line: u32| source.text.lines().nth(line as usize - 1).is_some_and(|text| text.trim_end().ends_with('{'));
+    claims.retain(|s| s.labels.iter().all(|mark| !source.text.contains(&mark.label()) && (!mark.state || brace(mark.line) && starts(mark.line + 1) != Some("entry"))));
+    claims
+}
+
 /// Checks the suggested claims as the source would state them, and keeps those that the original
 /// keeps and that a break they are meant for fails.
-fn confirm(source: &Source, audit: &mut Audit, mut claims: Vec<Suggestion>, options: &[String]) {
-    let starts = |line: u32| source.text.lines().nth(line as usize - 1).unwrap_or_default().split_whitespace().next();
-    claims.retain(|s| s.before.is_none_or(|line| !matches!(starts(line), Some("proc" | "machine" | "daemon" | "unfair" | "fn"))));
-    let mut waiting = vec![claims];
+fn confirm(source: &Source, audit: &mut Audit, claims: Vec<Suggestion>, options: &[String]) {
+    let mut waiting = vec![writable(source, claims)];
     while let Some(mut claims) = waiting.pop() {
         if claims.is_empty() {
             continue;
         }
-        let only: Vec<String> = claims.iter().flat_map(|s| &s.breaks).map(|k| (k + 1).to_string()).collect();
-        let mut options = options.to_vec();
-        options.extend(["--no-suggest".to_string(), "--only".to_string(), only.join(",")]);
+        let only: Vec<String> = claims.iter().flat_map(|s| &s.breaks).map(|&k| audit.findings[k].made.id.clone()).collect();
         let mut again = Audit { variants: audit.variants.clone(), model: audit.model.clone(), long: audit.long, ..Audit::default() };
-        let run = checker(source, &mut again, &claims, &options).and_then(|output| read(&output, &mut again));
+        let run = checker(source, &mut again, &claims, options, Some((&only, false))).and_then(|output| read(&output, &mut again));
         audit.build_seconds += again.build_seconds;
         audit.run_seconds += again.run_seconds;
         let before = claims.len();
@@ -367,6 +432,8 @@ fn with_claims(text: &str, claims: &[Suggestion]) -> String {
         for claim in claims.iter().filter(|c| c.before == Some(k as u32 + 1)) {
             out.push_str(&format!("{}\n", claim.line));
         }
+        let here = claims.iter().flat_map(|c| &c.labels).filter(|mark| mark.line + u32::from(mark.state) == k as u32 + 1);
+        here.map(|mark| mark.code() + "\n").collect::<std::collections::BTreeSet<_>>().iter().for_each(|mark| out.push_str(mark));
         out.push_str(line);
         out.push('\n');
     }
@@ -436,9 +503,16 @@ fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -
 }
 
 /// Builds the checker and runs it. Most audits are over before an optimized checker would be built.
-fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String]) -> Result<String, String> {
+fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String], only: Option<(&[String], bool)>) -> Result<String, String> {
     let mut started = Instant::now();
     let text = lowered(source, audit, claims)?;
+    let mut options = options.to_vec();
+    if let Some((only, suggest)) = only {
+        let numbers: Vec<String> = (1..).zip(&audit.findings).filter(|(_, f)| only.contains(&f.made.id)).map(|(n, _)| n.to_string()).collect();
+        options.extend(["--only".to_string(), numbers.join(",")]);
+        options.extend((!suggest).then(|| "--no-suggest".to_string()));
+    }
+    let options = &options;
     let failed = |binary: &PathBuf, e: std::io::Error| format!("cannot run {}: {e}", binary.display());
     let mut done = None;
     if !audit.long {
@@ -512,12 +586,19 @@ fn read(output: &str, audit: &mut Audit) -> Result<(), String> {
                 audit.findings[k].run.push(Taken { who: who.into(), from: from.into(), changes: changes.into() });
             }
             ["hint", k, hint] => audit.findings[number(k)?].hint = hint.to_string(),
-            [list @ ("claim" | "spare"), kind, numbers, name, expr] => {
+            [list @ ("claim" | "spare" | "last"), kind, numbers, name, expr] => {
                 let breaks = numbers.split(',').map(number).collect::<Result<_, _>>()?;
-                let list = if list == "claim" { &mut audit.suggestions } else { &mut audit.spares };
+                let list = match list {
+                    "claim" => &mut audit.suggestions,
+                    "spare" => &mut audit.spares,
+                    _ => &mut audit.lasts,
+                };
                 list.push(match (kind, name.parse()) {
-                    ("assert", Ok(line)) => Suggestion { line: format!("aux {{ assert!({expr}); }}"), before: Some(line), breaks },
-                    _ => Suggestion { line: format!("{kind} {name}: {expr};"), before: None, breaks },
+                    ("assert", Ok(line)) => Suggestion { line: format!("aux {{ assert!({expr}); }}"), before: Some(line), labels: Vec::new(), breaks },
+                    _ => {
+                        let (kind, lines) = kind.split_once('@').unwrap_or((kind, ""));
+                        Suggestion { line: format!("{kind} {name}: {expr};"), before: None, labels: lines.split(',').filter_map(Mark::read).collect(), breaks }
+                    }
                 });
             }
             _ => return Err(format!("the audit's checker wrote `{line}`")),

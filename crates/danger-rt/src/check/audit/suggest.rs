@@ -2,17 +2,18 @@
 //! among the short ones an agent would write: two things never at once, a value fixed or bounded
 //! whenever some fact holds, two values that agree or stay in order.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::{Audited, Cell, Gap, Goal, Original, What, OPAQUE};
+use super::{hash_with, telling, Audited, Cell, Gap, Goal, Original, What, COMPARED, OPAQUE};
 
 pub(super) struct Claim {
-    pub kind: &'static str,
+    /// `invariant`, `property` or `assert`. After an `@` come the lines that need a label for it.
+    pub kind: String,
     pub name: String,
     pub expr: String,
     pub breaks: Vec<u32>,
-    /// For when the first claim about its breaks does not stand as the source would state it.
-    pub spare: bool,
+    /// `claim`, or for when that does not stand as the source would state it, `spare`, and then `last`.
+    pub turn: &'static str,
 }
 
 /// Values the table of the original's states holds at most, and the states kept of each gap.
@@ -29,6 +30,12 @@ const HERE: i64 = 6;
 /// What a rule worked out from one state costs, and the facts it may have.
 const PINNED: i64 = 40;
 const PINNED_FACTS: usize = 6;
+/// How often claims that hold in a sample of the states are looked for again, with the states that
+/// were not in the sample and broke them.
+const ROUNDS: usize = 6;
+/// The facts that a rule of last resort may have.
+const EXACT_FACTS: usize = 12;
+const MANY_FACTS: usize = 40;
 /// How much a rule gains by naming a value that the difference was explained with.
 const NAMED: i64 = 4;
 /// How much more it gains by naming such values of two processes, when the difference lies between
@@ -131,7 +138,10 @@ fn finished_expr<M: Audited>(processes: usize) -> String {
         .join(" && ")
 }
 
-pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::State>)]) -> Vec<Claim> {
+pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::State>)]) -> Vec<Claim>
+where
+    M::State: Send + Sync,
+{
     let mut found = progress::<M>(original, gaps);
     let init = &original.states[0];
     let every = M::cells(init);
@@ -160,7 +170,7 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
             })
         })
         .collect();
-    let table = Table { count: rows.len() / width, cells, rows, finished, few, params: M::params() };
+    let mut table = Table { count: rows.len() / width, cells, rows, finished, few, params: M::params() };
 
     let broken: Vec<(u32, Vec<i64>)> = gaps
         .iter()
@@ -179,10 +189,33 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
         (0..table.width()).filter(|&c| odd.contains(&table.cells[c].expr)).collect::<Vec<_>>()
     };
     let named: Vec<Vec<usize>> = broken.iter().map(|(number, _)| named(*number)).collect();
-    let rules = super::in_parallel(broken.len(), || (), |(), k| {
-        let rules = table.rules(&broken[k].1, &named[k]);
-        if rules.is_empty() { table.pinned(&broken[k].1[..width.min(broken[k].1.len())], &named[k]).map(|rule| (PINNED, rule)).into_iter().collect() } else { rules }
-    });
+    let mut round = 0;
+    let rules = loop {
+        let rules = super::in_parallel(broken.len(), || (), |(), k| {
+            let rules = table.rules(&broken[k].1, &named[k]);
+            if rules.is_empty() { table.pinned(&broken[k].1[..width.min(broken[k].1.len())], &named[k]).map(|rule| (PINNED, rule)).into_iter().collect() } else { rules }
+        });
+        round += 1;
+        if stride == 1 || round > ROUNDS {
+            break rules;
+        }
+        let mut open: Vec<&Rule> = rules.iter().flatten().map(|(_, rule)| rule).collect();
+        let mut row = Vec::new();
+        let before = table.rows.len();
+        for s in &original.states {
+            row.clear();
+            row_of::<M>(s, &mut buffer, all, &kept, &mut row);
+            let held = open.len();
+            open.retain(|rule| rule.holds(&row));
+            if open.len() < held {
+                table.rows.extend(&row);
+            }
+        }
+        if table.rows.len() == before {
+            break rules;
+        }
+        table.count = table.rows.len() / width;
+    };
     let catches = |rule: &Rule, rows: &[i64]| rows.chunks(width).any(|row| !rule.holds(row));
     let mut covered: HashSet<u32> = HashSet::new();
     let mut picked: Vec<(Rule, Vec<u32>)> = Vec::new();
@@ -201,7 +234,7 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
         let here = gaps.iter().find(|(n, _)| n == number).and_then(|(_, gap)| gap.here.clone());
         if let (Some((line, holds)), true) = (here, best.as_ref().is_none_or(|(cost, _, _)| *cost > HERE)) {
             covered.insert(*number);
-            found.push(Claim { kind: "assert", name: line.to_string(), expr: holds, breaks: vec![*number], spare: false });
+            found.push(Claim { kind: "assert".into(), name: line.to_string(), expr: holds, breaks: vec![*number], turn: "claim" });
             spares.extend(best.map(|(_, rule, _)| (rule.clone(), vec![*number])));
             continue;
         }
@@ -210,10 +243,29 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
             picked.push((rule.clone(), breaks));
         }
     }
+    let exact = super::in_parallel(broken.len(), || (), |(), k| {
+        let gap = gaps.iter().find(|(n, _)| *n == broken[k].0).map(|(_, gap)| gap)?;
+        let ended = gap.ended.as_ref().and_then(|s| table.exact::<M>(s, original.ends(), true, &kept, &named[k]));
+        let passed = gap.states.iter().take(TARGETS).find_map(|s| table.exact::<M>(s, original.states.iter(), false, &kept, &named[k]));
+        let [mut few, mut many] = [Vec::new(), Vec::new()];
+        for ([first, last], kind, always) in ended.map(|e| (e, "property", "always eventually ")).into_iter().chain(passed.map(|p| (p, "invariant", ""))) {
+            few.push((kind, first.0, format!("{always}{}", first.1)));
+            many.push((kind, last.0, format!("{always}{}", last.1)));
+        }
+        Some([few, many])
+    });
     let first = picked.len();
     for (k, (rule, breaks)) in picked.into_iter().chain(spares).enumerate() {
         let expr = table.expr(&rule);
-        found.push(Claim { kind: "invariant", name: format!("suggested_{}", found.len() + 1), expr, breaks, spare: k >= first });
+        found.push(Claim { kind: "invariant".into(), name: format!("suggested_{}", found.len() + 1), expr, breaks, turn: if k < first { "claim" } else { "spare" } });
+    }
+    for ((number, _), exact) in broken.iter().zip(exact) {
+        let [few, many] = exact.unwrap_or_default();
+        let first = if covered.contains(number) { "spare" } else { "claim" };
+        for (turn, (kind, lines, expr)) in few.into_iter().map(|f| (first, f)).chain(many.into_iter().map(|m| ("last", m))) {
+            let kind = if lines.is_empty() { kind.to_string() } else { format!("{kind}@{}", lines.join(",")) };
+            found.push(Claim { kind, name: format!("suggested_{}", found.len() + 1), expr, breaks: vec![*number], turn });
+        }
     }
     found
 }
@@ -240,7 +292,7 @@ fn progress<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::Stat
                 (true, Some((_, rest))) => (format!("suggested_{} for i in 0..{}", k + 1, members.len()), format!("{}[i]{rest}", set(members[0]))),
                 _ => (format!("suggested_{}", k + 1), expr),
             };
-            Claim { kind: "property", name, expr: format!("always eventually {expr}"), breaks, spare: false }
+            Claim { kind: "property".into(), name, expr: format!("always eventually {expr}"), breaks, turn: "claim" }
         })
         .collect()
 }
@@ -320,6 +372,91 @@ impl Table {
             }
         }
         only.map(|v| Rule { when, then: Some(Atom::Is(c, v)) })
+    }
+
+    /// The fewest things about a state that none of the `others` has together, among them where each
+    /// process stands and the text of values that have no number, and the lines that need a label for
+    /// that. For when nothing shorter tells the two apart. The second is the same with much more of the
+    /// state, as a claim about a local or a label adds states that the original did not have.
+    fn exact<'s, M: Audited>(&self, s: &M::State, others: impl Iterator<Item = &'s M::State>, ended: bool, kept: &[usize], named: &[usize]) -> Option<[(Vec<String>, String); 2]>
+    where
+        M::State: 's,
+    {
+        let place = |s: &M::State, pid: usize| hash_with(0, |h| M::place(s, pid, h));
+        let (all, mut buffer, mut row) = (M::cells(s).len(), Vec::new(), Vec::new());
+        row_of::<M>(s, &mut buffer, all, kept, &mut row);
+        let target = row.clone();
+        let texts: HashMap<String, String> = M::describe(s).into_iter().map(|(key, text)| (key.trim_start_matches("aux ").to_string(), text)).collect();
+        let mut stands: Vec<(usize, u64, Option<String>, String)> = Vec::new();
+        for pid in (0..M::processes(s)).filter(|&pid| !ended && M::labels(s, pid) == 0 && !M::is_done(s, pid)) {
+            let at = M::location(s, pid);
+            let Some((line, source)) = at.strip_prefix("line ").and_then(|at| at.split_once(':')) else { continue };
+            let state = if source.trim_start().starts_with("state ") { "s" } else { "" };
+            let owner = super::owner::<M>(pid);
+            let (expr, line) = match line.parse::<u32>() {
+                _ if source.trim() == "start" => (format!("!{owner}started()"), None),
+                Ok(line) => (format!("{owner}at(suggested_at_{line})"), Some(format!("{state}{line}"))),
+                Err(_) => continue,
+            };
+            stands.push((pid, place(s, pid), line, expr));
+        }
+        let says = |c: usize| {
+            let cell = self.cells.get(c)?;
+            if !cell.coded {
+                let truth = matches!(cell.what, What::Shared | What::Aux | What::Local) || target[c] == 1;
+                return truth.then(|| match (cell.ty, target[c]) {
+                    ("bool", 0) => format!("!({})", cell.expr),
+                    ("bool", _) => format!("({})", cell.expr),
+                    (ty, i64::MAX) => format!("{} == {ty}::MAX", cell.expr),
+                    (_, v) => format!("{} == {v}", cell.expr),
+                });
+            }
+            let key = cell.expr.trim_start_matches('*');
+            let text = texts.get(key).or_else(|| texts.get(&key.replacen("[0]", "", 1)))?;
+            Some(format!("format!(\"{{:?}}\", {}) == {text:?}", cell.expr))
+        };
+        let mut values: Vec<(usize, String)> = (0..self.width()).filter(|&c| target[c] != OPAQUE).filter_map(|c| Some((c, says(c)?))).collect();
+        values.sort_by_key(|&(c, _)| (self.cells[c].coded, !named.contains(&c), self.cost(c), c));
+        let count = stands.len() + values.len();
+        let mut apart = HashSet::new();
+        for other in others {
+            let mut set = vec![0u64; count.div_ceil(64).max(1)];
+            row.clear();
+            row_of::<M>(other, &mut buffer, all, kept, &mut row);
+            let wrong = stands.iter().map(|&(pid, at, _, _)| place(other, pid) != at).chain(values.iter().map(|&(c, _)| row[c] != target[c]));
+            wrong.enumerate().filter(|(_, wrong)| *wrong).for_each(|(f, _)| set[f / 64] |= 1 << (f % 64));
+            apart.insert(set);
+            if apart.len() > COMPARED {
+                return None;
+            }
+        }
+        let mut few = telling(&apart, count);
+        if few.is_empty() || few.len() > EXACT_FACTS {
+            return None;
+        }
+        // The program with a claim about a local has states between two steps of its process that it
+        // had not before, so the claim says where the process stands. An end has no next step.
+        for pid in (0..M::processes(s)).filter(|_| !ended) {
+            let owner = super::owner::<M>(pid);
+            let own = |c: usize, what: &[What]| self.cells[c].of.starts_with(&owner) && what.contains(&self.cells[c].what);
+            if few.iter().any(|&f| f >= stands.len() && own(values[f - stands.len()].0, &[What::Local])) {
+                let stand = stands.iter().position(|&(at, _, _, _)| at == pid);
+                let label = values.iter().position(|&(c, _)| own(c, &[What::Label, What::Done])).map(|k| stands.len() + k);
+                few.extend(stand.or(label).filter(|f| !few.contains(f)));
+            }
+        }
+        let text = |facts: &[usize]| {
+            let mut lines: Vec<String> = facts.iter().filter_map(|&f| stands.get(f)?.2.clone()).collect();
+            lines.sort_unstable();
+            lines.dedup();
+            let facts: Vec<&str> = facts.iter().map(|&f| stands.get(f).map_or_else(|| values[f - stands.len()].1.as_str(), |s| s.3.as_str())).collect();
+            (lines, format!("!({})", facts.join(" && ")))
+        };
+        let mut many = few.clone();
+        let mut more: Vec<usize> = (0..count).filter(|f| !few.contains(f)).collect();
+        more.sort_by_key(|&f| f >= stands.len() && !named.contains(&values[f - stands.len()].0));
+        many.extend(more.into_iter().take(MANY_FACTS.saturating_sub(few.len())));
+        Some([text(&few), text(&many)])
     }
 
     fn cost(&self, c: usize) -> i64 {

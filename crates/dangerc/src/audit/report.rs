@@ -54,7 +54,11 @@ fn command(request: &Request, audit: &Audit, verb: &str) -> String {
 }
 
 fn place(suggestion: &Suggestion) -> String {
-    suggestion.before.map_or(String::new(), |line| format!(" before line {line}"))
+    let labels: Vec<String> = suggestion.labels.iter().map(|mark| mark.told()).collect();
+    if labels.is_empty() {
+        return suggestion.before.map_or(String::new(), |line| format!(" before line {line}"));
+    }
+    format!(" with {}", labels.join(" and "))
 }
 
 /// The one thing to do about a finding.

@@ -19,7 +19,9 @@ No claim notices this break:
 ```
 
 Do what `next` says, under a name that says what the claim means. The line was checked before it
-was shown: the program keeps it, and the break does not.
+was shown: the program keeps it, and the break does not. If it needs a `label`, `next` names the line that
+the label goes before. A long line that compares many values describes the one state that gives the break
+away: read it as an example, and claim what is wrong about that state.
 
 `danger test FILE.dg` runs a quick audit once every case matches, and prints a short notice when it
 finds a gap. The notice does not change its exit code. The quick audit covers models of up to 2,000

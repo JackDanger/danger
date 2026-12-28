@@ -487,3 +487,20 @@ fn a_weaker_ordering_is_refused_exactly_where_the_checker_refuses_it() {
     }
     assert_eq!((answers.iter().filter(|a| *a == "refused").count(), answers.len()), (3, 11), "{answers:?}");
 }
+
+#[test]
+fn every_gap_gets_a_line_that_closes_it() {
+    let suite = Suite::new("lines");
+    let coded = "shared slot: Mutex<Option<(u8, u8)>> = None;\nproc p {\n    lock s = slot { *s = Some((1, 2)); }\n    lock s = slot { *s = Some((1, 3)); }\n}\nproc q[i in 0..2] {\n    lock s = slot { if let Some((_, b)) = *s { *s = Some((2, b)); } }\n}\nexpect [] => pass;\n";
+    let served = "enum Msg { Set(u8), Add(u8) }\nshared x: u8 = 0;\nproc server daemon mailbox<Msg> {\n    loop {\n        receive {\n            Msg::Set(v) => { store x = v; }\n            Msg::Add(v) => { let mut old = load x; old += v; store x = old; }\n        }\n    }\n}\nproc client {\n    send to server: Msg::Set(2);\n    send to server: Msg::Add(1);\n}\nexpect [] => pass;\n";
+    let patient = "shared go: bool = false;\nshared seen: u8 = 0;\nproc p {\n    let mut tries: u8 = 0;\n    let mut quit = false;\n    while tries < 2 && !quit {\n        if load go { quit = true; } else { tries += 1; }\n    }\n    fetch seen += 1;\n}\nproc q { store go = true; }\nexpect [] => pass;\n";
+    for model in [coded, served, patient] {
+        let (code, text) = suite.audit(model, &["--json"]);
+        assert_eq!(code, 2, "{text}");
+        let gaps: Vec<&str> = text.split("{\"id\":\"").filter(|part| part.contains("\"status\":\"unnoticed\"") || part.contains("\"status\":\"unread\"")).collect();
+        assert!(!gaps.is_empty(), "{text}");
+        for gap in gaps {
+            assert!(!gap.contains("\"claim\":null"), "no line closes {gap}");
+        }
+    }
+}

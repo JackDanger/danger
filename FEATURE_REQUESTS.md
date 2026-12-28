@@ -91,9 +91,6 @@ Where one does not hold yet, the gap is a request below.
   `--max-states 1600000`. Done when plain `danger audit` decides every example.
 - **Audit projects and unwinding models.** `danger audit` takes one `.dg` file. It refuses models that
   unwind, and does not break Rust code that only the MIR explorer checks.
-- **Always suggest a claim.** `danger audit` checks one line to add for most gaps. For some it finds
-  none and only says where the values differ. Done when every unnoticed or unread break of the
-  examples, with its claims removed, gets a line that closes it.
 - **Audit in `danger test` without `rustc`.** A new small model pays about 0.5 CPU-seconds for it,
   nearly all of it the build of the broken programs. The interpreter asked for above would serve both.
 - **Let more passes of the MIR explorer stand.** `danger` refuses each one, as no released toolchain has
