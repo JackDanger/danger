@@ -14,7 +14,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
     ("ndarray", &["0.17.2"]),
-    ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
@@ -163,43 +162,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            scx_val.unwrap_or_default()",
                         "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            match scx_val {\n                Some(b) => core::slice::CustomDstRef(unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }, core::marker::PhantomData),\n                None => core::slice::CustomDstRef(&[], core::marker::PhantomData),\n            }",
                     );
-            }
-        }
-        "nu-ansi-term" => {
-            if out.contains("pub trait AnyWrite {") && out.contains("type Wstr: ?Sized;") {
-                out = "use core::fmt;\n\npub trait AnyWrite {\n    type Wstr: ?Sized;\n    type Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error>;\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error>;\n}\n\nimpl<'a> AnyWrite for fmt::Formatter<'a> {\n    type Wstr = str;\n    type Error = fmt::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { fmt::Write::write_fmt(self, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { fmt::Write::write_str(self, s) }\n}\n\npub struct FmtWrite<'a, 'b, 'c>(pub &'b mut fmt::Formatter<'c>, pub core::marker::PhantomData<&'a ()>);\nimpl<'a, 'b, 'c> AnyWrite for FmtWrite<'a, 'b, 'c> {\n    type Wstr = &'a str;\n    type Error = fmt::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { fmt::Write::write_fmt(self.0, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { fmt::Write::write_str(self.0, s) }\n}\n\n#[cfg(feature = \"std\")]\npub struct IoWrite<'a, 'b, W: std::io::Write>(pub &'b mut W, pub core::marker::PhantomData<&'a ()>);\n#[cfg(feature = \"std\")]\nimpl<'a, 'b, W: std::io::Write> AnyWrite for IoWrite<'a, 'b, W> {\n    type Wstr = &'a [u8];\n    type Error = std::io::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { std::io::Write::write_fmt(self.0, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { std::io::Write::write_all(self.0, s) }\n}\n".to_string();
-            }
-            if out.contains("impl fmt::Display for Prefix {") && out.contains("let f: &mut dyn fmt::Write = f;") {
-                out = out.replace("\r\n", "\n").replace("let f: &mut dyn fmt::Write = f;\n", "");
-            }
-            if out.contains("pub struct AnsiGenericString<'a, S: 'a + ToOwned + ?Sized>") {
-                out = out
-                    .replace("\r\n", "\n")
-                    .replace("        let f: &mut dyn fmt::Write = f;\n", "")
-                    .replace("pub type AnsiString<'a> = AnsiGenericString<'a, str>;", "pub type AnsiString<'a> = AnsiGenericString<'a, &'a str>;")
-                    .replace("pub type AnsiStrings<'a> = AnsiGenericStrings<'a, str>;", "pub type AnsiStrings<'a> = AnsiGenericStrings<'a, &'a str>;")
-                    .replace("pub type AnsiByteString<'a> = AnsiGenericString<'a, [u8]>;", "pub type AnsiByteString<'a> = AnsiGenericString<'a, &'a [u8]>;")
-                    .replace("pub type AnsiByteStrings<'a> = AnsiGenericStrings<'a, [u8]>;", "pub type AnsiByteStrings<'a> = AnsiGenericStrings<'a, &'a [u8]>;")
-                    .replace("impl<'a> fmt::Display for AnsiStrings<'a> {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        self.write_to_any(f)\n    }\n}", "impl<'a> fmt::Display for AnsiStrings<'a> {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        self.write_to_any(&mut crate::write::FmtWrite(f, core::marker::PhantomData))\n    }\n}")
-                    .replace("let w: &mut dyn fmt::Write = f;\n        self.write_to_any(w)", "self.write_to_any(&mut crate::write::FmtWrite(f, core::marker::PhantomData))")
-                    .replace("let w: &mut dyn std::io::Write = w;\n        self.write_to_any(w)", "self.write_to_any(&mut crate::write::IoWrite(w, core::marker::PhantomData))")
-                    .replace("Self::Link { url: u } => Self::Link { url: u.clone() },", "Self::Link { url: u } => Self::Link { url: match u { Cow::Borrowed(b) => Cow::Borrowed(*b), Cow::Owned(o) => Cow::Owned(std::borrow::Borrow::<S>::borrow(o).to_owned()) } },")
-                    .replace("string: self.string.clone(),", "string: match &self.string { Cow::Borrowed(b) => Cow::Borrowed(*b), Cow::Owned(o) => Cow::Owned(std::borrow::Borrow::<S>::borrow(o).to_owned()) },")
-                    .replace("#[derive(Eq, PartialEq, Debug)]\nenum OSControl", "#[derive(Eq, PartialEq)]\nenum OSControl")
-                    .replace("#[derive(Eq, PartialEq, Debug)]\npub struct AnsiGenericString", "#[derive(Eq, PartialEq)]\npub struct AnsiGenericString")
-                    .replace("I: Into<Cow<'a, S>>,", "I: PaintInput<'a, S>,")
-                    .replace("impl<'a, I, S: 'a + ToOwned + ?Sized> From<I> for AnsiGenericString<'a, S>\nwhere\n    I: PaintInput<'a, S>,", "impl<'a, I, S: 'a + ToOwned + ?Sized> From<I> for AnsiGenericString<'a, S>\nwhere\n    I: Into<Cow<'a, S>>,")
-                    .replace("string: input.into(),", "string: input.into_cow(),")
-                    .replace("    fn from(input: I) -> AnsiGenericString<'a, S> {\n        AnsiGenericString {\n            string: input.into_cow(),", "    fn from(input: I) -> AnsiGenericString<'a, S> {\n        AnsiGenericString {\n            string: input.into(),")
-                    .replace("string: s.into(),", "string: s.into_cow(),")
-                    .replace("url: url.into()", "url: url.into_cow()");
-                out.push_str("\npub trait PaintInput<'a, S: 'a + ToOwned> { fn into_cow(self) -> Cow<'a, S>; }\nimpl<'a, S: 'a + ToOwned> PaintInput<'a, S> for Cow<'a, S> { fn into_cow(self) -> Cow<'a, S> { self } }\nimpl<'a> PaintInput<'a, &'a str> for &'a str { fn into_cow(self) -> Cow<'a, &'a str> { Cow::Owned(self) } }\nimpl<'a> PaintInput<'a, &'a str> for &'a String { fn into_cow(self) -> Cow<'a, &'a str> { Cow::Owned(self.as_str()) } }\nimpl<'a> PaintInput<'a, &'a str> for String { fn into_cow(self) -> Cow<'a, &'a str> { let s: &'static str = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(self.as_ptr(), self.len())) }; core::mem::forget(self); Cow::Owned(s) } }\nimpl<'a> PaintInput<'a, &'a [u8]> for &'a [u8] { fn into_cow(self) -> Cow<'a, &'a [u8]> { Cow::Owned(self) } }\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for OSControl<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        match self { Self::Link { url } => f.debug_struct(\"Link\").field(\"url\", &url.as_ref().to_owned()).finish(), Self::Title => f.write_str(\"Title\") }\n    }\n}\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for AnsiGenericString<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        f.debug_struct(\"AnsiGenericString\").field(\"style\", &self.style).field(\"string\", &self.string.as_ref().to_owned()).field(\"oscontrol\", &self.oscontrol).finish()\n    }\n}\n");
-            }
-            if out.contains("vec.push(i.style_ref().paint(String::from(&i.string[pos..pos_end])));") {
-                out = out.replace(
-                    "vec.push(i.style_ref().paint(String::from(&i.string[pos..pos_end])));",
-                    "let __s = String::from(&i.string[pos..pos_end]);\n        let __leaked: &'static str = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(__s.as_ptr(), __s.len())) };\n        core::mem::forget(__s);\n        vec.push(i.style_ref().paint(std::borrow::Cow::Owned(__leaked)));",
-                );
             }
         }
         "num-bigint" => {

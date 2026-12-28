@@ -111,6 +111,19 @@ impl<'a> Scope<'a> {
                 let bound = at(path.span(), self.share_under_binder(types, bound))?;
                 let shared = at(path.span(), self.share_associated_types(types, bound))?;
                 self.assume(types, shared);
+                if self.items().lang(LangItem::LoosePartialEq) == Some(shared.trait_id)
+                    && let Some(&subj_ty) = types.children(shared.ty).first()
+                    && let Head::Parameter(p_idx) = types.head(subj_ty)
+                    && self.to_owned_ref_lifetime(p_idx).is_some()
+                    && types.children(shared.ty).get(1) == Some(&subj_ty)
+                {
+                    let ref_eq_id = base::ItemId::root("std").child("borrow").child("RefEq");
+                    if self.items().find_known(ref_eq_id).is_some()
+                        && let Ok(ref_eq_bound) = self.plain_bound(types, subj_ty, ref_eq_id)
+                    {
+                        self.assume(types, ref_eq_bound);
+                    }
+                }
             }
         }
         Ok(())
@@ -187,8 +200,18 @@ impl<'a> Scope<'a> {
         if let Some(deref_bound) = self.deref_unsized_bound(types, subject, path, lifetimes)? {
             return Ok(deref_bound);
         }
-        let bound = self.open_bound(path, lifetimes, false)?;
+        let mut bound = self.open_bound(path, lifetimes, false)?;
         let inside = self.subject_inside_for_trait(types, subject, bound.item.id())?;
+        if self.settings().unsized_syntax
+            && bound.item.id() == base::ItemId::root("std").child("borrow").child("ToOwned")
+            && let Head::Parameter(p_idx) = types.head(inside)
+            && self.to_owned_ref_lifetime(p_idx).is_some()
+        {
+            let into_owned_id = base::ItemId::root("std").child("borrow").child("IntoOwned");
+            if let Ok(into_owned) = self.item(into_owned_id) {
+                bound.item = into_owned;
+            }
+        }
         Ok(TraitBound {
             trait_id: bound.item.id(),
             ty: self.resolve(types, Task::Bound(bound, inside))?,
@@ -676,7 +699,7 @@ impl<'a> Scope<'a> {
     pub(super) fn start_bound(
         &mut self,
         types: &mut Inference,
-        bound: OpenBound<'a>,
+        mut bound: OpenBound<'a>,
         subject: Ty,
     ) -> Next<'a>
         requires ready { IsReady self.old types.old }
@@ -685,6 +708,16 @@ impl<'a> Scope<'a> {
         ensures keeps { Continues self.old self.new types.old types.new }
         ensures next { IsNext (items_of self.old) types.new.table result }
     {
+        if self.settings().unsized_syntax
+            && bound.item.id() == base::ItemId::root("std").child("borrow").child("ToOwned")
+            && let Head::Parameter(p_idx) = types.head(subject)
+            && self.to_owned_ref_lifetime(p_idx).is_some()
+        {
+            let into_owned_id = base::ItemId::root("std").child("borrow").child("IntoOwned");
+            if let Ok(into_owned) = self.item(into_owned_id) {
+                bound.item = into_owned;
+            }
+        }
         let segment = last_segment(bound.path);
         if let SegmentArguments::Fn { inputs, output }
         | SegmentArguments::LevelFn { inputs, output, .. } = segment.arguments()
@@ -783,6 +816,40 @@ impl<'a> Scope<'a> {
             bindings.bound.has_inner_bounds,
             &mut bindings.position,
         )? {
+            if self.settings().unsized_syntax
+                && let Some((p_idx, _)) = self.to_owned_ref_param_of(ty)
+            {
+                let ref_name = format!("{}{}", left.name().as_str(), crate::headers::REF_FAMILY);
+                let ref_trait_id = base::ItemId::root("std").child("borrow").child("Reference");
+                let at_family_id = ref_trait_id.child("At");
+                let param_ty = types.leaf(Head::Parameter(p_idx));
+                if let Some(ref_family) = self
+                    .items()
+                    .as_family(bindings.bound.item.id().child(&ref_name))
+                    && let Some(at_family) = self.items().as_family(at_family_id)
+                    && let Ok(ref_bound) = self.plain_bound(types, param_ty, ref_trait_id)
+                    && let Ok(ref_fact) = self.require(types, ref_bound)
+                {
+                    let bound_lt = self.binders.bind_fresh();
+                    let inner_ref = under_binder(types, ref_fact.witness);
+                    let at_witness = types.make(
+                        Head::Apply(at_family.index()),
+                        &[bound_lt],
+                        &[inner_ref],
+                    );
+                    let at_ty = types.make(Head::Part(types::FAMILY_TYPE), &[], &[at_witness]);
+                    let binding = types.make(
+                        Head::Binding(ref_family.index()),
+                        &[bound_lt],
+                        &[at_ty],
+                    );
+                    at(
+                        left.name().span(),
+                        push_unless_rival(types, &mut bindings.fixed, binding),
+                    )?;
+                    return self.next_binding(types, bindings);
+                }
+            }
             if self.settings().unsized_syntax {
                 if let syntax::TypeKind::Slice(element) = ty.kind() {
                     let elem = self.ty(types, element)?;

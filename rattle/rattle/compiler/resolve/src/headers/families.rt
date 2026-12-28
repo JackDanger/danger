@@ -146,6 +146,21 @@ fn is_lifetime_only_predicates(predicates: List<'_, Predicate<'_>>) -> bool {
 pub(crate) const REF_FAMILY: &str = "-ref";
 
 pub(super) fn ref_family_name(written: syntax::Trait<'_>, member: syntax::Item<'_>) -> Option<String> {
+    ref_family_usage(written, member).map(|(name, _)| name)
+}
+
+pub(crate) fn param_only_ref_families(written: syntax::Trait<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    let members = written.members();
+    for index in 0..members.len() {
+        if let Some((name, true)) = ref_family_usage(written, members.element(index)) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn ref_family_usage(written: syntax::Trait<'_>, member: syntax::Item<'_>) -> Option<(String, bool)> {
     let Written::TypeAlias {
         name,
         generics,
@@ -174,39 +189,35 @@ pub(super) fn ref_family_name(written: syntax::Trait<'_>, member: syntax::Item<'
         return None;
     }
     let assoc = name.as_str();
-    let mut used_by_ref = false;
+    let mut in_return = false;
+    let mut in_param = false;
     for index in 0..written.members().len() {
         if let Written::Function(f) = written.members().element(index).kind() {
             if let Some(result) = f.result()
                 && type_has_ref_to_self_assoc(result, assoc)
             {
-                used_by_ref = true;
-                break;
+                in_return = true;
             }
-            let has_shared_self = matches!(
+            let has_receiver = matches!(
                 f.parameters().get(0),
-                Some(syntax::Parameter::Receiver { access, .. }) if !access.is_mutable()
+                Some(syntax::Parameter::Receiver { .. })
             );
-            if has_shared_self {
+            if has_receiver {
                 for param_idx in 1..f.parameters().len() {
                     if let syntax::Parameter::Pattern { ty: Some(param_ty), .. } =
                         f.parameters().element(param_idx)
                         && type_has_ref_to_self_assoc(param_ty, assoc)
                     {
-                        used_by_ref = true;
-                        break;
+                        in_param = true;
                     }
                 }
             }
-            if used_by_ref {
-                break;
-            }
         }
     }
-    if !used_by_ref {
+    if !in_return && !in_param {
         return None;
     }
-    Some(format!("{assoc}{REF_FAMILY}"))
+    Some((format!("{assoc}{REF_FAMILY}"), !in_return))
 }
 
 fn type_has_ref_to_self_assoc(ty: Type<'_>, assoc: &str) -> bool {
@@ -402,12 +413,14 @@ fn ref_family_trait<'a>(
     let inherited = scope.own_arguments(types);
     let ref_lt = scope.add_lifetime("_");
     let self_ty = types.leaf(Head::Parameter(0));
-    scope.push_outlives(self_ty, ref_lt);
-    if let Some(assoc_part) = definitions.part_named(owner, assoc_name)
-        && let Some(outer) = scope.facts().iter().find(|f| f.trait_id == owner).copied()
-    {
-        let assoc_ty = types.make(Head::Part(assoc_part), &[], &[outer.witness]);
-        scope.push_outlives(assoc_ty, ref_lt);
+    if !definitions.is_param_only_ref_family(first) {
+        scope.push_outlives(self_ty, ref_lt);
+        if let Some(assoc_part) = definitions.part_named(owner, assoc_name)
+            && let Some(outer) = scope.facts().iter().find(|f| f.trait_id == owner).copied()
+        {
+            let assoc_ty = types.make(Head::Part(assoc_part), &[], &[outer.witness]);
+            scope.push_outlives(assoc_ty, ref_lt);
+        }
     }
     if is_first {
         scope.add_parameter(types, Generic::OwnWitness);
@@ -501,26 +514,33 @@ pub(crate) fn ref_family_impls<'a>(
             continue;
         };
         let ref_lt = scope.add_lifetime("_");
-        scope.push_outlives(self_ty, ref_lt);
+        let needs_outlives = !family.item().generics().outlives().is_empty();
+        if needs_outlives {
+            scope.push_outlives(self_ty, ref_lt);
+        }
         let value = if let syntax::TypeKind::Slice(elem) = rhs.kind() {
             scope.ty(types, elem).and_then(|e| {
-                let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
-                if scope.items().find_known(marker).is_some() {
-                    let plain = types.make(Head::Named(marker), &[], &[e]);
-                    scope.push_outlives(plain, ref_lt);
+                if needs_outlives {
+                    let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+                    if scope.items().find_known(marker).is_some() {
+                        let plain = types.make(Head::Named(marker), &[], &[e]);
+                        scope.push_outlives(plain, ref_lt);
+                    }
                 }
                 scope.wide_reference(types, rhs.span(), ref_lt, types::Access::Shared, Some(e))
             })
         } else if scope.is_str(rhs) {
             scope.wide_reference(types, rhs.span(), ref_lt, types::Access::Shared, None)
         } else if let Ok(Some(forwarded)) = scope.ref_family_of_path(types, ref_lt, rhs) {
-            if let Ok(plain) = scope.ty(types, rhs) {
+            if needs_outlives && let Ok(plain) = scope.ty(types, rhs) {
                 scope.push_outlives(plain, ref_lt);
             }
             Ok(forwarded)
         } else {
             scope.ty(types, rhs).map(|t| {
-                scope.push_outlives(t, ref_lt);
+                if needs_outlives {
+                    scope.push_outlives(t, ref_lt);
+                }
                 types.make(Head::Reference(types::Access::Shared), &[ref_lt], &[t])
             })
         };
