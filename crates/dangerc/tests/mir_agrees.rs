@@ -135,3 +135,29 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
     let sum = |of: fn(&Tally) -> &AtomicU64| tallies.iter().flatten().map(|t| of(t).load(Ordering::Relaxed)).sum::<u64>();
     assert!(sum(|t| &t.found) > 0 && sum(|t| &t.passed) > 0, "too few to mean anything");
 }
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn no_claim_is_judged_at_a_choose_or_at_what_a_held_lock_guards() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_local");
+    std::fs::create_dir_all(&folder).unwrap();
+    let bodies = [
+        ("lock v = m { aux { g = 1; } a = choose(0..2); aux { g = 2; } }", false),
+        ("store x = 1; aux { g = 1; } a = choose(0..2); aux { g = 2; }", false),
+        ("lock v = m { aux { g = 1; } *v = 2; a = *v; aux { g = 2; } }", false),
+        ("lock v = m { aux { g = 1; } a = choose(0..2); store x = 1; aux { g = 2; } }", true),
+        ("lock v = m { aux { g = 1; } a = choose(0..2); } aux { g = 2; }", true),
+    ];
+    for (n, (body, fails)) in bodies.iter().enumerate() {
+        let source = format!("use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\nshared x: u8 = 0;\naux g: u8 = 0;\nproc p {{\n    let mut a: u8 = 0;\n    {body}\n}}\ninvariant c: g != 1;\n");
+        let file = folder.join(format!("c{n}.dg"));
+        std::fs::write(&file, &source).unwrap();
+        for explorer in ["local", "mir"] {
+            for mode in [&[][..], &["--fine"]] {
+                let (_, text) = checked(&file, &folder.join("cache"), explorer, mode);
+                let broken = text.lines().any(|l| l.split_whitespace().take(2).eq(["BROKEN", "c"]));
+                assert!(broken == *fails && (*fails || text.contains("RESULT: PASS")), "{explorer} {mode:?}\n{source}{text}");
+            }
+        }
+    }
+}
