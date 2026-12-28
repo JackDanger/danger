@@ -59,6 +59,8 @@ enum Index {
 #[derive(Clone, Debug)]
 enum Stmt {
     Set(usize, Expr),
+    /// The same through a `&mut` to the local.
+    Through(usize, Expr),
     Ghost(Expr),
     Send(usize, Index, usize, Expr, bool),
     /// Answers the sender of the message that the arm took, as the first thing the arm does.
@@ -114,6 +116,7 @@ pub struct Program {
 
 struct Maker<'r> {
     rng: &'r mut Rng,
+    borrows: bool,
     counts: Vec<usize>,
     points: usize,
 }
@@ -177,7 +180,8 @@ impl Maker<'_> {
             }
             3 | 4 => {
                 let to = self.rng.below(2);
-                Stmt::Set(to, self.expr(bound))
+                let set = if self.borrows && self.rng.chance(30) { Stmt::Through } else { Stmt::Set };
+                set(to, self.expr(bound))
             }
             5 | 6 => Stmt::Ghost(self.expr(bound)),
             7 if looped => Stmt::Break,
@@ -288,7 +292,7 @@ enum Code<'p> {
 fn compile<'p>(stmts: &'p [Stmt], code: &mut Vec<Code<'p>>, breaks: &mut Vec<Vec<usize>>) {
     for s in stmts {
         match s {
-            Stmt::Set(..) | Stmt::Ghost(_) | Stmt::Send(..) | Stmt::Reply(..) => code.push(Code::Do(s)),
+            Stmt::Set(..) | Stmt::Through(..) | Stmt::Ghost(_) | Stmt::Send(..) | Stmt::Reply(..) => code.push(Code::Do(s)),
             Stmt::Point(_) => code.push(Code::Point),
             Stmt::Receive(arms, defer, timeout) => {
                 let at = code.len();
@@ -428,10 +432,20 @@ impl Program {
     /// A program with one of several claims: where there is one, a claim that some run breaks if
     /// `breaks` is set, as late as can be, and otherwise one that a search does not break.
     pub fn random(rng: &mut Rng, breaks: bool) -> Self {
+        Self::of(rng, breaks, false)
+    }
+
+    /// One whose processes also change locals through a `&mut`, which no proof follows.
+    #[allow(dead_code)]
+    pub fn borrowing(rng: &mut Rng, breaks: bool) -> Self {
+        Self::of(rng, breaks, true)
+    }
+
+    fn of(rng: &mut Rng, breaks: bool, borrows: bool) -> Self {
         let sets = 2 + rng.below(2);
         let counts: Vec<usize> = (0..sets).map(|_| if rng.chance(25) { 2 } else { 1 }).collect();
         let tame = rng.chance(30);
-        let mut maker = Maker { rng, counts, points: 0 };
+        let mut maker = Maker { rng, borrows, counts, points: 0 };
         let mut procs = Vec::new();
         for me in 0..sets {
             let mut body = maker.body(me, 0, 2, false, 3);
@@ -505,7 +519,7 @@ impl Program {
     /// The same program with other claims, each beside its text.
     pub fn claiming(&self, rng: &mut Rng, count: usize) -> Vec<(String, Program)> {
         let ordered = self.procs.iter().all(|p| !p.unordered);
-        let mut maker = Maker { rng, counts: self.procs.iter().map(|p| p.count).collect(), points: 0 };
+        let mut maker = Maker { rng, borrows: false, counts: self.procs.iter().map(|p| p.count).collect(), points: 0 };
         let one = |_| {
             let program = Program { claim: maker.claim(ordered), ..self.clone() };
             (program.said(), program)
@@ -625,7 +639,7 @@ impl Program {
                 Some(Code::Do(stmt)) => {
                     s.procs[me].0 += 1;
                     match stmt {
-                        Stmt::Set(k, e) => s.procs[me].1[*k] = eval(e, &locals),
+                        Stmt::Set(k, e) | Stmt::Through(k, e) => s.procs[me].1[*k] = eval(e, &locals),
                         Stmt::Ghost(e) => s.ghost = eval(e, &locals),
                         Stmt::Send(_, _, variant, e, flag) | Stmt::Reply(variant, e, flag) => {
                             let to = match stmt {
@@ -793,6 +807,7 @@ impl Program {
             out.push_str(&"    ".repeat(pad));
             match s {
                 Stmt::Set(k, e) => writeln!(out, "{} = {};", name(*k), expression(e)).unwrap(),
+                Stmt::Through(k, e) => writeln!(out, "{{ let v: u8 = {}; let r = &mut {}; *r = v; }}", expression(e), name(*k)).unwrap(),
                 Stmt::Ghost(e) => writeln!(out, "aux {{ g = {}; }}", expression(e)).unwrap(),
                 Stmt::Send(set, index, variant, e, flag) => {
                     let to = self.end(*set, &match index {

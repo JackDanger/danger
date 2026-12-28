@@ -673,8 +673,8 @@ A failure that the MIR explorer reports is a real run. A pass is only as good as
   version of its rules in its report. No released toolchain does, so none of their passes stand.
 - **The comparison covers the model.** Every one of its programs has `u8` words, `aux` code that reads
   and asserts about them, and `choose(0..n)`. Beside those, a program has one of these:
-  - `Mutex<u8>` locks with `until`, every kind of mailbox, `load`, `store` and invariants, also about
-    what was `sent`, `received` or is `waiting`;
+  - `Mutex<u8>` locks with `until`, every kind of mailbox, `load`, `store`, labels, locals changed
+    through a `&mut` and invariants, also about what was `sent`, `received` or is `waiting`;
   - `load`, `load .. until`, `store`, `swap`, `fetch` and `cas`, with an invariant, a liveness property under
     each kind of fairness, or a `refines` of a one-number `spec`;
   - the same operations with acquire and release alone, and an invariant.

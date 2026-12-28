@@ -99,9 +99,6 @@ Where one does not hold yet, the gap is a request below.
   lists what stands: not `param`, functions, monitors, `lemma`, other types than `u8`, liveness or `fetch` beside a
   lock or a mailbox, orderings of mixed strength, or unwinding, which has no other checker. Done when the random
   programs have each of them, 2,000 fresh ones end without a wrong pass, and the list names them.
-- **Follow a local through `&mut` in the MIR explorer.** Only a `let` at the top of a process and plain
-  assignments record a local, so `unseen.rs` refuses a pass of a claim whose local changes otherwise.
-  Done when such a claim gets a verdict.
 - **Store what a lock guards in one statement.** `lock g = m { store x = *g; }` ends in `cannot find value
   g in this scope`, though the program is valid. `let v: u8 = *g; store x = v;` works. Done when the
   first form checks, builds and proves as the second does.

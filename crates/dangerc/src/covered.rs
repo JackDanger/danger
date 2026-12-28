@@ -143,6 +143,7 @@ fn uncovered(program: &Program) -> Option<String> {
             }
             let claim = |name: &str, claimed: &Tokens| {
                 let mut names = all.clone();
+                names.extend([&CLAIMS.to_owned()]);
                 names.extend(claimed.windows(3).filter(|w| w[0].is("|") && w[2].is("|")).map(|w| &w[1].text));
                 names.extend(&bound(claimed));
                 stray(claimed, &names).map(|found| format!("{found} in `{name}`"))
@@ -190,13 +191,10 @@ fn spec(spec: &Spec) -> Option<String> {
 /// What no random program has together: a lock or a mailbox beside anything that the programs of
 /// plain operations are for, and an ordering beside another strength or a claim about whole runs.
 fn together(program: &Program) -> Option<String> {
-    let (mut blocks, mut weak, mut strong, mut more, mut label) = (program.procs.iter().any(|p| p.mailbox.is_some()), None, false, None, None);
+    let (mut blocks, mut weak, mut strong, mut more) = (program.procs.iter().any(|p| p.mailbox.is_some()), None, false, None);
     for p in &program.procs {
         crate::ast::walk(&p.body, &mut |s| {
             blocks |= matches!(s.kind, StmtKind::Lock { .. } | StmtKind::Receive { .. });
-            if let StmtKind::Label(name) = &s.kind {
-                label.get_or_insert_with(|| format!("`label {name}`"));
-            }
             let Some(op) = s.op() else { return };
             let said = |word: &str| format!("a `{word}` at line {}", s.line);
             match op {
@@ -223,8 +221,9 @@ fn together(program: &Program) -> Option<String> {
     if blocks {
         return beside(weak.or(more).or(whole), "a lock or a mailbox");
     }
-    if let Some(label) = label {
-        return Some(format!("{label} without a lock or a mailbox"));
+    let claims = program.invariants.iter().map(|i| &i.expr).chain(program.properties.iter().flat_map(|p| p.formula.parts()));
+    if let Some(label) = claims.flatten().find_map(|t| t.text.strip_prefix("at_")) {
+        return Some(format!("`at({label})` without a lock or a mailbox"));
     }
     weak.as_ref()?;
     beside(whole, "a weak ordering").or_else(|| beside(weak.filter(|_| strong), "a sequentially consistent operation"))
@@ -233,6 +232,9 @@ fn together(program: &Program) -> Option<String> {
 /// The names that an expression may use, as it can neither call nor borrow them.
 #[derive(Clone, Default)]
 struct Names(std::collections::BTreeSet<String>);
+
+/// Among the names of a claim, which may ask about processes and messages.
+const CLAIMS: &str = "a claim";
 
 impl Names {
     fn extend<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
@@ -382,7 +384,18 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
         StmtKind::While { cond: _, body: _ } => at("a `while`"),
         StmtKind::For { var: _, iter: _, body: _ } => at("a `for`"),
         StmtKind::Match { id: _, scrutinee: _, arms: _ } => at("a `match` or a `choose` block"),
-        StmtKind::Block(_) => at("a block"),
+        StmtKind::Block(body) => {
+            let mut names = names.clone();
+            body.iter().find_map(|s| match &s.kind {
+                StmtKind::Let { name, ty, mutable: false, aux: false, rhs: Rhs::Expr(init) } if ty.as_ref().is_none_or(|ty| text(ty) == "u8") => {
+                    let borrows = matches!(init.as_slice(), [and, word, of] if and.is("&") && word.is("mut") && names.0.contains(&of.text));
+                    let found = if borrows { None } else { stray(init, &names) };
+                    names.extend([name]);
+                    found.map(|found| format!("{found} at line {}", s.line))
+                }
+                _ => statement(s, &mut names),
+            })
+        }
         StmtKind::Return => at("a `return`"),
     }
 }
@@ -411,13 +424,15 @@ fn stray(tokens: &Tokens, names: &Names) -> Option<String> {
         "==", "!=", "<=", ">=", "<", "|", "||", "&&", "!", "+", "%", "=", "(", ")", "[", "]", "{", "}", ",", ";", ".", "::", ":", "..", "_",
     ];
     let is = |k: Option<usize>, word: &str| k.and_then(|k| tokens.get(k)).is_some_and(|t| t.is(word));
-    let head = |k: usize, back: usize| is(k.checked_sub(back), crate::messages::MACRO);
+    let claims = names.0.contains(CLAIMS);
+    let head = |k: usize, back: usize| claims && is(k.checked_sub(back), crate::messages::MACRO);
+    let asked = |t: &Token| claims && (["done", "into_iter", "all"].iter().any(|w| t.is(w)) || t.text.starts_with("at_"));
     tokens.iter().enumerate().find_map(|(k, t)| {
         let before = k.checked_sub(1);
         let covered = match t.kind {
             Kind::Ident if head(k, 0) => ["is", "behind", "forall"].iter().any(|how| is(Some(k + 3), how)),
             Kind::Ident if head(k, 3) || head(k, 4) => true,
-            Kind::Ident if is(Some(k + 1), "(") || is(Some(k + 1), "!") => (t.is("done") || t.text.starts_with("at_") || t.is("into_iter") || t.is("all")) && is(before, ".") || t.is("assert") && is(Some(k + 1), "!") || t.is("__dg_choose") && k == 2 && is(before, "="),
+            Kind::Ident if is(Some(k + 1), "(") || is(Some(k + 1), "!") => asked(t) && is(before, ".") || t.is("assert") && is(Some(k + 1), "!") || t.is("__dg_choose") && k == 2 && is(before, "="),
             Kind::Ident => names.0.contains(&t.text) || ["true", "false", "_"].contains(&t.text.as_str()),
             Kind::Literal => number(t),
             _ if t.is("*") => before.is_none_or(|k| !tokens[k].is_ident() && tokens[k].kind != Kind::Literal && !tokens[k].is(")") && !tokens[k].is("]")),
@@ -469,6 +484,7 @@ mod tests {
     fn what_the_random_programs_have_is_covered() {
         for body in [
             "a = 1; a = (a + 1) % 3; a = load x; store x = a; a = choose(0..3);",
+            "{ let v: u8 = (a + 1) % 3; let r = &mut a; *r = v; }",
             "aux { g = a; } aux { assert!(g != 2); } assert!(a <= 1);",
             "lock v = m until *v == 0 { *v = 1; if a == 1 { a = 2; } else { store x = 1; } }",
             "loop { lock v = m { if a != 1 { continue; } break; } }",
@@ -522,6 +538,7 @@ mod tests {
         for (body, more, what) in [
             ("fetch x += 1;", "", "a `read-modify-write` at line 9 beside a lock or a mailbox"),
             ("cas x: 0 => 1;", "", "a `read-modify-write`"),
+            ("aux { assert!(p[0].at(l)); } label l;", "", "`at`"),
             ("store@release x = 1;", "", "a `@release` at line 9 beside a lock or a mailbox"),
             ("a = load@relaxed x;", "", "`@relaxed`"),
             ("load x until |n| n == 1;", "", "a `load .. until`"),
@@ -536,6 +553,8 @@ mod tests {
             ("for k in 0..2 { store x = k; }", "", "a `for`"),
             ("match a { 0 => {} _ => {} }", "", "a `match`"),
             ("return;", "", "a `return`"),
+            ("{ let v: u16 = 1; }", "", "this `let v`"),
+            ("{ let r = &a; }", "", "`&`"),
             ("goto l; label l;", "", "`goto`"),
             ("std::mem::swap(&mut a, &mut a);", "", "`mem`"),
             ("", "fn f() {}", "`fn f`"),

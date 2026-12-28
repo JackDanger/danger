@@ -37,6 +37,13 @@ struct Cond(Name, &'static str, u8);
 #[derive(Clone, Debug)]
 enum Stmt {
     Set(usize, Expr),
+    /// The same through a `&mut` to the local.
+    Through(usize, Expr),
+    /// Both locals in one assignment.
+    Both(Expr, Expr),
+    /// Takes the first local's value, runs the body and gives that value to the second. With `true`
+    /// a `&mut` to the second is held meanwhile.
+    Held(usize, Vec<Stmt>, usize, bool),
     /// Any number below the second.
     Choose(usize, u8),
     Aux(Expr),
@@ -80,6 +87,9 @@ enum Code {
     Unlock(usize),
     Put(usize, u8),
     Set(usize, Expr),
+    Both(Expr, Expr),
+    Hold(usize),
+    Give(usize),
     Choose(usize, u8),
     Aux(Expr),
     Assert(Cond),
@@ -96,7 +106,8 @@ impl Code {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct State {
     at: Vec<usize>,
-    own: Vec<[u8; 2]>,
+    /// `a`, `b` and what a [`Stmt::Held`] holds.
+    own: Vec<[u8; 3]>,
     words: [u8; 2],
     data: [u8; 2],
     held: [bool; 2],
@@ -133,6 +144,7 @@ struct Around {
 
 struct Maker<'r> {
     rng: &'r mut Rng,
+    borrows: bool,
 }
 
 impl Maker<'_> {
@@ -162,6 +174,15 @@ impl Maker<'_> {
         }
     }
 
+    /// A choice, held while the process does more than one thing.
+    fn held(&mut self, sends: bool) -> [Stmt; 2] {
+        let (from, to) = (self.rng.below(2), self.rng.below(2));
+        let step = if sends && self.rng.chance(30) { Stmt::Send } else { Stmt::Store(self.rng.below(2), Expr::Num(self.number())) };
+        let borrows = from != to && self.rng.chance(40);
+        let last = if self.rng.chance(50) { Stmt::Set(from, Expr::Num(self.number())) } else { Stmt::Load(from, self.rng.below(2)) };
+        [Stmt::Choose(from, 3), Stmt::Held(from, vec![last, step], to, borrows)]
+    }
+
     fn body(&mut self, around: Around, most: usize) -> Vec<Stmt> {
         (0..1 + self.rng.below(most)).map(|_| self.stmt(around)).collect()
     }
@@ -171,7 +192,10 @@ impl Maker<'_> {
         let deep = around.depth > 0;
         match self.rng.below(100) {
             0..=4 => Stmt::Choose(self.rng.below(2), 2 + self.rng.below(2) as u8),
-            5..=14 => Stmt::Set(self.rng.below(2), self.expr()),
+            5..=9 => Stmt::Set(self.rng.below(2), self.expr()),
+            10..=12 if self.borrows => Stmt::Through(self.rng.below(2), self.expr()),
+            13 | 14 if self.borrows => Stmt::Both(self.expr(), self.expr()),
+            10..=14 => Stmt::Set(self.rng.below(2), self.expr()),
             15..=32 => Stmt::Aux(if self.rng.chance(20) { Expr::Is(self.seen(false)) } else { self.expr() }),
             33..=37 => {
                 let seen = self.seen(false);
@@ -207,6 +231,15 @@ impl Maker<'_> {
     }
 }
 
+fn locks(body: &[Stmt]) -> bool {
+    body.iter().any(|s| match s {
+        Stmt::Lock(..) => true,
+        Stmt::If(_, then, otherwise) => locks(then) || locks(otherwise),
+        Stmt::Loop(inner) => locks(inner),
+        _ => false,
+    })
+}
+
 /// Puts a label somewhere in the body, or in one inside it.
 fn place_label(rng: &mut Rng, body: &mut Vec<Stmt>) -> bool {
     let at = rng.below(body.len() + 1);
@@ -230,7 +263,13 @@ struct Outside {
 fn compile(stmts: &[Stmt], code: &mut Vec<Code>, outside: &mut Outside) {
     for s in stmts {
         match s {
-            Stmt::Set(k, e) => code.push(Code::Set(*k, *e)),
+            Stmt::Set(k, e) | Stmt::Through(k, e) => code.push(Code::Set(*k, *e)),
+            Stmt::Both(a, b) => code.push(Code::Both(*a, *b)),
+            Stmt::Held(from, body, to, _) => {
+                code.push(Code::Hold(*from));
+                compile(body, code, outside);
+                code.push(Code::Give(*to));
+            }
             Stmt::Choose(k, n) => code.push(Code::Choose(*k, *n)),
             Stmt::Aux(e) => code.push(Code::Aux(*e)),
             Stmt::AuxAssert(c) | Stmt::Assert(c) => code.push(Code::Assert(*c)),
@@ -309,22 +348,42 @@ impl Program {
     /// A program with one or two claims that start true: where there is one, a claim that only the
     /// moment after some release breaks, and often another that a later state breaks.
     pub fn random(rng: &mut Rng) -> Self {
+        Self::of(rng, false)
+    }
+
+    /// One whose processes also change locals through a `&mut` and two at a time, which no proof
+    /// follows.
+    #[allow(dead_code)]
+    pub fn borrowing(rng: &mut Rng) -> Self {
+        Self::of(rng, true)
+    }
+
+    fn of(rng: &mut Rng, borrows: bool) -> Self {
         let receiver = rng.chance(45).then(|| (rng.below(3) as u8, rng.chance(40).then(|| rng.below(3) as u8)));
-        let mut maker = Maker { rng };
+        let mut maker = Maker { rng, borrows };
         let around = Around { depth: 3, free: 0, looped: false, sends: receiver.is_some() };
         let mut procs: Vec<Vec<Stmt>> = (0..2)
             .map(|_| {
                 let mut body = maker.body(around, 3);
                 if maker.rng.chance(60) {
-                    let says = |maker: &mut Maker<'_>| if maker.rng.chance(70) { Stmt::Aux(maker.expr()) } else { Stmt::Set(maker.rng.below(2), maker.expr()) };
+                    let says = |maker: &mut Maker<'_>| match maker.rng.below(10) {
+                        0..=6 => Stmt::Aux(maker.expr()),
+                        7 | 8 if maker.borrows => Stmt::Through(maker.rng.below(2), maker.expr()),
+                        _ => Stmt::Set(maker.rng.below(2), maker.expr()),
+                    };
                     let (inside, behind) = (says(&mut maker), says(&mut maker));
                     let at = maker.rng.below(body.len() + 1);
                     body.splice(at..at, [Stmt::Lock(maker.rng.below(2), None, None, vec![inside]), behind]);
                 }
+                if borrows && maker.rng.chance(35) {
+                    let at = maker.rng.below(body.len() + 1);
+                    body.splice(at..at, maker.held(receiver.is_some()));
+                }
                 body
             })
             .collect();
-        let labelled: Vec<usize> = (0..2).filter(|&p| maker.rng.chance(30) && place_label(maker.rng, &mut procs[p])).collect();
+        let waits = receiver.is_some() || procs.iter().any(|body| locks(body));
+        let labelled: Vec<usize> = (0..2).filter(|&p| waits && maker.rng.chance(30) && place_label(maker.rng, &mut procs[p])).collect();
         let atom = |maker: &mut Maker<'_>| {
             if !labelled.is_empty() && maker.rng.chance(35) {
                 return Atom::At(maker.rng.pick(&labelled), maker.rng.chance(20));
@@ -358,7 +417,7 @@ impl Program {
 
     fn first(&self) -> State {
         let procs = 2 + usize::from(self.receiver.is_some());
-        State { at: vec![0; procs], own: vec![[0; 2]; procs], words: [0; 2], data: [0; 2], held: [false; 2], ghost: 0, waiting: 0, sent: false }
+        State { at: vec![0; procs], own: vec![[0; 3]; procs], words: [0; 2], data: [0; 2], held: [false; 2], ghost: 0, waiting: 0, sent: false }
     }
 
     fn codes(&self) -> Vec<Vec<Code>> {
@@ -417,6 +476,16 @@ impl Program {
         for s in stmts {
             match s {
                 Stmt::Set(k, e) => writeln!(out, "{gap}{} = {};", local(*k), expr(*e)).unwrap(),
+                Stmt::Through(k, e) => writeln!(out, "{gap}{{ let v: u8 = {}; let r = &mut {}; *r = v; }}", expr(*e), local(*k)).unwrap(),
+                Stmt::Both(a, b) => writeln!(out, "{gap}(a, b) = ({}, {});", expr(*a), expr(*b)).unwrap(),
+                Stmt::Held(from, body, to, borrows) => {
+                    writeln!(out, "{gap}{{\n{gap}    let v: u8 = {};", local(*from)).unwrap();
+                    if *borrows {
+                        writeln!(out, "{gap}    let r = &mut {};", local(*to)).unwrap();
+                    }
+                    self.stmts(body, pad + 1, out);
+                    writeln!(out, "{gap}    {} = v;\n{gap}}}", if *borrows { "*r" } else { local(*to) }).unwrap();
+                }
                 Stmt::Choose(k, n) => writeln!(out, "{gap}{} = choose(0..{n});", local(*k)).unwrap(),
                 Stmt::Aux(e) => writeln!(out, "{gap}aux {{ g = {}; }}", expr(*e)).unwrap(),
                 Stmt::AuxAssert(c) => writeln!(out, "{gap}aux {{ assert!({}); }}", cond(*c)).unwrap(),
@@ -545,6 +614,9 @@ impl State {
                 Code::Put(l, n) => self.data[l] = n,
                 Code::Unlock(l) => self.held[l] = false,
                 Code::Set(k, e) => self.own[me][k] = self.value(me, e),
+                Code::Both(a, b) => self.own[me] = [self.value(me, a), self.value(me, b), self.own[me][2]],
+                Code::Hold(from) => self.own[me][2] = self.own[me][from],
+                Code::Give(to) => self.own[me][to] = std::mem::take(&mut self.own[me][2]),
                 Code::Choose(k, n) => {
                     let mut fine = true;
                     for value in 0..n {

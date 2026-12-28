@@ -48,7 +48,7 @@ fn chosen(kind: usize, seed: u64) -> Option<(String, bool, String)> {
         return Some((program.source(), fails, program.kind().to_owned()));
     }
     let (source, fails, needs) = if kind == 0 {
-        let program = regions::Program::random(&mut rng);
+        let program = regions::Program::borrowing(&mut rng);
         let seen = program.run(true, 1_000)?;
         (program.source(), seen.panic || seen.deadlock || seen.broken.contains(&true), "no message".to_owned())
     } else {
@@ -59,10 +59,10 @@ fn chosen(kind: usize, seed: u64) -> Option<(String, bool, String)> {
         };
         if seed.is_multiple_of(2) {
             let only_by_network = |p: &messages::Program| fails(p) == Some(true) && fails(&p.delivered()) == Some(false);
-            let program = (0..200).map(|_| messages::Program::random(&mut rng, true)).find(only_by_network)?;
+            let program = (0..200).map(|_| messages::Program::borrowing(&mut rng, true)).find(only_by_network)?;
             return Some((program.source(), true, program.needs()));
         }
-        let program = messages::Program::random(&mut rng, false);
+        let program = messages::Program::borrowing(&mut rng, false);
         (program.source(), fails(&program)?, program.needs())
     };
     Some((source, fails, needs))
