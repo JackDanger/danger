@@ -150,6 +150,9 @@ pub struct Book {
 /// the name of its proof file and the commands it suggests.
 pub static SPEC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// The lemmas that `--assume` names and an earlier run of the same file proved.
+pub static ASSUMED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
 /// Where the facts for `source` are kept: `FILE.proof`, or `FILE.SPEC.proof` for a spec.
 pub fn beside(source: &Path) -> PathBuf {
     match SPEC.get() {

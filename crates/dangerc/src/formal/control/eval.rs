@@ -2484,7 +2484,7 @@ impl<'w> Eval<'w> {
         then: impl FnOnce(&mut Self) -> Result<Val>,
         otherwise: impl FnOnce(&mut Self) -> Result<Val>,
     ) -> Result<Val> {
-        let known = self.terms.as_bool(cond);
+        let known = self.terms.as_bool(cond).or_else(|| self.terms.decided_by(&self.path, cond));
         match known.or_else(|| (self.repeating > 0).then(|| self.limited(cond)).flatten()) {
             Some(true) => return then(self),
             Some(false) => return otherwise(self),
@@ -2718,7 +2718,11 @@ impl<'w> Eval<'w> {
                 Item::Let { line, .. } | Item::Unpack { line, .. } => *line,
                 Item::Expr(e) => e.line,
             };
-            self.when_active(line, &mut |s| s.unsigned(|s| match item {
+            let profiled = profile::on().then(|| {
+                profile::enter();
+                self.terms.len()
+            });
+            let done = self.when_active(line, &mut |s| s.unsigned(|s| match item {
                 Item::Let { name, ty, value, .. } => {
                     let ty = ty.as_ref().map(|t| parse_ty(&render(t)));
                     let v = match (value, &ty) {
@@ -2732,7 +2736,11 @@ impl<'w> Eval<'w> {
                 }
                 Item::Unpack { pattern, ty, value, line } => s.unpack(pattern, ty.as_deref(), value, *line),
                 Item::Expr(e) => s.expr(e).map(|_| ()),
-            }))?;
+            }));
+            if let Some(before) = profiled {
+                profile::leave(line, self.terms.len() - before);
+            }
+            done?;
         }
         let Some(value) = &b.value else {
             let left = self.terms.or(&[self.stop, self.skip, self.returned]);
@@ -3450,7 +3458,14 @@ impl<'w> Eval<'w> {
     /// A statement with no interleaving point. At the outer level a `let` writes a process local.
     /// What it writes may be read in any way later, so a quantifier in it must be exact.
     pub fn structured(&mut self, s: &Stmt, outer: bool, types: &BTreeMap<String, Ty>) -> Result<()> {
-        self.unsigned(|e| e.statement(s, outer, types))
+        if !profile::on() {
+            return self.unsigned(|e| e.statement(s, outer, types));
+        }
+        let before = self.terms.len();
+        profile::enter();
+        let out = self.unsigned(|e| e.statement(s, outer, types));
+        profile::leave(s.line, self.terms.len() - before);
+        out
     }
 
     fn statement(&mut self, s: &Stmt, outer: bool, types: &BTreeMap<String, Ty>) -> Result<()> {
@@ -3722,4 +3737,55 @@ pub(super) fn span(domain: &Val) -> Need {
 fn fits(n: i128, width: u32, signed: bool) -> bool {
     let width = width.min(127);
     if signed { -(1i128 << (width - 1)) <= n && n < 1i128 << (width - 1) } else { -1 <= n && n < 1i128 << width }
+}
+
+/// With `DANGER_PROVE_PROFILE`, how many terms each statement line builds itself (not counting the
+/// statements inside it), printed by [`profile::report`].
+pub mod profile {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("DANGER_PROVE_PROFILE").is_some_and(|v| !v.is_empty() && v != "0"))
+    }
+
+    thread_local! {
+        static STACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        static LINES: RefCell<BTreeMap<u32, (usize, usize)>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub fn enter() {
+        STACK.with(|s| s.borrow_mut().push(0));
+    }
+
+    pub fn leave(line: u32, made: usize) {
+        let inner = STACK.with(|s| s.borrow_mut().pop()).unwrap_or(0);
+        STACK.with(|s| {
+            if let Some(outer) = s.borrow_mut().last_mut() {
+                *outer += made;
+            }
+        });
+        LINES.with(|l| {
+            let mut l = l.borrow_mut();
+            let e = l.entry(line).or_default();
+            e.0 += made.saturating_sub(inner);
+            e.1 += 1;
+        });
+    }
+
+    /// The lines that built the most terms, then forgets them.
+    pub fn report(what: &str) {
+        if !on() {
+            return;
+        }
+        let lines = LINES.with(|l| std::mem::take(&mut *l.borrow_mut()));
+        let mut all: Vec<(u32, (usize, usize))> = lines.into_iter().collect();
+        all.sort_by_key(|(_, (made, _))| std::cmp::Reverse(*made));
+        let total: usize = all.iter().map(|(_, (m, _))| m).sum();
+        eprintln!("danger prove: profile of {what}: {total} terms");
+        for (line, (made, times)) in all.iter().take(25) {
+            eprintln!("  line {line}: {made} terms in {times} runs");
+        }
+    }
 }

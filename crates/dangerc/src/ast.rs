@@ -345,6 +345,9 @@ pub struct Action {
     /// The type written for each parameter, as in `action take(k: u64 in 0..N)`.
     pub types: Vec<Option<Tokens>>,
     pub guard: Option<Tokens>,
+    /// `split on EXPR in DOMAIN, ..`: a hint for `danger prove`, which proves the action's step once
+    /// for each value of each EXPR, and that the guard keeps each EXPR in its DOMAIN.
+    pub split: Vec<(Tokens, Tokens)>,
     pub body: Tokens,
     pub line: u32,
 }

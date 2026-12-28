@@ -450,6 +450,44 @@ the action disabled, as the explorer has it. Variables of any type the prover
 reads may be used, and arrays of a few thousand words and calls to the file's
 pure functions, whose loops over literal ranges are unrolled, go into the
 query. `property` claims of a spec stay with `danger check --spec NAME`.
+`danger check --spec NAME --prove` proves the spec's invariants the same way
+while the explorer checks the spec, and in `danger test` an
+`expect [] => proved CLAIM;` of a spec's invariant proves that spec.
+
+### By cases
+
+An action whose step reads a few words that decide what it does, such as the
+procedure and part that a slot of a world holds, can say so:
+
+```rust
+action step(s: u64 in 0..24) when runnable(world, s)
+    split on world[sb(s)] in 1..3, world[sb(s) + 5] in 0..8, world[sb(s) + 3] in 0..4
+{ world = turn(world, s); }
+```
+
+Then `danger prove --spec` proves the spec case by case: one query for each
+literal value of each parameter and each value of each split word, with the
+word written back as that literal, so that every read through it is a read at
+a known place. A case whose guard and split values the claims rule out is not
+built at all. Each case is built alone, so the memory of the proof is that of
+its largest case. The prover also proves each split's cover: from any state
+that satisfies the claims, the guard keeps every split word in its domain.
+Where the cover fails, it names the state, and no claim is proved. `--cases`
+proves a spec case by case without a split.
+
+A proof by cases keeps no facts: what it needs goes into the spec as a
+`lemma`. When a claim is not inductive, it lists up to six counterexamples to
+induction for each action: the case, the words of the state before that are
+not 0 (as few as z3 allows), and what the step changes. Its arithmetic wraps,
+so a proof holds whether or not a step overflows, and a counterexample says
+when it rests on an overflow. `DANGER_PROVE_JOBS` (2 by default) proves that
+many cases at once, and `DANGER_PROVE_TRACE` prints a line for each.
+
+### One claim
+
+`danger prove FILE.dg --only CLAIM --assume LEMMA` proves `CLAIM`, which may be
+a built-in claim such as `panic`, with only the lemmas it names, which it
+proves too, and the work of the run to itself. It saves nothing.
 
 `danger check FILE.dg --prove --spec NAME` gives the same proofs of the invariants, beside the search
 of the spec at the model's values, which answers for the other claims.

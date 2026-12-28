@@ -242,6 +242,52 @@ impl Terms {
         }
     }
 
+    /// What `facts`, all of which hold, say of `cond`: a fact or a part of one that is `cond` or its
+    /// negation, or that gives the word `cond` compares with a number another number. Nothing is
+    /// built, so a caller may ask at every branch.
+    pub fn decided_by(&self, facts: &[T], cond: T) -> Option<bool> {
+        if facts.is_empty() {
+            return None;
+        }
+        let (negated, plain) = match &self.nodes[cond as usize].0 {
+            Node::App(op, args) if op == "not" => (true, args[0]),
+            _ => (false, cond),
+        };
+        // `plain` as a word and the number it is compared with.
+        let compared = |t: T| match &self.nodes[t as usize].0 {
+            Node::App(op, args) if op == "=" && args.len() == 2 => match (self.as_bv(args[0]), self.as_bv(args[1])) {
+                (None, Some(k)) => Some((args[0], k)),
+                (Some(k), None) => Some((args[1], k)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let wanted = compared(plain);
+        let look = |fact: T| -> Option<bool> {
+            let (no, inner) = match &self.nodes[fact as usize].0 {
+                Node::App(op, args) if op == "not" => (true, args[0]),
+                _ => (false, fact),
+            };
+            if inner == plain {
+                return Some(no == negated);
+            }
+            match (no, wanted, compared(inner)) {
+                (false, Some((word, k)), Some((other, j))) if word == other => Some((k == j) != negated),
+                _ => None,
+            }
+        };
+        for &fact in facts.iter().rev().take(64) {
+            let said = match &self.nodes[fact as usize].0 {
+                Node::App(op, args) if op == "and" => args.iter().take(64).find_map(|&a| look(a)),
+                _ => look(fact),
+            };
+            if said.is_some() {
+                return said;
+            }
+        }
+        None
+    }
+
     pub fn not(&mut self, a: T) -> T {
         if let Some(b) = self.as_bool(a) {
             return self.bool(!b);

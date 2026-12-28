@@ -28,17 +28,29 @@ fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool
         };
         // A proof takes the coarse steps, whatever step size a search runs at.
         let modes = if matches!(e.expected(local), Verdict::Proved { .. }) { &modes[..1] } else { modes };
+        // `proved CLAIM` of a claim that only a spec states is a proof of that spec.
+        let spec = match e.expected(local) {
+            Verdict::Proved { claim, .. } if !source.program.invariants.iter().chain(&source.program.lemmas).any(|i| i.name == *claim) => {
+                source.program.specs.iter().find(|s| s.invariants.iter().any(|i| i.name == *claim)).map(|s| s.name.clone())
+            }
+            _ => None,
+        };
         for mode in modes {
             cases.push(Case {
                 mode,
                 variants: e.variants.clone(),
                 model: e.model.clone(),
-                spec: None,
+                spec: spec.clone(),
                 expected: e.expected(local).clone(),
             });
         }
     }
+    let proven: Vec<&str> = cases.iter().filter_map(|c| c.spec.as_deref()).collect::<Vec<_>>();
+    let proven: Vec<String> = proven.into_iter().map(str::to_owned).collect();
     for spec in &source.program.specs {
+        if proven.contains(&spec.name) {
+            continue;
+        }
         if !spec.invariants.is_empty() || !spec.properties.is_empty() {
             if local && source.program.unwinds {
                 report.deferred += 1;
@@ -298,6 +310,7 @@ fn proofs(source: &Source, inv: &Invocation, case: &Case) -> Result<Vec<Claim>, 
         model: case.model.clone(),
         fine: case.mode == "fine",
         prove: true,
+        spec: case.spec.clone(),
         ..inv.clone()
     };
     let Some(analysis) = crate::formal::Analysis::check(&check, [(source.stem.as_str(), source)])? else { return Ok(Vec::new()) };

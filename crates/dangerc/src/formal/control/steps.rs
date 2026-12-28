@@ -70,6 +70,12 @@ pub struct Location<'a> {
     arms: Vec<(usize, &'a ReceiveArm)>,
     code: Vec<Code<'a>>,
     term: Term,
+    /// At the head of a `for` over literals, the most times that one step can pass it.
+    turns: Option<usize>,
+    /// The `for` loops over literals that this location is inside: each variable and its range.
+    within: Vec<(String, i128, i128)>,
+    /// The head of the `for` over literals that this location starts, whose turns start again here.
+    restarts: Option<usize>,
 }
 
 impl Location<'_> {
@@ -113,6 +119,9 @@ impl<'a> Builder<'a> {
             arms: self.arms.clone(),
             code: Vec::new(),
             term: Term::Open,
+            turns: None,
+            within: Vec::new(),
+            restarts: None,
         });
         self.at.len() - 1
     }
@@ -215,6 +224,7 @@ impl<'a> Builder<'a> {
                     let [from, to] = ends.as_slice() else { return refuse(s.line, "this `for` range") };
                     let start = Code::Start { var: var.clone(), from: from.clone(), to: to.clone(), line: s.line };
                     self.at[cur].code.push(start);
+                    let starts = cur;
                     let (head, inside) = (self.plain(s.line), self.plain(s.line));
                     let (step, exit) = (self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
@@ -226,6 +236,17 @@ impl<'a> Builder<'a> {
                     let end = self.lower(body, inside)?;
                     self.loops.pop();
                     self.goto(end, step);
+                    // Over literals, the variable stays in its range wherever the loop pauses, and no
+                    // step passes the head more often than the loop has turns.
+                    if let (Some(lo), Some(hi)) = (literal_int(from), literal_int(to)) {
+                        if lo <= hi {
+                            self.at[head].turns = usize::try_from(hi - lo).ok().map(|n| n + 1);
+                            self.at[starts].restarts = Some(head);
+                            for k in (head..self.at.len()).filter(|k| *k != exit && *k != head) {
+                                self.at[k].within.push((var.clone(), lo, hi));
+                            }
+                        }
+                    }
                     cur = exit;
                 }
                 StmtKind::Block(body) => cur = self.lower(body, cur)?,
@@ -634,6 +655,26 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         }
         shape.push(terms.or(&real));
     }
+    // Where a process pauses inside a `for` over literals, its variable is in the loop's range.
+    for slot in &state.slots {
+        for (at, location) in locations[slot.set].iter().enumerate().filter(|(_, l)| l.boundary && !l.within.is_empty()) {
+            let at = terms.bv(16, at as u64);
+            let here = terms.eq(slot.pc, at);
+            for (var, lo, hi) in &location.within {
+                let (Some(Val::Int { signed, t }), Some(Val::Int { t: end, .. })) = (slot.locals.get(var), slot.locals.get(&format!("__end_{var}"))) else { continue };
+                let width = terms.width(*t);
+                let bits = |n: i128| if width >= 128 { n as u64 } else { (n as u64) & if width >= 64 { u64::MAX } else { (1u64 << width) - 1 } };
+                let (lo, hi) = (terms.bv(width, bits(*lo)), terms.bv(width, bits(*hi)));
+                let (le, lt) = if *signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
+                let above = terms.cmp(le, lo, *t);
+                let below = terms.cmp(lt, *t, hi);
+                let ends = if terms.width(*end) == width { terms.eq(*end, hi) } else { terms.bool(true) };
+                let inside = terms.and(&[above, below, ends]);
+                let fact = terms.implies(here, inside);
+                shape.push(fact);
+            }
+        }
+    }
     shape.extend(genuine(&world, terms, &state));
     let (mut transitions, mut mirrored, mut stops) = (Vec::new(), Vec::new(), Vec::new());
     for (slot, mover) in state.slots.iter().enumerate() {
@@ -653,7 +694,18 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
                     promise: setup.promise,
                     slot,
                 };
+                let (started, before) = (super::solver::tracing().then(std::time::Instant::now), terms.len());
                 let (step, stop) = run.transition(terms, &state, from)?;
+                super::eval::profile::report(&program.procs[mover.set].name);
+                if let Some(started) = started {
+                    eprintln!(
+                        "danger prove: step of {} at line {}: {} new terms, {:.0} ms",
+                        program.procs[mover.set].name,
+                        location.line,
+                        terms.len() - before,
+                        started.elapsed().as_secs_f64() * 1e3
+                    );
+                }
                 into.extend(step);
                 stops.push(stop);
             }
@@ -1396,9 +1448,17 @@ impl Run<'_, '_> {
                 return refuse(location.line, "a step with too many paths");
             }
             let l = &self.locations[path.at];
+            if let Some(head) = l.restarts {
+                path.visits.remove(&head);
+            }
             let open = path.when.len();
             let (visits, first) = path.visits.entry(path.at).or_insert((0, open));
             *visits += 1;
+            if l.turns.is_some_and(|most| *visits > most) {
+                // Past the last turn of a loop over literals: its variable, which starts in its range
+                // and goes up by one each turn, would have left the range.
+                continue;
+            }
             if *visits > 64 && *first != open || *visits > REPEATS {
                 return refuse(l.line, "a loop that can repeat without an interleaving point");
             }
@@ -1824,4 +1884,16 @@ impl From<Refusal> for String {
     fn from(r: Refusal) -> String {
         if r.line == 0 { r.what } else { format!("line {}: {}", r.line, r.what) }
     }
+}
+
+/// An integer literal, with or without a suffix, as one token.
+fn literal_int(tokens: &[Token]) -> Option<i128> {
+    let [t] = tokens else { return None };
+    let digits: String = t.text.chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|c| *c != '_').collect();
+    let rest = &t.text[t.text.chars().take_while(|c| c.is_ascii_digit() || *c == '_').count()..];
+    let typed = rest.is_empty() || ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"].contains(&rest);
+    if digits.is_empty() || !typed {
+        return None;
+    }
+    digits.parse().ok()
 }

@@ -2040,6 +2040,23 @@ invariant c: {claim};"
     refused(&source(5000, "x <= 5000"), 2, "a loop that can repeat without an interleaving point");
 }
 
+#[test]
+fn a_for_over_literals_that_pauses_in_one_branch_is_bounded_by_its_range() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| {
+        format!(
+            "shared y: u64 = 0; shared z: u64 = 0;
+proc p {{ for i in 0u64..3 {{ for j in 0u64..3 {{ if j == 2 && i == 2 {{ store y = 1; }} }} if i == 1 {{ store z = 1; }} }} store y = 2; }}
+invariant small: y <= 2;
+invariant c: {claim};"
+        )
+    };
+    assert!(proves(&source("y != 2 || z == 1"), &[]));
+    assert!(!proves(&source("y != 2 || z == 0"), &[]));
+}
+
 /// A proof that rests on a constraint says so, even if it does only in how far a loop is unrolled, or
 /// through a lemma about params.
 #[test]

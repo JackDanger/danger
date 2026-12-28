@@ -57,6 +57,21 @@ pub(crate) fn tidied(findings: &mut [crate::formal::Finding], spec: &str) {
 
 /// `program` with the spec in place of its processes and claims.
 pub(crate) fn lower(program: &Program, spec: &Spec) -> Result<Program, String> {
+    lower_with(program, spec, true)
+}
+
+/// [`lower`], with each `split on` hint followed or left out. A proof that does not check the
+/// covers of the splits must leave them out, since without its cover a split proves nothing.
+pub(crate) fn lower_with(program: &Program, spec: &Spec, splitting: bool) -> Result<Program, String> {
+    let unsplit;
+    let spec = if splitting {
+        spec
+    } else {
+        let mut plain = spec.clone();
+        plain.actions.iter_mut().for_each(|a| a.split.clear());
+        unsplit = plain;
+        &unsplit
+    };
     if spec.invariants.is_empty() && spec.lemmas.is_empty() {
         return Err(format!("`spec {}` has no invariant to prove", spec.name));
     }
@@ -73,18 +88,79 @@ pub(crate) fn lower(program: &Program, spec: &Spec) -> Result<Program, String> {
     let copy = spec.vars.iter().all(|v| copyable(program, &v.ty));
     let mut items = vec![state(spec, &ty, copy)];
     let inits = inits(spec);
+    let mut plan = Plan::default();
     items.push((spec.line, format!("impl Default for {ty} {{ fn default() -> Self {{ {ty} {{ {inits} }} }} }}")));
     items.push((spec.line, format!("shared {n}: Mutex<{ty}> = {ty} {{ {inits} }};")));
     let take = |name: &str| if copy { format!("{STATE}.{name}") } else { format!("{STATE}.{name}.clone()") };
     for a in &spec.actions {
         items.push(applied(program, spec, a, copy)?);
+        let now = if copy { format!("*{STATE}") } else { format!("(*{STATE}).clone()") };
+        // Parameters of a few literal values each give one process per combination: each step then
+        // has its parameters as literals, so the words it reads are known and its query is small.
+        let types: Vec<String> = (0..a.params.len()).map(|k| param_type(program, spec, a, k, &a.params[k].1).unwrap_or_default()).collect();
+        let combinations = if a.params.is_empty() && !a.split.is_empty() { Some(vec![Vec::new()]) } else { literal_combinations(a) };
+        if !a.split.is_empty() && combinations.is_none() {
+            return Err(format!("`spec {n}`: `split on` needs each parameter of `{}` to range over at most {SPLIT_MOST} integer literals", a.name));
+        }
+        if let Some(all) = combinations {
+            let splits: Vec<(&Tokens, Vec<u64>)> = a
+                .split
+                .iter()
+                .map(|(on, domain)| split_values(domain).map(|v| (on, v)).ok_or_else(|| format!("`spec {n}`: `split on {} in {}`: the values must be integer literals, as `0..4` or `[0, 2, 5]`", render(on), render(domain))))
+                .collect::<Result<_, _>>()?;
+            let lets = |values: &[u64]| -> String { a.params.iter().zip(values).zip(&types).map(|(((p, _), v), ty)| format!("let {p}: {ty} = {v}; ")).collect() };
+            let state_lets: String = spec.vars.iter().map(|v| format!("let mut {}: {} = {}; ", v.name, render(&v.ty), take(&v.name))).collect();
+            let guard = a.guard.as_ref().map_or_else(|| "true".to_owned(), |g| render(g));
+            for values in all {
+                let at = if values.is_empty() { String::new() } else { format!("_at_{}", values.iter().map(u64::to_string).collect::<Vec<_>>().join("_")) };
+                let name = format!("{}{at}", a.name);
+                let args: String = values.iter().zip(&types).map(|(v, ty)| format!(", {v} as {ty}")).collect();
+                let shown = if values.is_empty() { a.name.clone() } else { format!("{}({})", a.name, values.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")) };
+                if splits.is_empty() {
+                    SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.clone(), shown.clone()));
+                    let apply = format!("*{STATE} = spec_{lower}_{}({now}{args});", a.name);
+                    items.push((a.line, format!("proc {name} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
+                    plan.cases.push(Case { process: name, shown, enabled: None, action: a.name.clone() });
+                    continue;
+                }
+                // That the guard keeps every split word in its domain.
+                let within: Vec<String> = splits.iter().map(|(on, vs)| format!("({})", vs.iter().map(|v| format!("({}) == {v}", render(on))).collect::<Vec<_>>().join(" || "))).collect();
+                let outside = format!("spec_{lower}_{name}_outside");
+                items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {outside}({STATE}: {ty}) -> bool {{ {}{state_lets}({guard}) && !({}) }}", lets(&values), within.join(" && "))));
+                plan.covers.push(Cover { shown: shown.clone(), split: a.split.iter().map(|(on, d)| format!("{} in {}", compact(on), compact(d))).collect::<Vec<_>>().join(", "), outside: format!("{outside}(*{n})"), line: a.line });
+                let mut picked: Vec<Vec<u64>> = vec![Vec::new()];
+                for (_, vs) in &splits {
+                    picked = picked.into_iter().flat_map(|done| vs.iter().map(move |v| [done.clone(), vec![*v]].concat())).collect();
+                }
+                for (c, chosen) in picked.iter().enumerate() {
+                    let case = format!("{name}_c{c}");
+                    let named: Vec<String> = splits.iter().zip(chosen).map(|((on, _), v)| format!("{} == {v}", compact(on))).collect();
+                    let shown = format!("{shown} with {}", named.join(", "));
+                    let holds: Vec<String> = splits.iter().zip(chosen).map(|((on, _), v)| format!("({}) == {v}", render(on))).collect();
+                    // Where a split word is a place, it is written with the value it has, so that what
+                    // reads it reads a literal.
+                    let fixed: String = splits.iter().zip(chosen).filter(|((on, _), _)| is_place(on, &vars)).map(|((on, _), v)| format!("{} = {v}; ", render(on))).collect();
+                    let body = format!("if {} {{ {fixed}if {guard} {{ {} }} }}", holds.join(" && "), render(&a.body));
+                    let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{case}({STATE}: {ty}) -> {ty} {{ {}{state_lets}", lets(&values));
+                    write!(f, "{body} {ty} {{ {} }} }}", vars.join(", ")).unwrap();
+                    items.push((a.line, f));
+                    let enabled = format!("spec_{lower}_{case}_enabled");
+                    items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {enabled}({STATE}: {ty}) -> bool {{ {}{state_lets}if {} {{ {fixed}{guard} }} else {{ false }} }}", lets(&values), holds.join(" && "))));
+                    SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case.clone(), shown.clone()));
+                    let apply = format!("*{STATE} = spec_{lower}_{case}({now});");
+                    items.push((a.line, format!("proc {case} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
+                    plan.cases.push(Case { process: case, shown, enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone() });
+                }
+            }
+            continue;
+        }
         let picks: String = a.params.iter().map(|(_, domain)| format!(", choose({})", render(&reading(domain, &vars)))).collect();
         // An empty range of a parameter leaves the action disabled, as the explorer has it.
         let some: Vec<String> = a.params.iter().filter_map(|(_, domain)| nonempty(&reading(domain, &vars))).collect();
-        let now = if copy { format!("*{STATE}") } else { format!("(*{STATE}).clone()") };
         let apply = format!("*{STATE} = spec_{lower}_{}({now}{picks});", a.name);
         let apply = if some.is_empty() { apply } else { format!("if {} {{ {apply} }}", some.join(" && ")) };
         items.push((a.line, format!("proc {} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}", a.name)));
+        plan.cases.push(Case { process: a.name.clone(), shown: a.name.clone(), enabled: None, action: a.name.clone() });
     }
     let claims = spec.invariants.iter().map(|i| ("invariant", i)).chain(spec.lemmas.iter().map(|l| ("lemma", l)));
     for (keyword, claim) in claims {
@@ -121,6 +197,7 @@ pub(crate) fn lower(program: &Program, spec: &Spec) -> Result<Program, String> {
     out.invariant_scopes.clear();
     let names: Vec<&str> = spec.invariants.iter().chain(&spec.lemmas).map(|c| c.name.as_str()).collect();
     out.acceptances.retain(|a| names.contains(&a.claim.as_str()));
+    *PLAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan);
     Ok(out)
 }
 
@@ -198,6 +275,155 @@ pub(crate) fn evaluated(program: &Program, r: &Refines) -> Result<(Vec<RustItem>
     Ok((made.rust_items, crate::sugar::toks(&format!("{whole}({ty} {{ {} }})", fields.join(", ")), r.line)))
 }
 
+/// How the proof of a spec goes by cases: one process for each, and what covers the splits.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Plan {
+    pub cases: Vec<Case>,
+    pub covers: Vec<Cover>,
+}
+
+/// One process of the lowered program: an action, its literal parameters and split values.
+#[derive(Debug, Clone)]
+pub(crate) struct Case {
+    pub process: String,
+    /// The action as the spec writes it, with the values of this case.
+    pub shown: String,
+    /// A predicate, on the spec's shared state, of whether this case can step at all.
+    pub enabled: Option<String>,
+    pub action: String,
+}
+
+/// That a split action's guard keeps each split word in its domain.
+#[derive(Debug, Clone)]
+pub(crate) struct Cover {
+    pub shown: String,
+    pub split: String,
+    /// A predicate on the shared state that is true where the guard holds outside the domains.
+    pub outside: String,
+    pub line: u32,
+}
+
+/// The plan of the last spec that [`lower`] wrote.
+pub(crate) static PLAN: std::sync::Mutex<Option<Plan>> = std::sync::Mutex::new(None);
+
+/// Whether some action of `spec` asks for a proof by cases.
+pub(crate) fn splits(spec: &Spec) -> bool {
+    spec.actions.iter().any(|a| !a.split.is_empty())
+}
+
+/// The values of a split domain: `A..B`, `A..=B` or `[a, b, ..]` of integer literals.
+fn split_values(domain: &Tokens) -> Option<Vec<u64>> {
+    if let Some((lo, hi)) = literal_range(domain) {
+        return (hi - lo <= SPLIT_MOST as u64).then(|| (lo..hi).collect());
+    }
+    let [open, inner @ .., close] = domain.as_slice() else { return None };
+    if !t_is(open, "[") || !t_is(close, "]") {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (k, t) in inner.iter().enumerate() {
+        if k % 2 == 1 {
+            if !t_is(t, ",") {
+                return None;
+            }
+            continue;
+        }
+        out.push(literal_number(t)?);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `tokens` as a person writes them: no space inside brackets or before them.
+fn compact(tokens: &Tokens) -> String {
+    let mut out = String::new();
+    for (k, t) in tokens.iter().enumerate() {
+        let tight = k == 0
+            || matches!(t.text.as_str(), "(" | "[" | ")" | "]" | "," | ".")
+            || matches!(tokens[k - 1].text.as_str(), "(" | "[" | ".")
+            || (t.text == ".." || tokens[k - 1].text == "..");
+        if !tight {
+            out.push(' ');
+        }
+        out.push_str(&t.text);
+    }
+    out
+}
+
+/// Whether `tokens` name a place in the spec's state: a variable, then indexes and fields.
+fn is_place(tokens: &Tokens, vars: &[&str]) -> bool {
+    let Some(first) = tokens.first() else { return false };
+    if first.kind != Kind::Ident || !vars.contains(&first.text.as_str()) {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut k = 1;
+    while k < tokens.len() {
+        let t = &tokens[k];
+        match t.text.as_str() {
+            "[" if t.kind == Kind::Punct => depth += 1,
+            "]" if t.kind == Kind::Punct => depth -= 1,
+            "." if depth == 0 && t.kind == Kind::Punct => {
+                if tokens.get(k + 1).is_none_or(|f| f.kind != Kind::Ident) || tokens.get(k + 2).is_some_and(|p| t_is(p, "(")) {
+                    return false;
+                }
+                k += 1;
+            }
+            _ if depth == 0 => return false,
+            _ => {}
+        }
+        k += 1;
+    }
+    depth == 0
+}
+
+/// The most processes that one action becomes, one for each combination of its parameters.
+const SPLIT_MOST: usize = 128;
+
+/// Each process name of a split action, and how the spec writes that action.
+static SHOWN: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Every combination of the values of an action's parameters, if each ranges over integer literals
+/// and there are at most [`SPLIT_MOST`] of them. None for an action without parameters.
+fn literal_combinations(a: &Action) -> Option<Vec<Vec<u64>>> {
+    if a.params.is_empty() {
+        return None;
+    }
+    let mut all: Vec<Vec<u64>> = vec![Vec::new()];
+    for (_, domain) in &a.params {
+        let (lo, hi) = literal_range(domain)?;
+        if hi <= lo {
+            return Some(Vec::new());
+        }
+        if all.len().saturating_mul((hi - lo) as usize) > SPLIT_MOST {
+            return None;
+        }
+        all = all.into_iter().flat_map(|done| (lo..hi).map(move |v| [done.clone(), vec![v]].concat())).collect();
+    }
+    Some(all)
+}
+
+/// An integer literal, with or without a suffix.
+fn literal_number(t: &Token) -> Option<u64> {
+    let digits: String = t.text.chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|c| *c != '_').collect();
+    let rest = &t.text[t.text.chars().take_while(|c| c.is_ascii_digit() || *c == '_').count()..];
+    let typed = rest.is_empty() || ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"].contains(&rest);
+    (t.kind == Kind::Literal && typed).then(|| digits.parse().ok()).flatten()
+}
+
+/// `A..B` or `A..=B` of integer literals, as a half-open range.
+fn literal_range(domain: &Tokens) -> Option<(u64, u64)> {
+    let number = literal_number;
+    match domain.as_slice() {
+        [lo, dots, hi] if t_is(dots, "..") => Some((number(lo)?, number(hi)?)),
+        [lo, dots, hi] if t_is(dots, "..=") => Some((number(lo)?, number(hi)?.checked_add(1)?)),
+        _ => None,
+    }
+}
+
+fn t_is(t: &Token, text: &str) -> bool {
+    t.kind == Kind::Punct && t.text == text
+}
+
 /// For a domain `A..B` or `A..=B`, the condition that it holds a value.
 fn nonempty(domain: &Tokens) -> Option<String> {
     let mut depth = 0i32;
@@ -255,6 +481,13 @@ pub(crate) fn tidy(text: &str, spec: &str) -> String {
         out.push(line);
     }
     let mut joined = out.join("\n");
+    let shown = SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Longer names first, so that `a_at_1` does not rename a part of `a_at_10`.
+    let mut by_length: Vec<&(String, String)> = shown.iter().collect();
+    by_length.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    for (name, says) in by_length {
+        joined = joined.replace(&format!("`{name}`"), &format!("`{says}`")).replace(&format!("{name} at line"), &format!("{says} at line")).replace(&format!("of {name},"), &format!("of {says},"));
+    }
     if text.ends_with('\n') {
         joined.push('\n');
     }

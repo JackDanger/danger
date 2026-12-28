@@ -111,7 +111,9 @@ fair        := "fair" ("weak" | "strong") action_path ";"
 action_path := IDENT ["[" expr "]"] ["." IDENT]
 
 spec        := "spec" IDENT "{" {mvar | action | invariant | lemma | property} "}"
-action      := ["fair" ["strong"]] "action" IDENT "(" [binding {"," binding}] ")" ["when" expr] block
+action      := ["fair" ["strong"]] "action" IDENT "(" [binding {"," binding}] ")" ["when" expr] [split] block
+split       := "split" "on" expr "in" domain {"," expr "in" domain}   (a hint for danger prove)
+domain      := INT ".." INT | INT "..=" INT | "[" INT {"," INT} "]"
 binding     := IDENT [":" type] "in" expr
 refines     := "refines" IDENT "{" IDENT ":" expr {"," IDENT ":" expr} [","] "}"
 monitor     := "monitor" IDENT "observes" type "{" {mvar | state} "}"

@@ -131,12 +131,6 @@ Where one does not hold yet, the gap is a request below.
   per job, and one step-function module has about 5,000 mutants: hours per module. Reuse one z3 context
   across mutants (`push`/`pop` of the changed step only), and skip mutants of code outside every claim's
   cone of influence. Not measured here. Done when such a module mutates in minutes.
-- **Prove one claim of a file, with the lemmas it names.** One fixed work budget (`BUDGET` in
-  `formal/control/mod.rs`) is shared by every claim of a run, and the 37 claims of
-  `retire_at_cover.dg` spend it together; each one proves in about 30 s in a copy of the file that keeps
-  only it and its lemmas, so `shapes/retire_at_cover_prove.py` writes 37 copies. Done when
-  `danger prove --only CLAIM [--assume LEMMA..]` proves a claim from the others, and the soundness of
-  the set (each assumed lemma proved in its own run) is checked by `prove` itself.
 - **Prove built-in claims of a large model.** In every one of those 37 runs `panic`, `overflow` and
   `deadlock` end "the search for helper facts spent its work limit", even when the run's own claim needs
   no fact, so every proof stays "up to the first integer overflow". Done when the built-ins of such a
@@ -187,9 +181,11 @@ Where one does not hold yet, the gap is a request below.
 - **Prove that no transfer waits for ever in a long array of locks.** An array of up to 8 locks has a
   known holder for each. In a longer one, or one whose length is a param, or where any number of
   processes each take a step inside the lock, `deadlock` stays open.
-- **Unroll a loop from a stop inside it.** `loop { if i == 9 { store y = 1; } if i == 127 { break; } i += 1; }`
-  is refused as "a loop that can repeat without an interleaving point": after the `store` the proof
-  no longer knows that `i` is 9. A function that loops up to a param without a limit is refused too.
+- **Unroll a loop from a stop inside it.** A `for` over literals whose body pauses in one branch now
+  proves, since the variable stays in its range wherever the loop pauses. The same loop written
+  `loop { if i == 9 { store y = 1; } if i == 127 { break; } i += 1; }` is still refused as "a loop
+  that can repeat without an interleaving point": after the `store` the proof no longer knows that
+  `i` is 9. A function that loops up to a param without a limit is refused too.
   Done when both prove, or a fact about the loop does.
 - **Guess the numbers that a program writes, beside mailboxes.** With `let k: u8 = 3;`, a claim that every
   `Msg::Told { ok: k == 3 }` says `ok` stays open, because the guesses beside messages compare a local
@@ -245,6 +241,10 @@ Where one does not hold yet, the gap is a request below.
   the explorer, so a protocol's liveness (SharedMergeTree `part_lifecycle.dg`: `retired`,
   `debts_drain`, `blobs_freed`) holds only at the model's size. Done when one with weak fairness
   proves for every length, as `leads_to` above asks for counts of processes.
+- **Expect a spec's lemma to be proved.** `check --spec NAME --prove` and `danger test` (with
+  `expect [] => proved CLAIM;` of a spec's invariant) prove a spec's invariants, but an `expect` of a
+  spec's `lemma` names no claim, since the explorer does not judge lemmas, and `split on` is left out
+  there. Done when a lemma can be expected, and `check --prove` proves a split spec by its cases.
 - **Prove a spec whose action runs a whole protocol step.** A spec over the SharedMergeTree world
   (`[u64; 1184]`) whose action is `world = turn(world, 0)`, through six step functions of
   `[u64; 128]` to `[u64; 529]`, did not finish in 15 minutes: with the world symbolic, every branch on

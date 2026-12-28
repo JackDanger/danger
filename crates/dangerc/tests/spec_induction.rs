@@ -183,3 +183,71 @@ fn a_parameter_that_only_meets_numbers_needs_its_type() {
     let text = Dir::new("typed", &spec("k: i32")).prove(&[], 1);
     assert!(text.contains("`zero` is not proved: a run reaches a state that violates it"), "{text}");
 }
+
+const SPLIT: &str = "spec Split {
+    var x: u64 = 0;
+    var y: u64 = 0;
+    action up() when x < 3 split on x in 0..4 { x += 1; y += 1; }
+    action down(k: u64 in 0..3) when x >= k { x -= k; y -= k; }
+    invariant le: y <= 3;
+    lemma same: x == y;
+}
+";
+
+#[test]
+fn a_split_action_is_proved_case_by_case() {
+    let dir = Dir::new("split", SPLIT);
+    let text = dir.prove(&[], 0);
+    assert!(text.contains("invariant `le`: proved for runs of every length, by cases"), "{text}");
+    assert!(text.contains("lemma `same`: proved for runs of every length, by cases"), "{text}");
+    assert!(text.contains("1 ruled out by the claims"), "`up` with x == 3 cannot step: {text}");
+}
+
+#[test]
+fn a_split_that_misses_a_value_leaves_every_claim_unproved() {
+    let dir = Dir::new("uncovered", &SPLIT.replace("split on x in 0..4", "split on x in 0..2"));
+    let text = dir.prove(&[], 2);
+    assert!(text.contains("the split of `up` on x in 0..2 does not cover its steps"), "{text}");
+    assert!(text.contains("x = 2, y = 2"), "the state outside the split: {text}");
+    assert!(text.contains("invariant `le` is not proved: a split does not cover"), "{text}");
+}
+
+#[test]
+fn a_claim_that_is_not_inductive_by_cases_has_a_small_counterexample() {
+    let dir = Dir::new("cases-cti", &SPLIT.replace("    lemma same: x == y;\n", ""));
+    let text = dir.prove(&["--cases"], 2);
+    assert!(text.contains("invariant `le` is not proved: it is not inductive"), "{text}");
+    assert!(text.contains("before (words that are not 0): y = 3"), "only the words the step needs: {text}");
+    assert!(text.contains("the step changes: x: 0 -> 1, y: 3 -> 4"), "{text}");
+}
+
+#[test]
+fn only_one_claim_is_proved_with_the_lemmas_it_assumes() {
+    // A text that no earlier run proved, since the record of proved claims outlives the run.
+    let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = Dir::new("only", &format!("{SPLIT}// {fresh}\n"));
+    let (code, text) = dir.run("prove", &["--only", "le", "--assume", "same"]);
+    assert_eq!(code, 4, "a lemma is assumed only once a run has proved it: {text}");
+    let text = dir.prove(&["--only", "same"], 0);
+    assert!(text.contains("`same` is proved"), "{text}");
+    let text = dir.prove(&["--only", "le", "--assume", "same"], 0);
+    assert!(text.contains("`le` is proved"), "{text}");
+    let text = dir.prove(&["--only", "le"], 2);
+    assert!(text.contains("invariant `le` is not proved: it is not inductive"), "without `same`: {text}");
+    let text = dir.prove(&["--only", "overflow"], 0);
+    assert!(text.contains("`overflow` is proved") && !text.contains("__dg_only"), "a built-in claim alone: {text}");
+    let (code, text) = dir.run("prove", &["--only", "nope"]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("no claim of m.dg has that name"), "{text}");
+}
+
+#[test]
+fn check_prove_and_test_prove_a_spec() {
+    let dir = Dir::new("check-spec", &format!("{TWO}expect [] => proved le;\n"));
+    let (code, text) = dir.run("check", &["--spec", "Two", "--prove"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("le        proved, every value of the params"), "{text}");
+    let (code, text) = dir.run("test", &[]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("proved le"), "{text}");
+}

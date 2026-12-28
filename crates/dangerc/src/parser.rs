@@ -1220,9 +1220,31 @@ impl Parser {
                         params.push((param, self.until(&[",", ")"])?));
                         self.eat(",");
                     }
-                    let guard = if self.eat("when") { Some(quantify(&self.until(&["{"])?)?) } else { None };
+                    let guard = if self.eat("when") {
+                        let mut guard = self.until(&["{", "split"])?;
+                        while self.peek_is("split") && !self.peek_at_is(1, "on") {
+                            guard.push(self.bump());
+                            guard.extend(self.until(&["{", "split"])?);
+                        }
+                        Some(quantify(&guard)?)
+                    } else {
+                        None
+                    };
+                    let mut split = Vec::new();
+                    if self.peek_is("split") && self.peek_at_is(1, "on") {
+                        self.bump();
+                        self.bump();
+                        loop {
+                            let on = self.until(&["in"])?;
+                            self.expect("in")?;
+                            split.push((on, self.until(&[",", "{"])?));
+                            if !self.eat(",") {
+                                break;
+                            }
+                        }
+                    }
                     let body = self.braced()?;
-                    spec.actions.push(Action { name, fair, params, types, guard, body, line: at });
+                    spec.actions.push(Action { name, fair, params, types, guard, split, body, line: at });
                 }
                 other => {
                     return Err(Error::at(at, format!("expected `var`, `action`, `invariant`, `lemma` or `property` in a spec, found `{other}`")))

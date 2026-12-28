@@ -140,7 +140,9 @@ pub(crate) fn distinct(program: &Program) -> Result<()> {
     for expect in &program.expectations {
         for verdict in [Some(&expect.verdict), expect.local_verdict.as_ref()].into_iter().flatten() {
             let Verdict::Proved { claim, given } = verdict else { continue };
-            if let Some(unknown) = [claim].into_iter().chain(given).find(|id| !claims.iter().any(|c| c.id == **id)) {
+            // A claim of a spec, which `danger test` proves of that spec.
+            let of_spec = |id: &str| program.specs.iter().any(|s| s.invariants.iter().any(|i| i.name == id));
+            if let Some(unknown) = [claim].into_iter().chain(given).find(|id| !claims.iter().any(|c| c.id == **id) && !of_spec(id)) {
                 return Err(Error::at(expect.line, format!("`{unknown}` in this `expect` names no claim of this program")));
             }
         }

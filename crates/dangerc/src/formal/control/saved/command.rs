@@ -18,7 +18,7 @@ use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--json | --brief], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--json | --brief]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--json | --brief], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--cases] [--only CLAIM [--assume LEMMA]...] [--json | --brief]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -40,6 +40,12 @@ struct Request {
     /// Another solver that has to agree with every step of the proof.
     solver: Option<String>,
     fresh: bool,
+    /// Prove a spec case by case, as `split on` does.
+    cases: bool,
+    /// Prove only these claims, built-in ones too, with the lemmas of `assume`, which this run proves
+    /// as well.
+    only: Vec<String>,
+    assume: Vec<String>,
     json: bool,
     /// The work that may go into the suggested facts before the whole search starts from them.
     offering: u64,
@@ -86,6 +92,9 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             "--check" => out.check = true,
             "--solver" => out.solver = Some(value("a program, such as cvc5")?),
             "--fresh" => out.fresh = true,
+            "--cases" => out.cases = true,
+            "--only" => out.only.push(value("a claim")?),
+            "--assume" => out.assume.push(value("a lemma")?),
             "--json" | "--brief" => out.json = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option `{arg}`. {USAGE}")),
             _ if out.file.as_os_str().is_empty() => out.file = PathBuf::from(arg),
@@ -94,6 +103,12 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
     }
     if out.file.extension().is_none_or(|e| e != "dg") {
         return Err(USAGE.into());
+    }
+    if !out.assume.is_empty() && out.only.is_empty() {
+        return Err("--assume names the lemmas of a claim that --only names".into());
+    }
+    if out.check && !out.only.is_empty() {
+        return Err("--check reads the whole saved proof, so it takes no --only".into());
     }
     if out.check && (out.fresh || !out.tries.is_empty()) {
         return Err("--check only reads the saved proof, so it takes neither --try nor --fresh".into());
@@ -205,8 +220,8 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
 fn answer(request: &Request) -> Result<Answer, String> {
     let mut source = crate::Source::load(&request.file)?;
     source.validate_case(&request.variants, request.model.as_deref(), request.spec.as_deref())?;
-    let spec = crate::spec_proof::chosen(&source.program, request.spec.as_deref()).map_err(|why| format!("{}: {why}", source.display))?;
-    if let Some(name) = spec.map(|s| s.name.clone()) {
+    let spec = crate::spec_proof::chosen(&source.program, request.spec.as_deref()).map_err(|why| format!("{}: {why}", source.display))?.cloned();
+    if let Some(name) = spec.as_ref().map(|s| s.name.clone()) {
         crate::spec_proof::enter(&mut source, &name)?;
     }
     let locate = |e| crate::located(&source.display, &source.text, e);
@@ -219,11 +234,34 @@ fn answer(request: &Request) -> Result<Answer, String> {
     if let Some(f) = findings.iter().find(|f| f.severity == Severity::Error) {
         return Ok(Answer { code: UNDECIDED, headline: f.message.clone(), ..Answer::default() });
     }
+    let program = if request.only.is_empty() { program } else { std::borrow::Cow::Owned(only(request, program.into_owned())?) };
+    let ledger = Ledger::of(&source, request);
+    if !request.assume.is_empty() {
+        let proved = ledger.read();
+        if let Some(missing) = request.assume.iter().find(|a| !proved.contains(*a)) {
+            return Err(format!(
+                "--assume {missing}: no run of {} as it is now proved `{missing}`. Run `danger prove {}{} --only {missing}` first: a lemma is assumed only once it is proved",
+                request.file.display(),
+                request.file.display(),
+                spec_flag()
+            ));
+        }
+        let _ = super::ASSUMED.set(request.assume.clone());
+    }
+    let by_cases = spec.as_ref().is_some_and(|s| request.cases || crate::spec_proof::splits(s));
+    if by_cases {
+        let plan = crate::spec_proof::PLAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default();
+        let out = by_case(request, &source.stem, &program, &plan, &spec.as_ref().map(|s| s.name.clone()).unwrap_or_default())?;
+        ledger.record(&program, request, &out);
+        return Ok(narrowed(request, out));
+    }
     let second = request.solver.as_deref().map(Second::find).transpose()?;
     if second.is_some() {
         second::record();
     }
-    let mut out = decide(request, &source.stem, &program)?;
+    let out = decide(request, &source.stem, &program)?;
+    ledger.record(&program, request, &out);
+    let mut out = narrowed(request, out);
     if let Some(second) = second.filter(|_| out.code == SETTLED) {
         agreed(&mut out, &second);
     }
@@ -590,6 +628,10 @@ fn in_general(request: &Request, job: &Job<'_>, blocks: Vec<Block>) -> Vec<Block
 
 fn keep(request: &Request, out: &mut Answer, mut book: Book, blocks: Vec<Block>) -> Result<(), String> {
     let file = beside(&request.file);
+    if !request.only.is_empty() {
+        out.notes.push(format!("{} is left as it is: --only proves a part of the file", file.display()));
+        return Ok(());
+    }
     let lines = |b: &Book| -> Vec<String> {
         let of = |b: &Block| -> Vec<String> {
             let held = b.held.iter().map(|p| format!("{}: hold {p}", b.claim));
@@ -777,5 +819,172 @@ mod tests {
         std::fs::remove_file(beside(&file)).unwrap();
         assert_eq!((answer.code, answer.headline.as_str()), (SETTLED, "every invariant is proved"));
         assert!(answer.tries.len() == 2 && answer.tries.iter().all(|t| t.1 == "completes"), "{:?}", answer.tries);
+    }
+}
+
+/// `danger prove --spec` case by case: see [`super::super::cases`].
+fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spec_proof::Plan, spec: &str) -> Result<Answer, String> {
+    use super::super::cases::Fate;
+    if request.check || !request.tries.is_empty() {
+        return Err("a proof by cases saves no facts, so it takes neither --check nor --try: state a fact as a `lemma` in the spec".into());
+    }
+    let outcome = super::super::cases::prove(program, plan, spec)?;
+    let mut findings = Vec::new();
+    let analysis = "z3-cases";
+    let covered = outcome.covers.is_empty();
+    for (action, split, state) in &outcome.covers {
+        let why = match state {
+            Ok(values) => {
+                let shown: Vec<String> = values.iter().take(48).map(|(n, v)| format!("{n} = {v}")).collect();
+                format!("a state where every claim holds and the guard does, but a split word is outside its domain:\n    before (words that are not 0): {}", if shown.is_empty() { "nothing".to_owned() } else { shown.join(", ") })
+            }
+            Err(why) => why.clone(),
+        };
+        findings.push(Finding::error(module, analysis, None, format!("the split of `{action}` on {split} does not cover its steps: {why}")));
+    }
+    for cti in &outcome.panics {
+        findings.push(Finding::error(module, analysis, None, format!("a step may panic, from a state where every claim holds:\n{}", cti.text("    "))));
+    }
+    let mut proved = 0;
+    for (name, line, lemma, fate) in &outcome.claims {
+        let kind = if *lemma { "lemma" } else { "invariant" };
+        let finding = match fate {
+            Fate::Proved => {
+                proved += 1;
+                Finding::pass(module, analysis, Some(*line), format!("{kind} `{name}`: proved for runs of every length, by cases, whatever its arithmetic overflows to (z3)"))
+            }
+            Fate::Broken(ctis) => Finding::error(
+                module,
+                analysis,
+                Some(*line),
+                format!(
+                    "{kind} `{name}` is not proved: it is not inductive. {} counterexample{} to induction, which a run may never reach:\n{}",
+                    ctis.len(),
+                    if ctis.len() == 1 { "" } else { "s" },
+                    ctis.iter().map(|c| c.text("    ")).collect::<Vec<_>>().join("\n")
+                ),
+            ),
+            Fate::Initial(why) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is broken: {why}")),
+            Fate::Unknown(steps) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is not proved: z3 gave up on it across {} step{}: {}", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "))),
+            Fate::Unsettled(why) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is not proved: {why}")),
+        };
+        findings.push(finding);
+    }
+    let all = outcome.claims.len();
+    let settled = proved == all && covered && outcome.panics.is_empty();
+    let broken = outcome.claims.iter().any(|c| matches!(c.3, Fate::Initial(_)));
+    let headline = if settled { format!("proved by cases: {all} claims") } else { format!("not proved: {proved} of {all} claims by cases") };
+    let next = (!settled).then(|| "add a `lemma` to the spec that rules out each counterexample's state before, then run this again".to_owned());
+    let _ = request;
+    Ok(Answer { code: if settled { SETTLED } else if broken { BROKEN } else { UNDECIDED }, headline, findings, notes: outcome.notes, next, ..Answer::default() })
+}
+
+/// The claims that are built in, which `--only` may name.
+const BUILT_IN: [&str; 4] = ["panic", "overflow", "deadlock", "leak"];
+
+/// The name of the claim that stands in for the declared ones when `--only` names built-in claims
+/// alone, since a proof needs one.
+const ONLY_TRUE: &str = "__dg_only";
+
+/// `program` with only the claims that `--only` and `--assume` name.
+fn only(request: &Request, program: Program) -> Result<Program, String> {
+    let declared: Vec<&str> = program.invariants.iter().chain(&program.lemmas).chain(&program.transitions).map(|c| c.name.as_str()).collect();
+    for name in request.only.iter().chain(&request.assume) {
+        if !declared.contains(&name.as_str()) && !BUILT_IN.contains(&name.as_str()) {
+            return Err(format!("--only {name}: no claim of {} has that name; its claims are {}", request.file.display(), declared.iter().chain(&BUILT_IN).map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    if let Some(name) = request.assume.iter().find(|a| !program.lemmas.iter().chain(&program.invariants).any(|l| l.name == **a)) {
+        return Err(format!("--assume {name}: assume an invariant or a lemma"));
+    }
+    let kept = |name: &str| request.only.iter().chain(&request.assume).any(|n| n == name);
+    let mut out = program;
+    let first = out.invariants.first().or(out.lemmas.first()).cloned();
+    out.invariants.retain(|c| kept(&c.name));
+    out.lemmas.retain(|c| kept(&c.name));
+    out.transitions.retain(|c| kept(&c.name));
+    out.acceptances.retain(|a| kept(&a.claim) || BUILT_IN.contains(&a.claim.as_str()));
+    if out.invariants.is_empty() && out.lemmas.is_empty() && out.transitions.is_empty() {
+        let Some(mut stand_in) = first else { return Ok(out) };
+        stand_in.name = ONLY_TRUE.to_owned();
+        stand_in.expr = crate::lexer::lex("true").unwrap_or_default().into_iter().map(|t| crate::lexer::Token { line: stand_in.expr.first().map_or(1, |f| f.line), ..t }).collect();
+        out.invariants.push(stand_in);
+    }
+    Ok(out)
+}
+
+/// `out` with only what it says of the claims that `--only` and `--assume` name, and its verdict
+/// theirs.
+fn narrowed(request: &Request, mut out: Answer) -> Answer {
+    if request.only.is_empty() {
+        return out;
+    }
+    let names: Vec<&String> = request.only.iter().chain(&request.assume).collect();
+    let about = |f: &Finding| names.iter().any(|n| f.message.contains(&format!("`{n}`")) || f.subject.as_ref().is_some_and(|s| s.id == **n));
+    out.findings.retain(|f| about(f) || f.severity == Severity::Info || (f.severity == Severity::Error && !f.message.contains('`')));
+    out.findings.retain(|f| !f.message.contains(&format!("`{ONLY_TRUE}`")));
+    out.open.retain(|o| request.only.contains(&o.claim));
+    if !request.assume.is_empty() {
+        out.notes.push(format!("assumed {}, which an earlier run of this file proved", request.assume.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(" and ")));
+    }
+    out.facts.retain(|(claim, _)| claim != ONLY_TRUE);
+    let failing = out.findings.iter().any(|f| matches!(f.severity, Severity::Error | Severity::Warning));
+    let listed = request.only.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" and ");
+    if !failing && out.open.is_empty() && out.code != INVALID && out.code != REFUSED {
+        out.code = SETTLED;
+        out.headline = format!("{listed} {} proved", if request.only.len() == 1 { "is" } else { "are" });
+        out.next = None;
+    } else if out.code == SETTLED {
+        out.code = UNDECIDED;
+        out.headline = format!("{listed}: not proved");
+    }
+    out
+}
+
+/// The claims that runs of `danger prove` proved of a file exactly as it is now, for `--assume`. A
+/// claim proved while assuming others is proved with them: every claim of the ledger holds at the start
+/// and is kept by every step from a state where the claims it assumed hold, and those are in the
+/// ledger too, so together they are inductive.
+struct Ledger {
+    path: Option<PathBuf>,
+}
+
+impl Ledger {
+    fn of(source: &crate::Source, request: &Request) -> Ledger {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let said = format!("{}\0{:?}\0{:?}\0{:?}\0{}", source.text, request.variants, request.model, request.spec, crate::home::RUNTIME_HASH);
+        for b in said.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Ledger { path: Some(source.home.work.join("proved").join(format!("{}-{hash:016x}", source.stem))) }
+    }
+
+    fn read(&self) -> Vec<String> {
+        self.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default()
+    }
+
+    /// Adds each declared claim that `out` proves.
+    fn record(&self, program: &Program, request: &Request, out: &Answer) {
+        let Some(path) = &self.path else { return };
+        if request.check || !request.tries.is_empty() {
+            return;
+        }
+        let declared = program.invariants.iter().chain(&program.lemmas).map(|c| c.name.as_str()).filter(|n| *n != ONLY_TRUE);
+        let proved: Vec<&str> = declared
+            .filter(|n| out.findings.iter().any(|f| f.severity == Severity::Pass && f.message.contains(&format!("`{n}`")) && f.message.contains("proved")))
+            .filter(|n| !out.findings.iter().any(|f| f.severity == Severity::Error && f.message.contains(&format!("`{n}`"))))
+            .collect();
+        if proved.is_empty() {
+            return;
+        }
+        let mut all = self.read();
+        all.extend(proved.into_iter().map(str::to_owned).filter(|n| request.assume.iter().all(|a| a != n)));
+        all.sort();
+        all.dedup();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = write(path, &(all.join("\n") + "\n"));
     }
 }

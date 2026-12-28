@@ -22,6 +22,8 @@ const LADDER: [(&str, u64); 5] = [
     (SMT, 3_000_000),
     (BIT_BLAST, 12_000_000),
 ];
+/// The rungs of [`Solver::check_case`].
+const CASES: [(&str, u64); 2] = [("(check-sat)", 20_000_000), (BIT_BLAST, 20_000_000)];
 /// The same for a division of long words by one that is not a number, which has too many bits to
 /// blast.
 const DIVIDING: [(&str, u64); 3] = [(INTEGERS, 1_000_000), ("(check-sat)", 1_000_000), ("(check-sat-using smt)", 3_000_000)];
@@ -48,6 +50,13 @@ pub fn grown(limit: u64, work: u64, default: u64) -> u64 {
         return limit;
     }
     u64::try_from(u128::from(limit) * u128::from(work) / u128::from(default)).unwrap_or(u64::MAX).max(1)
+}
+
+/// Whether `DANGER_PROVE_TRACE` asks for a line on standard error for each step that the prover
+/// reads and each query that it asks, with what each cost.
+pub fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DANGER_PROVE_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
 thread_local! {
@@ -377,6 +386,12 @@ impl Solver {
         self.climb(&doubled, meter)
     }
 
+    /// For a proof by cases, whose queries are large and plain: z3's own search first, with room to
+    /// finish, then bit-blasting.
+    pub fn check_case(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        self.climb(&CASES, meter)
+    }
+
     /// Like [`Self::check`], where nothing was pushed since the last reset.
     pub fn check_alone(&mut self, effort: Ask, meter: &Meter) -> Result<Verdict, Halt> {
         self.climb(match effort {
@@ -431,8 +446,10 @@ impl Solver {
         if most == 0 {
             return Err(Halt::Work);
         }
+        let started = tracing().then(Instant::now);
         self.write(&format!("(set-option :rlimit {most})\n{command}\n(set-option :rlimit 0)\n(get-info :rlimit)\n"))?;
         self.flush()?;
+        let traced = TracedAsk { started, label: LABEL.with(|l| l.borrow().clone()), bytes: self.script.len(), command, most, before: self.counted };
         let verdict = match self.line()?.as_str() {
             "sat" => Verdict::Sat,
             "unsat" => Verdict::Unsat,
@@ -443,6 +460,7 @@ impl Solver {
         let before = self.counted;
         self.counted = self.count()?;
         self.talk.understood()?;
+        traced.done(verdict, self.counted);
         meter.charge(self.counted.saturating_sub(before))?;
         Ok(verdict)
     }
@@ -483,6 +501,31 @@ impl Solver {
         }
         self.write(&format!("(get-value ({}))\n(echo \"end\")\n", terms.join(" ")))?;
         self.talk.values(self.guard, terms.len())
+    }
+}
+
+/// A query being asked, for [`tracing`].
+struct TracedAsk<'c> {
+    started: Option<Instant>,
+    label: String,
+    bytes: usize,
+    command: &'c str,
+    most: u64,
+    before: u64,
+}
+
+impl TracedAsk<'_> {
+    fn done(&self, verdict: Verdict, counted: u64) {
+        let Some(started) = self.started else { return };
+        let command: String = self.command.chars().take(48).collect();
+        eprintln!(
+            "danger prove: query [{}] {} KB, {command}.. rlimit {}: {verdict:?}, {} units, {:.0} ms",
+            if self.label.is_empty() { "query" } else { &self.label },
+            self.bytes / 1024,
+            self.most,
+            counted.saturating_sub(self.before),
+            started.elapsed().as_secs_f64() * 1e3
+        );
     }
 }
 
