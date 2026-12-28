@@ -12,7 +12,6 @@ use super::metadata::Package;
 const PATCHED: &[(&str, &[&str])] = &[
     ("anymap3", &["1.1.0"]),
     ("bytemuck", &["1.25.2"]),
-    ("dyn-hash", &["1.0.0"]),
     ("half", &["2.7.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
@@ -25,13 +24,11 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
     ("rayon", &["1.12.0"]),
-    ("rustfft", &["6.4.1"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
-    ("tract-linalg", &["0.23.8"]),
     ("tract-nnef", &["0.23.8"]),
     ("unicode-bidi", &["0.3.18"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
@@ -1104,23 +1101,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         ],
     },
     CrateRewrite {
-        package: "dyn-hash",
-        markers: &[
-            "$crate::DynHash::dyn_hash(self, state);",
-            "pub use core::marker::{Send, Sync};",
-        ],
-        replacements: &[
-            (
-                "    pub use core::marker::{Send, Sync};",
-                "    pub use core::marker::{Send, Sync};\n    pub struct FnvHasher(u64);\n    impl FnvHasher {\n        pub fn new() -> Self { Self(0xcbf29ce484222325) }\n    }\n    impl core::hash::Hasher for FnvHasher {\n        fn finish(&self) -> u64 { self.0 }\n        fn write(&mut self, bytes: &[u8]) {\n            for &b in bytes { self.0 ^= b as u64; self.0 = self.0.wrapping_mul(0x100000001b3); }\n        }\n    }",
-            ),
-            (
-                "$crate::DynHash::dyn_hash(self, state);",
-                "let mut h = $crate::__private::FnvHasher::new(); $crate::DynHash::dyn_hash(self, &mut h); state.write_u64($crate::__private::Hasher::finish(&h));",
-            ),
-        ],
-    },
-    CrateRewrite {
         package: "half",
         markers: &[
             "use zerocopy::{transmute_mut, transmute_ref};",
@@ -1151,28 +1131,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "rayon",
         markers: &[
             "fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
-            "C: Consumer<Vec<I::Item>>,",
-            "C: Consumer<U>,",
-            "C: Consumer<I::Item>,",
-            "impl<'r, I, OP, CA> ParallelIterator for UnzipB<'r, I, OP, CA>",
         ],
         replacements: &[
-            (
-                "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: Consumer<Vec<I::Item>>,",
-                "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: UnindexedConsumer<Self::Item>,",
-            ),
-            (
-                "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: Consumer<U>,",
-                "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: UnindexedConsumer<Self::Item>,",
-            ),
-            (
-                "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: Consumer<I::Item>,",
-                "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: UnindexedConsumer<Self::Item>,",
-            ),
-            (
-                "impl<'r, I, OP, CA> ParallelIterator for UnzipB<'r, I, OP, CA>\nwhere\n    I: ParallelIterator,\n    OP: UnzipOp<I::Item>,\n    CA: UnindexedConsumer<OP::Left>,",
-                "impl<'r, I, OP, CA> ParallelIterator for UnzipB<'r, I, OP, CA>\nwhere\n    I: ParallelIterator,\n    OP: UnzipOp<I::Item>,\n    CA: UnindexedConsumer<OP::Left>,\n    CA::Result: 'r,",
-            ),
             (
                 "    fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
                 "    fn consume_chunk_by<F: Folder<Self>>(self, pred: &impl Fn(&T, &T) -> bool, folder: F) -> F;",
@@ -1190,40 +1150,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "            folder = slice.consume_chunk_by(pred, folder);",
             ),
         ],
-    },
-    CrateRewrite {
-        package: "rustfft",
-        markers: &[
-            "trait LoadStore<T: FftNum>: DerefMut {",
-            "trait AvxArray<T: AvxNum>: Deref {",
-            "trait SseArray<S: SseNum>: Deref {",
-            "AvxVector128::gather64_complex_avx2(",
-        ],
-        replacements: &[
-            ("trait LoadStore<T: FftNum>: DerefMut {", "trait LoadStore<T: FftNum> {"),
-            ("trait Load<T: FftNum>: Deref {", "trait Load<T: FftNum> {"),
-            ("trait AvxArray<T: AvxNum>: Deref {", "trait AvxArray<T: AvxNum> {"),
-            ("trait AvxArrayMut<T: AvxNum>: AvxArray<T> + DerefMut {", "trait AvxArrayMut<T: AvxNum>: AvxArray<T> {"),
-            ("trait SseArray<S: SseNum>: Deref {", "trait SseArray<S: SseNum> {"),
-            ("trait SseArrayMut<S: SseNum>: SseArray<S> + DerefMut {", "trait SseArrayMut<S: SseNum>: SseArray<S> {"),
-            (
-                "AvxVector128::gather64_complex_avx2(\n                input.as_ptr(),",
-                "<A::VectorType as AvxVector256>::HalfVector::gather64_complex_avx2(\n                input.as_ptr().cast(),",
-            ),
-            (
-                "AvxVector128::gather64_complex_avx2(\r\n                input.as_ptr(),",
-                "<A::VectorType as AvxVector256>::HalfVector::gather64_complex_avx2(\r\n                input.as_ptr().cast(),",
-            ),
-            (
-                "AvxVector128::gather32_complex_avx2(input.as_ptr(),",
-                "<A::VectorType as AvxVector256>::HalfVector::gather32_complex_avx2(input.as_ptr().cast(),",
-            ),
-        ],
-    },
-    CrateRewrite {
-        package: "tract-linalg",
-        markers: &["    T: LADatum,"],
-        replacements: &[("    T: LADatum,", "    T: LADatum + 'static,")],
     },
     CrateRewrite {
         package: "tract-core",
