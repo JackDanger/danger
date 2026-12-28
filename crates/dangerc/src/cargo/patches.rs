@@ -49,7 +49,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
     ("tokio-postgres", &["0.7.18"]),
     ("tokio-tungstenite", &["0.26.2"]),
-    ("tokio-util", &["0.7.18", "0.7.20"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
     ("tract-linalg", &["0.23.8"]),
@@ -112,7 +111,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
         return text;
     }
     let text = match package {
-        "tokio-util" => rewrite_tokio_util_reusable_box(text),
         "hcl-edit" => rewrite_hcl_edit(text),
         "half" => rewrite_half_zerocopy(text),
         _ => text,
@@ -133,21 +131,6 @@ fn rewrite_half_zerocopy(text: String) -> String {
         out.push_str(line);
     }
     out
-}
-
-fn rewrite_tokio_util_reusable_box(text: String) -> String {
-    if text.contains("fn reuse_pin_box<T: ?Sized, U, O, F>(boxed: Pin<Box<T>>, new_value: U, callback: F) -> Result<O, U>")
-        && text.contains("struct ReusableBoxFuture")
-    {
-        return text
-            .replace(
-                "fn reuse_pin_box<T: ?Sized, U, O, F>(boxed: Pin<Box<T>>, new_value: U, callback: F) -> Result<O, U>",
-                "fn reuse_pin_box<'a, T, U, O, F>(boxed: Pin<Box<dyn Future<Output = T> + Send + 'a>>, new_value: U, callback: F) -> Result<O, U>",
-            )
-            .replace("Layout::for_value::<T>(&*boxed)", "Layout::for_value(&*boxed)")
-            .replace("let raw: *mut T = ", "let raw = ");
-    }
-    text
 }
 
 fn rewrite_hcl_edit(text: String) -> String {
@@ -1004,18 +987,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "tokio-postgres" => {
-            if out.contains("CopyData(CopyData<Box<dyn Buf + Send>>),") {
-                out = out.replace(
-                    "pub enum FrontendMessage {\n    Raw(Bytes),\n    CopyData(CopyData<Box<dyn Buf + Send>>),\n}",
-                    "pub struct BoxedBuf(pub Box<dyn Buf + Send>);\nimpl Buf for BoxedBuf {\n    fn remaining(&self) -> usize { self.0.remaining() }\n    fn chunk(&self) -> &[u8] { self.0.chunk() }\n    fn advance(&mut self, cnt: usize) { self.0.advance(cnt) }\n}\npub enum FrontendMessage {\n    Raw(Bytes),\n    CopyData(CopyData<BoxedBuf>),\n}",
-                );
-            }
-            if out.contains("let data = CopyData::new(data).map_err(Error::encode)?;") {
-                out = out.replace(
-                    "let data = CopyData::new(data).map_err(Error::encode)?;",
-                    "let data = CopyData::new(crate::codec::BoxedBuf(data)).map_err(Error::encode)?;",
-                );
-            }
             if out.contains("match SQLSTATE_MAP.get(s) {") {
                 out = out.replace(
                     "match SQLSTATE_MAP.get(s) {",

@@ -15,12 +15,16 @@ ghost { from RattleLemmas.Options use IfSome };
 use super::object::HIDDEN;
 use super::witness::fixed_parts;
 use crate::scope::{Fact, Generic, Scope, with_bindings_sorted};
-use crate::steps::derive::unwritten_impl_at;
+use crate::steps::derive::{copied_method, impl_item, unwritten_impl_at};
 use crate::steps::is_derivable;
-use crate::terms::{Arguments, TraitBound, add_items, trait_arguments};
+use crate::terms::{Arguments, TraitBound, add_item, add_items, trait_arguments};
 use base::{ItemId, checked};
 use types::proved::Inference;
-use types::{FullName, Head, Item, LangItem, Lifetime, Origin, Parameter, Part, Sort, Ty};
+use types::{
+    Access, FullName, Head, Item, ItemKind, LangItem, Lifetime, Origin, Parameter, Part, Receiver,
+    Sort, Table, Ty,
+};
+use walk::Preorder;
 
 // The bits of a set of markers.
 const SEND: u32 = 1;
@@ -329,4 +333,411 @@ fn is_about_self(types: &Inference, bound: Ty) -> bool
 
 fn count_of(listed: &[TraitBound], trait_id: ItemId) -> usize {
     listed.iter().filter(|it| it.trait_id == trait_id).count()
+}
+
+#[derive(Clone, Copy)]
+enum PtrKind {
+    BoxDyn,
+    PinBoxDyn,
+    MutDyn,
+    RefDyn,
+    PinDyn,
+}
+
+impl PtrKind {
+    fn lang(self) -> LangItem {
+        match self {
+            PtrKind::BoxDyn => LangItem::BoxDyn,
+            PtrKind::PinBoxDyn => LangItem::PinBoxDyn,
+            PtrKind::MutDyn => LangItem::MutDyn,
+            PtrKind::RefDyn => LangItem::RefDyn,
+            PtrKind::PinDyn => LangItem::PinDyn,
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            PtrKind::BoxDyn => "box",
+            PtrKind::PinBoxDyn => "pinbox",
+            PtrKind::MutDyn => "mut",
+            PtrKind::RefDyn => "ref",
+            PtrKind::PinDyn => "pin",
+        }
+    }
+
+    fn needs_ref_lifetime(self) -> bool {
+        matches!(self, PtrKind::MutDyn | PtrKind::RefDyn | PtrKind::PinDyn)
+    }
+
+    fn supports(self, access: Access) -> bool {
+        match self {
+            PtrKind::BoxDyn | PtrKind::MutDyn => matches!(access, Access::Shared | Access::Unique),
+            PtrKind::RefDyn => access == Access::Shared,
+            PtrKind::PinBoxDyn | PtrKind::PinDyn => {
+                matches!(access, Access::Shared | Access::Pinned)
+            }
+        }
+    }
+}
+
+impl<'a> Scope<'a> {
+    pub(crate) fn derive_dyn_pointer_impls(&mut self, types: &mut Inference, impl_id: ItemId) -> Vec<Item>
+        requires { IsReady self.old types.old }
+        ensures { HaveTheirTraits (items_of self.old) result }
+    {
+        let mut derived = Vec::new();
+        if self.definitions.is_library() || !self.settings().unsized_syntax {
+            return derived;
+        }
+        let Some(written_item) = self.items().find_known(impl_id) else {
+            return derived;
+        };
+        let ItemKind::Impl(it) = written_item.kind() else {
+            return derived;
+        };
+        if it.origin() != Origin::Written {
+            return derived;
+        }
+        let Some(header) = it.implements() else {
+            return derived;
+        };
+        let table = written_item.own_table();
+        let Head::Bound {
+            trait_id,
+            binds: 0,
+            ..
+        } = table.head_at(header)
+        else {
+            return derived;
+        };
+        if !self.definitions.is_local(trait_id)
+            || self.items().twin_of(trait_id).is_some()
+            || self.items().as_family(trait_id).is_some()
+        {
+            return derived;
+        }
+        let Some(trait_item) = self.items().find_known(trait_id) else {
+            return derived;
+        };
+        let ItemKind::Trait(declared) = trait_item.kind() else {
+            return derived;
+        };
+        if declared.is_marker() || !declared.constants().is_empty() {
+            return derived;
+        }
+        let Some((ptr_kind, p_idx)) = self.pointer_param_of(table, it.self_ty()) else {
+            return derived;
+        };
+        if !written_item.generics().maybe_sized().contains(&p_idx)
+            || !has_trait_witness_on_param(written_item, trait_id, p_idx)
+            || has_non_self_trait_witness(trait_item)
+        {
+            return derived;
+        }
+        let Some(ptr_id) = self.items().lang(ptr_kind.lang()) else {
+            return derived;
+        };
+        if self.has_impl_for_head(trait_id, ptr_id) {
+            return derived;
+        }
+        if !self.dyn_pointer_supertraits_ok(trait_item) {
+            return derived;
+        }
+        let mut forward_methods = Vec::new();
+        let trait_written_count = trait_item.generics().written_count();
+        for &m_id in declared.methods() {
+            let Some(m_item) = self.items().find_known(m_id) else {
+                return derived;
+            };
+            let ItemKind::Function(sig) = m_item.kind() else {
+                return derived;
+            };
+            let forwardable = matches!(
+                sig.receiver(),
+                Some(Receiver::Reference(access)) if ptr_kind.supports(access)
+            ) && m_item.generics().written_count() == trait_written_count
+                && self.method_has_no_extra_bounds(m_item, trait_id)
+                && !method_mentions_self_outside_receiver(m_item.own_table(), sig.ty());
+            if forwardable {
+                forward_methods.push((m_item, sig));
+            } else if sig.has_body() {
+                continue;
+            } else {
+                return derived;
+            }
+        }
+        if forward_methods.is_empty() && !declared.methods().is_empty() {
+            return derived;
+        }
+
+        let hidden = types.leaf(HIDDEN);
+        let mut arguments = self.declare_arguments(types, trait_item, hidden);
+        let open = Fact::new(arguments.make_bound(self.items(), types, trait_id, true), hidden);
+        let Ok(facts) = self.facts_about(types, &[open], hidden) else {
+            return derived;
+        };
+        let Some(open_assoc) = self.open_names_for_pointer(types, facts.as_slice()) else {
+            return derived;
+        };
+        for &name in &open_assoc {
+            let Some(binding) = self.declare_binding(types, trait_id, name) else {
+                return derived;
+            };
+            arguments.push(binding);
+        }
+        arguments.terms = with_bindings_sorted(types, arguments.terms.as_slice());
+        let dyn_bound = arguments
+            .after(0, 1)
+            .make_bound(self.items(), types, trait_id, false);
+        let ref_lt = if ptr_kind.needs_ref_lifetime() {
+            Some(self.add_lifetime("_"))
+        } else {
+            None
+        };
+        let dyn_lt = self.add_lifetime("_");
+        let _ = self.assume_drops(types);
+        self.assume_unconditional(types);
+
+        let owner_path = trait_item.path();
+        for markers in 0..8u32 {
+            let Some(listed) = self.with_markers(types, dyn_bound, markers) else {
+                continue;
+            };
+            let Ok(object) = self.listing(types, listed, dyn_lt) else {
+                continue;
+            };
+            let ptr_ty = match ref_lt {
+                Some(lt) => types.make(Head::Named(ptr_id), &[lt], &[object]),
+                None => types.make(Head::Named(ptr_id), &[], &[object]),
+            };
+            let mut impl_args = Arguments::new();
+            for &lt in arguments.lifetimes.as_slice() {
+                impl_args.lifetimes.push(lt);
+            }
+            impl_args.push(ptr_ty);
+            for &term in &arguments.terms.as_slice()[1..] {
+                impl_args.push(term);
+            }
+            let impl_bound = impl_args.make_bound(self.items(), types, trait_id, true);
+            let name = format!("impl-dyn-ptr-{}-{markers}", ptr_kind.tag());
+            let path = owner_path.child(name.as_str());
+            let mut members = Vec::new();
+            let mut defined = Vec::new();
+            for &(m_item, sig) in &forward_methods {
+                let copied = copied_method(self, types, &path, impl_bound, m_item, sig);
+                members.push(copied.id());
+                add_item(&mut defined, copied);
+            }
+            add_item(
+                &mut derived,
+                impl_item(self, types, path, impl_bound, members, Origin::Derived),
+            );
+            add_items(&mut derived, defined);
+        }
+        derived
+    }
+
+    fn pointer_param_of(&self, table: &Table, self_ty: Ty) -> Option<(PtrKind, u32)> {
+        let &inner = table.children_at(self_ty).first()?;
+        let Head::Parameter(p_idx) = table.head_at(inner) else {
+            return None;
+        };
+        match table.head_at(self_ty) {
+            Head::Reference(Access::Unique) => Some((PtrKind::MutDyn, p_idx)),
+            Head::Reference(Access::Shared) => Some((PtrKind::RefDyn, p_idx)),
+            Head::Reference(Access::Pinned) => Some((PtrKind::PinDyn, p_idx)),
+            Head::Named(nid) => {
+                let ItemKind::Type(def) = self.items().find_known(nid)?.kind() else {
+                    return None;
+                };
+                let form = def.dyn_form()?;
+                if Some(form) == self.items().lang(LangItem::BoxDyn) {
+                    Some((PtrKind::BoxDyn, p_idx))
+                } else if Some(form) == self.items().lang(LangItem::PinBoxDyn) {
+                    Some((PtrKind::PinBoxDyn, p_idx))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn has_impl_for_head(&self, trait_id: ItemId, ptr_id: ItemId) -> bool {
+        for item in self.items().added() {
+            if let ItemKind::Impl(it) = item.kind()
+                && let Some(header) = it.implements()
+                && matches!(
+                    item.own_table().head_at(header),
+                    Head::Bound { trait_id: id, .. } if id == trait_id
+                )
+                && item.own_table().head_at(it.self_ty()) == Head::Named(ptr_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn dyn_pointer_supertraits_ok(&self, root: &Item) -> bool {
+        let mut stack = Vec::new();
+        let mut seen = Vec::new();
+        if !self.push_direct_supertraits(root, &mut stack) {
+            return false;
+        }
+        while let Some(super_id) = stack.pop() {
+            if seen.contains(&super_id) {
+                continue;
+            }
+            seen.push(super_id);
+            let Some(super_item) = self.items().find_known(super_id) else {
+                return false;
+            };
+            if super_item.lang() == Some(LangItem::Drop) {
+                continue;
+            }
+            let ItemKind::Trait(super_tr) = super_item.kind() else {
+                return false;
+            };
+            if super_tr.is_marker() {
+                continue;
+            }
+            if self.items().twin_of(super_id).is_some()
+                && matches!(super_item.name(), "Debug" | "Display")
+            {
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
+    fn push_direct_supertraits(&self, trait_item: &Item, stack: &mut Vec<ItemId>) -> bool {
+        let ItemKind::Trait(tr) = trait_item.kind() else {
+            return false;
+        };
+        let table = trait_item.own_table();
+        for index in 1..tr.parts().len() {
+            let Some(part) = tr.parts().get(index) else {
+                return false;
+            };
+            if matches!(part, Part::Type(_)) {
+                continue;
+            }
+            let Part::Witness(bound) = part else {
+                return false;
+            };
+            if !table.has(*bound) {
+                return false;
+            }
+            let Head::Bound { trait_id, .. } = table.head_at(*bound) else {
+                return false;
+            };
+            if !matches!(
+                table.children_at(*bound).first().map(|&s| table.head_at(s)),
+                Some(Head::Parameter(0))
+            ) {
+                let lang = self.items().find_known(trait_id).and_then(|it| it.lang());
+                if matches!(
+                    lang,
+                    Some(LangItem::Drop | LangItem::Unconditional | LangItem::Spelled)
+                ) {
+                    continue;
+                }
+                return false;
+            }
+            stack.push(trait_id);
+        }
+        true
+    }
+
+    fn open_names_for_pointer(&self, types: &Inference, facts: &[Fact]) -> Option<Vec<&'a str>>
+        requires { AreFacts (items_of self.now) types.now.table facts.now }
+    {
+        let mut names = Vec::new();
+        for &fact in facts {
+            self.push_open_names(types, fact, &mut names)?;
+        }
+        Some(names)
+    }
+
+    fn method_has_no_extra_bounds(&self, m_item: &Item, trait_id: ItemId) -> bool {
+        let table = m_item.own_table();
+        for param in m_item.generics().parameters() {
+            if let &Parameter::Witness(bound) = param
+                && table.has(bound)
+                && let Head::Bound { trait_id: id, .. } = table.head_at(bound)
+            {
+                if id == trait_id || self.definitions.implies(trait_id, id) {
+                    continue;
+                }
+                let lang = self.items().find_known(id).and_then(|it| it.lang());
+                if matches!(
+                    lang,
+                    Some(LangItem::Drop | LangItem::Unconditional | LangItem::Spelled)
+                ) {
+                    continue;
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn has_trait_witness_on_param(item: &Item, trait_id: ItemId, p_idx: u32) -> bool {
+    let table = item.own_table();
+    for param in item.generics().parameters() {
+        if let &Parameter::Witness(bound) = param
+            && table.has(bound)
+            && matches!(table.head_at(bound), Head::Bound { trait_id: id, .. } if id == trait_id)
+            && matches!(
+                table.children_at(bound).first().map(|&c| table.head_at(c)),
+                Some(Head::Parameter(p)) if p == p_idx
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_self_trait_witness(trait_item: &Item) -> bool {
+    let table = trait_item.own_table();
+    for param in trait_item.generics().parameters() {
+        if let &Parameter::Witness(bound) = param
+            && table.has(bound)
+            && !matches!(
+                table.children_at(bound).first().map(|&c| table.head_at(c)),
+                Some(Head::Parameter(0))
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn method_mentions_self_outside_receiver(table: &Table, sig_ty: Ty) -> bool {
+    if !table.has(sig_ty) {
+        return true;
+    }
+    let children = table.children_at(sig_ty);
+    for (idx, &child) in children.iter().enumerate() {
+        if idx == 1 {
+            continue;
+        }
+        let mut walk = Preorder::new(child);
+        while let Some(part) = walk.next() {
+            if !table.has(part) {
+                continue;
+            }
+            match table.head_at(part) {
+                Head::Parameter(0) => return true,
+                Head::Part(_) => continue,
+                _ => walk.enter(table.children_at(part)),
+            }
+        }
+    }
+    false
 }

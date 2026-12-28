@@ -1608,10 +1608,16 @@ impl<'src> Checker<'src> {
             _ => match self.head(expected) {
                 Head::Named(nid)
                     if dyn_form(self.cx.items(), nid).is_some()
-                        && dyn_form(self.cx.items(), nid) == self.cx.lang(LangItem::BoxDyn)
                         && !self.cx.children(expected).is_empty() =>
                 {
-                    (2u8, self.cx.child(expected, 0))
+                    let form = dyn_form(self.cx.items(), nid);
+                    if form == self.cx.lang(LangItem::BoxDyn) {
+                        (2u8, self.cx.child(expected, 0))
+                    } else if form == self.cx.lang(LangItem::PinBoxDyn) {
+                        (3u8, self.cx.child(expected, 0))
+                    } else {
+                        return value;
+                    }
                 }
                 _ => return value,
             },
@@ -1669,6 +1675,12 @@ impl<'src> Checker<'src> {
                 Some(LangItem::BoxDyn) => (LangItem::OpenBox, true, self.cx.child(given, 0), value),
                 _ => return value,
             },
+            3 => match given_lang {
+                Some(LangItem::PinBoxDyn) => {
+                    (LangItem::OpenBox, true, self.cx.child(given, 0), value)
+                }
+                _ => return value,
+            },
             _ => return value,
         };
 
@@ -1696,6 +1708,46 @@ impl<'src> Checker<'src> {
         }
 
         let arg_span = self.cx.span(value);
+        if expected_kind == 3 {
+            let unpin_id = ItemId::root("alloc")
+                .child("pin")
+                .child("__pin_box_dyn_into_inner_unchecked");
+            let into_pin_id = ItemId::root("alloc")
+                .child("pin")
+                .child("impl-Box-T")
+                .child("into_pin");
+            if self.cx.items().find_known(unpin_id).is_none()
+                || self.cx.items().find_known(into_pin_id).is_none()
+            {
+                return value;
+            }
+            let Some((hidden, copy)) = self.cx.open(arg_span, None, object) else {
+                self.report(arg_span, Error::AnnotationNeeded);
+                let err = self.error_type();
+                self.cx.unify(pointee, err);
+                return value;
+            };
+            self.cx.unify(pointee, hidden);
+            let unpin_run = self.cx.add_types(&[object]);
+            let (_, box_dyn_ty) = self.called_type(arg_span, unpin_id, unpin_run);
+            let unpin_args = self.cx.add_exprs(&[target_val]);
+            let unpinned = self.cx.add(
+                ExprKind::Call(Callee::Item(unpin_id, unpin_run), unpin_args),
+                box_dyn_ty,
+                arg_span,
+            );
+            let Some(opened) = self.open_now(arg_span, (opener_lang, is_held), unpinned, hidden, copy) else {
+                return value;
+            };
+            let pin_run = self.cx.add_types(&[hidden]);
+            let (_, pin_box_ty) = self.called_type(arg_span, into_pin_id, pin_run);
+            let pin_args = self.cx.add_exprs(&[opened]);
+            return self.cx.add(
+                ExprKind::Call(Callee::Item(into_pin_id, pin_run), pin_args),
+                pin_box_ty,
+                arg_span,
+            );
+        }
         let Some((hidden, copy)) = self.cx.open(arg_span, None, object) else {
             self.report(arg_span, Error::AnnotationNeeded);
             let err = self.error_type();

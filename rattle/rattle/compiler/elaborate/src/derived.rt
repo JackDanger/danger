@@ -40,7 +40,9 @@ pub(crate) use comparisons::comparison_method;
 pub(crate) use hash::hash_method;
 pub(crate) use plain::plain_method;
 pub(crate) use supplied::{saying_no, saying_yes};
-use types::{Access, Head, IntTy, Item, ItemKind, LangItem, Lifetime, Origin, Parameter, Scalar, Ty};
+use types::{
+    Access, Head, IntTy, Item, ItemKind, LangItem, Lifetime, Origin, Parameter, Receiver, Scalar, Ty,
+};
 
 #[derive(Drop)]
 struct Method {
@@ -379,6 +381,135 @@ pub(crate) fn inherited_method(
         Callee::Default(target, list)
     };
     pass_on(cx, span, draft, callee, function)
+}
+
+pub(crate) fn dyn_pointer_method(
+    cx: &mut Context<'_>,
+    span: Span,
+    owner: OwnImpl<'_>,
+    target: ItemId,
+) -> Draft
+    requires known { HasOwner cx.old.types owner }
+    ensures typed { Extends cx.old.types cx.new.types × Fits cx.new.types result × IsWhole result }
+{
+    let method = cx.header();
+    let own = parameters_of(cx, method);
+    let mut draft = cx.memory.draft();
+    let Some(signature) = method.ty() else {
+        cx.wrong_shape();
+        return draft;
+    };
+    let access = match method.kind() {
+        ItemKind::Function(sig) => match sig.receiver() {
+            Some(Receiver::Reference(a)) => a,
+            _ => {
+                cx.wrong_shape();
+                return draft;
+            }
+        },
+        _ => {
+            cx.wrong_shape();
+            return draft;
+        }
+    };
+    let function = cx.instantiate(method, signature, own.as_slice());
+    let (output, parameters) = cx.split_signature(function);
+    let params = parameters.as_slice();
+    if params.is_empty() {
+        cx.wrong_shape();
+        return draft;
+    }
+    let self_ref = draft.add_parameter(unnamed(span), params[0]);
+    let ptr_ty = cx.types.child(params[0], 0);
+    let this = draft.child(self_ref, Step::Deref, ptr_ty);
+    let object = cx.types.child(ptr_ty, 0);
+
+    let mut rest_params = Vec::new();
+    for &param_ty in &params[1..] {
+        rest_params.push(draft.add_parameter(unnamed(span), param_ty));
+    }
+
+    let ref_lang = match access {
+        Access::Shared => LangItem::RefDyn,
+        Access::Pinned => LangItem::PinDyn,
+        _ => LangItem::MutDyn,
+    };
+    let lent_ty = cx.lang_type(span, ref_lang, &[Lifetime::Inferred], object);
+    let lent = draft.add_temporary(span, lent_ty);
+    match cx.lang_of(ptr_ty) {
+        Some(LangItem::BoxDyn) => {
+            let lender = match access {
+                Access::Shared => LangItem::BoxDynRef,
+                _ => LangItem::BoxDynMut,
+            };
+            let Some(id) = cx.required(span, lender) else {
+                return draft;
+            };
+            let boxed = draft.add_temporary(span, cx.types.reference(access, ptr_ty));
+            draft.push(span, Op::Assign(boxed, Rvalue::Borrow(access, this)));
+            let lend_callee = Callee::Item(id, cx.list_types(&mut draft, &[object]));
+            let lend_args = draft.add_values(&[Value::Move(boxed)]);
+            draft.push(span, Op::Call(lent, lend_callee, lend_args));
+        }
+        Some(LangItem::PinBoxDyn) => {
+            let (id, borrow_access) = match access {
+                Access::Shared => (
+                    ItemId::root("alloc").child("pin").child("object").child("pin_box_dyn_as_ref"),
+                    Access::Shared,
+                ),
+                _ => (
+                    ItemId::root("alloc")
+                        .child("pin")
+                        .child("object")
+                        .child("impl-PinBoxDyn-D")
+                        .child("as_mut"),
+                    Access::Unique,
+                ),
+            };
+            if cx.types.find(id).is_none() {
+                cx.wrong_shape();
+                return draft;
+            }
+            let boxed = draft.add_temporary(span, cx.types.reference(borrow_access, ptr_ty));
+            draft.push(span, Op::Assign(boxed, Rvalue::Borrow(borrow_access, this)));
+            let lend_callee = Callee::Item(id, cx.list_types(&mut draft, &[object]));
+            let lend_args = draft.add_values(&[Value::Move(boxed)]);
+            draft.push(span, Op::Call(lent, lend_callee, lend_args));
+        }
+        _ => {
+            draft.push(span, Op::Assign(lent, Rvalue::Reborrow(access, this)));
+        }
+    }
+
+    let of_impl = parameters_of(cx, owner.item);
+    let table = owner.item.table();
+    let mut arguments = Vec::new();
+    arguments.push(object);
+    if let Some(header) = owner.header.implements() {
+        let children = table.children_at(header);
+        for &argument in &children[1..] {
+            if !matches!(table.head_at(argument), Head::Binding(_)) {
+                arguments.push(cx.instantiate(owner.item, argument, of_impl.as_slice()));
+            }
+        }
+    }
+    let count = owner.item.generics().parameters().len();
+    arguments.push(object);
+    arguments.extend_from_slice(parameters_in(cx, count, own.len()).as_slice());
+
+    let list = cx.list_types(&mut draft, &arguments);
+    let callee = Callee::Dyn(target, list);
+
+    let mut values = Vec::new();
+    values.push(Value::Move(lent));
+    for p in rest_params {
+        values.push(Value::Move(p));
+    }
+    let operands = draft.add_values(&values);
+    let result = draft.add_temporary(span, output);
+    draft.push(span, Op::Call(result, callee, operands));
+    draft.push(span, Op::Return(Value::Move(result)));
+    draft
 }
 
 /// Those of an impl's trait, then the impl as their witness, and then the method's own.
