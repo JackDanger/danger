@@ -443,7 +443,39 @@ fn confirm(source: &Source, audit: &mut Audit, claims: Vec<Suggestion>, options:
                 claim.breaks.retain(|&k| again.findings.iter().any(|f| f.made.id == audit.findings[k].made.id && f.status == Status::Noticed));
             }
             claims.retain(|s| !s.breaks.is_empty());
-            audit.suggestions.extend(claims);
+            // A suggestion stands beside the claims of the file only where the checker answers for
+            // a claim of the model, except in the runs a variant's `expect` waits for. There the
+            // claim of the expectation has to answer first, or the next `danger test` reads the
+            // mutant against the suggestion and fails the file. Drop the ones that do, in the
+            // smallest batch that still tells which one of them it was.
+            let mut vetted: Vec<usize> = (0..claims.len()).collect();
+            for (on, wanted) in misread_of(source) {
+                while !vetted.is_empty() {
+                    let batch: Vec<Suggestion> = vetted.iter().map(|&k| claims[k].clone()).collect();
+                    let Some(broken) = misread(source, audit, &batch, options, &only, &on) else {
+                        break;
+                    };
+                    if broken == wanted {
+                        break;
+                    }
+                    match batch.iter().position(|s| same_claim(&broken, &s.line)) {
+                        Some(at) => {
+                            if batch.len() == 1 {
+                                audit.remarks.push(Remark {
+                                    id: name_of(&batch[0].line).to_string(),
+                                    line: 0,
+                                    reason: format!("in the {} case, the mutant runs break this claim before `{wanted}`, and `danger test` would fail the file on the wrong report", on.join(", ")),
+                                    next: format!("scope `{}` to the case that passes, or put the claim of the `expect` beside it", name_of(&batch[0].line)),
+                                    accepted: None,
+                                });
+                            }
+                            vetted.remove(at);
+                        }
+                        None => break,
+                    }
+                }
+            }
+            audit.suggestions.extend(vetted.into_iter().map(|k| claims[k].clone()));
             continue;
         }
         if claims.len() < before {
@@ -452,6 +484,46 @@ fn confirm(source: &Source, audit: &mut Audit, claims: Vec<Suggestion>, options:
             let rest = claims.split_off(before / 2);
             waiting.extend([rest, claims]);
         }
+    }
+}
+
+/// Whether the two say the same claim, reading past the `[variant]` a name carries.
+fn same_claim(one: &str, line: &str) -> bool {
+    name_of(line) == one.split('[').next().unwrap_or(one)
+}
+
+/// The name of the claim in the line a suggestion keeps.
+fn name_of(line: &str) -> &str {
+    line.split([' ', ':']).nth(1).unwrap_or(line)
+}
+
+/// The selections that an `expect` of the file waits to break one claim of.
+fn misread_of(source: &Source) -> Vec<(Vec<String>, String)> {
+    source
+        .program
+        .expectations
+        .iter()
+        .filter(|e| matches!(e.verdict, Verdict::Violates(_)) && !e.variants.is_empty())
+        .map(|e| (e.variants.clone(), name_of(&e.verdict.to_string()).to_owned()))
+        .collect()
+}
+
+/// What the checks of the case `on` answer for first, with the `batch` of suggestions on the file.
+/// `None` when the checker answers nothing, which leaves the batch as it was.
+fn misread(source: &Source, audit: &mut Audit, batch: &[Suggestion], options: &[String], only: &Vec<String>, on: &[String]) -> Option<String> {
+    let mut again = Audit {
+        variants: on.to_vec(),
+        model: audit.model.clone(),
+        long: audit.long,
+        ..Audit::default()
+    };
+    let told = checker(source, &mut again, batch, options, Some((only, false))).and_then(|output| read(&output, &mut again));
+    audit.build_seconds += again.build_seconds;
+    audit.run_seconds += again.run_seconds;
+    told.ok()?;
+    match &again.stopped {
+        Some((how, claim, _)) if how == "broken" || how == "vacuous" => Some(claim.replace(']', "").split('[').next().unwrap_or(claim).to_owned()),
+        _ => None,
     }
 }
 

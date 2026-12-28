@@ -23,6 +23,16 @@ was shown: the program keeps it, and the break does not. If it needs a `label`, 
 the label goes before. A long line that compares many values describes the one state that gives the break
 away: read it as an example, and claim what is wrong about that state.
 
+A file whose `expect` lines wait for a variant to break a claim adds a check to the suggestions that
+that line cannot see: the runs that the variant's mutants break may answer for the checker before the
+claim of the `expect` does, and `danger test` would then fail the file on the wrong report. Where a
+suggested claim does that, the audit leaves it off the list and prints why:
+
+```
+m.dg:0: `suggested_11`: in the no_state_guard case, the mutant runs break this claim before `single_lease`, and `danger test` would fail the file on the wrong report
+  next: scope `suggested_11` to the case that passes, or put the claim of the `expect` beside it
+```
+
 `danger test FILE.dg` runs a quick audit once every case matches, and prints a short notice when it
 finds a gap. The notice does not change its exit code. The quick audit covers models of up to 2,000
 states. It does not run for the models of a Cargo package or with `--explorer mir`.

@@ -562,3 +562,63 @@ fn every_gap_gets_a_line_that_closes_it() {
         }
     }
 }
+
+/// A variant's `expect` waits for a claim of the model to break: a suggested claim that answers for
+/// the checker there first would fail `danger test` on the wrong report, so the audit leaves it out
+/// and says where to put it. The suggestions the runs of the case that passes break stay on the list.
+#[test]
+fn a_suggested_claim_that_answers_for_a_variant_expect_is_left_out() {
+    let suite = Suite::new("misread");
+    let leased = r#"param WORKERS: usize = 2;
+param JOBS: usize = 2;
+model { WORKERS = 2; JOBS = 2; }
+
+variant no_state_guard;
+
+// Per-job row: state 0=available, 1=running, 2=completed.
+shared state: [usize; JOBS] = |k| 0;
+// holding[j * WORKERS + i] is true while worker i executes job j under the lease.
+shared holding: [bool; 4] = |k| false;
+
+fn hold_slot(j: usize, i: usize) -> usize {
+    j * 2 + i
+}
+
+proc worker[i in 0..WORKERS] {
+    for j in 0..JOBS {
+        if no_state_guard {
+            // The broken claim: decide from a stale read of the row.
+            let seen: usize = load state[j];
+            if seen == 0 {
+                store state[j] = 1;
+                store holding[hold_slot(j, i)] = true;
+            }
+        } else {
+            let claimed = cas state[j]: 0 => 1;
+            if claimed.is_ok() {
+                store holding[hold_slot(j, i)] = true;
+            }
+        }
+        if load holding[hold_slot(j, i)] {
+            label in_job;
+            store state[j] = 2;
+            store holding[hold_slot(j, i)] = false;
+        }
+    }
+}
+
+invariant single_lease:
+    !(holding[hold_slot(0, 0)] && holding[hold_slot(0, 1)]) &&
+    !(holding[hold_slot(1, 0)] && holding[hold_slot(1, 1)]);
+
+invariant claimed_is_exclusive:
+    forall j in (0..JOBS) { !(state[j] == 1 && holding[hold_slot(j, 0)] && holding[hold_slot(j, 1)]) };
+
+expect [] => pass;
+expect [no_state_guard] => violates single_lease;
+"#;
+    let (code, text) = suite.audit(leased, &[]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("the mutant runs break this claim before `single_lease`"), "{text}");
+    assert!(text.contains("next: scope `suggested_"), "{text}");
+}
