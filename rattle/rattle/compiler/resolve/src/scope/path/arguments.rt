@@ -301,6 +301,39 @@ impl<'a> Scope<'a> {
                     expanded
                 };
                 (elem, None)
+            } else if self.settings().unsized_syntax
+                && terms.shape.is_none()
+                && let TypeKind::Dyn(bounds) = written.kind()
+                && self.is_box_dyn_param_of(item, checked::to_u32(arguments.terms.len()))
+            {
+                (self.boxed_dyn(types, written.span(), bounds)?, None)
+            } else if self.settings().unsized_syntax
+                && item.is_in_library()
+                && item.name() == "transmute"
+                && arguments.terms.len() == 1
+                && let TypeKind::Pointer { is_mutable, target } = written.kind()
+                && matches!(target.kind(), TypeKind::Inferred)
+                && let Head::Named(src_id) = types.head(arguments.terms.as_slice()[0])
+                && let Some(src_item) = self.items().find(src_id)
+                && src_item.is_in_library()
+                && matches!(
+                    src_item.name(),
+                    "MutDynPtr" | "ConstDynPtr" | "MutSlicePtr" | "ConstSlicePtr"
+                )
+            {
+                let ptr_name = match (src_item.name(), is_mutable) {
+                    ("MutDynPtr" | "ConstDynPtr", true) => "MutDynPtr",
+                    ("MutDynPtr" | "ConstDynPtr", false) => "ConstDynPtr",
+                    (_, true) => "MutSlicePtr",
+                    (_, false) => "ConstSlicePtr",
+                };
+                let ptr_id = base::ItemId::root("core").child("ptr").child(ptr_name);
+                if self.items().find_known(ptr_id).is_some() {
+                    let elem = types.fresh(UnknownKind::Any);
+                    (types.make(Head::Named(ptr_id), &[], &[elem]), None)
+                } else {
+                    self.type_or_name(types, written)?
+                }
             } else {
                 match self.type_or_name(types, written) {
                     Ok(found) => found,
@@ -398,6 +431,16 @@ impl<'a> Scope<'a> {
                 return Ok(Some((task, written)));
             }
 
+            if applied.terms.shape.is_none()
+                && !self.definitions().forms.is_origin(item.id())
+                && self.settings().unsized_syntax
+                && let TypeKind::Dyn(bounds) = written.kind()
+                && self.is_box_dyn_param_of(item, checked::to_u32(applied.arguments.terms.len()))
+            {
+                let ty = self.boxed_dyn(types, written.span(), bounds)?;
+                self.push_found(types, applied, written, Reading::AsType, ty)?;
+                continue;
+            }
             if applied.terms.shape.is_none()
                 && !self.definitions().forms.is_origin(item.id())
                 && self.is_text_or_slice(written)
@@ -627,6 +670,64 @@ impl<'a> Scope<'a> {
         } else {
             Ok(None)
         }
+    }
+
+    fn is_box_dyn_param_of(&self, item: &Item, p_idx: u32) -> bool {
+        if item.is_in_library() {
+            return false;
+        }
+        if self.definitions().is_box_dyn_alias_param(item.id(), p_idx) {
+            return true;
+        }
+        if !item.generics().maybe_sized().contains(&p_idx) {
+            return false;
+        }
+        let table = item.own_table();
+        let box_dyn_id = self.items().lang(types::LangItem::BoxDyn);
+        if let Some(bd) = box_dyn_id {
+            for &(idx, def_ty) in item.generics().defaults() {
+                if idx == p_idx && table.has(def_ty) && table.head_at(def_ty) == Head::Named(bd) {
+                    return true;
+                }
+            }
+        }
+        for param in item.generics().parameters() {
+            if let Parameter::Witness(bound) = *param
+                && table.has(bound)
+                && let Head::Bound { trait_id, .. } = table.head_at(bound)
+                && let Some(&first) = table.children_at(bound).first()
+                && table.head_at(first) == Head::Parameter(p_idx)
+                && self.is_box_dyn_trait_id(trait_id)
+            {
+                return true;
+            }
+        }
+        if let ItemKind::Trait(tr) = item.kind() {
+            for part in tr.parts() {
+                if let types::Part::Witness(bound) = *part
+                    && table.has(bound)
+                    && let Head::Bound { trait_id, .. } = table.head_at(bound)
+                    && let Some(&first) = table.children_at(bound).first()
+                    && table.head_at(first) == Head::Parameter(p_idx)
+                    && self.is_box_dyn_trait_id(trait_id)
+                {
+                    return true;
+                }
+            }
+        }
+        if let ItemKind::Type(def) = item.kind() {
+            for &bound in def.bounds() {
+                if table.has(bound)
+                    && let Head::Bound { trait_id, .. } = table.head_at(bound)
+                    && let Some(&first) = table.children_at(bound).first()
+                    && table.head_at(first) == Head::Parameter(p_idx)
+                    && self.is_box_dyn_trait_id(trait_id)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn default_term(

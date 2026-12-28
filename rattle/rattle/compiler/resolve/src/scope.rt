@@ -143,6 +143,7 @@ pub(crate) struct Scope<'a> {
     /// In an impl for `str` or `[T]`, where `self_ty` is the shared reference.
     pub(crate) has_unsized_self: bool,
     pub(crate) promoted_unsized_self: bool,
+    pub(crate) promoted_box_dyn_self: bool,
     /// It is a `dyn`.
     pub(crate) has_dyn_self: bool,
     /// The shape of `Self` when `has_unsized_self` is set (e.g. `Shape::Named(RawValue)` for `Box<Self>`).
@@ -169,6 +170,7 @@ pub(crate) struct Scope<'a> {
     defaults: Vec<(u32, Ty)>,
     default_limit: Option<u32>,
     maybe_sized: Vec<u32>,
+    pub(crate) box_dyn_params: Vec<u32>,
     inherited: u32,
     /// Whether its own parameters are a trait's method's, whose names its impl may use too.
     is_copied: bool,
@@ -316,6 +318,7 @@ impl<'a> Scope<'a> {
             awaits_self: false,
             has_unsized_self: false,
             promoted_unsized_self: false,
+            promoted_box_dyn_self: false,
             has_dyn_self: false,
             unsized_self_shape: None,
             unsized_aliases: Vec::new(),
@@ -335,6 +338,7 @@ impl<'a> Scope<'a> {
             defaults: Vec::new(),
             default_limit: None,
             maybe_sized: Vec::new(),
+            box_dyn_params: Vec::new(),
             inherited: 0,
             is_copied: false,
             facts: SmallVec::new(),
@@ -422,6 +426,9 @@ impl<'a> Scope<'a> {
             ItemKind::Type(_) => Some(own.make(types, Head::Named(item.id()))),
             ItemKind::Trait(_) => {
                 self.assume_conditions(types, item);
+                if self.definitions.is_box_dyn_trait(item.id()) {
+                    self.box_dyn_params.push(0);
+                }
                 Some(types.leaf(Head::Parameter(0)))
             }
             ItemKind::Impl(it) => {
@@ -445,6 +452,15 @@ impl<'a> Scope<'a> {
                         item.own_table().head_at(it.self_ty()),
                         Head::Named(id)
                             if id == ItemId::root("core").child("slice").child("CustomDstRef")
+                    );
+                self.promoted_box_dyn_self = it.unsized_trait().is_some()
+                    && it.implements().is_some()
+                    && item.own_table().has(it.self_ty())
+                    && matches!(
+                        item.own_table().head_at(it.self_ty()),
+                        Head::Named(id)
+                            if self.items().find(id).and_then(|it| it.lang())
+                                == Some(types::LangItem::BoxDyn)
                     );
                 self.has_dyn_self = item.is_impl_for_dyn();
                 if let Some((name, twin)) = self.definitions.unsized_twin(item.id()) {
@@ -575,6 +591,7 @@ impl<'a> Scope<'a> {
     {
         self.cover(types);
         self.facts.push(fact);
+        self.note_box_dyn_fact(types, fact);
     }
 
     pub(crate) fn set_self(&mut self, types: &Inference, ty: Ty)
@@ -599,6 +616,84 @@ impl<'a> Scope<'a> {
         facts.extend_from_slice(self.facts());
         self.cover(types);
         self.facts = facts;
+        self.note_box_dyn_fact(types, fact);
+    }
+
+    pub(crate) fn note_box_dyn_fact(&mut self, types: &Inference, fact: Fact)
+        requires ready { IsReady self.old types.now }
+        requires fact { IsFact (items_of self.old) types.now.table fact }
+        ensures { Stays self.old self.new }
+    {
+        if !self.settings().unsized_syntax {
+            return;
+        }
+        if let Some(&first) = types.children(fact.bound).first()
+            && let Head::Parameter(p_idx) = types.head(first)
+            && self.maybe_sized.contains(&p_idx)
+            && !self.box_dyn_params.contains(&p_idx)
+            && self.is_box_dyn_trait_id(fact.trait_id)
+        {
+            self.box_dyn_params.push(p_idx);
+        }
+    }
+
+    pub(crate) fn note_box_dyn_written_bounds(
+        &mut self,
+        types: &Inference,
+        bounds: &Bounds<'a>,
+    )
+        requires ready { IsReady self.old types.now }
+        requires bounds { HasSubjects types.now.table bounds.now }
+        ensures { Stays self.old self.new }
+    {
+        if !self.settings().unsized_syntax || self.maybe_sized.is_empty() {
+            return;
+        }
+        for &(subject, bound) in bounds.as_slice() {
+            if let Subject::Known(ty) = subject
+                && let Head::Parameter(p_idx) = types.head(ty)
+                && self.maybe_sized.contains(&p_idx)
+                && !self.box_dyn_params.contains(&p_idx)
+                && let syntax::Bound::Trait {
+                    is_optional: false,
+                    path,
+                    ..
+                } = bound
+                && let Ok(tr) = self.trait_named(path)
+                && self.is_box_dyn_trait_id(tr.id())
+            {
+                self.box_dyn_params.push(p_idx);
+            }
+        }
+    }
+
+    pub(crate) fn is_box_dyn_trait_id(&self, trait_id: ItemId) -> bool {
+        if self.definitions.is_box_dyn_trait(trait_id) {
+            return true;
+        }
+        let Some(box_dyn_id) = self.items().lang(types::LangItem::BoxDyn) else {
+            return false;
+        };
+        let Some(tr_item) = self.items().find(trait_id) else {
+            return false;
+        };
+        if tr_item.is_in_library() {
+            return false;
+        }
+        let mut impls = Vec::new();
+        self.definitions.push_shared_impls(trait_id, &mut impls);
+        for id in impls {
+            if let Some(im_item) = self.items().find(id)
+                && let ItemKind::Impl(im) = im_item.kind()
+                && im.unsized_trait() == Some(trait_id)
+                && im.implements().is_some()
+                && im_item.own_table().has(im.self_ty())
+                && im_item.own_table().head_at(im.self_ty()) == Head::Named(box_dyn_id)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// From here on, each bound is a part of this trait, whose witness this returns.

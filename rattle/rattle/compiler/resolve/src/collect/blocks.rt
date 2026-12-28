@@ -205,34 +205,82 @@ impl<'a, 's> Collector<'a, 's> {
     pub(crate) fn hoist_from(&mut self, module: ItemId, path: &FullName, item: Item<'s>) {
         let members = match item.kind() {
             ItemKind::Impl(it) => {
-                if let Some(trait_path) = it.trait_path()
-                    && let syntax::TypeKind::Reference { target, .. } = it.self_type().kind()
-                    && matches!(target.kind(), syntax::TypeKind::Slice(_))
-                {
+                if let Some(trait_path) = it.trait_path() {
                     let segments = trait_path.segments();
                     if !segments.is_empty() {
-                        let last = segments.element(segments.len() - 1);
-                        self.found
-                            .slice_ref_impl_traits
-                            .push(last.name().as_str().to_string());
+                        let last_name = segments.element(segments.len() - 1).name().as_str().to_string();
+                        if let syntax::TypeKind::Reference { target, .. } = it.self_type().kind()
+                            && matches!(target.kind(), syntax::TypeKind::Slice(_))
+                        {
+                            self.found.slice_ref_impl_traits.push(last_name.clone());
+                        }
+                        if matches!(it.self_type().kind(), syntax::TypeKind::Dyn(_)) {
+                            self.found.dyn_impl_traits.push(last_name);
+                        } else {
+                            self.found.sized_impl_traits.push(last_name);
+                        }
                     }
                 }
                 it.members()
             }
             ItemKind::Trait(it) => {
                 let ms = it.members();
+                let mut has_mut = false;
+                let mut has_box_self = false;
                 for i in 0..ms.len() {
                     if let ItemKind::Function(func) = ms.element(i).kind()
-                        && let Some(syntax::Parameter::Receiver { access, .. }) =
-                            func.parameters().get(0)
-                        && access.is_mutable()
-                        && !access.is_pinned()
+                        && let Some(param0) = func.parameters().get(0)
                     {
-                        self.found.mut_receiver_traits.push(path.id());
-                        break;
+                        match param0 {
+                            syntax::Parameter::Receiver { access, .. }
+                                if access.is_mutable() && !access.is_pinned() =>
+                            {
+                                has_mut = true;
+                            }
+                            syntax::Parameter::Pattern { pattern, ty: Some(ty) }
+                                if is_self_pattern(pattern) && is_box_of_ident(ty, "Self") =>
+                            {
+                                has_box_self = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
+                if has_mut {
+                    self.found.mut_receiver_traits.push(path.id());
+                }
+                if has_box_self {
+                    self.found
+                        .box_self_traits
+                        .push((path.id(), it.name().as_str().to_string()));
+                }
                 ms
+            }
+            ItemKind::TypeAlias {
+                name,
+                generics,
+                ty: Some(rhs),
+                ..
+            } => {
+                let mut type_idx: u32 = 0;
+                for i in 0..generics.len() {
+                    let g = generics.element(i);
+                    if matches!(g.kind(), syntax::GenericKind::Type { .. }) {
+                        if type_mentions_box_of(rhs, g.name().as_str()) {
+                            self.found.box_type_aliases.push((
+                                path.id(),
+                                name.as_str().to_string(),
+                                type_idx,
+                            ));
+                        }
+                        type_idx += 1;
+                    }
+                }
+                return;
+            }
+            ItemKind::Struct(it) => {
+                collect_struct_alias_uses(it.generics(), it.fields(), &mut self.found.box_dyn_alias_uses);
+                return;
             }
             _ => {
                 if let Some((body, start)) = body_with_items(item) {
@@ -425,6 +473,146 @@ impl<'a, 's> Collector<'a, 's> {
             self.found
                 .errors
                 .push(crate::Diagnostic::new(file, span, error));
+        }
+    }
+}
+
+fn is_self_pattern(pattern: syntax::Pattern<'_>) -> bool {
+    match pattern.kind() {
+        syntax::PatternKind::Path(path) => matches!(path.as_ident(), Some(n) if n.as_str() == "self"),
+        syntax::PatternKind::Binding { name, .. } => name.as_str() == "self",
+        _ => false,
+    }
+}
+
+fn is_box_of_ident(ty: syntax::Type<'_>, ident: &str) -> bool {
+    let syntax::TypeKind::Path(path) = ty.kind() else {
+        return false;
+    };
+    let segs = path.segments();
+    if segs.is_empty() {
+        return false;
+    }
+    let last = segs.element(segs.len() - 1);
+    if last.name().as_str() != "Box" {
+        return false;
+    }
+    let syntax::SegmentArguments::Angle(args) = last.arguments() else {
+        return false;
+    };
+    if args.len() != 1 {
+        return false;
+    }
+    matches!(
+        args.element(0),
+        syntax::GenericArgument::Type(inner)
+            if matches!(inner.kind(), syntax::TypeKind::Path(p) if p.as_ident().is_some_and(|n| n.as_str() == ident))
+    )
+}
+
+fn type_mentions_box_of(ty: syntax::Type<'_>, param: &str) -> bool {
+    if is_box_of_ident(ty, param) {
+        return true;
+    }
+    match ty.kind() {
+        syntax::TypeKind::Path(path) => {
+            let segs = path.segments();
+            for i in 0..segs.len() {
+                if let syntax::SegmentArguments::Angle(args) = segs.element(i).arguments() {
+                    for j in 0..args.len() {
+                        if let syntax::GenericArgument::Type(inner) = args.element(j)
+                            && type_mentions_box_of(inner, param)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        syntax::TypeKind::Reference { target, .. }
+        | syntax::TypeKind::Pointer { target, .. }
+        | syntax::TypeKind::Slice(target)
+        | syntax::TypeKind::Array { element: target, .. } => type_mentions_box_of(target, param),
+        syntax::TypeKind::Tuple(fields) => {
+            for i in 0..fields.len() {
+                if type_mentions_box_of(fields.element(i), param) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn collect_struct_alias_uses(
+    generics: syntax::List<'_, syntax::Generic<'_>>,
+    fields: syntax::Fields<'_>,
+    out: &mut Vec<(String, u32, String)>,
+) {
+    let mut param_traits: Vec<(&str, Vec<&str>)> = Vec::new();
+    for i in 0..generics.len() {
+        let g = generics.element(i);
+        if let syntax::GenericKind::Type { bounds, .. } = g.kind() {
+            let mut has_maybe_sized = false;
+            let mut traits = Vec::new();
+            for j in 0..bounds.len() {
+                if let syntax::Bound::Trait { is_optional, path, .. } = bounds.element(j) {
+                    let segs = path.segments();
+                    if !segs.is_empty() {
+                        let last = segs.element(segs.len() - 1).name().as_str();
+                        if is_optional && last == "Sized" {
+                            has_maybe_sized = true;
+                        } else if !is_optional {
+                            traits.push(last);
+                        }
+                    }
+                }
+            }
+            if has_maybe_sized && !traits.is_empty() {
+                param_traits.push((g.name().as_str(), traits));
+            }
+        }
+    }
+    if param_traits.is_empty() {
+        return;
+    }
+    let (syntax::Fields::Named(list) | syntax::Fields::Tuple(list)) = fields else {
+        return;
+    };
+    for i in 0..list.len() {
+        let syntax::FieldKind::Real { ty: fty, .. } = list.element(i).kind() else {
+            continue;
+        };
+        if let syntax::TypeKind::Path(path) = fty.kind() {
+            let segs = path.segments();
+            if !segs.is_empty() {
+                let last = segs.element(segs.len() - 1);
+                if let syntax::SegmentArguments::Angle(args) = last.arguments() {
+                    let mut type_arg_idx: u32 = 0;
+                    for j in 0..args.len() {
+                        if let syntax::GenericArgument::Type(arg_ty) = args.element(j) {
+                            if let syntax::TypeKind::Path(ap) = arg_ty.kind()
+                                && let Some(ident) = ap.as_ident()
+                            {
+                                for (pname, traits) in &param_traits {
+                                    if *pname == ident.as_str() {
+                                        for tr in traits {
+                                            out.push((
+                                                last.name().as_str().to_string(),
+                                                type_arg_idx,
+                                                (*tr).to_string(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            type_arg_idx += 1;
+                        }
+                    }
+                }
+            }
         }
     }
 }
