@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 
-use super::super::cover::LONG;
 use super::super::eval::{ProcShape, Val};
 use super::super::facts::{choices, view, Arith, Atom, End, Fact, Order, Said, Shape, View, Who, Word};
 use super::super::mail::{readings, scalars, words, Family, Seen, HEADER};
@@ -478,14 +477,13 @@ pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> O
             }
             Atom::Total(name) => any.push(format!("{name} == total({name})")),
             Atom::Cover(cover) => {
-                let slot = system.state.slots.iter().position(|s| s.set == cover.set)?;
-                let (from, to) = (w.word(&cover.from, Some(LONG))?, w.word(&cover.to, Some(LONG))?);
+                let kind = cover.shape(system, &w.view)?;
+                let (from, to) = (w.word(&cover.from, Some(kind))?, w.word(&cover.to, Some(kind))?);
                 let shape = &system.world.procs[cover.set];
                 let who = format!("{}[{}]", shape.name, names.role(1));
                 let away: String = cover.away.iter().map(|at| format!("!{} && ", standing(&system.world.procs[cover.set], &who, *at))).collect();
                 let held = local(&who, &cover.local);
                 let (number, member, domain) = (names.role(0), names.role(1), shape.domain.as_ref()?);
-                w.view.slots[slot].locals.get(&cover.local)?;
                 any.push(format!("forall {number} in {from}..{to} {{ exists {member} in {domain} {{ {away}{held} == {number} }} }}"));
             }
         }

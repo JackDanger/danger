@@ -822,27 +822,27 @@ struct Counted {
 fn covers(search: &mut Search<'_, '_>, now: &View, kinds: &Kinds, spans: &[Word], live: &Live, linked: &dyn Fn(usize, &str) -> bool) -> Vec<Counted> {
     let system = search.system;
     let long: Vec<(&String, Option<usize>)> =
-        now.globals.iter().filter(|(n, l)| l.1 == LONG && !n.contains('[')).map(|(n, l)| (n, kinds.word(l.0))).filter(|l| l.1.is_some()).collect();
+        now.globals.iter().filter(|(n, l)| matches!(l.1, Shape::Int(_, false)) && !n.contains('[')).map(|(n, l)| (n, kinds.word(l.0))).filter(|l| l.1.is_some()).collect();
     let mut all = Vec::new();
     for (set, shape) in system.world.procs.iter().enumerate().filter(|(_, p)| p.domain.is_some()) {
         let Some(slot) = system.state.slots.iter().position(|s| s.set == set) else { continue };
         let named = |t: T| system.params.iter().find(|p| p.1 == t).map(|p| Word::Param(p.0.clone())).or_else(|| search.terms.as_bv(t).map(Word::Number));
         let Some(ends) = named(shape.lo).zip(named(shape.hi)) else { continue };
         for (local, (t, shape)) in &now.slots[slot].locals {
-            if *shape != LONG || *t == system.state.slots[slot].index || !linked(slot, local) {
+            if !matches!(shape, Shape::Int(_, false)) || *t == system.state.slots[slot].index || !linked(slot, local) {
                 continue;
             }
-            let alike = |k: Option<usize>| k == kinds.word(*t);
+            let alike = |g: &(&String, Option<usize>)| now.globals[g.0].1 == *shape && g.1 == kinds.word(*t);
             let done = system.world.procs[set].done;
             let away: Vec<u64> = positions(system, set).into_iter().filter(|at| *at != done && !live.reads(slot, *at, local)).collect();
             let mut ways = vec![away, Vec::new()];
             ways.dedup();
-            for (to, _) in long.iter().filter(|g| alike(g.1)) {
+            for (to, _) in long.iter().filter(|g| alike(g)) {
                 let mut froms = vec![Word::Number(0)];
-                for (from, _) in long.iter().filter(|g| alike(g.1) && g.0 != *to) {
+                for (from, _) in long.iter().filter(|g| alike(g) && g.0 != *to) {
                     let from = Word::Global((*from).clone());
                     froms.push(from.clone());
-                    froms.extend(spans.iter().map(|s| plus(&from, s)));
+                    froms.extend(spans.iter().filter(|_| *shape == LONG).map(|s| plus(&from, s)));
                 }
                 for from in froms {
                     let cover = |away: &Vec<u64>| Cover { set, local: local.clone(), away: away.clone(), from: from.clone(), to: Word::Global((*to).clone()) };
@@ -874,7 +874,7 @@ fn covers(search: &mut Search<'_, '_>, now: &View, kinds: &Kinds, spans: &[Word]
                 let mine = holders.iter().map(|(e, pc, l)| (value(*e), value(*pc), value(*l))).filter(|(e, pc, _)| *e == 1 && !away.contains(pc));
                 let (held, other): (Vec<_>, Vec<_>) = mine.partition(|h| (from..to).contains(&h.2));
                 outside.extend(other.iter().map(|h| h.1));
-                said += to.saturating_sub(from);
+                said = u64::saturating_add(said, to.saturating_sub(from));
                 (from..to).all(|n| held.iter().any(|h| h.2 == n))
             });
             (true_there && said > 0).then_some((said, outside))
@@ -1266,20 +1266,32 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         }
     }
 
-    /// A cover whose count rules out the state before a step, or for a goal the state after.
-    fn cover(&self, item: Item, step: &Break) -> Option<Cover> {
-        let long = |c: &Counted, point: &Point| {
+    /// Whether a cover may show that `step` does not break `item`: its count rules out the state
+    /// before, or for a goal the state after, or the goal may follow from it.
+    fn helps(&self, c: &Counted, item: Item, step: &Break) -> bool {
+        let long = |point: &Point| {
             let value = |w: &Word| self.number(w, point);
             let size = value(&c.set.1)?.saturating_sub(value(&c.set.0)?);
             Some(value(&c.cover.to)?.checked_sub(value(&c.cover.from)?)? > size)
         };
-        let ruled = |c: &Counted| long(c, &step.before) == Some(true) || matches!(item, Item::Goal(_)) && long(c, &step.after) == Some(true);
+        let more = |g: usize| self.search.covers[g].as_ref().is_some_and(|g| g.plain() != Some(&c.cover) && g.follows(&c.cover));
+        long(&step.before) == Some(true) || matches!(item, Item::Goal(g) if long(&step.after) == Some(true) || more(g))
+    }
+
+    /// A cover to try against `step`.
+    fn cover(&self, item: Item, step: &Break) -> Option<Cover> {
         let fresh = |c: &Counted| {
             let same = |k: &Clause| k.alive && Cover::of(&k.fact) == Some(&c.cover);
             !self.gone.contains(&c.cover.clone().fact()) && !self.clauses.iter().any(same)
         };
-        let more = |c: &Counted| matches!(item, Item::Goal(g) if self.search.covers[g].as_ref().is_some_and(|g| *g != c.cover && c.cover.implies(g)));
-        self.covers.iter().find(|c| fresh(c) && (ruled(c) || more(c))).map(|c| c.cover.clone())
+        self.covers.iter().find(|c| fresh(c) && self.helps(c, item, step)).map(|c| c.cover.clone())
+    }
+
+    /// Whether a cover that helps the goal `item` is among the clauses from `first` on, which its
+    /// answer did not have.
+    fn newer(&self, item: Item, step: &Break, first: usize) -> bool {
+        let new = |c: &Counted| self.clauses[first..].iter().any(|k| k.alive && Cover::of(&k.fact) == Some(&c.cover));
+        matches!(item, Item::Goal(_)) && self.covers.iter().any(|c| new(c) && self.helps(c, item, step))
     }
 
     /// Cheap clauses that are false at `point` and true at every reached state.
@@ -1573,6 +1585,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             }
             let assumed: Vec<BTreeSet<Item>> = queries.iter().map(|q| q.assumed.iter().map(|a| a.0).collect()).collect();
             let answers = self.answers(&queries)?;
+            let clauses = self.clauses.len();
             for (((item, case), assumed), answer) in asked.into_iter().zip(assumed).zip(answers).rev() {
                 if !self.matters(item) {
                     continue;
@@ -1586,6 +1599,10 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                             self.clauses.push(Clause { family: usize::MAX, cube: Cube::new(), fact: cover.fact(), alive: true, parent: item, depth, failed: 0 });
                             self.pending.push((item, case));
                             self.ask(Item::Clause(self.clauses.len() - 1));
+                            continue;
+                        }
+                        if case > 0 && self.newer(item, &step, clauses) {
+                            self.pending.push((item, case));
                             continue;
                         }
                         let Break { before, after, cause } = *step;

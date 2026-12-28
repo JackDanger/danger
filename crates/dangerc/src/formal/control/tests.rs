@@ -480,6 +480,34 @@ fn a_claim_that_every_number_of_a_range_is_held_is_proved_and_bounds_it() {
     assert!(!report.proved, "{:?}", report.findings);
 }
 
+/// The numbers may have any width, and what else the claim asks of the one that holds a number may
+/// read its locals.
+#[test]
+fn a_count_takes_numbers_of_any_width_and_any_condition_on_who_holds_them() {
+    if !live_z3() {
+        return;
+    }
+    for ty in ["u16", "u32"] {
+        let program = TICKETS.replace("u64", ty);
+        let few = |more: &str| format!("invariant few: next as u64 {more} <= done as u64 + N as u64;");
+        assert_eq!(proof(&format!("{program}{}", few("+ 0"))).params, [("N".to_owned(), ParamScope::Every)], "{ty}");
+        let report = attempt(&format!("{program}{}", few("+ 1")), &[]).unwrap();
+        assert!(!report.proved, "{ty}: {:?}", report.findings);
+    }
+    let held = |given: &str| {
+        let program = TICKETS.replace("u64", "u32");
+        format!("{program}invariant held: forall j in done..next {{ exists w in 0..N {{ !p[w].at(idle) && {given} }} }};")
+    };
+    for given in ["p[w].t < next && j == p[w].t", "p[w].t == j && (j > 5 || p[w].t <= 5)", "!p[w].at(\"start\") && !p[w].at(\"let t = fetch next += 1\") && p[w].t.wrapping_add(1).wrapping_sub(1) == j"] {
+        assert_eq!(proof(&held(given)).params, [("N".to_owned(), ParamScope::Every)], "{given}");
+    }
+    let _blind = super::blind(true);
+    for given in ["p[w].t < done && j == p[w].t", "p[w].t == j && p[w].t != 1", "p[w].t.wrapping_add(1) == j"] {
+        let report = attempt(&held(given), &[]).unwrap();
+        assert!(!report.proved, "{given}: {:?}", report.findings);
+    }
+}
+
 /// No step starts where a process has finished, so what such a claim reads is looked for in what
 /// the last step leaves, and followed back through the locals that it was computed from.
 #[test]

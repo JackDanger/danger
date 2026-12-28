@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 pub use self::builtin::{breaks, Builtin, Gap, Id};
-use super::cover::Cover;
+use super::cover::{Cover, Implied, Stated};
 use super::eval::{Eval, Kind, Reached, Reading, Site, State, Val};
 use super::facts::{cell_choices, choices, view, watched, Atom, Cells, Fact, Keys, Order, Reader, Row, Told, View, Word};
 use super::mail::{group, Seen};
@@ -174,7 +174,7 @@ pub struct Case {
     pub counts: Vec<Option<T>>,
     pub tallies: Vec<Option<T>>,
     /// For each goal that counts, what stands for a fact that says more than it does.
-    pub implied: Vec<Option<T>>,
+    pub implied: Vec<Option<Implied>>,
     /// The claims at the state before, as hypotheses.
     pub known: Vec<Option<T>>,
     /// What each claim is judged against, where messages are in play.
@@ -367,7 +367,7 @@ pub struct Search<'s, 'a> {
     names: Names,
     pub solvers: Mutex<Vec<Solver>>,
     /// The goals that say processes hold every number of a range.
-    covers: Vec<Option<Cover>>,
+    covers: Vec<Option<Stated>>,
     /// Whether a claim says that something exists in a range, so that the locals that name cells
     /// matter even where the program no longer reads them.
     seeks: bool,
@@ -525,7 +525,7 @@ impl<'s, 'a> Search<'s, 'a> {
         let mail = !system.world.mail.families.is_empty();
         let covers = goals
             .iter()
-            .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Cover::stated(&mut terms, system, &now, &e)))
+            .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
         Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new() }
     }
@@ -730,13 +730,13 @@ impl Search<'_, '_> {
             let own = given.len();
             let (before, after) = (watched(&mut self.terms, system, &pre), watched(&mut self.terms, system, &step.next));
             let fresh = self.cells();
-            let implied = self.implied();
+            let implied = self.implied((&after, &step.next), fresh[0]);
             let mut stated = Vec::new();
             for (g, goal) in self.goals.iter().enumerate() {
                 let old = (!goal.helper).then_some(&pre);
                 let mut c = self.stated_by(&step.next, old, goal, Reading::Claim(Vec::new()), overflow, (&keys, &[]))?;
-                if let Some(kept) = self.covers[g].as_ref().and_then(|c| c.kept(&mut self.terms, system, &before, &after, fresh[0])) {
-                    let any: Vec<T> = [kept].into_iter().chain(implied[g]).chain(c.spared.iter().map(|s| s.when)).collect();
+                if let Some(kept) = self.covers[g].as_ref().and_then(|c| c.kept(&mut self.terms, system, (&before, &pre), (&after, &step.next), fresh[0])) {
+                    let any: Vec<T> = [kept].into_iter().chain(implied[g].as_ref().map(|i| i.flag)).chain(c.spared.iter().map(|s| s.when)).collect();
                     c.holds = self.terms.or(&any);
                 }
                 stated.push(c);
@@ -792,7 +792,7 @@ impl Search<'_, '_> {
                 given.extend(presumable.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
                 presumed.extend(presumable.into_iter().filter(|(g, _)| chosen[*g].partial).map(|(_, s)| s));
             }
-            let (counts, tallies) = self.counted(pool, &after, &implied);
+            let (counts, tallies) = self.counted(pool, (&after, &step.next), &implied);
             let terms = &mut self.terms;
             let (before, after) = (watched(terms, system, &pre), watched(terms, system, &step.next));
             let generic = &self.generic;
@@ -820,20 +820,21 @@ impl Search<'_, '_> {
         Ok(out)
     }
 
-    fn implied(&mut self) -> Vec<Option<T>> {
-        let terms = &mut self.terms;
-        self.covers.iter().map(|c| c.as_ref().map(|_| terms.fresh("implied", super::term::BOOL))).collect()
+    fn implied(&mut self, after: (&View, &State), at: T) -> Vec<Option<Implied>> {
+        let (terms, system) = (&mut self.terms, self.system);
+        self.covers.iter().map(|c| c.as_ref().map(|c| c.implied(terms, system, after, at))).collect()
     }
 
     /// What `cover` says after a step once it is shown: its count, and each goal that follows.
-    fn count(&mut self, cover: &Cover, after: &View, implied: &[Option<T>]) -> Option<T> {
+    fn count(&mut self, cover: &Cover, after: &View, implied: &[Option<Implied>]) -> Option<T> {
         let mut all = vec![cover.bound(&mut self.terms, self.system, after)?];
-        all.extend(self.covers.iter().zip(implied).filter(|(c, _)| c.as_ref().is_some_and(|c| cover.implies(c))).filter_map(|(_, t)| *t));
+        let (terms, system) = (&mut self.terms, self.system);
+        all.extend(self.covers.iter().zip(implied).filter_map(|(c, i)| c.as_ref()?.told(terms, system, after, i.as_ref()?, cover)));
         Some(self.terms.and(&all))
     }
 
-    fn counted(&mut self, pool: &[Fact], after: &View, implied: &[Option<T>]) -> (Vec<Option<T>>, Vec<Option<T>>) {
-        let counts = pool.iter().map(|f| Cover::of(f).and_then(|c| self.count(c, after, implied))).collect();
+    fn counted(&mut self, pool: &[Fact], after: (&View, &State), implied: &[Option<Implied>]) -> (Vec<Option<T>>, Vec<Option<T>>) {
+        let counts = pool.iter().map(|f| Cover::of(f).and_then(|c| self.count(c, after.0, implied))).collect();
         let (terms, system) = (&mut self.terms, self.system);
         (counts, self.covers.iter().map(|c| c.as_ref().and_then(|c| c.bound(terms, system, after))).collect())
     }
@@ -858,7 +859,7 @@ impl Search<'_, '_> {
         let (mut told, mut witnessed) = (BTreeSet::new(), Vec::new());
         let (mut spilled, mut members) = (Vec::new(), Vec::new());
         let now = watched(&mut self.terms, system, pre);
-        let counts: Vec<Option<T>> = self.covers.iter().map(|c| c.as_ref().and_then(|c| c.bound(&mut self.terms, system, &now))).collect();
+        let counts: Vec<Option<T>> = self.covers.iter().map(|c| c.as_ref().and_then(|c| c.bound(&mut self.terms, system, (&now, pre)))).collect();
         for _ in 0..NAMED {
             known.clear();
             members.clear();
@@ -1075,7 +1076,7 @@ impl Search<'_, '_> {
         let fresh = self.cells();
         let implied = vec![None; self.goals.len()];
         let after = watched(&mut self.terms, system, &system.init);
-        let (counts, tallies) = self.counted(pool, &after, &implied);
+        let (counts, tallies) = self.counted(pool, (&after, &system.init), &implied);
         let terms = &mut self.terms;
         let generic = &self.generic;
         Ok(Case {

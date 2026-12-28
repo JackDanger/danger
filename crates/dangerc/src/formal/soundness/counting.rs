@@ -22,8 +22,8 @@ enum Step {
 /// The words the protocol counts in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Words {
-    /// 64 bits from 0, which no run here fills.
-    Long,
+    /// This many bits from 0, which no run here fills.
+    Long(u32),
     /// 8 bits from shortly below their end, where `fetch` stops at an overflow.
     Byte,
     /// Sums that wrap, from shortly below the end of this many bits.
@@ -33,9 +33,8 @@ enum Words {
 impl Words {
     fn bits(self) -> u32 {
         match self {
-            Words::Long => 64,
             Words::Byte => 8,
-            Words::Wrapping(bits) => bits,
+            Words::Long(bits) | Words::Wrapping(bits) => bits,
         }
     }
 
@@ -55,10 +54,46 @@ impl Words {
 enum Claim {
     /// `x <= y + N + a`, or `x < y + N` for nothing.
     Few(Option<u64>),
-    /// Every number from `y + a` to `x` is held.
-    Held(u64),
+    /// Every number from `y + a` to `x` is what a process gets when it adds the second number to its
+    /// `t`, and the process passes the test.
+    Held(u64, u64, Test),
     /// `x - y`, brought back into the word, is at most `N + a`.
     Apart(u64),
+}
+
+/// What else a claim asks of the process that holds a number.
+#[derive(Clone, Copy, Debug)]
+enum Test {
+    None,
+    /// `t < x`
+    Below,
+    /// `t >= y`
+    Since,
+    /// `t` or the number itself is not this.
+    Not(u64),
+    Other(u64),
+}
+
+impl Test {
+    fn text(self) -> String {
+        match self {
+            Test::None => String::new(),
+            Test::Below => "p[w].t < x && ".into(),
+            Test::Since => "!(p[w].t < y) && ".into(),
+            Test::Not(n) => format!("p[w].t != {n} && "),
+            Test::Other(n) => format!("(j != {n} || p[w].t > {n}) && "),
+        }
+    }
+
+    fn passes(self, [x, y]: [u64; 2], t: u64, j: u64) -> bool {
+        match self {
+            Test::None => true,
+            Test::Below => t < x,
+            Test::Since => t >= y,
+            Test::Not(n) => t != n,
+            Test::Other(n) => j != n || t > n,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -101,8 +136,9 @@ impl Protocol {
             let (at, new) = (rng.below(steps.len() + 1), step(rng));
             if at < steps.len() && rng.chance(50) { steps[at] = new } else { steps.insert(at, new) }
         }
-        let words = rng.pick(&[Words::Long, Words::Long, Words::Long, Words::Byte, Words::Wrapping(8), Words::Wrapping(64)]);
-        let start = if words == Words::Long { 0 } else { (u64::MAX >> (64 - words.bits())) - rng.below(3) as u64 };
+        let words = rng.pick(&[Words::Long(64), Words::Long(64), Words::Long(32), Words::Long(16), Words::Byte, Words::Wrapping(8), Words::Wrapping(64)]);
+        let long = matches!(words, Words::Long(_));
+        let start = if long { 0 } else { (u64::MAX >> (64 - words.bits())) - rng.below(3) as u64 };
         if let Words::Wrapping(_) = words {
             steps = steps
                 .into_iter()
@@ -116,13 +152,15 @@ impl Protocol {
         let other = if !matches!(words, Words::Wrapping(_)) && rng.chance(30) { vec![step(rng)] } else { Vec::new() };
         let mut claims = Vec::new();
         for _ in 0..1 + rng.below(2) {
-            claims.push(match rng.below(if words == Words::Long { 6 } else { 8 }) {
+            claims.push(match rng.below(if long { 8 } else { 10 }) {
                 0 | 1 => Claim::Few(Some(0)),
                 2 => Claim::Few(Some(1)),
                 3 => Claim::Few(None),
-                4 => Claim::Held(0),
-                5 => Claim::Held(1),
-                n => Claim::Apart(n as u64 - 6),
+                n @ 4..=7 => {
+                    let test = rng.pick(&[Test::None, Test::None, Test::Below, Test::Since, Test::Not(0), Test::Not(1), Test::Other(1)]);
+                    Claim::Held(n as u64 & 1, rng.pick(&[0, 0, 0, 1]), test)
+                }
+                n => Claim::Apart(n as u64 - 8),
             });
         }
         let claims = claims.into_iter().map(|c| (Self::text(words, c), Shown(c))).collect();
@@ -132,7 +170,7 @@ impl Protocol {
 
     fn text(words: Words, claim: Claim) -> String {
         let end = |a: u64| match words {
-            Words::Long => format!("y + N as u64 + {a}"),
+            Words::Long(64) => format!("y + N as u64 + {a}"),
             Words::Wrapping(64) => format!("y.wrapping_add(N as u64).wrapping_add({a})"),
             _ => format!("y as u64 + N as u64 + {a}"),
         };
@@ -140,14 +178,18 @@ impl Protocol {
         match claim {
             Claim::Few(Some(a)) => format!("{x} <= {}", end(a)),
             Claim::Few(None) => format!("({x}) < {}", end(0)),
-            Claim::Held(a) => format!("forall j in {}..x {{ exists w in 0..N {{ p[w].t == j }} }}", if a == 0 { "y".to_owned() } else { words.sum("y", a) }),
+            Claim::Held(a, more, test) => {
+                let from = if a == 0 { "y".to_owned() } else { words.sum("y", a) };
+                let held = if more == 0 { "p[w].t".to_owned() } else { format!("p[w].t.wrapping_add({more})") };
+                format!("forall j in {from}..x {{ exists w in 0..N {{ {}{held} == j }} }}", test.text())
+            }
             Claim::Apart(a) => format!("x.wrapping_sub(y) as u64 <= N as u64 + {a}"),
         }
     }
 
     /// Whether its words start where a few steps reach their end.
     pub fn near_the_end(&self) -> bool {
-        self.words != Words::Long
+        !matches!(self.words, Words::Long(_))
     }
 
     pub fn source(&self) -> String {
@@ -189,7 +231,11 @@ impl Protocol {
             let fine = match claim.0 {
                 Claim::Few(Some(a)) => x <= y.wrapping_add(members as u64 + a),
                 Claim::Few(None) => x < y.wrapping_add(members as u64),
-                Claim::Held(a) => self.words.plus(y, a).is_none_or(|from| (from..x).all(|j| procs[..members].iter().any(|p| p.1 == j))),
+                Claim::Held(a, more, test) => {
+                    let top = u64::MAX >> (64 - self.words.bits());
+                    let held = |j: u64| procs[..members].iter().any(|p| p.1.wrapping_add(more) & top == j && test.passes(words, p.1, j));
+                    self.words.plus(y, a).is_none_or(|from| (from..x).all(held))
+                }
                 Claim::Apart(a) => x.wrapping_sub(y) & (u64::MAX >> (64 - self.words.bits())) <= members as u64 + a,
             };
             if !fine {

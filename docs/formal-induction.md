@@ -245,8 +245,9 @@ finds such facts, and a claim, `lemma` or fact may state one:
 invariant held: forall j in serving..next { exists a in 0..N { !worker[a].at(idle) && worker[a].mine == j } };
 ```
 
-The bounds are sums of shared words, params and numbers of 64 bits. Besides the
-number that it holds, a member may only be told apart by its position.
+The numbers may have any width, without a sign. One condition says which number a member holds, as
+`worker[a].mine == j` does. The others may read what they like of that member. A condition that can
+fail, such as a sum that may overflow, makes no count.
 
 A claim or a fact may also count the processes at some positions, over the whole range of the
 process set, and compare the number with anything. With `u64` counters in the lock above, this
