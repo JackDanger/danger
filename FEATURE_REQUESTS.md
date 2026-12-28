@@ -292,6 +292,3 @@ Where one does not hold yet, the gap is a request below.
   additive ghost updates that it settles without it, and the outcome changed from run to run
   (SharedMergeTree `shapes/lifecycle.dg`, counters rewritten additively). Done when a step's query
   omits products it does not read, and a fixed seed makes the outcome repeatable.
-- **Fold a decision called with constants.** A pure function called with literal arguments inside
-  a step is encoded again in every query; computing it once before the loop made the same proof
-  several times faster (not measured exactly). Done when such a call folds to its value.

@@ -1894,3 +1894,51 @@ invariant c: {claim};"
         refused(&source(limit, "x <= 28"), 3, "a loop without an interleaving point that may take more than 512 turns");
     }
 }
+
+/// A call whose arguments are literals is the value it computes, so no query encodes its body.
+#[test]
+fn a_call_with_literals_folds_to_its_value() {
+    let value = |functions: &str, call: &str| {
+        let source = format!("{functions}\nshared x: u64 = 0; shared y: u64 = 0;\nproc p {{ let v = load x; store y = {call}; }}\ninvariant any: true;");
+        let program = model(&source);
+        let mut terms = super::term::Terms::default();
+        let setup = super::steps::Setup { program: &program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new() };
+        let system = super::steps::build(&setup, &mut terms).unwrap_or_else(|e| panic!("{call}: {}", e.what));
+        let before = &system.state.globals["y"];
+        let stored = system.transitions.iter().map(|t| &t.next.globals["y"]).find(|y| format!("{y:?}") != format!("{before:?}"));
+        let Some(super::eval::Val::Int { t, .. }) = stored else { panic!("{call}: {stored:?}") };
+        (terms.as_bv(*t), terms.text(*t))
+    };
+    for (functions, call, wanted) in CALLS {
+        let (found, text) = value(functions, call);
+        assert_eq!(found, Some(wanted), "{functions} {call}: {text}");
+    }
+    assert_eq!(value(CALLS[0].0, "f(v, 4)").0, None);
+}
+
+const CALLS: [(&str, &str, u64); 24] = [
+    ("fn f(a: u64, b: u64) -> u64 { if a < b { a * 7 + b } else { a / b - a % b } }", "f(3, 4)", 25),
+    ("fn f(a: u64, b: u64) -> u64 { if a < b { a * 7 + b } else { a / b - a % b } }", "f(9, 4)", 1),
+    ("fn f(n: u64) -> u64 { let mut s = 0u64; for i in 0..n { s += i * i; } s }", "f(5)", 30),
+    ("fn f(n: u64) -> u64 { let mut s = n; let mut k = 0u64; while s > 1 { s = if s % 2 == 0 { s / 2 } else { 3 * s + 1 }; k += 1; } k }", "f(6)", 8),
+    ("fn f(k: u64) -> u64 { let a: [u64; 4] = [5, 6, 7, 8]; a[k as usize] }", "f(2)", 7),
+    ("fn f(k: u64) -> u64 { let mut a: [u64; 40] = [1; 40]; a[3] = 9; a[k as usize] + a[4] }", "f(3)", 10),
+    ("fn f(k: u64) -> u64 { let mut a: [u64; 40] = [0; 40]; for i in 0..40usize { a[i] = i as u64 * k; } let mut s = 0u64; for i in 0..40usize { s += a[i]; } s }", "f(2)", 1560),
+    ("fn f(k: u64) -> Option<u64> { if k > 2 { Some(k - 2) } else { None } } fn g(k: u64) -> u64 { match f(k) { Some(v) => v, None => 77 } }", "g(6)", 4),
+    ("enum E { A, B { n: u64 } } fn f(k: u64) -> E { if k == 1 { E::A } else { E::B { n: k } } } fn g(k: u64) -> u64 { match f(k) { E::A => 5, E::B { n } => n + 1 } }", "g(2)", 3),
+    ("fn f(k: u64) -> (u64, u64) { (k + 1, k.saturating_sub(9)) } fn g(k: u64) -> u64 { let (a, b) = f(k); a.max(b) + a.min(3) }", "g(4)", 8),
+    ("struct S { a: u64, b: [u64; 3] } fn f(s: S) -> u64 { if s.b.iter().any(|x| *x == s.a) { s.b[1] } else { 0 } }", "f(S { a: 3, b: [1, 2, 3] })", 2),
+    ("fn f(k: u64) -> [u64; 40] { let mut a: [u64; 40] = [k; 40]; a[3] = 9; a } fn g(k: u64) -> u64 { let a = f(k); a[3] + a[k as usize] }", "g(3)", 18),
+    ("fn f(mut a: [u64; 40], k: usize) -> [u64; 40] { for i in 0..40usize { if i % 2 == 0 { a[i] += k as u64; } } a } fn g(k: usize) -> u64 { let a = f(f([1; 40], k), k); a[k] }", "g(2)", 5),
+    ("const M: u64 = 1000; fn f(k: u64) -> u64 { k % M }", "f(1234)", 234),
+    ("const T: [u64; 5] = [3, 1, 4, 1, 5]; fn f(k: usize) -> u64 { T[k] }", "f(2)", 4),
+    ("fn f(k: i64) -> u64 { ((k / 2) % 3 + 10) as u64 }", "f(-9)", 9),
+    ("fn f(k: u64) -> u64 { for i in 0..10u64 { if i * i >= k { return i; } } 99 }", "f(17)", 5),
+    ("fn f(k: u64, s: u32) -> u64 { (k << s) | (k >> (s - 1)) }", "f(6, 2)", 27),
+    ("fn f(a: &mut u64, k: u64) { *a += k; } fn g(k: u64) -> u64 { let mut a = 1u64; f(&mut a, k); f(&mut a, k); a }", "g(4)", 9),
+    ("fn f(k: u64) -> u64 { let mut n = 0u64; loop { n += 3; if n > k { break; } } n }", "f(10)", 12),
+    ("#[derive(PartialEq, Clone, Copy)] enum O { Seal, Drop { at: u8 } } fn f(o: O, k: u8) -> u64 { match o { O::Seal => 1, O::Drop { at } if at == k => 2, O::Drop { at } => 3 } }", "f(O::Drop { at: 4 }, 4)", 2),
+    ("struct S { a: [u64; 20], n: u64 } fn f(k: u64) -> S { let mut s = S { a: [0; 20], n: k }; s.a[k as usize] = k; s.n += s.a[4]; s } fn g(k: u64) -> u64 { let s = f(k); s.n }", "g(4)", 8),
+    ("fn f(a: u8, b: u8) -> u64 { a.wrapping_sub(b) as u64 + a.wrapping_mul(b) as u64 }", "f(3, 5)", 269),
+    ("fn f(a: [bool; 20]) -> u64 { let mut n = 0u64; for i in 0..20usize { if a[i] { n += 1; } } n }", "f([true; 20])", 20),
+];
