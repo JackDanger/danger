@@ -1293,6 +1293,11 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     out.push_str("        all\n    }\n\n    fn leaked(s: &__State) -> Option<String> {\n");
     out.push_str("        for (p, mailbox) in s.net.boxes.iter().enumerate() {\n            if let Some((_, m)) = mailbox.iter().find(|(_, m)| m.is_linear()) {\n                return Some(format!(\"{} holds the linear message {:?}, and no process can move to receive it\", Self::process_name(p), m));\n            }\n        }\n        None\n    }\n\n");
     out.push_str(symmetry);
+    out.push_str("    fn stands_apart(invariant: &str, pid: usize) -> bool {\n        let process = Self::process_name(pid);\n        let process = process.split('[').next().unwrap_or_default();\n        match invariant {\n");
+    for (claim, procs) in crate::cone::apart(program).into_iter().filter(|(_, procs)| !procs.is_empty()) {
+        writeln!(out, "            {claim:?} => {procs:?}.contains(&process),").unwrap();
+    }
+    out.push_str("            _ => false,\n        }\n    }\n\n");
     if symbols.weak_orderings() {
         let decides = crate::relaxed::places(program).is_empty();
         writeln!(out, "    fn weak_orderings() -> bool {{ true }}\n\n    fn mir_decides() -> bool {{ {decides} }}\n").unwrap();

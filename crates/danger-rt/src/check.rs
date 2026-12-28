@@ -317,6 +317,10 @@ struct Found {
     cut: u64,
     /// The built-in claims that a step broke by panicking. Its run was not followed further.
     crashed: BTreeSet<&'static str>,
+    /// The processes whose steps panicked.
+    crashers: BTreeSet<usize>,
+    /// The invariants that no process in `crashers` could have changed had it gone on.
+    apart: BTreeSet<String>,
     /// Invariants and the like that panicked, each with the built-in claim that this breaks.
     silent: Vec<(String, &'static str)>,
     /// How the search ended that went on past a failure.
@@ -666,6 +670,10 @@ pub trait Model {
     /// Whether the MIR explorer runs every weak access with the order it was written with, so it
     /// can judge a program this checker refuses.
     fn mir_decides() -> bool {
+        false
+    }
+    /// Whether no step of process `pid` can change what the invariant says, now or later.
+    fn stands_apart(_invariant: &str, _pid: usize) -> bool {
         false
     }
     /// Whether some access is weaker than `seqcst`, so a pass needs the robustness test.
@@ -1101,7 +1109,7 @@ fn settle(
             undecided(format!("it panicked instead of being true or false, which breaks `{by}`, and was not asked again"), fix.clone())
         } else if !found.finished {
             undecided(stopped.clone(), resume.clone())
-        } else if !crashed.is_empty() {
+        } else if !crashed.is_empty() && !(kind == Kind::Invariant && found.apart.contains(&id)) {
             let broken = crashed.join(" and ");
             let seen = if kind == Kind::LeadsTo { "it was not checked".to_owned() } else { format!("nothing broke it in the {states} states searched") };
             undecided(format!("{seen}, and no run was followed past a step that breaks {broken}"), fix.clone())
@@ -1114,6 +1122,10 @@ fn settle(
                 "give one of the two racing accesses a stronger ordering"
             };
             undecided(format!("the program may have runs that are not sequentially consistent: {race}"), next.into())
+        } else if !crashed.is_empty() {
+            let broken = crashed.join(" and ");
+            let why = format!("it holds in all {states} states, and the processes that break {broken} cannot change what it reads");
+            (Answer::Checked { scope }, why, String::new())
         } else if kind != Kind::LeadsTo {
             (Answer::Checked { scope }, format!("it holds in all {states} states"), String::new())
         } else if found.vacuous.contains(&id) {
@@ -1691,6 +1703,7 @@ impl<M: Model> Explorer<M> {
                             let overflow = is_overflow(&message);
                             let claim = if overflow { Kind::Overflow } else { Kind::Panic };
                             self.found.get_mut().crash(claim);
+                            self.found.get_mut().crashers.insert(pid);
                             if self.knows(claim.slug()) {
                                 continue;
                             }
@@ -1799,6 +1812,12 @@ impl<M: Model> Explorer<M> {
         }
         let failed = self.failed();
         words::covered(self.history.len(), transitions, failed, cut as u64);
+        // A constraint may read what the process changes, and a weak access of its may race.
+        if cut == 0 && !M::weak_orderings() {
+            let found = self.found.get_mut();
+            let apart = |name: &&String| found.crashers.iter().all(|&pid| M::stands_apart(name, pid));
+            found.apart = self.invariants.iter().map(|i| &i.name).filter(apart).cloned().collect();
+        }
         {
             let mut found = self.found.borrow_mut();
             found.finished = self.processes > 0;

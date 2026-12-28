@@ -836,3 +836,79 @@ fn claims_read_the_functions_of_another_file() {
     let around = p.run(&format!("use other::other;\n{claims}"), &["check"]);
     assert!(around.code == 4 && around.text.contains("uses this file in turn"), "{}", around.text);
 }
+
+#[test]
+fn a_claim_that_a_panicking_process_cannot_change_is_settled() {
+    let p = Project::new("apart");
+    let source = "shared x: u8 = 0;\nshared y: u8 = 0;\nproc q { store x = 1; store x = 2; }\nproc p { let a = load x; store y = a; assert!(a > 5); store y = 9; }\ninvariant mine: x < 3;\ninvariant theirs: y < 9;\n";
+    let run = p.run(source, &["check", "--json"]);
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert_eq!([run.claim("mine"), run.claim("theirs"), run.claim("panic")], ["settled checked", "undecided unchecked", "broken broken"], "{}", run.text);
+    assert!(run.text.contains("the processes that break `panic` cannot change what it reads"), "{}", run.text);
+    // Here the process that panics would have let the other one go on.
+    let waits = source.replace("store x = 2;", "load y until |v| v == 9; store x = 7;");
+    let run = p.run(&waits, &["check", "--json"]);
+    assert_eq!(run.claim("mine"), "undecided unchecked", "{}", run.text);
+}
+
+/// The oracle is the same program without the panic, in which the process goes on.
+#[test]
+fn what_is_settled_past_a_panic_holds_when_the_process_goes_on() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as usize % n
+    };
+    const WORDS: [&str; 5] = ["a", "b", "c", "d", "e"];
+    let p = Project::new("goes-on");
+    let (mut settled, mut open, mut would_break) = (0, 0, 0);
+    for round in 0..40 {
+        let mut source: String = WORDS.iter().map(|w| format!("shared {w}: u8 = 0;\n")).collect();
+        source.push_str("shared m: Mutex<u8> = 0;\nvariant goes_on;\n");
+        let crasher = below(3);
+        for k in 0..3 {
+            let mut names = 0;
+            let mut some = |n: usize| -> String {
+                (0..n)
+                    .map(|_| {
+                        let (to, from, v) = (WORDS[(below(3) + k) % 5], WORDS[below(5)], below(3) + 1);
+                        names += 1;
+                        match below(8) {
+                            0 | 1 => format!("store {to} = {v}; "),
+                            2 | 3 => format!("let t{names} = load {from}; store {to} = t{names}; "),
+                            4 => format!("let t{names} = load {from}; if t{names} == {v} {{ store {to} = 4; }} "),
+                            5 => format!("load {from} until |v| v >= {v}; "),
+                            6 => format!("lock g{names} = m {{ *g{names} = {v}; let s{names}: u8 = *g{names}; store {to} = s{names}; }} "),
+                            _ => format!("let t{names} = swap {to} = {v}; "),
+                        }
+                    })
+                    .collect()
+            };
+            let first = some(2);
+            let rest = some(2);
+            let rest = if k == crasher { format!("if goes_on {{ {rest} }} else {{ assert!(false); }}") } else { rest };
+            source.push_str(&format!("proc p{k} {{ {first}{rest} }}\n"));
+        }
+        for w in WORDS {
+            source.push_str(&format!("invariant not_{w}: {w} != {};\n", below(4) + 1));
+        }
+        let stopped = p.run(&source, &["check", "--json"]);
+        let whole = p.run(&source, &["check", "--json", "--variant", "goes_on"]);
+        if stopped.claim("panic") != "broken broken" {
+            continue;
+        }
+        for w in WORDS {
+            let (claim, truth) = (stopped.claim(&format!("not_{w}")), whole.claim(&format!("not_{w}")));
+            if claim == "settled checked" {
+                assert_eq!(truth, "settled checked", "{round} {w}: {source}\n{}\n{}", stopped.text, whole.text);
+                settled += 1;
+            } else if claim == "undecided unchecked" {
+                open += 1;
+                would_break += usize::from(truth.starts_with("broken"));
+            }
+        }
+    }
+    assert!(settled >= 10 && open >= 10 && would_break >= 3, "{settled} {open} {would_break}");
+}

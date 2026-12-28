@@ -128,6 +128,9 @@ Where one does not hold yet, the gap is a request below.
   it, and only `--explorer mir --fine` gives a verdict. An atomic `static` could count as `shared` state.
   Done when the local checker finds the failure in the test
   `state_that_only_rust_code_knows_is_never_passed_over` in place of refusing the program.
+- **Store what a lock guards in one statement.** `lock g = m { store x = *g; }` ends in `cannot find value
+  g in this scope`, though the program is valid. `let v: u8 = *g; store x = v;` works. Done when the
+  first form checks, builds and proves as the second does.
 - **Refuse a file that a step writes and another reads.** `check/again.rs` takes steps again and compares
   the ends. If `proc p { set(3); .. }` stands before `proc q { let n = count(); .. }` over one file, the
   first sample has written the 3 already, every later read agrees, and the model passes. Done when
@@ -135,9 +138,6 @@ Where one does not hold yet, the gap is a request below.
 - **Find every failure in one run of the MIR explorer.** The local checker goes on past a failure
   and gives each broken claim a trace. The MIR explorer stops at its first, so an agent needs one
   run per bug there.
-- **Settle more past a panic.** Once a step panics or overflows, no other claim is settled, even one
-  about words that the panicking process never writes (`crates/danger-rt/src/check.rs`). Done when
-  such a claim is `checked` in the same run, with a proof that this is sound.
 - **Give a process a local array of more than 32 elements.** `let s: [bool; 40] = [false; 40];` that lives
   across a step ends in Rust's `[bool; 40]: Default is not satisfied`, though the program is valid.
 - **Say when a break only takes behavior away.** `danger audit` calls a broken program the same if it

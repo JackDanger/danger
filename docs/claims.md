@@ -38,8 +38,11 @@ or at 20,000 if that is more.
 
 - A state that breaks an invariant, or a step that breaks a transition, is an ordinary part of the run. If
   the search sees every state, the claims that nothing broke are `checked`.
-- A panic or an overflow ends its run. What the program would do next is unknown, so nothing else is
-  settled until it is fixed.
+- A panic or an overflow ends its run. What the process would do next is unknown, so a claim that it
+  could still change stays undecided. An invariant is `checked` if the process that panics can write
+  neither what the invariant reads, nor what the processes read that write that. This is not worked out
+  for a program with mailboxes, `start`, monitors, `havoc`, a `constraint` that cuts the search, or an
+  ordering weaker than `seqcst`. All else waits until the panic is fixed.
 - An invariant that panics is not asked again. It stays undecided, as does whichever of `panic` and
   `overflow` is not broken yet.
 - `danger test` stops once each failure that a case expects has been found, or as soon as the first

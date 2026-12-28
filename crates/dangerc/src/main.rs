@@ -7,6 +7,7 @@ mod checker_cache;
 mod claims;
 mod cli;
 mod compiler;
+mod cone;
 mod daemon;
 mod diag;
 mod diagnose;

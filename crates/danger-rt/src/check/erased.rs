@@ -110,6 +110,7 @@ trait Table: Sync {
     fn process_key(&self, s: &State, pid: usize) -> u64;
     fn tells_apart(&self, predicate: &str) -> bool;
     fn mir_decides(&self) -> bool;
+    fn stands_apart(&self, invariant: &str, pid: usize) -> bool;
     fn weak_orderings(&self) -> bool;
 }
 
@@ -235,6 +236,9 @@ impl<M: Model<State: 'static>> Table for Of<M> {
     fn mir_decides(&self) -> bool {
         M::mir_decides()
     }
+    fn stands_apart(&self, invariant: &str, pid: usize) -> bool {
+        M::stands_apart(invariant, pid)
+    }
 
     fn weak_orderings(&self) -> bool {
         M::weak_orderings()
@@ -336,6 +340,9 @@ impl Model for Named {
 
     fn mir_decides() -> bool {
         table().mir_decides()
+    }
+    fn stands_apart(invariant: &str, pid: usize) -> bool {
+        table().stands_apart(invariant, pid)
     }
 
     fn weak_orderings() -> bool {
