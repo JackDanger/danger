@@ -7,7 +7,7 @@
 //! working without any MIR or backend changes while giving `str` and `[T]` instantiations native
 //! wide-reference layouts.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::tokens::{Kind, Tokens};
@@ -27,6 +27,8 @@ struct Wrapper {
     lifetimes: Vec<String>,
     /// Type parameter name (`T`).
     type_param: String,
+    extra_type_params: Vec<String>,
+    extra_type_param_names: Vec<String>,
     /// Lifetime bounds on `T` (e.g. `['de]` or `['static]`).
     type_lifetime_bounds: Vec<String>,
     /// Where-clause lifetime predicates that do not mention `T` (e.g. `'a: 'b`).
@@ -270,11 +272,15 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
     let tokens = Tokens::lex(&text)?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut rewritten_names: HashSet<String> = HashSet::new();
+    let mut single_ref_wrappers: HashMap<String, bool> = HashMap::new();
 
     if has_range {
-        scan_range(&tokens, 0, tokens.len(), &mut edits, &mut rewritten_names);
+        scan_range(&tokens, 0, tokens.len(), &mut edits, &mut rewritten_names, &mut single_ref_wrappers);
         if !rewritten_names.is_empty() {
             scan_deref_impls(&tokens, 0, tokens.len(), &rewritten_names, &mut edits);
+            if !single_ref_wrappers.is_empty() {
+                scan_wrapper_inherent_impls(&tokens, 0, tokens.len(), &single_ref_wrappers, &mut edits);
+            }
             scan_wrapper_helpers(&tokens, 0, tokens.len(), &rewritten_names, &mut edits);
         }
     }
@@ -771,6 +777,7 @@ fn scan_range(
     to: usize,
     edits: &mut Vec<(usize, usize, String)>,
     rewritten: &mut HashSet<String>,
+    single_ref_wrappers: &mut HashMap<String, bool>,
 ) {
     let mut index = from;
     while index < to {
@@ -802,7 +809,7 @@ fn scan_range(
             && tokens.kind(index + 2) == Some(Kind::Open(b'{'))
         {
             let close = tokens.partner[index + 2];
-            scan_range(tokens, index + 3, close, edits, rewritten);
+            scan_range(tokens, index + 3, close, edits, rewritten, single_ref_wrappers);
             index = close + 1;
             continue;
         }
@@ -812,6 +819,9 @@ fn scan_range(
         }
         if let Some((wrapper, next)) = parse_wrapper(tokens, index, to) {
             rewritten.insert(wrapper.name.clone());
+            if wrapper.fields.len() == 1 {
+                single_ref_wrappers.insert(wrapper.name.clone(), wrapper.fields[0].is_mut);
+            }
             edits.push((wrapper.item_start, wrapper.item_end, render_wrapper(tokens.text, &wrapper)));
             index = next;
             continue;
@@ -956,6 +966,8 @@ fn parse_wrapper(tokens: &Tokens, start: usize, limit: usize) -> Option<(Wrapper
             visibility,
             lifetimes: parsed.lifetimes,
             type_param: parsed.type_param,
+            extra_type_params: parsed.extra_type_params,
+            extra_type_param_names: parsed.extra_type_param_names,
             type_lifetime_bounds: parsed.type_lt_bounds,
             other_where,
             item_start: tokens.list[start].start,
@@ -973,6 +985,8 @@ struct ParsedGenerics {
     lifetimes: Vec<String>,
     lifetime_names: Vec<String>,
     type_param: String,
+    extra_type_params: Vec<String>,
+    extra_type_param_names: Vec<String>,
     type_lt_bounds: Vec<String>,
     has_maybe_sized: bool,
 }
@@ -981,6 +995,8 @@ fn parse_generics(tokens: &Tokens, from: usize, to: usize) -> Option<ParsedGener
     let mut lifetimes = Vec::new();
     let mut lifetime_names = Vec::new();
     let mut type_param: Option<String> = None;
+    let mut extra_type_params = Vec::new();
+    let mut extra_type_param_names = Vec::new();
     let mut type_lt_bounds = Vec::new();
     let mut has_maybe_sized = false;
 
@@ -992,21 +1008,27 @@ fn parse_generics(tokens: &Tokens, from: usize, to: usize) -> Option<ParsedGener
             lifetime_names.push(tokens.spelling(seg_start).to_string());
             lifetimes.push(tokens.slice(seg_start, seg_end - 1).trim().to_string());
         } else if tokens.kind(seg_start) == Some(Kind::Ident) && !tokens.is_ident(seg_start, "const") {
-            if type_param.is_some() {
-                return None;
-            }
-            type_param = Some(tokens.spelling(seg_start).to_string());
-            if seg_start + 1 < seg_end {
-                if !tokens.is_punct(seg_start + 1, b':') {
+            if type_param.is_none() {
+                type_param = Some(tokens.spelling(seg_start).to_string());
+                if seg_start + 1 < seg_end {
+                    if !tokens.is_punct(seg_start + 1, b':') {
+                        return None;
+                    }
+                    parse_bounds(
+                        tokens,
+                        seg_start + 2,
+                        seg_end,
+                        &mut type_lt_bounds,
+                        &mut has_maybe_sized,
+                    )?;
+                }
+            } else {
+                let raw = tokens.slice(seg_start, seg_end - 1).trim().to_string();
+                if raw.contains("?Sized") || raw.contains('=') {
                     return None;
                 }
-                parse_bounds(
-                    tokens,
-                    seg_start + 2,
-                    seg_end,
-                    &mut type_lt_bounds,
-                    &mut has_maybe_sized,
-                )?;
+                extra_type_param_names.push(tokens.spelling(seg_start).to_string());
+                extra_type_params.push(raw);
             }
         } else {
             return None;
@@ -1016,6 +1038,8 @@ fn parse_generics(tokens: &Tokens, from: usize, to: usize) -> Option<ParsedGener
         lifetimes,
         lifetime_names,
         type_param: type_param?,
+        extra_type_params,
+        extra_type_param_names,
         type_lt_bounds,
         has_maybe_sized,
     })
@@ -1194,14 +1218,14 @@ fn render_wrapper(text: &str, wrapper: &Wrapper) -> String {
     let sized_alias = format!("__DgSized_{}", wrapper.name);
 
     let type_params: Vec<String> = (0..wrapper.fields.len()).map(|i| format!("__DgP{i}")).collect();
+    let mut item_params = type_params.clone();
+    item_params.extend(wrapper.extra_type_params.iter().cloned());
 
-    // Rewrite the item itself: replace `<...>` with `<__DgP0, ...>`, drop `where ...`,
-    // and replace each `&'lt [mut] T` field with `__DgP{i}`.
     let mut inner_edits: Vec<(usize, usize, String)> = Vec::new();
     inner_edits.push((
         wrapper.generics_start,
         wrapper.generics_end,
-        format!("<{}>", type_params.join(", ")),
+        format!("<{}>", item_params.join(", ")),
     ));
     if let Some((w_start, w_end)) = wrapper.where_span {
         inner_edits.push((w_start, w_end, String::new()));
@@ -1270,12 +1294,22 @@ fn render_wrapper(text: &str, wrapper: &Wrapper) -> String {
     let vis = &wrapper.visibility;
     let name = &wrapper.name;
     let t = &wrapper.type_param;
+    let extra_decl = if wrapper.extra_type_params.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", wrapper.extra_type_params.join(", "))
+    };
+    let extra_names = if wrapper.extra_type_param_names.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", wrapper.extra_type_param_names.join(", "))
+    };
     format!(
         "#[str_form({str_alias})]\n#[slice_form({slice_alias})]\n#[dst_form({dst_alias})]\n#[sized_form({sized_alias})]\n{rewritten_item}\n\
-         #[allow(non_camel_case_types)]\n{vis}type {str_alias}<{lt_list}>{where_tail} = {name}<{}>;\n\
-         #[allow(non_camel_case_types)]\n{vis}type {slice_alias}<{lt_list}, __DgE{elem_bounds}>{where_tail} = {name}<{}>;\n\
-         #[allow(non_camel_case_types)]\n{vis}type {dst_alias}<{lt_list}, __DgDst{elem_bounds}, __DgE{elem_bounds}>{where_tail} = {name}<{}>;\n\
-         #[allow(non_camel_case_types)]\n{vis}type {sized_alias}<{lt_list}, {t}{elem_bounds}>{where_tail} = {name}<{}>;",
+         #[allow(non_camel_case_types)]\n{vis}type {str_alias}<{lt_list}{extra_decl}>{where_tail} = {name}<{}{extra_names}>;\n\
+         #[allow(non_camel_case_types)]\n{vis}type {slice_alias}<{lt_list}, __DgE{elem_bounds}{extra_decl}>{where_tail} = {name}<{}{extra_names}>;\n\
+         #[allow(non_camel_case_types)]\n{vis}type {dst_alias}<{lt_list}, __DgDst{elem_bounds}, __DgE{elem_bounds}{extra_decl}>{where_tail} = {name}<{}{extra_names}>;\n\
+         #[allow(non_camel_case_types)]\n{vis}type {sized_alias}<{lt_list}, {t}{elem_bounds}{extra_decl}>{where_tail} = {name}<{}{extra_names}>;",
         str_args.join(", "),
         slice_args.join(", "),
         dst_args.join(", "),
@@ -1340,7 +1374,7 @@ fn try_specialize_deref_impl(
     }
     let gen_close = find_angle_close(tokens, gen_open, limit)?;
     let parsed = parse_generics(tokens, gen_open + 1, gen_close)?;
-    if parsed.lifetimes.is_empty() {
+    if parsed.lifetimes.is_empty() || !parsed.extra_type_params.is_empty() {
         return None;
     }
     let (lifetimes, type_param, mut type_lt_bounds, mut has_maybe_sized) = (
@@ -4285,6 +4319,205 @@ fn skip_attrs(tokens: &Tokens, mut at: usize, limit: usize) -> usize {
     at
 }
 
+fn scan_wrapper_inherent_impls(
+    tokens: &Tokens,
+    from: usize,
+    to: usize,
+    wrappers: &HashMap<String, bool>,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let mut index = from;
+    while index < to {
+        if tokens.is_ident(index, "macro_rules") && tokens.is_punct(index + 1, b'!') {
+            let mut at = index + 2;
+            if tokens.kind(at) == Some(Kind::Ident) {
+                at += 1;
+            }
+            if matches!(tokens.kind(at), Some(Kind::Open(_))) {
+                index = tokens.partner[at] + 1;
+                continue;
+            }
+        }
+        if tokens.is_ident(index, "mod")
+            && tokens.kind(index + 1) == Some(Kind::Ident)
+            && tokens.kind(index + 2) == Some(Kind::Open(b'{'))
+        {
+            let close = tokens.partner[index + 2];
+            scan_wrapper_inherent_impls(tokens, index + 3, close, wrappers, edits);
+            index = close + 1;
+            continue;
+        }
+        if matches!(tokens.kind(index), Some(Kind::Open(_))) {
+            index = tokens.partner[index] + 1;
+            continue;
+        }
+        if tokens.is_ident(index, "impl") {
+            if let Some((start, end, replacement, next)) =
+                try_rewrite_wrapper_inherent_impl(tokens, index, to, wrappers)
+            {
+                edits.push((start, end, replacement));
+                index = next;
+                continue;
+            }
+        }
+        index += 1;
+    }
+}
+
+fn try_rewrite_wrapper_inherent_impl(
+    tokens: &Tokens,
+    impl_kw: usize,
+    limit: usize,
+    wrappers: &HashMap<String, bool>,
+) -> Option<(usize, usize, String, usize)> {
+    let gen_open = impl_kw + 1;
+    if !tokens.is_punct(gen_open, b'<') {
+        return None;
+    }
+    let gen_close = find_angle_close(tokens, gen_open, limit)?;
+    let parsed = parse_generics(tokens, gen_open + 1, gen_close)?;
+    if parsed.lifetimes.len() != 1 {
+        return None;
+    }
+    let self_start = gen_close + 1;
+    if tokens.kind(self_start) != Some(Kind::Ident) {
+        return None;
+    }
+    let wrapper_name = tokens.spelling(self_start);
+    let &is_mut = wrappers.get(wrapper_name)?;
+    if !tokens.is_punct(self_start + 1, b'<') {
+        return None;
+    }
+    let self_close = find_angle_close(tokens, self_start + 1, limit)?;
+    let self_args = split_top_level(tokens, self_start + 2, self_close, b',');
+    if self_args.len() != 2 + parsed.extra_type_param_names.len() {
+        return None;
+    }
+    let lt = &parsed.lifetime_names[0];
+    let t = &parsed.type_param;
+    let (a0s, a0e) = self_args[0];
+    let (a1s, a1e) = self_args[1];
+    if a0e != a0s + 1 || tokens.kind(a0s) != Some(Kind::Lifetime) || tokens.spelling(a0s) != lt {
+        return None;
+    }
+    if a1e != a1s + 1 || tokens.kind(a1s) != Some(Kind::Ident) || tokens.spelling(a1s) != t {
+        return None;
+    }
+    for (idx, extra) in parsed.extra_type_param_names.iter().enumerate() {
+        let (as_, ae) = self_args[2 + idx];
+        if ae != as_ + 1 || tokens.kind(as_) != Some(Kind::Ident) || tokens.spelling(as_) != extra {
+            return None;
+        }
+    }
+
+    let mut at = self_close + 1;
+    let mut has_maybe_sized = parsed.has_maybe_sized;
+    let mut kept_where: Vec<String> = Vec::new();
+    if tokens.is_ident(at, "where") {
+        let brace = find_brace_open(tokens, at + 1, limit)?;
+        for (seg_s, seg_e) in split_top_level(tokens, at + 1, brace, b',') {
+            if seg_s >= seg_e {
+                continue;
+            }
+            if tokens.kind(seg_s) == Some(Kind::Ident)
+                && tokens.spelling(seg_s) == t
+                && tokens.is_punct(seg_s + 1, b':')
+            {
+                let mut lts = Vec::new();
+                parse_bounds(tokens, seg_s + 2, seg_e, &mut lts, &mut has_maybe_sized)?;
+            } else {
+                let pred = tokens.slice(seg_s, seg_e - 1).trim().to_string();
+                if pred.contains(lt.as_str()) {
+                    return None;
+                }
+                kept_where.push(pred);
+            }
+        }
+        at = brace;
+    }
+    if !has_maybe_sized || tokens.kind(at) != Some(Kind::Open(b'{')) {
+        return None;
+    }
+    let body_open = at;
+    let body_close = tokens.partner[body_open];
+
+    let mut body_edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = body_open + 1;
+    while i < body_close {
+        if tokens.is_punct(i, b'&')
+            && tokens.kind(i + 1) == Some(Kind::Lifetime)
+            && tokens.spelling(i + 1) == lt
+        {
+            let (after_mut, matched_mut) = if tokens.is_ident(i + 2, "mut") {
+                (i + 3, true)
+            } else {
+                (i + 2, false)
+            };
+            if matched_mut == is_mut
+                && tokens.kind(after_mut) == Some(Kind::Ident)
+                && tokens.spelling(after_mut) == t
+            {
+                body_edits.push((
+                    tokens.list[i].start,
+                    tokens.list[after_mut].end,
+                    "__DgP0".to_string(),
+                ));
+                i = after_mut + 1;
+                continue;
+            }
+            return None;
+        }
+        if tokens.kind(i) == Some(Kind::Lifetime) && tokens.spelling(i) == lt {
+            return None;
+        }
+        if tokens.kind(i) == Some(Kind::Ident) && tokens.spelling(i) == t {
+            let prev_is_where_or_comma =
+                i > body_open + 1 && (tokens.is_ident(i - 1, "where") || tokens.is_punct(i - 1, b','));
+            let next_is_single_colon =
+                tokens.is_punct(i + 1, b':') && !tokens.is_punct(i + 2, b':');
+            if prev_is_where_or_comma && next_is_single_colon {
+                body_edits.push((tokens.list[i].start, tokens.list[i].end, "__DgP0".to_string()));
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        i += 1;
+    }
+
+    let body_start = tokens.list[body_open].start;
+    let body_end = tokens.list[body_close].end;
+    let mut body_out = String::with_capacity(body_end - body_start);
+    let mut cursor = body_start;
+    for (s, e, rep) in body_edits {
+        body_out.push_str(&tokens.text[cursor..s]);
+        body_out.push_str(&rep);
+        cursor = e;
+    }
+    body_out.push_str(&tokens.text[cursor..body_end]);
+
+    let mut new_gens = vec!["__DgP0".to_string()];
+    new_gens.extend(parsed.extra_type_params.iter().cloned());
+    let mut new_args = vec!["__DgP0".to_string()];
+    new_args.extend(parsed.extra_type_param_names.iter().cloned());
+    let where_str = if kept_where.is_empty() {
+        String::new()
+    } else {
+        format!("\nwhere\n    {},\n", kept_where.join(",\n    "))
+    };
+    let replacement = format!(
+        "impl<{}> {wrapper_name}<{}>{where_str} {body_out}",
+        new_gens.join(", "),
+        new_args.join(", "),
+    );
+    Some((
+        tokens.list[impl_kw].start,
+        body_end,
+        replacement,
+        body_close + 1,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4723,5 +4956,49 @@ where
         assert!(im_out.contains("Q: core::cmp::Eq + core::hash::Hash, K: core::borrow::Borrow<Q>,"), "{im_out}");
         assert!(im_out.contains("impl<'__dg_str, K, V, S> Index<&'__dg_str str> for IndexMap<K, V, S>"), "{im_out}");
         assert!(im_out.contains("fn index(&self, key: &'__dg_str str) -> &V"), "{im_out}");
+    }
+
+    #[test]
+    fn rewrites_multi_param_unsized_wrappers_and_inherent_impls() {
+        let input = r#"
+pub struct PasswordMasked<'a, T: ?Sized> {
+    iri_ref: &'a T,
+}
+
+impl<'a, T: ?Sized> PasswordMasked<'a, T> {
+    pub(crate) fn new(iri_ref: &'a T) -> Self {
+        Self { iri_ref }
+    }
+}
+
+pub struct PasswordReplaced<'a, T: ?Sized, D> {
+    iri_ref: &'a T,
+    password: Option<(Range<usize>, D)>,
+}
+
+impl<'a, T, D> PasswordReplaced<'a, T, D>
+where
+    T: ?Sized,
+    D: fmt::Display,
+{
+    pub(crate) fn with_replacer<S, F>(iri_ref: &'a T, replace: F) -> Self
+    where
+        S: Spec,
+        T: AsRef<RiReferenceStr<S>>,
+        F: FnOnce(&str) -> D,
+    {
+        let iri_ref_asref = iri_ref.as_ref();
+        Self { iri_ref, password: None }
+    }
+}
+"#;
+        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
+        assert!(out.contains("pub struct PasswordMasked<__DgP0>"), "{out}");
+        assert!(out.contains("impl<__DgP0> PasswordMasked<__DgP0>"), "{out}");
+        assert!(out.contains("pub(crate) fn new(iri_ref: __DgP0) -> Self"), "{out}");
+        assert!(out.contains("pub struct PasswordReplaced<__DgP0, D>"), "{out}");
+        assert!(out.contains("pub type __DgDst_PasswordReplaced<'a, __DgDst, __DgE, D> = PasswordReplaced<core::slice::CustomDstRef<'a, __DgDst, __DgE>, D>;"), "{out}");
+        assert!(out.contains("impl<__DgP0, D> PasswordReplaced<__DgP0, D>"), "{out}");
+        assert!(out.contains("__DgP0: AsRef<RiReferenceStr<S>>"), "{out}");
     }
 }

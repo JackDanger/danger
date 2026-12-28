@@ -244,33 +244,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "let mut decoder = writer.decoder;\n    if let Some(len) = decoder.flush(&mut buf).map(|v| usize::from(v.get())) {",
                 );
             }
-            if out.contains("pub struct PasswordReplaced<'a, T: ?Sized, D> {") {
-                out = out
-                    .replace(
-                        "impl<'a, T: ?Sized> PasswordMasked<'a, T> {\n    /// Creates a new `PasswordMasked` object.\n    #[inline]\n    #[must_use]\n    pub(crate) fn new(iri_ref: &'a T) -> Self {\n        Self { iri_ref }\n    }\n}",
-                        "impl<'a, __DgDst, __DgE> __DgDst_PasswordMasked<'a, __DgDst, __DgE> {\n    #[inline]\n    #[must_use]\n    pub(crate) fn new(iri_ref: core::slice::CustomDstRef<'a, __DgDst, __DgE>) -> Self {\n        Self { iri_ref }\n    }\n}",
-                    )
-                    .replace(
-                        "PasswordReplaced::with_replacer(self.iri_ref, move |_| alt)",
-                        "PasswordReplaced::with_replacer::<S, _>(self.iri_ref.as_str(), move |_| alt)",
-                    )
-                    .replace(
-                        "PasswordReplaced::with_replacer(self.iri_ref, replace)",
-                        "PasswordReplaced::with_replacer::<S, _>(self.iri_ref.as_str(), replace)",
-                    )
-                    .replace(
-                        "pub struct PasswordReplaced<'a, T: ?Sized, D> {\n    /// IRI reference.\n    iri_ref: &'a T,\n    /// Password range and alternative content.\n    password: Option<(Range<usize>, D)>,\n}",
-                        "pub struct PasswordReplaced<'a, T: ?Sized, D> {\n    iri_ref: &'a str,\n    _marker: core::marker::PhantomData<&'a T>,\n    password: Option<(Range<usize>, D)>,\n}",
-                    )
-                    .replace(
-                        "    pub(crate) fn with_replacer<S, F>(iri_ref: &'a T, replace: F) -> Self\n    where\n        S: Spec,\n        T: AsRef<RiReferenceStr<S>>,\n        F: FnOnce(&str) -> D,\n    {\n        let iri_ref_asref = iri_ref.as_ref();\n        let password = password_range_to_hide(iri_ref_asref)\n            .map(move |pw_range| (pw_range.clone(), replace(&iri_ref_asref.as_str()[pw_range])));\n        Self { iri_ref, password }\n    }",
-                        "    pub(crate) fn with_replacer<S, F>(iri_ref: &'a str, replace: F) -> Self\n    where\n        S: Spec,\n        F: FnOnce(&str) -> D,\n    {\n        let iri_ref_asref = unsafe { RiReferenceStr::<S>::new_maybe_unchecked(iri_ref) };\n        let password = password_range_to_hide(iri_ref_asref)\n            .map(move |pw_range| (pw_range.clone(), replace(&iri_ref[pw_range])));\n        Self { iri_ref, _marker: core::marker::PhantomData, password }\n    }",
-                    )
-                    .replace(
-                        "write_with_masked_password(f, self.iri_ref.as_str(), pw_range.clone(), alt)",
-                        "write_with_masked_password(f, self.iri_ref, pw_range.clone(), alt)",
-                    );
-            }
         }
         "nu-ansi-term" => {
             if out.contains("pub trait AnyWrite {") && out.contains("type Wstr: ?Sized;") {
@@ -959,28 +932,12 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "tract-core",
         markers: &[
             "anymap3::Map<dyn std::any::Any + Send>",
-            "type Param: ?Sized;",
-            "type Param = [usize];",
         ],
         replacements: &[
             (
                 "anymap3::Map<dyn std::any::Any + Send>",
                 "anymap3::Map<Box<dyn std::any::Any + Send>>",
             ),
-            (
-                "    type Param: ?Sized;\n    fn resolve(&self, param: &Self::Param) -> TractResult<Concrete>;",
-                "    fn resolve(&self, param: &[usize]) -> TractResult<Concrete>;",
-            ),
-            (
-                "pub fn into_concrete(self, param: &S::Param) -> TractResult<Self>",
-                "pub fn into_concrete(self, param: &[usize]) -> TractResult<Self>",
-            ),
-            (
-                "pub fn to_concrete(&self, param: &S::Param) -> TractResult<Cow<'_, C>>",
-                "pub fn to_concrete(&self, param: &[usize]) -> TractResult<Cow<'_, C>>",
-            ),
-            ("Option<&S::Param>", "Option<&[usize]>"),
-            ("    type Param = [usize];\n", ""),
         ],
     },
 ];
