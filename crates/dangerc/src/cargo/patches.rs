@@ -120,12 +120,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "self.str_list.binary_search_by(|x| (*x).cmp(s)).is_ok()",
                 );
             }
-            if out.contains("pub trait TypedCodePointTrie<'trie, T: TrieValue>: Seal {") {
-                out = out.replace(
-                    "pub trait TypedCodePointTrie<'trie, T: TrieValue>: Seal {",
-                    "pub trait TypedCodePointTrie<'trie, T: TrieValue + 'static>: Seal {",
-                );
-            }
         }
         "icu_properties" => {
             if out.contains("pub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}") {
@@ -158,10 +152,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             if out.contains("ZeroSlice::binary_search(self.values, x).is_ok()") {
                 out = out
                     .replace(
-                        "ZeroSlice::binary_search(self.values, x).is_ok()",
-                        "self.values.as_zerovec().binary_search(x).is_ok()",
-                    )
-                    .replace(
                         "let scx_first_sc = scx_val.and_then(|scx| scx.get(0));",
                         "let scx_first_sc = scx_val.and_then(|b| unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }.first().copied().map(Script::from_unaligned));",
                     )
@@ -172,14 +162,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            scx_val.unwrap_or_default()",
                         "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            match scx_val {\n                Some(b) => core::slice::CustomDstRef(unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }, core::marker::PhantomData),\n                None => core::slice::CustomDstRef(&[], core::marker::PhantomData),\n            }",
-                    )
-                    .replace(
-                        "ZeroSlice::from_ule_slice(script_ule_slice)",
-                        "core::slice::CustomDstRef(script_ule_slice, core::marker::PhantomData)",
-                    )
-                    .replace(
-                        "ZeroSlice::from_ule_slice(&[])",
-                        "core::slice::CustomDstRef(&[], core::marker::PhantomData)",
                     );
             }
         }
@@ -479,12 +461,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "zerotrie" => {
-            if out.contains("let Ok(len_str) = core::str::from_utf8(&len_bytes) else {") {
-                out = out.replace(
-                    "let Ok(len_str) = core::str::from_utf8(&len_bytes) else {\n                unreachable!()\n            };\n            panic!(\"{}\", len_str);",
-                    "let len_str = unsafe { core::str::from_utf8_unchecked(&len_bytes) };\n            panic!(\"{}\", len_str);",
-                );
-            }
             if out.contains("impl Borrow<$name<[u8]>> for $name<&[u8]> {") {
                 out = out
                     .replace(
@@ -498,12 +474,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "zerovec" => {
-            if out.contains("pub unsafe trait EncodeAsVarULE<T: VarULE + ?Sized>") {
-                out = out.replace(
-                    "pub unsafe trait EncodeAsVarULE<T: VarULE + ?Sized>",
-                    "pub unsafe trait EncodeAsVarULE<T: ?Sized>",
-                );
-            }
             if out.contains("macro_rules! tuple_varule")
                 && out.contains("ZeroFrom <'a, $name<$($T,)+ Format>>") {
                 if let (Some(idx), Some(end)) = (
@@ -535,10 +505,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
             if out.contains("pub struct OptionVarULE<U: VarULE + ?Sized>(PhantomData<U>, bool, [u8]);") {
                 out = out
-                    .replace(
-                        "        if self.1 {\n            unsafe {\n                // Safety: byte field is a valid T if boolean field is true\n                Some(U::from_bytes_unchecked(&self.2))\n            }\n        } else {\n            None\n        }",
-                        "        unreachable!(\"OptionVarULE::as_ref\")",
-                    )
                     .replace("UleError::parse::<Self>()", "UleError::parse::<u8>()")
                     .replace("UleError::length::<Self>(", "UleError::length::<u8>(");
             }
@@ -568,14 +534,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "crate::varzerovec::components::write_serializable_bytes_without_length::<&'static [u8], _, Format>(",
                     )
                     .replace(
-                        "value.encode_var_ule_write(self.0.get_bytes_at_mut(LEN as u32, idx))",
-                        "value.encode_var_ule_write(core::mem::transmute::<&mut [u8], &mut VarZeroLengthlessSlice<[u8], Format>>(&mut self.0).get_bytes_at_mut(LEN as u32, idx))",
-                    )
-                    .replace(
-                        "self.0.get_unchecked(LEN as u32, index)",
-                        "core::mem::transmute::<&[u8], &VarZeroLengthlessSlice<[u8], Format>>(&self.0).get_unchecked(LEN as u32, index)",
-                    )
-                    .replace(
                         "        debug_assert!(\n            <VarZeroLengthlessSlice<[u8], Format>>::parse_bytes(LEN as u32, output).is_ok(),\n            \"Encoded slice must be valid VarZeroSlice\"\n        );",
                         "",
                     )
@@ -594,10 +552,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
             if out.contains("VarZeroSlice::fmt(self, f)") {
                 out = out
-                    .replace(
-                        "let borrowed = VarZeroSlice::<T, F>::parse_bytes(slice)?;",
-                        "let borrowed = VarZeroSlice::parse_bytes(slice)?;",
-                    )
                     .replace(
                         "        if self.is_empty() || other.is_empty() {\n            return self.is_empty() && other.is_empty();\n        }\n        // VarULE has an API guarantee that byte equality is semantic equality.\n        // For non-empty VZVs, there's only a single metadata representation,\n        // so this guarantee extends to the whole VZV representation.\n        self.as_bytes().eq(other.as_bytes())",
                         "        let a: &[u8] = match &self.0 {\n            #[cfg(feature = \"alloc\")]\n            VarZeroVecInner::Owned(v) => v.as_bytes(),\n            VarZeroVecInner::Borrowed(v) => unsafe { core::mem::transmute::<&VarZeroSlice<T, F>, &[u8]>(*v) },\n        };\n        let b: &[u8] = match &other.0 {\n            #[cfg(feature = \"alloc\")]\n            VarZeroVecInner::Owned(v) => v.as_bytes(),\n            VarZeroVecInner::Borrowed(v) => unsafe { core::mem::transmute::<&VarZeroSlice<T, F>, &[u8]>(*v) },\n        };\n        a == b",

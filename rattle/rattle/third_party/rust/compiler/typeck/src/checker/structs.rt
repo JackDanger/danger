@@ -132,6 +132,43 @@ impl<'src> Checker<'src> {
         !self.hides_fields(variant)
     }
 
+    fn is_custom_dst_struct(&self, id: base::ItemId, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let Some(item) = self.cx.items().find(id) else {
+            return false;
+        };
+        let types::ItemKind::Type(def) = item.kind() else {
+            return false;
+        };
+        if def.is_enum() {
+            return false;
+        }
+        let Some(variant) = def.variants().first() else {
+            return false;
+        };
+        let slice_marker = base::ItemId::root("core").child("slice").child("__UnsizedSlice");
+        let str_marker = base::ItemId::root("core").child("slice").child("__UnsizedStr");
+        for field in variant.fields() {
+            let fty = field.ty();
+            if !item.own_table().has(fty) {
+                continue;
+            }
+            let head = item.own_table().head_at(fty);
+            if head == Head::Named(slice_marker) || head == Head::Named(str_marker) {
+                return true;
+            }
+            if let Head::Named(fid) = head
+                && fid != id
+                && self.is_custom_dst_struct(fid, depth + 1)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// A program that named a `PinRef`'s field could pin any place.
     fn can_name(&self, item: &Item, field: &Field) -> bool {
         self.cx.scope().can_see(field.visibility())
@@ -235,7 +272,7 @@ impl<'src> Checker<'src> {
                     {
                         let (dst_item, dst_def) = self.cx.definition(dst_id);
                         if let Some(variant) = dst_def.variants().first()
-                            && let Some((_, field)) = field_named(variant, name.as_str())
+                            && let Some((field_idx, field)) = field_named(variant, name.as_str())
                         {
                             if self.can_name(dst_item, field) {
                                 let slice_lang = if is_mut {
@@ -245,13 +282,131 @@ impl<'src> Checker<'src> {
                                 };
                                 if let Some(slice_ty) = self.wide_type(slice_lang, elem) {
                                     let inner = self.cx.add(ExprKind::Field(base, 0), slice_ty, span);
+                                    let slice_marker =
+                                        base::ItemId::root("core").child("slice").child("__UnsizedSlice");
                                     let str_marker =
                                         base::ItemId::root("core").child("slice").child("__UnsizedStr");
-                                    if !is_mut
-                                        && dst_item.own_table().has(field.ty())
-                                        && dst_item.own_table().head_at(field.ty())
-                                            == Head::Named(str_marker)
-                                    {
+                                    let is_u8_elem = self.cx.head(elem)
+                                        == Head::Scalar(types::Scalar::Int(types::IntTy::U8));
+                                    let field_head = if dst_item.own_table().has(field.ty()) {
+                                        Some(dst_item.own_table().head_at(field.ty()))
+                                    } else {
+                                        None
+                                    };
+                                    let is_slice_field = field_head == Some(Head::Named(slice_marker));
+                                    let is_str_field = field_head == Some(Head::Named(str_marker));
+                                    let is_nested_dst = matches!(
+                                        field_head,
+                                        Some(Head::Named(fid))
+                                            if fid != slice_marker
+                                                && fid != str_marker
+                                                && self.is_custom_dst_struct(fid, 0)
+                                    );
+                                    let mut prefix_offset: Option<Expr> = None;
+                                    if is_u8_elem && field_idx > 0 {
+                                        let usize_ty = self.cx.make(
+                                            Head::Scalar(types::Scalar::Int(types::IntTy::Usize)),
+                                            &[],
+                                            &[],
+                                        );
+                                        let phantom_id = base::ItemId::root("core")
+                                            .child("marker")
+                                            .child("PhantomData");
+                                        let size_of_id = base::ItemId::root("core")
+                                            .child("mem")
+                                            .child("size_of");
+                                        if self.cx.items().find_known(size_of_id).is_some() {
+                                            for prev_i in 0..(field_idx as usize) {
+                                                let prev_field = &variant.fields()[prev_i];
+                                                if dst_item.own_table().has(prev_field.ty())
+                                                    && dst_item.own_table().head_at(prev_field.ty())
+                                                        == Head::Named(phantom_id)
+                                                {
+                                                    continue;
+                                                }
+                                                let prev_ty = self.instantiate_field(
+                                                    span, dst_item, prev_field, dst,
+                                                );
+                                                let callee = crate::Callee::Item(
+                                                    size_of_id,
+                                                    self.cx.add_types(&[prev_ty]),
+                                                );
+                                                let operands = self.cx.add_exprs(&[]);
+                                                let sz = self.cx.add(
+                                                    ExprKind::Call(callee, operands),
+                                                    usize_ty,
+                                                    span,
+                                                );
+                                                prefix_offset = Some(match prefix_offset {
+                                                    None => sz,
+                                                    Some(acc) => self.cx.add(
+                                                        ExprKind::Binary(
+                                                            crate::BinaryOp::Add,
+                                                            acc,
+                                                            sz,
+                                                        ),
+                                                        usize_ty,
+                                                        span,
+                                                    ),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if !is_slice_field && !is_str_field && !is_nested_dst && is_u8_elem && !is_mut {
+                                        let read_id = base::ItemId::root("core")
+                                            .child("ptr")
+                                            .child("__dst_packed_read");
+                                        if self.cx.items().find_known(read_id).is_some() {
+                                            let usize_ty = self.cx.make(
+                                                Head::Scalar(types::Scalar::Int(types::IntTy::Usize)),
+                                                &[],
+                                                &[],
+                                            );
+                                            let off = prefix_offset.unwrap_or_else(|| {
+                                                self.cx.add(ExprKind::Constant(0), usize_ty, span)
+                                            });
+                                            let field_ty = self.instantiate_field(
+                                                span, dst_item, field, dst,
+                                            );
+                                            let callee = crate::Callee::Item(
+                                                read_id,
+                                                self.cx.add_types(&[field_ty]),
+                                            );
+                                            let operands = self.cx.add_exprs(&[inner, off]);
+                                            return self.cx.add(
+                                                ExprKind::Call(callee, operands),
+                                                field_ty,
+                                                span,
+                                            );
+                                        }
+                                    }
+                                    let sliced = if let Some(off) = prefix_offset {
+                                        let tail_name = if is_mut {
+                                            "__dst_packed_tail_mut"
+                                        } else {
+                                            "__dst_packed_tail"
+                                        };
+                                        let tail_id = base::ItemId::root("core")
+                                            .child("ptr")
+                                            .child(tail_name);
+                                        if self.cx.items().find_known(tail_id).is_some() {
+                                            let callee = crate::Callee::Item(
+                                                tail_id,
+                                                self.cx.add_types(&[]),
+                                            );
+                                            let operands = self.cx.add_exprs(&[inner, off]);
+                                            self.cx.add(
+                                                ExprKind::Call(callee, operands),
+                                                slice_ty,
+                                                span,
+                                            )
+                                        } else {
+                                            inner
+                                        }
+                                    } else {
+                                        inner
+                                    };
+                                    if !is_mut && is_str_field {
                                         if let Some(str_id) =
                                             self.cx.items().known_lang(LangItem::RefStr)
                                         {
@@ -264,14 +419,42 @@ impl<'src> Checker<'src> {
                                                 span,
                                                 "__wide_cast",
                                                 &[slice_ty, str_ty],
-                                                inner,
+                                                sliced,
                                                 str_ty,
                                             ) {
                                                 return casted;
                                             }
                                         }
                                     }
-                                    return inner;
+                                    if is_nested_dst {
+                                        let wrapper_id = base::ItemId::root("core")
+                                            .child("slice")
+                                            .child(if is_mut {
+                                                "CustomDstMut"
+                                            } else {
+                                                "CustomDstRef"
+                                            });
+                                        if self.cx.items().find_known(wrapper_id).is_some() {
+                                            let field_dst = self.instantiate_field(
+                                                span, dst_item, field, dst,
+                                            );
+                                            let target_ty = self.cx.make(
+                                                Head::Named(wrapper_id),
+                                                &[types::Lifetime::Inferred],
+                                                &[field_dst, elem],
+                                            );
+                                            if let Some(casted) = self.call_core_ptr(
+                                                span,
+                                                "__wide_cast",
+                                                &[slice_ty, target_ty],
+                                                sliced,
+                                                target_ty,
+                                            ) {
+                                                return casted;
+                                            }
+                                        }
+                                    }
+                                    return sliced;
                                 }
                             }
                             has_private = true;
