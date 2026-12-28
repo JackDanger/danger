@@ -259,8 +259,9 @@ holds for every `N`:
 invariant served: (0..N).filter(|i| worker[*i].done()).count() as u64 == serving;
 ```
 
-The filter may only ask where a process is. A filter that reads a local is proved only for a range
-with literal bounds. `count()` is a `usize` of 64 bits, so `as u64` keeps every value.
+The filter may ask where a process is and what its locals hold, and nothing else: with a filter that
+reads a shared word or another process, the claim is proved only for a range with literal bounds.
+`count()` is a `usize` of 64 bits, so `as u64` keeps every value.
 
 When a claim is still left over, the report shows the step that breaks it and
 the least that must be true before that step. The step may start from an unreachable state. Rule it out

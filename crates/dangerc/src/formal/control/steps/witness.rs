@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::eval::{Eval, State, Val, World};
-use super::super::term::{Terms, T};
+use super::super::sets::Filter;
+use super::super::syntax::Result;
+use super::super::term::{Scalar, Sort, Terms, T};
 use super::late::Late;
 use super::{element, held, Head, Location, Locks, Term};
 use crate::ast::{FetchOp, Op, Program, SharedKind};
@@ -76,7 +78,13 @@ pub struct Witnesses {
     pub lines: Vec<(String, String)>,
     /// The local in which each set keeps a value it took from a word.
     pub takes: Vec<(usize, String, String)>,
+    /// Counts of the processes of a set that pass a filter on their locals.
+    pub passing: Vec<(usize, Filter)>,
     sets: usize,
+}
+
+fn passing_name(count: usize) -> String {
+    format!("{MARK}passing {count}")
 }
 
 pub fn count_name(count: usize, set: usize) -> String {
@@ -286,6 +294,12 @@ impl Witnesses {
         count_name(k, set)
     }
 
+    /// Keeps a count of the processes of `set` that pass `filter`, and names the word that has it.
+    pub fn pass(&mut self, set: usize, filter: Filter) -> String {
+        self.passing.push((set, filter));
+        passing_name(self.passing.len() - 1)
+    }
+
     /// Gives the first state its witnesses: nobody has done anything yet.
     pub fn begin(&self, world: &World, terms: &mut Terms, init: &mut State) {
         let (none, zero) = (terms.bool(false), terms.bv(64, 0));
@@ -306,6 +320,18 @@ impl Witnesses {
                 init.globals.insert(count_name(k, *set), Val::Int { signed: false, t });
             }
         }
+    }
+
+    /// Counts in `init` the processes that pass each filter, where all of a set are alike.
+    pub fn assemble(&self, world: &World, terms: &mut Terms, init: &mut State) -> Result<()> {
+        for (k, (set, filter)) in self.passing.iter().enumerate() {
+            let Some(slot) = init.slots.iter().position(|s| s.set == *set) else { continue };
+            let (all, none) = (size(world, terms, *set), terms.bv(64, 0));
+            let passes = filter.passes(world, terms, init, slot)?;
+            let t = terms.ite(passes, all, none);
+            init.globals.insert(passing_name(k), Val::Int { signed: false, t });
+        }
+        Ok(())
     }
 
     /// Records in `next` what the process in `slot` did by stepping from `from`.
@@ -354,6 +380,29 @@ impl Witnesses {
             let t = terms.bin("bvsub", t, less);
             next.globals.insert(name, Val::Int { signed: false, t });
         }
+        self.recount(world, terms, old, next, slot, from);
+    }
+
+    /// Counts the process in `slot` anew after its step from `from`, whose state decides alone whether
+    /// it passes. Where that is not certain, nothing is known of the count.
+    fn recount(&self, world: &World, terms: &mut Terms, old: &State, next: &mut State, slot: usize, from: usize) {
+        let set = old.slots[slot].set;
+        for (k, (_, filter)) in self.passing.iter().enumerate().filter(|(_, (s, _))| *s == set) {
+            let name = passing_name(k);
+            let Val::Int { t, .. } = old.globals[&name] else { continue };
+            let mut before = old.clone();
+            before.slots[slot].pc = terms.bv(16, from as u64);
+            let passes = [&before, &*next].map(|state| filter.passes(world, terms, state, slot));
+            let t = if let [Ok(before), Ok(after)] = passes {
+                let (one, zero) = (terms.bv(64, 1), terms.bv(64, 0));
+                let (more, less) = (terms.ite(after, one, zero), terms.ite(before, one, zero));
+                let t = terms.bin("bvadd", t, more);
+                terms.bin("bvsub", t, less)
+            } else {
+                terms.fresh("a count", Sort::Scalar(Scalar::Bv(64)))
+            };
+            next.globals.insert(name, Val::Int { signed: false, t });
+        }
     }
 
     /// What is true of a count because it counts: every process shown is in it or not, and the
@@ -362,20 +411,11 @@ impl Witnesses {
         let mut out = Vec::new();
         for (k, count) in self.counts.iter().enumerate() {
             for (set, within) in &count.within {
-                let Val::Int { t: n, .. } = state.globals[&count_name(k, *set)] else { continue };
-                let size = size(world, terms, *set);
-                let (one, zero) = (terms.bv(64, 1), terms.bv(64, 0));
-                let (mut least, mut most) = (zero, size);
-                for slot in state.slots.iter().filter(|s| s.set == *set) {
-                    let here = inside(terms, slot.pc, within);
-                    let away = terms.not(here);
-                    let (here, away) = (terms.and(&[slot.exists, here]), terms.and(&[slot.exists, away]));
-                    let (here, away) = (terms.ite(here, one, zero), terms.ite(away, one, zero));
-                    least = terms.bin("bvadd", least, here);
-                    most = terms.bin("bvsub", most, away);
-                }
-                out.extend([terms.cmp("bvule", least, n), terms.cmp("bvule", n, most)]);
+                between(world, terms, state, (*set, &count_name(k, *set)), &mut |terms, slot| Some(inside(terms, state.slots[slot].pc, within)), &mut out);
             }
+        }
+        for (k, (set, filter)) in self.passing.iter().enumerate() {
+            between(world, terms, state, (*set, &passing_name(k)), &mut |terms, slot| filter.passes(world, terms, state, slot).ok(), &mut out);
         }
         out
     }
@@ -395,6 +435,24 @@ impl Witnesses {
         }
         out
     }
+}
+
+/// That the count `name` of processes of `set` includes those shown that are `inside`, and none of
+/// the others. It says nothing if that is not certain.
+fn between(world: &World, terms: &mut Terms, state: &State, (set, name): (usize, &str), inside: &mut dyn FnMut(&mut Terms, usize) -> Option<T>, out: &mut Vec<T>) {
+    let Val::Int { t: n, .. } = state.globals[name] else { return };
+    let size = size(world, terms, set);
+    let (one, zero) = (terms.bv(64, 1), terms.bv(64, 0));
+    let (mut least, mut most) = (zero, size);
+    for (k, slot) in state.slots.iter().enumerate().filter(|(_, s)| s.set == set) {
+        let Some(here) = inside(terms, k) else { return };
+        let away = terms.not(here);
+        let (here, away) = (terms.and(&[slot.exists, here]), terms.and(&[slot.exists, away]));
+        let (here, away) = (terms.ite(here, one, zero), terms.ite(away, one, zero));
+        least = terms.bin("bvadd", least, here);
+        most = terms.bin("bvsub", most, away);
+    }
+    out.extend([terms.cmp("bvule", least, n), terms.cmp("bvule", n, most)]);
 }
 
 /// How many processes a set has.

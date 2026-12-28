@@ -14,7 +14,7 @@ use self::witness::{Graph, Witnesses};
 use super::eval::{Guard, parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, MISTYPED, UNWRITTEN};
 use super::mail::{Arrival, Mail};
 use super::saved::written::standing;
-use super::sets::Sets;
+use super::sets::{By, Placed, Sets};
 use super::syntax::{refuse, Expr, ExprKind, Refusal, Result};
 use super::term::{Env, Scalar, Sort, Terms, Value, T};
 use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind, Timeout, Tokens};
@@ -569,24 +569,35 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
     let mut witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms) } else { Witnesses::default() };
     if setup.asked.iter().any(|t| t.iter().any(|t| t.is("count"))) {
         let any = arbitrary(program, &world, terms, &types, &tallied, &init)?;
+        let other = arbitrary(program, &world, terms, &types, &tallied, &init)?;
         let places: Vec<Vec<u64>> = locations
             .iter()
             .map(|all| all.iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64).chain([all.len() as u64]).collect())
             .collect();
-        let (kept, refused) = super::sets::placed(&world, terms, &any, &places, setup.asked);
+        let (kept, refused) = super::sets::placed(&world, terms, [&any, &other], &init, &places, setup.asked);
         world.uncounted = refused;
-        for (set, within, filter) in kept {
+        for Placed { set, key: filter, by } in kept {
             let shape = &world.procs[set];
+            let domain = shape.domain.as_deref().unwrap_or("0..1");
+            let within = match by {
+                By::Place(within) => within,
+                By::State(passes, text) => {
+                    let word = witnesses.pass(set, passes);
+                    world.counted.push(Kept { set, filter, word, text: format!("(({domain}).filter({text}).count() as u64)") });
+                    continue;
+                }
+            };
             let away: BTreeSet<u64> = places[set].iter().copied().filter(|at| !within.contains(at)).collect();
             let (few, not) = if away.len() < within.len() { (&away, "!") } else { (&within, "") };
             let there: Vec<String> = few.iter().map(|at| standing(shape, &format!("{}[*i]", shape.name), *at)).collect();
             let there = if there.len() == 1 { there.concat() } else { format!("({})", there.join(" || ")) };
-            let text = format!("(({}).filter(|i| {not}{there}).count() as u64)", shape.domain.as_deref().unwrap_or("0..1"));
+            let text = format!("(({}).filter(|i| {not}{there}).count() as u64)", domain);
             let word = witnesses.keep(set, within);
             world.counted.push(Kept { set, filter, word, text });
         }
     }
     witnesses.begin(&world, terms, &mut init);
+    witnesses.assemble(&world, terms, &mut init)?;
     let state = arbitrary(program, &world, terms, &types, &tallied, &init)?;
     shape.extend(witnesses.counted(&world, terms, &state));
     for slot in &state.slots {

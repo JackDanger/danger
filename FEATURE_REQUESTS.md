@@ -187,9 +187,6 @@ Where one does not hold yet, the gap is a request below.
   them. One that needed facts is not carried. Done when it is, with its facts, and `given` names it.
 - **Guess cells of short arrays at a local index.** The search does not try `flag[p[a].k]` when
   `flag` has a literal length, so such a proof stays at one size unless the fact is given.
-- **Count the processes that a filter on locals picks.** `(0..N).filter(|i| p[*i].t == 1).count()` is
-  proved only at the model's `N`, because the engine keeps a count of positions and nothing else. Keep
-  one for a filter that reads the locals of its own process.
 - **Let `danger prove` think of counts itself.** The built-in claims are tried with a count of the
   processes between two counters. The search for the declared claims uses only the counts that a claim
   or a fact names, so another waits for

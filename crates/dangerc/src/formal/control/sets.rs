@@ -242,6 +242,50 @@ impl Captured {
     }
 }
 
+/// A condition on a process, by its index.
+#[derive(Clone, Debug)]
+pub struct Filter {
+    pattern: Pattern,
+    body: Expr,
+}
+
+impl Filter {
+    /// Whether the process in `slot` passes, if that is certain and nothing can fail on the way.
+    pub fn passes(&self, world: &World, terms: &mut Terms, state: &State, slot: usize) -> Result<T> {
+        let (exists, index) = (state.slots[slot].exists, state.slots[slot].index);
+        let mut e = Eval::new(world, terms, state.clone());
+        e.path.push(exists);
+        let mut bound = BTreeMap::new();
+        let fits = e.fits(&self.pattern, &Val::Int { signed: false, t: index }, &mut bound, self.body.line)?;
+        e.scopes.push(bound);
+        let v = e.expr(&self.body)?;
+        let t = e.truth(v, self.body.line)?;
+        if super::cover::exact(&e) && e.terms.as_bool(fits) == Some(true) { Ok(t) } else { refuse(self.body.line, UNKEPT) }
+    }
+
+    /// The source text of the closure in `tokens` that is this filter.
+    fn text(&self, tokens: &[Token]) -> Option<String> {
+        let key = filter_key(&self.pattern, &self.body);
+        (1..tokens.len()).filter(|k| tokens[*k - 1].is("filter") && tokens[*k].is("(")).find_map(|k| {
+            let mut depth = 0;
+            let len = tokens[k..].iter().position(|t| {
+                depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+                depth == 0
+            })?;
+            let inner = &tokens[k + 1..k + len];
+            let e = super::syntax::expression(inner, tokens[k].line).ok()?;
+            let same = match &*e.kind {
+                ExprKind::Closure(var, body) => filter_key(&Pattern::Bind(var.clone()), body) == key,
+                ExprKind::Lambda(pattern, body) => filter_key(pattern, body) == key,
+                _ => false,
+            };
+            same.then(|| crate::lexer::render(inner))
+        })
+    }
+}
+
+const UNKEPT: &str = "a count over a set of any size that asks for more than the state of each process";
+
 /// What tells one filter from another.
 fn filter_key(pattern: &Pattern, body: &Expr) -> String {
     format!("{pattern:?} {body:?}")
@@ -299,12 +343,25 @@ fn few(op: &str, n: Option<i128>) -> Option<(u64, bool)> {
     }
 }
 
-/// A count of the processes of a set at some of its places: the set, the places and the filter.
-type Placed = (usize, BTreeSet<u64>, String);
+/// A count of the processes of a set that pass a filter.
+pub struct Placed {
+    pub set: usize,
+    pub key: String,
+    pub by: By,
+}
 
-/// Those counts in `asked`, and why the other filters are not such. `state` is arbitrary, so what
-/// does not depend on it depends on the place alone.
-pub fn placed(world: &World, terms: &mut Terms, state: &State, locations: &[Vec<u64>], asked: &[&[Token]]) -> (Vec<Placed>, BTreeMap<String, String>) {
+/// What a filter asks of a process.
+pub enum By {
+    /// To be at one of these places.
+    Place(BTreeSet<u64>),
+    /// Something about its locals. This is its source text.
+    State(Filter, String),
+}
+
+/// Those counts in `asked`, and why the other filters are not such. The two states are arbitrary, so
+/// what depends on neither depends on the place alone, and what is the same in the second with a
+/// process of the first depends on that process alone.
+pub fn placed(world: &World, terms: &mut Terms, [state, other]: [&State; 2], init: &State, locations: &[Vec<u64>], asked: &[&[Token]]) -> (Vec<Placed>, BTreeMap<String, String>) {
     let (mut out, mut refused): (Vec<Placed>, _) = (Vec::new(), BTreeMap::new());
     for tokens in asked.iter().filter(|t| t.iter().any(|t| t.is("count"))) {
         let Ok(e) = super::syntax::expression(tokens, tokens[0].line) else { continue };
@@ -315,36 +372,54 @@ pub fn placed(world: &World, terms: &mut Terms, state: &State, locations: &[Vec<
                 if few && ends.iter().all(|t| terms.as_bv(*t).is_some()) {
                     continue;
                 }
-                if out.iter().any(|(s, _, k)| (*s, k) == (set, &key)) {
+                if out.iter().any(|p| (p.set, &p.key) == (set, &key)) {
                     continue;
                 }
                 let Some(slot) = state.slots.iter().position(|s| s.set == set) else { continue };
-                let inside = |at: u64, terms: &mut Terms| -> Result<bool> {
+                let filter = Filter { pattern: pattern.clone(), body: body.clone() };
+                let mut inside = |at: u64| {
                     let mut state = state.clone();
                     state.slots[slot].pc = terms.bv(16, at);
-                    let who = Val::Int { signed: false, t: state.slots[slot].index };
-                    let exists = state.slots[slot].exists;
-                    let mut e = Eval::new(world, terms, state);
-                    e.path.push(exists);
-                    let mut bound = BTreeMap::new();
-                    let fits = e.fits(&pattern, &who, &mut bound, body.line)?;
-                    e.scopes.push(bound);
-                    let v = e.expr(&body)?;
-                    let t = e.truth(v, body.line)?;
-                    match e.terms.as_bool(t) {
-                        Some(is) if e.sites.is_empty() && e.terms.as_bool(fits) == Some(true) => Ok(is),
-                        _ => refuse(body.line, "a count over a set of any size that asks for more than where each process is"),
-                    }
+                    let t = filter.passes(world, terms, &state, slot)?;
+                    Ok(terms.as_bool(t))
                 };
-                let every: Result<Vec<(u64, bool)>> = locations[set].iter().map(|at| Ok((*at, inside(*at, terms)?))).collect();
-                match every {
-                    Ok(every) => out.push((set, every.into_iter().filter(|(_, is)| *is).map(|(at, _)| at).collect(), key.clone())),
+                let every: Result<Vec<Option<bool>>> = locations[set].iter().map(|at| inside(*at)).collect();
+                let by = match every {
+                    Ok(every) if every.iter().all(Option::is_some) => {
+                        Ok(By::Place(locations[set].iter().zip(every).filter(|(_, is)| *is == Some(true)).map(|(at, _)| *at).collect()))
+                    }
+                    Ok(_) if few => continue,
+                    Ok(_) => alone(world, terms, &filter, [state, other], init, slot).and_then(|()| match filter.text(tokens) {
+                        Some(text) => Ok(By::State(filter, text)),
+                        None => refuse(body.line, UNKEPT),
+                    }),
+                    Err(why) => Err(why),
+                };
+                match by {
+                    Ok(by) => out.push(Placed { set, key: key.clone(), by }),
                     Err(why) => drop(refused.insert(key.clone(), why.what)),
                 }
             }
         }
     }
     (out, refused)
+}
+
+/// Whether nothing but the process in `slot` decides `filter`, and at the start not even which one it is.
+fn alone(world: &World, terms: &mut Terms, filter: &Filter, [state, other]: [&State; 2], init: &State, slot: usize) -> Result<()> {
+    let mut apart = other.clone();
+    apart.slots[slot] = state.slots[slot].clone();
+    let one = filter.passes(world, terms, state, slot)?;
+    if one != filter.passes(world, terms, &apart, slot)? {
+        return refuse(filter.body.line, UNKEPT);
+    }
+    let set = state.slots[slot].set;
+    let slots: Vec<usize> = (0..init.slots.len()).filter(|k| init.slots[*k].set == set).collect();
+    let starts: Result<BTreeSet<T>> = slots.iter().map(|k| filter.passes(world, terms, init, *k)).collect();
+    if starts?.len() > 1 {
+        return refuse(filter.body.line, "a count over a set of any size that starts with only some of the processes");
+    }
+    Ok(())
 }
 
 impl<'w> Eval<'w> {

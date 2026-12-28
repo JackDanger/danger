@@ -57,8 +57,57 @@ enum Claim {
     /// Every number from `y + a` to `x` is what a process gets when it adds the second number to its
     /// `t`, and the process passes the test.
     Held(u64, u64, Test),
+    /// How many processes pass the test, compared with this.
+    Many(Pass, &'static str, Side),
     /// `x - y`, brought back into the word, is at most `N + a`.
     Apart(u64),
+}
+
+/// What a count asks of each process.
+#[derive(Clone, Copy, Debug)]
+enum Pass {
+    Is(u64),
+    AtLeast(u64),
+    Odd,
+    /// It has ended, or its `t` is this.
+    Over(u64),
+}
+
+/// What a count is compared with.
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    Number(u64),
+    Word(usize),
+    All,
+}
+
+impl Pass {
+    fn random(rng: &mut Rng) -> Self {
+        match rng.below(6) {
+            0 | 1 => Pass::Is(rng.pick(&[0, 1, 2])),
+            2 | 3 => Pass::AtLeast(rng.pick(&[1, 1, 2])),
+            4 => Pass::Odd,
+            _ => Pass::Over(rng.pick(&[0, 1])),
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Pass::Is(n) => format!("p[*i].t == {n}"),
+            Pass::AtLeast(n) => format!("!(p[*i].t < {n})"),
+            Pass::Odd => "p[*i].t & 1 == 1".into(),
+            Pass::Over(n) => format!("p[*i].done() || p[*i].t == {n}"),
+        }
+    }
+
+    fn passes(self, (at, t): (usize, u64)) -> bool {
+        match self {
+            Pass::Is(n) => t == n,
+            Pass::AtLeast(n) => t >= n,
+            Pass::Odd => t & 1 == 1,
+            Pass::Over(n) => at == usize::MAX || t == n,
+        }
+    }
 }
 
 /// What else a claim asks of the process that holds a number.
@@ -152,7 +201,7 @@ impl Protocol {
         let other = if !matches!(words, Words::Wrapping(_)) && rng.chance(30) { vec![step(rng)] } else { Vec::new() };
         let mut claims = Vec::new();
         for _ in 0..1 + rng.below(2) {
-            claims.push(match rng.below(if long { 8 } else { 10 }) {
+            claims.push(match rng.below(if long { 11 } else { 13 }) {
                 0 | 1 => Claim::Few(Some(0)),
                 2 => Claim::Few(Some(1)),
                 3 => Claim::Few(None),
@@ -160,7 +209,11 @@ impl Protocol {
                     let test = rng.pick(&[Test::None, Test::None, Test::Below, Test::Since, Test::Not(0), Test::Not(1), Test::Other(1)]);
                     Claim::Held(n as u64 & 1, rng.pick(&[0, 0, 0, 1]), test)
                 }
-                n => Claim::Apart(n as u64 - 8),
+                8..=10 => {
+                    let side = rng.pick(&[Side::Word(0), Side::Word(0), Side::Word(1), Side::Number(0), Side::Number(1), Side::Number(2), Side::All]);
+                    Claim::Many(Pass::random(rng), rng.pick(&["<=", "<=", "==", "<", ">="]), side)
+                }
+                n => Claim::Apart(n as u64 - 11),
             });
         }
         let claims = claims.into_iter().map(|c| (Self::text(words, c), Shown(c))).collect();
@@ -182,6 +235,14 @@ impl Protocol {
                 let from = if a == 0 { "y".to_owned() } else { words.sum("y", a) };
                 let held = if more == 0 { "p[w].t".to_owned() } else { format!("p[w].t.wrapping_add({more})") };
                 format!("forall j in {from}..x {{ exists w in 0..N {{ {}{held} == j }} }}", test.text())
+            }
+            Claim::Many(pass, op, side) => {
+                let side = match side {
+                    Side::Number(n) => n.to_string(),
+                    Side::Word(w) => format!("{} as u64", WORDS[w]),
+                    Side::All => "N as u64".into(),
+                };
+                format!("((0..N).filter(|i| {}).count() as u64) {op} ({side})", pass.text())
             }
             Claim::Apart(a) => format!("x.wrapping_sub(y) as u64 <= N as u64 + {a}"),
         }
@@ -235,6 +296,20 @@ impl Protocol {
                     let top = u64::MAX >> (64 - self.words.bits());
                     let held = |j: u64| procs[..members].iter().any(|p| p.1.wrapping_add(more) & top == j && test.passes(words, p.1, j));
                     self.words.plus(y, a).is_none_or(|from| (from..x).all(held))
+                }
+                Claim::Many(pass, op, side) => {
+                    let many = procs[..members].iter().filter(|p| pass.passes(**p)).count() as u64;
+                    let side = match side {
+                        Side::Number(n) => n,
+                        Side::Word(w) => words[w],
+                        Side::All => members as u64,
+                    };
+                    match op {
+                        "<=" => many <= side,
+                        "<" => many < side,
+                        ">=" => many >= side,
+                        _ => many == side,
+                    }
                 }
                 Claim::Apart(a) => x.wrapping_sub(y) & (u64::MAX >> (64 - self.words.bits())) <= members as u64 + a,
             };

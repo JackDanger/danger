@@ -386,7 +386,7 @@ impl Held {
 }
 
 /// Whether what was read is the value itself, with nothing assumed and nowhere to fail.
-fn exact(e: &Eval<'_>) -> bool {
+pub fn exact(e: &Eval<'_>) -> bool {
     e.sites.is_empty() && e.risks.is_empty() && e.spared.is_empty() && e.facts.is_empty() && e.skolems.is_empty() && !e.partial && !e.sought && !e.drawn
 }
 

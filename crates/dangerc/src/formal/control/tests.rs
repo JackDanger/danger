@@ -481,6 +481,30 @@ fn a_claim_that_every_number_of_a_range_is_held_is_proved_and_bounds_it() {
     assert!(!report.proved, "{:?}", report.findings);
 }
 
+/// A process leaves such a count or joins it with its own steps alone, so the count of a set of any
+/// size is kept like that of a place.
+#[test]
+fn a_claim_may_count_the_processes_whose_locals_pass() {
+    if !live_z3() {
+        return;
+    }
+    let source = |start: &str, filter: &str, claim: &str| {
+        format!(
+            "param N: usize = 2; shared n: u64 = 0; shared m: u64 = 0; proc p[i in 0..N] {{ let mut t: u32 = {start}; loop {{
+            fetch n += 1; t = 1; fetch m += 1; fetch n -= 1; t = 0; if choose(0..2) == 0 {{ break; }} }} }}
+            invariant claim: ((0..N).filter(|i| {filter}).count() as u64) {claim};"
+        )
+    };
+    let holds = [("p[*i].t == 1", "== n"), ("p[*i].t != 1", "== N as u64 - n"), ("p[*i].t == 1 && !p[*i].done()", "<= n")];
+    for (filter, claim) in holds {
+        assert_eq!(proof(&source("0", filter, claim)).params, [("N".to_owned(), ParamScope::Every)], "{filter} {claim}");
+    }
+    let _blind = super::blind(true);
+    for (start, filter, claim) in [("0", "p[*i].t == 1", "< n"), ("0", "p[*i].t == 0", "== n"), ("0", "p[*i].t == 1", "<= 1"), ("1", "p[*i].t == 1", "== n")] {
+        assert!(!proves(&source(start, filter, claim), &[]), "{start} {filter} {claim}");
+    }
+}
+
 /// The numbers may have any width, and what else the claim asks of the one that holds a number may
 /// read its locals.
 #[test]
@@ -1307,8 +1331,10 @@ fn a_claim_may_count_the_processes_at_a_position() {
     assert!(!proves(&beside("!p[a].at(past) || (0..N).filter(|i| p[*i].at(past)).count() == 1"), &[]));
     assert!(!proves(&beside("(0..N).filter(|i| p[a].at(past)).count() == 0"), &[]), "the filter asks about `a`");
     assert!(!proves(&beside("(0..N).filter(|a| p[*a].at(past)).count() == 0"), &[]), "the filter hides `a`");
-    let told = settled(&source("3", stays, "(0..N).filter(|i| p[*i].t == 1).count() as u64 <= x"), "claim");
-    assert!(told.contains("only the model's N"), "a kept count knows where processes are and no more: {told}");
+    let locals = |filter: &str| settled(&source("3", stays, &format!("(0..N).filter(|i| {filter}).count() as u64 <= x")), "claim");
+    assert_eq!(locals("p[*i].t == 1"), "whole");
+    let told = locals("p[*i].t > x");
+    assert!(told.contains("only the model's N"), "a kept count knows each process and no more: {told}");
 }
 
 #[test]
