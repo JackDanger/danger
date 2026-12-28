@@ -50,6 +50,8 @@ pub(super) struct Decided<'j> {
 /// A claim as the solver is asked about it.
 struct Question {
     place: usize,
+    /// The claim, for a dump of its queries.
+    name: String,
     /// Some params that the constraints allow make it false before an overflow.
     broken: T,
     /// Where evaluating it overflows or panics.
@@ -109,7 +111,7 @@ fn question(system: &System<'_>, terms: &mut Terms, params: &Set, place: usize, 
     let mut either: Vec<T> = sites.iter().filter(|s| s.kind == Kind::Overflow).map(|s| s.when).collect();
     either.push(says.holds);
     let fine = terms.or(&either);
-    Some(Question { place, broken: terms.not(fine), sites })
+    Some(Question { place, name: goal.name.to_owned(), broken: terms.not(fine), sites })
 }
 
 /// What a proved lemma about params says, for the proofs that may need it.
@@ -165,9 +167,11 @@ impl Asker<'_, '_> {
         let mut fails = BTreeMap::new();
         for kind in q.sites.iter().map(|s| s.kind).collect::<BTreeSet<_>>() {
             let any: Vec<T> = q.sites.iter().filter(|s| s.kind == kind).map(|s| s.when).collect();
-            fails.insert(kind, self.settle(z3, &any, &meter)?);
+            let label = format!("{}-{}", q.name, format!("{kind:?}").to_lowercase());
+            fails.insert(kind, super::solver::labelled(&label, || self.settle(z3, &any, &meter))?);
         }
-        Ok(Ruling { broken: self.settle(z3, &[q.broken], &meter)?, fails })
+        let broken = super::solver::labelled(&q.name, || self.settle(z3, &[q.broken], &meter))?;
+        Ok(Ruling { broken, fails })
     }
 
     /// Whether some params make one of `any` true. Whatever stops the solver leaves this question open

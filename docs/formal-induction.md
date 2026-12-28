@@ -346,7 +346,13 @@ votes ranges over known voters. Other params stay free where the proof allows it
 The search has a limit of work, which Z3 counts alike on every machine, so
 the same source gets the same verdict on a slow or busy one. A report of `undecided: time ran out on this
 machine` comes from the 15-minute guard against a hung solver and says
-nothing about the claim.
+nothing about the claim. `DANGER_PROVE_WORK=N` sets the work of one claim
+that reads only params (100,000,000 by default), and every other limit grows
+with it; the last command a claim tries may take all the work it has left.
+
+`DANGER_PROVE_DUMP=DIR` writes each query that z3 does not decide, or that
+kills it, to `DIR/CLAIM-KIND-PID-N.smt2`, with the commands tried and their
+work limits in comments at the top. `z3 -smt2 FILE` runs it again.
 
 ## Specs
 

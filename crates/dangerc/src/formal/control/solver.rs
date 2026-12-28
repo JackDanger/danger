@@ -42,9 +42,47 @@ pub fn scale(limit: u64) -> u64 {
     u64::try_from(u128::from(limit) * u128::from(work) / u128::from(DEFAULT_WORK)).unwrap_or(u64::MAX).max(1)
 }
 
+thread_local! {
+    /// What the queries of this thread are about, for [`dump`].
+    static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs `f` with its queries labelled `label` in a dump.
+pub fn labelled<R>(label: &str, f: impl FnOnce() -> R) -> R {
+    let before = LABEL.with(|l| std::mem::replace(&mut *l.borrow_mut(), label.to_owned()));
+    let out = f();
+    LABEL.with(|l| *l.borrow_mut() = before);
+    out
+}
+
+/// With `DANGER_PROVE_DUMP=DIR`, writes a query that z3 did not decide, or that killed it, to
+/// `DIR/LABEL-N.smt2`: the query, the commands tried with their work limits, and what came of it.
+/// `z3 -smt2 FILE` runs it again.
+fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("DANGER_PROVE_DUMP").filter(|d| !d.is_empty()).map(Into::into)) else { return };
+    let label = LABEL.with(|l| l.borrow().clone());
+    let label: String = if label.is_empty() { "query".into() } else { label };
+    let label: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    let n = COUNT.fetch_add(1, Relaxed);
+    let mut text = format!("; danger prove: {label}\n; outcome: {outcome}\n");
+    let limit = |most: u64| if most == REST { "the rest of the claim's work".to_owned() } else { most.to_string() };
+    for (command, most) in tried {
+        text.push_str(&format!("; tried: {command} with rlimit {}\n", limit(*most)));
+    }
+    text.push_str(script);
+    let last = tried.last().map_or("(check-sat)", |t| t.0);
+    let last = if last == INTEGERS { "(check-sat)" } else { last };
+    let most = tried.last().map_or(0, |t| t.1);
+    text.push_str(&format!("(set-option :rlimit {})\n{last}\n(get-info :reason-unknown)\n", if most == REST { 0 } else { most }));
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(format!("{label}-{}-{n}.smt2", std::process::id())), text);
+}
+
 /// The same for a question put to z3 by itself, for which it simplifies the whole problem first.
 /// The first [`SHORT`] are cheap.
-const ALONE: [(&str, u64); 8] = [
+const ALONE: [(&str, u64); 9] = [
     ("(check-sat)", 100_000),
     (BIT_BLAST, 3_000_000),
     (SPLIT, 1_000_000),
@@ -53,7 +91,10 @@ const ALONE: [(&str, u64); 8] = [
     (SPLIT, 6_000_000),
     (BIT_BLAST, 12_000_000),
     (EXPANDED, 12_000_000),
+    (BIT_BLAST, REST),
 ];
+/// The work limit of a rung that may take all the work that the claim has left.
+const REST: u64 = u64::MAX;
 /// The same for whether many guesses hold at once.
 const MANY: [(&str, u64); 3] = [(SMT, 400_000), (SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
 const SHORT: usize = 3;
@@ -307,9 +348,18 @@ impl Solver {
                 // A process that dies, as z3 does when it runs out of memory, says nothing of the
                 // query: the next command asks a new process the same, as long as one is left.
                 Err(Halt::Failed(why)) if died(&why) && k + 1 < ladder.len() => {
+                    dump(&self.script, &ladder[..=k], &format!("z3 died at the last command: {why}; going on with the next"));
                     meter.charge(most)?;
                     self.again()?;
                     continue;
+                }
+                Err(Halt::Failed(why)) => {
+                    dump(&self.script, &ladder[..=k], &why);
+                    return Err(Halt::Failed(why));
+                }
+                Err(Halt::Work) => {
+                    dump(&self.script, &ladder[..=k], "the work limit of the claim ran out");
+                    return Err(Halt::Work);
                 }
                 asked => asked?,
             };
@@ -318,11 +368,16 @@ impl Solver {
                 return Ok(verdict);
             }
         }
+        dump(&self.script, ladder, "unknown after every command");
         self.send("(set-option :rlimit 0)\n")?;
         Ok(Verdict::Unknown)
     }
 
     fn ask(&mut self, meter: &Meter, command: &str, most: u64) -> Result<Verdict, Halt> {
+        let most = if most == REST { meter.limit.saturating_sub(meter.spent()) } else { most };
+        if most == 0 {
+            return Err(Halt::Work);
+        }
         self.write(&format!("(set-option :rlimit {most})\n{command}\n(set-option :rlimit 0)\n(get-info :rlimit)\n"))?;
         self.flush()?;
         let verdict = match self.line()?.as_str() {
