@@ -455,7 +455,32 @@ impl Terms {
         if let Some(&t) = self.picked.get(&(array, index)) {
             return t;
         }
-        self.pick(array, index).unwrap_or_else(|| self.read(array, index))
+        // At a literal place, the stores at other literal places are passed over without a trace:
+        // a step function that writes a long array word by word reads each word through all of
+        // them, and remembering every array on the way costs more than walking it again.
+        let mut at = array;
+        if self.as_bv(index).is_some() {
+            while let Node::App(op, args) = &self.nodes[at as usize].0 {
+                if op != "store" {
+                    break;
+                }
+                if args[1] == index {
+                    let value = args[2];
+                    self.picked.insert((array, index), value);
+                    return value;
+                }
+                if self.as_bv(args[1]).is_none() {
+                    break;
+                }
+                at = args[0];
+            }
+        }
+        let t = match self.picked.get(&(at, index)) {
+            Some(&t) => t,
+            None => self.pick(at, index).unwrap_or_else(|| self.read(at, index)),
+        };
+        self.picked.insert((array, index), t);
+        t
     }
 
     /// A read that is not expanded, but passes over the stores at other literal places.

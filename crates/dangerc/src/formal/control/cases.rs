@@ -184,7 +184,7 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str) -> Result<Outcom
             let given = assumed(&system, &mut terms, &system.state, &goals, &alive)?;
             for cover in &plan.covers {
                 let tokens = predicate(&cover.outside);
-                let goal = Goal { name: "cover", line: cover.line, expr: &tokens, step: false, lemma: false, helper: true };
+                let goal = Goal { name: "cover", line: cover.line, expr: &tokens, step: false, lemma: false, helper: true, given: false };
                 let outside = infer::claim(&system, &mut terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
                 let inside = terms.not(outside.holds);
                 let mut all = given.clone();
@@ -359,7 +359,7 @@ static EXTRA: std::sync::OnceLock<Vec<(String, u32, crate::ast::Tokens)>> = std:
 fn assumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goal<'_>], alive: &[bool]) -> Result<Vec<T>, String> {
     let mut out = system.shape.clone();
     for (name, line, expr) in EXTRA.get().into_iter().flatten() {
-        let goal = Goal { name, line: *line, expr, step: false, lemma: true, helper: false };
+        let goal = Goal { name, line: *line, expr, step: false, lemma: true, helper: false, given: false };
         let c = infer::claim(system, terms, (state, None), &goal, Reading::Assume(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
         out.push(c.holds);
     }
@@ -385,7 +385,7 @@ fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Optio
         let mut terms = Terms::default();
         let system = built(base, &mut terms)?;
         let given = assumed(&system, &mut terms, &system.state, goals, alive)?;
-        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true };
+        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false };
         let c = infer::claim(&system, &mut terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
         let mut all = given;
         all.extend(c.overflows.iter().map(|s| terms.not(s.when)));
@@ -466,6 +466,10 @@ fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Optio
                     let wraps = post.last().is_some_and(|v| *v != 0);
                     let post = &post[..post.len() - 1];
                     let cti = Cti { step: shown_case.clone(), before: nonzero(&before, pre), changed: changes(&before, pre, post), wraps };
+                    if solver::tracing() {
+                        let what = g.map_or_else(|| "a panic".to_owned(), |g| format!("`{}`", goals[g].name));
+                        eprintln!("danger prove: counterexample to {what}:\n{}", cti.text("    "));
+                    }
                     match g {
                         Some(g) => {
                             found[g].fetch_add(1, Ordering::Relaxed);

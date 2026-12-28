@@ -168,10 +168,12 @@ Where one does not hold yet, the gap is a request below.
   per job, and one step-function module has about 5,000 mutants: hours per module. Reuse one z3 context
   across mutants (`push`/`pop` of the changed step only), and skip mutants of code outside every claim's
   cone of influence. Not measured here. Done when such a module mutates in minutes.
-- **Prove built-in claims of a large model.** In every one of those 37 runs `panic`, `overflow` and
-  `deadlock` end "the search for helper facts spent its work limit", even when the run's own claim needs
-  no fact, so every proof stays "up to the first integer overflow". Done when the built-ins of such a
-  model are proved from the declared lemmas, or prove with their own budget.
+- **Prove built-in claims of a large model.** Each of the 47 claims of `retire_at_cover.dg` proves in
+  20-130 s with `danger prove --only CLAIM --assume LEMMA..` (the lemmas that its group needs, each
+  proved by a run of its own), but `--only overflow` with all 47 assumed still ends "the search for
+  helper facts spent its work limit", after 775 s and 1.2 GB, so every proof stays "up to the first
+  integer overflow". Done when the built-ins of such a model are proved from the declared lemmas, or
+  prove with their own budget.
 - **Decode a choice with `/` and `%`.** One `choose(0..140)` decoded as `act % 4`, `act / 4 % 3` made
   z3 give up on every claim across that step; the same choice decoded by comparisons
   (`if act < 27 {..} else if act < 29 {..}`, `x = act - 27`) proves (`retire_at_cover.dg`). Done when

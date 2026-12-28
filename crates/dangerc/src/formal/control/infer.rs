@@ -138,6 +138,9 @@ pub struct Goal<'a> {
     pub helper: bool,
     /// Proved before the goals after it, which may use it.
     pub lemma: bool,
+    /// Proved by an earlier run of the same program (`--assume`): a hypothesis like the others,
+    /// with the same reading of its arithmetic, that this run does not prove again.
+    pub given: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -781,7 +784,7 @@ impl Search<'_, '_> {
     /// Whether the fact that `text` writes has a meaning and is true in every state of `reached`.
     fn outlives(&mut self, text: &str, reached: &States) -> Result<bool, Halt> {
         let Ok(fact) = saved::Fact::parse(text) else { return Ok(false) };
-        let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, lemma: false, helper: true };
+        let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, lemma: false, helper: true, given: false };
         let system = self.system;
         let Ok(says) = claim(system, &mut self.terms, (&system.state, None), &goal, Reading::Seen, Overflow::Wraps, (&Keys::new(), &[])) else { return Ok(false) };
         if says.partial {
@@ -1453,7 +1456,7 @@ impl Search<'_, '_> {
             for g in self.order(case) {
                 let goal = &self.goals[g];
                 let Some(t) = case.claims[g] else { continue };
-                if !proving[g] || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
+                if !proving[g] || goal.given || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
                     continue;
                 }
                 let mut real = step.is_none() && !self.system.start_drawn;

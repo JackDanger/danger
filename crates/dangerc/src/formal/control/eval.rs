@@ -1251,6 +1251,13 @@ impl<'w> Eval<'w> {
             }
             (Step::Index(index), Val::Array(mut parts)) => {
                 let index = self.int(index.clone(), 64, line)?;
+                // A literal place writes one element: a loop that fills a long array would
+                // otherwise compare each of its places with each of the others.
+                if let Some(k) = self.terms.as_bv(index).and_then(|k| usize::try_from(k).ok()).filter(|k| *k < parts.len()) {
+                    let old = std::mem::replace(&mut parts[k], Val::Unit);
+                    parts[k] = self.updated(old, &steps[1..], v, line)?;
+                    return Ok(Val::Array(parts));
+                }
                 for (k, part) in parts.iter_mut().enumerate() {
                     let here = self.terms.bv(64, k as u64);
                     let here = self.terms.eq(index, here);
@@ -3744,6 +3751,7 @@ fn fits(n: i128, width: u32, signed: bool) -> bool {
 pub mod profile {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
 
     pub fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3751,19 +3759,23 @@ pub mod profile {
     }
 
     thread_local! {
-        static STACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-        static LINES: RefCell<BTreeMap<u32, (usize, usize)>> = const { RefCell::new(BTreeMap::new()) };
+        /// For each statement being evaluated: when it began, and the terms and time of the
+        /// statements inside it.
+        static STACK: RefCell<Vec<(Instant, usize, Duration)>> = const { RefCell::new(Vec::new()) };
+        static LINES: RefCell<BTreeMap<u32, (usize, usize, Duration)>> = const { RefCell::new(BTreeMap::new()) };
     }
 
     pub fn enter() {
-        STACK.with(|s| s.borrow_mut().push(0));
+        STACK.with(|s| s.borrow_mut().push((Instant::now(), 0, Duration::ZERO)));
     }
 
     pub fn leave(line: u32, made: usize) {
-        let inner = STACK.with(|s| s.borrow_mut().pop()).unwrap_or(0);
+        let (began, inner, inner_time) = STACK.with(|s| s.borrow_mut().pop()).unwrap_or((Instant::now(), 0, Duration::ZERO));
+        let took = began.elapsed();
         STACK.with(|s| {
             if let Some(outer) = s.borrow_mut().last_mut() {
-                *outer += made;
+                outer.1 += made;
+                outer.2 += took;
             }
         });
         LINES.with(|l| {
@@ -3771,21 +3783,23 @@ pub mod profile {
             let e = l.entry(line).or_default();
             e.0 += made.saturating_sub(inner);
             e.1 += 1;
+            e.2 += took.saturating_sub(inner_time);
         });
     }
 
-    /// The lines that built the most terms, then forgets them.
+    /// The lines that took the most time of their own, then forgets them.
     pub fn report(what: &str) {
         if !on() {
             return;
         }
         let lines = LINES.with(|l| std::mem::take(&mut *l.borrow_mut()));
-        let mut all: Vec<(u32, (usize, usize))> = lines.into_iter().collect();
-        all.sort_by_key(|(_, (made, _))| std::cmp::Reverse(*made));
-        let total: usize = all.iter().map(|(_, (m, _))| m).sum();
-        eprintln!("danger prove: profile of {what}: {total} terms");
-        for (line, (made, times)) in all.iter().take(25) {
-            eprintln!("  line {line}: {made} terms in {times} runs");
+        let mut all: Vec<(u32, (usize, usize, Duration))> = lines.into_iter().collect();
+        all.sort_by_key(|(_, (_, _, took))| std::cmp::Reverse(*took));
+        let total: usize = all.iter().map(|(_, (m, _, _))| m).sum();
+        let time: Duration = all.iter().map(|(_, (_, _, t))| *t).sum();
+        eprintln!("danger prove: profile of {what}: {total} terms, {} ms", time.as_millis());
+        for (line, (made, times, took)) in all.iter().take(25) {
+            eprintln!("  line {line}: {} ms, {made} terms in {times} runs", took.as_millis());
         }
     }
 }

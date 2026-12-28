@@ -428,7 +428,7 @@ fn stated(program: &Program) -> Vec<Goal<'_>> {
     for (list, step) in [(&program.lemmas, false), (&program.invariants, false), (&program.transitions, true)] {
         for inv in list {
             let lemma = std::ptr::eq(list, &program.lemmas);
-            goals.push(Goal { name: &inv.name, line: inv.expr.first().map_or(1, |t| t.line), expr: &inv.expr, step, lemma, helper: false });
+            goals.push(Goal { name: &inv.name, line: inv.expr.first().map_or(1, |t| t.line), expr: &inv.expr, step, lemma, helper: false, given: false });
         }
     }
     goals
@@ -439,8 +439,6 @@ struct Attempts<'t, 'j> {
     job: &'t Job<'j>,
     /// Those that take an induction.
     goals: Vec<Goal<'j>>,
-    /// Lemmas proved by an earlier run of the same file, assumed of every state here.
-    assumed: Vec<Goal<'j>>,
     /// The claims that read only params, and what became of each.
     decided: Arc<Vec<pure::Decided<'j>>>,
     offsets: Vec<String>,
@@ -480,21 +478,20 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut goals = stated(program);
         // Lemmas that an earlier run of this very file proved, which this run assumes of every state.
         let given = saved::ASSUMED.get().cloned().unwrap_or_default();
-        let assumed: Vec<Goal<'j>> = goals.iter().filter(|g| given.contains(&g.name.to_owned())).cloned().collect();
-        goals.retain(|g| !given.contains(&g.name.to_owned()));
+        goals.iter_mut().for_each(|g| g.given = given.iter().any(|n| n == g.name));
         let decided = pure::decide(job, &goals, &offsets, guard)?;
         let mut place = 0;
         goals.retain(|_| {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, assumed, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false })
     }
 
     /// The same, with these goals and with the steps of `promise` counted.
     fn promised(&self, goals: Vec<Goal<'j>>, promise: &response::Promise) -> Attempts<'t, 'j> {
         let (counts, promise) = (self.counts.clone(), Some(promise.clone()));
-        Attempts { goals, assumed: self.assumed.clone(), decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: self.helpers.clone(), counts, promise, ..*self }
+        Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: self.helpers.clone(), counts, promise, ..*self }
     }
 
     /// What the claims and `seeds` say.
@@ -523,10 +520,10 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// All that the outcome of an attempt depends on, apart from the programs that make it.
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
-        let Attempts { job, goals, assumed, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _ } = self;
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _ } = self;
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
-        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{assumed:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
+        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
     }
 
     fn anew(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
@@ -547,10 +544,6 @@ impl<'t, 'j> Attempts<'t, 'j> {
         // Such a lemma may hold only because of the constraints.
         for lemma in self.decided.iter().filter(|d| !self.unlimited && d.whole && d.goal.lemma) {
             system.shape.extend(pure::known(&system, &mut terms, &lemma.goal));
-        }
-        for lemma in &self.assumed {
-            let says = infer::claim(&system, &mut terms, (&system.state, None), lemma, eval::Reading::Assume(Vec::new()), Overflow::Wraps, (&facts::Keys::new(), &[]))?;
-            system.shape.push(says.holds);
         }
         let value = |name: &String| match system.world.constants.get(name)? {
             eval::Val::Int { t, .. } => terms.as_bv(*t).map(|n| (name.clone(), n)),
@@ -880,7 +873,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn beside<'p>(&self, carried: &[Goal<'j>], next: &[Goal<'j>], attempts: &[(&'p [String], Plan)], seeds: Option<&Seeds>) -> VecDeque<Result<(Best<'p>, u64), Halt>> {
         let alone = |goal: Goal<'j>| {
             let goals = carried.iter().copied().chain([goal]).collect();
-            let mut own = Attempts { goals, assumed: self.assumed.clone(), decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), promise: None, ..*self };
+            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), promise: None, ..*self };
             own.first(attempts, seeds).map(|(best, _)| (best, own.left))
         };
         if let [goal] = next {
@@ -974,7 +967,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             let held = attempts.iter().map(|(pinned, _)| *pinned).find(|pinned| *holds != pinned.is_empty()).unwrap_or(&[]);
             let helpers = if few.values().all(Vec::is_empty) { tried.helpers.clone() } else { Vec::new() };
             let given = Plan { source: Source::Given(helpers), reduce: self.job.reduce, say: Say::Steps };
-            let mut own = Attempts { goals: beside, assumed: self.assumed.clone(), decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), promise: None, ..*self };
+            let mut own = Attempts { goals: beside, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), promise: None, ..*self };
             own.left = self.left / (open.len() as u64 + 1);
             let before = own.left;
             let best = match own.attempt(held, &given, Some(&known), before.min(self.job.most)) {
@@ -1091,7 +1084,7 @@ fn posed<'g>(program: &Program, claims: &[Goal<'g>], system: &steps::System<'_>,
     let mut goals = claims.to_vec();
     let mut places = Vec::new();
     for fact in seeds.iter().flat_map(|s| &s.facts) {
-        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, lemma: false, helper: true };
+        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, lemma: false, helper: true, given: false };
         let fits = crate::messages::fits(program, &fact.expr).map_err(|e| e.message);
         places.push(fits.and_then(|()| infer::meaning(system, terms, &goal)).map(|()| {
             goals.push(goal);
@@ -1330,9 +1323,11 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     let more = offer.as_ref().map_or("FACT", |o| o.fact.as_str());
     let line = command::try_line(job.path, job.selected, job.model, &suggested.chain([more]).collect::<Vec<_>>());
     let said = advice(offer.as_ref(), &line);
+    let broken: Vec<&str> = tried.failed.iter().filter(|(g, f)| **g < all.goals.len() && f.real).map(|(g, _)| all.goals[*g].name).collect();
     for (g, failure) in tried.failed.iter().filter(|(g, f)| **g < all.goals.len() && !f.real && f.stuck.is_some()) {
         if let Some(finding) = tried.findings.get_mut(*g) {
-            *finding = stuck_at(job.module, &all.goals[*g], failure, false, said.clone());
+            let caveat = caveat(job, failure, &broken);
+            *finding = stuck_at(job.module, &all.goals[*g], failure, false, said.clone(), &caveat);
         }
     }
     let mut report = Report {
@@ -1367,10 +1362,27 @@ fn advice(offer: Option<&Offer>, line: &str) -> String {
     }
 }
 
-fn stuck_at(module: &str, goal: &Goal<'_>, f: &infer::Failure, elsewhere: bool, next: String) -> Finding {
+/// For a counterexample to induction, that it is not a run, which lemmas it rests on that real runs
+/// break, and the search that looks for a run.
+fn caveat(job: &Job<'_>, f: &infer::Failure, broken: &[&str]) -> String {
+    if f.real || !f.reason.starts_with("it is not inductive") {
+        return String::new();
+    }
+    let rests = if broken.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = broken.iter().map(|b| format!("`{b}`")).collect();
+        let (last, rest) = names.split_last().expect("one at least");
+        let listed = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
+        format!(" A run breaks {listed}, so the proof cannot assume {}: settle {} first.", if broken.len() == 1 { "it" } else { "them" }, if broken.len() == 1 { "it" } else { "them" })
+    };
+    format!("\n    not a run: the state before the step is one that the claims allow, and a run may never reach it.{rests} To search the runs for one that breaks the claim: {}", command::check_line(job.path, job.selected, job.model))
+}
+
+fn stuck_at(module: &str, goal: &Goal<'_>, f: &infer::Failure, elsewhere: bool, next: String, caveat: &str) -> Finding {
     let (analysis, noun) = named(goal);
     let example = f.example.as_ref().map_or_else(String::new, |e| format!("\n{e}"));
-    let finding = Finding::error(module, analysis, Some(goal.line), format!("{noun} `{}` is not proved: {}{example}\n    next: {next}", goal.name, f.reason));
+    let finding = Finding::error(module, analysis, Some(goal.line), format!("{noun} `{}` is not proved: {}{example}{caveat}\n    next: {next}", goal.name, f.reason));
     if goal.lemma {
         return finding;
     }
@@ -1658,10 +1670,12 @@ fn report(
     let Job { module, program, selected, path, .. } = *job;
     let scope = scope(program, system, outcome, overflow);
     let mut out = Vec::new();
+    let broken: Vec<&str> = outcome.failures.iter().filter(|(g, f)| f.real && *g < &goals.len()).map(|(g, _)| goals[*g].name).collect();
     for (g, goal) in goals.iter().enumerate() {
         let (analysis, noun) = named(goal);
         let line = Some(goal.line);
         out.push(match outcome.failures.get(&g) {
+            None if goal.given => Finding::info(module, analysis, line, format!("{noun} `{}`: assumed, since an earlier run of this file proved it", goal.name)),
             None => {
                 let finding = Finding::pass(module, analysis, line, format!("{noun} `{}`: {scope} (z3)", goal.name));
                 if analysis != "lemma" {
@@ -1681,7 +1695,7 @@ fn report(
                     None if f.example.is_some() => format!("use `seqcst` for {}, or claim only what holds whatever they read", system.world.weak.join(", ")),
                     _ => advice(None, &command::try_line(path, selected, job.model, &["FACT"])),
                 };
-                stuck_at(module, goal, f, elsewhere, next)
+                stuck_at(module, goal, f, elsewhere, next, &caveat(job, f, &broken))
             }
         });
     }

@@ -64,6 +64,13 @@ pub fn try_line(path: &Path, variants: &[String], model: Option<&str>, facts: &[
     format!("danger prove {}{}{variants}{tries}", path.display(), spec_flag())
 }
 
+/// The command that searches the runs of the program at `path` for a broken claim.
+pub fn check_line(path: &Path, variants: &[String], model: Option<&str>) -> String {
+    let variants: String = variants.iter().map(|v| format!(" --variant {v}")).chain(model.map(|m| format!(" --model {m}"))).collect();
+    let path = if path.as_os_str().is_empty() { Path::new("FILE.dg") } else { path };
+    format!("danger check {}{}{variants}", path.display(), spec_flag())
+}
+
 /// The request for every model of a folder, if the arguments are one.
 fn every(args: &[OsString]) -> Option<package::Request> {
     let has = |name: &str| args.iter().any(|a| a == name);

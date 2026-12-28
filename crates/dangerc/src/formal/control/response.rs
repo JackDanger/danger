@@ -105,7 +105,7 @@ pub(super) fn settle(job: &Job<'_>, findings: &[Finding]) -> Vec<Finding> {
 }
 
 fn one(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, claim: &Tokens, holds: &dyn Fn(&str) -> bool) -> Option<Finding> {
-    let mine = Goal { name: &property.name, line: promise.line, expr: claim, step: false, lemma: false, helper: false };
+    let mine = Goal { name: &property.name, line: promise.line, expr: claim, step: false, lemma: false, helper: false, given: false };
     let beside: Vec<Goal<'_>> = all.goals.iter().filter(|g| holds(g.name) && !g.step).copied().chain([mine]).collect();
     let pins = all.pins.params.clone();
     let mut turns: Vec<(&[String], &[Goal<'_>])> = vec![(&[], &beside)];

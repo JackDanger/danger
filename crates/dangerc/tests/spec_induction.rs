@@ -91,6 +91,25 @@ fn a_broken_invariant_has_a_run_of_actions() {
 }
 
 #[test]
+fn a_counterexample_to_induction_says_it_is_not_a_run() {
+    let spec = "spec Cv {
+    var x: u64 = 0;
+    var y: u64 = 0;
+    action up() when x < 3 { x += 1; y += 1; }
+    action jump() when x == 3 && y < 50 { y = 100; }
+    action twice() when y % 2 == 1 { y = y * 3 + 1; }
+    lemma few: y <= 3;
+    invariant le: y != 7;
+}
+";
+    let text = Dir::new("not-a-run", spec).prove(&["--fresh"], 2);
+    assert!(text.contains("`le` is not proved: it is not inductive"), "{text}");
+    assert!(text.contains("not a run: the state before the step is one that the claims allow"), "{text}");
+    assert!(text.contains("A run breaks `few`, so the proof cannot assume it"), "{text}");
+    assert!(text.contains("danger check m.dg --spec Cv"), "{text}");
+}
+
+#[test]
 fn an_action_with_an_empty_domain_is_disabled_and_does_not_panic() {
     let dir = Dir::new("empty", TWO);
     let text = dir.prove(&[], 0);
@@ -234,6 +253,12 @@ fn only_one_claim_is_proved_with_the_lemmas_it_assumes() {
     assert!(text.contains("`le` is proved"), "{text}");
     let text = dir.prove(&["--only", "le"], 2);
     assert!(text.contains("invariant `le` is not proved: it is not inductive"), "without `same`: {text}");
+    let fresh = format!("{fresh}-alone");
+    let alone = Dir::new("only-alone", &format!("{}// {fresh}\n", TWO.replace("invariant le: y <= N;", "invariant le: y <= N;\n    lemma same: x == y;")));
+    alone.prove(&["--only", "same"], 0);
+    let text = alone.prove(&["--only", "le", "--assume", "same"], 0);
+    assert!(text.contains("assumed `same`, which an earlier run of this file proved") && !text.contains("lemma `same`: proved"), "{text}");
+    assert!(text.contains("invariant `le`: proved"), "{text}");
     let text = dir.prove(&["--only", "overflow"], 0);
     assert!(text.contains("`overflow` is proved") && !text.contains("__dg_only"), "a built-in claim alone: {text}");
     let (code, text) = dir.run("prove", &["--only", "nope"]);
