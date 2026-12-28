@@ -134,6 +134,11 @@ fn recall(path: &Path) -> Option<(Report, Inputs)> {
     Some((Report::read(kept.get("report")), Inputs::read(kept.get("inputs"))?))
 }
 
+/// The file in which Cargo keeps what a script printed, given the folder of its run. Cargo 1.101 moved it.
+fn printed(run: &Path) -> Option<PathBuf> {
+    ["output", "run/stdout"].map(|name| run.join(name)).into_iter().find(|file| file.is_file())
+}
+
 /// What decides whether Cargo runs a script of `graph` again: what each script printed, or its whole
 /// package if it named nothing. None if that cannot be told, or if a file changed since `started`.
 fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime) -> Option<Inputs> {
@@ -174,7 +179,7 @@ fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime) -> Opt
             found.path(script.clone());
         }
         let Some(output) = report.outputs.get(&package.id) else { continue };
-        let printed = output.out_dir.as_ref()?.parent()?.join("output");
+        let printed = printed(output.out_dir.as_ref()?.parent()?)?;
         let printed_text = std::fs::read_to_string(&printed).ok()?;
         found.path(printed);
         let mut is_told = false;
@@ -395,8 +400,21 @@ pub fn split_cfg(cfg: &str) -> Result<(String, Option<String>), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cross_cc_hint, read_output, split_cfg};
+    use super::{cross_cc_hint, printed, read_output, split_cfg};
     use crate::cargo::json::Json;
+
+    #[test]
+    fn what_a_script_printed_is_found_wherever_cargo_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("danger-printed-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("new/run")).unwrap();
+        std::fs::create_dir_all(dir.join("old")).unwrap();
+        for (run, file) in [("new", "run/stdout"), ("old", "output")] {
+            assert_eq!(printed(&dir.join(run)), None);
+            std::fs::write(dir.join(run).join(file), "").unwrap();
+            assert_eq!(printed(&dir.join(run)), Some(dir.join(run).join(file)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn hints_the_missing_cross_c_toolchain_only_on_cross_failures() {
