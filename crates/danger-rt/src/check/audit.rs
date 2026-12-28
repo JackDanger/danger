@@ -1611,6 +1611,13 @@ fn escapes(graph: &Graph, p: &Flags, q: &Flags, fair: u64, outside: &dyn Fn(usiz
     Ok(component.map(|(states, _)| states[0]))
 }
 
+/// A state from which some run, fair or not, takes too many steps to `q`, if `p` bounds them.
+fn late(graph: &Graph, p: &Flags, q: &Flags, within: Option<usize>) -> Result<Option<usize>, String> {
+    let Some(most) = within else { return Ok(None) };
+    let steps = super::bounded::latest(graph, p, q).map_err(|e| e.to_string())?;
+    Ok((0..steps.len()).find(|&id| p.get(id) && !q.get(id) && steps[id] as usize > most))
+}
+
 /// A state outside `p` that a fair run comes back to forever, if there is one.
 fn leaves(graph: &Graph, p: &Flags, fair: u64, outside: &dyn Fn(usize) -> bool) -> Result<Option<usize>, String> {
     let text = |e: std::io::Error| e.to_string();
@@ -1653,7 +1660,11 @@ impl<M: Audited> Ran<'_, M> {
         for property in &claims.leads_to {
             let p = flags(self.states(), |s| quietly(|| (property.p)(s)))?;
             let q = flags(self.states(), |s| quietly(|| (property.q)(s)))?;
-            if let Some(at) = escapes(&graph, &p, &q, fair, &outside)? {
+            let broken = match escapes(&graph, &p, &q, fair, &outside)? {
+                None => late(&graph, &p, &q, property.within)?,
+                found => found,
+            };
+            if let Some(at) = broken {
                 return noticed(&property.name, at);
             }
             *triggered.entry(property.name.split('[').next().unwrap_or_default()).or_default() |= p.any();
@@ -1737,6 +1748,9 @@ where
 {
     super::silence_panics();
     super::SPLITS_LOCKS.store(true, Ordering::Relaxed);
+    if M::properties().iter().any(|p| p.within.is_some()) {
+        super::count_steps();
+    }
     let mut options = Options::from_args();
     let bytes = M::bytes(&M::init()) + 64;
     let asked = options.states;
@@ -1761,7 +1775,7 @@ where
                 original.seen.possible = possible;
             }
             Ok(Err(Stop::Broken(claim))) => {
-                println!("original\tbroken\t{}\tit fails on a fair run", field(&claim));
+                println!("original\tbroken\t{}\ta run breaks it", field(&claim));
                 return;
             }
             Ok(Err(Stop::Vacuous(why))) => {
@@ -1934,7 +1948,7 @@ fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Goals, S
     for property in &claims.leads_to {
         let p = flags(original.states.iter(), |s| quietly(|| (property.p)(s)))?;
         let q = flags(original.states.iter(), |s| quietly(|| (property.q)(s)))?;
-        if escapes(&graph, &p, &q, fair, &outside)?.is_some() {
+        if escapes(&graph, &p, &q, fair, &outside)?.is_some() || late(&graph, &p, &q, property.within)?.is_some() {
             return Ok(Err(Stop::Broken(property.name.clone())));
         }
         *triggered.entry(property.name.split('[').next().unwrap_or_default()).or_default() |= p.any();

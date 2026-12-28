@@ -126,6 +126,17 @@ fn an_audit_agrees_with_a_check_about_locks_waits_and_progress() {
     assert_eq!(status("break_last_nowait_ready"), Status::Noticed);
 }
 
+/// Every run still gets there when the `fetch` takes two steps, so only their count can tell.
+#[test]
+fn an_audit_agrees_with_a_check_about_bounds_on_steps() {
+    let program = "shared a: u8 = 0;\nshared open: u8 = 0;\nproc p { store open = 1; fetch a += 2; }\nproc q { let o = load open; if o == 0 { load open; } }\nexpect [] => pass;\n";
+    let slack = agrees("slack", &format!("{program}property soon: eventually a == 2;\n"));
+    let tight = agrees("tight", &format!("{program}property soon: eventually a == 2 within 6;\n"));
+    let noticed = |found: &[Finding]| found.iter().filter(|f| f.status == Status::Noticed).map(|f| f.made.id.clone()).collect::<Vec<_>>();
+    let only: Vec<String> = noticed(&tight).into_iter().filter(|id| !noticed(&slack).contains(id)).collect();
+    assert_eq!(only, ["break_p_split_a"], "{tight:?}");
+}
+
 #[test]
 fn an_audit_agrees_with_a_check_about_programs_that_never_end() {
     let toggle = "shared t: u8 = 0;\nshared u: u8 = 0;\nproc a[i in 0..2] { loop { let mine: u8 = fetch t ^= 1; } }\nproc b { loop { store u = 1; } }\nproc c { loop { load t; if (choose(0..2)) == 1 { store u = 1; } else { store u = 0; } } }\nexpect [] => pass;\n";
