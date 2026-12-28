@@ -14,7 +14,8 @@ instructions, so its program calls the runtime's libm. The llvm-no-alias run lea
 readonly off, so a run that differs only with them on points at an aliasing fault. AArch64 runs under qemu when the host is not AArch64, and qemu runs
 its threads with the host's stronger ordering, so those runs can't catch a missing barrier.
 
-The interpreter runs with at most INTERPRETER_MEMORY KiB of address space (default 4 GiB), so a
+The interpreter has no runtime, so what a program prints as its stack or memory runs out is not compared there.
+It runs with at most INTERPRETER_MEMORY KiB of address space (default 4 GiB), so a
 program too large to interpret, such as a deep recursion, ends as \"(out of memory)\" and is skipped
 instead of filling the machine.
 
@@ -170,8 +171,9 @@ for mode in ${modes//,/ }; do
         *:"(ran out of steps)"|*:"(timed out)"|*:"(out of memory)") agrees=skipped ;;
         *:no-build) [ $backend = $reference ] || agrees=NO ;;
         *)
-          if [ "${status[$backend]}" != "${status[$reference]}" ] || [ "${stdout[$backend]}" != "${stdout[$reference]}" ] \
-            || [ "${stderr[$backend]}" != "${stderr[$reference]}" ]; then
+          if [ "${status[$backend]}" != "${status[$reference]}" ] || [ "${stdout[$backend]}" != "${stdout[$reference]}" ]; then
+            agrees=NO
+          elif [ "${stderr[$backend]}" != "${stderr[$reference]}" ] && [ "$backend:${status[$backend]}" != interpreter:133 ]; then
             agrees=NO
           fi
           ;;

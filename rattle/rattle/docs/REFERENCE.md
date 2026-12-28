@@ -439,7 +439,7 @@ A destructor is `fn drop(&mut self) { .. }`. Only the compiler calls it, and it 
 
 Nothing unwinds, no destructor runs, and the process dies by `SIGILL`. Most of the library's panics print a message to standard error. `panic!` and `assert!` print one only in [an unconfined crate](#contracts), and only there do `expect` and `unwrap` show a value. `#[unconfined]` on `main` doesn't make a crate one.
 
-A stack overflow prints nothing, and dies by `SIGTRAP`.
+A stack overflow dies by `SIGTRAP`, as running out of memory does. A program with a verdict prints nothing then, and any other says on standard error which of the two it was.
 
 ### Generic code is compiled once
 

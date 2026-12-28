@@ -98,13 +98,26 @@ __attribute__((noreturn)) void rattle_user_abort(void) {
     __builtin_unreachable();
 }
 
-__attribute__((noreturn)) void rattle_resource_abort(void) {
+__attribute__((noreturn)) static void trap(void) {
 #if defined(__x86_64__)
     __asm__ volatile("int3; ud2");
 #elif defined(__aarch64__)
     __asm__ volatile("brk #0; udf #0");
 #endif
     __builtin_unreachable();
+}
+
+__attribute__((noreturn)) void rattle_resource_abort(void) {
+    static const char message[] = "the program ran out of memory, or used a type that is too large\n";
+    call6(SYS_write, 2, (i64)message, sizeof message - 1, 0, 0, 0);
+    trap();
+}
+
+__attribute__((noreturn)) static void end_out_of_stack(void) {
+    static const char message[] =
+        "the program ran out of stack. Look for recursion that does not end, or do the work in a thread with a larger `stack_size`\n";
+    call6(SYS_write, 2, (i64)message, sizeof message - 1, 0, 0, 0);
+    trap();
 }
 
 __attribute__((noreturn)) void rattle_unsupported(void) {
@@ -721,7 +734,7 @@ static void on_segmentation_fault(int number, struct signal_information *informa
     (void)context;
     u64 *locals = rattle_thread_locals();
     if (locals && information->address >= locals[GUARD_LOW_SLOT] && information->address < locals[GUARD_HIGH_SLOT]) {
-        rattle_resource_abort();
+        end_out_of_stack();
     }
     struct sigaction_ fallback = {0, SA_RESTORER, (u64)rattle_signal_return, 0};
     call6(SYS_rt_sigaction, SIGSEGV, (i64)&fallback, 0, 8, 0, 0);

@@ -448,7 +448,7 @@ pseudo-call becomes `write(2, ...)`.
 
 ## Panics and aborts
 
-The runtime prints nothing. Panic text comes from the library through `report`. Exit statuses
+The runtime prints only that stack or memory ran out. Panic text comes from the library through `report`. Exit statuses
 match Rattle's:
 
 | Abort | Rattle | LLVM, x86-64 | LLVM, AArch64 | Status |

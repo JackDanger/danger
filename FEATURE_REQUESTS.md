@@ -74,9 +74,6 @@ Where one does not hold yet, the gap is a request below.
   variables of more than 64 bytes. The compiler's frames still average 2.2 KB and reach 158 KB. Variables
   that `promote` left out of a register, and those of a coroutine, still have slots of their own. Done when
   `tools/stack-depth` bounds the ARM64 compiler too.
-- **Say in the program that the stack ran out.** `danger run` says so, but a program started directly ends
-  in a bare `Trace/breakpoint trap`. On ARM64 a panic ends in the same trap, after its message. Done
-  when the runtime prints it.
 - **Run on real ARM hardware.** AArch64 output has run only under `qemu`, which orders memory as
   x86-64 does, so no test has seen ARM's weaker ordering (`docs/power.md`).
 - **More targets.** Only x86-64 and AArch64 are supported. Name what a new target must supply, then

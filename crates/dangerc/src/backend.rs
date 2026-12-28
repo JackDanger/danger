@@ -833,13 +833,27 @@ pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String
     })?;
     #[cfg(unix)]
     if let Some(why) = std::os::unix::process::ExitStatusExt::signal(&status).and_then(|signal| silent_end(signal, backend, target)) {
-        eprintln!("danger: {why}");
+        if !explains_itself(&binary) {
+            eprintln!("danger: {why}");
+        }
     }
     Ok(std::process::ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
+/// How the runtimes' own message starts.
+#[cfg(unix)]
+const OUT_OF_STACK: &[u8] = b"the program ran out of stack";
+
+/// Whether the runtime in this executable says itself why it ended. One that a verdict of
+/// Rattle's back ends covers does not, as its theorem says that such an end is silent.
+#[cfg(unix)]
+fn explains_itself(binary: &Path) -> bool {
+    std::fs::read(binary).is_ok_and(|bytes| bytes.windows(OUT_OF_STACK.len()).any(|at| at == OUT_OF_STACK))
+}
+
 /// Why a program that Rattle compiled ended by `signal`, where the program itself says nothing. On
-/// x86-64 a panic ends in another signal than an empty stack. On AArch64 both are the same trap.
+/// x86-64 a panic ends in another signal than an empty stack. On AArch64 both were the same trap in
+/// toolchains up to 0.1.29.
 #[cfg(unix)]
 fn silent_end(signal: i32, backend: Backend, target: Target) -> Option<&'static str> {
     const SIGTRAP: i32 = 5;
@@ -847,9 +861,9 @@ fn silent_end(signal: i32, backend: Backend, target: Target) -> Option<&'static 
         return None;
     }
     Some(match target {
-        Target::X86_64 => "the program ran out of stack. Look for recursion that does not end, or raise the limit with `ulimit -s`",
+        Target::X86_64 => "the program ran out of stack or memory. Look for recursion that does not end, or do the work in a thread with a larger `stack_size`",
         Target::Aarch64 => {
-            "if the program printed no panic, it ran out of stack. Look for recursion that does not end, or raise the limit with `ulimit -s`"
+            "if the program printed no panic, it ran out of stack or memory. Look for recursion that does not end, or do the work in a thread with a larger `stack_size`"
         }
     })
 }
