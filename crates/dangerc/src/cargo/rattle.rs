@@ -126,6 +126,7 @@ fn prepare(
             expansions: 0,
             transformed: false,
             direct_units: HashSet::new(),
+            alone: Vec::new(),
         },
         scratch,
     ))

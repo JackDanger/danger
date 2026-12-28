@@ -6,8 +6,10 @@ pub mod cfg;
 mod direct;
 pub(crate) use direct::direct_files;
 mod fast;
+mod files;
 mod forms;
 mod host;
+mod listing;
 pub(crate) mod json;
 mod metadata;
 pub(crate) use metadata::target_directory;
@@ -574,7 +576,7 @@ fn base64(bytes: &[u8]) -> String {
     text
 }
 
-const UNIT_CACHE_VERSION: &str = "v8";
+const UNIT_CACHE_VERSION: &str = "v9";
 static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct UnitHasher(u128);
@@ -600,6 +602,10 @@ impl UnitHasher {
 
     fn update_str(&mut self, text: &str) {
         self.update_bytes(text.as_bytes());
+    }
+
+    fn copy(&self) -> Self {
+        Self(self.0)
     }
 
     fn finish(self) -> String {
@@ -1081,6 +1087,8 @@ struct Prepared {
     /// Local crates with no proc-macros, no OUT_DIR, and no source rewrites
     /// that can be read directly from their workspace directory by Rattle.
     direct_units: HashSet<String>,
+    /// How to rewrite one file of each local crate that no procedural macro reaches.
+    alone: Vec<files::Alone>,
 }
 
 struct PrepareOptions<'a> {
@@ -1103,13 +1111,14 @@ struct UnitCacheInput<'a> {
     macros: &'a HashMap<String, host::MacroCrate>,
     out_dir: Option<&'a Path>,
     model_check: Option<&'a str>,
-    staged_dir: Option<&'a Path>,
+    /// The package's folder and Danger's own, for sources that may change.
+    staged_dir: Option<(&'a Path, &'a Path)>,
 }
 
 fn unit_cache_key(
     input: &UnitCacheInput<'_>,
     expander_hashes: &mut HashMap<String, String>,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let unit = input.unit;
     let package = input.package;
     let relative = input.relative;
@@ -1158,6 +1167,13 @@ fn unit_cache_key(
     for (k, v) in &valued {
         hasher.update_str(k);
         hasher.update_str(v);
+    }
+
+    let env: BTreeMap<&String, &String> = scope.env.iter().collect();
+    hasher.update_raw(&(env.len() as u64).to_le_bytes());
+    for (name, value) in env {
+        hasher.update_str(name);
+        hasher.update_str(value);
     }
 
     hasher.update_raw(&(scope.macro_use.len() as u64).to_le_bytes());
@@ -1226,10 +1242,20 @@ fn unit_cache_key(
         None => hasher.update_str("no_out_dir"),
     }
 
+    let seed = hasher.copy().finish();
     match input.staged_dir {
-        Some(staged_dir) => {
-            hasher.update_str("staged");
+        // A procedural macro may read any file of the package. Otherwise only what is staged matters,
+        // and a repository can hold thousands of files besides.
+        Some((staged_dir, _)) if scope.definitions.values().any(|macros| !macros.is_empty()) => {
+            hasher.update_str("package");
             hash_dir_tree(&mut hasher, staged_dir, true, false)?;
+        }
+        Some((staged_dir, work)) => {
+            hasher.update_str("staged");
+            for (place, path) in stage::files(staged_dir, &unit.target.root, work)? {
+                hasher.update_str(&place.to_string_lossy());
+                hash_file(&mut hasher, &path)?;
+            }
         }
         None => {
             hasher.update_str("immutable");
@@ -1237,7 +1263,7 @@ fn unit_cache_key(
         }
     }
 
-    Ok(hasher.finish())
+    Ok((hasher.finish(), seed))
 }
 
 /// Writes each unit's source, its procedural macros expanded, with `crates.tsv` and
@@ -1282,6 +1308,7 @@ fn prepare_units(
     let mut reach_cache: HashMap<String, Vec<(usize, String)>> = HashMap::new();
     let mut origins = HashMap::new();
     let mut direct_units = HashSet::new();
+    let mut alone = Vec::new();
     let mut expansions = 0;
     let mut stats = PrepareStats::default();
     let mut patched = BTreeMap::new();
@@ -1338,6 +1365,10 @@ fn prepare_units(
         let root_text = std::fs::read_to_string(&unit.target.root)
             .map_err(|e| format!("cannot read {}: {e}", unit.target.root.display()))?;
         scope.macro_use = macro_use_crates(&root_text);
+        let out_copy = copy.join(&root_folder).join(OUT_COPY);
+        scope.out_dir = output.and_then(|output| output.out_dir.clone()).map(|original| (original, out_copy.clone()));
+        scope.source_dir = Some((copy.clone(), package.dir.clone()));
+        scope.env.extend(output.map(|output| output.env.clone()).unwrap_or_default());
 
         let unit_model_check = (unit_index == last_index).then_some(prep.model_check).flatten();
         let mut unit_rewrote_any = false;
@@ -1349,8 +1380,8 @@ fn prepare_units(
             stage::package(&package.dir, &copy, &unit.target.root, work)?;
         }
 
-        let (cache_key, cache_entry) = if cache_enabled {
-            let key = unit_cache_key(
+        let (cache_key, cache_entry, seed) = if cache_enabled {
+            let (key, seed) = unit_cache_key(
                 &UnitCacheInput {
                     unit,
                     package,
@@ -1359,16 +1390,18 @@ fn prepare_units(
                     macros,
                     out_dir: output.and_then(|o| o.out_dir.as_deref()),
                     model_check: unit_model_check,
-                    staged_dir: (!immutable).then_some(package.dir.as_path()),
+                    staged_dir: (!immutable).then_some((package.dir.as_path(), work)),
                 },
                 &mut expander_hashes,
             )?;
             let entry = cache_root.join(format!("{}-{key}", unit.name));
-            (Some(key), Some(entry))
+            (Some(key), Some(entry), Some(seed))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
+        // Without a procedural macro in reach, a file that names no other is rewritten by itself.
+        let memo = seed.filter(|_| scope.reach.values().all(Vec::is_empty)).map(|seed| files::Memo { dir: work.join("file-cache"), seed });
         if let Some((cached_expansions, rewritten)) = cache_entry.as_deref().and_then(read_unit_cache_meta) {
             let stamp = keys_dir.join(&unit.name);
             let already_staged = copy.exists()
@@ -1395,26 +1428,23 @@ fn prepare_units(
                 let _ = std::fs::remove_file(keys_dir.join(&unit.name));
                 stage::package(&package.dir, &copy, &unit.target.root, work)?;
             }
-            let out_copy = copy.join(&root_folder).join(OUT_COPY);
-            scope.out_dir = match output.and_then(|output| output.out_dir.clone()) {
-                Some(original) => {
-                    host::copy_package(&original, &out_copy)?;
-                    Some((original, out_copy))
-                }
-                None => None,
-            };
-
-            scope.source_dir = Some((copy.clone(), package.dir.clone()));
-            if let Some(output) = output {
-                for (k, v) in &output.env {
-                    scope.env.insert(k.clone(), v.clone());
-                }
+            if let Some((original, out_copy)) = &scope.out_dir {
+                host::copy_package(original, out_copy)?;
             }
             let mut rewriter = Rewriter { scope: &scope, macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
             let mut files = Vec::new();
             source_files(&copy, true, &mut files)?;
             files.sort();
-            order_by_mod_decls(&copy.join(&relative), &mut files);
+            let remembered = match &memo {
+                Some(memo) => memo.rewrite(&copy, &files, &mut rewriter)?,
+                None => None,
+            };
+            if let Some(changed) = remembered {
+                unit_rewrote_any = changed;
+                files.clear();
+            } else {
+                order_by_mod_decls(&copy.join(&relative), &mut files);
+            }
             let mut clean = true;
             for file in files {
                 let Ok(text) = std::fs::read_to_string(&file) else { continue };
@@ -1461,6 +1491,9 @@ fn prepare_units(
             && unit_model_check.is_none()
         {
             direct_units.insert(unit.name.clone());
+        }
+        if let Some(memo) = memo.filter(|_| !immutable && unit_model_check.is_none()) {
+            alone.push(files::Alone { unit: unit.name.clone(), root: relative.clone(), is_direct: direct_units.contains(&unit.name), scope: scope.clone(), memo });
         }
 
         let name = &unit.name;
@@ -1536,7 +1569,7 @@ fn prepare_units(
     if let Some(notice) = patches::notice(&patched) {
         eprintln!("{notice}");
     }
-    Ok((Prepared { dir, origins, program, expansions, transformed: true, direct_units }, stats))
+    Ok((Prepared { dir, origins, program, expansions, transformed: true, direct_units, alone }, stats))
 }
 
 /// Pack the staged sources once. Keeping the compressed stream in memory
@@ -1960,7 +1993,7 @@ mod unrelated;"#;
             lib: Some(target.clone()),
             bins: Vec::new(),
             benches: Vec::new(),
-            has_build_script: false,
+            build_script: None,
             authors: Vec::new(),
             description: String::new(),
             homepage: String::new(),

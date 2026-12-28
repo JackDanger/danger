@@ -9,16 +9,21 @@ use super::{
 use crate::backend::{self, Backend};
 use crate::cli::toolchain::sha256_bytes;
 use crate::daemon::{self, DirectRattleSpec, FileStamp};
+use super::files::Alone;
+use super::json::Json;
+use super::listing::Listing;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const PLAN_VERSION: &str = "fast-plan-v2";
+const PLAN_VERSION: &str = "fast-plan-v5";
 
 struct FastPlan {
     // Only plans with a closed set of inputs may bypass Cargo next time.
     reusable: bool,
+    /// What the build scripts said, and from what.
+    scripts: PathBuf,
     program: String,
     daemon_output: PathBuf,
     stage_dir: PathBuf,
@@ -29,9 +34,12 @@ struct FastPlan {
     watched_files: Vec<(PathBuf, Option<FileStamp>)>,
     /// Local source inventories also capture Cargo’s auto-discovered targets.
     local_dirs: Vec<PathBuf>,
-    local_files: Vec<(PathBuf, FileStamp)>,
+    local: Listing,
     /// Map staged crate name -> original package directory (for clean diagnostic paths).
     origins: HashMap<String, PathBuf>,
+    alone: Vec<Alone>,
+    /// The files that each local file names, for those that name any.
+    names: BTreeMap<PathBuf, String>,
     user_specs: Vec<String>,
     extra_options: Vec<String>,
 }
@@ -355,7 +363,7 @@ fn build_plan(
     } else {
         units_initial.last().map(|u| u.target.name.clone())
     };
-    let report = scripts::run(
+    let (report, scripts_path) = scripts::remembered(
         &graph,
         work,
         &request.selection,
@@ -538,11 +546,13 @@ fn build_plan(
 
     local_dirs.sort();
     local_dirs.dedup();
-    let mut local_files = Vec::new();
-    for dir in &local_dirs {
-        collect_local_code_files(dir, work, &mut local_files)?;
+    let local = Listing::of(&local_dirs, work, &Listing::default())?;
+    let mut local_files_names = BTreeMap::new();
+    for (path, _) in &local.files {
+        if let Some(names) = fs::read_to_string(path).ok().and_then(|text| names_of(&text)) {
+            local_files_names.insert(path.clone(), names);
+        }
     }
-    local_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let rattle_stamp = FileStamp::of(rattle_path)
         .ok_or_else(|| format!("cannot stat Rattle compiler {}", rattle_path.display()))?;
@@ -558,12 +568,11 @@ fn build_plan(
         ))
     };
 
-    // Build scripts own arbitrary rerun-if-changed / rerun-if-env-changed
-    // dependencies. Let Cargo decide when to execute them. Macro expansion
-    // also depends on host crates outside the target's source inventory.
-    let reusable = macros.is_empty() && !graph.packages.values().any(|pkg| pkg.has_build_script);
+    // Macro expansion also depends on host crates outside the target's source inventory.
+    let reusable = macros.is_empty() && scripts_path.is_some();
     Ok(Some(FastPlan {
         reusable,
+        scripts: scripts_path.unwrap_or_default(),
         program: prepared.program,
         daemon_output,
         stage_dir,
@@ -572,8 +581,10 @@ fn build_plan(
         stdlib_key: stdlib_key.to_string(),
         watched_files: watch_set.into_iter().collect(),
         local_dirs,
-        local_files,
+        local,
         origins: prepared.origins,
+        names: local_files_names,
+        alone: prepared.alone,
         user_specs,
         extra_options,
     }))
@@ -586,96 +597,94 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
     if FileStamp::of(rattle_path) != Some(plan.rattle_stamp) {
         return false;
     }
+    if !scripts::still_hold(&plan.scripts) {
+        return false;
+    }
+    let mut edited = HashSet::new();
     for (path, expected) in &plan.watched_files {
         if FileStamp::of(path) != *expected {
+            // A staged copy that changed by itself, or an input that is not code.
+            if plan.local.files.binary_search_by(|(local, _)| local.cmp(path)).is_err() {
+                return false;
+            }
+            edited.insert(path.clone());
+        }
+    }
+    let Ok(current) = Listing::of(&plan.local_dirs, work, &plan.local) else {
+        return false;
+    };
+    let pairs = || current.files.iter().zip(&plan.local.files);
+    if current.files.len() != plan.local.files.len() || pairs().any(|((new, _), (old, _))| new != old) {
+        return false;
+    }
+    edited.extend(pairs().filter(|(new, old)| new != old).map(|(new, _)| new.0.clone()));
+    if edited.is_empty() {
+        if current.folders != plan.local.folders {
+            plan.local = current;
+            let _ = save_plan(plan_path, plan);
+        }
+        return true;
+    }
+    let mut staged = HashSet::new();
+    for path in &edited {
+        if restage(plan, path, &mut staged).is_none() {
             return false;
         }
     }
-    if !plan.local_dirs.is_empty() {
-        let mut current = Vec::new();
-        for dir in &plan.local_dirs {
-            if collect_local_code_files(dir, work, &mut current).is_err() {
-                return false;
-            }
+    for (path, stamp) in &mut plan.watched_files {
+        if edited.contains(path) || staged.contains(path) {
+            *stamp = FileStamp::of(path);
         }
-        current.sort_by(|a, b| a.0.cmp(&b.0));
-        if current == plan.local_files {
-            return true;
-        }
-        if current.len() != plan.local_files.len() {
-            return false;
-        }
-        for ((path, stamp), (old_path, old_stamp)) in current.iter().zip(&plan.local_files) {
-            if path != old_path {
-                return false;
-            }
-            if stamp != old_stamp {
-                // Staged edits already failed the watch check above. A plain
-                // direct edit is handled by Rattle's open session. Replan if
-                // this edition of the file can now require a Danger rewrite.
-                let Ok(text) = fs::read_to_string(path) else { return false };
-                if text.contains("include") || !super::forms::rewrite_unsized_ref_wrappers(text.clone())
-                    .is_ok_and(|rewritten| rewritten == text)
-                {
-                    return false;
-                }
-            }
-        }
-        // Do the rewrite check only once per direct edit. Failure to cache
-        // the new stamps is harmless. The next invocation will recheck.
-        plan.local_files = current;
-        let _ = save_plan(plan_path, plan);
     }
+    // The stamps are from before each file was read, so an edit since then is found next time.
+    for (path, stamp) in &mut plan.watched_files {
+        if let Ok(at) = current.files.binary_search_by(|(local, _)| local.cmp(path)) {
+            *stamp = Some(current.files[at].1);
+        }
+    }
+    plan.local = current;
+    // Without the new stamps, the next command looks at the same edits again.
+    let _ = save_plan(plan_path, plan);
     true
 }
 
-fn collect_local_code_files(
-    dir: &Path,
-    skip_work: &Path,
-    out: &mut Vec<(PathBuf, FileStamp)>,
-) -> Result<(), String> {
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        skip_work: &Path,
-        out: &mut Vec<(PathBuf, FileStamp)>,
-    ) -> Result<(), String> {
-        if dir == skip_work {
-            return Ok(());
-        }
-        let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
-            let ft = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules") {
-                continue;
-            }
-            if ft.is_dir() {
-                if dir == root && matches!(name.as_ref(), "tests" | "examples" | "benches" | "fuzz")
-                {
-                    continue;
-                }
-                walk(root, &path, skip_work, out)?;
-            } else if ft.is_file()
-                && matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some("rs" | "rt" | "dg")
-                )
-            {
-                if let Some(st) = FileStamp::of(&path) {
-                    out.push((path, st));
-                }
-            }
-        }
-        Ok(())
+/// Repeats what staging does to one local file that was edited, in each crate that has it. None if
+/// that takes more than the file itself.
+fn restage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Option<()> {
+    let text = fs::read_to_string(path).ok()?;
+    if names_of(&text).as_ref() != plan.names.get(path) {
+        return None;
     }
-    walk(dir, dir, skip_work, out)
+    let units = plan.stage_dir.join("units");
+    let mut known = 0;
+    for alone in &plan.alone {
+        let Some(place) = alone.place(path) else { continue };
+        known += 1;
+        let rewritten = alone.staged(place, &text)?;
+        if alone.is_direct {
+            if rewritten != text {
+                return None;
+            }
+            continue;
+        }
+        let copy = units.join(&alone.unit).join(place);
+        // Staging leaves out a file that belongs to another package.
+        if !copy.is_file() {
+            continue;
+        }
+        if fs::read_to_string(&copy).ok()? != rewritten {
+            fs::write(&copy, rewritten).ok()?;
+        }
+        staged.insert(copy);
+    }
+    // Every crate that could have the file has to be one that it can be restaged for.
+    (known == plan.origins.values().filter(|dir| path.starts_with(dir)).count()).then_some(())
+}
+
+/// What the file's text names, or None if it names no file.
+fn names_of(text: &str) -> Option<String> {
+    let names = super::stage::names(text);
+    (!names.is_empty()).then(|| sha256_bytes(format!("{names:?}").as_bytes()))
 }
 
 /// Syncs `src` into `dst`, writing files ONLY when their contents differ so
@@ -742,6 +751,7 @@ fn rewrite_staged_paths(buf: &mut Vec<u8>, stage_units: &Path, origins: &HashMap
 fn save_plan(path: &Path, plan: &FastPlan) -> Result<(), String> {
     let mut out = String::new();
     out.push_str(&format!("v={PLAN_VERSION}\n"));
+    out.push_str(&format!("scripts={}\n", plan.scripts.display()));
     out.push_str(&format!("program={}\n", plan.program));
     out.push_str(&format!("daemon_output={}\n", plan.daemon_output.display()));
     out.push_str(&format!("stage_dir={}\n", plan.stage_dir.display()));
@@ -758,11 +768,21 @@ fn save_plan(path: &Path, plan: &FastPlan) -> Result<(), String> {
     for d in &plan.local_dirs {
         out.push_str(&format!("local_dir={}\n", d.display()));
     }
-    for (p, st) in &plan.local_files {
+    for (folder, stamp) in &plan.local.folders {
+        let stamp = stamp.map(FileStamp::encode).unwrap_or_else(|| "absent".into());
+        out.push_str(&format!("folder={}|{stamp}\n", folder.display()));
+    }
+    for (p, st) in &plan.local.files {
         out.push_str(&format!("local_file={}|{}\n", p.display(), st.encode()));
     }
     for (k, v) in &plan.origins {
         out.push_str(&format!("origin={k}|{}\n", v.display()));
+    }
+    for alone in &plan.alone {
+        out.push_str(&format!("alone={}\n", alone.json()));
+    }
+    for (path, names) in &plan.names {
+        out.push_str(&format!("names={}|{names}\n", path.display()));
     }
     for s in &plan.user_specs {
         out.push_str(&format!("spec={s}\n"));
@@ -778,6 +798,10 @@ fn save_plan(path: &Path, plan: &FastPlan) -> Result<(), String> {
     Ok(())
 }
 
+fn stamp_if_any(text: &str) -> Option<Option<FileStamp>> {
+    if text == "absent" { Some(None) } else { FileStamp::decode(text).map(Some) }
+}
+
 fn load_plan(path: &Path) -> Option<FastPlan> {
     let text = fs::read_to_string(path).ok()?;
     let (text, checksum) = text.strip_suffix('\n')?.rsplit_once("checksum=")?;
@@ -786,21 +810,25 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
     }
     let mut version_ok = false;
     let mut program = None;
+    let mut scripts = None;
     let mut daemon_output = None;
     let mut stage_dir = None;
     let mut rattle = None;
     let mut stdlib_key = None;
     let mut watched_files = Vec::new();
     let mut local_dirs = Vec::new();
-    let mut local_files = Vec::new();
+    let mut local = Listing::default();
     let mut origins = HashMap::new();
     let mut user_specs = Vec::new();
+    let mut alone = Vec::new();
+    let mut names = BTreeMap::new();
     let mut extra_options = Vec::new();
 
     for line in text.lines() {
         let (key, val) = line.split_once('=')?;
         match key {
             "v" => version_ok = val == PLAN_VERSION,
+            "scripts" => scripts = Some(PathBuf::from(val)),
             "program" => program = Some(val.to_string()),
             "daemon_output" => daemon_output = Some(PathBuf::from(val)),
             "stage_dir" => stage_dir = Some(PathBuf::from(val)),
@@ -811,21 +839,25 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
             "stdlib" => stdlib_key = Some(val.to_string()),
             "watch" => {
                 let (p, st) = val.rsplit_once('|')?;
-                let stamp = if st == "absent" {
-                    None
-                } else {
-                    Some(FileStamp::decode(st)?)
-                };
-                watched_files.push((PathBuf::from(p), stamp));
+                watched_files.push((PathBuf::from(p), stamp_if_any(st)?));
+            }
+            "folder" => {
+                let (folder, stamp) = val.rsplit_once('|')?;
+                local.folders.insert(PathBuf::from(folder), stamp_if_any(stamp)?);
             }
             "local_dir" => local_dirs.push(PathBuf::from(val)),
             "local_file" => {
                 let (p, st) = val.rsplit_once('|')?;
-                local_files.push((PathBuf::from(p), FileStamp::decode(st)?));
+                local.files.push((PathBuf::from(p), FileStamp::decode(st)?));
             }
             "origin" => {
                 let (k, v) = val.split_once('|')?;
                 origins.insert(k.to_string(), PathBuf::from(v));
+            }
+            "alone" => alone.push(Alone::read(&Json::parse(val).ok()?)?),
+            "names" => {
+                let (path, digest) = val.rsplit_once('|')?;
+                names.insert(PathBuf::from(path), digest.to_string());
             }
             "spec" => user_specs.push(val.to_string()),
             "opt" => extra_options.push(val.to_string()),
@@ -838,6 +870,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
     let (rattle_path, rattle_stamp) = rattle?;
     Some(FastPlan {
         reusable: true,
+        scripts: scripts?,
         program: program?,
         daemon_output: daemon_output?,
         stage_dir: stage_dir?,
@@ -846,8 +879,10 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
         stdlib_key: stdlib_key?,
         watched_files,
         local_dirs,
-        local_files,
+        local,
         origins,
+        alone,
+        names,
         user_specs,
         extra_options,
     })

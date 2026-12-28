@@ -146,6 +146,7 @@ pub(super) fn inline_local_path_mods(text: String, folder: &Path) -> Result<Stri
                             } else {
                                 cur_dir.join(rel)
                             };
+                            super::files::reads_another();
                             if next.is_dir() {
                                 edits.push((tokens.list[i].start, tokens.list[attr_close].end, String::new()));
                                 pending_dir = Some(next);
@@ -157,6 +158,7 @@ pub(super) fn inline_local_path_mods(text: String, folder: &Path) -> Result<Stri
                             }
                         } else if tokens.is_punct(j + 2, b';') && (depth > 0 || in_path_mod_depth > 0) {
                             let target = cur_dir.join(rel);
+                            super::files::reads_another();
                             if let Ok(mut contents) = std::fs::read_to_string(&target) {
                                 if let Some(target_dir) = target.parent() {
                                     contents = inline_sibling_mods(&contents, target_dir);
@@ -209,6 +211,7 @@ fn inline_sibling_mods(contents: &str, dir: &Path) -> String {
             let name = name.trim();
             if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 let candidate = dir.join(format!("{name}.rs"));
+                super::files::reads_another();
                 if let Ok(sub) = std::fs::read_to_string(&candidate) {
                     let vis = &trimmed[..trimmed.len() - rest.len()];
                     out.push_str(vis);

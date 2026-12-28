@@ -8,8 +8,10 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::files::Inputs;
 use super::json::Json;
 use super::metadata::{Graph, Selection};
+use crate::cli::quoted;
 
 fn host_target_triple() -> Option<String> {
     let output = Command::new("rustc").arg("-vV").output().ok()?;
@@ -81,6 +83,124 @@ fn cross_cc_hint(errors: &str, host_triple: Option<&str>, platform_triple: &str)
     format!("The dependency crate compiled C for the cross target `{platform_triple}` and no cross C toolchain is in the PATH. Install the target's cross C toolchain{native}.\n")
 }
 
+/// The same as `run`, without Cargo while nothing changed that a build script reads. It also gives
+/// the file that says what those inputs are, for `still_hold`, unless they cannot all be known.
+pub fn remembered(
+    graph: &Graph,
+    work: &Path,
+    selection: &Selection,
+    bin: Option<&str>,
+    release: bool,
+    allow_root_error: bool,
+) -> Result<(Report, Option<PathBuf>), String> {
+    let mut parts = vec![
+        crate::daemon::current_exe_stamp().to_string(),
+        format!("{:?} {bin:?} {release} {allow_root_error} {}", graph.manifest, graph.platform.triple),
+        selection.arguments().join("\n"),
+    ];
+    for id in graph.packages.keys() {
+        let mut features = graph.nodes.get(id).map(|node| node.features.clone()).unwrap_or_default();
+        features.sort();
+        parts.push(format!("{id} {}", features.join(",")));
+    }
+    let mut variables: Vec<String> = std::env::vars_os()
+        .filter(|(name, _)| ["CARGO", "RUST"].iter().any(|start| name.to_string_lossy().starts_with(start)))
+        .map(|(name, value)| format!("{name:?}={value:?}"))
+        .collect();
+    variables.sort();
+    parts.extend(variables);
+    let key = crate::cli::toolchain::sha256_bytes(parts.join("\0").as_bytes());
+    let path = work.join(format!("scripts-{}.json", &key[..24]));
+    if let Some((report, _)) = recall(&path).filter(|(_, inputs)| inputs.hold()) {
+        return Ok((report, Some(path)));
+    }
+    let _ = std::fs::remove_file(&path);
+    let started = std::time::SystemTime::now();
+    let report = run(graph, work, selection, bin, release, allow_root_error)?;
+    let Some(inputs) = inputs(graph, &report, started) else { return Ok((report, None)) };
+    let part = path.with_extension(format!("{}.part", std::process::id()));
+    let text = format!("{{\"inputs\":{},\"report\":{}}}", inputs.json(), report.json());
+    let kept = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &path)).is_ok();
+    Ok((report, kept.then_some(path)))
+}
+
+/// Whether a report that `remembered` kept at `path` is still what Cargo would say.
+pub fn still_hold(path: &Path) -> bool {
+    recall(path).is_some_and(|(_, inputs)| inputs.hold())
+}
+
+fn recall(path: &Path) -> Option<(Report, Inputs)> {
+    let kept = Json::parse(&std::fs::read_to_string(path).ok()?).ok()?;
+    Some((Report::read(kept.get("report")), Inputs::read(kept.get("inputs"))?))
+}
+
+/// What decides whether Cargo runs a script of `graph` again: what each script printed, or its whole
+/// package if it named nothing. None if that cannot be told, or if a file changed since `started`.
+fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime) -> Option<Inputs> {
+    let mut found = Inputs::default();
+    for file in super::metadata::cargo_config_files() {
+        found.path(file);
+    }
+    if let Some(home) = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| std::env::home_dir().map(|home| home.join(".rustup"))) {
+        found.path(home.join("settings.toml"));
+    }
+    for folder in graph.manifest.parent()?.ancestors() {
+        found.path(folder.join("Cargo.toml"));
+        found.path(folder.join("Cargo.lock"));
+    }
+    let changed_since = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|at| at >= started);
+    for package in graph.packages.values() {
+        let is_local = !super::is_immutable_package(&package.id);
+        if is_local {
+            found.path(package.dir.join("Cargo.toml"));
+        }
+        let Some(script) = &package.build_script else { continue };
+        let uses = graph.nodes.get(&package.id).map(|node| node.deps.as_slice()).unwrap_or_default();
+        let mut below: Vec<&str> = uses.iter().filter(|dep| dep.is_build).map(|dep| dep.package.as_str()).collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = below.pop() {
+            if !super::is_immutable_package(id) {
+                return None;
+            }
+            if seen.insert(id) {
+                below.extend(graph.nodes.get(id).into_iter().flat_map(|node| &node.deps).map(|dep| dep.package.as_str()));
+            }
+        }
+        if is_local {
+            let text = std::fs::read_to_string(script).ok()?;
+            if text.contains("mod ") || text.contains("include!") || text.contains("include_") || changed_since(script) {
+                return None;
+            }
+            found.path(script.clone());
+        }
+        let Some(output) = report.outputs.get(&package.id) else { continue };
+        let printed = output.out_dir.as_ref()?.parent()?.join("output");
+        let printed_text = std::fs::read_to_string(&printed).ok()?;
+        found.path(printed);
+        let mut is_told = false;
+        for line in printed_text.lines() {
+            let Some((name, value)) = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")).and_then(|l| l.split_once('=')) else { continue };
+            match name {
+                "rerun-if-changed" => {
+                    let path = package.dir.join(value);
+                    // Cargo runs a script each time if what it named is not there.
+                    if !path.exists() || changed_since(&path) {
+                        return None;
+                    }
+                    found.path(path);
+                }
+                "rerun-if-env-changed" => found.variable(value),
+                _ => continue,
+            }
+            is_told = true;
+        }
+        if !is_told && is_local {
+            found.path(package.dir.clone());
+        }
+    }
+    Some(found)
+}
+
 /// Runs `cargo check` on the graph's root package, which runs every build script, and returns
 /// what each printed, by package, along with the features Cargo actually enabled per package
 /// (avoiding workspace-wide feature unification leaks from `cargo metadata`). `bin` limits the
@@ -97,7 +217,7 @@ pub fn run(
 ) -> Result<Report, String> {
     // Keep Cargo's dependency diagnostics, including for mixed .dg roots.
     // A standalone crate without a build script has no inputs to prepare.
-    let has_scripts = graph.packages.values().any(|package| package.has_build_script);
+    let has_scripts = graph.packages.values().any(|package| package.build_script.is_some());
     if graph.packages.len() == 1 && !has_scripts {
         return Ok(Report::default());
     }
@@ -208,6 +328,34 @@ pub fn run(
         ));
     }
     Ok(Report { outputs, artifacts })
+}
+
+impl Report {
+    fn json(&self) -> String {
+        let list = |items: &[String]| format!("[{}]", items.iter().map(|item| quoted(item)).collect::<Vec<_>>().join(","));
+        let outputs = self.outputs.iter().map(|(package, output)| {
+            let env: Vec<String> = output.env.iter().map(|(name, value)| format!("[{},{}]", quoted(name), quoted(value))).collect();
+            format!(
+                "{{\"package_id\":{},\"cfgs\":{},\"env\":[{}],\"out_dir\":{},\"linked_libs\":{},\"linked_paths\":{}}}",
+                quoted(package),
+                list(&output.cfgs),
+                env.join(","),
+                output.out_dir.as_ref().map_or("null".into(), |dir| quoted(&dir.to_string_lossy())),
+                list(&output.linked_libs),
+                list(&output.linked_paths)
+            )
+        });
+        let artifacts = self.artifacts.iter().map(|(package, features)| format!("{{\"package_id\":{},\"features\":{}}}", quoted(package), list(features)));
+        format!("{{\"outputs\":[{}],\"artifacts\":[{}]}}", outputs.collect::<Vec<_>>().join(","), artifacts.collect::<Vec<_>>().join(","))
+    }
+
+    fn read(json: &Json) -> Self {
+        let id = |item: &Json| item.get("package_id").text().to_owned();
+        Self {
+            outputs: json.get("outputs").array().iter().map(|item| (id(item), read_output(item))).collect(),
+            artifacts: json.get("artifacts").array().iter().map(|item| (id(item), item.get("features").strings())).collect(),
+        }
+    }
 }
 
 fn read_output(message: &Json) -> Output {

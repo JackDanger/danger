@@ -1448,7 +1448,7 @@ impl HostBuild<'_> {
             features.retain(|feature| feature != "proc-macro" && feature != "nightly");
         }
         let mut output = self.scripts.get(id).cloned().unwrap_or_default();
-        if package.has_build_script && output.out_dir.is_none() {
+        if package.build_script.is_some() && output.out_dir.is_none() {
             let build_rs = package.dir.join("build.rs");
             if build_rs.is_file() {
                 if let Ok(ran) = self.run_host_build_script(&package, &build_rs, &features) {

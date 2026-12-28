@@ -14,11 +14,53 @@ fn code(path: &Path) -> bool {
     )
 }
 
+/// A file that code names by `#[path]` or `include!` and the like.
+#[derive(Debug)]
+pub(super) struct Named {
+    path: String,
+    /// Whether the path starts at the package's folder and not at the file's.
+    from_package: bool,
+    is_code: bool,
+}
+
+pub(super) fn names(text: &str) -> Vec<Named> {
+    if !text.contains("include") && !text.contains("path") {
+        return Vec::new();
+    }
+    let Ok(tokens) = Tokens::lex(text) else { return Vec::new() };
+    let mut found = Vec::new();
+    for i in 0..tokens.len() {
+        let kind = tokens.spelling(i);
+        if kind == "path" && tokens.is_punct(i + 1, b'=') {
+            found.extend(literal_path(&tokens, i + 2, i + 3).map(|path| Named { path, from_package: false, is_code: true }));
+        }
+        if !matches!(kind, "include" | "include_str" | "include_bytes")
+            || !tokens.is_punct(i + 1, b'!')
+            || !matches!(tokens.kind(i + 2), Some(Kind::Open(_)))
+        {
+            continue;
+        }
+        let close = tokens.partner[i + 2];
+        let stop = if tokens.is_punct(close - 1, b',') { close - 1 } else { close };
+        let is_code = kind == "include";
+        if let Some(path) = literal_path(&tokens, i + 3, stop) {
+            found.push(Named { path, from_package: false, is_code });
+        } else if let Some(path) = env_suffix(&tokens, i + 3, stop, "CARGO_MANIFEST_DIR") {
+            found.push(Named { path, from_package: true, is_code });
+        }
+    }
+    found
+}
+
 struct Copy<'a> {
     source: PathBuf,
-    target: &'a Path,
+    /// None to find the files only.
+    target: Option<&'a Path>,
     work: PathBuf,
     seen: HashSet<PathBuf>,
+    found: Vec<(PathBuf, PathBuf)>,
+    /// What an `include_str!` or `include_bytes!` reads by a path that may leave the package.
+    read: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Copy<'_> {
@@ -66,50 +108,34 @@ impl Copy<'_> {
         if !self.seen.insert(relative.to_owned()) {
             return Ok(());
         }
-        let dest = self.target.join(relative);
-        let dir = dest.parent().ok_or("missing staging directory")?;
-        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        fs::copy(path, &dest).map_err(|e| format!("cannot copy {}: {e}", path.display()))?;
+        self.found.push((relative.to_owned(), path.to_owned()));
+        let dest = self.target.map(|target| target.join(relative));
+        if let Some(dest) = &dest {
+            let dir = dest.parent().ok_or("missing staging directory")?;
+            fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            fs::copy(path, dest).map_err(|e| format!("cannot copy {}: {e}", path.display()))?;
+        }
         if !is_code {
             return Ok(());
         }
         let Ok(text) = fs::read_to_string(path) else {
             return Ok(());
         };
-        if let Some(plain) = path.extension().filter(|e| *e == "dg").and_then(|_| crate::claims::plain(&text)) {
-            fs::write(&dest, plain).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-        }
-        if !text.contains("include") && !text.contains("path") {
-            return Ok(());
-        }
-        let Ok(tokens) = Tokens::lex(&text) else {
-            return Ok(());
-        };
-        let folder = path.parent().unwrap_or(&self.source).to_path_buf();
-        for i in 0..tokens.len() {
-            let kind = tokens.spelling(i);
-            if kind == "path" && tokens.is_punct(i + 1, b'=') {
-                if let Some(path) = literal_path(&tokens, i + 2, i + 3) {
-                    self.resource(&folder, &path, true)?;
-                }
+        if let Some(dest) = &dest {
+            if let Some(plain) = path.extension().filter(|e| *e == "dg").and_then(|_| crate::claims::plain(&text)) {
+                fs::write(dest, plain).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
             }
-            if !matches!(kind, "include" | "include_str" | "include_bytes")
-                || !tokens.is_punct(i + 1, b'!')
-                || !matches!(tokens.kind(i + 2), Some(Kind::Open(_)))
-            {
+        }
+        let folder = path.parent().unwrap_or(&self.source).to_path_buf();
+        for named in names(&text) {
+            if named.from_package {
+                self.resource(&self.source.clone(), named.path.trim_start_matches('/'), named.is_code)?;
                 continue;
             }
-            let close = tokens.partner[i + 2];
-            let stop = if tokens.is_punct(close - 1, b',') {
-                close - 1
-            } else {
-                close
-            };
-            let source = kind == "include";
-            if let Some(path) = literal_path(&tokens, i + 3, stop) {
-                self.resource(&folder, &path, source)?;
-            } else if let Some(path) = env_suffix(&tokens, i + 3, stop, "CARGO_MANIFEST_DIR") {
-                self.resource(&self.source.clone(), path.trim_start_matches('/'), source)?;
+            self.resource(&folder, &named.path, named.is_code)?;
+            let file = folder.join(&named.path);
+            if !named.is_code && (named.path.contains("..") || named.path.starts_with('/')) && file.is_file() {
+                self.read.push((PathBuf::from(&named.path), file));
             }
         }
         Ok(())
@@ -146,6 +172,19 @@ impl Copy<'_> {
 }
 
 pub(super) fn package(dir: &Path, dest: &Path, entry: &Path, work: &Path) -> Result<(), String> {
+    walk(dir, Some(dest), entry, work).map(drop)
+}
+
+/// The files that decide what `package` stages and how it is rewritten, each by its place in the
+/// package, or as an `include_str!` says it, and by where it is.
+pub(super) fn files(dir: &Path, entry: &Path, work: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let copier = walk(dir, None, entry, work)?;
+    let mut found = [copier.found, copier.read].concat();
+    found.sort();
+    Ok(found)
+}
+
+fn walk<'a>(dir: &Path, target: Option<&'a Path>, entry: &Path, work: &Path) -> Result<Copy<'a>, String> {
     let source = dir
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
@@ -157,9 +196,11 @@ pub(super) fn package(dir: &Path, dest: &Path, entry: &Path, work: &Path) -> Res
         .map_err(|e| format!("cannot open {}: {e}", work.display()))?;
     let mut copier = Copy {
         source: source.clone(),
-        target: dest,
+        target,
         work,
         seen: HashSet::new(),
+        found: Vec::new(),
+        read: Vec::new(),
     };
     copier.directory(&source, &entry)?;
     if !entry.starts_with(&source)
@@ -172,7 +213,7 @@ pub(super) fn package(dir: &Path, dest: &Path, entry: &Path, work: &Path) -> Res
             entry.display()
         ));
     }
-    Ok(())
+    Ok(copier)
 }
 
 #[cfg(test)]
@@ -228,7 +269,12 @@ mod tests {
             std::os::unix::fs::symlink(project.join(".env"), project.join("src/link.rs")).unwrap();
             std::os::unix::fs::symlink(&project, project.join("loop")).unwrap();
         }
+        let seen = walk(&project, None, &project.join("src/main.rs"), &work).unwrap();
+        assert!(seen.read.iter().any(|(_, file)| file.ends_with("assets/icon.bin")), "{:?}", seen.read);
+        let found = seen.found;
+        assert!(!target.exists());
         package(&project, &target, &project.join("src/main.rs"), &work).unwrap();
+        assert!(found.len() == 6 && found.iter().all(|(place, _)| target.join(place).is_file()), "{found:?}");
         for file in [
             "src/main.rs",
             "src/other.dg",

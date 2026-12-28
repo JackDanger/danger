@@ -77,7 +77,7 @@ pub struct Package {
     pub lib: Option<Target>,
     pub bins: Vec<Target>,
     pub benches: Vec<Target>,
-    pub has_build_script: bool,
+    pub build_script: Option<PathBuf>,
     pub authors: Vec<String>,
     pub description: String,
     pub homepage: String,
@@ -92,6 +92,8 @@ pub struct Dep {
     pub extern_name: String,
     pub package: String,
     pub is_normal: bool,
+    /// Whether the build script uses it.
+    pub is_build: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -498,8 +500,9 @@ impl Graph {
             for dep in node.get("deps").array() {
                 let kinds = dep.get("dep_kinds").array();
                 let is_normal = kinds.iter().any(|kind| kind.get("kind").is_null());
-                if is_normal || kinds.iter().any(|kind| kind.get("kind").str() == Some("build")) {
-                    deps.push(Dep { extern_name: dep.get("name").text().to_string(), package: dep.get("pkg").text().to_string(), is_normal });
+                let is_build = kinds.iter().any(|kind| kind.get("kind").str() == Some("build"));
+                if is_normal || is_build {
+                    deps.push(Dep { extern_name: dep.get("name").text().to_string(), package: dep.get("pkg").text().to_string(), is_normal, is_build });
                 }
             }
             nodes.insert(id, Node { features: node.get("features").strings(), deps, ported: Vec::new() });
@@ -632,7 +635,7 @@ fn read_package(package: &Json) -> Result<Package, String> {
         lib,
         bins,
         benches,
-        has_build_script: package.get("targets").array().iter().any(|t| t.get("kind").strings().iter().any(|k| k == "custom-build")),
+        build_script: package.get("targets").array().iter().find(|t| t.get("kind").strings().iter().any(|k| k == "custom-build")).map(|t| PathBuf::from(t.get("src_path").text())),
         authors: package.get("authors").strings(),
         description: text_of(package.get("description")),
         homepage: text_of(package.get("homepage")),
@@ -805,9 +808,9 @@ mod tests {
             assert!(kept());
         };
         settle();
-        assert!(package(&load(), "app").has_build_script);
+        assert!(package(&load(), "app").build_script.is_some());
         std::fs::remove_file(root.join("app/build.rs")).unwrap();
-        assert!(!kept() && !package(&load(), "app").has_build_script);
+        assert!(!kept() && !package(&load(), "app").build_script.is_some());
         settle();
         write("app/src/bin/other.rs", "fn main() {}");
         assert!(!kept());
@@ -875,7 +878,7 @@ mod tests {
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].extern_name, "log2");
         let log = graph.package("log 0.4.0").unwrap();
-        assert!(log.has_build_script);
+        assert!(log.build_script.is_some());
         assert_eq!(log.lib.as_ref().unwrap().edition, "2018");
         assert!(graph.package("der 1.0.0").unwrap().lib.as_ref().unwrap().is_proc_macro);
         assert_eq!(graph.package("der 1.0.0").unwrap().lib.as_ref().unwrap().crate_name, "der_ive");

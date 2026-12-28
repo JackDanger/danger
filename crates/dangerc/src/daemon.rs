@@ -43,9 +43,19 @@ pub(crate) struct FileStamp {
 
 impl FileStamp {
     pub(crate) fn from_meta(meta: &fs::Metadata) -> Option<Self> {
-        if !meta.is_file() {
-            return None;
-        }
+        if meta.is_file() { Self::of_any(meta) } else { None }
+    }
+
+    /// A folder's changes with the names in it.
+    pub(crate) fn of_folder(meta: &fs::Metadata) -> Option<Self> {
+        if meta.is_dir() { Self::of_any(meta) } else { None }
+    }
+
+    pub(crate) fn is_older_than(self, time: SystemTime) -> bool {
+        time.duration_since(UNIX_EPOCH).is_ok_and(|time| (self.mtime_sec, self.mtime_nsec) < (time.as_secs() as i64, time.subsec_nanos()))
+    }
+
+    fn of_any(meta: &fs::Metadata) -> Option<Self> {
         let mtime = meta.modified().ok()?;
         let (mtime_sec, mtime_nsec) = match mtime.duration_since(UNIX_EPOCH) {
             Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),

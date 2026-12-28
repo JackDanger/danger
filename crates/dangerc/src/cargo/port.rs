@@ -54,7 +54,7 @@ fn source(root: &Package, original: &Package, name: &str, path: &str) -> Result<
         }),
         bins: Vec::new(),
         benches: Vec::new(),
-        has_build_script: false,
+        build_script: None,
         ..original.clone()
     })
 }
@@ -216,9 +216,9 @@ unused = false
         let find = |name| &deps.iter().find(|d| d.extern_name == name).unwrap().package;
         let local = graph.package(find("backend")).unwrap();
         assert!(local.lib.as_ref().unwrap().root.ends_with("port/lib.dg"));
-        assert!(!local.has_build_script && graph.normal_deps(&local.id).is_empty());
+        assert!(!local.build_script.is_some() && graph.normal_deps(&local.id).is_empty());
         let original = &graph.normal_deps(find("helper"))[0].package;
-        assert!(graph.package(original).unwrap().has_build_script);
+        assert!(graph.package(original).unwrap().build_script.is_some());
         let (packages, _) = target_packages(&graph, &graph.root);
         let names = unit_names(&graph, &packages).unwrap();
         assert_ne!(names[&local.id], names[original]);

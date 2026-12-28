@@ -33,7 +33,7 @@ const MAX_DEPTH: usize = 64;
 pub const OUT_COPY: &str = "__danger_out";
 
 /// The procedural macros that one crate's source can call.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Scope {
     /// For each name by which the crate calls a dependency, the procedural macro crates that the
     /// dependency is or reaches by normal dependencies, each with its distance.
@@ -1257,6 +1257,7 @@ impl Rewriter<'_> {
             if ident == "_" || ident == "self" || tokens.text.contains(&format!("macro_rules! {ident}")) {
                 continue;
             }
+            super::files::reads_another();
             if self.emitted_macro_stubs.insert(ident.clone()) {
                 out.push_str(&format!("#[macro_export] #[doc(hidden)] macro_rules! {ident} {{ () => {{}}; }}\n"));
             }
@@ -1575,6 +1576,7 @@ impl Rewriter<'_> {
                                     None => folder.join(rel),
                                 }
                             };
+                            super::files::reads_another();
                             if file.is_file() {
                                 if name == "include_str" {
                                     if let Ok(content) = std::fs::read_to_string(&file) {
@@ -1612,6 +1614,7 @@ impl Rewriter<'_> {
             (None, None, _, Some(path)) => path,
             (None, None, _, None) => return Ok(Step::Continue(close + 1)),
         };
+        super::files::reads_another();
         if in_macro.is_some() && !file.is_file() {
             return Ok(Step::Continue(close + 1));
         }
