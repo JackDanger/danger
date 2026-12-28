@@ -233,9 +233,9 @@ Where one does not hold yet, the gap is a request below.
 - **Search for the facts that built-in claims need.** `panic`, `overflow` and `deadlock` are proved
   from fixed guesses and the facts that the declared claims needed, in `formal/control/infer/builtin.rs`.
   Work back from the step that is stuck, as for a declared claim, and save those facts in the `.proof`.
-- **Show more overflows that need billions of steps.** The engine follows one process that repeats a
-  loop, in programs without arrays or weak orderings. Two processes that take turns, or a counter in
-  an array, leave `overflow` unproved.
+- **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
+  that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
+  `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.
 - **Unroll a loop from a stop inside it.** A `for` over literals whose body pauses in one branch now
   proves, since the variable stays in its range wherever the loop pauses. The same loop written
   `loop { if i == 9 { store y = 1; } if i == 127 { break; } i += 1; }` is still refused as "a loop

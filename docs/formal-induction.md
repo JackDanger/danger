@@ -297,7 +297,8 @@ all that were proved.
   never reports those. Code that the engine cannot read, in `aux` or in a `log!`, leaves both open at
   its line.
 - An overflow that only billions of steps reach is found without running them. When one process can
-  repeat a loop and each round adds the same amounts, the solver confirms that some round overflows.
+  repeat a loop, or several can take turns, and each round adds the same amounts to words or to elements of
+  arrays, the solver confirms that some round overflows.
   Bound the counter, or write `accept overflow: "REASON";`.
 - `deadlock` holds when each state has a process that can step, or nobody waits. For any number of
   processes the engine names the one that a waiter needs: the holder of the lock, the last process

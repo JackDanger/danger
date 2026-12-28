@@ -1,39 +1,95 @@
 //! Shows that an overflow is reachable when only a run of billions of steps gets there.
 //!
-//! One process repeats a loop while the others stay where they start. Each round adds the same
-//! amounts to the same words, so round `k` starts from a state that is linear in `k`. The solver
-//! confirms that every round leads to the next one unless it overflows, and that some round does.
+//! One process repeats a loop while the others stay where they start, or several take turns. Each round
+//! adds the same amounts to the same words, so round `k` starts from a state that is linear in `k`. The
+//! solver confirms that every round leads to the next one unless it overflows, and that some round does.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use super::super::eval::{Kind, State};
+use super::super::facts::{view, Row};
 use super::super::solver::{Halt, Verdict};
-use super::super::term::{Env, Set, Sort, Value, T};
-use super::super::facts::view;
+use super::super::term::{Env, Scalar, Set, Sort, Value, BOOL, T};
 use super::{Gap, Search};
 
 const STEPS: usize = 60;
+/// The steps of a run in which processes take turns.
+const TOGETHER: usize = 200;
 /// Constants to try for the values a step draws.
 const DRAWS: u64 = 3;
+
+/// How many rounds are put to the solver.
+const TRIES: usize = 12;
+
+/// Which processes move.
+#[derive(Clone, Copy, PartialEq)]
+enum Movers {
+    One(usize),
+    /// Each goes on until it cannot, or until it only comes back to what was before. Then the next one does.
+    Turns,
+}
 
 /// One step of the run: which transition, from which values, and what it drew.
 struct Taken {
     step: usize,
-    from: Vec<u64>,
+    from: Vec<Value>,
     drew: Vec<(T, u64)>,
 }
 
+/// The parts of a value by index, where a word has one, and what an array holds elsewhere.
+fn parts(v: &Value) -> (BTreeMap<u64, u64>, u64) {
+    match v {
+        Value::Word(w) => (BTreeMap::from([(0, *w)]), 0),
+        Value::Words(all, rest) => (all.iter().filter(|(_, w)| *w != rest).map(|(k, w)| (*k, *w)).collect(), *rest),
+        Value::Table(_, rest) => (BTreeMap::new(), *rest),
+    }
+}
+
+/// `v` with each part changed by `by` at its index.
+fn changed(v: &Value, by: &Value, mask: u64, change: impl Fn(u64, u64) -> u64) -> Value {
+    let ((base, rest), (more, _)) = (parts(v), parts(by));
+    let part = |at: &u64| change(base.get(at).copied().unwrap_or(rest), more.get(at).copied().unwrap_or(0)) & mask;
+    match v {
+        Value::Word(_) => Value::Word(part(&0)),
+        _ => plain(Value::Words(Arc::new(base.keys().chain(more.keys()).map(|k| (*k, part(k))).collect()), rest)),
+    }
+}
+
+/// How far `b` is from `a`, or nothing if arrays differ where no step wrote.
+fn grown(a: &Value, b: &Value, mask: u64) -> Option<Value> {
+    let ((from, rest), (to, other)) = (parts(a), parts(b));
+    let part = |k: &u64| to.get(k).copied().unwrap_or(other).wrapping_sub(from.get(k).copied().unwrap_or(rest)) & mask;
+    match (a, b) {
+        (Value::Word(_), Value::Word(_)) => Some(Value::Word(part(&0))),
+        _ if rest != other => None,
+        _ => Some(plain(Value::Words(Arc::new(from.keys().chain(to.keys()).map(|k| (*k, part(k))).collect()), 0))),
+    }
+}
+
+/// An array that lists only what differs from the rest of it.
+fn plain(v: Value) -> Value {
+    let Value::Words(_, rest) = v else { return v };
+    Value::Words(Arc::new(parts(&v).0), rest)
+}
+
+fn still(by: &Value) -> bool {
+    parts(by).0.values().all(|w| *w == 0)
+}
+
 impl Search<'_, '_> {
-    /// The scalars of a state, or nothing if it holds an array, whose words this does not follow.
-    fn scalars(&self, state: &State) -> Option<Vec<T>> {
+    /// The words and arrays of a state, or nothing if it holds a map, which this does not follow.
+    fn followed(&self, state: &State) -> Option<Vec<T>> {
         let seen = view(&self.terms, state);
-        if !seen.whole().is_empty() {
+        if !seen.maps.is_empty() {
             return None;
         }
-        let mut out: Vec<T> = seen.globals.values().map(|l| l.0).collect();
+        let mut out: Vec<T> = seen.whole().values().map(|l| l.0).collect();
+        out.extend(seen.globals.values().map(|l| l.0));
         for (slot, shown) in state.slots.iter().zip(&seen.slots) {
             out.push(slot.pc);
             out.extend(shown.locals.values().map(|l| l.0));
+            out.extend(shown.arrays.values().filter_map(Row::whole));
         }
         Some(out)
     }
@@ -43,24 +99,25 @@ impl Search<'_, '_> {
         if !system.world.weak.is_empty() || system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends()) || system.transitions.iter().any(|t| t.drawn) || !system.transitions.iter().any(|t| t.sites.iter().any(|s| s.kind == Kind::Overflow)) {
             return Ok(None);
         }
-        let mut movers: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut firsts: BTreeMap<usize, usize> = BTreeMap::new();
         for t in &system.transitions {
-            movers.entry(system.state.slots[t.slot].set).or_insert(t.slot);
+            firsts.entry(system.state.slots[t.slot].set).or_insert(t.slot);
         }
-        for slot in movers.into_values() {
-            if let Some(gap) = self.pump(slot)? {
+        let several = system.transitions.iter().map(|t| t.slot).collect::<BTreeSet<_>>().len() > 1;
+        for movers in firsts.into_values().map(Movers::One).chain(several.then_some(Movers::Turns)) {
+            if let Some(gap) = self.pump(movers)? {
                 return Ok(Some(gap));
             }
         }
         Ok(None)
     }
 
-    fn pump(&mut self, slot: usize) -> Result<Option<Gap>, Halt> {
+    fn pump(&mut self, movers: Movers) -> Result<Option<Gap>, Halt> {
         let system = self.system;
-        let (Some(vars), Some(first)) = (self.scalars(&system.state), self.scalars(&system.init)) else { return Ok(None) };
+        let (Some(vars), Some(first)) = (self.followed(&system.state), self.followed(&system.init)) else { return Ok(None) };
         let mut nexts: BTreeMap<usize, Vec<T>> = BTreeMap::new();
-        for (k, t) in system.transitions.iter().enumerate().filter(|(_, t)| t.slot == slot) {
-            match self.scalars(&t.next) {
+        for (k, t) in system.transitions.iter().enumerate().filter(|(_, t)| matches!(movers, Movers::Turns) || movers == Movers::One(t.slot)) {
+            match self.followed(&t.next) {
                 Some(next) if next.len() == vars.len() => drop(nexts.insert(k, next)),
                 _ => return Ok(None),
             }
@@ -70,7 +127,7 @@ impl Search<'_, '_> {
             let Some(v) = given else { return Ok(None) };
             fixed.insert(*t, Value::Word(*v));
         }
-        let mut zero = |_: Sort| Value::Word(0);
+        let mut zero = Value::zero;
         let mut counts: BTreeMap<usize, u64> = BTreeMap::new();
         for s in &system.state.slots {
             let shape = &system.world.procs[s.set];
@@ -83,86 +140,108 @@ impl Search<'_, '_> {
             }
         }
         let mut memo = fixed.clone();
-        let mut now: Vec<u64> = first.iter().map(|t| self.terms.word(*t, &mut memo, &mut zero)).collect();
+        let mut now: Vec<Value> = first.iter().map(|t| plain(self.terms.value(*t, &mut memo, &mut zero))).collect();
         let mut run: Vec<Taken> = Vec::new();
-        while run.len() < STEPS {
+        let slots = system.state.slots.len();
+        let (most, mut mover) = match movers {
+            Movers::One(slot) => (STEPS, slot),
+            Movers::Turns => (TOGETHER, 0),
+        };
+        let mut tries = TRIES;
+        while run.len() < most {
             let mut env = fixed.clone();
-            env.extend(vars.iter().zip(&now).map(|(t, v)| (*t, Value::Word(*v))));
+            env.extend(vars.iter().zip(&now).map(|(t, v)| (*t, v.clone())));
             let mut found = None;
-            'draws: for draw in 0..DRAWS {
-                for (k, next) in &nexts {
+            let turns = if movers == Movers::Turns { slots } else { 1 };
+            'moves: for (slot, draw) in (0..turns).flat_map(|k| (0..DRAWS).map(move |draw| ((mover + k) % slots, draw))) {
+                for (k, next) in nexts.iter().filter(|(k, _)| system.transitions[**k].slot == slot) {
                     let t = &system.transitions[*k];
                     let mut here = env.clone();
-                    let mut pick = |_: Sort| Value::Word(draw);
+                    let mut pick = |sort: Sort| if matches!(sort, Sort::Scalar(_)) { Value::Word(draw) } else { Value::zero(sort) };
                     let runs = t.when.iter().all(|w| self.terms.word(*w, &mut here, &mut pick) == 1)
                         && !t.sites.iter().any(|s| s.kind.ends() && self.terms.word(s.when, &mut here, &mut pick) == 1);
                     if runs {
-                        let after: Vec<u64> = next.iter().map(|t| self.terms.word(*t, &mut here, &mut pick)).collect();
-                        let drew = here.iter().filter(|(t, _)| self.terms.is_constant(**t) && !env.contains_key(t));
+                        let after: Vec<Value> = next.iter().map(|t| plain(self.terms.value(*t, &mut here, &mut pick))).collect();
+                        if movers == Movers::Turns && (after == now || run.iter().any(|t| t.from == after)) {
+                            continue;
+                        }
+                        let drew = here.iter().filter(|(t, v)| self.terms.is_constant(**t) && !env.contains_key(t) && matches!(v, Value::Word(_)));
                         let mut drew: Vec<(T, u64)> = drew.map(|(t, v)| (*t, v.word())).collect();
                         drew.sort_unstable();
-                        found = Some((Taken { step: *k, from: now.clone(), drew }, after));
-                        break 'draws;
+                        found = Some((Taken { step: *k, from: now.clone(), drew }, after, slot));
+                        break 'moves;
                     }
                 }
             }
-            let Some((taken, after)) = found else { return Ok(None) };
+            let Some((taken, after, slot)) = found else { return Ok(None) };
+            mover = slot;
             run.push(taken);
             now = after;
-            for start in (0..run.len()).rev() {
+            for start in (run.len().div_ceil(2)..run.len()).rev() {
                 let length = run.len() - start;
-                let same = start >= length
-                    && (0..length).all(|k| run[start + k].step == run[start - length + k].step && run[start + k].drew == run[start - length + k].drew);
-                if same && self.steady(&run[start - length..], length, &now, &vars) {
-                    return self.confirm(start, &run[start..], &run[start - length..start], &vars, &nexts, &fixed);
+                let same = (0..length).all(|k| run[start + k].step == run[start - length + k].step && run[start + k].drew == run[start - length + k].drew);
+                // Part of a round can look like one, such as the turns of a loop inside it.
+                if tries > 0 && same && self.steady(&run[start - length..], length, &now, &vars) {
+                    tries -= 1;
+                    if let Some(gap) = self.confirm(start, &run[start..], &run[start - length..start], &vars, &nexts, &fixed)? {
+                        return Ok(Some(gap));
+                    }
                 }
             }
         }
         Ok(None)
     }
 
-    /// Whether the last two rounds changed every scalar by the same amount.
-    fn steady(&self, rounds: &[Taken], length: usize, now: &[u64], vars: &[T]) -> bool {
+    /// Whether the last two rounds changed every word by the same amount.
+    fn steady(&self, rounds: &[Taken], length: usize, now: &[Value], vars: &[T]) -> bool {
         let at = |k: usize| rounds.get(k).map_or(now, |t| t.from.as_slice());
-        let gap = |v: usize, a: usize, b: usize| at(b)[v].wrapping_sub(at(a)[v]) & self.mask(vars[v]);
-        (0..vars.len()).all(|v| gap(v, 0, length) == gap(v, length, 2 * length)) && (0..vars.len()).any(|v| gap(v, 0, length) != 0)
+        let gap = |v: usize, a: usize| grown(&at(a)[v], &at(a + length)[v], self.mask(vars[v]));
+        let mut grows = false;
+        (0..vars.len()).all(|v| {
+            let (Some(a), Some(b)) = (gap(v, 0), gap(v, length)) else { return false };
+            grows |= !still(&a);
+            a == b
+        }) && grows
     }
 
     fn mask(&self, t: T) -> u64 {
         match self.terms.sort(t) {
-            Sort::Scalar(super::Scalar::Bv(w)) if w < 64 => (1 << w) - 1,
-            Sort::Scalar(super::Scalar::Bool) => 1,
+            Sort::Scalar(Scalar::Bv(w)) | Sort::Array(Scalar::Bv(w)) if w < 64 => (1 << w) - 1,
+            Sort::Scalar(Scalar::Bool) | Sort::Array(Scalar::Bool) => 1,
             _ => u64::MAX,
         }
     }
 
     /// The number of whole rounds before the first overflow and its line. The first round, the last
     /// whole one and the one that overflows are worked out with exact values, step by step.
-    fn ends(&self, round: &[Taken], grows: &[Vec<u64>], vars: &[T], nexts: &BTreeMap<usize, Vec<T>>, fixed: &Env) -> Option<(u64, u32)> {
-        let at = |n: usize, v: usize, k: u64| round[n].from[v].wrapping_add(grows[n][v].wrapping_mul(k)) & self.mask(vars[v]);
+    fn ends(&self, round: &[Taken], grows: &[Vec<Value>], vars: &[T], nexts: &BTreeMap<usize, Vec<T>>, fixed: &Env) -> Option<(u64, u32)> {
+        let at = |n: usize, v: usize, k: u64| changed(&round[n].from[v], &grows[n][v], self.mask(vars[v]), |base, by| base.wrapping_add(by.wrapping_mul(k)));
         let mut rounds = BTreeSet::from([0]);
-        for (n, v) in (0..round.len()).flat_map(|n| (0..vars.len()).map(move |v| (n, v))).filter(|(n, v)| grows[*n][*v] != 0) {
-            let (from, by, most) = (round[n].from[v], grows[n][v], self.mask(vars[v]));
-            for last in [(most - from) / by, (most / 2).saturating_sub(from) / by, from / (most - by + 1)] {
-                rounds.extend([last.saturating_sub(1), last, last.saturating_add(1)]);
+        for (n, v) in (0..round.len()).flat_map(|n| (0..vars.len()).map(move |v| (n, v))) {
+            let ((base, rest), most) = (parts(&round[n].from[v]), self.mask(vars[v]));
+            for (k, by) in parts(&grows[n][v]).0.into_iter().filter(|(_, by)| *by != 0) {
+                let from = base.get(&k).copied().unwrap_or(rest);
+                for last in [(most - from) / by, (most / 2).saturating_sub(from) / by, from / (most - by).saturating_add(1)] {
+                    rounds.extend([last.saturating_sub(1), last, last.saturating_add(1)]);
+                }
             }
         }
         for k in rounds {
             for (n, taken) in round.iter().enumerate() {
                 let mut env = fixed.clone();
-                env.extend((0..vars.len()).map(|v| (vars[v], Value::Word(at(n, v, k)))));
+                env.extend((0..vars.len()).map(|v| (vars[v], at(n, v, k))));
                 env.extend(taken.drew.iter().map(|(t, v)| (*t, Value::Word(*v))));
                 let mut unknown = false;
-                let mut pick = |_: Sort| {
+                let mut pick = |sort: Sort| {
                     unknown = true;
-                    Value::Word(0)
+                    Value::zero(sort)
                 };
                 let step = &self.system.transitions[taken.step];
                 let runs = step.when.iter().all(|t| self.terms.word(*t, &mut env, &mut pick) == 1);
                 let hit = step.sites.iter().find(|s| s.kind.ends() && self.terms.word(s.when, &mut env, &mut pick) == 1);
                 let hit = hit.map(|s| (s.kind, s.line));
                 let next = |v: usize| if n + 1 == round.len() { at(0, v, k.wrapping_add(1)) } else { at(n + 1, v, k) };
-                let leads = hit.is_some() || (0..vars.len()).all(|v| self.terms.word(nexts[&taken.step][v], &mut env, &mut pick) == next(v));
+                let leads = hit.is_some() || (0..vars.len()).all(|v| plain(self.terms.value(nexts[&taken.step][v], &mut env, &mut pick)) == next(v));
                 if !runs || !leads || unknown {
                     return None;
                 }
@@ -186,11 +265,10 @@ impl Search<'_, '_> {
         fixed: &Env,
     ) -> Result<Option<Gap>, Halt> {
         let system = self.system;
-        let k = self.terms.fresh("the round", Sort::Scalar(super::Scalar::Bv(64)));
-        let grows = |(at, was): (&Taken, &Taken)| {
-            (0..vars.len()).map(|v| at.from[v].wrapping_sub(was.from[v]) & self.mask(vars[v])).collect()
-        };
-        let grows: Vec<Vec<u64>> = round.iter().zip(before).map(grows).collect();
+        let k = self.terms.fresh("the round", Sort::Scalar(Scalar::Bv(64)));
+        let any = self.terms.fresh("any index", Sort::Scalar(Scalar::Bv(64)));
+        let grows = |(at, was): (&Taken, &Taken)| -> Option<Vec<Value>> { (0..vars.len()).map(|v| grown(&was.from[v], &at.from[v], self.mask(vars[v]))).collect() };
+        let Some(grows) = round.iter().zip(before).map(grows).collect::<Option<Vec<Vec<Value>>>>() else { return Ok(None) };
         let mut constants: Vec<(T, u64)> = fixed.iter().map(|(t, v)| (*t, v.word())).collect();
         constants.sort_unstable();
         let mut z3 = self.solver()?;
@@ -202,35 +280,46 @@ impl Search<'_, '_> {
             for (t, v) in constants.iter().chain(&taken.drew) {
                 given.push(self.is(*t, *v));
             }
-            let mut leads = step.when.clone();
+            // An array is what it holds, so the solver sees only the words read from it.
+            let mut held = HashMap::new();
             for (v, var) in vars.iter().enumerate() {
-                let here = self.linear(*var, taken.from[v], grows[n][v], k);
-                given.push(self.terms.eq(*var, here));
-                let mut there = self.linear(*var, round[after].from[v], grows[after][v], k);
-                if wrapped {
-                    there = self.plus(there, grows[after][v]);
+                let here = self.linear(*var, &taken.from[v], &grows[n][v], k);
+                if self.terms.is_array(*var) {
+                    held.insert(*var, here);
+                } else {
+                    given.push(self.terms.eq(*var, here));
                 }
-                leads.push(self.terms.eq(nexts[&taken.step][v], there));
+            }
+            let mut leads: Vec<T> = step.when.iter().map(|t| self.terms.moved(*t, &mut held)).collect();
+            for (v, var) in vars.iter().enumerate() {
+                let there = if wrapped { changed(&round[after].from[v], &grows[after][v], self.mask(*var), u64::wrapping_add) } else { round[after].from[v].clone() };
+                let there = self.linear(*var, &there, &grows[after][v], k);
+                let next = self.terms.moved(nexts[&taken.step][v], &mut held);
+                let (next, there) = if self.terms.is_array(*var) { (self.terms.select(next, any), self.terms.select(there, any)) } else { (next, there) };
+                leads.push(self.terms.eq(next, there));
             }
             let mut goes = vec![self.terms.and(&leads)];
             let mut calm = Vec::new();
+            let mut over = Vec::new();
             for site in &step.sites {
+                let when = self.terms.moved(site.when, &mut held);
                 match site.kind {
-                    Kind::Overflow => goes.push(site.when),
-                    Kind::Panic => calm.push(self.terms.not(site.when)),
+                    Kind::Overflow => over.push((site.line, when)),
+                    Kind::Panic => calm.push(self.terms.not(when)),
                     Kind::Ghost | Kind::Unread => {}
                 }
             }
+            goes.extend(over.iter().map(|o| o.1));
             z3.reset()?;
             let mut declared = Set::default();
             self.assume(&mut z3, &given, &mut declared)?;
-            for site in step.sites.iter().filter(|s| s.kind == Kind::Overflow) {
-                if hit.is_some_and(|line| line <= site.line) {
+            for (line, when) in over {
+                if hit.is_some_and(|before| before <= line) {
                     continue;
                 }
-                let safe = self.terms.not(site.when);
+                let safe = self.terms.not(when);
                 if self.refute(&mut z3, &[safe], &mut declared)? == Verdict::Sat {
-                    hit = Some(site.line);
+                    hit = Some(line);
                 }
                 z3.send("(pop)\n")?;
             }
@@ -245,19 +334,26 @@ impl Search<'_, '_> {
             return Ok(None);
         }
         let Some((times, line)) = self.ends(round, &grows, vars, nexts, fixed) else { return Ok(None) };
-        let slot = system.transitions[round[0].step].slot;
-        let set = system.state.slots[slot].set;
-        let mut lines: Vec<u32> = round.iter().map(|t| system.locations[set][system.transitions[t.step].from].line).filter(|l| *l > 0).collect();
+        let of = |t: &Taken| (system.state.slots[system.transitions[t.step].slot].set, &system.transitions[t.step]);
+        let mut lines: Vec<u32> = round.iter().map(|t| system.locations[of(t).0][of(t).1.from].line).filter(|l| *l > 0).collect();
         lines.dedup();
         let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
+        let movers: BTreeSet<usize> = round.iter().map(|t| of(t).1.slot).collect();
+        let mut names: Vec<String> = round.iter().map(|t| format!("`{}`", system.world.procs[of(t).0].name)).collect();
+        names.sort_unstable();
+        names.dedup();
+        let who = match (movers.len(), names.len()) {
+            (1, _) => format!("one {} repeating", names[0]),
+            (many, 1) => format!("{many} of {} taking turns at", names[0]),
+            _ => format!("{} taking turns at", names.join(" and ")),
+        };
         Ok(Some(Gap {
             line: Some(line),
             kind: Some(Kind::Overflow),
             real: true,
             pumped: true,
             reason: format!(
-                "after {prefix} steps, one `{}` repeating lines {} {times} times overflows here. No run was taken that far: the solver shows that each round leads to the next, and the first and last rounds were worked out exactly",
-                system.world.procs[set].name,
+                "after {prefix} steps, {who} lines {} {times} times overflows here. No run was taken that far: the solver shows that each round leads to the next, and the first and last rounds were worked out exactly",
                 lines.join(", ")
             ),
             example: None,
@@ -266,7 +362,7 @@ impl Search<'_, '_> {
     }
 
     fn is(&mut self, t: T, v: u64) -> T {
-        if self.terms.sort(t) == super::super::term::BOOL {
+        if self.terms.sort(t) == BOOL {
             return if v == 1 { t } else { self.terms.not(t) };
         }
         let w = self.terms.width(t);
@@ -274,23 +370,49 @@ impl Search<'_, '_> {
         self.terms.eq(t, v)
     }
 
-    /// `base + grows * k` in the sort of `var`. A Boolean never grows.
-    fn linear(&mut self, var: T, base: u64, grows: u64, k: T) -> T {
-        if self.terms.sort(var) == super::super::term::BOOL {
-            return self.terms.bool(base == 1);
+    /// `base + by * k` in the sort of `var`, for each part of an array.
+    fn linear(&mut self, var: T, base: &Value, by: &Value, k: T) -> T {
+        let ((from, rest), (more, _)) = (parts(base), parts(by));
+        let of = |at: &u64| (from.get(at).copied().unwrap_or(rest), more.get(at).copied().unwrap_or(0));
+        let elem = match self.terms.sort(var) {
+            Sort::Scalar(elem) => {
+                let (base, by) = of(&0);
+                return self.line(elem, base, by, k);
+            }
+            Sort::Array(elem) | Sort::Map(elem) => elem,
+        };
+        let rest = self.line(elem, rest, 0, k);
+        let mut out = self.terms.constant_array(rest);
+        for at in from.keys().chain(more.keys()).collect::<BTreeSet<_>>() {
+            let (base, by) = of(at);
+            let (at, word) = (self.terms.bv(64, *at), self.line(elem, base, by, k));
+            out = self.terms.store(out, at, word);
         }
-        let w = self.terms.width(var);
-        let (base, grows) = (self.terms.bv(w, base), self.terms.bv(w, grows));
-        let k = self.terms.resize(k, w, false);
-        let more = self.terms.bin("bvmul", k, grows);
-        self.terms.bin("bvadd", base, more)
+        out
     }
 
-    fn plus(&mut self, t: T, by: u64) -> T {
-        if self.terms.sort(t) == super::super::term::BOOL {
-            return t;
-        }
-        let by = self.terms.bv(self.terms.width(t), by);
-        self.terms.bin("bvadd", t, by)
+    /// `base + by * k`. A Boolean never grows, so a round that changes one is not the last.
+    fn line(&mut self, elem: Scalar, base: u64, by: u64, k: T) -> T {
+        let Scalar::Bv(w) = elem else { return self.terms.bool(base == 1) };
+        let (base, by) = (self.terms.bv(w, base), self.terms.bv(w, by));
+        let k = self.terms.resize(k, w, false);
+        let more = self.terms.bin("bvmul", k, by);
+        self.terms.bin("bvadd", base, more)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{changed, grown, plain, Value};
+    use std::sync::Arc;
+
+    #[test]
+    fn an_array_grows_where_its_words_do() {
+        let of = |all: &[(u64, u64)], rest| plain(Value::Words(Arc::new(all.iter().copied().collect()), rest));
+        let (a, b) = (of(&[(1, 5), (2, 7)], 7), of(&[(1, 5), (3, 9)], 7));
+        let by = grown(&a, &b, 255).unwrap();
+        assert_eq!(by, of(&[(3, 2)], 0));
+        assert_eq!(changed(&b, &by, 255, u64::wrapping_add), of(&[(1, 5), (3, 11)], 7));
+        assert_eq!(grown(&a, &of(&[], 8), 255), None);
     }
 }

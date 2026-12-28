@@ -1591,6 +1591,33 @@ fn an_overflow_is_ruled_out_or_reported_by_line() {
     assert!(!found.contains("times overflows here"), "the loop ends early: {found}");
 }
 
+/// No single process gets there: two take turns, or the counter is in an array.
+#[test]
+fn an_overflow_that_takes_turns_or_an_array_is_found_without_running_there() {
+    if !live_z3() {
+        return;
+    }
+    let turns = "shared turn: u8 = 0;\nshared n: u64 = 0;\nproc p { loop {\nload turn until |t| t == 0;\nfetch n += 1;\nstore turn = 1; } }\nproc q { loop {\nload turn until |t| t == 1;\nstore turn = 0; } }";
+    let found = settled(turns, "overflow");
+    assert!(found.starts_with("line 5 after ") && found.contains("`p` and `q` taking turns at lines 8, 9, 4, 5, 6 18446744073709551613 times overflows here"), "{found}");
+    let spins = turns.replace("load turn until |t| t == 0;", "loop { if load turn == 0 { break; } }").replace("load turn until |t| t == 1;", "loop { if load turn == 1 { break; } }");
+    assert!(settled(&spins, "overflow").contains("taking turns"), "{}", settled(&spins, "overflow"));
+    let two = "shared turn: usize = 0;\nshared n: u32 = 0;\nproc p[i in 0..2] { loop {\nload turn until |t| t == i;\nfetch n += 3;\nstore turn = 1 - i; } }";
+    assert!(settled(two, "overflow").contains("2 of `p` taking turns at"), "{}", settled(two, "overflow"));
+    // The other one takes away what the first adds, or ends.
+    assert_eq!(settled(&turns.replace("store turn = 0;", "fetch n -= 1; store turn = 0;"), "overflow").contains("taking turns"), false);
+    assert_eq!(settled(&turns.replace("store turn = 0; }", "store turn = 0; break; }"), "overflow").contains("taking turns"), false);
+    let array = |at: &str, len: &str| format!("shared a: [u32; {len}] = [7; {len}];\nproc p {{ let mut k: usize = 0; loop {{\nfetch a[{at}] += 1;\nif k < 3 {{ k += 1; }} else {{ k = 0; }} }} }}");
+    for (at, len) in [("4", "20"), ("k", "20"), ("k + 2", "6")] {
+        let found = settled(&array(at, len), "overflow");
+        assert!(found.starts_with("line 3 after ") && found.contains("times overflows here"), "{at}: {found}");
+    }
+    let own = "shared x: u8 = 0;\nproc p { let mut s: [u32; 20] = [0; 20]; loop {\nstore x = 1;\ns[5] += 2; } }";
+    assert!(settled(own, "overflow").contains("times overflows here"), "{}", settled(own, "overflow"));
+    let kept = "shared a: [u32; 20] = [7; 20];\nproc p { loop { fetch a[3] += 1;\nstore a[3] = 0; } }";
+    assert!(!settled(kept, "overflow").contains("times overflows here"));
+}
+
 /// Arithmetic outside the steps, with a version that never overflows and one that does for some
 /// value of `N` or some index.
 #[test]
