@@ -693,3 +693,28 @@ fn a_step_that_reads_a_counter_in_a_file_gives_no_verdict() {
     let run = p.run(&format!("{count}shared x: u8 = 0;\nproc p[i in 0..2] {{ let n: u8 = count(); store x = n; }}\ninvariant small: x < 5;\n"), &["check"]);
     assert_eq!(run.code, 0, "{}", run.text);
 }
+
+#[test]
+fn a_check_does_not_wait_for_the_search_of_another() {
+    use std::io::{BufRead, BufReader};
+    let source = "shared x: u64 = 0;\nvariant two;\nmodel small { constraint x < 5; }\nproc p[i in 0..2] { loop { fetch x += if two { 2 } else { 1 }; } }\ninvariant c: x != 9 || !two;\n";
+    let p = Project::new("beside");
+    fs::write(p.0.join("m.dg"), source).unwrap();
+    let mut first = Command::new(env!("CARGO_BIN_EXE_danger"))
+        .current_dir(&p.0)
+        .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .env("DANGER_TARGET_DIR", p.0.join("cache"))
+        .args(["check", "m.dg", "--allow-slow-storage"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(first.stdout.take().unwrap()).lines().map_while(Result::ok);
+    assert!(said.any(|line| line.starts_with("danger check m")), "the search begins");
+    for (args, code) in [(&["check", "--model", "small"][..], 0), (&["check", "--variant", "two", "--model", "small"], 0), (&["check", "--max-states", "300000"], 2)] {
+        let run = p.run(source, args);
+        assert!(run.code == code && !run.text.contains("Waiting for"), "{args:?}: {}", run.text);
+    }
+    assert!(first.try_wait().unwrap().is_none(), "the first search is still on");
+    first.kill().unwrap();
+    first.wait().unwrap();
+}

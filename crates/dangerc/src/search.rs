@@ -123,6 +123,7 @@ const SOON: Duration = Duration::from_millis(1000);
 /// The checker of one generated model, built when it is first needed.
 pub(crate) struct Checker<'s> {
     pub(crate) source: &'s Source,
+    model: Option<String>,
     variants: Vec<String>,
     quick: OnceCell<PathBuf>,
     optimized: OnceCell<PathBuf>,
@@ -133,24 +134,25 @@ pub(crate) struct Checker<'s> {
 type Maker<'s> = Box<dyn Fn() -> Result<PathBuf, String> + 's>;
 
 impl<'s> Checker<'s> {
-    /// The checker of what `source` last generated.
-    pub(crate) fn new(source: &'s Source, variants: &[String]) -> Self {
-        Checker { source, variants: variants.to_vec(), quick: OnceCell::new(), optimized: OnceCell::new(), maker: None }
+    /// The checker of `source` with the values of one `model` block.
+    pub(crate) fn new(source: &'s Source, model: Option<&str>, variants: &[String]) -> Self {
+        Checker { source, model: model.map(str::to_owned), variants: variants.to_vec(), quick: OnceCell::new(), optimized: OnceCell::new(), maker: None }
     }
 
     /// One that is already built.
     pub(crate) fn ready(source: &'s Source, binary: &Path) -> Self {
-        Checker { source, variants: Vec::new(), quick: OnceCell::new(), optimized: OnceCell::from(binary.to_owned()), maker: None }
+        Checker { source, model: None, variants: Vec::new(), quick: OnceCell::new(), optimized: OnceCell::from(binary.to_owned()), maker: Some(Box::new(|| Err("the checker is gone. Check again.".into()))) }
     }
 
     /// One whose unoptimized checker is already built. `maker` builds the optimized one.
     pub(crate) fn drafted(source: &'s Source, variants: &[String], draft: &Path, maker: Maker<'s>) -> Self {
-        Checker { source, variants: variants.to_vec(), quick: OnceCell::from(draft.to_owned()), optimized: OnceCell::new(), maker: Some(maker) }
+        Checker { source, model: None, variants: variants.to_vec(), quick: OnceCell::from(draft.to_owned()), optimized: OnceCell::new(), maker: Some(maker) }
     }
 
     /// Explores one case, with at most `limit` states if there is one.
     pub(crate) fn explore(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<ExploreOutput, String> {
-        if self.optimized.get().is_none() && inv.trace.is_none() && !self.long(case).exists() {
+        let forgotten = self.quick.get().is_some_and(|draft| !draft.is_file());
+        if self.optimized.get().is_none() && !forgotten && inv.trace.is_none() && !self.long(case).exists() {
             if let Some(output) = self.quickly(inv, case, show, limit)? {
                 return Ok(output);
             }
@@ -160,24 +162,26 @@ impl<'s> Checker<'s> {
         }
         let binary = self.built(Tier::Optimized)?;
         let started = Instant::now();
-        let output = local(binary, self.source, inv, case, show, limit, None)?.expect("nothing limits its time");
+        let output = local(&binary, self.source, inv, case, show, limit, None)?.expect("nothing limits its time");
         if started.elapsed() < SOON / 4 && output.report.as_ref().is_some_and(|r| !r.stopped_at_bound() && r.states().is_some_and(|n| n < QUICK)) {
             let _ = std::fs::remove_file(self.long(case));
         }
         Ok(output)
     }
 
-    /// One build serves every case of the same model and variants.
-    fn built(&self, tier: Tier) -> Result<&Path, String> {
+    /// One build serves every case of the same model and variants. Another command may have cleared
+    /// its file away during a long search, and then it is built again under the same name.
+    fn built(&self, tier: Tier) -> Result<PathBuf, String> {
         let cell = if tier == Tier::Quick { &self.quick } else { &self.optimized };
-        if cell.get().is_none() {
-            let made = match &self.maker {
-                Some(make) if tier == Tier::Optimized => make()?,
-                _ => self.source.build_checker(&self.variants, tier)?,
-            };
-            let _ = cell.set(made);
+        if let Some(binary) = cell.get().filter(|binary| binary.is_file()) {
+            return Ok(binary.clone());
         }
-        Ok(cell.get().expect("it was just built"))
+        let made = match &self.maker {
+            Some(make) if tier == Tier::Optimized => make()?,
+            _ => self.source.checker(self.model.as_deref(), &self.variants, tier)?,
+        };
+        let _ = cell.set(made.clone());
+        Ok(made)
     }
 
     /// What an unoptimized checker finds, if it comes to an end soon.
@@ -185,7 +189,7 @@ impl<'s> Checker<'s> {
         let binary = self.built(Tier::Quick)?;
         let asked = limit.or_else(|| bound(inv));
         let most = asked.map_or(QUICK, |n| n.min(QUICK));
-        let Some(output) = local(binary, self.source, inv, case, Show::Nothing, Some(most), Some(SOON))? else { return Ok(None) };
+        let Some(output) = local(&binary, self.source, inv, case, Show::Nothing, Some(most), Some(SOON))? else { return Ok(None) };
         // A search that goes on past a failure does not say that the bound then stopped it.
         let ended = output.report.is_some() && crate::cli::report::interrupted(output.exit_code).is_none()
             && (asked == Some(most) || output.report.as_ref().is_some_and(|r| !r.stopped_at_bound() && r.states().is_some_and(|n| n < most)));
@@ -291,10 +295,8 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
     }
     let failed = |why: String| format!("the program does not run there: {}", why.lines().next().unwrap_or_default());
     let explore = |there: &Source, model: Option<String>| -> Result<Vec<String>, String> {
-        let _lock = crate::home::lock(&there.crate_dir).map_err(failed)?;
-        there.generate(model.as_deref()).map_err(failed)?;
         let case = Case { mode: if inv.fine { "fine" } else { "coarse" }, variants: inv.variants.clone(), model, spec: None, expected: Verdict::Pass };
-        let output = Checker::new(there, &inv.variants).explore(inv, &case, Show::Nothing, Some(AGAIN)).map_err(failed)?;
+        let output = Checker::new(there, case.model.as_deref(), &inv.variants).explore(inv, &case, Show::Nothing, Some(AGAIN)).map_err(failed)?;
         Ok(output.report.map_or_else(Vec::new, |report| report.broken()))
     };
     let mut own = source.program.clone();

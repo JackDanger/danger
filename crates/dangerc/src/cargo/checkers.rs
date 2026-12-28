@@ -18,12 +18,14 @@ pub(crate) struct Batch {
     runtime: PathBuf,
     shared: PathBuf,
     jobs: BTreeMap<String, Job>,
-    // Keep the workspace, generated sources and outputs stable until the
-    // last replay has exited, including concurrent check/test invocations.
-    _lock: std::fs::File,
+    /// Held until each checker is built, and to the end if Cargo built one: its next build would
+    /// replace the file.
+    lock: Option<std::fs::File>,
 }
 
 struct Job {
+    /// The generated checker. Another run may write another over its file.
+    text: String,
     features: Vec<String>,
     weak: bool,
     /// Quick to build, and slow to explore.
@@ -46,7 +48,7 @@ impl Batch {
             runtime,
             shared,
             jobs: BTreeMap::new(),
-            _lock: lock,
+            lock: Some(lock),
         })
     }
 
@@ -75,6 +77,7 @@ impl Batch {
         self.jobs.insert(
             id.clone(),
             Job {
+                text: generated.checker,
                 features,
                 weak: generated.weak,
                 draft: None,
@@ -101,7 +104,11 @@ impl Batch {
         if inv.verbose && count > 0 {
             eprintln!("danger: checker build (rustc, {count} targets) {:.2} s", started.elapsed().as_secs_f64());
         }
-        self.with_cargo(inv)
+        self.with_cargo(inv)?;
+        if self.jobs.values().all(|job| job.binary.is_none()) {
+            self.lock = None;
+        }
+        Ok(())
     }
 
     fn source(&self, id: &str) -> PathBuf {
@@ -115,6 +122,8 @@ impl Batch {
     /// The checker of one model for a long search.
     fn optimized(&self, id: &str) -> Option<PathBuf> {
         let (job, source) = (&self.jobs[id], self.source(id));
+        let _lock = if self.lock.is_none() { Some(home::lock(&self.root).ok()?) } else { None };
+        write_if_changed(&source, &job.text).ok()?;
         match self.quick(id, job, &source, Made::Fast).build() {
             Built::Checker(binary, _) => Some(binary),
             Built::Refused(_) | Built::Unknown => None,

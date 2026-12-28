@@ -75,16 +75,9 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     }
     println!("  Each checker explores schedules for 2 workers × 2 increments.");
     println!("  Rule  {bold}nothing_lost{reset}  →  the final count must be 4.\n");
-    let _lock = if packaged.is_none() {
-        let lock = crate::home::lock(&source.crate_dir)?;
-        source.generate(None)?;
-        Some(lock)
-    } else {
-        None
-    };
     let build = |index: usize, variants: &[String]| match &packaged {
         Some(paths) => Ok(paths[index].clone()),
-        None => source.build_checker(variants, crate::Tier::Quick),
+        None => source.checker(None, variants, crate::Tier::Quick),
     };
     let safe = check(&build(0, &[])?, Verdict::Pass)?;
     let states = safe.lines().find_map(|line| {

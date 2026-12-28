@@ -451,7 +451,7 @@ impl Source {
         Ok(())
     }
 
-    fn drive_native(&self, invocation: &Invocation) -> Result<ExitCode, String> {
+    fn drive_native(&self, invocation: &Invocation, lock: std::fs::File) -> Result<ExitCode, String> {
         self.known_variants(&invocation.variants)?;
         let backend = invocation.backend.unwrap_or(Backend::Rustc);
         let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
@@ -493,6 +493,8 @@ impl Source {
         if draft {
             remember_if_long(slow);
         }
+        // Windows cannot replace a program that runs, so there the next build waits for it.
+        let _running = cfg!(windows).then_some(lock);
         backend::run_program(&output, backend, target, &invocation.passthrough)
     }
 
@@ -555,6 +557,15 @@ impl Source {
         let located = |e: diag::Error| located(&self.display, &self.text, e);
         let program = helpers::with_sources(&self.program, &self.file).map_err(located)?;
         hidden::refuse(&program.for_build(ast::Only::Model)).map_err(located)
+    }
+
+    /// The checker of the program with the values of `model`. The lock ends with the build, so that
+    /// others can build while this one's search runs. The file's name says what is in it, so theirs
+    /// never takes its place.
+    fn checker(&self, model: Option<&str>, variants: &[String], tier: Tier) -> Result<PathBuf, String> {
+        let _lock = home::lock(&self.crate_dir)?;
+        self.generate(model)?;
+        self.build_checker(variants, tier)
     }
 
     fn build_checker(&self, variants: &[String], tier: Tier) -> Result<PathBuf, String> {
@@ -621,7 +632,7 @@ impl Source {
             eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
         }
         let binary = target_dir.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-        Ok(checker_cache::executable(&self.crate_dir, binary))
+        Ok(checker_cache::executable(&self.crate_dir, quick.keep(&binary).unwrap_or(binary)))
     }
 }
 
@@ -1066,7 +1077,6 @@ fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String>
 fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, analysis: Option<&formal::Analysis>) -> Result<ExitCode, String> {
     source.show_timings = invocation.verbose;
     source.validate_case(&invocation.variants, invocation.model.as_deref(), invocation.spec.as_deref())?;
-    let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
     let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
     if invocation.command == "test" {
         return suite::file(invocation, &source);
@@ -1102,20 +1112,24 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
     if invocation.prove && matches!(invocation.command.as_str(), "build" | "run") {
         source.facts = facts::Facts::prove(invocation, &source)?;
     }
-    source.generate(invocation.model.as_deref()).map_err(|message| {
+    let explained = |message| {
         if source.program.unwinds {
             format!("experimental unwind program. The local frontend cannot lower this source.\n{message}")
         } else { message }
-    })?;
-    if invocation.command == "emit" {
-        println!("{}", source.crate_dir.display());
-        return Ok(ExitCode::SUCCESS);
+    };
+    if invocation.command != "check" {
+        let lock = home::lock(&source.crate_dir)?;
+        source.generate(invocation.model.as_deref()).map_err(explained)?;
+        if invocation.command == "emit" {
+            println!("{}", source.crate_dir.display());
+            return Ok(ExitCode::SUCCESS);
+        }
+        return source.drive_native(invocation, lock);
     }
-    if matches!(invocation.command.as_str(), "build" | "run") {
-        return source.drive_native(invocation);
-    }
+    // What is wrong with the program is said before anything of a search.
+    source.lower(invocation.model.as_deref(), false).map_err(explained)?;
     cli::report::local_intro(invocation, &source);
-    let checker = search::Checker::new(&source, &invocation.variants);
+    let checker = search::Checker::new(&source, invocation.model.as_deref(), &invocation.variants);
     let case = cli::report::Case::selected(invocation);
     let show = if invocation.json { search::Show::Nothing } else { search::Show::Everything };
     if !invocation.prove {

@@ -228,7 +228,7 @@ fn file_cases(
     }
     let mut weak = false;
     let mut previous: Option<&Case> = None;
-    let mut checker = Checker::new(source, &[]);
+    let mut checker = Checker::new(source, None, &[]);
     for case in &cases {
         let started = Instant::now();
         let progress = report.checking(case);
@@ -236,12 +236,12 @@ fn file_cases(
             // Atomicity is a runtime option. Coarse and fine tests of
             // the same generated model and features use one executable.
             if previous.is_none_or(|last| last.model != case.model) {
-                weak |= source.generate(case.model.as_deref())?;
+                weak |= source.lower(case.model.as_deref(), false)?.weak;
             }
             if previous
                 .is_none_or(|last| last.model != case.model || last.variants != case.variants)
             {
-                checker = Checker::new(source, &case.variants);
+                checker = Checker::new(source, case.model.as_deref(), &case.variants);
             }
             previous = Some(case);
             local_check(&checker, inv, case, progress.0)?

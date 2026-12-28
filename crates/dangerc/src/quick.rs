@@ -67,13 +67,12 @@ impl Quick<'_> {
     fn checker(&self) -> Option<Built> {
         let text = std::fs::read_to_string(self.source).ok()?;
         let runtime = Runtime::of(self.runtime, self.shared)?;
-        // The name says all that went into the file, so two commands never disagree about it.
-        let options = self.options();
-        let key = sha256_bytes(format!("{}\n{options:?}\n{}\n{text}", runtime.library.display(), self.variants.join("\n")).as_bytes());
         let dir = self.dir();
-        let binary = dir.join(format!("{}-{}{}", self.name, &key[..16], std::env::consts::EXE_SUFFIX));
+        let binary = self.named(&runtime.library.display().to_string(), &text);
         let whole = crate::native_cache::says_all(&text);
         if whole && binary.is_file() {
+            // Young again, so that nobody forgets it before it starts.
+            let _ = std::fs::File::open(&binary).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             return Some(Built::Checker(binary, String::new()));
         }
         let own = Own::new(&dir)?;
@@ -92,6 +91,24 @@ impl Quick<'_> {
         self.forget_older(&dir);
         std::fs::rename(&made, &binary).ok()?;
         Some(Built::Checker(binary, said))
+    }
+
+    /// The name says all that went into the file, so two commands never disagree about it.
+    fn named(&self, built_with: &str, text: &str) -> PathBuf {
+        let key = sha256_bytes(format!("{built_with}\n{:?}\n{}\n{text}", self.options(), self.variants.join("\n")).as_bytes());
+        self.dir().join(format!("{}-{}{}", self.name, &key[..16], std::env::consts::EXE_SUFFIX))
+    }
+
+    /// Keeps what Cargo built under such a name, since Cargo has one for all variants.
+    pub(crate) fn keep(&self, built: &Path) -> Option<PathBuf> {
+        let kept = self.named(&sha256_bytes(&std::fs::read(built).ok()?), "");
+        std::fs::create_dir_all(self.dir()).ok()?;
+        self.forget_older(&self.dir());
+        let own = Own::new(&self.dir())?;
+        let copy = own.0.join("checker");
+        std::fs::copy(built, &copy).ok()?;
+        std::fs::rename(&copy, &kept).ok()?;
+        Some(kept)
     }
 
     fn dir(&self) -> PathBuf {
