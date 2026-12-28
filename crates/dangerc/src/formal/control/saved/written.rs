@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::super::eval::{ProcShape, Val};
-use super::super::facts::{choices, view, Arith, Atom, End, Fact, Order, Said, Shape, View, Who, Word};
+use super::super::facts::{choices, view, Arith, Atom, End, Fact, Order, Said, Shape, View, Who, Word, OWN};
 use super::super::mail::{readings, scalars, words, Family, Seen, Side, BEHIND, HEADER};
 use super::super::steps::witness::ghostly;
 use super::super::steps::System;
@@ -39,6 +39,14 @@ impl Names {
 
     pub fn role(&self, k: usize) -> &str {
         &self.roles[k]
+    }
+
+    /// The array at `path`, which may be a local of the process in `slot`.
+    fn array(&self, terms: &Terms, system: &System<'_>, slot: Option<usize>, path: &str) -> String {
+        match path.strip_prefix(OWN).zip(slot) {
+            Some((own, slot)) => local(&self.process(terms, system, slot, 0), own),
+            None => path.to_owned(),
+        }
     }
 
     /// The process in `slot`, which plays `role` if its set is too large to name each member.
@@ -295,7 +303,7 @@ impl Writer<'_, '_> {
             Word::Local(_, name) if of_network(name) => Some(if name.starts_with("__waiting(") { Shape::Int(64, false) } else { Shape::Bool }),
             Word::Local(role, name) => self.view.slots[self.picked[*role]].locals.get(name).map(|l| l.1),
             Word::Cell(_) => Some(Shape::Int(64, false)),
-            Word::At(array, _) => self.view.arrays.get(array).map(|row| row.shape),
+            Word::At(array, _) => self.view.row(array, self.picked.first().copied()).map(|row| row.shape),
             Word::Number(_) => None,
             Word::Part(k) => {
                 let world = &self.system.world;
@@ -345,6 +353,7 @@ impl Writer<'_, '_> {
             Word::At(array, index) => {
                 let at = self.word(index, Some(Shape::Int(64, false)))?;
                 let (base, rest) = array.split_once("[]")?;
+                let base = &self.names.array(self.terms, system, self.picked.first().copied(), base);
                 if !matches!(**index, Word::Cell(k) if self.fact.cells.get(k) == Some(array)) {
                     self.when.push(format!("{at} < {base}.len()"));
                 }
@@ -556,10 +565,14 @@ fn texts(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Opti
     if let Some(said) = &fact.said {
         body = format!("forall {} in {} {{ {body} }}", w.message(said, said.seen, true)?, said.seen.word());
     }
-    let mut out = quantified(system, names, &sets, body);
-    for (k, array) in fact.cells.iter().enumerate().rev() {
-        let base = array.split_once("[]")?.0;
-        out = format!("forall {} in 0..{base}.len() {{ {out} }}", names.role(fact.who.len() + k));
-    }
+    let (own, shared): (Vec<_>, Vec<_>) = fact.cells.iter().enumerate().partition(|(_, array)| array.starts_with(OWN));
+    let over = |mut out: String, arrays: Vec<(usize, &String)>| {
+        for (k, array) in arrays.into_iter().rev() {
+            let base = names.array(terms, system, w.picked.first().copied(), array.split_once("[]")?.0);
+            out = format!("forall {} in 0..{base}.len() {{ {out} }}", names.role(fact.who.len() + k));
+        }
+        Some(out)
+    };
+    let out = over(quantified(system, names, &sets, over(body, own)?), shared)?;
     super::Fact::parse(&out).is_ok().then_some((out, ranges))
 }

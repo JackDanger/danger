@@ -64,7 +64,7 @@ fn leaves(now: &View, v: &View, state: &State) -> Vec<Option<T>> {
     for (k, slot) in now.slots.iter().enumerate() {
         out.push(Some(state.slots[k].pc));
         out.extend(slot.locals.keys().map(|n| v.slots[k].locals.get(n).map(|l| l.0)));
-        out.extend(slot.arrays.keys().map(|n| v.slots[k].arrays.get(n).copied()));
+        out.extend(slot.arrays.keys().map(|n| v.slots[k].arrays.get(n).and_then(Row::whole)));
     }
     out
 }

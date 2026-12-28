@@ -145,6 +145,29 @@ fn a_proof_names_the_claims_that_it_never_looked_at() {
     }
 }
 
+/// No claim names the array, which is too long to be taken apart into its elements.
+#[test]
+fn a_long_array_of_a_process_is_read_off_the_runs() {
+    for (ty, value, other) in [("u8", "0", "1"), ("i32", "-3", "3"), ("bool", "true", "false")] {
+        let source = |last: &str| format!("shared a: {ty} = {value};\nproc p {{\n    let mut s: [{ty}; 20] = [{value}; 20];\n    store a = s[1];\n    s[7] = {last};\n    store a = s[7];\n}}\ninvariant same: a == {value};\n");
+        let dir = Dir::new(&format!("long-{ty}"), &source(value));
+        dir.prove(&[], 0);
+        dir.prove(&["--check"], 0);
+        Dir::new(&format!("long-{ty}-other"), &source(other)).prove(&[], 1);
+    }
+    let filled = |first: &str| {
+        format!(
+            "param N: usize = 4;\nmodel {{ constraint N <= 6; }}\nshared a: u32 = 1;\nproc p[w in 0..2] {{\n    let mut s: [u32; N] = [0; N];\n    let mut i: usize = {first};\n    \
+             loop {{ if i >= N {{ break; }} s[i] = 1; i += 1; store a = 1; }}\n    let mut k: usize = 0;\n    loop {{ if k == N {{ break; }} store a = s[k]; k += 1; }}\n}}\ninvariant one: a == 1;\n"
+        )
+    };
+    let dir = Dir::new("filled", &filled("0"));
+    let text = dir.prove(&[], 0);
+    assert!(text.contains(".s[c] == 1"), "{text}");
+    dir.prove(&["--check"], 0);
+    Dir::new("half-filled", &filled("1")).prove(&[], 1);
+}
+
 /// Both solvers have to say the same of every question. A script stands in for the other one.
 #[cfg(unix)]
 #[test]

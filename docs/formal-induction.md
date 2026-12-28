@@ -566,6 +566,7 @@ small runs, tries them all at once and keeps those that the proof needs:
 | Words close to each other | `sent.wrapping_sub(taken) <= 4` |
 | One remainder | `n % 2 == 0` |
 | As many processes at a place as a word says | `((0..N).filter(\|i\| p[*i].at(cs)).count() as u64) == inside` |
+| What a long array of a process holds, whole or up to an index | `forall c in 0..p[b].s.len() { p[b].s[c] == 1 \|\| p[b].i <= c }` |
 
 Each holds everywhere, wherever a flag has one value, or wherever a process is
 at one place. When `next:` ends in `--try 'FACT'`, none of this was enough and

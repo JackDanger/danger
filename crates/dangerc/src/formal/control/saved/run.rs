@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::super::eval::Val;
-use super::super::facts::{reads, unknown, view, View};
+use super::super::facts::{reads, unknown, view, Row, View};
 use super::super::steps::{System, Transition};
 use super::super::term::{Env, Known as _, Memo, Scalar, Sort, Terms, Value, T};
 use super::stuck;
@@ -55,7 +55,7 @@ fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<Optio
     for (k, slot) in like.slots.iter().enumerate() {
         out.push(Some(state.slots[k].pc));
         out.extend(slot.locals.keys().map(|n| v.slots[k].locals.get(n).map(|l| l.0)));
-        out.extend(slot.arrays.keys().map(|n| v.slots[k].arrays.get(n).copied()));
+        out.extend(slot.arrays.keys().map(|n| v.slots[k].arrays.get(n).and_then(Row::whole)));
     }
     out
 }

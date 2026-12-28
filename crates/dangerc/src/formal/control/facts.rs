@@ -25,7 +25,8 @@ pub enum Word {
     Local(usize, String),
     /// The array cell that a quantified name stands for.
     Cell(usize),
-    /// An element of the array whose path has `[]` where the index goes.
+    /// An element of the array whose path has `[]` where the index goes. A path that starts with
+    /// [`OWN`] is that of a local of the fact's first process.
     At(String, Box<Word>),
     Number(u64),
     Param(String),
@@ -62,6 +63,9 @@ pub struct Said {
     pub flag: Option<(usize, bool)>,
     pub end: End,
 }
+
+/// How the path of an array begins that is a local of the first process a fact names.
+pub const OWN: char = '@';
 
 /// The messages and set elements about which a step is asked, by kind.
 pub type Keys = BTreeMap<String, Vec<Vec<T>>>;
@@ -152,15 +156,23 @@ impl Word {
 }
 
 impl Word {
+    /// Whether `test` holds of the word or of a part of it.
+    pub fn any(&self, test: &dyn Fn(&Word) -> bool) -> bool {
+        test(self)
+            || match self {
+                Word::At(_, w) | Word::Wide(w, _) | Word::Sized(w, _) => w.any(test),
+                Word::Op(_, a, b) => a.any(test) || b.any(test),
+                Word::Sum(more, less) => more.iter().chain(less).any(|w| w.any(test)),
+                _ => false,
+            }
+    }
+
     fn reads(&self, role: usize) -> bool {
-        match self {
+        self.any(&|w| match w {
             Word::Local(k, _) => *k == role,
-            Word::At(_, index) => index.reads(role),
-            Word::Op(_, a, b) => a.reads(role) || b.reads(role),
-            Word::Wide(w, _) | Word::Sized(w, _) => w.reads(role),
-            Word::Sum(more, less) => more.iter().chain(less).any(|w| w.reads(role)),
+            Word::At(array, _) => role == 0 && array.starts_with(OWN),
             _ => false,
-        }
+        })
     }
 }
 
@@ -239,12 +251,19 @@ pub struct Row {
     pub shape: Shape,
 }
 
+impl Row {
+    /// The term that holds every element, if one does.
+    pub fn whole(&self) -> Option<T> {
+        if let Cells::Words { words, .. } = self.cells { Some(words) } else { None }
+    }
+}
+
 pub struct SlotView {
     pub exists: T,
     pub pc: T,
     pub locals: Leaves,
     /// The arrays that one term holds whole.
-    pub arrays: BTreeMap<String, T>,
+    pub arrays: BTreeMap<String, Row>,
 }
 
 /// The scalars of a state by path, and its arrays.
@@ -257,6 +276,14 @@ pub struct View {
 }
 
 impl View {
+    /// The array at `path`, for a fact whose first process is in `slot`.
+    pub fn row(&self, path: &str, slot: Option<usize>) -> Option<&Row> {
+        match path.strip_prefix(OWN) {
+            Some(own) => self.slots[slot?].arrays.get(own),
+            None => self.arrays.get(path),
+        }
+    }
+
     /// The arrays that one term holds whole, by the name of the array itself.
     pub fn whole(&self) -> BTreeMap<&str, (T, Shape)> {
         let words = |row: &Row| if let Cells::Words { words, .. } = row.cells { Some((words, row.shape)) } else { None };
@@ -378,8 +405,7 @@ pub fn view(terms: &Terms, state: &State) -> View {
                 flatten(name, v, (&mut locals, &mut found));
             }
             sized(terms, &mut locals);
-            let whole = |(name, row): (String, Row)| if let Cells::Words { words, .. } = row.cells { Some((name, words)) } else { None };
-            SlotView { exists: s.exists, pc: s.pc, locals, arrays: found.into_iter().filter_map(whole).collect() }
+            SlotView { exists: s.exists, pc: s.pc, locals, arrays: found.into_iter().collect() }
         })
         .collect();
     let mut held = BTreeMap::new();
@@ -417,7 +443,7 @@ pub fn unknown(terms: &Terms, state: &State, nexts: &[&State]) -> Set {
         now.maps.iter().for_each(|(k, t)| put(k, *t, next.maps.get(k).copied()));
         for (a, b) in now.slots.iter().zip(&next.slots) {
             a.locals.iter().for_each(|(k, l)| put(k, l.0, b.locals.get(k).map(|l| l.0)));
-            a.arrays.iter().for_each(|(k, t)| put(k, *t, b.arrays.get(k).copied()));
+            a.arrays.iter().for_each(|(k, row)| row.whole().into_iter().for_each(|t| put(k, t, b.arrays.get(k).and_then(Row::whole))));
         }
     }
     while !out.is_empty() {
@@ -452,7 +478,7 @@ impl Reader<'_> {
             Word::Cell(k) => (*self.cells.get(*k)?, Shape::Int(64, false)),
             Word::At(array, index) => {
                 let index = self.word(terms, index, Some(Shape::Int(64, false)))?.0;
-                let row = self.view.arrays.get(array)?;
+                let row = self.view.row(array, self.picked.first().copied())?;
                 let t = match &row.cells {
                     Cells::Words { words, .. } => terms.select(*words, index),
                     Cells::Parts(parts) => {
@@ -627,7 +653,7 @@ impl Reader<'_> {
             any.extend(self.unsaid(terms, said)?);
         }
         for (cell, array) in self.cells.iter().zip(&fact.cells) {
-            let len = match &self.view.arrays.get(array)?.cells {
+            let len = match &self.view.row(array, self.picked.first().copied())?.cells {
                 Cells::Words { len, .. } => *len,
                 Cells::Parts(parts) => terms.bv(64, parts.len() as u64),
             };

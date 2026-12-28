@@ -28,7 +28,7 @@ use std::sync::Mutex;
 pub use self::builtin::{breaks, Builtin, Gap, Id};
 use super::cover::{Cover, Implied, Stated};
 use super::eval::{Eval, Kind, Offered, Reached, Reading, Site, State, Val};
-use super::facts::{cell_choices, choices, view, watched, Atom, Cells, Fact, Keys, Order, Reader, Row, Told, View, Word};
+use super::facts::{cell_choices, choices, view, watched, Atom, Cells, Fact, Keys, Order, Reader, Row, Told, View, Word, OWN};
 use super::mail::{group, Seen};
 use super::saved::reduce::{self, Kept, Written};
 use super::saved::run::{self, Run};
@@ -77,7 +77,7 @@ fn words(row: &Row) -> Option<T> {
 
 fn all_instances(terms: &mut Terms, system: &System<'_>, view: &View, fact: &Fact, at: &[T]) -> Option<Vec<T>> {
     let mut out = Vec::new();
-    let each: Vec<T> = match fact.cells.first().map(|a| view.arrays.get(a).map(|row| &row.cells)) {
+    let each: Vec<T> = match fact.cells.first().filter(|a| !a.starts_with(OWN)).map(|a| view.arrays.get(a).map(|row| &row.cells)) {
         Some(None) => return None,
         Some(Some(Cells::Parts(parts))) => (0..parts.len() as u64).map(|k| terms.bv(64, k)).collect(),
         _ => at.to_vec(),

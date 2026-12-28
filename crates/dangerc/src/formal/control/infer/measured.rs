@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use super::super::facts::{reads, watched, Arith, Atom, Fact, Order, Reader, Shape, Who, Word};
+use super::super::facts::{reads, view, watched, Arith, Atom, Cells, Fact, Order, Reader, Row, Shape, SlotView, Who, Word, OWN};
 use super::super::saved::written::hidden;
 use super::super::solver::Halt;
 use super::super::term::{Memo, Value, T};
@@ -22,6 +22,11 @@ const MOST: usize = 6000;
 const FACTOR: u64 = 4;
 /// The numbers up to this one count as numbers of the program.
 const PLAIN: u64 = 4;
+/// The cells of a process's own array that are read in each state.
+const CELLS: u64 = 4;
+/// The words of a context that has a cell, and the locals that may part the cells.
+const BESIDE: usize = 16;
+const PARTED: usize = 2;
 
 /// Where the states of a context are taken: with a process at a place, or with a flag of one value.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,6 +34,8 @@ enum Context {
     Always,
     Flag(String, bool),
     At(Who, u64),
+    /// The same, at the cells of the process's own array, or at those before the index that the word is.
+    Cell(Who, u64, String, Option<Word>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,14 +46,35 @@ struct Column {
     param: bool,
 }
 
-/// A term for each column, for the process that plays the part.
+/// A process that may play the part, and the term that each column has there.
+struct Part {
+    slot: Option<usize>,
+    terms: Vec<T>,
+    /// For a [`Context::Cell`], whether the cell counts, and the element there.
+    cell: Option<(T, T)>,
+}
+
 struct Table {
     context: Context,
     columns: Vec<Column>,
-    /// For each process that may play the part, its slot and the terms.
-    terms: Vec<(Option<usize>, Vec<T>)>,
+    parts: Vec<Part>,
+    /// The values that the element of a [`Context::Cell`] had, and whether it is a flag.
+    elements: BTreeSet<u64>,
+    flag: bool,
     rows: Vec<Vec<u64>>,
     seen: HashSet<Vec<u64>>,
+}
+
+fn element(array: &str) -> Word {
+    Word::At(array.into(), Box::new(Word::Cell(0)))
+}
+
+impl Table {
+    /// That the element always has one value.
+    fn constant(&self, element: Word) -> Option<Atom> {
+        let value = *self.elements.first().filter(|_| self.elements.len() == 1)?;
+        Some(if self.flag { Atom::Is(element, value == 1) } else { Atom::Compare(Order::Eq, element, Word::Number(value)) })
+    }
 }
 
 impl Search<'_, '_> {
@@ -69,15 +97,21 @@ impl Search<'_, '_> {
                         continue;
                     }
                 }
-                for (slot, terms) in &table.terms {
-                    if let (Some(slot), Context::At(_, at)) = (slot, &table.context) {
-                        let slot = &self.system.state.slots[*slot];
+                for part in &table.parts {
+                    if let (Some(slot), Context::At(_, at) | Context::Cell(_, at, ..)) = (part.slot, &table.context) {
+                        let slot = &self.system.state.slots[slot];
                         let mut word = |t| self.terms.word(t, &mut memo, &mut Value::zero);
                         if word(slot.exists) == 0 || word(slot.pc) != *at {
                             continue;
                         }
                     }
-                    let row: Vec<u64> = terms.iter().map(|t| self.terms.word(*t, &mut memo, &mut Value::zero)).collect();
+                    if let Some((counts, element)) = part.cell {
+                        if self.terms.word(counts, &mut memo, &mut Value::zero) == 0 {
+                            continue;
+                        }
+                        table.elements.insert(self.terms.word(element, &mut memo, &mut Value::zero));
+                    }
+                    let row: Vec<u64> = part.terms.iter().map(|t| self.terms.word(*t, &mut memo, &mut Value::zero)).collect();
                     if table.seen.insert(row.clone()) {
                         table.rows.push(row);
                     }
@@ -91,6 +125,11 @@ impl Search<'_, '_> {
         for table in &tables {
             let found = relations(&table.columns, &table.rows).into_iter().chain(bounds(&table.columns, &table.rows, all.then_some(&numbers)));
             let mut found: Vec<Atom> = found.filter(|a| !always.contains(a)).collect();
+            if let Context::Cell(_, _, array, _) = &table.context {
+                let element = element(array);
+                found.retain(|a| matches!(a, Atom::Compare(_, a, b) if [a, b].iter().any(|w| w.any(&|w| *w == element))));
+                found.extend(table.constant(element));
+            }
             found.truncate(EACH);
             if table.context == Context::Always {
                 always.extend(found.iter().cloned());
@@ -98,6 +137,10 @@ impl Search<'_, '_> {
             out.extend(found.into_iter().map(|atom| match &table.context {
                 Context::Always => Fact::new(Vec::new(), Vec::new(), vec![atom]),
                 Context::Flag(name, wanted) => Fact::new(Vec::new(), Vec::new(), vec![Atom::Is(Word::Global(name.clone()), !wanted), atom]),
+                Context::Cell(who, at, array, before) => {
+                    let away = before.iter().map(|end| Atom::Compare(Order::Le, end.clone(), Word::Cell(0)));
+                    Fact::new(vec![*who], vec![array.clone()], [Atom::Here(0, *at, false)].into_iter().chain(away).chain([atom]).collect())
+                }
                 Context::At(who, at) => Fact::new(vec![*who], Vec::new(), vec![Atom::Here(0, *at, false), atom]),
             }));
         }
@@ -115,7 +158,7 @@ impl Search<'_, '_> {
 
     fn tables(&mut self) -> Vec<Table> {
         let system = self.system;
-        let view = watched(&mut self.terms, system, &system.state);
+        let seen = watched(&mut self.terms, system, &system.state);
         let column = |word: Word, shape: Shape, param| match shape {
             Shape::Bool => Some(Column { word, width: 1, param }),
             Shape::Int(width, false) if width <= 64 => Some(Column { word, width, param }),
@@ -123,7 +166,7 @@ impl Search<'_, '_> {
         };
         let simple = |name: &str| !name.contains(".unwrap") && !name.contains(" variant");
         let mut shared: Vec<Column> = system.params.iter().filter_map(|(name, t, _)| column(Word::Param(name.clone()), Shape::Int(self.terms.width(*t), false), true)).collect();
-        let globals = view.globals.iter().filter(|(n, l)| simple(n) && !hidden(system, n) && !reads(&self.terms, l.0, &self.unknown));
+        let globals = seen.globals.iter().filter(|(n, l)| simple(n) && !hidden(system, n) && !reads(&self.terms, l.0, &self.unknown));
         shared.extend(globals.filter_map(|(n, l)| column(Word::Global(n.clone()), l.1, false)));
         let divisors: Vec<Word> = self.divisors();
         let mut tables = vec![(Context::Always, vec![None], shared.clone())];
@@ -139,36 +182,88 @@ impl Search<'_, '_> {
         }
         for (who, slots) in parts {
             let slot = slots[0].unwrap_or(0);
-            let (set, own) = (system.state.slots[slot].set, &view.slots[slot]);
+            let (set, own) = (system.state.slots[slot].set, &seen.slots[slot]);
             let kept = |n: &str, t: T| simple(n) && (!n.starts_with("__") || t == system.state.slots[slot].index) && !reads(&self.terms, t, &self.unknown);
             let locals: Vec<Column> = own.locals.iter().filter(|(n, l)| kept(n, l.0)).filter_map(|(n, l)| column(Word::Local(0, n.clone()), l.1, false)).collect();
-            let cells = view.arrays.iter().flat_map(|(array, row)| {
+            let cells = seen.arrays.iter().flat_map(|(array, row)| {
                 let indexes = locals.iter().filter(|c| c.width == 64);
                 indexes.filter_map(move |c| column(Word::At(array.clone(), Box::new(c.word.clone())), row.shape, false))
             });
-            let mut all: Vec<Column> = shared.iter().cloned().chain(locals.iter().cloned()).chain(cells).collect();
+            let named = self.named_cells(slot, own);
+            let index = |c: &&Column| named.contains(&own.locals.get(match &c.word { Word::Local(_, n) => n, _ => return false }).map(|l| l.0).unwrap_or_default());
+            let indexes: Vec<Word> = locals.iter().filter(|c| c.width == 64).filter(index).map(|c| c.word.clone()).take(PARTED).collect();
+            let numbers: Vec<Word> = named.iter().filter_map(|t| self.terms.as_bv(*t)).map(Word::Number).collect();
+            let owned: Vec<Column> = own.arrays.iter().flat_map(|(array, row)| {
+                let at = numbers.iter().chain(&indexes);
+                at.filter_map(move |w| column(Word::At(format!("{OWN}{array}"), Box::new(w.clone())), row.shape, false))
+            }).collect();
+            let mut all: Vec<Column> = shared.iter().cloned().chain(locals.iter().cloned()).chain(owned).chain(cells).collect();
             all.truncate(COLUMNS);
             let boundary = system.locations[set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
-            tables.extend(boundary.chain([system.world.procs[set].done]).map(|at| (Context::At(who, at), slots.clone(), all.clone())));
+            for at in boundary.chain([system.world.procs[set].done]) {
+                tables.push((Context::At(who, at), slots.clone(), all.clone()));
+                for (array, row) in &own.arrays {
+                    let array = format!("{OWN}{array}");
+                    let mut beside: Vec<Column> = column(element(&array), row.shape, false).into_iter().collect();
+                    beside.push(Column { word: Word::Cell(0), width: 64, param: false });
+                    beside.extend(locals.iter().chain(&shared).cloned());
+                    beside.truncate(BESIDE);
+                    let ends = [None].into_iter().chain(indexes.iter().cloned().map(Some));
+                    tables.extend(ends.map(|end| (Context::Cell(who, at, array.clone(), end), slots.clone(), beside.clone())));
+                }
+            }
         }
         let mut out = Vec::new();
         for (context, slots, mut columns) in tables {
-            for divisor in &divisors {
+            for divisor in divisors.iter().filter(|_| !matches!(context, Context::Cell(..))) {
                 let wide = |c: &&Column| !c.param && c.width > 1 && matches!(c.word, Word::Global(_) | Word::Local(..));
                 let rests: Vec<Column> = columns.iter().filter(wide).map(|c| Column { word: Word::Op(Arith::Rem, Box::new(c.word.clone()), Box::new(divisor.clone())), ..c.clone() }).collect();
                 columns.extend(rests);
             }
-            let mut read = |slot: Option<usize>, word: &Word, width: u32| {
+            let mut read = |slot: Option<usize>, word: &Word, width: u32, cell: &[T]| {
                 let picked: Vec<usize> = slot.into_iter().collect();
                 let shape = if width == 1 { Shape::Bool } else { Shape::Int(width, false) };
-                Reader { system, view: &view, picked: &picked, cells: &[], told: None }.word(&mut self.terms, word, Some(shape)).filter(|(_, s)| *s == shape).map(|(t, _)| t)
+                Reader { system, view: &seen, picked: &picked, cells: cell, told: None }.word(&mut self.terms, word, Some(shape)).filter(|(_, s)| *s == shape).map(|(t, _)| t)
             };
-            columns.retain(|c| slots.iter().all(|s| read(*s, &c.word, c.width).is_some()));
+            columns.retain(|c| slots.iter().all(|s| read(*s, &c.word, c.width, &[0]).is_some()));
             columns.truncate(COLUMNS);
-            let terms = slots.iter().map(|s| (*s, columns.iter().filter_map(|c| read(*s, &c.word, c.width)).collect())).collect();
-            out.push(Table { context, columns, terms, rows: Vec::new(), seen: HashSet::new() });
+            let Context::Cell(_, _, array, end) = &context else {
+                let parts = slots.iter().map(|s| Part { slot: *s, terms: columns.iter().filter_map(|c| read(*s, &c.word, c.width, &[])).collect(), cell: None }).collect();
+                out.push(Table { context, columns, parts, elements: BTreeSet::new(), flag: false, rows: Vec::new(), seen: HashSet::new() });
+                continue;
+            };
+            let (mut parts, mut flag) = (Vec::new(), false);
+            for (slot, cell) in slots.iter().flat_map(|s| (0..CELLS).map(move |cell| (*s, cell))) {
+                let cell = self.terms.bv(64, cell);
+                let picked: Vec<usize> = slot.into_iter().collect();
+                let reader = Reader { system, view: &seen, picked: &picked, cells: &[cell], told: None };
+                let Some((element, shape)) = reader.word(&mut self.terms, &element(array), None) else { continue };
+                flag = shape == Shape::Bool;
+                let Some(Cells::Words { len, .. }) = seen.row(array, slot).map(|row| &row.cells) else { continue };
+                let mut counts = vec![self.terms.cmp("bvult", cell, *len)];
+                if let Some((end, _)) = end.as_ref().and_then(|end| reader.word(&mut self.terms, end, None)) {
+                    counts.push(self.terms.cmp("bvult", cell, end));
+                }
+                let terms = columns.iter().filter_map(|c| Some(reader.word(&mut self.terms, &c.word, None)?.0)).collect();
+                parts.push(Part { slot, terms, cell: Some((self.terms.and(&counts), element)) });
+            }
+            out.push(Table { context, columns, parts, elements: BTreeSet::new(), flag, rows: Vec::new(), seen: HashSet::new() });
         }
         out
+    }
+
+    /// The indexes at which the steps read or write any array, as terms of the state before.
+    fn named_cells(&self, slot: usize, own: &SlotView) -> BTreeSet<T> {
+        if own.arrays.is_empty() {
+            return BTreeSet::new();
+        }
+        let steps = self.system.transitions.iter().filter(|s| s.slot == slot);
+        let after = steps.flat_map(|s| {
+            let next = view(&self.terms, &s.next);
+            let own: Vec<T> = next.slots[slot].locals.values().map(|l| l.0).chain(next.slots[slot].arrays.values().filter_map(Row::whole)).collect();
+            next.globals.into_values().map(|l| l.0).chain(own).chain(s.when.iter().copied()).collect::<Vec<T>>()
+        });
+        self.terms.indexes(&after.collect::<Vec<T>>()).into_iter().collect()
     }
 
     /// What the steps divide by for a remainder, where it never changes.

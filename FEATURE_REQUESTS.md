@@ -204,9 +204,6 @@ Where one does not hold yet, the gap is a request below.
   is refused as "a loop that can repeat without an interleaving point": after the `store` the proof
   no longer knows that `i` is 9. A function that loops up to a param without a limit is refused too.
   Done when both prove, or a fact about the loop does.
-- **Guess facts about a process's own long arrays.** `let s: [u8; 20] = [0; 20]; store a = s[0];` never
-  makes `a` other than 0, but the search tries no fact about an array of more than 16 elements, or of
-  a length that a param gives, unless a claim names it.
 - **Guess the numbers that a program writes, beside mailboxes.** With `let k: u8 = 3;`, a claim that every
   `Msg::Told { ok: k == 3 }` says `ok` stays open, because the guesses beside messages compare a local
   with 0, 1 and the params only. Done when they also try the literals that the process gives it.
