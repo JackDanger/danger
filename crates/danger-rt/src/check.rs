@@ -704,6 +704,12 @@ pub trait Model {
     fn rows() -> Option<rows::Rows<Self::State>> {
         None
     }
+    /// Every step of a process at once, in the order of its choices, for a model whose `step`
+    /// makes them all and picks one (a spec). The search then makes them once a state, not once
+    /// each. None when the model steps one at a time.
+    fn steps(_: &Self::State, _: usize) -> Option<Vec<Self::State>> {
+        None
+    }
 }
 
 pub struct Options {
@@ -1383,10 +1389,10 @@ fn expand<M: Model>(
     };
     for pid in first..hand.processes {
         let (mut choice, prefix) = start.take().unwrap_or((0, Vec::new()));
-        let mut steps = Successors::<M> { state, pid, prefix: Some(prefix) };
+        let mut steps = Steps::<M>::new(state, pid, choice, prefix);
         loop {
             if events.len() >= WIDE {
-                match steps.prefix.take() {
+                match steps.rest() {
                     Some(prefix) => return (events, Some(Rest { pid, choice, prefix })),
                     None => break,
                 }
@@ -1421,6 +1427,53 @@ fn expand<M: Model>(
         }
     }
     (events, None)
+}
+
+/// The steps of one process of a state, one at a time or from `Model::steps`, which gives the
+/// same steps in the same order.
+enum Steps<'a, M: Model + 'a> {
+    One(Successors<'a, M>),
+    All(std::iter::Skip<std::vec::IntoIter<Result<Step<M::State>, StepError>>>),
+}
+
+impl<'a, M: Model + 'a> Steps<'a, M> {
+    /// From the step numbered `choice`, whose choices are `prefix`.
+    fn new(state: &'a M::State, pid: usize, choice: usize, prefix: Vec<usize>) -> Self {
+        let all = match catch_unwind(AssertUnwindSafe(|| M::steps(state, pid))) {
+            Ok(None) => return Steps::One(Successors { state, pid, prefix: Some(prefix) }),
+            Ok(Some(all)) if all.is_empty() => vec![Ok(Step::Stopped(Status::Blocked))],
+            Ok(Some(all)) => {
+                let sender = if M::is_strong(pid) { STRONG_PROCESS } else { NO_SENDER };
+                all.into_iter().map(|state| Ok(Step::Ran(Successor { state, sender, spurious: false }))).collect()
+            }
+            // As `step` would have: it panics before its first choice.
+            Err(payload) if payload.is::<StepLimit>() => vec![Err(StepError::StepLimit)],
+            Err(_) => {
+                let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default();
+                vec![Err(StepError::Panic { message, choices: Vec::new() })]
+            }
+        };
+        Steps::All(all.into_iter().skip(choice))
+    }
+
+    /// The choices of the next step, if there is one.
+    fn rest(&mut self) -> Option<Vec<usize>> {
+        match self {
+            Steps::One(one) => one.prefix.take(),
+            Steps::All(all) => (all.len() > 0).then(Vec::new),
+        }
+    }
+}
+
+impl<'a, M: Model + 'a> Iterator for Steps<'a, M> {
+    type Item = Result<Step<M::State>, StepError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Steps::One(one) => one.next(),
+            Steps::All(all) => all.next(),
+        }
+    }
 }
 
 pub(crate) fn successors<'a, M: Model + 'a>(

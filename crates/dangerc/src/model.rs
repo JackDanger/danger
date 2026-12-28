@@ -1567,6 +1567,15 @@ fn spec_code(spec: &Spec, refined: bool) -> Result<String> {
         writeln!(out, "    pub {}: {},", v.name, render(&v.ty)).unwrap();
     }
     out.push_str("}\n\n");
+    if spec.vars.iter().all(|v| row_type(&render(&v.ty))) {
+        let puts: String = spec.vars.iter().map(|v| format!("self.{}.put(out); ", v.name)).collect();
+        let takes: String = spec.vars.iter().map(|v| format!("{}: danger_rt::check::rows::Words::take(input)?, ", v.name)).collect();
+        writeln!(
+            out,
+            "impl danger_rt::check::rows::Words for {n} {{\n    fn put(&self, out: &mut Vec<u64>) {{ use danger_rt::check::rows::Words; {puts}}}\n    fn take(input: &mut danger_rt::check::rows::Take<'_>) -> Option<Self> {{ Some({n} {{ {takes}}}) }}\n}}\n"
+        )
+        .unwrap();
+    }
     let inits: Vec<String> = spec.vars.iter().map(|v| format!("{}: {}", v.name, render(&v.init))).collect();
     let rebuild: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
     writeln!(out, "impl {n} {{\n    pub fn init() -> Self {{ {n} {{ {} }} }}\n", inits.join(", ")).unwrap();
@@ -1622,6 +1631,10 @@ fn spec_code(spec: &Spec, refined: bool) -> Result<String> {
         "    fn step(s: &mut {n}, pid: usize, o: &mut danger_rt::Oracle) -> __Status {{\n        let next = match pid {{ {arms}_ => unreachable!() }};\n        if next.is_empty() {{ return __Status::Blocked; }}\n        let k = if next.len() == 1 {{ 0 }} else {{ o.choose(next.len()) }};\n        *s = next.into_iter().nth(k).unwrap();\n        __Status::Ran\n    }}"
     )
     .unwrap();
+    writeln!(out, "    fn steps(s: &{n}, pid: usize) -> Option<Vec<{n}>> {{ Some(match pid {{ {arms}_ => unreachable!() }}) }}").unwrap();
+    if spec.vars.iter().all(|v| row_type(&render(&v.ty))) {
+        writeln!(out, "    fn rows() -> Option<danger_rt::check::rows::Rows<{n}>> {{ Some(danger_rt::check::rows::Rows::of()) }}").unwrap();
+    }
     writeln!(out, "    fn location(_: &{n}, _: usize) -> String {{ String::new() }}").unwrap();
     let describe: String = spec.vars.iter().map(|v| format!("(\"{0}\".to_string(), format!(\"{{:?}}\", s.{0})), ", v.name)).collect();
     writeln!(out, "    fn describe(s: &{n}) -> Vec<(String, String)> {{ vec![{describe}] }}").unwrap();

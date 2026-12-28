@@ -119,21 +119,24 @@ Where one does not hold yet, the gap is a request below.
   searches only about 20,000 more states, and every claim it has not broken by then is `unchecked`
   (SharedMergeTree `shapes/retire_at_cover.dg`, `--variant no_fence --model grow`: `space` broken, the
   other 9 claims and 24 slack claims "unchecked ... stopped after 20000 states"). So one variant's breaks
-  take one model copy and one run per claim. Done when `--max-states` bounds the search after a break too
-  and claims are settled up to it, or `danger check --only CLAIM` checks one claim of the file.
+  take one model copy and one run per claim. `--until CLAIM` does not help with a claim that breaks in
+  the same state as another or after one has broken: shape-mod `lc/pl.dg --variant never_retire` leaves
+  `index` undecided because `space` breaks first. Done when `--max-states` bounds the search after a break
+  too and claims are settled up to it, every claim broken in a state is reported, or `danger check --only
+  CLAIM` checks one claim of the file.
 - **Explore a choice without keeping it.** A process local that holds a `choose(..)` value is part of
   the state until it is overwritten, so a model with several looping actors that each choose first ran
   past 50M states (`retire_at_cover.dg`, first form). Folding every actor into one `world` process with a
   single `choose(0..63)` per step brought the default to 428,659 states. Done when a value chosen and
   read in the same step is not stored, and dead locals are dropped at each step.
 - **Reduce partial orders and symmetry in the checker.** Models do it by hand: Lipton movers, zxid
-  ranks and dead-word zeroing in `canon` (tmp newengine `env.dg`, `model.dg`). Without them
-  newengine `model.dg --model merge` (one fault) passes 2M states unfinished, and statemin `sm.dg`
-  4M. `--symmetry` also turns off the threads' invariant checks (`expand_from`). Done when stubborn
-  sets and relabeling are built in and those models finish in minutes.
+  ranks and dead-word zeroing in `canon` (tmp newengine `env.dg`, `model.dg`), and still newengine
+  `model.dg --spec Engine --model merge` (one fault) has 20,182,085 states, 9 minutes on 4 threads of a
+  busy machine; statemin `sm.dg` passes 4M. `--symmetry` also turns off the threads' invariant checks
+  (`expand_from`). Done when stubborn sets and relabeling are built in and those finish in a minute.
 - **Keep fewer bytes for each state.** The tree store holds each state as hash-consed 16-word leaves:
   pl.dg `--model insert` takes 168 MB at 1M states (168 B a state, against 85 B for the replay log it
-  replaced, which was 2.4x slower). The discovery log still has 41 B records and bucket heads beside the
+  replaced, which was 2.4x slower), and newengine merge 2.5 GB at 20M (124 B, of 556-word states). The discovery log still has 41 B records and bucket heads beside the
   tree's root index. Done when the log keeps only parent, choice and process and a state costs under 64 B.
 - **Expand while the search commits.** The threads expand a round of 256 states each, then wait while
   this thread decides each step in order (`Explorer::search`), so 8 threads run pl.dg 2.3x faster than
@@ -146,6 +149,12 @@ Where one does not hold yet, the gap is a request below.
 - **Check a spec's variants.** `danger check --spec S --variant V` on a file with only specs is
   "unsupported option", so a variant of a spec runs only under `danger prove --variant`. Done when
   `check` takes it.
+- **Take `--model` after the other options.** Reported: `--model` after `--no-liveness` or `--max-states`
+  fails with "unsupported option --model for this input". Not reproduced with this commit's `danger`:
+  `check pl.dg --max-states 10 --no-liveness --model pin` runs; maybe only the pinned fd6935f1 binary.
+  Done when a test holds every order of the model options.
+- **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims
+  does not finish in 2M states. Done when it finishes in minutes: the liveness benchmark beside the safety ones.
 - **Name a spec's claims in `expect`.** `expect [] => violates safe` is "unknown rule" for a spec's
   claim, and `ObjectLife.safe` does not parse. Done when either form names it.
 

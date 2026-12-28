@@ -315,7 +315,9 @@ impl Program {
                 Item::Impl { of, target, functions, constants: own } => {
                     let Type::Named(mut target, args) = target else { return Err("an impl for a type of no name".into()) };
                     let shown = of.as_deref() == Some("Debug") && target == "__Message";
-                    if shown {
+                    // How the compiled checker writes a state as words: this one keeps its own values.
+                    let rows = of.as_deref() == Some("Words");
+                    if shown || rows {
                         continue;
                     }
                     // The questions that a claim asks of the only process of a set.
