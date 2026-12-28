@@ -212,14 +212,15 @@ Where one does not hold yet, the gap is a request below.
 - **Prove protocols for any number of nodes.** With mailboxes the size of every process set stays at
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.
-- **Prove large models in seconds.** The first `check --prove` of `examples/postgres_fastpath.dg` takes
-  28 CPU-seconds to give up on eleven claims, and the next one 1.5, since it knows which attempts spend
-  all of their work. First proofs of `termination.dg`, `paxos.dg` and `quorum_ack.dg` take 100 to 120,
-  nearly all of it in z3. A repeated recheck takes 0.01 CPU-seconds for `gzippy_ring.dg`, 0.1 for
-  `mpmc_queue.dg`, 2 for `termination.dg` and 3 for `two_phase_commit.dg`: each attempt builds the model
-  and reads every claim at every step again, though z3 is not asked. A step that stops at the first guess
-  it refutes asks z3 no less. Done when finding takes under 10 s and checking under 1 s on an idle
-  machine.
+- **Prove large models in seconds.** At load 20 the first `prove` of `termination.dg` takes 63 s,
+  of `two_phase_commit.dg` 73, of `mpmc_queue.dg` 56 to 93, and `paxos.dg` gives up after 29. Nearly all of
+  it is z3. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
+  each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds
+  for `gzippy_ring.dg`, 0.1 for `mpmc_queue.dg` and 3 for `termination.dg` and `two_phase_commit.dg`: each
+  attempt builds the model and reads every claim at every step again, though z3 is not asked. Tried
+  without gain: ending a step at the first guess it refutes. Asking z3 for a core first without mailboxes
+  is faster by a third, but repeats facts between claims. Done when finding takes under 10 s and
+  checking under 1 s on an idle machine.
 - **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too
   much, go four at a time. The attempts before that still take all claims at once and share one
   budget. Done when claims over disjoint state never share an attempt.
