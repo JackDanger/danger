@@ -126,6 +126,34 @@ The reason is shown in every audit. An acceptance of a break that a claim notice
 same or that does not exist is an error, so it goes away once it has done its job. `accept` with
 the name of a variant accepts that no `expect` line runs it.
 
+## Mutating functions
+
+```sh
+danger audit FILE.dg --mutate decide,step --json
+```
+
+`--mutate` measures the claims about named functions instead of breaking the processes. It changes
+one site of their bodies at a time: each `==`, `!=`, `<`, `<=`, `>`, `>=` to its neighbours, `&&`
+and `||` to each other, `true` and `false`, and each integer literal by one up and one down. A
+site is named `f@LINE:COLUMN:FROM->TO`, the line counted from the function's first and the column in
+characters. Each mutant is
+
+- `killed` when the prover or the explorer finds a run that breaks a claim,
+- `survived` when every claim that it reaches is proved,
+- `equivalent` when it is not killed and the file lists it: `// equivalent: SITE REASON`,
+- `undecided` when the prover leaves a claim open and no run of the model's values breaks one,
+- `invalid` when Danger or rustc refuses it,
+- `unreached` when no claim can call the function.
+
+The file is lowered and proved once. Each mutant is proved in the same process, with no checker to
+build, and only for the invariants that can call the changed function. Those that cannot keep the
+original's answer. When a process, a lemma or an initial value calls it, every claim is proved
+again. The explorer runs only for an undecided mutant, unless `--no-explore`. `--only PREFIX` keeps
+the sites whose names start with it, `--limit N` the first N, and `--jobs N` judges N at a time.
+The score is the share of killed mutants among those neither invalid nor equivalent. The exit code
+is 0 when every mutant is killed, equivalent or invalid, 1 when the original breaks a claim, and 2
+otherwise.
+
 ## Exit codes
 
 | Code | Meaning |

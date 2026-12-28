@@ -328,11 +328,13 @@ Where one does not hold yet, the gap is a request below.
   file and its claims in another has to paste the functions in front of the claims with a script,
   and check by hand that the pasted bodies are the ones that ship. Done when a claims file can
   `use decisions::{f, g};` from another `.dg` file and `check`, `prove` and `.proof` files follow it.
-- **Mutate the bodies of named functions.** `danger audit` leaves comparisons alone, so a project
-  measures its claims with its own mutation script: each comparison, `&&`/`||`, boolean and integer
-  literal of a decision changed once, and every mutant must break a claim. Done when `danger audit
-  --mutate f,g` does this, runs the explorer before the prover so most mutants die in seconds,
-  takes `// equivalent: SITE REASON` lines, and reports killed, survived and equivalent per site.
+- **Refuse what rustc refuses.** `danger prove` proves `fn f(a: u64) -> [u64; 4] { let mut o: [u64; 5]
+  = [0; 5]; o[0] = a; o }` with a claim about `f`, where `danger check` stops at rustc's "mismatched
+  types". So `audit --mutate` type-checks each mutant of a literal with rustc, about 0.3 s each. Done
+  when the prover refuses such a program itself.
+- **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
+  whole script sent again, though only one function changed. Not measured. Done when mutants share one
+  session with `push`/`pop` and the terms of everything the change does not reach.
 - **Destructure tuples in `let`.** `let (a, b): (u64, u64) = ...;` is refused by the prover, which
   leaves a whole model unproved for one helper. Done when tuple patterns lower like two `let`s.
 - **Prove a finite deterministic loop.** A single process that walks a literal range, such as a

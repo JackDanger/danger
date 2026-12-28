@@ -358,6 +358,11 @@ struct Source {
 impl Source {
     fn load(file: &Path) -> Result<Source, String> {
         let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        Source::of_text(file, text)
+    }
+
+    /// The source `text`, as if `file` held it.
+    fn of_text(file: &Path, text: String) -> Result<Source, String> {
         let stem = sanitize_crate_name(file.file_stem().and_then(|s| s.to_str()).unwrap_or("model"));
         let display = file.display().to_string();
         let tokens = lexer::lex(&text).map_err(|e| located(&display, &text, e))?;

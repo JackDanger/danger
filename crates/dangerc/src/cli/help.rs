@@ -75,6 +75,10 @@ it and the break does not.
   --max-states N     Search further before giving up on a break
   --json             Print the same facts as one JSON object
   -v, --verbose      Show build and run times
+  --mutate f,g       Change one comparison, `&&`, `||`, boolean or number
+                     of these functions at a time instead, and report each
+                     mutant that no claim kills (--only PREFIX, --limit N,
+                     --jobs N, --no-explore)
 
 Without --variant and --model it audits the first case that the file
 expects to pass, with the values of `model audit { .. }` if the file

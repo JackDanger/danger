@@ -379,3 +379,38 @@ fn half_a_step_inside_an_expression_keeps_its_answer() {
     assert_eq!(status(&text, "break_a_split_x"), "unnoticed", "{text}");
     assert!(text.contains("wins = 2"), "{text}");
 }
+
+const CLAMP: &str = "param A: u64 = 0;\nshared t: bool = false;\nproc p { store t = true; }\n\
+fn clamp(a: u64) -> u64 { if a > 10 { 10 } else { a } }\nfn unused(a: u64) -> bool { a == 3 }\n\
+invariant bounded: clamp(A) <= 10;\ninvariant exact: A > 10 || clamp(A) == A;\n\
+// equivalent: clamp@1:32:>->>= at 10 both sides give 10\n";
+
+/// Each mutant of a named function is proved where it stands, and only for the claims that call it.
+#[test]
+fn each_mutant_of_a_function_is_killed_survives_or_is_reached_by_no_claim() {
+    if Command::new("z3").arg("--version").output().is_err() {
+        eprintln!("skipped: z3 is not on PATH");
+        return;
+    }
+    let suite = Suite::new("mutate");
+    let (code, text) = suite.audit(CLAMP, &["--mutate", "clamp,unused", "--json"]);
+    assert_eq!(code, 2, "{text}");
+    let outcome = |site: &str| {
+        let at = text.find(&format!("\"site\":\"{site}\"")).unwrap_or_else(|| panic!("no {site} in {text}"));
+        text[at..].split("\"outcome\":\"").nth(1).and_then(|o| o.split('"').next()).unwrap().to_owned()
+    };
+    let want = [
+        ("clamp@1:32:>->>=", "equivalent"),
+        ("clamp@1:32:>->!=", "killed"),
+        ("clamp@1:34:10->11", "killed"),
+        ("clamp@1:34:10->9", "survived"),
+        ("clamp@1:39:10->11", "killed"),
+        ("clamp@1:39:10->9", "survived"),
+        ("unused@1:31:==->!=", "unreached"),
+        ("unused@1:34:3->2", "unreached"),
+    ];
+    for (site, expected) in want {
+        assert_eq!(outcome(site), expected, "{site} in {text}");
+    }
+    assert!(text.contains("\"totals\":{\"killed\":3,\"survived\":2,\"equivalent\":1,\"undecided\":0,\"invalid\":0,\"unreached\":3}"), "{text}");
+}

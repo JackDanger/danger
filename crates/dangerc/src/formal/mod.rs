@@ -621,6 +621,19 @@ fn analyze_program_with_options_sync(
     }
 }
 
+/// What `check --prove` finds of the claims of `program`, which has its model applied, without the
+/// explorer: the findings, and the answer for each claim. Each `run` that a finding names is the
+/// prover's own, not yet repeated by the explorer.
+pub(crate) fn prove_claims(name: &str, path: &Path, program: &Program, selected: &[String]) -> (Vec<Finding>, Vec<danger_rt::claims::Claim>) {
+    let mut findings = Vec::new();
+    let induction = translation_val::discharge(name, program, &mut findings);
+    let lowered = unbounded::lower_program_with_variants(&induction, selected);
+    let scalar = unbounded::analyze_with_smt(name, &induction, Some(&lowered), selected);
+    findings.extend(control::settle(name, path, &induction, selected, scalar, lowered.is_ok()).0);
+    let answers = claims::answers(&findings, program, selected);
+    (findings, answers)
+}
+
 /// Whether the live solver cases can run. CI installs Z3, so its absence there is a failure.
 #[cfg(test)]
 pub(crate) fn live_z3() -> bool {

@@ -2,6 +2,7 @@
 
 pub mod breaks;
 mod gen;
+mod mutate;
 pub mod report;
 #[cfg(test)]
 mod tests;
@@ -163,6 +164,9 @@ fn request(args: &[OsString]) -> Result<Request, String> {
 
 /// The command. A bad input is reported here, because its exit code is not that of a verdict.
 pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
+    if args.iter().any(|a| a == "--mutate") {
+        return mutate::run(args);
+    }
     let json = args.iter().any(|a| a == "--json");
     let audited = request(args).and_then(|request| {
         let source = Source::load(&request.file)?;
