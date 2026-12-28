@@ -549,36 +549,41 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
     Ok(out)
 }
 
-/// The same proofs with facts about each process of a set written once, if they still prove the claims.
-fn in_general(request: &Request, job: &Job<'_>, blocks: Vec<Block>) -> Vec<Block> {
+/// The facts of a proof with those about each process of a set written once, the boldest reading first.
+/// Nothing says that they still prove the claims.
+pub fn wider(program: &Program, facts: &ByClaim) -> Vec<ByClaim> {
     let joined = |tokens: &crate::ast::Tokens| tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
-    let ranges = job.program.procs.iter().filter_map(|p| Some((&p.name, p.index.as_ref()?)));
+    let ranges = program.procs.iter().filter_map(|p| Some((&p.name, p.index.as_ref()?)));
     let sets: Vec<Set> = ranges.filter(|(_, (_, from, _))| joined(from) == "0").map(|(name, (_, _, end))| Set { name: name.clone(), end: joined(end) }).collect();
     let element = |ty: &crate::ast::Tokens| ty.iter().find(|t| t.is_ident()).map(|t| t.text.clone());
-    let types: BTreeMap<String, String> = job.program.shared.iter().filter_map(|s| Some((s.name.clone(), element(&s.ty)?))).collect();
-    let mut last = None;
+    let types: BTreeMap<String, String> = program.shared.iter().filter_map(|s| Some((s.name.clone(), element(&s.ty)?))).collect();
+    let texts = |facts: &[Fact]| -> Vec<String> { facts.iter().map(|f| f.text.clone()).collect() };
+    let same = |a: &ByClaim, b: &ByClaim| a.values().map(|f| texts(f)).eq(b.values().map(|f| texts(f)));
+    let mut out: Vec<ByClaim> = Vec::new();
     for reach in [Reach::Further, Reach::Same] {
-        let mut changed = false;
-        let written: Vec<Block> = blocks
-            .iter()
-            .map(|b| {
-                let facts: Vec<String> = b.facts.iter().map(|f| f.text.clone()).collect();
-                let general = general(&facts, &sets, &types, reach).and_then(|all| all.iter().map(|f| Fact::parse(f).ok()).collect::<Option<Vec<_>>>());
-                changed |= general.is_some();
-                Block { facts: general.unwrap_or_else(|| b.facts.clone()), ..b.clone() }
-            })
-            .collect();
-        let texts: Vec<Vec<String>> = written.iter().map(|b| b.facts.iter().map(|f| f.text.clone()).collect()).collect();
-        if !changed || last.as_ref() == Some(&texts) {
-            continue;
+        let written = |facts: &Vec<Fact>| {
+            let all = general(&texts(facts), &sets, &types, reach)?;
+            all.iter().map(|f| Fact::parse(f).ok()).collect::<Option<Vec<_>>>()
+        };
+        let new: ByClaim = facts.iter().map(|(claim, facts)| (claim.clone(), written(facts).unwrap_or_else(|| facts.clone()))).collect();
+        if !same(&new, facts) && !out.iter().any(|o| same(o, &new)) {
+            out.push(new);
         }
+    }
+    out
+}
+
+/// The same proofs with [`wider`] facts, if those still prove the claims.
+fn in_general(request: &Request, job: &Job<'_>, blocks: Vec<Block>) -> Vec<Block> {
+    let facts: ByClaim = blocks.iter().map(|b| (b.claim.clone(), b.facts.clone())).collect();
+    for wide in wider(job.program, &facts) {
+        let written: Vec<Block> = blocks.iter().map(|b| Block { facts: wide[&b.claim].clone(), ..b.clone() }).collect();
         let book = Book { blocks: written.clone(), problems: Vec::new() };
         let seeds = book.select(&request.variants);
         let again = Job { seeds: seeds.as_ref(), reduce: None, search: Effort::None, ..job.clone() };
         if checked(request, &again, Some(&book)).saved == Some("current") {
             return written;
         }
-        last = Some(texts);
     }
     blocks
 }

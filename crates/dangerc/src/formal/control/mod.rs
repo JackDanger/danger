@@ -1030,6 +1030,15 @@ impl<'t, 'j> Attempts<'t, 'j> {
         self.counts.clear();
         let together = |facts: &ByClaim| -> Vec<Fact> { facts.values().flatten().cloned().collect() };
         if let Some(few) = &found.few {
+            // The file says them of every process of a set where it can. What was suggested stays as it is.
+            let suggested = self.job.seeds.is_some_and(|s| s.facts.iter().any(|f| f.tried));
+            for wide in if suggested { Vec::new() } else { command::wider(self.job.program, few) } {
+                if let Ok(tried) = self.again(&together(&wide), held, None)? {
+                    if tried.fates.iter().all(|(_, fate)| matches!(fate, Fate::Proved { .. })) {
+                        return Ok(Ok((wide, tried.findings)));
+                    }
+                }
+            }
             if let Ok(tried) = self.again(&together(few), held, None)? {
                 return Ok(Ok((few.clone(), tried.findings)));
             }
