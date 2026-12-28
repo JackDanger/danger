@@ -76,7 +76,7 @@ pub(super) fn settle(
     let ordered = !relates_weak(program, lowered);
     let book = Book::load(path);
     let seeds = book.as_ref().and_then(|b| b.select(selected));
-    let job = Job { path, seeds: seeds.as_ref(), ..Job::new(module, program, selected, BUDGET) };
+    let job = Job { path, seeds: seeds.as_ref(), ..Job::new(module, program, selected, solver::scale(BUDGET)) };
     let declared = !program.transitions.is_empty() || (!program.invariants.is_empty() && (failed || !ordered));
     let mut all = match Attempts::new(&job) {
         Ok(all) => all,

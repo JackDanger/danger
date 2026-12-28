@@ -8,7 +8,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::super::claims::Subject;
 use super::super::Finding;
@@ -21,13 +21,12 @@ use super::term::{Env, Set, Terms, Value, T};
 use super::{elsewhere, named, report, Job};
 
 /// What the questions about one claim may cost, in the units of [`Meter`].
-const WORK: u64 = 100_000_000;
+const WORK: u64 = super::solver::DEFAULT_WORK;
 /// What they may cost for all claims together, as long as each still gets [`LEAST`]. A file of claims
 /// that are all too hard then ends in about a minute on eight cores.
 const ALL: u64 = 4_000_000_000;
 const LEAST: u64 = 20_000_000;
-/// The longest that one claim may take on a slow machine.
-const PATIENCE: Duration = Duration::from_secs(30);
+
 /// The values below which a counterexample is easy to run, and how many it may take to find one.
 const SMALL: u64 = 64;
 const TRIED: u64 = 256;
@@ -131,14 +130,14 @@ struct Asker<'s, 'a> {
 impl Asker<'_, '_> {
     /// Whether the constraints allow any params. If they allow none, every claim would hold.
     fn possible(&self, z3: &mut Solver) -> Result<bool, Halt> {
-        let answer = self.ask(z3, &[self.yes], &Meter::new(WORK, self.guard))?;
+        let answer = self.ask(z3, &[self.yes], &Meter::new(super::solver::scale(WORK), self.guard))?;
         Ok(!matches!(answer, Answer::Never))
     }
 
     /// The answers in the order of `questions`, which does not depend on which solver gives each.
     fn all(&self, questions: &[Question], first: Solver) -> Result<Vec<Ruling>, Halt> {
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(questions.len());
-        let share = (ALL / questions.len().max(1) as u64).clamp(LEAST, WORK);
+        let share = super::solver::scale((ALL / questions.len().max(1) as u64).clamp(LEAST, WORK));
         let next = AtomicUsize::new(0);
         let spare = Mutex::new(Some(first));
         let found: Vec<Result<Vec<(usize, Ruling)>, Halt>> = std::thread::scope(|scope| {
@@ -162,8 +161,7 @@ impl Asker<'_, '_> {
     }
 
     fn rule(&self, z3: &mut Option<Solver>, q: &Question, work: u64) -> Result<Ruling, Halt> {
-        let until = (Instant::now() + PATIENCE).min(self.guard);
-        let meter = Meter::new(work, until);
+        let meter = Meter::new(work, self.guard);
         let mut fails = BTreeMap::new();
         for kind in q.sites.iter().map(|s| s.kind).collect::<BTreeSet<_>>() {
             let any: Vec<T> = q.sites.iter().filter(|s| s.kind == kind).map(|s| s.when).collect();
@@ -191,8 +189,7 @@ impl Asker<'_, '_> {
                 *z3 = Some(solver);
                 Ok(answer)
             }
-            Err(Halt::Clock) if Instant::now() > self.guard => Err(Halt::Clock),
-            Err(Halt::Clock) => Ok(Answer::Unknown(format!("z3 did not decide it in {} seconds on this machine", PATIENCE.as_secs()))),
+            Err(Halt::Clock) => Err(Halt::Clock),
             Err(Halt::Work) => Ok(Answer::Unknown("z3 spent its work limit on it".into())),
             Err(Halt::Failed(why)) => Ok(Answer::Unknown(why)),
         }

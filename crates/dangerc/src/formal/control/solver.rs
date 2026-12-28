@@ -22,15 +22,37 @@ const LADDER: [(&str, u64); 5] = [
 /// The same for a division of long words by one that is not a number, which has too many bits to
 /// blast.
 const DIVIDING: [(&str, u64); 3] = [(INTEGERS, 1_000_000), ("(check-sat-using smt)", 3_000_000), ("(check-sat)", 1_000_000)];
+/// Every work limit of a proof, times [`scale`]: `DANGER_PROVE_WORK` is the work of one claim that
+/// reads only params, [`DEFAULT_WORK`] unless it is set, and every other limit grows with it. Each
+/// limit counts z3's own units, so a verdict does not depend on how busy the machine is.
+pub const DEFAULT_WORK: u64 = 100_000_000;
+
+/// The work of one claim that reads only params.
+pub fn claim_work() -> u64 {
+    static WORK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WORK.get_or_init(|| std::env::var("DANGER_PROVE_WORK").ok().and_then(|s| s.trim().replace('_', "").parse().ok()).filter(|&n: &u64| n > 0).unwrap_or(DEFAULT_WORK))
+}
+
+/// `limit` grown as `DANGER_PROVE_WORK` grows the work of a claim.
+pub fn scale(limit: u64) -> u64 {
+    let work = claim_work();
+    if work == DEFAULT_WORK {
+        return limit;
+    }
+    u64::try_from(u128::from(limit) * u128::from(work) / u128::from(DEFAULT_WORK)).unwrap_or(u64::MAX).max(1)
+}
+
 /// The same for a question put to z3 by itself, for which it simplifies the whole problem first.
 /// The first [`SHORT`] are cheap.
-const ALONE: [(&str, u64); 6] = [
+const ALONE: [(&str, u64); 8] = [
     ("(check-sat)", 100_000),
     (BIT_BLAST, 3_000_000),
     (SPLIT, 1_000_000),
+    (EXPANDED, 3_000_000),
     ("(check-sat)", 12_000_000),
     (SPLIT, 6_000_000),
     (BIT_BLAST, 12_000_000),
+    (EXPANDED, 12_000_000),
 ];
 /// The same for whether many guesses hold at once.
 const MANY: [(&str, u64); 3] = [(SMT, 400_000), (SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
@@ -38,6 +60,10 @@ const SHORT: usize = 3;
 /// Goes through the cases of a few clauses, and simplifies each case.
 const SPLIT: &str = "(check-sat-using (then simplify propagate-values solve-eqs (repeat (then split-clause simplify propagate-values solve-eqs) 4) smt))";
 const SMT: &str = "(check-sat-using smt)";
+/// The solver after array reads at literal places are expanded, which settles reads of a long array
+/// through stores and `ite`s that the plain solver and bit-blasting both stall on. It is a rung of
+/// its own: as a setting of every solver it slows others down.
+const EXPANDED: &str = "(check-sat-using (then (using-params simplify :expand_select_store true :expand_select_ite true) smt))";
 /// Reads of an array at literal places after stores and `ite`s are expanded before anything else: a
 /// step function over long fixed arrays unrolls into exactly those, and without the expansion z3
 /// blasts every whole array.

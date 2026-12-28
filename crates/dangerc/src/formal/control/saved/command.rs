@@ -10,6 +10,7 @@ use danger_rt::claims::{Claims, Outcome, Status};
 
 use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds};
+use super::super::solver::scale;
 use crate::ast::{Only, Program};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
@@ -211,7 +212,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
         if scalar.iter().all(|f| f.severity != Severity::Error) && !relates_weak(program, lowered.is_ok()) {
             let mut out = Answer { saved: Some("not_needed"), ..Answer::default() };
             let mut scalar = scalar;
-            scalar.extend(alongside(&Job::new(module, program, &request.variants, BUDGET)));
+            scalar.extend(alongside(&Job::new(module, program, &request.variants, scale(BUDGET))));
             concluded(request, &mut out, program, scalar);
             if request.check {
                 out.code = SETTLED;
@@ -235,7 +236,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     if !request.tries.is_empty() {
         seeds.get_or_insert_with(Seeds::default).add(&request.tries);
     }
-    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, model: request.model.as_deref(), ..Job::new(module, program, &request.variants, BUDGET) };
+    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, model: request.model.as_deref(), ..Job::new(module, program, &request.variants, scale(BUDGET)) };
     if request.check {
         return Ok(checked(request, &job, book.as_ref()));
     }
@@ -262,7 +263,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
             }
         }
     }
-    (job.search, job.most) = (Effort::Full, BUDGET);
+    (job.search, job.most) = (Effort::Full, scale(BUDGET));
     match entire(&job) {
         Err(halt) => Ok(Answer { code: if matches!(halt, super::super::Halt::Failed(_)) { REFUSED } else { UNDECIDED }, headline: halt.to_string(), ..out }),
         Ok(report) if report.proved => settle(request, out, report, book, program),
