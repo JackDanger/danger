@@ -102,7 +102,17 @@ fn stopped(guard: Instant, why: &str) -> Halt {
 
 impl Talk {
     pub fn new() -> Result<Self, Halt> {
-        let options = vec!["-in".to_owned(), "-smt2".into(), format!("-T:{}", hang_guard().as_secs()), "-memory:1500".into()];
+        // Reads of arrays at literal places after stores and `ite`s are expanded by every tactic,
+        // even a plain `(check-sat)`: without that, a query over long fixed arrays runs out of
+        // memory before its work limit applies, and the process dies.
+        let options = vec![
+            "-in".to_owned(),
+            "-smt2".into(),
+            format!("-T:{}", hang_guard().as_secs()),
+            "-memory:1500".into(),
+            "rewriter.expand_select_store=true".into(),
+            "rewriter.expand_select_ite=true".into(),
+        ];
         let named = crate::formal::z3::program().and_then(|z3| answers::name(&z3, &options));
         let process = if named.is_some() { None } else { Some(Process::start(&options)?) };
         let z3 = named.unwrap_or_default();

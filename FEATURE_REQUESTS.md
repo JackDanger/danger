@@ -157,6 +157,17 @@ Where one does not hold yet, the gap is a request below.
   that dropping the `fetch` makes no difference and says STRONG, though `t` then never changes. Done
   when shared values that an endless program no longer reaches are reported, with a `property` that
   notices.
+- **Settle every claim past the first break.** After the first broken invariant the local checker
+  searches only about 20,000 more states, and every claim it has not broken by then is `unchecked`
+  (SharedMergeTree `shapes/retire_at_cover.dg`, `--variant no_fence --model grow`: `space` broken, the
+  other 9 claims and 24 slack claims "unchecked ... stopped after 20000 states"). So one variant's breaks
+  take one model copy and one run per claim. Done when `--max-states` bounds the search after a break too
+  and claims are settled up to it, or `danger check --only CLAIM` checks one claim of the file.
+- **Explore a choice without keeping it.** A process local that holds a `choose(..)` value is part of
+  the state until it is overwritten, so a model with several looping actors that each choose first ran
+  past 50M states (`retire_at_cover.dg`, first form). Folding every actor into one `world` process with a
+  single `choose(0..63)` per step brought the default to 428,659 states. Done when a value chosen and
+  read in the same step is not stored, and dead locals are dropped at each step.
 - **Switch a claim on or off by variant.** A design comparison whose variants change what a
   budget should be has to restate the claim under another name and `accept` it elsewhere. Done when
   `invariant [v] name: ..;` holds only in variant `v`.
@@ -166,6 +177,35 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
+- **Read a long output array at a symbolic index.** A claim that reads `out[J]` of a `[u64; 529]` step
+  result for a param `J` ends in z3 "gave up" (SharedMergeTree step functions), so the claim is unrolled
+  over literal `j` by hand. Every literal index proves since `BIT_BLAST` expands selects of stores. Done
+  when the symbolic read proves as fast as the unrolled claims.
+- **Kill mutants of a step function in seconds.** A downstream mutation run takes about 19 s per mutant
+  per job, and one step-function module has about 5,000 mutants: hours per module. Reuse one z3 context
+  across mutants (`push`/`pop` of the changed step only), and skip mutants of code outside every claim's
+  cone of influence. Not measured here. Done when such a module mutates in minutes.
+- **Prove one claim of a file, with the lemmas it names.** One fixed work budget (`BUDGET` in
+  `formal/control/mod.rs`) is shared by every claim of a run, and the 37 claims of
+  `retire_at_cover.dg` spend it together; each one proves in about 30 s in a copy of the file that keeps
+  only it and its lemmas, so `shapes/retire_at_cover_prove.py` writes 37 copies. Done when
+  `danger prove --only CLAIM [--assume LEMMA..]` proves a claim from the others, and the soundness of
+  the set (each assumed lemma proved in its own run) is checked by `prove` itself.
+- **Prove built-in claims of a large model.** In every one of those 37 runs `panic`, `overflow` and
+  `deadlock` end "the search for helper facts spent its work limit", even when the run's own claim needs
+  no fact, so every proof stays "up to the first integer overflow". Done when the built-ins of such a
+  model are proved from the declared lemmas, or prove with their own budget.
+- **Decode a choice with `/` and `%`.** One `choose(0..140)` decoded as `act % 4`, `act / 4 % 3` made
+  z3 give up on every claim across that step; the same choice decoded by comparisons
+  (`if act < 27 {..} else if act < 29 {..}`, `x = act - 27`) proves (`retire_at_cover.dg`). Done when
+  division and remainder by a literal lower to a bounded case split.
+- **Prove a big step.** One `aux` block with all of the actions of a model made z3 give up; the same
+  actions each behind its own `load` (one step each) prove. Done when a step's query is split by its
+  branches before it goes to z3.
+- **Keep subtracting ghosts linear.** `mops + owe <= credit` with `owe -= 9` at a step where
+  `owe == 9 * (pend + pin) + intents` is a lemma made z3 give up; with increment-only ghosts
+  (`owed += 19`, `repaid += 9`) `mops + owed <= credit + repaid` proves alone. Done when an
+  unsigned subtraction guarded by a lemma's lower bound proves like the addition it replaces.
 - **Prove that `mpmc_queue` delivers.** Its saved proof covers the order of its positions for every
   size, up to the first integer overflow. It says nothing yet about each value arriving once.
 - **Prove the other five claims of `postgres_fastpath`.** `check --prove` proves `slot_counts` and

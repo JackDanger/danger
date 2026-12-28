@@ -194,6 +194,16 @@ impl Solver {
         Ok(())
     }
 
+    /// Starts a new process that knows every command of the query, after the last one died.
+    fn again(&mut self) -> Result<(), Halt> {
+        self.fixed = false;
+        self.talk.reset();
+        self.counted = 0;
+        self.integers = None;
+        let script = self.script.clone();
+        self.write(&script)
+    }
+
     /// Whether an answer was not kept yet, though the next one will be.
     pub fn missed(&self) -> bool {
         self.talk.missed || self.integers.as_ref().is_some_and(|z3| z3.missed())
@@ -265,8 +275,18 @@ impl Solver {
 
     fn climb(&mut self, ladder: &[(&'static str, u64)], meter: &Meter) -> Result<Verdict, Halt> {
         meter.charge(std::mem::take(&mut self.written))?;
-        for &(command, most) in ladder {
-            let verdict = if command == INTEGERS { self.integers(meter, most)? } else { self.ask(meter, command, most)? };
+        for (k, &(command, most)) in ladder.iter().enumerate() {
+            let asked = if command == INTEGERS { self.integers(meter, most) } else { self.ask(meter, command, most) };
+            let verdict = match asked {
+                // A process that dies, as z3 does when it runs out of memory, says nothing of the
+                // query: the next command asks a new process the same, as long as one is left.
+                Err(Halt::Failed(why)) if died(&why) && k + 1 < ladder.len() => {
+                    meter.charge(most)?;
+                    self.again()?;
+                    continue;
+                }
+                asked => asked?,
+            };
             if verdict != Verdict::Unknown {
                 self.answered = command;
                 return Ok(verdict);
@@ -330,6 +350,11 @@ impl Solver {
         self.write(&format!("(get-value ({}))\n(echo \"end\")\n", terms.join(" ")))?;
         self.talk.values(self.guard, terms.len())
     }
+}
+
+/// Whether `why` says that the z3 process ended, or ran out of memory, before it answered.
+fn died(why: &str) -> bool {
+    why.starts_with("z3 stopped") || why.contains("out of memory")
 }
 
 fn pairs(text: &str) -> Vec<String> {
