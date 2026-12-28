@@ -123,8 +123,8 @@ impl<'src> Checker<'src> {
         self.is_unsafe = is_unsafe(self.cx.head(ty));
 
         let mut body = self.function_body(block, of_main, item.is_test_with_result());
-        if let Some(stmt) = unwrap_self {
-            let statements = self.cx.add_statements(&[stmt]);
+        if !unwrap_self.is_empty() {
+            let statements = self.cx.add_statements(unwrap_self.as_slice());
             body = self.cx.add(
                 ExprKind::Block(statements, body),
                 self.cx.ty(body),
@@ -190,14 +190,13 @@ impl<'src> Checker<'src> {
         item: &Item,
         function: syntax::Function<'src>,
         signature: &[Ty],
-    ) -> (Run, Option<Lender>, Option<Statement>)
+    ) -> (Run, Option<Lender>, SmallVec<Statement>)
         requires { HasTys self.old.cx signature.now × (1 ≤ length signature.now) }
         ensures {
             Grows self.old.cx self.new.cx
             × HasRun self.new.cx Column.subpatterns result.0
             × IfSome result.1
                 (λ it. HasExpr self.new.cx it.value × HasStatement self.new.cx it.statement)
-            × IfSome result.2 (HasStatement self.new.cx)
         }
     {
         let types = self.parameters_in(signature);
@@ -206,38 +205,74 @@ impl<'src> Checker<'src> {
             && let Some(Parameter::Receiver { name, access, .. }) = function.parameters().get(0)
         {
             let (parameters, lender) = self.lend_self(name, dropped, access.is_pinned());
-            return (parameters, Some(lender), None);
+            return (parameters, Some(lender), SmallVec::new());
         }
         if self.is_promoted_unsized_method(item)
             && let Some(&first_ty) = types.as_slice().first()
-            && let Some((Access::Shared, pointee)) = self.cx.as_reference(first_ty)
+            && let Some((recv_access, pointee)) = self.cx.as_reference(first_ty)
+            && matches!(recv_access, Access::Shared | Access::Unique)
             && let Some(Parameter::Receiver { name, .. }) = function.parameters().get(0)
             && function.parameters().len() == self.written_count(types.as_slice())
         {
             let first_name = self.cx.names().len();
             let (param0, ref_expr) = self.unnamed(name.span(), first_ty, false);
-            let deref = self.pointee(ref_expr, pointee);
-            let unwrap = Statement::Let {
-                pattern: self.bind_name(name, pointee),
-                written: None,
-                value: Some(deref),
-                otherwise: None,
+            let mut unwraps = SmallVec::new();
+            let (self_target_ty, self_val) = if recv_access == Access::Unique {
+                (pointee, self.coerce(ref_expr, pointee))
+            } else if self.lang_of(pointee) == Some(LangItem::MutSlice)
+                && let Some(ref_slice) = self.wide_type(LangItem::RefSlice, self.cx.child(pointee, 0))
+            {
+                (ref_slice, self.coerce(ref_expr, ref_slice))
+            } else {
+                (pointee, self.pointee(ref_expr, pointee))
             };
+            unwraps.push(Statement::Let {
+                pattern: self.bind_name(name, self_target_ty),
+                written: None,
+                value: Some(self_val),
+                otherwise: None,
+            });
             let mut patterns = SmallVec::new();
             patterns.push((0, param0));
             for index in 1..types.len() {
+                let param_ty = types.as_slice()[index];
                 let pattern = match function.parameters().get(index) {
-                    Some(source) => self.parameter(source, types.as_slice()[index], first_name),
-                    None => self.unnamed(Span::new(0, 0), types.as_slice()[index], false).0,
+                    Some(Parameter::Pattern {
+                        pattern: pat_ast,
+                        ty: Some(written_ty),
+                    }) if is_shared_ref_to_self_ast(written_ty)
+                        && let Some((Access::Shared, p_pointee)) = self.cx.as_reference(param_ty) =>
+                    {
+                        let (raw_pat, raw_expr) = self.unnamed(pat_ast.span(), param_ty, false);
+                        let (unwrapped_ty, unwrapped_val) = if self.lang_of(p_pointee)
+                            == Some(LangItem::MutSlice)
+                            && let Some(ref_slice) =
+                                self.wide_type(LangItem::RefSlice, self.cx.child(p_pointee, 0))
+                        {
+                            (ref_slice, self.coerce(raw_expr, ref_slice))
+                        } else {
+                            (p_pointee, self.pointee(raw_expr, p_pointee))
+                        };
+                        let bound_pat = self.bind_after(pat_ast, unwrapped_ty, first_name);
+                        unwraps.push(Statement::Let {
+                            pattern: bound_pat,
+                            written: None,
+                            value: Some(unwrapped_val),
+                            otherwise: None,
+                        });
+                        raw_pat
+                    }
+                    Some(source) => self.parameter(source, param_ty, first_name),
+                    None => self.unnamed(Span::new(0, 0), param_ty, false).0,
                 };
                 patterns.push((checked::to_u32(index), pattern));
             }
-            return (self.cx.add_subpatterns(patterns.as_slice()), None, Some(unwrap));
+            return (self.cx.add_subpatterns(patterns.as_slice()), None, unwraps);
         }
         (
             self.parameters(function.parameters(), types.as_slice()),
             None,
-            None,
+            SmallVec::new(),
         )
     }
 
@@ -253,6 +288,19 @@ impl<'src> Checker<'src> {
             Some(ItemKind::Impl(it)) if it.implements().is_some() && it.unsized_trait().is_some()
         )
     }
+}
+
+fn is_shared_ref_to_self_ast(ty: syntax::Type<'_>) -> bool {
+    matches!(
+        ty.kind(),
+        syntax::TypeKind::Reference { access, target, .. }
+            if !access.is_pinned()
+                && !access.is_mutable()
+                && matches!(target.kind(), syntax::TypeKind::Path(p) if p.as_ident().is_some_and(|n| n.as_str() == "Self"))
+    )
+}
+
+impl<'src> Checker<'src> {
 
     #[inline]
     pub(super) fn parameters_in(&self, signature: &[Ty]) -> SmallVec<Ty>

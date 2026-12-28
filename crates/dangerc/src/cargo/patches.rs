@@ -12,7 +12,6 @@ use super::metadata::Package;
 const PATCHED: &[(&str, &[&str])] = &[
     ("anymap3", &["1.1.0"]),
     ("bytemuck", &["1.25.2"]),
-    ("cmov", &["0.5.4"]),
     ("digest", &["0.11.3"]),
     ("dyn-hash", &["1.0.0"]),
     ("flagset", &["0.4.7"]),
@@ -20,7 +19,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
     ("hcl-rs", &["0.19.10", "0.19.8", "0.19.9", "0.20.0", "0.20.1", "0.20.2"]),
     ("hmac", &["0.13.0"]),
-    ("html5ever", &["0.35.0", "0.38.0"]),
     ("hybrid-array", &["0.4.10", "0.4.15"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_locale_core", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
@@ -33,7 +31,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
-    ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rayon", &["1.12.0"]),
     ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
     ("refinery-core", &["0.9.2"]),
@@ -318,19 +315,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
         }
-        "cmov" => {
-            if out.contains("self.as_mut_slice().cmovnz(value, condition);") {
-                out = out
-                    .replace(
-                        "impl<T, const N: usize> Cmov for [T; N]\nwhere\n    [T]: Cmov,\n{\n    #[inline]\n    fn cmovnz(&mut self, value: &Self, condition: Condition) {\n        self.as_mut_slice().cmovnz(value, condition);\n    }\n}",
-                        "impl<T: Cmov, const N: usize> Cmov for [T; N] {\n    #[inline]\n    fn cmovnz(&mut self, value: &Self, condition: Condition) {\n        let mut i = 0;\n        while i < N {\n            self[i].cmovnz(&value[i], condition);\n            i += 1;\n        }\n    }\n}",
-                    )
-                    .replace(
-                        "impl<T, const N: usize> CmovEq for [T; N]\nwhere\n    [T]: CmovEq,\n{\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        self.as_slice().cmovne(rhs, input, output);\n    }\n}",
-                        "impl<T: CmovEq, const N: usize> CmovEq for [T; N] {\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        let mut i = 0;\n        while i < N {\n            self[i].cmovne(&rhs[i], input, output);\n            i += 1;\n        }\n    }\n}",
-                    );
-            }
-        }
         "digest" => {
             if out.contains("BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;")
                 && out.contains("SmallBlockSizeUser") {
@@ -443,14 +427,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "h.finalize_fixed_core(buffer, out);",
                         "h.finalize_fixed_core(unsafe { &mut *(buffer as *mut _ as *mut _) }, out);",
                     );
-            }
-        }
-        "html5ever" => {
-            if out.contains("\"\\u{fffd}\" . to_tendril ( )") {
-                out = out.replace(
-                    "\"\\u{fffd}\" . to_tendril ( )",
-                    "StrTendril::from_slice(\"\\u{fffd}\")",
-                );
             }
         }
         "hybrid-array" => {
@@ -766,14 +742,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "#[cfg(all(not(miri), any(target_arch = \"x86\", target_arch = \"x86_64\")))]",
                         "#[cfg(any())]",
                     );
-            }
-        }
-        "rand" => {
-            if out.contains("<[T] as Fill>::fill(self, rng)") {
-                out = out.replace(
-                    "impl<T, const N: usize> Fill for [T; N]\nwhere\n    [T]: Fill,\n{\n    fn fill<R: Rng + ?Sized>(&mut self, rng: &mut R) {\n        <[T] as Fill>::fill(self, rng)\n    }\n}",
-                    "impl<const N: usize> Fill for [u8; N] {\n    fn fill<R: Rng + ?Sized>(&mut self, rng: &mut R) {\n        rng.fill_bytes(self);\n    }\n}",
-                );
             }
         }
         "refinery-core" => {

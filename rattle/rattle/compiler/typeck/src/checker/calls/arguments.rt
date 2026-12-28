@@ -1833,6 +1833,7 @@ impl<'src> Checker<'src> {
         let written = self.argument_as_query(callee, written, ty);
         let written = self.borrow_dyn_for_fmt(callee, written, ty);
         let written = self.open_or_borrow_unsized_arg(callee, written, ty, result_ty);
+        let written = self.borrow_promoted_slice_arg(written, ty);
         let coerced = self.coerce(written, ty);
 
         // An implicit reborrow has two phases, so `f(x, *x)` works.
@@ -1842,6 +1843,107 @@ impl<'src> Checker<'src> {
             }
         }
         self.cx.fill_expr(operands, coerced)
+    }
+
+    fn borrow_promoted_slice_arg(&mut self, value: Expr, expected: Ty) -> Expr
+        requires { HasExpr self.old.cx value × HasTy self.old.cx expected }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if !self.cx.settings().unsized_syntax {
+            return value;
+        }
+        let Some((exp_access, pointee)) = self.as_reference(expected) else {
+            return value;
+        };
+        let pointee_lang = self.lang_of(pointee);
+        if !matches!(pointee_lang, Some(LangItem::RefSlice | LangItem::MutSlice)) {
+            return value;
+        }
+        let given = self.cx.resolve(self.cx.ty(value));
+        let given_lang = self.lang_of(given);
+        match (exp_access, pointee_lang) {
+            (Access::Unique, Some(LangItem::MutSlice)) => {
+                if given_lang == Some(LangItem::MutSlice) {
+                    return self.borrow(Access::Unique, value);
+                }
+                if let Some((Access::Unique, inner)) = self.as_reference(given)
+                    && self.lang_of(inner) != Some(LangItem::MutSlice)
+                    && (self.head(inner) == Head::Array
+                        || self
+                            .cx
+                            .lang(LangItem::DerefSliceMut)
+                            .is_some_and(|id| self.cx.has_candidate(id, inner)))
+                {
+                    let sliced = self.coerce(value, pointee);
+                    return self.borrow(Access::Unique, sliced);
+                }
+            }
+            (Access::Shared, Some(LangItem::RefSlice)) => {
+                if given_lang == Some(LangItem::RefSlice) {
+                    return self.borrow(Access::Shared, value);
+                }
+                if given_lang == Some(LangItem::MutSlice) {
+                    let sliced = self.coerce(value, pointee);
+                    return self.borrow(Access::Shared, sliced);
+                }
+                if let Some((_, inner)) = self.as_reference(given)
+                    && !matches!(
+                        self.lang_of(inner),
+                        Some(LangItem::RefSlice | LangItem::MutSlice)
+                    )
+                    && (self.head(inner) == Head::Array
+                        || self
+                            .cx
+                            .lang(LangItem::DerefSlice)
+                            .is_some_and(|id| self.cx.has_candidate(id, inner)))
+                {
+                    let sliced = self.coerce(value, pointee);
+                    return self.borrow(Access::Shared, sliced);
+                }
+            }
+            (Access::Shared, Some(LangItem::MutSlice)) => {
+                if given_lang == Some(LangItem::MutSlice) {
+                    return self.borrow(Access::Shared, value);
+                }
+                let can_ref_slice = given_lang == Some(LangItem::RefSlice)
+                    || matches!(
+                        self.as_reference(given),
+                        Some((_, inner))
+                            if self.lang_of(inner) != Some(LangItem::MutSlice)
+                                && (self.head(inner) == Head::Array
+                                    || self
+                                        .cx
+                                        .lang(LangItem::DerefSlice)
+                                        .is_some_and(|id| self.cx.has_candidate(id, inner)))
+                    );
+                if can_ref_slice
+                    && let Some(ref_slice_ty) =
+                        self.wide_type(LangItem::RefSlice, self.cx.child(pointee, 0))
+                {
+                    let ref_slice = if given_lang == Some(LangItem::RefSlice) {
+                        value
+                    } else {
+                        self.coerce(value, ref_slice_ty)
+                    };
+                    let transmute_id = ItemId::root("core")
+                        .child("mem")
+                        .child("bytes")
+                        .child("transmute");
+                    if self.cx.items().find_known(transmute_id).is_some() {
+                        let run = self.cx.add_types(&[ref_slice_ty, pointee]);
+                        let args = self.cx.add_exprs(&[ref_slice]);
+                        let mut_slice = self.cx.add(
+                            ExprKind::Call(Callee::Item(transmute_id, run), args),
+                            pointee,
+                            self.cx.span(value),
+                        );
+                        return self.borrow(Access::Shared, mut_slice);
+                    }
+                }
+            }
+            _ => {}
+        }
+        value
     }
 
     fn call_after_arguments(&mut self, site: Site<'src>, begun: OpenCall) -> Step
