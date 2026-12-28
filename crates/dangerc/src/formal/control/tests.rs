@@ -1426,19 +1426,37 @@ fn a_write_through_a_second_name_for_a_reference_is_never_lost() {
             proc p {{ lock x = a {{ lock y = b {{ {body} }} }} }} invariant same: *a == 2;"
         )
     };
+    let swap = "fn f(low: &mut i64, high: &mut i64, down: bool) { let (from, to) = if down { (high, low) } else { (low, high) }; if *from > 0 { *from -= 1; *to += 1; } }";
+    for (more, body, a, b) in [
+        ("fn f(l: &mut i64) { let s = l; *s -= 1; }", "f(x);", 1, 2),
+        ("fn f(l: &mut i64, h: &mut i64, d: bool) { let s = if d { h } else { l }; *s -= 1; }", "f(x, y, false);", 1, 2),
+        ("fn f(l: &mut i64, h: &mut i64, d: bool) { let s = if d { h } else { l }; *s -= 1; }", "f(x, y, *x == 2);", 2, 1),
+        ("fn f(l: &mut i64, h: &mut i64) { let (s, t) = (l, h); *s -= 1; *t = *s + 4; }", "f(x, y);", 1, 5),
+        ("fn f(l: &mut i64) { match l { s => { *s -= 1; } } }", "f(x);", 1, 2),
+        ("fn f(l: &mut i64, h: &mut i64) { let mut s = l; *s = 7; s = h; *s = 8; }", "f(x, y);", 7, 8),
+        ("fn g(l: &mut i64) { *l += 4; } fn f(l: &mut i64) { let s = l; g(s); g(s); }", "f(x);", 10, 2),
+        ("fn f(l: &mut i64) { let s = l; { let l: i64 = 3; *s = l; } }", "f(x);", 3, 2),
+        (swap, "f(x, y, true);", 3, 1),
+        (swap, "f(x, y, false);", 1, 3),
+        ("", "let (from, to) = if *y == 2 { (y, x) } else { (x, y) }; if *from > 0 { *from -= 1; *to += 1; }", 3, 1),
+        ("fn f(l: &mut i64) { *l -= 1; }", "f(x);", 1, 2),
+        ("fn f(l: &mut i64, h: &i64) { *l = *h; let k: i64 = *l; *l = k; }", "*y = 4; f(x, y);", 4, 4),
+    ] {
+        let left = |a: i64, b: i64| source(more, body).replace("same: *a == 2", &format!("left: *a == 2 && *b == 2 || *a == {a} && *b == {b}"));
+        assert!(proves(&left(a, b), &[]), "{more} {body}");
+        assert!(attempt(&left(2, 2), &[]).is_ok_and(|r| !r.proved), "{more} {body}");
+        assert!(attempt(&left(a, b).replace("*b == 2 ||", "*b == 3 ||"), &[]).is_ok_and(|r| !r.proved), "{more} {body}");
+    }
     for (more, body) in [
-        ("fn f(l: &mut i64) { let s = l; *s -= 1; }", "f(x);"),
-        ("fn f(l: &mut i64, h: &mut i64, d: bool) { let s = if d { h } else { l }; *s -= 1; }", "f(x, y, false);"),
-        ("fn f(l: &mut i64, h: &mut i64) { let (s, t) = (l, h); *s -= 1; }", "f(x, y);"),
-        ("fn f(l: &mut i64) { match l { s => { *s -= 1; } } }", "f(x);"),
         ("fn f(l: &mut i64) { *l = 1; let l: i64 = 2; }", "f(x);"),
         ("", "match 1u8 { _ => { let r = x; *r = 9; } }"),
-        ("fn f(l: &mut i64) { *l -= 1; }", "f(x);"),
+        ("fn f(l: &mut i64) -> &mut i64 { l }", "*f(x) = 9;"),
+        ("fn g(p: (&mut i64, u8)) { *p.0 = 9; } fn f(l: &mut i64) { g((l, 1)); }", "f(x);"),
+        ("fn f(l: &mut i64) { let mut s = l; s = 9; }", "f(x);"),
+        ("fn f(l: &mut i64, h: &mut i64) { *l = 9; let s: i64 = h; }", "f(x, y);"),
     ] {
         assert!(!proves(&source(more, body), &[]), "{more} {body}");
     }
-    assert!(proves(&source("fn f(l: &mut i64) { *l -= 1; }", "f(y);"), &[]));
-    assert!(proves(&source("fn f(l: &mut i64, h: &i64) { *l = *h; let k: i64 = *l; *l = k; }", "*y = 2; f(x, y);"), &[]));
 }
 
 #[test]

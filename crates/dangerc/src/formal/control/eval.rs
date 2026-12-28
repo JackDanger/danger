@@ -65,6 +65,9 @@ pub enum Val {
     Set { name: String, key: Ty, map: T },
     /// What an iterator chain yields.
     Seq(std::sync::Arc<super::sets::Seq>),
+    /// A second name for one of a few mutable references, each under a condition that excludes the
+    /// others: a parameter of the function it is in, or the data of a lock that a step holds.
+    Ref(Vec<(T, String)>),
     Opaque(String),
 }
 
@@ -138,6 +141,20 @@ pub fn vague(v: &Val) -> bool {
         _ => false,
     }
 }
+
+/// Whether `v` has a mutable reference in it, which has no meaning outside the block that names it.
+pub fn refers(v: &Val) -> bool {
+    match v {
+        Val::Ref(_) => true,
+        Val::Struct(_, fields) => fields.values().any(refers),
+        Val::Array(parts) | Val::Tuple(parts) | Val::Enum { cases: parts, .. } => parts.iter().any(refers),
+        Val::Option { inner, .. } => refers(inner),
+        Val::Result { good, bad, .. } => refers(good) || refers(bad),
+        _ => false,
+    }
+}
+
+const ESCAPES: &str = "a mutable reference that leaves the block that names it";
 
 #[derive(Clone, Debug)]
 pub struct Slot {
@@ -697,6 +714,7 @@ impl<'w> Eval<'w> {
             (Val::Tuple(parts), Ty::Tuple(tys)) if parts.len() == tys.len() => {
                 Ok(Val::Tuple(parts.into_iter().zip(tys).map(|(p, ty)| self.coerce(p, ty, line)).collect::<Result<_>>()?))
             }
+            (Val::Ref(_), Ty::Int(..) | Ty::Bool) => refuse(line, "a mutable reference where its value belongs: write `*` before it"),
             (v, _) => Ok(v),
         }
     }
@@ -888,6 +906,21 @@ impl<'w> Eval<'w> {
                 Val::Pid { set: self.terms.ite(c, set, other), index: self.terms.ite(c, index, beside) }
             }
             (Val::Map(a), Val::Map(b)) => Val::Map(self.terms.ite(c, a, b)),
+            (Val::Ref(a), Val::Ref(b)) => {
+                if a == b {
+                    return Ok(Val::Ref(a));
+                }
+                let other = self.terms.not(c);
+                let mut all: Vec<(T, String)> = Vec::new();
+                for (when, (is, name)) in a.into_iter().map(|r| (c, r)).chain(b.into_iter().map(|r| (other, r))) {
+                    let here = self.terms.and(&[when, is]);
+                    match all.iter_mut().find(|(_, n)| *n == name) {
+                        Some((is, _)) => *is = self.terms.or(&[*is, here]),
+                        None => all.push((here, name)),
+                    }
+                }
+                Val::Ref(all)
+            }
             (Val::Set { name, key, map }, Val::Set { map: other, .. }) => Val::Set { name, key, map: self.terms.ite(c, map, other) },
             (Val::Array(a), Val::Array(b)) if a.len() == b.len() => {
                 Val::Array(a.into_iter().zip(b).map(|(a, b)| self.merge(c, a, b, line)).collect::<Result<_>>()?)
@@ -1037,6 +1070,32 @@ impl<'w> Eval<'w> {
         }
     }
 
+    /// What the second name `name` stands for.
+    fn alias(&self, name: &str) -> Option<Vec<(T, String)>> {
+        match self.scopes.iter().rev().find_map(|s| s.get(name)) {
+            Some(Val::Ref(to)) => Some(to.clone()),
+            _ => None,
+        }
+    }
+
+    /// Runs `run` where a parameter of this function, or a lock's data, has its name for itself.
+    fn at_root<X>(&mut self, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
+        let inner = self.scopes.split_off(self.in_function.min(1));
+        let out = run(self);
+        self.scopes.extend(inner);
+        out
+    }
+
+    /// The value that a reference leads to.
+    fn followed(&mut self, to: &[(T, String)], line: u32) -> Result<Val> {
+        let mut out = Val::Never;
+        for (is, root) in to.iter().rev() {
+            let v = self.at_root(|s| s.lookup(root, line))?;
+            out = self.merge(*is, v, out, line)?;
+        }
+        Ok(out)
+    }
+
     /// The value of `e` where a mutable reference is read or passed on, which gives it no second name.
     pub(super) fn used(&mut self, e: &Expr) -> Result<Val> {
         self.direct = matches!(&*e.kind, ExprKind::Name(_));
@@ -1046,6 +1105,10 @@ impl<'w> Eval<'w> {
     fn write(&mut self, name: &str, v: Val, line: u32) -> Result<()> {
         if vague(&v) {
             return refuse(line, UNWRITTEN);
+        }
+        let first = self.in_function.min(1);
+        if refers(&v) && !self.scopes.iter().skip(first).any(|s| s.contains_key(name)) {
+            return refuse(line, ESCAPES);
         }
         if let Some(scope) = self.scopes.iter_mut().rev().find(|s| s.contains_key(name)) {
             scope.insert(name.to_owned(), v);
@@ -1081,7 +1144,7 @@ impl<'w> Eval<'w> {
         match &*e.kind {
             ExprKind::Name(name) => Ok((name.clone(), Vec::new())),
             ExprKind::Unary('*', e) => match &*e.kind {
-                ExprKind::Name(name) if !self.refers(name) => {
+                ExprKind::Name(name) if !self.refers(name) && self.alias(name).is_none() => {
                     refuse(e.line, format!("a write through `{name}`, which is neither a lock's data nor a `&mut` parameter"))
                 }
                 _ => self.place(e),
@@ -1152,6 +1215,23 @@ impl<'w> Eval<'w> {
         }
         if !steps.is_empty() {
             self.expr(target)?;
+        }
+        if let Some(to) = self.alias(&name) {
+            if refers(&v) {
+                return if steps.is_empty() && matches!((&*target.kind, &v), (ExprKind::Name(_), Val::Ref(_))) { self.write(&name, v, line) } else { refuse(line, ESCAPES) };
+            }
+            for (is, root) in to {
+                self.at_root(|s| {
+                    let base = s.lookup(&root, line)?;
+                    let new = s.updated(base.clone(), &steps, v.clone(), line)?;
+                    let new = s.merge(is, new, base, line)?;
+                    s.write(&root, new, line)
+                })?;
+            }
+            return Ok(());
+        }
+        if self.refers(&name) && refers(&v) {
+            return refuse(line, ESCAPES);
         }
         let base = self.lookup(&name, line)?;
         let new = if steps.is_empty() && matches!(base, Val::Opaque(_)) { v } else { self.updated(base, &steps, v, line)? };
@@ -1901,10 +1981,11 @@ impl<'w> Eval<'w> {
                 }
                 _ => match self.variant(name) {
                     Some((ty, k)) => self.enumerated(&ty, k, Vec::new(), line),
-                    None if !direct && self.refers(name) => {
-                        refuse(line, format!("a second name for the mutable reference `{name}`: use `{name}` itself, or read `*{name}`"))
-                    }
-                    None => self.lookup(name, line),
+                    None if !direct && self.refers(name) => Ok(Val::Ref(vec![(self.terms.bool(true), name.clone())])),
+                    None => match self.alias(name) {
+                        Some(to) if direct => self.followed(&to, line),
+                        _ => self.lookup(name, line),
+                    },
                 },
             },
             ExprKind::Unary('&' | '*', e) => self.used(e),
@@ -1958,8 +2039,14 @@ impl<'w> Eval<'w> {
                 let slid = slides(value).then(|| self.expr(target)).transpose()?;
                 let v = match &slid {
                     Some(old) if !matches!(op.as_str(), "<<" | ">>") => self.beside(value, Some(old), false)?,
+                    None => self.expr(value)?,
                     _ => self.beside(value, None, true)?,
                 };
+                if let ExprKind::Name(name) = &*target.kind {
+                    if self.alias(name).is_some() && !(op.is_empty() && matches!(v, Val::Ref(_))) {
+                        return refuse(line, format!("a write to the reference `{name}` and not to what it refers to"));
+                    }
+                }
                 let v = if op.is_empty() {
                     v
                 } else {
@@ -2651,6 +2738,9 @@ impl<'w> Eval<'w> {
                 s.direct = matches!(&*read.kind, ExprKind::Name(_));
                 s.typed(read, ty)
             })?;
+            if refers(&v) {
+                return refuse(line, ESCAPES);
+            }
             scope.insert(param.clone(), v);
         }
         let body = statements(&f.body, line)?;
@@ -2685,6 +2775,9 @@ impl<'w> Eval<'w> {
             }
         }
         let out = self.merge(returned, value, tail, line)?;
+        if refers(&out) {
+            return refuse(line, ESCAPES);
+        }
         self.coerce(out, &f.result, line)
     }
 
@@ -2693,7 +2786,7 @@ impl<'w> Eval<'w> {
             return self.mutate(base, name, args, line);
         }
         if let (ExprKind::Name(of), "into_iter") = (&*base.kind, name) {
-            if self.refers(of) {
+            if self.refers(of) || self.alias(of).is_some() {
                 return refuse(line, format!("`{of}.into_iter()`, which hands out references into `{of}`"));
             }
         }

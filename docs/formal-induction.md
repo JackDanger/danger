@@ -308,6 +308,10 @@ two processes of a set of unknown size. A refusal proves nothing. For an `exists
 whose bounds are not literals, the proof tries the cells that the step and the
 state before it name.
 
+A `let` or a pattern may give a second name to a `&mut` parameter or to a lock's data, as in
+`let (from, to) = if down { (high, low) } else { (low, high) };`. Such a name cannot be returned,
+stored or passed on inside a tuple.
+
 A loop without an interleaving point is unrolled, for up to 512 turns. Its bound is a literal, or a
 param that a constraint keeps below one, as in `constraint N <= 8;`.
 

@@ -3,6 +3,7 @@
 #[path = "../../tests/support/programs.rs"]
 mod programs;
 mod counting;
+mod naming;
 mod placing;
 mod searches;
 #[path = "../../tests/support/faults.rs"]
@@ -598,4 +599,32 @@ fn a_pass_of_the_mir_explorer_can_stand_for_what_is_compared() {
         }
     }
     assert!(covered.iter().all(|n| *n > 100), "{covered:?}");
+}
+
+/// Each name leads to the number that it stands for, however the code came to it.
+#[test]
+fn a_reference_with_many_names_is_still_one() {
+    let count = setting("DANGER_SOUNDNESS_NAMES", 60);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let (mut proved, mut refuted) = (0, 0);
+    for seed in first..first + count {
+        let named = naming::Named::random(&mut Rng::new(seed));
+        let holds = |ends: [[u8; 2]; 2]| {
+            let source = named.source(ends);
+            let blind = control::blind(seed % 4 != 0);
+            let answers = control::answered(&parse(&source), 100_000_000);
+            drop(blind);
+            answers.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{source}"))[0].is_some()
+        };
+        let ends = named.ends();
+        proved += u64::from(holds(ends));
+        if ends[0] != ends[1] {
+            for part in ends {
+                assert!(!holds([part; 2]), "seed {seed}: it may end otherwise than {part:?}\n{}", named.source([part; 2]));
+            }
+            refuted += 1;
+        }
+    }
+    println!("names: {count} programs, {proved} proved, {refuted} with two ends");
+    assert!(proved * 10 > count * 9 && refuted * 5 > count, "too few to mean anything: {proved}, {refuted} of {count}");
 }
