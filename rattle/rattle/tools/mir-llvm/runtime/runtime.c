@@ -962,8 +962,17 @@ __asm__(".text\n.globl rattle_switch_stack\nrattle_switch_stack:\n"
         "  unimp\n");
 #endif
 
+typedef void (*rattle_init_fn)(void);
+extern rattle_init_fn __init_array_start[] __attribute__((weak));
+extern rattle_init_fn __init_array_end[] __attribute__((weak));
+
 __attribute__((noreturn, used)) void rattle_run_main(void) {
     watch_for_stack_overflow();
+    if (__init_array_start && __init_array_end) {
+        for (rattle_init_fn *fn = __init_array_start; fn < __init_array_end; fn++) {
+            if (*fn) (*fn)();
+        }
+    }
     u8 status = rattle_main_function();
     call6(SYS_exit_group, status, 0, 0, 0, 0, 0);
     __builtin_unreachable();

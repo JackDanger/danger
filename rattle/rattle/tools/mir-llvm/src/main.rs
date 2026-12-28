@@ -9,6 +9,7 @@ mod layout;
 mod mir;
 mod ops_test;
 mod program;
+mod sections;
 mod sha256;
 mod shard;
 mod system_calls;
@@ -200,6 +201,7 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
         }
     } else {
         module.features.read(&inputs)?;
+        module.sections.read(&inputs)?;
     }
     if hosted {
         let shims = shims.as_deref().map(foreign::Shims::read).transpose()?;

@@ -116,6 +116,9 @@ fn make_global_decl(line: &str) -> Option<(String, String)> {
     }
     let after_name = trimmed[name.len()..].trim_start();
     let mut rest = after_name.strip_prefix('=')?.trim_start();
+    if name == "@llvm.used" || rest.starts_with("appending ") {
+        return None;
+    }
     rest = strip_private_linkage(rest);
     if let Some(r) = rest.strip_prefix("external ") {
         rest = r;

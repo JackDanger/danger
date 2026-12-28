@@ -11,6 +11,7 @@ use crate::hints::Hints;
 use crate::layout::{Layout, Layouts, Shape, Tagging};
 use crate::mir::*;
 use crate::program::{INPUT_BOUNDS, INPUT_BYTES, INPUT_POINTERS, Program};
+use crate::sections::Sections;
 use crate::system_calls::SYSTEM_CALLS;
 use crate::target::Target;
 use crate::terms::{Concrete, Environment, Node, Terms};
@@ -237,6 +238,7 @@ pub struct Module<'p> {
     pub hints: Hints,
     pub machine: Machine,
     pub features: Features,
+    pub sections: Sections,
     placement: placement::Placement,
     pub foreign: Option<Foreign>,
     extern_symbols: BTreeSet<String>,
@@ -273,6 +275,7 @@ impl<'p> Module<'p> {
             hints: Hints::default(),
             machine: Machine::AcquireRelease,
             features: Features::plain(target),
+            sections: Sections::default(),
             placement: placement::Placement::default(),
             foreign: None,
             extern_symbols: BTreeSet::new(),
@@ -320,6 +323,20 @@ impl<'p> Module<'p> {
             format!("{attributes}#{FUNCTION_ATTRIBUTES} personality ptr @rattle_personality")
         } else {
             format!("{attributes}#{FUNCTION_ATTRIBUTES}")
+        }
+    }
+
+    fn definition_suffix_with_section(&mut self, id: ItemId, attributes: &str) -> String {
+        let section = self
+            .sections
+            .section(id)
+            .map(|s| format!(" section \"{}\"", crate::sections::llvm_escape(s)))
+            .unwrap_or_default();
+        if self.unwind.is_some() {
+            self.declare("declare i32 @rattle_personality(...)");
+            format!("{attributes}#{FUNCTION_ATTRIBUTES}{section} personality ptr @rattle_personality")
+        } else {
+            format!("{attributes}#{FUNCTION_ATTRIBUTES}{section}")
         }
     }
 
@@ -513,6 +530,16 @@ impl<'p> Module<'p> {
     fn prepare_program(&mut self, main: ItemId) -> (String, Vec<String>) {
         let main_instance = self.instance(main, Vec::new());
         let main_name = self.instance_name(main_instance);
+        let init_array_statics: Vec<&Static> = self
+            .sections
+            .used_ids()
+            .filter(|&id| {
+                self.sections
+                    .section(id)
+                    .is_some_and(|s| s == ".init_array" || s.starts_with(".init_array."))
+            })
+            .filter_map(|id| self.program.statics.get(&id).map(|(_, item)| item))
+            .collect();
         let inventory_prefixes: BTreeSet<String> = self
             .program
             .statics
@@ -523,12 +550,15 @@ impl<'p> Module<'p> {
             .program
             .functions
             .iter()
-            .filter(|(_, (name, function))| {
+            .filter(|(id, (name, function))| {
                 function.parameters.is_empty()
                     && function.generics.parameter_count == 0
                     && name
                         .strip_suffix("::__ctor")
                         .is_some_and(|prefix| inventory_prefixes.contains(prefix))
+                    && !init_array_statics
+                        .iter()
+                        .any(|s| constant_mentions_function(self.program, &s.initial, **id))
             })
             .map(|(&id, (name, _))| (name.clone(), id))
             .collect();
@@ -622,6 +652,19 @@ impl<'p> Module<'p> {
         ctors: &[String],
         mut sink: impl FnMut(ModuleChunk<'_>),
     ) -> Result<()> {
+        let mut used_globals = Vec::new();
+        let used_static_ids: Vec<ItemId> = self
+            .sections
+            .used_ids()
+            .filter(|id| self.program.statics.contains_key(id))
+            .collect();
+        for id in used_static_ids {
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.statics.entry(id) {
+                slot.insert(String::new());
+                self.static_queue.push_back(id);
+            }
+            used_globals.push(format!("@static.{id:x}"));
+        }
         loop {
             while let Some(instance) = self.queue.pop_front() {
                 self.emit_instance(instance);
@@ -654,6 +697,18 @@ impl<'p> Module<'p> {
         sink(ModuleChunk::Text(&self.globals));
         for text in self.statics.values() {
             sink(ModuleChunk::Text(text));
+        }
+        if !used_globals.is_empty() {
+            let mut used_out = String::new();
+            let elems: Vec<String> = used_globals.iter().map(|g| format!("ptr {g}")).collect();
+            writeln!(
+                used_out,
+                "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"",
+                elems.len(),
+                elems.join(", ")
+            )
+            .unwrap();
+            sink(ModuleChunk::Text(&used_out));
         }
         let mut tables_out = String::new();
         for (witness, name) in &self.tables.clone() {
@@ -831,7 +886,7 @@ impl<'p> Module<'p> {
         let FunctionEmitter { allocas, code, parameters, .. } = emitter;
         let return_type = signature.defined_return_type();
         let attributes = self.function_attributes(feature_set, id);
-        let suffix = self.definition_suffix(&attributes);
+        let suffix = self.definition_suffix_with_section(id, &attributes);
         Ok(format!(
             "define internal {return_type} {name}({}) {suffix} {{\nstart:\n{allocas}  br label %body\nbody:\n{code}}}\n",
             parameters.join(", ")
@@ -1012,7 +1067,10 @@ impl<'p> Module<'p> {
     }
 
     fn static_for(&mut self, id: ItemId) -> String {
-        if let Some(target) = self.foreign.as_ref().and_then(|f| f.extern_static(id)).cloned() {
+        if !self.sections.is_used(id)
+            && self.sections.section(id).is_none()
+            && let Some(target) = self.foreign.as_ref().and_then(|f| f.extern_static(id)).cloned()
+        {
             return match target {
                 crate::foreign::ExternTarget::Entry(func_id) => {
                     let inst = self.instance(func_id, Vec::new());
@@ -1064,10 +1122,16 @@ impl<'p> Module<'p> {
         let ty = self.terms.resolve(&environment, item.ty)?;
         let layout = self.layout(ty)?;
         let mut image = StaticImage::new(layout.size as usize);
-        self.fill_constant(&environment, &mut image, 0, &item.initial)?;
+        let unwrap_fn_ptrs = self.sections.section(id).is_some_and(is_ctor_section);
+        self.fill_constant(&environment, &mut image, 0, &item.initial, unwrap_fn_ptrs)?;
         let kind = if item.writable { "global" } else { "constant" };
+        let section = self
+            .sections
+            .section(id)
+            .map(|s| format!(", section \"{}\"", crate::sections::llvm_escape(s)))
+            .unwrap_or_default();
         let text = format!(
-            "@static.{id:x} = internal {kind} {}, align {}\n",
+            "@static.{id:x} = internal {kind} {}{section}, align {}\n",
             image.llvm_constant(),
             layout.align.max(1)
         );
@@ -1075,7 +1139,44 @@ impl<'p> Module<'p> {
         Ok(())
     }
 
-    fn fill_constant(&mut self, environment: &Environment, image: &mut StaticImage, at: usize, constant: &Constant) -> Result<()> {
+    fn unwrap_fn_pointer_static(&mut self, id: ItemId) -> Result<Option<String>> {
+        let Some((_, item)) = self.program.statics.get(&id) else {
+            return Ok(None);
+        };
+        let func = match &item.initial {
+            Constant::Function(func_id, indices) => Some((*func_id, indices.clone())),
+            Constant::Aggregate(_, 0, fields)
+                if fields.len() == 2 && matches!(fields[0], Constant::Scalar(Ty::Unit, 0)) =>
+            {
+                match &fields[1] {
+                    Constant::Function(func_id, indices) => Some((*func_id, indices.clone())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((func_id, indices)) = func else {
+            return Ok(None);
+        };
+        let environment = self
+            .terms
+            .instantiate(&Generics { parameter_count: 0, terms: item.terms.clone() }, &[]);
+        let arguments: Vec<Concrete> = indices
+            .iter()
+            .map(|&i| self.terms.lookup(&environment, i))
+            .collect::<Result<_>>()?;
+        let instance = self.instance(func_id, arguments);
+        Ok(Some(self.instance_name(instance)))
+    }
+
+    fn fill_constant(
+        &mut self,
+        environment: &Environment,
+        image: &mut StaticImage,
+        at: usize,
+        constant: &Constant,
+        unwrap_fn_ptrs: bool,
+    ) -> Result<()> {
         match constant {
             Constant::Scalar(ty, bits) => {
                 let ty = self.terms.resolve(environment, *ty)?;
@@ -1089,13 +1190,13 @@ impl<'p> Module<'p> {
                     Shape::Array { element, .. } => {
                         let element_size = self.layout(*element)?.size as usize;
                         for (index, field) in fields.iter().enumerate() {
-                            self.fill_constant(environment, image, at + index * element_size, field)?;
+                            self.fill_constant(environment, image, at + index * element_size, field, unwrap_fn_ptrs)?;
                         }
                     }
                     Shape::Composite { variants, .. } => {
                         let shape = &variants[*variant as usize];
                         for (index, field) in fields.iter().enumerate() {
-                            self.fill_constant(environment, image, at + shape.offsets[index] as usize, field)?;
+                            self.fill_constant(environment, image, at + shape.offsets[index] as usize, field, unwrap_fn_ptrs)?;
                         }
                         if let (Some((offset, size)), Some(tag)) = (layout.tag_location(), shape.tag) {
                             image.write_bytes(at + offset as usize, tag as u128, size as usize);
@@ -1104,7 +1205,7 @@ impl<'p> Module<'p> {
                     Shape::MaybeUninit | Shape::Scalar | Shape::Simd { .. } => {
                         let mut offset = at;
                         for field in fields {
-                            self.fill_constant(environment, image, offset, field)?;
+                            self.fill_constant(environment, image, offset, field, unwrap_fn_ptrs)?;
                             offset += image.last_width;
                         }
                     }
@@ -1122,6 +1223,12 @@ impl<'p> Module<'p> {
                 image.write_pointer(at, name);
             }
             Constant::Static(id, offset) => {
+                if unwrap_fn_ptrs && *offset == 0 {
+                    if let Some(target) = self.unwrap_fn_pointer_static(*id)? {
+                        image.write_pointer(at, target);
+                        return Ok(());
+                    }
+                }
                 let name = self.static_for(*id);
                 image.write_pointer(at, format!("getelementptr (i8, ptr {name}, i64 {offset})"));
             }
@@ -1133,7 +1240,7 @@ impl<'p> Module<'p> {
                 };
                 let element_size = self.layout(element)?.size as usize;
                 for index in 0..*count as usize {
-                    self.fill_constant(environment, image, at + index * element_size, inner)?;
+                    self.fill_constant(environment, image, at + index * element_size, inner, unwrap_fn_ptrs)?;
                 }
             }
         }
@@ -4188,6 +4295,33 @@ fn zero_of(ty: Ty) -> &'static str {
     }
 }
 
+fn is_ctor_section(section: &str) -> bool {
+    section == ".init_array"
+        || section.starts_with(".init_array.")
+        || section == ".fini_array"
+        || section.starts_with(".fini_array.")
+        || section == ".preinit_array"
+        || section.starts_with(".preinit_array.")
+        || section.contains("__mod_init_func")
+        || section.contains("__mod_term_func")
+        || section.starts_with(".CRT$XC")
+}
+
+fn constant_mentions_function(program: &Program, constant: &Constant, target: ItemId) -> bool {
+    match constant {
+        Constant::Function(id, _) => *id == target,
+        Constant::Aggregate(_, _, fields) => {
+            fields.iter().any(|field| constant_mentions_function(program, field, target))
+        }
+        Constant::Repeat(_, _, inner) => constant_mentions_function(program, inner, target),
+        Constant::Static(id, 0) => program
+            .statics
+            .get(id)
+            .is_some_and(|(_, item)| constant_mentions_function(program, &item.initial, target)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4341,5 +4475,116 @@ mod tests {
         assert_eq!(AtomicOrder::AcquireRelease.read_modify_write(), "acq_rel");
         assert_eq!(AtomicOrder::AcquireRelease.compare_exchange(), ("acq_rel", "acquire"));
         assert_eq!(AtomicOrder::SeqCst.read_modify_write(), "seq_cst");
+    }
+
+    #[test]
+    fn emits_link_section_and_llvm_used_for_init_array() {
+        let mut program = Program::load(&[]).unwrap();
+        let main = Function {
+            generics: Generics::default(),
+            parameters: vec![],
+            result: Ty::Unit,
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Return(Operand::Constant(Ty::Unit, 0))],
+        };
+        let ctor = Function {
+            generics: Generics::default(),
+            parameters: vec![],
+            result: Ty::Unit,
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Return(Operand::Constant(Ty::Unit, 0))],
+        };
+        program.functions.insert(1, ("app::main".into(), main));
+        program.functions.insert(2, ("app::sub::__ctor".into(), ctor));
+        program.statics.insert(
+            3,
+            (
+                "app::sub::__INVENTORY".into(),
+                Static {
+                    id: 3,
+                    terms: vec![],
+                    ty: Ty::RawPointer,
+                    initial: Constant::Function(2, vec![]),
+                    writable: false,
+                },
+            ),
+        );
+        let mut module = Module::new(&program, Target::X86_64);
+        module
+            .sections
+            .add("test.sections", "section 0x3 .init_array\nused 0x3\nsection 0x1 .text.custom\n")
+            .unwrap();
+        let text = module.emit_program(1).unwrap();
+        assert!(module.failures.is_empty(), "{:?}", module.failures);
+        assert!(text.contains("@static.3 = internal constant <{ ptr }> <{ ptr @\"app::sub::__ctor#"), "{text}");
+        assert!(text.contains(", section \".init_array\", align 8"), "{text}");
+        assert!(
+            text.contains("@llvm.used = appending global [1 x ptr] [ptr @static.3], section \"llvm.metadata\""),
+            "{text}"
+        );
+        assert!(text.contains("section \".text.custom\""), "{text}");
+        assert!(!text.contains("@rattle.init_and_main"), "{text}");
+    }
+
+    #[test]
+    fn unwraps_fn_pointer_wrapper_static_in_init_array() {
+        let mut program = Program::load(&[]).unwrap();
+        let main = Function {
+            generics: Generics::default(),
+            parameters: vec![],
+            result: Ty::Unit,
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Return(Operand::Constant(Ty::Unit, 0))],
+        };
+        let ctor = Function {
+            generics: Generics::default(),
+            parameters: vec![],
+            result: Ty::Unit,
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Return(Operand::Constant(Ty::Unit, 0))],
+        };
+        program.functions.insert(1, ("app::main".into(), main));
+        program.functions.insert(2, ("app::my_ctor".into(), ctor));
+        program.statics.insert(
+            10,
+            (
+                "app::wrapper".into(),
+                Static {
+                    id: 10,
+                    terms: vec![],
+                    ty: Ty::RawPointer,
+                    initial: Constant::Aggregate(
+                        Ty::RawPointer,
+                        0,
+                        vec![Constant::Scalar(Ty::Unit, 0), Constant::Function(2, vec![])],
+                    ),
+                    writable: false,
+                },
+            ),
+        );
+        program.statics.insert(
+            11,
+            (
+                "app::REGISTER".into(),
+                Static {
+                    id: 11,
+                    terms: vec![],
+                    ty: Ty::RawPointer,
+                    initial: Constant::Static(10, 0),
+                    writable: false,
+                },
+            ),
+        );
+        let mut module = Module::new(&program, Target::X86_64);
+        module.sections.add("test.sections", "section 0xb .init_array\nused 0xb\n").unwrap();
+        let text = module.emit_program(1).unwrap();
+        assert!(module.failures.is_empty(), "{:?}", module.failures);
+        assert!(text.contains("@static.b = internal constant <{ ptr }> <{ ptr @\"app::my_ctor#"), "{text}");
+        assert!(text.contains(", section \".init_array\", align 8"), "{text}");
+        assert!(!text.contains("@static.a"), "{text}");
     }
 }
