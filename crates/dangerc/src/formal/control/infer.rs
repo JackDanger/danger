@@ -1469,16 +1469,23 @@ impl Search<'_, '_> {
         let mut z3 = self.solver()?;
         let system = self.system;
         let steps = system.transitions.iter().map(|s| (s.when.as_slice(), s.sites.as_slice()));
-        for (case, (when, sites)) in [start].into_iter().chain(cases).zip([(system.starts.as_slice(), system.start_sites.as_slice())].into_iter().chain(steps)) {
-            open.extend(case.presumed.iter().map(|s| (s.line, s.kind)));
-            if sites.is_empty() && case.spilled.is_empty() {
+        let starts = [(system.starts.as_slice(), system.start_sites.as_slice())];
+        let all: Vec<ahead::Risk<'_>> = [start].into_iter().chain(cases).zip(starts.into_iter().chain(steps)).map(|(case, (when, sites))| ahead::Risk { case, when, sites }).collect();
+        let mut asked_ahead = false;
+        for (n, risk) in all.iter().enumerate() {
+            open.extend(risk.case.presumed.iter().map(|s| (s.line, s.kind)));
+            if risk.sites.is_empty() && risk.case.spilled.is_empty() {
                 continue;
             }
-            let hypotheses = self.hypotheses(case, when.iter().chain(&system.shape).copied().collect(), alive, proving);
+            if !asked_ahead && z3.missed() {
+                asked_ahead = true;
+                self.open_ahead(&all[n..], &open, alive, proving);
+            }
+            let hypotheses = self.risked(risk, alive, proving);
             z3.reset()?;
             let mut declared = Set::default();
             self.assume(&mut z3, &hypotheses, &mut declared)?;
-            for site in sites.iter().chain(&case.spilled) {
+            for site in risk.sites.iter().chain(&risk.case.spilled) {
                 if open.contains(&(site.line, site.kind)) {
                     continue;
                 }

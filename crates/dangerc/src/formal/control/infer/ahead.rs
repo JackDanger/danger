@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use super::super::term::Set;
 use super::super::solver::{Halt, Meter, Solver, Verdict};
 use super::ask::Question;
-use super::{Case, Search};
+use super::{Case, Kind, Search, Site};
 
 /// The most questions at a time.
 const MOST: usize = 8;
@@ -27,6 +27,13 @@ pub(super) struct Checked<'c> {
     pub all: &'c [&'c Case],
     pub alive: &'c [bool],
     pub proving: &'c [bool],
+}
+
+/// The places where one step may overflow or panic, or the start.
+pub(super) struct Risk<'r> {
+    pub case: &'r Case,
+    pub when: &'r [super::T],
+    pub sites: &'r [Site],
 }
 
 impl Search<'_, '_> {
@@ -61,6 +68,49 @@ impl Search<'_, '_> {
                     let mut z3 = own.solver()?;
                     while let Some(errand) = errands.get(next.fetch_add(1, Relaxed)) {
                         own.run(&mut z3, checked, errand, &failed)?;
+                    }
+                    Ok(())
+                });
+            }
+        });
+    }
+
+    /// What a step is taken to know when the question is whether it overflows or panics.
+    pub(super) fn risked(&self, risk: &Risk<'_>, alive: &[bool], proving: &[bool]) -> Vec<super::T> {
+        self.hypotheses(risk.case, risk.when.iter().chain(&self.system.shape).copied().collect(), alive, proving)
+    }
+
+    /// Asks whether each step in `all` can overflow or panic, as if none did. `open` are the places
+    /// known to.
+    pub(super) fn open_ahead(&self, all: &[Risk<'_>], open: &BTreeSet<(u32, Kind)>, alive: &[bool], proving: &[bool]) {
+        let meter = Meter::new(self.meter.left(), self.meter.guard());
+        let mut own = self.apart(&meter);
+        let mut open = open.clone();
+        let mut errands: Vec<(&Risk<'_>, Vec<super::T>)> = Vec::new();
+        for risk in all {
+            open.extend(risk.case.presumed.iter().map(|s| (s.line, s.kind)));
+            let sites = risk.sites.iter().chain(&risk.case.spilled).filter(|s| !open.contains(&(s.line, s.kind)));
+            // In the order in which the check makes these terms, which their names tell.
+            let safe: Vec<super::T> = sites.map(|s| own.terms.not(s.when)).collect();
+            errands.extend((!safe.is_empty()).then_some((risk, safe)));
+        }
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(errands.len());
+        if workers < 2 {
+            return;
+        }
+        let (own, next) = (&own, AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| -> Result<(), Halt> {
+                    let mut z3 = own.solver()?;
+                    while let Some((risk, safe)) = errands.get(next.fetch_add(1, Relaxed)) {
+                        z3.reset()?;
+                        let mut declared = Set::default();
+                        own.assume(&mut z3, &own.risked(risk, alive, proving), &mut declared)?;
+                        for t in safe {
+                            own.refute(&mut z3, &[*t], &mut declared)?;
+                            z3.send("(pop)\n")?;
+                        }
                     }
                     Ok(())
                 });
