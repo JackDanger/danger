@@ -9,7 +9,7 @@ use crate::Ty;
 use crate::inference::unknowns::unknown_at;
 use crate::inference::{Inference, Survey};
 use limits::EffortConfig;
-use walk::Preorder;
+use walk::{Preorder, Seen};
 
 impl Inference {
     /// It calls `give_up` if the type is too large.
@@ -37,12 +37,36 @@ impl Inference {
         requires { Has self.now.table ty }
     {
         let found = if self.fits_without_witnesses(ty, limits.max_type_size()) {
-            self.survey_within(ty, limits.max_inferred_size())
+            self.survey_dag(ty, limits.max_inferred_size())
         } else {
             Survey::TooLarge
         };
         if found == Survey::TooLarge {
             self.give_up();
+        }
+        found
+    }
+
+    fn survey_dag(&self, ty: Ty, most: u32) -> Survey
+        requires { Has self.now.table ty }
+    {
+        let mut found = Survey::Known;
+        let mut left = most as usize;
+        let (mut walk, mut seen) = (Preorder::new(ty), Seen::new());
+        while let Some(written) = walk.next() {
+            let part = self.resolve(written);
+            if !seen.is_new(part) {
+                continue;
+            }
+            if left == 0 {
+                return Survey::TooLarge;
+            }
+            left -= 1;
+            let children = self.table.children_at(part);
+            if children.is_empty() && unknown_at(&self.table, part).is_some() {
+                found = Survey::HasUnknown;
+            }
+            walk.enter(children);
         }
         found
     }
@@ -107,21 +131,43 @@ impl Inference {
             return false;
         }
         self.unknowns.measure(&self.table, resolved);
-        if self.unknowns.least_size(resolved) <= limits.max_inferred_size() {
+        if self.unknowns.least_size(resolved) <= limits.max_inferred_size()
+            || (self.fits_without_witnesses(resolved, limits.max_type_size())
+                && self.survey_dag(resolved, limits.max_inferred_size()) != Survey::TooLarge)
+        {
             return false;
         }
         self.give_up();
         true
     }
 
-    /// The same for each entry of the table, with or without the witnesses by an impl or a rule.
     pub fn any_is_too_large_to_infer(&mut self, limits: &EffortConfig, with_witnesses: bool) -> bool
         ensures { self.new ≡ self.old }
     {
         let limit = limits.max_inferred_size();
-        let is_too_large = self
-            .unknowns
-            .any_is_larger(&self.table, limit, with_witnesses);
+        let is_too_large = if with_witnesses {
+            self.unknowns
+                .any_is_larger(&self.table, limit, with_witnesses)
+        } else {
+            let mut found = false;
+            for index in 0..self.table.len() {
+                let ty = Ty::from_index(index);
+                if self.table.children_at(ty).is_empty()
+                    || self.table.head_at(ty).is_impl_or_rule()
+                {
+                    continue;
+                }
+                self.unknowns.measure(&self.table, ty);
+                if self.unknowns.least_size(ty) > limit
+                    && !(self.fits_without_witnesses(ty, limits.max_type_size())
+                        && self.survey_dag(ty, limit) != Survey::TooLarge)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
         if is_too_large {
             self.give_up();
         }

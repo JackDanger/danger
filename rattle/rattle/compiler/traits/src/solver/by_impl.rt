@@ -417,7 +417,7 @@ impl<'a> Solver<'a> {
                 };
 
                 let mut matched = SmallVec::new();
-                let (self_fit, others_fit) = match_header(
+                let (self_fit, mut others_fit) = match_header(
                     inference,
                     item.table(),
                     header,
@@ -425,6 +425,25 @@ impl<'a> Solver<'a> {
                     asked.whole,
                     &mut matched,
                 );
+                if self.coherent_witnesses()
+                    && self_fit != Fit::No
+                    && others_fit == Fit::No
+                    && let Some(bound) = asked.whole
+                {
+                    let mut coherent_matched = SmallVec::new();
+                    let (sf, of) = self.match_header_coherent(
+                        inference,
+                        item.table(),
+                        header,
+                        asked.self_ty,
+                        bound,
+                        &mut coherent_matched,
+                    );
+                    if sf != Fit::No && of != Fit::No {
+                        matched = coherent_matched;
+                        others_fit = of;
+                    }
+                }
                 match self_fit.max(others_fit) {
                     fit @ (Fit::Yes | Fit::IfProjections) => {
                         if sole.is_none()
@@ -643,12 +662,112 @@ impl<'a> Solver<'a> {
                 return Found::Nothing;
             };
             let expected = inference.instantiate(item.table(), written, arguments.as_slice(), next);
-            if !inference.unify(expected, actual.as_slice()[index]) {
+            if !inference.unify(expected, actual.as_slice()[index])
+                && !self.same_coherent_type(inference, expected, actual.as_slice()[index])
+            {
                 return Found::Nothing;
             }
         }
 
         inference.require_bounds(item, arguments.as_slice(), next);
         Found::Witness(impl_witness(inference, item, arguments.as_slice()))
+    }
+
+    fn match_header_coherent(
+        &self,
+        inference: &Inference,
+        table: &types::Table,
+        header: Ty,
+        self_ty: Ty,
+        bound: Ty,
+        matched: &mut Matched,
+    ) -> (Fit, Fit)
+        requires ready { IsReady self.now inference.now }
+        requires matched { HasIndexed inference.now.table matched.old }
+        requires has { Has inference.now.table self_ty × Has inference.now.table bound }
+        ensures { HasIndexed inference.now.table matched.new }
+    {
+        let Some(&first) = table.children_at(header).first() else {
+            return (Fit::No, Fit::No);
+        };
+        let self_fit = self.match_type_coherent(inference, table, first, self_ty, matched);
+        let count = crate::bounds::argument_count(inference, bound);
+        match (
+            table.children_at(header).get(1..count),
+            inference.children(bound).get(1..count),
+        ) {
+            (Some(patterns), Some(types)) => {
+                let mut worst = Fit::Yes;
+                for i in 0..patterns.len() {
+                    worst = worst.max(self.match_type_coherent(
+                        inference,
+                        table,
+                        patterns[i],
+                        types[i],
+                        matched,
+                    ));
+                    if worst == Fit::No {
+                        break;
+                    }
+                }
+                (self_fit, worst)
+            }
+            _ => (Fit::No, Fit::No),
+        }
+    }
+
+    fn match_type_coherent(
+        &self,
+        inference: &Inference,
+        table: &types::Table,
+        pattern: Ty,
+        ty: Ty,
+        matched: &mut Matched,
+    ) -> Fit
+        requires ready { IsReady self.now inference.now }
+        requires matched { HasIndexed inference.now.table matched.old }
+        requires has { Has inference.now.table ty }
+        ensures { HasIndexed inference.now.table matched.new }
+    {
+        let mut worst = Fit::Yes;
+        let mut pairs = Preorder::new((pattern, ty));
+        while let Some((expected, found)) = pairs.next() {
+            let fit = match (table.head_at(expected), inference.unknown_kind(found)) {
+                (Head::Parameter(index), _) => match matched_by(matched, index) {
+                    Some(earlier) => {
+                        let fit = crate::matching::fit_together(inference, earlier, found);
+                        if fit == Fit::No && self.same_coherent_type(inference, earlier, found) {
+                            Fit::Yes
+                        } else {
+                            fit
+                        }
+                    }
+                    None => {
+                        matched.push((index, found));
+                        Fit::Yes
+                    }
+                },
+                (Head::Part(_), _) => Fit::IfProjections,
+                (_, Some(UnknownKind::Any)) => Fit::Maybe,
+                (Head::Scalar(types::Scalar::Int(_)), Some(UnknownKind::Integer)) => Fit::IfNumbers,
+                (Head::Scalar(types::Scalar::Float(_)), Some(UnknownKind::Float)) => Fit::IfNumbers,
+                (head, None) if crate::bounds::are_alike(head, inference.head(found)) => {
+                    let pchildren = table.children_at(expected);
+                    let tchildren = inference.children(found);
+                    if pchildren.len() != tchildren.len() {
+                        Fit::No
+                    } else {
+                        pairs.enter_pairs(pchildren, tchildren);
+                        Fit::Yes
+                    }
+                }
+                _ => Fit::No,
+            };
+            if fit == Fit::No {
+                return Fit::No;
+            }
+            worst = worst.max(fit);
+        }
+        worst
     }
 }

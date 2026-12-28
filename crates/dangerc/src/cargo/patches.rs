@@ -14,7 +14,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("bytemuck", &["1.25.2"]),
     ("digest", &["0.11.3"]),
     ("dyn-hash", &["1.0.0"]),
-    ("flagset", &["0.4.7"]),
     ("half", &["2.7.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
     ("hmac", &["0.13.0"]),
@@ -25,7 +24,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("iri-string", &["0.7.10"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
     ("ndarray", &["0.17.2"]),
-    ("nom", &["7.1.3", "8.0.0"]),
     ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
@@ -38,7 +36,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tendril", &["0.4.3", "0.5.1"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
     ("tokio-postgres", &["0.7.18"]),
-    ("tokio-tungstenite", &["0.26.2"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
     ("tract-linalg", &["0.23.8"]),
@@ -227,27 +224,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "$crate::block_api::FixedOutputCore::finalize_fixed_core(core, buffer, out);",
                         "$crate::block_api::FixedOutputCore::finalize_fixed_core(core, unsafe { &mut *(buffer as *mut _ as *mut _) }, out);",
                     );
-            }
-        }
-        "flagset" => {
-            if out.contains("    + BitAnd<Self, Output = FlagSet<Self>>\n") {
-                out = out
-                    .replace(
-                        "    + BitAnd<Self, Output = FlagSet<Self>>\n    + BitOr<Self, Output = FlagSet<Self>>\n    + BitXor<Self, Output = FlagSet<Self>>\n    + Sub<Self, Output = FlagSet<Self>>\n    + Rem<Self, Output = FlagSet<Self>>\n    + Not<Output = FlagSet<Self>>\n    + Into<FlagSet<Self>>\n",
-                        "",
-                    )
-                    .replace(
-                        "    const LIST: &'static [Self];",
-                        "    const LIST: &'static [Self];\n\n    fn __dg_into_bits(self) -> Self::Type;",
-                    )
-                    .replace(
-                        "            const LIST: &'static [Self] = &[$($n::$k),*];",
-                        "            const LIST: &'static [Self] = &[$($n::$k),*];\n            #[inline]\n            fn __dg_into_bits(self) -> Self::Type {\n                $crate::FlagSet::<$n>::from(self).bits()\n            }",
-                    )
-                    .replace("if self.0.contains(next) {", "if self.0.contains(FlagSet(next.__dg_into_bits())) {")
-                    .replace("set |= flag;", "set |= FlagSet(flag.__dg_into_bits());")
-                    .replace("set |= *f", "set |= FlagSet((*f).__dg_into_bits())")
-                    .replace("*self -= f", "*self -= FlagSet(f.__dg_into_bits())");
             }
         }
         "hmac" => {
@@ -512,14 +488,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
         }
-        "nom" => {
-            if out.contains("map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ())") {
-                out = out.replace(
-                    "  recognize(\n    tuple((\n      opt(alt((char('+'), char('-')))),\n      alt((\n        map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ()),\n        map(tuple((char('.'), digit1)), |_| ())\n      )),\n      opt(tuple((\n        alt((char('e'), char('E'))),\n        opt(alt((char('+'), char('-')))),\n        cut(digit1)\n      )))\n    ))\n  )(input)",
-                    "  let i = input.clone();\n  let (i, _) = opt(alt((char('+'), char('-'))))(i)?;\n  let (i, _) = match tuple((digit1, opt(pair(char('.'), opt(digit1)))))(i.clone()) {\n    Ok((rem, _)) => (rem, ()),\n    Err(crate::Err::Error(_)) => {\n      let (rem, _) = tuple((char('.'), digit1))(i)?;\n      (rem, ())\n    }\n    Err(e) => return Err(e),\n  };\n  let (i, _) = opt(tuple((\n    alt((char('e'), char('E'))),\n    opt(alt((char('+'), char('-')))),\n    cut(digit1)\n  )))(i)?;\n  let index = input.offset(&i);\n  Ok((i, input.slice(..index)))",
-                );
-            }
-        }
         "nu-ansi-term" => {
             if out.contains("pub trait AnyWrite {") && out.contains("type Wstr: ?Sized;") {
                 out = "use core::fmt;\n\npub trait AnyWrite {\n    type Wstr: ?Sized;\n    type Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error>;\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error>;\n}\n\nimpl<'a> AnyWrite for fmt::Formatter<'a> {\n    type Wstr = str;\n    type Error = fmt::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { fmt::Write::write_fmt(self, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { fmt::Write::write_str(self, s) }\n}\n\npub struct FmtWrite<'a, 'b, 'c>(pub &'b mut fmt::Formatter<'c>, pub core::marker::PhantomData<&'a ()>);\nimpl<'a, 'b, 'c> AnyWrite for FmtWrite<'a, 'b, 'c> {\n    type Wstr = &'a str;\n    type Error = fmt::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { fmt::Write::write_fmt(self.0, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { fmt::Write::write_str(self.0, s) }\n}\n\n#[cfg(feature = \"std\")]\npub struct IoWrite<'a, 'b, W: std::io::Write>(pub &'b mut W, pub core::marker::PhantomData<&'a ()>);\n#[cfg(feature = \"std\")]\nimpl<'a, 'b, W: std::io::Write> AnyWrite for IoWrite<'a, 'b, W> {\n    type Wstr = &'a [u8];\n    type Error = std::io::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { std::io::Write::write_fmt(self.0, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { std::io::Write::write_all(self.0, s) }\n}\n".to_string();
@@ -664,32 +632,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "match SQLSTATE_MAP.get(s) {",
                     "match SQLSTATE_MAP.entries().find(|(k, _)| **k == s).map(|(_, v)| v) {",
                 );
-            }
-        }
-        "tokio-tungstenite" => {
-            if out.contains("pub(crate) async fn client_handshake<F, S>(") && out.contains("ServerHandshake<AllowStd<S>, C>") {
-                if let (Some(i1), Some(i2)) = (
-                    out.find("#[cfg(feature = \"handshake\")]\npub(crate) async fn client_handshake<F, S>("),
-                    out.find("\n#[cfg(feature = \"handshake\")]\nimpl<Role, F, S> Future for StartedHandshakeFuture"),
-                ) {
-                    if i1 < i2 {
-                        out.replace_range(
-                            i1..i2,
-                            "#[cfg(feature = \"handshake\")]\npub(crate) async fn client_handshake_direct<R, S>(\n    request: R,\n    stream: S,\n    config: Option<tungstenite::protocol::WebSocketConfig>,\n) -> Result<(WebSocketStream<S>, Response), tungstenite::Error>\nwhere\n    R: tungstenite::client::IntoClientRequest + Unpin,\n    S: AsyncRead + AsyncWrite + Unpin,\n{\n    let mut req = Some(request);\n    let mut stream = Some(stream);\n    let mut mid: Option<WsHandshake<ClientHandshake<AllowStd<S>>>> = None;\n    let (ws, resp) = std::future::poll_fn(move |ctx| {\n        if let Some(mut m) = mid.take() {\n            SetWaker::set_waker(m.get_mut().get_mut(), ctx.waker());\n            match m.handshake() {\n                Ok(res) => return Poll::Ready(Ok(res)),\n                Err(Error::Interrupted(m2)) => { mid = Some(m2); return Poll::Pending; }\n                Err(Error::Failure(e)) => return Poll::Ready(Err(e)),\n            }\n        }\n        let s = AllowStd::new(stream.take().expect(\"polled after completion\"), ctx.waker());\n        let r = match req.take().expect(\"polled after completion\").into_client_request() {\n            Ok(r) => r,\n            Err(e) => return Poll::Ready(Err(e)),\n        };\n        let cli = match ClientHandshake::start(s, r, config) {\n            Ok(c) => c,\n            Err(e) => return Poll::Ready(Err(e)),\n        };\n        match cli.handshake() {\n            Ok(res) => Poll::Ready(Ok(res)),\n            Err(Error::Interrupted(m2)) => { mid = Some(m2); Poll::Pending }\n            Err(Error::Failure(e)) => Poll::Ready(Err(e)),\n        }\n    }).await?;\n    Ok((WebSocketStream::new(ws), resp))\n}\n\n#[cfg(feature = \"handshake\")]\npub(crate) async fn server_handshake_direct<S, C>(\n    stream: S,\n    callback: C,\n    config: Option<tungstenite::protocol::WebSocketConfig>,\n) -> Result<WebSocketStream<S>, tungstenite::Error>\nwhere\n    S: AsyncRead + AsyncWrite + Unpin,\n    C: Callback + Unpin,\n{\n    let mut stream = Some(stream);\n    let mut cb = Some(callback);\n    let mut mid: Option<WsHandshake<ServerHandshake<AllowStd<S>, C>>> = None;\n    let ws = std::future::poll_fn(move |ctx| {\n        if let Some(mut m) = mid.take() {\n            SetWaker::set_waker(m.get_mut().get_mut(), ctx.waker());\n            match m.handshake() {\n                Ok(res) => return Poll::Ready(Ok(res)),\n                Err(Error::Interrupted(m2)) => { mid = Some(m2); return Poll::Pending; }\n                Err(Error::Failure(e)) => return Poll::Ready(Err(e)),\n            }\n        }\n        let s = AllowStd::new(stream.take().expect(\"polled after completion\"), ctx.waker());\n        let c = cb.take().expect(\"polled after completion\");\n        match tungstenite::accept_hdr_with_config(s, c, config) {\n            Ok(res) => Poll::Ready(Ok(res)),\n            Err(Error::Interrupted(m2)) => { mid = Some(m2); Poll::Pending }\n            Err(Error::Failure(e)) => Poll::Ready(Err(e)),\n        }\n    }).await?;\n    Ok(WebSocketStream::new(ws))\n}\n",
-                        );
-                    }
-                }
-            }
-            if out.contains("handshake::client_handshake(stream, move |allow_std|") {
-                out = out
-                    .replace(
-                        "    let f = handshake::client_handshake(stream, move |allow_std| {\n        let request = request.into_client_request()?;\n        let cli_handshake = ClientHandshake::start(allow_std, request, config)?;\n        cli_handshake.handshake()\n    });\n    f.await.map_err(|e| match e {\n        HandshakeError::Failure(e) => e,\n        e => WsError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),\n    })",
-                        "    handshake::client_handshake_direct(request, stream, config).await",
-                    )
-                    .replace(
-                        "    let f = handshake::server_handshake(stream, move |allow_std| {\n        tungstenite::accept_hdr_with_config(allow_std, callback, config)\n    });\n    f.await.map_err(|e| match e {\n        HandshakeError::Failure(e) => e,\n        e => WsError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),\n    })",
-                        "    handshake::server_handshake_direct(stream, callback, config).await",
-                    );
             }
         }
         "tracing-subscriber" => {
