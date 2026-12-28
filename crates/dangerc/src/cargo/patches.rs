@@ -429,46 +429,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     out.replace_range(idx..end, "");
                 }
             }
-            if out.contains("pub fn parse<T: ?Sized + 'static>() -> UleError {") {
-                out = out
-                    .replace(
-                        "    fn parse_bytes(bytes: &[u8]) -> Result<&Self, UleError> {\n        Self::validate_bytes(bytes)?;\n        let result = unsafe { Self::from_bytes_unchecked(bytes) };\n        debug_assert_eq!(mem::size_of_val(result), mem::size_of_val(bytes));\n        Ok(result)\n    }",
-                        "    fn parse_bytes(_bytes: &[u8]) -> Result<&Self, UleError> {\n        unreachable!(\"VarULE::parse_bytes\")\n    }",
-                    )
-                    .replace(
-                        "    fn as_bytes(&self) -> &[u8] {\n        unsafe { slice::from_raw_parts(self as *const Self as *const u8, mem::size_of_val(self)) }\n    }",
-                        "    fn as_bytes(&self) -> &[u8] {\n        unreachable!(\"VarULE::as_bytes\")\n    }",
-                    );
-            }
-            if out.contains("assert_eq!(size_of::<*const V>(), size_of::<(*const u8, usize)>());") {
-                out = out
-                    .replace("assert_eq!(size_of::<*const V>(), size_of::<(*const u8, usize)>());", "")
-                    .replace("assert_eq!(size_of::<*const Self>(), size_of::<(*const u8, usize)>());", "")
-                    .replace(
-                        "let (_v_ptr, metadata) = transmute_copy::<*const V, (*const u8, usize)>(&variable_ptr);\n\n        // Construct a new DST with the same metadata as V\n        \n        // Safety: Same as above but in the other direction.\n        let composed_ptr =\n            transmute_copy::<(*const u8, usize), *const Self>(&(bytes.as_ptr(), metadata));\n        &*(composed_ptr)",
-                        "unreachable!(\"VarTupleULE::from_bytes_unchecked\")",
-                    );
-            }
-            if out.contains("pub struct OptionVarULE<U: VarULE + ?Sized>(PhantomData<U>, bool, [u8]);") {
-                out = out
-                    .replace("UleError::parse::<Self>()", "UleError::parse::<u8>()")
-                    .replace("UleError::length::<Self>(", "UleError::length::<u8>(");
-            }
-            if out.contains("self.multi.get_field::<$T>($i)") {
-                out = out
-                    .replace(
-                        "self.multi.get_field::<$T>($i)",
-                        "core::mem::transmute::<&Self, &MultiFieldsULE<$len, Format>>(self).get_field::<$T>($i)",
-                    )
-                    .replace(
-                        "let multi = <MultiFieldsULE<$len, Format> as VarULE>::parse_bytes(bytes)?;",
-                        "let multi = unsafe { core::mem::transmute::<&[u8], &MultiFieldsULE<$len, Format>>(bytes) };",
-                    )
-                    .replace(
-                        "let multi = <MultiFieldsULE<$len, Format> as VarULE>::from_bytes_unchecked(bytes);",
-                        "let multi = core::mem::transmute::<&[u8], &MultiFieldsULE<$len, Format>>(bytes);",
-                    );
-            }
             if out.contains("pub struct MultiFieldsULE<const LEN: usize, Format: VarZeroVecFormat>(") {
                 out = out
                     .replace(
@@ -503,21 +463,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "        let a: &[u8] = match &self.0 {\n            #[cfg(feature = \"alloc\")]\n            VarZeroVecInner::Owned(v) => v.as_bytes(),\n            VarZeroVecInner::Borrowed(v) => unsafe { core::mem::transmute::<&VarZeroSlice<T, F>, &[u8]>(*v) },\n        };\n        let b: &[u8] = match &other.0 {\n            #[cfg(feature = \"alloc\")]\n            VarZeroVecInner::Owned(v) => v.as_bytes(),\n            VarZeroVecInner::Borrowed(v) => unsafe { core::mem::transmute::<&VarZeroSlice<T, F>, &[u8]>(*v) },\n        };\n        a == b",
                     );
             }
-            if out.contains("<Self as VarULE>::parse_bytes(slice)") {
-                out = out
-                    .replace(
-                        "<Self as VarULE>::parse_bytes(slice)",
-                        "VarZeroVecComponents::<T, F>::parse_bytes(slice).map_err(|_| UleError::parse::<u8>())?; Ok(unsafe { Self::from_bytes_unchecked(slice) })",
-                    )
-                    .replace("UleError::parse::<Self>()", "UleError::parse::<u8>()");
-            }
-            if out.contains("VarZeroLengthlessSlice") && out.contains("UleError::parse::<Self>()") {
-                out = out.replace("UleError::parse::<Self>()", "UleError::parse::<u8>()");
-            }
             if out.contains("unsafe impl VarULE for str {")
                 && !out.contains("unsafe impl VarULE for &'static str {") {
                 out = out
-                    .replace("UleError::parse::<Self>()", "UleError::parse::<u8>()")
                     .replace(
                         "unsafe impl VarULE for str {",
                         "unsafe impl VarULE for &'static str {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> {\n        core::str::from_utf8(bytes).map_err(|_| UleError::parse::<u8>())?;\n        Ok(())\n    }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { (*self).as_bytes() }\n}\n\nunsafe impl<T: ULE> VarULE for &'static [T] {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> { T::validate_bytes(bytes) }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { T::slice_as_bytes(self) }\n}\n\nunsafe impl VarULE for str {",
