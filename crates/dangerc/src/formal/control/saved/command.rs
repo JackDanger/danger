@@ -984,11 +984,16 @@ pub fn wider(program: &Program, facts: &ByClaim) -> Vec<ByClaim> {
     out
 }
 
-/// The same proofs with [`wider`] facts, if those still prove the claims. Those `refused` do not.
+/// The same proofs with [`wider`] facts, if those still prove the claims. A wording of the declared claims
+/// that is among `refused` does not, so there only the built-in ones get another.
 fn in_general(request: &Request, job: &Job<'_>, blocks: Vec<Block>, refused: &[BTreeSet<String>]) -> Vec<Block> {
     let facts: ByClaim = blocks.iter().map(|b| (b.claim.clone(), b.facts.clone())).collect();
-    for wide in wider(job.program, &facts) {
-        if refused.contains(&super::super::texts(&wide)) {
+    for mut wide in wider(job.program, &facts) {
+        let declared: ByClaim = wide.iter().filter(|(claim, _)| !BUILT_IN.contains(&claim.as_str())).map(|(c, f)| (c.clone(), f.clone())).collect();
+        if refused.contains(&super::super::texts(&declared)) {
+            wide.extend(declared.keys().map(|claim| (claim.clone(), facts[claim].clone())));
+        }
+        if super::super::texts(&wide) == super::super::texts(&facts) {
             continue;
         }
         let written: Vec<Block> = blocks.iter().map(|b| Block { facts: wide[&b.claim].clone(), ..b.clone() }).collect();

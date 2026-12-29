@@ -328,7 +328,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         let known = sifted.as_ref().and_then(|(_, known)| known.clone());
         let meter = Meter::new(all.left / 2, all.guard);
         let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), known);
-        let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Steps }, overflow, seeds, &meter);
+        let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
         all.left -= meter.spent();
         match tried {
             Ok(tried) => {
@@ -437,7 +437,7 @@ fn beyond(all: &mut Attempts<'_, '_>, pinned: &[String], facts: &[Fact], overflo
     given.add(facts);
     let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), None);
     let meter = Meter::new(all.left / 2, all.guard);
-    let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Steps }, overflow, Some(&given), &meter);
+    let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, Some(&given), &meter);
     all.left -= meter.spent();
     match tried {
         Ok(tried) => Ok(Some(tried.answers)),

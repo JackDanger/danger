@@ -73,12 +73,11 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     }
     let wanted: BTreeSet<Item> = claims.iter().map(|g| Item::Goal(*g)).collect();
     let every: BTreeSet<Item> = text.keys().copied().chain(wanted.iter().copied()).collect();
-    let mut z3 = search.guide(Alone::Any)?;
     let ranges = text.keys().filter_map(|i| if let Item::Fact(k) = i { written::ranges(&search.terms, search.system, names, &kept.pool[*k]) } else { None });
     let mut all: Vec<String> = text.values().cloned().chain(ranges).collect::<BTreeSet<_>>().into_iter().collect();
     all.sort_by_key(String::len);
     let mut unsaid = None;
-    let mut needs = match grown(search, &mut z3, kept, &every, &wanted, &text, &mut unsaid) {
+    let mut needs = match grown(search, kept, &every, &wanted, &text, &mut unsaid) {
         Ok(needs) => needs,
         Err(Halt::Clock) => return Err(Halt::Clock),
         Err(_) => return Ok(Written { all, unsaid, ..Written::default() }),
@@ -90,24 +89,26 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     let mut few = whole(&needs);
     let mut order: Vec<Item> = few.iter().copied().filter(|i| text.contains_key(i)).collect();
     order.sort_by_key(|i| (std::cmp::Reverse(text[i].len()), *i));
-    for item in order {
-        if !few.contains(&item) {
-            continue;
-        }
-        let changed = match without(search, &mut z3, kept.meter, &needs, &few, item, &text) {
-            Ok(changed) => changed,
+    // What a claim needs of many facts, it needs of fewer. So one that stays now stays for good, and
+    // several are tried at a time. Of those that can go only the first does, as the next may need it.
+    let mut left: VecDeque<Item> = order.into();
+    while !left.is_empty() {
+        let wave: Vec<Item> = left.drain(..ABREAST.min(left.len())).collect();
+        let tried = match abreast(search, &wave, |z3, item| without(search, z3, kept.meter, &needs, &few, *item, &text), |_| false) {
+            Ok(tried) => tried,
             Err(Halt::Clock) => return Err(Halt::Clock),
             Err(_) => break,
         };
-        if let Some(changed) = changed {
-            for (n, used) in changed {
-                needs[n].used = used;
-            }
-            few = whole(&needs);
-            needs.retain(|n| n.owner.is_none_or(|o| few.contains(&o)));
+        let mut gone = wave.into_iter().zip(tried).filter_map(|(item, changed)| Some((item, changed??))).collect::<VecDeque<_>>();
+        let Some((_, changed)) = gone.pop_front() else { continue };
+        for (n, used) in changed {
+            needs[n].used = used;
         }
+        few = whole(&needs);
+        needs.retain(|n| n.owner.is_none_or(|o| few.contains(&o)));
+        gone.into_iter().rev().for_each(|(item, _)| left.push_front(item));
+        left.retain(|item| few.contains(item));
     }
-    search.solvers.lock().unwrap().push(z3);
     let mut out: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for g in claims {
         let mine = reached(&needs, BTreeSet::from([Item::Goal(g)]));
@@ -136,9 +137,6 @@ fn without(
     let mut gone = BTreeSet::from([item]);
     let mut left = few.clone();
     left.remove(&item);
-    if z3.missed() {
-        ahead(search, meter, needs.iter().filter(|n| n.owner != Some(item) && n.used.contains(&item)).map(|n| (n, left.clone())).collect(), &Cost { needed: &left, text });
-    }
     let mut changed: BTreeMap<usize, BTreeSet<Item>> = BTreeMap::new();
     loop {
         let shaken = needs.iter().enumerate().find(|(n, need)| {
@@ -171,45 +169,44 @@ fn reached(needs: &[Need<'_>], mut items: BTreeSet<Item>) -> BTreeSet<Item> {
 
 /// The steps that prove `wanted`, every item they rest on, and the absence of each overflow and
 /// panic that all of `from` rules out.
-fn grown<'k>(search: &Search<'_, '_>, z3: &mut Solver, kept: &'k Kept<'k>, from: &BTreeSet<Item>, wanted: &BTreeSet<Item>, text: &BTreeMap<Item, String>, unsaid: &mut Option<(String, String)>) -> Result<Vec<Need<'k>>, Halt> {
+fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>, wanted: &BTreeSet<Item>, text: &BTreeMap<Item, String>, unsaid: &mut Option<(String, String)>) -> Result<Vec<Need<'k>>, Halt> {
     let system = search.system;
     let mut needed = wanted.clone();
     let mut needs = Vec::new();
-    let mut add = |needed: &mut BTreeSet<Item>, mut batch: VecDeque<Need<'k>>| -> Result<(), Halt> {
-        let mut asked = false;
+    let mut add = |needed: &mut BTreeSet<Item>, mut batch: Vec<Need<'k>>| -> Result<(), Halt> {
+        // A step prefers what others need already. The steps of a wave prefer the same, so that what one
+        // rests on is no matter of time, and the first waves are short, since they choose the most.
+        let mut wave = ABREAST;
         while !batch.is_empty() {
-            if !asked && z3.missed() {
-                let cost = Cost { needed, text };
-                ahead(search, kept.meter, batch.iter().map(|need| (need, known(search, need, from, &cost).unwrap_or_else(|| from.clone()))).collect(), &cost);
-                asked = true;
+            let rest = batch.split_off(wave.min(batch.len()));
+            let now = std::mem::replace(&mut batch, rest);
+            wave *= 2;
+            let cost = Cost { needed, text };
+            let used = abreast(search, &now, |z3, need| rests(search, z3, kept.meter, need, from, &cost), Option::is_none)?;
+            for (mut need, used) in now.into_iter().zip(used) {
+                let Some(used) = used.flatten() else {
+                    let whole: BTreeSet<Item> = (0..kept.pool.len()).filter(|k| kept.alive[*k]).map(Item::Fact).chain(from.iter().copied()).collect();
+                    let used = support(search, &mut search.guide(Alone::Any)?, kept.meter, &need, &whole, &Cost { needed, text })?.unwrap_or_default();
+                    let about = used.iter().find_map(|i| if let Item::Fact(k) = i { (!text.contains_key(i)).then_some(&kept.pool[*k]) } else { None });
+                    let claim = wanted.iter().find(|w| need.owner.is_none_or(|o| reached(&needs, BTreeSet::from([**w])).contains(&o)));
+                    if let (Some(fact), Some(Item::Goal(g))) = (about, claim) {
+                        *unsaid = Some((search.goals[*g].name.to_owned(), written::subject(system, fact)));
+                    }
+                    return Err(Halt::Failed("z3 did not repeat a step of the proof".into()));
+                };
+                need.used = used;
+                needed.extend(need.used.iter().copied());
+                needs.push(need);
             }
-            let Some(mut need) = batch.pop_front() else { break };
-            let used = match known(search, &need, from, &Cost { needed, text }) {
-                Some(used) => Some(if let Core::Of(core) = core(search, z3, kept.meter, &need, &used, &Cost { needed, text })? { core } else { used }),
-                None => support(search, z3, kept.meter, &need, from, &Cost { needed, text })?,
-            };
-            let Some(used) = used else {
-                let whole: BTreeSet<Item> = (0..kept.pool.len()).filter(|k| kept.alive[*k]).map(Item::Fact).chain(from.iter().copied()).collect();
-                let used = support(search, z3, kept.meter, &need, &whole, &Cost { needed, text })?.unwrap_or_default();
-                let about = used.iter().find_map(|i| if let Item::Fact(k) = i { (!text.contains_key(i)).then_some(&kept.pool[*k]) } else { None });
-                let claim = wanted.iter().find(|w| need.owner.is_none_or(|o| reached(&needs, BTreeSet::from([**w])).contains(&o)));
-                if let (Some(fact), Some(Item::Goal(g))) = (about, claim) {
-                    *unsaid = Some((search.goals[*g].name.to_owned(), written::subject(system, fact)));
-                }
-                return Err(Halt::Failed("z3 did not repeat a step of the proof".into()));
-            };
-            need.used = used;
-            needed.extend(need.used.iter().copied());
-            needs.push(need);
         }
         Ok(())
     };
     let steps = system.transitions.iter().map(|s| (s.when.as_slice(), s.sites.as_slice()));
-    let mut batch = VecDeque::new();
+    let mut batch = Vec::new();
     for (place, (case, (when, sites))) in kept.all().zip([(system.starts.as_slice(), &[][..])].into_iter().chain(steps)).enumerate() {
         for site in sites.iter().chain(&case.spilled).filter(|s| !kept.open.contains(&(s.line, s.kind))) {
             let base = when.iter().chain(&system.shape).chain(&case.network).copied().collect();
-            batch.push_back(Need { owner: None, place, case, base, shown: vec![site.when], used: BTreeSet::new() });
+            batch.push(Need { owner: None, place, case, base, shown: vec![site.when], used: BTreeSet::new() });
         }
     }
     add(&mut needed, batch)?;
@@ -219,7 +216,7 @@ fn grown<'k>(search: &Search<'_, '_>, z3: &mut Solver, kept: &'k Kept<'k>, from:
         if fresh.is_empty() {
             return Ok(needs);
         }
-        let mut batch = VecDeque::new();
+        let mut batch = Vec::new();
         for (place, case) in kept.all().enumerate() {
             for item in &fresh {
                 let lens = if let Item::Goal(g) = item { case.lens(*g) } else { None };
@@ -230,7 +227,7 @@ fn grown<'k>(search: &Search<'_, '_>, z3: &mut Solver, kept: &'k Kept<'k>, from:
                 };
                 shown.retain(|t| search.terms.as_bool(*t) != Some(true));
                 if !shown.is_empty() {
-                    batch.push_back(Need { owner: Some(*item), place, case, base: case.given.iter().chain(lens.map_or(&case.network, |l| &l.network)).copied().collect(), shown, used: BTreeSet::new() });
+                    batch.push(Need { owner: Some(*item), place, case, base: case.given.iter().chain(lens.map_or(&case.network, |l| &l.network)).copied().collect(), shown, used: BTreeSet::new() });
                 }
             }
         }
@@ -296,34 +293,42 @@ fn known(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>, cost: 
     Some(out)
 }
 
-/// Asks for what several steps rest on, several at a time. What comes of it is only that
-/// their answers are kept: see `infer/ahead.rs`. Nothing after a claim that falls is
-/// asked. Without mailboxes what a step rests on depends on the steps before it, so that only some of the
-/// answers serve.
-fn ahead(search: &Search<'_, '_>, meter: &Meter, all: Vec<(&Need<'_>, BTreeSet<Item>)>, cost: &Cost<'_>) {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(ABREAST).min(all.len());
-    if workers < 2 {
-        return;
-    }
-    let meter = Meter::new(meter.left(), meter.guard());
+/// What `need` rests on, or nothing if `from` does not prove it.
+fn rests(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, from: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<BTreeSet<Item>>, Halt> {
+    let Some(used) = known(search, need, from, cost) else { return support(search, z3, meter, need, from, cost) };
+    Ok(Some(if let Core::Of(core) = core(search, z3, meter, need, &used, cost)? { core } else { used }))
+}
+
+/// What `each` says of all of `jobs`, several at a time. Those after one whose answer is the `last`
+/// may have none.
+fn abreast<J: Sync, O: Send>(search: &Search<'_, '_>, jobs: &[J], each: impl Fn(&mut Solver, &J) -> Result<O, Halt> + Sync, last: impl Fn(&O) -> bool + Sync) -> Result<Vec<Option<O>>, Halt> {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(ABREAST).min(jobs.len());
     let (next, end) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| -> Result<(), Halt> {
-                let mut z3 = search.guide(Alone::Any)?;
-                loop {
-                    let n = next.fetch_add(1, Relaxed);
-                    let Some((need, among)) = all.get(n).filter(|_| n < end.load(Relaxed)) else { break };
-                    let is_claim = |o: Item| matches!(o, Item::Goal(g) if !search.goals[g].helper);
-                    if support(search, &mut z3, &meter, need, among, cost)?.is_none() && need.owner.is_none_or(is_claim) {
-                        end.fetch_min(n, Relaxed);
-                    }
-                }
-                search.solvers.lock().unwrap().push(z3);
-                Ok(())
-            });
+    let work = || -> Result<Vec<(usize, O)>, Halt> {
+        let mut z3 = search.guide(Alone::Any)?;
+        let mut out = Vec::new();
+        loop {
+            let n = next.fetch_add(1, Relaxed);
+            let Some(job) = jobs.get(n).filter(|_| n < end.load(Relaxed)) else { break };
+            let said = each(&mut z3, job).inspect_err(|_| end.store(0, Relaxed))?;
+            if last(&said) {
+                end.fetch_min(n, Relaxed);
+            }
+            out.push((n, said));
         }
+        search.solvers.lock().unwrap().push(z3);
+        Ok(out)
+    };
+    let said: Vec<Result<Vec<(usize, O)>, Halt>> = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..workers).map(|_| scope.spawn(work)).collect();
+        let mine = work();
+        others.into_iter().map(|w| w.join().unwrap()).chain([mine]).collect()
     });
+    let mut out: Vec<Option<O>> = jobs.iter().map(|_| None).collect();
+    for (n, said) in said.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
+        out[n] = Some(said);
+    }
+    Ok(out)
 }
 
 /// How many steps are asked about at a time.
