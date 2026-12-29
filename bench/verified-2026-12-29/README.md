@@ -136,3 +136,84 @@ The driver passes a processor name to `-mcpu` and keeps `-march=armv8-a`
 for baseline runtime objects. Both builds ran under QEMU. The Neoverse N1
 build of `generic_dispatch` had an axiom-free verdict and matched the x86-64
 output. Emulation gives no native ARM runtime timings.
+
+## Packed counts on x86-64-v3
+
+At `1bf9a9599` the verified LLVM backend counted a byte mask four bytes
+at a time. LLVM 19's in-loop reduction preference lets it sum 32 bytes
+with `vpsadbw`. Applying this preference to every module also slowed
+the unrelated integer folds in `generic_dispatch`. The driver only tries
+it for a byte-slice filter count in a verified x86-64-v3 O3 LTO build.
+It inspects the optimized bitcode and recompiles normally if it sees
+another vector reduction or cannot recognize the widened mask. A 16-byte
+tail can trigger that fallback. `scripts/test-llvm-cache.sh` exercises the
+choice with real Clang and LLD. This costs a bitcode inspection and,
+for rejected candidates, another pre-link compile. The fast backend and
+the program's aliasing and atomic ordering rules are unchanged.
+
+On the Intel build host we used release kit `763bc391cc2e4fae`, clang
+19.1.7 and rustc 1.100.1. To repeat the build from the repository root
+with the kit installed, choose a fresh output directory for each
+revision. Set `run` to its absolute path and `suffix` to
+`stock` at `1bf9a9599` or `full` for this change.
+
+```bash
+set -euo pipefail
+unset DANGER_VERDICT_HINTS
+export MIR_LLVM=$PWD/rattle/rattle/tools/mir-llvm
+export RATTLE_KEEP_IR=1 RATTLE_VERDICTS="$run/records"
+mkdir -p "$run/bin"
+cargo build --release --manifest-path "$MIR_LLVM/Cargo.toml"
+for n in sieve_matmul collatz collatz_wrapping alias_kernel generic_dispatch word_frequency mpmc_handwritten; do
+  bash scripts/rattle-verdict.sh --llvm --release --target-cpu x86-64-v3 \
+    "bench/$n.rs" "$run/bin/$n.$suffix"
+  rustc --edition 2021 -O -C target-cpu=x86-64-v3 "bench/$n.rs" -o "$run/bin/$n.rustc"
+  record=$(grep -l " $n --edition " "$run"/records/*/provenance)
+  grep -qx 'axioms none' "$record"
+  dir=${record%/provenance}
+  test "$(sha256sum < "$dir/program.mir" | cut -c1-64)" = "${dir##*/}"
+done
+```
+
+All seven verdicts in each build used no axioms. Verified MIR and input
+LLVM IR matched byte for byte. Only the `sieve_matmul` executable changed.
+[SHA-256 hashes](PACKED-SHA256SUMS) identify the sources, verified MIR,
+tools, IR and binaries. We checked that both hosts ran identical binaries.
+Every invocation completed successfully and printed the same nonempty
+stdout for its program. Timings use the program's own elapsed milliseconds.
+In the CSV order column, V means `.full`, P means `.stock`, R means `.rustc`.
+
+- [Intel Core i9-14900K](packed-intel.csv) used 12 rounds under
+  `scripts/bench-quiet.sh --bin`. Each round ran all seven programs on
+  CPUs 0,2,4,6,8,10,12,14, in VR then RV order per pair. For the sieve
+  it ran a triple and its reverse, rotating the first build each round.
+  The host stalled during round nine and the next quiet check timed out.
+  We kept all 18 pairs from that run and resumed for the final six pairs.
+  Timings cover program execution, so the round’s 231 seconds of wall time
+  include waits outside the intervals recorded by these programs.
+- [AMD EPYC 7282](packed-epyc.csv) ran the same executables on a shared
+  host. Every six pairs we selected the four least busy physical cores
+  over one second, counting both hardware threads. We alternated VR and RV
+  for 24 pairs per program. For the sieve we ran all six orders four times,
+  then repeated that comparison twelve more times. The initial 24 triples
+  favored rustc by 0.306 ms. All 96 are included.
+- To replay a row, run each build in its recorded order with
+  `taskset -c "$cpus" "$run/bin/$n.$suffix"`, comparing stdout and recording
+  stderr separately. Scheduling and memory traffic can change the ranking.
+  For example, a separate 20-pair AMD pilot with the queue confined to
+  one L3 cache took 408.47 ms verified and 404.09 ms for rustc.
+
+Median elapsed milliseconds follow. The AMD Collatz differences were
+below 0.2%. A lead in these samples gives no guarantee on another run.
+
+| Program | Intel verified | Intel rustc | AMD verified | AMD rustc |
+| --- | ---: | ---: | ---: | ---: |
+| `sieve_matmul` | 58.789 | 59.477 | 87.045 | 87.622 |
+| `collatz` | 376.664 | 401.186 | 561.674 | 562.583 |
+| `collatz_wrapping` | 375.959 | 402.468 | 562.103 | 562.421 |
+| `alias_kernel` | 260.922 | 326.605 | 534.060 | 586.504 |
+| `generic_dispatch` | 239.459 | 352.354 | 449.213 | 624.758 |
+| `word_frequency` | 159.500 | 220.364 | 224.094 | 322.702 |
+| `mpmc_handwritten` | 569.001 | 589.442 | 964.397 | 982.220 |
+
+The prior `sieve_matmul` medians were 61.029 ms on Intel and 91.303 ms on AMD.

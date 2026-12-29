@@ -75,6 +75,10 @@ Where one does not hold yet, the gap is a request below.
 
 ### Every architecture
 
+- **Select byte reductions per loop.** The verified x86-64-v3 driver cuts the AMD sieve median
+  from 91.30 to 87.05 ms in [96 triples](bench/verified-2026-12-29/packed-epyc.csv). A 16-byte
+  tail or a separate word reduction makes it repeat the normal pre-link compile. Done when
+  both loops get their preferred code in one pass without slowing unrelated kernels.
 - **Tune vector loop unrolling across LLVM releases.** LLVM 19's pre-link threshold of 400
   changes only `sieve_matmul` among seven verified x86-64-v3 binaries. A threshold of 1024
   at compile and link time slowed `alias_kernel` from 239 to 798 ms. Done when the same gate
@@ -257,10 +261,10 @@ Where one does not hold yet, the gap is a request below.
   the auto-split looks only at state words, and there are none. Moving the parameters into state words set by a
   `pick` action and writing `split on ph in 0..64 | _, pf in 0..3 | _` proves it in 7 s (261 cases, 520 terms at
   most). Done when the split considers an action's parameters (with their domains) like state words.
-- **Elide checked reads from slices of runtime length.** The [release pass](docs/cli.md)
-  handles early returns guarding arrays and scalar unwraps. Extend it to
-  `if i >= a.len() { return 0; } a[i]` for `a: &[u8]`, with a proof that covers
-  the empty slice and rejects changes to either binding before the read.
+- **Prove writes to borrowed slices.** The [release pass](docs/cli.md)
+  checks guarded reads against the actual length of a shared slice. Extend
+  verification to a single write through `&mut [u8]`, showing the length is
+  preserved and all other elements retain their entry values.
 - **Read a long output array at a symbolic index.** A claim that reads `out[J]` of a `[u64; 529]` step
   result for a param `J` ends in z3 "gave up" (SharedMergeTree step functions), so the claim is unrolled
   over literal `j` by hand. Every literal index proves since `BIT_BLAST` expands selects of stores. Done
@@ -275,6 +279,10 @@ Where one does not hold yet, the gap is a request below.
   helper facts spent its work limit", after 775 s and 1.2 GB, so every proof stays "up to the first
   integer overflow". Done when the built-ins of such a model are proved from the declared lemmas, or
   prove with their own budget.
+- **Infer parameterized reservation widths.** In [the reservation example](docs/formal-induction.md#spacing-between-concurrent-reservations)
+  `danger prove reservations.dg` can guess a spacing of two from observed starts.
+  Done when a symbolic width `K` can replace two in the allocation and separation
+  claim, and the same proof covers every positive `K` up to overflow.
 - **Prove a big step.** One `aux` block with all of the actions of a model made z3 give up; the same
   actions each behind its own `load` (one step each) prove. Done when a step's query is split by its
   branches before it goes to z3.
@@ -457,6 +465,10 @@ step and a `next`.
   share guards for partial synchrony and a bounded set of corrupt identities. Done when a mailbox
   declaration can generate the pending packets, deadlines and authenticated delivery actions across
   multiple rounds, with the same traces in simulation and exhaustive checking.
+- **Shrink nondeterministic choices.** `danger sim --seeds COUNT` finds the first sampled
+  failure, records the seed and reduces the schedule. `--fault STEP:ACTION=INDICES` can pin
+  choices. Done when the shrinker can simplify payloads and choices as well as delete steps,
+  while replaying every candidate against the same failed claim.
 - **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
   slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
   builds its queue, where an env now hand-rolls one late slot in fixed words.

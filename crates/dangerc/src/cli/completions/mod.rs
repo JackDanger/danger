@@ -77,7 +77,7 @@ fn flags(cmd: &str) -> String {
         "lock" => "--check --output --json".into(),
         "certificate" => "--export --receipt".into(),
         "bisect" => "--prove --check --bad --variant --model --spec --json".into(),
-        "sim" => "--seed --steps --fine --model --spec --variant --fault --write-trace".into(),
+        "sim" => "--seed --seeds --steps --fine --model --spec --variant --fault --write-trace".into(),
         "replay" => "--trace --spec --variant --json --brief".into(),
         "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
         "audit" => "--variant --model --max-states --json --brief --verbose".into(),

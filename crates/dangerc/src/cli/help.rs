@@ -522,12 +522,15 @@ rustc, tree and update. Use danger help build for compiler selection.",
         "prove" => PROVE,
         "test" => TEST,
         "audit" => AUDIT,
-        "sim" => "Sample one schedule of the local checker and shrink safety failures.
+        "sim" => "Sample seeded schedules of the local checker and shrink the first safety failure.
 
-Usage: danger sim FILE.dg [--seed N] [--steps N] [--fine] [--model M]
-       [--spec S] [--variant V].. [--fault STEP:PROCESS].. [--write-trace FILE]
+Usage: danger sim FILE.dg [--seed N] [--seeds COUNT] [--steps N] [--fine] [--model M]
+       [--spec S] [--variant V].. [--fault STEP:PROCESS[=INDICES]].. [--write-trace FILE]
 
-The default seed is 0 and the step limit is 1000. A fault reserves a process
+Start at seed 0 by default. --seeds COUNT tries consecutive seeds until
+the first safety failure. Each walk starts from scratch with up to 1000 steps.
+--fault 2:byzantine=0 pins a zero-based choice index. Supply all indices
+with commas for steps with several choices. A fault reserves a process
 or spec action from the ordinary schedule and requests one step of it at
 the given position, counting from 1. A blocked injection ends the run.
 Repeat the same arguments and seed to reproduce the original walk.
@@ -535,6 +538,7 @@ Repeat the same arguments and seed to reproduce the original walk.
 Exit 1 means a sampled safety failure. Exit 2 is inconclusive, including
 when the walk finishes. Simulation does not check liveness or deadlock.
 --write-trace creates a new file for danger check FILE.dg --trace FILE.
+It records the reduced failure or the last walk when all are inconclusive.
 Use the same --fine, --model, --spec and --variant options for replay.",
         "replay" => "Check a trace that an adapter recorded against the model's functions and spec.\n\nUsage: danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--model M] [--variant V].. [--json]\n\nEach line of TRACE is one JSON object, in the model's words:\n\n  {\"call\": \"ex_multi\", \"args\": [[1, 2], [0], 3], \"result\": [1, 2]}\n  {\"action\": \"answer\", \"args\": [2], \"before\": {\"sent\": 0}, \"after\": {\"sent\": 1}}\n\nA call runs a function of the program and compares `result`. An action of\nthe spec (--spec) first sets the variables `before` names, the others keep\ntheir values from the steps before (from the spec's first state), checks\nthat each argument is in its domain and the guard holds, runs it, and\ncompares the variables `after` names. An object compares only the fields it\nnames; a number may be written as a \"0x..\" string. A panic at a step is a\ndivergence too.\n\nIt exits 0 when every step agrees, 1 at the first that does not, naming the\nline, the step and the first word that differs, and 4 for a line it cannot\nread. The functions are compiled with rustc as `danger emit --functions`\nwrites them, every variant false unless --variant names it, and the params\nas the `model` block --model names sets them (the unnamed block without it),\nas `danger check` does. A counterexample of `danger check` with\nDANGER_TRACE_JSONL=PATH set is written to PATH in this form.\n\n  danger replay env.dg --trace port.jsonl\n  danger replay protocol.dg --spec Keeper --trace keeper.jsonl --json",
         "digest" => "Print the digests of .dg files: one of what they say, one of their bytes.\n\nUsage: danger digest FILE.dg.. [--json]\n\nThe semantic digest is the SHA-256 of the file's tokens, with the items its\n`use` lines take from other files, so comments, blank lines and indentation\ndo not change it. Key gate results by it, so that a comment-only edit to a\npinned file keeps them; the second line of each file that `danger emit\n--functions` or `--records` writes carries it too.\n\n  danger digest protocol.dg\n\nPer claim: danger digest FILE.dg (--claim NAME.. | --claims) [--spec S]\n  [--model M] [--variant V].. [--prove] [--units] [--json] [-- OPTIONS]\n\nprints the digest of what a check (with --prove, a proof) of each claim can\nread: the claim, the spec's state, init and every action, the model's params\nand constraints, the variants, every item these name transitively, the\nOPTIONS of the run after --, and the danger binary. An edit to an item the\nclaim does not reach, to another claim or to a comment leaves it. --claims\nprints every claim and @run (the whole run). --units lists the slice.\n\nAfter `danger check FILE.dg .. --explorer local --record-calls SIDECAR`:\n  danger digest --carry SIDECAR [FILE.dg] [--from OLD.dg] [--claim NAME]..\n  [--units] [--json]\nexits 0 when no function that search called, and nothing else in the\nclaims' slices, changed: the answer still stands. 1: check again. A branch\nthat the model's params and variants never take is left out. --from OLD.dg,\nthe file the check read, carries a sidecar of an earlier Danger.\n\n  danger digest ne.dg --spec Engine --model merge0 --claims -- --max-states 2000000",

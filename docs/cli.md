@@ -38,6 +38,23 @@ For an immutable primitive array `a: &[T; N]`, the complete function body must b
 See `literal_index`, `guarded_index`, `early_index` and `remainder_index` in
 [ContractElision.antt](../proofs/src/ContractElision.antt).
 
+For a shared integer slice the prover gives each parameter its own symbolic
+length and contents. This works even for empty slices. The release pass
+also checks that the index and receiver are identical in the guard and
+read and that nothing can change either binding between the two.
+
+```rust
+#[ensures(|r| i >= a.len() || r == a[i])]
+pub fn byte(a: &[u8], i: usize) -> u8 {
+    if i >= a.len() { return 0; }
+    a[i]
+}
+```
+
+The equivalent `if i < a.len() { a[i] } else { 0 }` works too. The generated
+read is still conditional on `i < a.len()`. The [slice_index theorem](../proofs/src/ContractElision.antt)
+covers every length. A weaker guard like `i > a.len()` misses the end index.
+
 The same rustc release path can also replace a guarded `unwrap()` with safe
 `unwrap_or`. For example, this function becomes `v.unwrap_or(d)` after the solver
 proves its contract for every input.
@@ -245,8 +262,8 @@ argument expressions are outside this check.
 
 ### Deterministic simulation
 
-`danger sim FILE.dg` takes a single seeded walk through the local checker's compiled
-model. It samples the schedule and the same choices that `check` explores, including
+By default, `danger sim FILE.dg` takes one seeded walk through the local checker's
+compiled model. It samples the schedule and the same choices that `check` explores, including
 loss and duplication on mailboxes that allow them. Use the same model, Danger
 version, options and seed to repeat the original walk. Seed 0 and 1,000 steps are
 the defaults. Rust code called by a model must be deterministic.
@@ -256,11 +273,42 @@ danger sim examples/alternating_bit.dg --seed 7 --steps 200 --variant ignore_bit
 danger check examples/alternating_bit.dg --variant ignore_bit --trace run.json
 ```
 
+Use `--seed START --seeds COUNT` to search consecutive seeds in a single
+checker invocation. Each walk begins at the initial state with a fresh
+`--steps` budget. The search stops at the first sampled safety failure
+and prints its seed. The range must fit in an unsigned 64-bit integer.
+For example, the faulty redo log can lose power between two repair steps.
+Find a failing seed, rerun it alone, then replay the reduced trace.
+
+```sh
+danger sim examples/redo_log.dg --spec Ledger --variant add_twice --seeds 32 --steps 24 --write-trace redo.json
+danger sim examples/redo_log.dg --spec Ledger --variant add_twice --seed 20 --steps 24
+danger check examples/redo_log.dg --spec Ledger --variant add_twice --trace redo.json
+```
+
+For this version of the example the first failing seed is 20. The
+[`repeat_seed` theorem](../proofs/src/LocalOracle.antt) shows that selecting
+the first failure from a sequence preserves its seed and trace, assuming a
+deterministic walk and reduction for each seed.
+
 If a model declares a process or spec action named `crash`, `--fault 5:crash`
 reserves it for the fifth step. Repeat the option to request further steps of
 the same or other fault processes. An injection runs one normal model step.
 Its guards still apply. The walk stops if the requested step is blocked or no
 sampled process can move. A blocked sample leaves other choices unexplored.
+
+To pin a choice inside an injection, append `=INDEX` or a comma-separated
+list of indices to the fault. Copy the zero-based indices from the printed
+step or its trace. These select branches in the current state. They need
+not equal the values returned by `choose`. In a spec, one index selects
+an enabled tuple of arguments when there are several successors. A step
+with no choice takes no indices. Missing, extra or out-of-range indices
+in a supplied list give an input error. Omit the list to sample the step.
+
+```sh
+danger sim examples/byzantine_multicast.dg --spec Multicast --variant trust_one \
+  --steps 2 --fault 1:corrupt=1 --fault 2:byzantine=0
+```
 
 [Storage specifications](formal-analysis.md#storage-specifications) generate
 `crash`, `recovery` and independent persistence actions. Use `--fault 3:crash`
@@ -275,7 +323,8 @@ It spends at most 100,000 replay steps on shrinking. Other sampled runs exit
 and liveness separately with `danger check`.
 
 `--write-trace FILE` creates a new JSON file with the reduced schedule on
-failure or the sampled schedule otherwise. Replay with the original `--fine`,
+failure or the last sampled schedule otherwise. The description records
+the selected seed. Each step names its process or action. Replay with the original `--fine`,
 `--model`, `--spec` and `--variant` settings. Each recorded `choices` array
 gives zero-based indices at the choice points within that step. Replay
 rejects indices outside the current domain and missing or extra digits.

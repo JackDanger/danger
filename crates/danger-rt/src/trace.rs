@@ -18,6 +18,7 @@
 //! at the step's choice points, in order, so replay can take a specific
 //! branch without listing all its siblings.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::check::sim::{self, Claims, Stop};
@@ -59,10 +60,15 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
     }
     let mut state = init.clone();
     let processes = M::processes(&state);
+    let names = if recorded.obsns.iter().any(|step| matches!(step.proc, ProcRef::Name(_))) {
+        process_ids::<M>(processes)
+    } else {
+        BTreeMap::new()
+    };
     let total = recorded.obsns.len();
     for (number, observed) in recorded.obsns.iter().enumerate() {
         let reported = number + 1;
-        let pid = match resolve_pid::<M>(&observed.proc, processes) {
+        let pid = match resolve_pid::<M>(&observed.proc, processes, &names) {
             Ok(pid) => pid,
             Err(problem) => refuse(format!("observed transition {reported}: {problem}")),
         };
@@ -212,21 +218,24 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
     )
 }
 
-fn resolve_pid<M: Model>(observed: &ProcRef, processes: usize) -> Result<usize, String> {
+// Resolve names once per trace. A custom model may reuse a name, so preserve
+// the first occurrence and use numeric references for any later ones.
+pub(crate) fn process_ids<M: Model>(count: usize) -> BTreeMap<String, usize> {
+    let mut names = BTreeMap::new();
+    for pid in 0..count {
+        names.entry(M::process_name(pid)).or_insert(pid);
+    }
+    names
+}
+
+fn resolve_pid<M: Model>(observed: &ProcRef, processes: usize, names: &BTreeMap<String, usize>) -> Result<usize, String> {
     match observed {
         ProcRef::Index(index) if *index < processes => Ok(*index),
         ProcRef::Index(index) => Err(format!("the trace names process {index}, and this model has {processes}")),
-        ProcRef::Name(wanted) => {
-            let names: Vec<String> = (0..processes).map(M::process_name).collect();
-            let pid = (0..processes).find(|&pid| M::process_name(pid) == *wanted);
-            match pid {
-                Some(pid) => Ok(pid),
-                None => Err(format!(
-                    "`{wanted}` is not a process in this model (they are: {})",
-                    names.join(", ")
-                )),
-            }
-        }
+        ProcRef::Name(wanted) => names.get(wanted).copied().ok_or_else(|| {
+            let available: Vec<String> = (0..processes).map(M::process_name).collect();
+            format!("`{wanted}` is not a process in this model (they are: {})", available.join(", "))
+        }),
     }
 }
 

@@ -84,7 +84,7 @@ fn words(row: &Row) -> Option<T> {
 fn val_terms(v: &Val, out: &mut Vec<T>) {
     match v {
         Val::Bool(t) | Val::Int { t, .. } | Val::Map(t) => out.push(*t),
-        Val::Words { len, words, .. } => out.extend([*len, *words]),
+        Val::Words { len, words, .. } | Val::Slice { len, words, .. } => out.extend([*len, *words]),
         Val::Set { map, .. } => out.push(*map),
         Val::Pid { set, index } => out.extend([*set, *index]),
         Val::Option { some, inner } => {
@@ -810,6 +810,9 @@ impl Search<'_, '_> {
                 }
                 if let Source::Measured { all } = plan.source {
                     pool.extend(self.measured(all)?);
+                } else if self.goals.iter().any(|g| g.expr.iter().any(|t| t.is("wrapping_sub"))) {
+                    // Try observed separation before falling back to fixed counts.
+                    pool.extend(self.spacing(&self.numbers())?);
                 }
                 self.unrefuted(&mut pool)?;
                 pool

@@ -3,6 +3,8 @@
 //!
 //! Nothing here is known to hold. The solver keeps what it can prove.
 
+mod spacing;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::super::eval::Val;
@@ -122,7 +124,7 @@ impl Search<'_, '_> {
             self.meter.charge(memo.work())?;
         }
         let numbers = self.numbers();
-        let mut out: Vec<Fact> = Vec::new();
+        let mut out = self.spacing(&numbers)?;
         let mut always: BTreeSet<Atom> = BTreeSet::new();
         for table in &tables {
             let found = relations(&table.columns, &table.rows).into_iter().chain(bounds(&table.columns, &table.rows, all.then_some(&numbers)));
@@ -159,7 +161,7 @@ impl Search<'_, '_> {
     }
 
     /// The numbers that the claims and the steps speak of, and those beside them.
-    fn numbers(&self) -> BTreeSet<u64> {
+    pub(super) fn numbers(&self) -> BTreeSet<u64> {
         let roots: Vec<T> = self.system.transitions.iter().flat_map(|s| s.when.iter().copied()).collect();
         let stepped = self.terms.numbers(&roots).into_iter().flat_map(|(w, n)| [n, signed(w, n).unsigned_abs()]);
         let claimed = self.goals.iter().flat_map(|g| g.expr).filter_map(|t| t.text.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
@@ -729,25 +731,14 @@ mod tests {
         assert!(products(&all, &rows, &prices).is_empty());
     }
 
-    #[test]
-    fn a_price_times_a_count_is_mined_from_runs_and_can_be_saved() {
+    fn from_runs(source: &str) -> Vec<String> {
         use crate::formal::control::{
-            saved::{self, written},
+            saved::written,
             solver::{hang_guard, Meter},
             stated,
             steps::{build, Setup},
             term::Terms,
         };
-        let source = "param C: usize = 3;
-            shared n: usize = 0; aux reads: usize = 0; aux acked: usize = 0;
-            proc p[i in 0..2] {
-                loop {
-                    fetch n += 1;
-                    aux { acked += 1; reads += C; }
-                    fetch n -= 1;
-                }
-            }
-            invariant budget: reads <= C * acked;";
         let parsed = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
         let mut program = parsed.for_build(crate::ast::Only::Model);
         program.apply_model(None).unwrap();
@@ -763,10 +754,55 @@ mod tests {
         search.walk(1200, &mut BTreeMap::new()).unwrap();
         let mut facts = search.measured(false).unwrap();
         search.unrefuted(&mut facts).unwrap();
-        let written: Vec<String> = facts.iter().filter_map(|f| written::fact(&search.terms, &system, &search.names, f)).collect();
+        facts.iter().filter_map(|f| written::fact(&search.terms, &system, &search.names, f)).collect()
+    }
+
+    #[test]
+    fn distinct_workers_keep_the_observed_gap_but_a_collision_rules_it_out() {
+        let source = r#"param N: usize = 3;
+model { N = 2; }
+shared next: u32 = 0;
+shared active: u32 = 0;
+proc worker[i in 0..N] {
+    let start: u32 = fetch next += 2;
+    label reserved;
+    fetch active += 1;
+    label busy;
+    fetch active -= 1;
+}
+invariant disjoint: forall a in 0..N { forall b in 0..N {
+    a == b || !worker[a].at(busy) || !worker[b].at(busy)
+    || worker[a].start.wrapping_sub(worker[b].start) >= 2
+} };
+"#;
+        for size in [2, 3] {
+            let model = source.replace("N = 2;", &format!("N = {size};"));
+            let written = from_runs(&model);
+            let has_gap = |s: &str| s.matches("forall ").count() == 2 && s.contains("start.wrapping_sub(") && s.contains(">= 2");
+            let spacing = written.iter().find(|s| has_gap(s));
+            let text = spacing.unwrap_or_else(|| panic!("missing worker spacing in {written:?}"));
+            crate::formal::control::saved::Fact::parse(text).unwrap();
+            let broken = from_runs(&model.replace("fetch next += 2", "fetch next += 1"));
+            assert!(!broken.iter().any(|s| has_gap(s)), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn a_price_times_a_count_is_mined_from_runs_and_can_be_saved() {
+        let source = "param C: usize = 3;
+            shared n: usize = 0; aux reads: usize = 0; aux acked: usize = 0;
+            proc p[i in 0..2] {
+                loop {
+                    fetch n += 1;
+                    aux { acked += 1; reads += C; }
+                    fetch n -= 1;
+                }
+            }
+            invariant budget: reads <= C * acked;";
+        let written = from_runs(source);
         let credit = written.iter().find(|s| s.contains("C.wrapping_mul(acked)") && s.contains("reads"));
         let text = credit.unwrap_or_else(|| panic!("missing credit in {written:?}"));
-        saved::Fact::parse(text).unwrap();
+        crate::formal::control::saved::Fact::parse(text).unwrap();
     }
 
     #[test]

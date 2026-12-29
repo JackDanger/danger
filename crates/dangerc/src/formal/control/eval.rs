@@ -20,6 +20,7 @@ pub enum Ty {
     Int(u32, bool),
     Struct(String),
     Array(Box<Ty>, String),
+    Slice(Box<Ty>),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Tuple(Vec<Ty>),
@@ -50,6 +51,9 @@ pub enum Val {
     Lits(Vec<(T, i128)>, Need),
     Struct(String, BTreeMap<String, Val>),
     Array(Vec<Val>),
+    /// Shared slice. Unlike a fixed array, selecting another binding
+    /// changes both its length and its contents.
+    Slice { elem: Ty, len: T, words: T },
     /// A scalar array as one SMT array.
     Words { elem: Ty, len: T, words: T },
     Tuple(Vec<Val>),
@@ -736,6 +740,14 @@ impl<'w> Eval<'w> {
             Ty::Unit => Val::Unit,
             Ty::Bool => Val::Bool(self.terms.fresh(name, BOOL)),
             Ty::Int(w, signed) => Val::Int { signed: *signed, t: self.terms.fresh(name, Sort::Scalar(Scalar::Bv(*w))) },
+            Ty::Slice(elem) => match scalar_of(elem) {
+                Some(sort) => Val::Slice {
+                    elem: (**elem).clone(),
+                    len: self.terms.fresh(&format!("{name}.len()"), Sort::Scalar(Scalar::Bv(64))),
+                    words: self.terms.fresh(name, Sort::Array(sort)),
+                },
+                None => Val::Opaque(format!("slice of compound values in {name}")),
+            },
             Ty::Array(elem, len) => match self.array_len(len) {
                 Ok(Err(count)) if count <= 16 => {
                     Val::Array((0..count).map(|k| self.fresh(elem, &format!("{name}[{k}]"))).collect())
@@ -861,6 +873,8 @@ impl<'w> Eval<'w> {
             (Val::Lit(n, need), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.literal(n, need, *w, *signed, line)? }),
             (Val::Lits(all, need), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, need, *w, *signed, line)? }),
             (Val::Int { signed, t }, Ty::Int(w, declared)) if signed != *declared || self.terms.width(t) != *w => refuse(line, MISTYPED),
+            (v @ Val::Slice { .. }, Ty::Slice(_)) if self.val_matches_ty(&v, ty) => Ok(v),
+            (Val::Slice { .. }, _) | (_, Ty::Slice(_)) => refuse(line, "mismatched slice type"),
             (Val::Array(parts), Ty::Array(elem, len)) => {
                 let shape = self.array_len(len)?;
                 match &shape {
@@ -1154,6 +1168,9 @@ impl<'w> Eval<'w> {
             }
             (Val::Tuple(a), Val::Tuple(b)) if a.len() == b.len() => {
                 Val::Tuple(a.into_iter().zip(b).map(|(a, b)| self.merge(c, a, b, line)).collect::<Result<_>>()?)
+            }
+            (Val::Slice { elem, len, words }, Val::Slice { elem: other, len: n, words: arr }) if elem == other => {
+                Val::Slice { elem, len: self.terms.ite(c, len, n), words: self.terms.ite(c, words, arr) }
             }
             (Val::Words { elem, len, words }, Val::Words { words: other, .. }) => {
                 Val::Words { elem, len, words: self.terms.ite(c, words, other) }
@@ -1506,7 +1523,7 @@ impl<'w> Eval<'w> {
                 }
                 Ok(out)
             }
-            Val::Words { elem, len, words } => {
+            Val::Slice { elem, len, words } | Val::Words { elem, len, words } => {
                 let index = self.int(index, 64, line)?;
                 let inside = self.terms.cmp("bvult", index, len);
                 self.require(inside, line);
@@ -3122,7 +3139,7 @@ impl<'w> Eval<'w> {
         match ty {
             Ty::Unit | Ty::Bool | Ty::Int(..) | Ty::Pid => true,
             Ty::Struct(s) => self.world.structs.contains_key(s) || self.world.enums.contains_key(s),
-            Ty::Array(elem, _) => self.is_known_ty(elem),
+            Ty::Array(elem, _) | Ty::Slice(elem) => self.is_known_ty(elem),
             Ty::Option(inner) => self.is_known_ty(inner),
             Ty::Result(good, bad) => self.is_known_ty(good) && self.is_known_ty(bad),
             Ty::Tuple(parts) => parts.iter().all(|t| self.is_known_ty(t)),
@@ -3193,7 +3210,7 @@ impl<'w> Eval<'w> {
                 parts.len() == tys.len() && parts.iter().zip(tys).all(|(v, t)| self.val_matches_ty(v, t))
             }
             (Val::Array(parts), Ty::Array(elem, _)) => parts.first().is_none_or(|p| self.val_matches_ty(p, elem)),
-            (Val::Words { elem, .. }, Ty::Array(expected, _)) => elem == &**expected,
+            (Val::Slice { elem, .. }, Ty::Slice(expected)) | (Val::Words { elem, .. }, Ty::Array(expected, _)) => elem == &**expected,
             (Val::Set { key, .. }, Ty::Set(expected)) => key == &**expected,
             _ => false,
         }
@@ -3697,6 +3714,7 @@ impl<'w> Eval<'w> {
                 }
                 Ok(Val::Array(out))
             }
+            Val::Slice { elem, .. } => Ok(self.fresh(&Ty::Slice(Box::new(elem.clone())), name)),
             Val::Words { elem, len, .. } => match scalar_of(elem) {
                 Some(sort) => Ok(Val::Words {
                     elem: elem.clone(),
@@ -4002,7 +4020,7 @@ impl<'w> Eval<'w> {
             (Val::Opaque(what), ..) => refuse(line, what),
             (Val::Proc(k), ..) => self.located(k, name, line),
             (v, "into_iter" | "iter" | "clone" | "copied" | "to_owned", []) => Ok(v),
-            (Val::Words { len, .. }, "len", []) => Ok(Val::Int { signed: false, t: len }),
+            (Val::Words { len, .. } | Val::Slice { len, .. }, "len", []) => Ok(Val::Int { signed: false, t: len }),
             (Val::Array(parts), "len", []) => Ok(Val::Int { signed: false, t: self.terms.bv(64, parts.len() as u64) }),
             (domain, "all" | "any", [f]) => match &*f.kind {
                 ExprKind::Closure(var, body) if !matches!(domain, Val::Set { .. } | Val::Seq(_) | Val::Array(_)) => {

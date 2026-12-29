@@ -606,6 +606,46 @@ everything.
 kills it, to `DIR/CLAIM-KIND-PID-N.smt2`, with the commands tried and their
 work limits in comments at the top. `z3 -smt2 FILE` runs it again.
 
+## Spacing between concurrent reservations
+
+For a claim comparing two members of an indexed process set, the prover can
+sample how far apart their local counters stay. For example, save this as
+`reservations.dg` and run `danger prove reservations.dg`.
+
+```rust
+param N: usize = 3;
+model { N = 2; }
+shared next: u32 = 0;
+shared active: u32 = 0;
+proc worker[i in 0..N] {
+    let start: u32 = fetch next += 2;
+    label reserved;
+    fetch active += 1;
+    label busy;
+    fetch active -= 1;
+}
+invariant disjoint: forall a in 0..N { forall b in 0..N {
+    a == b || !worker[a].at(busy) || !worker[b].at(busy)
+    || worker[a].start.wrapping_sub(worker[b].start) >= 2
+} };
+```
+
+The first fetch reserves two adjacent indices. A worker can pause between
+reservation and use, so a helper fact about busy workers alone may be too
+weak. The search looks for positions where the local has taken different
+values, then compares distinct workers at all those positions, including
+one reserved and one busy. It proposes the smallest observed distance in
+either direction around the unsigned word, and checks whether a shared
+counter stays at least that far ahead of each reservation.
+
+The search samples at most 1,500 states and four unsigned locals. It
+uses the same induction checks as the other helper facts. A sampled
+distance is never a proof. Here the saved proof of `disjoint` has three
+facts and covers **every N up to the first integer overflow**. Overflow
+itself may have a narrower scope. Run `danger prove reservations.dg --check`
+to recheck the facts. Changing the first fetch to add one lets two busy
+workers overlap, which `danger check` can show with three workers.
+
 ## Finding parameter-dependent costs
 
 For a claim such as `reads <= C * acked`, the prover samples reachable states

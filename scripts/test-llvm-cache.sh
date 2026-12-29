@@ -73,3 +73,75 @@ wait "$b"
 if cmp -s concurrent_a/bin concurrent_b/bin; then exit 1; fi
 ./compile.sh --output final "${args[@]}"
 cmp concurrent_a/bin final
+
+# Exercise LLVM's reduction preference and fallback with real bitcode.
+# The fixture names a byte iterator specialization but deliberately omits
+# any Rust source. Keep the symbols externally reachable during pre-link.
+cat >>emit <<'SH'
+cat fixture.ll >> "$2"
+SH
+cat >fixture.ll <<'IR'
+define internal i64 @"core::iter::filtering::impl-Filter-I-P::count<NonNull,core::slice::iter::Iter<Bool>,predicate>"(ptr %p) {
+  ret i64 0
+}
+declare i64 @llvm.vector.reduce.add.v32i64(<32 x i64>)
+define i64 @sum_bytes(ptr %p) {
+  %a = load <32 x i8>, ptr %p, align 1
+  %b = zext <32 x i8> %a to <32 x i64>
+  %c = call i64 @llvm.vector.reduce.add.v32i64(<32 x i64> %b)
+  ret i64 %c
+}
+IR
+if [[ -z ${CLANG:-} ]]; then
+  for candidate in clang-19 clang-20 clang-18 clang; do
+    if command -v "$candidate" >/dev/null; then CLANG=$candidate; break; fi
+  done
+fi
+export REAL_CLANG=$CLANG
+cat >trace <<'SH'
+#!/bin/bash
+case " $* " in
+  *" -prefer-inloop-reductions=true "*) echo packed >>log ;;
+  *" -c "*.ll" -o "*) echo ordinary >>log ;;
+esac
+exec "$REAL_CLANG" "$@"
+SH
+chmod +x trace
+check_passes() {
+  local stage=$1 expected=$2
+  shift 2
+  : >log
+  CLANG="$work/trace" build "$stage" miss --target-cpu x86-64-v3 "$@"
+  [[ $(paste -sd, log) == "$expected" ]]
+}
+proof=(--verified verdict --sha256 unused)
+check_passes packed packed "${proof[@]}"
+check_passes unverified ordinary "${args[@]}"
+check_passes feature ordinary "${proof[@]}" --target-feature -avx2
+check_passes lower_opt ordinary "${proof[@]}" --opt 2
+check_passes direct ordinary "${proof[@]}" --no-lto
+cp fixture.ll bytes.ll
+cat >>fixture.ll <<'IR'
+declare i64 @llvm.vector.reduce.add.v16i64(<16 x i64>)
+define i64 @sum_tail(ptr %p) {
+  %a = load <16 x i8>, ptr %p, align 1
+  %b = zext <16 x i8> %a to <16 x i64>
+  %c = call i64 @llvm.vector.reduce.add.v16i64(<16 x i64> %b)
+  ret i64 %c
+}
+IR
+check_passes tail packed,ordinary "${proof[@]}"
+cp bytes.ll fixture.ll
+cat >>fixture.ll <<'IR'
+declare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)
+define i64 @sum_words(ptr %p) {
+  %a = load <4 x i64>, ptr %p, align 1
+  %b = call i64 @llvm.vector.reduce.add.v4i64(<4 x i64> %a)
+  ret i64 %b
+}
+IR
+check_passes mixed packed,ordinary "${proof[@]}"
+# The name alone is insufficient. With no visible reduction the second
+# pass compiles with the normal pre-link flags.
+sed -i '/^declare/,$d' fixture.ll
+check_passes no_reduction packed,ordinary "${proof[@]}"

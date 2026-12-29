@@ -11,20 +11,32 @@ fn decimal(s: &str) -> Option<usize> {
 }
 
 /// SAFETY of the generated read: the only receiver is the actual immutable
-/// array argument. No lets, calls, casts, other bindings or mutation intervene.
+/// array or slice argument. No lets, calls, casts, other bindings or mutation intervene.
 /// The primitive slice method is named directly, so no trait method on the
 /// array can intercept it. See literal_index, guarded_index and remainder_index in
 /// proofs/src/ContractElision.antt.
 pub(super) fn expression(words: &[&str]) -> Option<String> {
     let words = words.strip_prefix(&["pub"]).unwrap_or(words);
-    let ["fn", _, "(", array, ":", "&", "[", ty, ";", size, "]", tail @ ..] = words else {
+    let ["fn", _, "(", array, ":", "&", "[", ty, shape @ ..] = words else {
         return None;
     };
     if !super::scalar(ty) {
         return None;
     }
-    let len = decimal(size)?;
     let read = |index: &str| format!("unsafe {{ *<[_]>::get_unchecked({array}, {index}) }}");
+    // Reconstruct the guard from the exact receiver of get_unchecked.
+    // The early_index theorem applies with limit = len, including len = 0.
+    let (len, tail) = match shape {
+        ["]", ",", i, ":", "usize", ")", "->", ret, "{", "if", tested, "<", measured, ".", "len", "(", ")", "{", receiver, "[", arg, "]", "}", "else", "{", "0", "}", "}"]
+        | ["]", ",", i, ":", "usize", ")", "->", ret, "{", "if", tested, ">=", measured, ".", "len", "(", ")", "{", "return", "0", ";", "}", receiver, "[", arg, "]", "}"]
+            if ret == ty && *ty != "bool" && measured == array && receiver == array
+                && i == tested && i == arg && i != array =>
+        {
+            return Some(format!(" if {i} < <[_]>::len({array}) {{ {} }} else {{ 0 }} ", read(i)));
+        }
+        [";", size, "]", tail @ ..] => (decimal(size)?, tail),
+        _ => return None,
+    };
     let expr = match tail {
         [")", "->", ret, "{", receiver, "[", k, "]", "}"]
             if ret == ty && receiver == array && decimal(k)? < len =>

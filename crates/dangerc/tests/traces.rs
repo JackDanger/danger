@@ -381,3 +381,72 @@ fn staged_recovery_restarts_after_a_second_power_loss() {
         assert!(out.contains(&format!("TRACE VIOLATED: `trace_{bad}`")), "{out}");
     }
 }
+
+#[test]
+fn seeded_campaign_shrinks_an_interrupted_repair_and_replays_the_failing_seed() {
+    let s = Suite::new("seed_repair");
+    // A harmless background step gives the shrinker something to remove.
+    let file = s.0.join("noisy.dg");
+    let source = fs::read_to_string(model("redo_log.dg")).unwrap();
+    fs::write(&file, source.replace("action request()", "action idle() {}\n    action request()")).unwrap();
+    let file = file.to_str().unwrap();
+    let campaign = s.0.join("campaign.json");
+    let one = s.0.join("one.json");
+    for (start, count, trace) in [("0", "32", &campaign), ("4", "1", &one)] {
+        let (code, out, err) = s.run(&[
+            "sim", file, "--spec", "Ledger", "--variant", "add_twice", "--steps", "24",
+            "--seed", start, "--seeds", count, "--write-trace", trace.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 1, "{out}\n{err}");
+        assert!(out.contains("Failing seed: 4"), "{out}");
+        assert!(out.contains("Found at step 6, reduced to 5 steps"), "{out}");
+    }
+    let trace = fs::read_to_string(&campaign).unwrap();
+    assert_eq!(trace, fs::read_to_string(one).unwrap());
+    assert_eq!(trace.matches(r#""proc":"crash""#).count(), 2);
+    assert_eq!(trace.matches(r#""proc":"recovery""#).count(), 2);
+    assert!(!trace.contains("idle"));
+    let (code, out, err) = s.run(&[
+        "check", file, "--spec", "Ledger", "--variant", "add_twice", "--trace", campaign.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("INVARIANT VIOLATED: `at_most_once`"), "{out}");
+    let safe = s.0.join("safe.json");
+    let (code, out, err) = s.run(&[
+        "sim", file, "--spec", "Ledger", "--seed", "6", "--seeds", "3", "--write-trace", safe.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(out.contains("INCONCLUSIVE") && !out.contains("PASS"), "{out}");
+    assert!(fs::read_to_string(safe).unwrap().contains("sim seed 8"));
+}
+
+#[test]
+fn pinning_fault_choices_reproduces_a_false_rejection_and_refuses_invalid_indices() {
+    let s = Suite::new("fault_digits");
+    let file = model("byzantine_multicast.dg");
+    let sim = |first: &str, second: &str, count: &str| {
+        s.run(&[
+            "sim", &file, "--spec", "Multicast", "--variant", "trust_one", "--steps", "2",
+            "--seeds", count, "--fault", first, "--fault", second,
+        ])
+    };
+    let (code, out, err) = sim("1:corrupt", "2:byzantine", "4");
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("Failing seed: 2"), "{out}");
+    let (code, pinned, err) = sim("1:corrupt=1", "2:byzantine=0", "1");
+    assert_eq!(code, 1, "{pinned}\n{err}");
+    assert!(pinned.contains("Failing seed: 0"), "{pinned}");
+    for message in ["corrupt [1]", "byzantine [0]", "INVARIANT VIOLATED: `valid`"] {
+        assert!(out.contains(message) && pinned.contains(message), "{out}\n{pinned}");
+    }
+    for fault in ["1:corrupt=4", "1:corrupt=1,0", "1:corrupt=", "1:corrupt=-1"] {
+        let (code, out, err) = sim(fault, "2:byzantine", "1");
+        assert_eq!(code, 4, "{out}\n{err}");
+        assert!(err.contains("--fault choices"), "{err}");
+    }
+    let (code, _, err) = sim("1:corrupt", "2:byzantine", "0");
+    assert_eq!(code, 4, "{err}");
+    let (code, _, err) = s.run(&["sim", &file, "--seed", "18446744073709551615", "--seeds", "2"]);
+    assert_eq!(code, 4, "{err}");
+    assert!(err.contains("seed range"), "{err}");
+}

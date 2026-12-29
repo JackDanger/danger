@@ -241,9 +241,32 @@ objects=("$output.runtime.o" ${builtins[@]+"${builtins[@]}"} ${unwinder[@]+"${un
 compile_codegen=("${codegen[@]}")
 # LLVM 19 leaves short vector loops rolled at its default threshold.
 # Set the budget only for the verified x86-64-v3 O3 pre-link pass.
+byte_count=false
 if [[ -n $verdict && $target == x86_64 && ${target_cpu:-$cpu} == x86-64-v3 && $opt == 3 && $lto == true ]]; then
   compile_codegen+=(-mllvm -unroll-threshold-aggressive=400)
+  # Look for Filter::count on an iterator over single-byte slice elements.
+  # This is only a cost hint. Renamed or absent specializations skip it.
+  if [[ -z $target_features ]] &&
+      LC_ALL=C grep -Eq '^define internal i64 @"core::iter::filtering::impl-Filter-I-P::count<NonNull,core::slice::iter::Iter<(Bool|Int\([UI]8\))>,' "$output.ll"; then
+    byte_count=true
+  fi
 fi
+
+# LLVM 19 can reduce a mask with vpsadbw instead of unpacking four
+# bytes at a time. Its switch is module-wide and slows wider sums, so
+# keep that object only if every vector reduction immediately follows
+# a matching byte widening. Inspect bitcode without rewriting it.
+packed_counts_only() {
+  "$clang" --target="$triple" -O0 -S -emit-llvm -x ir "$output.o" -o - |
+    LC_ALL=C awk '
+      /call .*@llvm[.]vector[.]reduce[.]/ {
+        if (!wide || !index($0, "@llvm.vector.reduce.add.v32i64(<32 x i64> " wide ")")) other = 1
+        count++
+      }
+      { wide = / = zext (nneg )?<32 x i[18]> .* to <32 x i64>$/ ? $1 : "" }
+      END { exit !(count && !other) }
+    '
+}
 
 # The Cargo driver can request just the executable. Fingerprint the exact
 # program and runtime inputs in link order without the staging paths. The
@@ -292,6 +315,10 @@ if [[ $entry == */* && -z $verdict && $unwind == false && ! -e $output && ! -L $
 else
   input_key=
 fi
-"$clang" "${compile_codegen[@]}" -c "$output.ll" -o "$output.o"
+if ! "$byte_count" ||
+    ! "$clang" "${compile_codegen[@]}" -mllvm -prefer-inloop-reductions=true -c "$output.ll" -o "$output.o" ||
+    ! packed_counts_only; then
+  "$clang" "${compile_codegen[@]}" -c "$output.ll" -o "$output.o"
+fi
 "$clang" "${codegen[@]}" "${link[@]}" "$output.o" "${objects[@]}" -o "$output"
 if [[ -n $input_key ]]; then save_link 2>/dev/null || :; fi

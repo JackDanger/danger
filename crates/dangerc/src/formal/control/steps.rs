@@ -1850,7 +1850,18 @@ fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> O
                     break;
                 }
             }
-            params.push((p[colon - 1].text.clone(), by_ref, parse_ty(&render(ty))));
+            // Only a shared primitive slice parameter introduces a fresh length.
+            // Do not treat an unsized value, a mutable borrow, or an array as one.
+            let parsed = match &p[colon + 1..] {
+                [amp, open, item, close] if amp.is("&") && open.is("[") && close.is("]") => {
+                    match parse_ty(&item.text) {
+                        elem @ (Ty::Int(..) | Ty::Bool) => Ty::Slice(Box::new(elem)),
+                        _ => Ty::Unknown(render(ty)),
+                    }
+                }
+                _ => parse_ty(&render(ty)),
+            };
+            params.push((p[colon - 1].text.clone(), by_ref, parsed));
         } else {
             let self_ty = self_ty?;
             if p.last().is_some_and(|t| t.is("self")) {

@@ -11,7 +11,7 @@
 //!    - `f` is module-private (not `pub`) AND every caller of `f` in the program is also in
 //!      `report.proved` (so SMT verified `f`'s `#[requires]` at every call site).
 //!
-//! For primitive array reads the rustc path additionally checks the complete signature
+//! For primitive array and slice reads the rustc path additionally checks the complete signature
 //! and body against the closed set of proved rules in `bounds`. No caller precondition
 //! can authorize an unchecked read.
 //!
@@ -169,7 +169,7 @@ fn is_public_fn(item: &RustItem) -> bool {
 /// proved-no-overflow functions to wrapping operations (`wrapping_add`, `wrapping_sub`,
 /// `wrapping_mul`) and annotates each rewritten function with `#[allow(arithmetic_overflow)]`.
 ///
-/// On rustc, also lower complete array readers and guarded scalar enum projections.
+/// On rustc, also lower complete array and slice readers and guarded scalar enum projections.
 /// Expects `source` to already have contract attributes stripped (or strips none itself).
 pub fn elide_proved_checks(
     source: &str,
@@ -1012,6 +1012,64 @@ fn main() {
             let prog = parse_prog(&format!("#[ensures(|r| r == 0)] {bad}"));
             assert!(projection(bad, "f", &prog, true).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn real_slice_lengths_guard_only_the_matching_read() {
+        let src = r#"
+#[ensures(|r| i >= a.len() || r == a[i])]
+pub fn maybe(a: &[u8], i: usize) -> u8 {
+    if i >= a.len() { return 0; }
+    a[i]
+}
+#[ensures(|r| i < a.len() || r == 0)]
+pub fn guarded(a: &[i16], i: usize) -> i16 {
+    if i < a.len() { a[i] } else { 0 }
+}
+#[ensures(|r| i >= a.len() || r == a[i])]
+pub fn wrong(a: &[u8], i: usize) -> u8 {
+    if i > a.len() { return 0; }
+    a[i]
+}
+#[ensures(|r| i >= a.len() || r == a[i])]
+pub fn unrelated(a: &[u8], b: &[u8], i: usize) -> u8 {
+    if i >= b.len() { return 0; }
+    a[i]
+}
+"#;
+        let prog = parse_prog(src);
+        let report = contracts::verify("slice", &prog, &[]);
+        let stripped = contracts::strip_contract_attrs(src).unwrap();
+        let result = elide_proved_checks(&stripped, &prog, &report, true);
+        assert_eq!(result.elided_fns, ["maybe", "guarded"], "{:?}", report.results);
+        assert_eq!(result.source.matches("get_unchecked").count(), 2);
+        for bad in ["wrong", "unrelated"] {
+            assert!(report.results.iter().any(|r|
+                r.name == bad && matches!(r.verdict, ContractVerdict::Broken { .. })
+            ), "{:?}", report.results);
+        }
+        for bad in [
+            "fn f(a: &[u8], i: usize) -> u8 { if i > a.len() { return 0; } a[i] }",
+            "fn f(a: &[u8], i: usize) -> u8 { if i >= a.len() { return 0; } let a = &[]; a[i] }",
+            "fn f(a: &[u8], i: usize) -> u8 { if i >= a.len() { return 0; } let i = 9; a[i] }",
+            "fn f(a: &[u8], i: usize) -> u8 { if i >= b.len() { return 0; } a[i] }",
+            "fn f(a: &mut [u8], i: usize) -> u8 { if i >= a.len() { return 0; } a[i] }",
+        ] {
+            let prog = parse_prog(&format!("#[ensures(|r| r == 0)] {bad}"));
+            assert!(projection(bad, "f", &prog, true).is_none(), "{bad}");
+        }
+        run_rewritten("slices", result.source, r#"
+fn main() {
+    for n in 0..=4 {
+        let a = &[1, 2, 3, 4][..n];
+        let b = &[-1, 2, -3, 4][..n];
+        for i in [0, 1, 2, 3, 4, usize::MAX] {
+            assert_eq!(maybe(a, i), a.get(i).copied().unwrap_or(0));
+            assert_eq!(guarded(b, i), b.get(i).copied().unwrap_or(0));
+        }
+    }
+}
+"#);
     }
 
     fn run_rewritten(name: &str, source: String, main: &str) {

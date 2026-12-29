@@ -29,7 +29,7 @@ pub(super) fn run(options: &[OsString]) -> Result<ExitCode, String> {
             "--variant" => variants.push(value.to_owned()),
             "--model" => model = Some(value),
             "--spec" => spec = Some(value),
-            "--seed" | "--steps" | "--fault" | "--write-trace" => simulation.extend([flag, value]),
+            "--seed" | "--seeds" | "--steps" | "--fault" | "--write-trace" => simulation.extend([flag, value]),
             _ => return Err(format!("unknown simulation option {flag}")),
         }
     }

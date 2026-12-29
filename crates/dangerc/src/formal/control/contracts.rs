@@ -402,6 +402,10 @@ fn collect_leaves(label: &str, val: &Val, terms: &Terms, out: &mut Vec<Leaf>) {
             term: *t,
             kind: LeafKind::Int { width: terms.width(*t), signed: *signed },
         }),
+        Val::Slice { len, .. } => out.push(Leaf {
+            label: format!("{label}.len()"), term: *len,
+            kind: LeafKind::Int { width: 64, signed: false },
+        }),
         Val::Array(parts) => {
             for (i, p) in parts.iter().enumerate() {
                 collect_leaves(&format!("{label}[{i}]"), p, terms, out);
