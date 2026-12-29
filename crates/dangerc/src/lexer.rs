@@ -132,6 +132,20 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             }
             at += 1;
             kind = Kind::Literal;
+        } else if c == 'b' && peek(at + 1) == '\'' {
+            // A byte literal, `b'_'` or `b'\n'`: one token, so it prints back without a space.
+            at += 2;
+            while at < chars.len() && chars[at] != '\'' {
+                if chars[at] == '\\' {
+                    at += 1;
+                }
+                at += 1;
+            }
+            if at >= chars.len() {
+                return Err(Error::at(start_line, "unterminated byte literal"));
+            }
+            at += 1;
+            kind = Kind::Literal;
         } else if c == '\'' {
             let is_char = peek(at + 1) == '\\' || peek(at + 2) == '\'';
             if is_char {
