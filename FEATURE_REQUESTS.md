@@ -302,10 +302,10 @@ Where one does not hold yet, the gap is a request below.
   compare each value with its field in every build, a branch that `--release` keeps, so that a field
   never wraps. Done when a native build leaves out the checks of a program whose `panic` is proved,
   as it does for overflow checks with a checked proof.
-- **Nest a record in a field, and give a field an enum type.** A slot's `aux: u24` holds a sub-layout
-  (a 16-bit version and a flag at bit 16) that is still decoded by hand, and a status is a `u8` whose
-  three values a reader must keep apart. Done when `aux: Aux` packs a record of 24 bits, and
-  `status: enum Status` reads as a Rust enum that `match` must cover.
+- **Nest a record in a field, and match on codes.** A slot's `aux: u24` holds a sub-layout (a 16-bit
+  version and a flag at bit 16) that is still decoded by hand. `status: u3 of Rs` now holds only
+  codes of a `codes` family, but a `match` on it is not checked to cover them. Done when `aux: Aux`
+  packs a record of 24 bits, and a `match` over a field of codes names every code or says `_`.
 - **Ask the guards of more claims.** `danger check` reports an invariant `!G || C` whose guard no
   state reached (`UNTRIGGERED`), and a `leads_to` whose left side none did. A `transition`, a
   `forall` over processes (`forall p in w { !p.done() || .. }`) and the MIR explorer are not asked.
@@ -335,6 +335,30 @@ Where one does not hold yet, the gap is a request below.
 - **Keep every write of a model off the checker's stdout.** A check sends a model's `println!` and
   `print!` to stderr, but `std::io::stdout().write_all(..)` in a model function still reaches the
   stdout that danger reads. Done when the checker writes its answers to a descriptor of its own.
+- **Fresh identifiers as a type.** Handle reuse hit the SMT protocol five times: S3 keys, statement
+  ids, tombstone handle 7, a PUT over a snapshot object, mutation ids. Done when a handle drawn from
+  a `fresh` pool is checked, by its type or a built-in claim, never to equal a value that is live or
+  held by a snapshot, with no claim written by hand.
+- **One ABI header.** `emit --records cpp` writes records and codes with the build's stamp. Done when
+  `danger emit --abi cpp|rust` also writes every integer constant of the program and the names of
+  its procs, so that a script such as gen_abi.py and the hand packing beside it are not needed, and
+  a constant it cannot evaluate is named, not skipped.
+- **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
+  slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
+  builds its queue, where an env now hand-rolls one late slot in fixed words.
+- **Replay a recorded trace.** Done when `danger replay FILE.dg TRACE.jsonl` checks the operations and
+  results an adapter recorded against the env's functions and names the first step that differs.
+- **Help when z3 gives up.** Done when a claim that z3 gave up on comes with the state that breaks
+  induction, candidate lemmas, or an automatic split by case.
+- **Resumable and distributed checking.** Done when the state store can spill to more disk or to S3
+  and a search resumes after a stop, so that one-fault models are not capped by local disk, and,
+  later, when a search can be sharded across machines.
+- **Shape-parametric proofs.** Done when a loop claim is proved for every N (by symmetry or by
+  induction over the shape), so that the production shape is no separate splice.
+- **Key gates by the semantic digest.** `danger digest` and the stamps of `emit` carry a digest of
+  the tokens that comments do not change. Done when `danger test`, `--gates` and `--verdict` print
+  it with each answer, so that a gate's result can be kept across a comment-only edit by danger
+  itself, not by a script.
 - **Help when z3 gives up on a large total step (Track C, 2026-12-29).** `prove --spec Total --cases` at the
   newengine production shape (SL 95, OW 397) reports "z3 gave up on `overflow` across call(2), call(20)", with
   2.7M terms in one case, and "next: add a lemma that rules out each counterexample's state". But there is no

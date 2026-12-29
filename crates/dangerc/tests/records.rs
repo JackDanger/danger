@@ -124,3 +124,66 @@ fn the_emitted_rust_and_cpp_agree_with_each_other_bit_for_bit() {
     let cpp_out = String::from_utf8_lossy(&Command::new(&cpp_bin).output().unwrap().stdout).into_owned();
     assert_eq!(cpp_out, rust_out);
 }
+
+#[test]
+fn a_field_of_codes_holds_only_its_codes() {
+    let file = fixture("codes.dg");
+    let path = file.to_str().unwrap();
+    let (code, text) = run(&["check", path, "--spec", "Keeper"]);
+    assert_eq!(code, 0, "{text}");
+    // 5 fits the three bits, and is no status: the record says so where a loose constant would not.
+    let (code, text) = run(&["check", path, "--spec", "Keeper", "--variant", "not_a_code", "--json"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("`Reply.status` is no `Rs` code"), "{text}");
+    let dir = scratch("codes");
+    for (name, source, says) in [
+        ("same.dg", "codes Bad: u64 { PAGE_WORD = 10, READ_ERROR = 12, LIST = 10 }\nfn main() {}\n", "`Bad.LIST` and `Bad.PAGE_WORD` are both 10"),
+        ("narrow.dg", "codes Rs: u64 { OK = 0, ERR = 6 }\nrecord R packs u64 { s: u2 of Rs }\nfn main() {}\n", "`Rs.ERR` = 6 does not fit in 2 bits"),
+        ("unknown.dg", "record R packs u64 { s: u2 of Rs }\nfn main() {}\n", "no `codes Rs` is declared before the record"),
+    ] {
+        let bad = dir.join(name);
+        std::fs::write(&bad, source).unwrap();
+        let (code, text) = run(&["emit", bad.to_str().unwrap(), "--records", "rust"]);
+        assert_eq!(code, 4, "{name}: {text}");
+        assert!(text.contains(says), "{name}: {text}");
+    }
+    // The emitted files name each code, and refuse a value that is none.
+    let source = dir.join("ok.dg");
+    std::fs::write(&source, "codes Rs: u64 { OK = 0, NONODE = 1, ERR = 6 }\nrecord Reply packs u64 { status: u3 of Rs, ver: u16 }\nfn main() {}\n").unwrap();
+    let rs = dir.join("ok.rs");
+    let (code, text) = run(&["emit", source.to_str().unwrap(), "--records", "rust", "-o", rs.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    let main = dir.join("codes_main.rs");
+    std::fs::write(
+        &main,
+        format!(
+            "include!({:?});\nfn main() {{ let w = reply_pack(RS_ERR, 3); println!(\"{{}} {{}} {{}} {{}}\", rs_name(reply_status(w)), rs_known(5), std::panic::catch_unwind(|| reply_pack(5, 0)).is_err(), reply_ver(w)); }}\n",
+            rs.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let bin = dir.join("codes_main");
+    let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&bin).arg(&main).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = String::from_utf8_lossy(&Command::new(&bin).output().unwrap().stdout).into_owned();
+    assert_eq!(out.trim(), "ERR false true 3");
+    let Ok(cxx) = Command::new("c++").arg("--version").output() else { return };
+    assert!(cxx.status.success());
+    let h = dir.join("ok.h");
+    let (code, text) = run(&["emit", source.to_str().unwrap(), "--records", "cpp", "-o", h.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    let cpp = dir.join("codes_main.cpp");
+    std::fs::write(
+        &cpp,
+        format!(
+            "#include {:?}\n#include <cstdio>\nusing namespace ok_records;\nstatic_assert(rs_known(RS_NONODE) && !rs_known(5), \"codes\");\nint main() {{\n  uint64_t w = reply_pack(RS_ERR, 3);\n  bool threw = false;\n  try {{ (void)reply_pack(5, 0); }} catch (const std::out_of_range &) {{ threw = true; }}\n  std::printf(\"%s %s %s %u\\n\", rs_name(reply_status(w)), rs_known(5) ? \"true\" : \"false\", threw ? \"true\" : \"false\", (unsigned)reply_ver(w));\n}}\n",
+            h.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let cbin = dir.join("codes_cpp");
+    let built = Command::new("c++").args(["-std=c++17", "-Wall", "-Werror", "-o"]).arg(&cbin).arg(&cpp).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let cout = String::from_utf8_lossy(&Command::new(&cbin).output().unwrap().stdout).into_owned();
+    assert_eq!(cout.trim(), "ERR false true 3");
+}

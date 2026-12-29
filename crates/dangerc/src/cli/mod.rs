@@ -235,6 +235,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         "prove" => return crate::formal::control::prove_command(options).map(Some),
         "lint" => return crate::lint::run(options).map(Some),
         "coverage" => return crate::coverage::run(options).map(Some),
+        "digest" => return crate::digest::run(options).map(Some),
         "demo" => match options {
             [] => return crate::demo::run(false).map(Some),
             [option] if option == "--trace" => return crate::demo::run(true).map(Some),

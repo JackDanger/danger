@@ -40,7 +40,39 @@ fn an_emitted_file_names_the_binary_and_the_input_it_came_from() {
         assert!(stamp.starts_with("// Danger "), "{stamp}");
         assert!(stamp.contains(&format!("binary sha256 {binary}")), "{stamp}");
         assert!(stamp.contains(&format!("sha256 {}", sha256(&input))), "{stamp}");
+        let (_, digest, _) = run(&["digest", input.to_str().unwrap()], &[]);
+        let semantic = digest.split_whitespace().next().unwrap();
+        assert!(stamp.ends_with(&format!("; semantic sha256 {semantic}")), "{stamp}\n{digest}");
     }
+}
+
+#[test]
+fn a_comment_changes_the_bytes_and_not_the_semantic_digest() {
+    let dir = scratch("digest");
+    let (a, b, c) = (dir.join("a.dg"), dir.join("b.dg"), dir.join("c.dg"));
+    std::fs::write(&a, "// v1
+const N: u64 = 3;
+fn f() -> u64 { N }
+").unwrap();
+    std::fs::write(&b, "/* v2: the bound */
+const N: u64 =
+    3; // three
+
+fn f() -> u64 {
+    N
+}
+").unwrap();
+    std::fs::write(&c, "const N: u64 = 4;
+fn f() -> u64 { N }
+").unwrap();
+    let (code, text, err) = run(&["digest", a.to_str().unwrap(), b.to_str().unwrap(), c.to_str().unwrap(), "--json"], &[]);
+    assert_eq!(code, 0, "{text}{err}");
+    let semantic: Vec<&str> = text.split("\"semantic\":\"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+    let bytes: Vec<&str> = text.split("\"bytes\":\"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+    assert_eq!(semantic[0], semantic[1], "{text}");
+    assert_ne!(semantic[0], semantic[2], "{text}");
+    assert_ne!(bytes[0], bytes[1], "{text}");
+    assert_eq!(bytes[0], sha256(&a));
 }
 
 #[test]

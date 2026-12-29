@@ -77,14 +77,15 @@ struct literal is not allowed.
 
 ```
 item        := shared | aux_item | param | variant | proc | machine | invariant | transition
-             | property | fair | spec | refines | monitor | model | expect | accept | record | shape | cover | coverage | rattle_item
+             | property | fair | spec | refines | monitor | model | expect | accept | record | codes | shape | cover | coverage | rattle_item
 
 shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
 aux_item    := "aux" IDENT ":" type "=" expr ";"
 param       := "param" IDENT ":" type "=" expr ";"
 variant     := "variant" IDENT ";"
 record      := ["pub"] "record" IDENT "packs" ("u8" | "u16" | "u32" | "u64") "{" [rfield {"," rfield} [","]] "}"
-rfield      := (IDENT | "_") ":" ("u1" .. "u64" | "bool") ["at" INT]
+rfield      := (IDENT | "_") ":" ("u1" .. "u64" ["of" IDENT] | "bool") ["at" INT]
+codes       := ["pub"] "codes" IDENT ":" ("u8" | "u16" | "u32" | "u64") "{" IDENT "=" INT {"," IDENT "=" INT} [","] "}"
 shape       := ["pub"] "shape" IDENT ":" type "=" expr "prod" expr ";"
 cover       := "cover" IDENT ["[" IDENT "in" INT (".." | "..=") INT "]"] ":" expr ";"     (also in a spec)
 coverage    := "coverage" IDENT "for" IDENT "in" rows "{" {cline} "}"
@@ -144,6 +145,7 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | `param NAME: T = V;` | A constant in native builds. In a model build it is a value fixed before the first step, which a `model` block may override. It may not appear in a type or a const generic, except as the length of a `shared`, `aux` or local array declared with it. |
 | `variant NAME;` | A `bool` that is `false` unless selected (`danger run --variant NAME`, or an `expect` list). A constant in native builds, a start-up value in model builds. |
 | `record NAME packs u64 { a: u8, b: u24, f: bool at 40 }` | The layout of a packed word, declared once. See [Records](#records). |
+| `codes Rs: u64 { OK = 0, NONODE = 1, ERR = 6 }` | Named integer codes, each its own value. See [Codes](#codes). |
 | `shape NAME: T = MODEL prod PROD;` | `const NAME: T = MODEL;`, and the size production runs at, for `danger lint`. See [cli.md](cli.md#shape-lint). |
 | `cover NAME: EXPR;`, `cover NAME[p in A..B]: EXPR;` | A state that some run should reach. `danger check` prints `COVERED` or `UNCOVERED` for each goal, and never fails on one. See [cli.md](cli.md#coverage-matrix). |
 | `coverage NAME for p in A..B { .. }` | Which goals each kind of model must reach, for `danger coverage`. |
@@ -187,6 +189,23 @@ and masks by a record has the same states (`crates/dangerc/tests/records.rs`).
 
 `danger emit FILE.dg --records rust` and `--records cpp` write the layout for the code that runs
 outside Danger, such as an executor, from the same declaration. See [cli.md](cli.md#locate-generated-files).
+
+### Codes
+
+A status, an operation or a kind is a small integer in a word. `codes` declares such a family once:
+
+```
+codes Rs: u64 { OK = 0, NONODE = 1, BADVERSION = 2, ERR = 6 }
+record Reply packs u64 { status: u3 of Rs, ver: u16 }
+```
+
+Each code is a constant, `RS_OK` .. `RS_ERR`, of the declared type, and `rs_known(c)` says whether `c`
+is one of them. Two codes with the same value, two with the same name, or a value too wide for the
+type are refused, so two loose constants can no longer share a value by accident. A field
+`status: u3 of Rs` must hold every code in its bits, and `reply_pack` and `reply_set_status` break
+`panic` with ``"`Reply.status` is no `Rs` code"`` for any other value, in the checker, the prover and a
+native build alike. `danger emit --records` writes the codes too, with `rs_name(c)`, the name of each
+code, for the code outside Danger (`crates/dangerc/tests/records.rs`).
 
 **Modifiers**
 - `daemon`: may block forever, and does not count as unfinished.

@@ -28,6 +28,8 @@ mod lexer;
 mod lint;
 mod coverage;
 mod verdict;
+mod codes;
+mod digest;
 mod messages;
 mod model;
 mod moments;
@@ -471,11 +473,12 @@ impl Source {
     fn stamp(&self) -> String {
         let binary = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| cli::toolchain::sha256_file(&exe)).unwrap_or_else(|why| format!("unknown ({why})"));
         let input = cli::toolchain::sha256_bytes(self.text.as_bytes());
+        let semantic = digest::semantic(&self.text, &self.file).unwrap_or_else(|why| format!("unknown ({why})"));
         let used = lexer::lex(&self.text).ok().and_then(|tokens| {
             let resolved = imports::resolve(tokens.clone(), &self.file).ok()?;
             (lexer::render(&resolved) != lexer::render(&tokens)).then(|| format!("; with its `use`d items, sha256 {}", cli::toolchain::sha256_bytes(lexer::render(&resolved).as_bytes())))
         });
-        format!("{} binary sha256 {binary}; input {} sha256 {input}{}", version(), self.display, used.unwrap_or_default())
+        format!("{} binary sha256 {binary}; input {} sha256 {input}{}; semantic sha256 {semantic}", version(), self.display, used.unwrap_or_default())
     }
 
     fn load(file: &Path) -> Result<Source, String> {
@@ -1250,17 +1253,17 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
     };
     if invocation.functions || invocation.records.is_some() {
         let records = &source.program.records;
-        if invocation.records.is_some() && records.is_empty() {
-            return Err(format!("{}: no `record NAME packs TYPE {{ .. }}` to emit", source.display));
+        if invocation.records.is_some() && records.is_empty() && source.program.codes.is_empty() {
+            return Err(format!("{}: no `record NAME packs TYPE {{ .. }}` or `codes NAME: TYPE {{ .. }}` to emit", source.display));
         }
         let text = match invocation.records.as_deref() {
-            Some("rust") => records::rust_file(records, &source.display),
+            Some("rust") => records::rust_file(records, &source.program.codes, &source.display),
             Some(_) => {
                 let namespace = invocation.namespace.clone().unwrap_or_else(|| {
                     let stem: String = source.stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
                     format!("{stem}_records")
                 });
-                records::cpp_header(records, &source.display, &namespace)
+                records::cpp_header(records, &source.program.codes, &source.display, &namespace)
             }
             None => gen::functions(&source.program).map_err(|why| format!("{}: {why}", source.display))?,
         };

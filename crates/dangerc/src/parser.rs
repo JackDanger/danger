@@ -50,7 +50,8 @@ struct Clause {
 }
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
-    let (tokens, records) = crate::records::expand(tokens)?;
+    let (tokens, codes) = crate::codes::expand(tokens)?;
+    let (tokens, records) = crate::records::expand(tokens, &codes)?;
     let (tokens, shapes) = crate::lint::expand(tokens)?;
     let (tokens, coverages) = crate::coverage::expand(tokens)?;
     let shared = crate::statics::as_shared(&tokens).and_then(|tokens| written(tokens).ok());
@@ -59,6 +60,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
         None => written(tokens)?,
     };
     program.records = records;
+    program.codes = codes;
     program.shapes = shapes;
     program.coverages = coverages;
     Ok(program)

@@ -31,6 +31,8 @@ pub struct Field {
     pub bits: u32,
     /// A `bool` field: one bit, read and written as a `bool`.
     pub flag: bool,
+    /// `f: uN of CODES`: the field holds one of the codes, by their name and type.
+    pub codes: Option<(String, String)>,
     pub line: u32,
 }
 
@@ -80,7 +82,7 @@ impl Record {
         // Packing: each value is checked against its field, then shifted into place.
         let params: Vec<String> = self.fields.iter().map(|f| format!("{}: {}", f.name, value_type(f))).collect();
         let mut body = String::new();
-        for f in self.fields.iter().filter(|f| !f.flag && f.bits < self.width) {
+        for f in self.fields.iter().filter(|f| !f.flag && (f.bits < self.width || f.codes.is_some())) {
             body.push_str(&check(&self.name, f, &f.name));
         }
         let parts: Vec<String> = self.fields.iter().map(|f| placed(f, &f.name)).collect();
@@ -90,7 +92,7 @@ impl Record {
             let read = shifted_down(f, "w");
             let getter = if f.flag { format!("({read} & 1) == 1") } else if f.bits == self.width { read } else { format!("{read} & {}", f.max()) };
             out.push_str(&format!("pub fn {p}_{}(w: {w}) -> {} {{ {getter} }}\n", f.name, value_type(f)));
-            let guard = if !f.flag && f.bits < self.width { check(&self.name, f, "v") } else { String::new() };
+            let guard = if !f.flag && (f.bits < self.width || f.codes.is_some()) { check(&self.name, f, "v") } else { String::new() };
             let keep = self.all_ones() & !f.mask();
             out.push_str(&format!("pub fn {p}_set_{}(w: {w}, v: {}) -> {w} {{ {guard}(w & {keep}) | {} }}\n", f.name, value_type(f), placed(f, "v")));
         }
@@ -100,7 +102,11 @@ impl Record {
 }
 
 fn check(record: &str, f: &Field, value: &str) -> String {
-    format!("assert!({value} <= {}, \"`{record}.{}` does not fit in its {} bits\"); ", f.max(), f.name, f.bits)
+    let fits = format!("assert!({value} <= {}, \"`{record}.{}` does not fit in its {} bits\"); ", f.max(), f.name, f.bits);
+    match &f.codes {
+        Some((codes, ty)) => format!("{fits}assert!({}_known({value} as {ty}), \"`{record}.{}` is no `{codes}` code\"); ", snake(codes), f.name),
+        None => fits,
+    }
 }
 
 fn placed(f: &Field, value: &str) -> String {
@@ -138,7 +144,7 @@ fn width_of(word: &str) -> Option<u32> {
 }
 
 /// Puts the Rust items of each `record` in its place, and returns the records.
-pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Record>)> {
+pub fn expand(tokens: Vec<Token>, codes: &[crate::codes::Codes]) -> Result<(Vec<Token>, Vec<Record>)> {
     if !tokens.iter().any(|t| t.is("record")) {
         return Ok((tokens, Vec::new()));
     }
@@ -166,7 +172,7 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Record>)> {
         if out.last().is_some_and(|p: &Token| p.is("pub")) {
             out.pop();
         }
-        let (record, next) = parse_record(&tokens, i)?;
+        let (record, next) = parse_record(&tokens, i, codes)?;
         if let Some(other) = records.iter().find(|r| r.name == record.name || r.prefix() == record.prefix()) {
             return Err(Error::at(record.line, format!("a second `record {}`: line {} declares `{}` already", record.name, other.line, other.name)));
         }
@@ -180,7 +186,7 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Record>)> {
     Ok((out, records))
 }
 
-fn parse_record(tokens: &[Token], start: usize) -> Result<(Record, usize)> {
+fn parse_record(tokens: &[Token], start: usize, codes: &[crate::codes::Codes]) -> Result<(Record, usize)> {
     let line = tokens[start].line;
     let name = tokens[start + 1].text.clone();
     let mut at = start + 3;
@@ -227,6 +233,27 @@ fn parse_record(tokens: &[Token], start: usize) -> Result<(Record, usize)> {
         };
         let flag = flag || ty.is("bool");
         at += 3;
+        // `f: uN of CODES`
+        let mut of = None;
+        if tokens.get(at).is_some_and(|t| t.is("of")) {
+            let cname = tokens.get(at + 1).filter(|t| t.is_ident()).map(|t| t.text.clone()).unwrap_or_default();
+            let Some(family) = codes.iter().find(|c| c.name == cname) else {
+                return Err(Error::at(fline, format!("`{name}.{fname} .. of {cname}`: no `codes {cname}` is declared before the record")));
+            };
+            if flag {
+                return Err(Error::at(fline, format!("`{name}.{fname}` is a `bool`: only a `uN` field holds codes")));
+            }
+            let width = match family.ty.as_str() { "u8" => 8, "u16" => 16, "u32" => 32, _ => 64 };
+            if bits > width {
+                return Err(Error::at(fline, format!("`{name}.{fname}: u{bits} of {cname}`: the field is wider than the codes' {}", family.ty)));
+            }
+            if bits < 64 && family.max() >> bits != 0 {
+                let (n, v) = family.entries.iter().find(|(_, v)| *v >> bits != 0).unwrap();
+                return Err(Error::at(fline, format!("`{name}.{fname}: u{bits} of {cname}`: `{cname}.{n}` = {v} does not fit in {bits} bits")));
+            }
+            of = Some((cname, family.ty.clone()));
+            at += 2;
+        }
         let shift = if tokens.get(at).is_some_and(|t| t.is("at")) {
             let lit = tokens.get(at + 1).filter(|t| t.kind == Kind::Literal);
             let bit = lit.and_then(|t| t.text.replace('_', "").parse::<u32>().ok());
@@ -251,7 +278,7 @@ fn parse_record(tokens: &[Token], start: usize) -> Result<(Record, usize)> {
             if matches!(fname.as_str(), "pack" | "fits") || fname.starts_with("set_") {
                 return Err(Error::at(fline, format!("`{name}.{fname}`: `pack`, `fits` and `set_..` name the functions the record makes")));
             }
-            fields.push(Field { name: fname, shift, bits, flag, line: fline });
+            fields.push(Field { name: fname, shift, bits, flag, codes: of, line: fline });
         }
         match tokens.get(at) {
             Some(t) if t.is(",") => at += 1,
@@ -267,8 +294,14 @@ fn parse_record(tokens: &[Token], start: usize) -> Result<(Record, usize)> {
 }
 
 /// The layout as one Rust file: the program's own items, and a struct with `unpack` and `pack`.
-pub fn rust_file(records: &[Record], source: &str) -> String {
+pub fn rust_file(records: &[Record], codes: &[crate::codes::Codes], source: &str) -> String {
     let mut out = format!("// Generated by `danger emit --records rust` from {source}. Do not edit: change the `record` there.\n\n");
+    for c in codes {
+        out.push_str(&format!("// codes {}: {}\n", c.name, c.ty));
+        out.push_str(&c.rust_items());
+        out.push_str(&c.rust_name_fn());
+        out.push('\n');
+    }
     for r in records {
         let (p, w) = (r.prefix(), r.word.as_str());
         out.push_str(&format!("// record {} packs {w}\n", r.name));
@@ -291,10 +324,13 @@ pub fn rust_file(records: &[Record], source: &str) -> String {
 /// The layout as a C++ header: constants, pack, unpack, a getter and a setter for each field.
 /// `DANGER_RECORD_CHECK(ok, what)` reports a value that does not fit; by default it throws
 /// `std::out_of_range`.
-pub fn cpp_header(records: &[Record], source: &str, namespace: &str) -> String {
+pub fn cpp_header(records: &[Record], codes: &[crate::codes::Codes], source: &str, namespace: &str) -> String {
     let mut out = format!(
         "// Generated by `danger emit --records cpp` from {source}. Do not edit: change the `record` there.\n#pragma once\n#include <cstdint>\n#include <stdexcept>\n\n#ifndef DANGER_RECORD_CHECK\n#define DANGER_RECORD_CHECK(ok, what) do {{ if (!(ok)) throw std::out_of_range(what); }} while (0)\n#endif\n\nnamespace {namespace} {{\n\n"
     );
+    for c in codes {
+        out.push_str(&c.cpp());
+    }
     for r in records {
         let (p, upper) = (r.prefix(), r.prefix().to_uppercase());
         let w = format!("uint{}_t", r.width);
@@ -313,10 +349,14 @@ pub fn cpp_header(records: &[Record], source: &str, namespace: &str) -> String {
         }
         out.push_str(&format!("constexpr {w} {upper}_MASK = {};\n", lit(r.mask())));
         let check = |f: &Field, v: &str| {
-            if f.flag || f.bits == r.width {
+            let fits = if f.flag || f.bits == r.width {
                 String::new()
             } else {
                 format!("DANGER_RECORD_CHECK({v} <= {}, \"`{}.{}` does not fit in its {} bits\"); ", lit(f.max()), r.name, f.name, f.bits)
+            };
+            match &f.codes {
+                Some((codes, _)) => format!("{fits}DANGER_RECORD_CHECK({}_known({v}), \"`{}.{}` is no `{codes}` code\"); ", snake(codes), r.name, f.name),
+                None => fits,
             }
         };
         let place = |f: &Field, v: &str| {
@@ -362,7 +402,7 @@ mod tests {
     use super::*;
 
     fn records(source: &str) -> Result<Vec<Record>> {
-        expand(crate::lexer::lex(source).unwrap()).map(|(_, r)| r)
+        expand(crate::lexer::lex(source).unwrap(), &[]).map(|(_, r)| r)
     }
 
     #[test]
@@ -387,7 +427,7 @@ mod tests {
 
     #[test]
     fn a_record_is_ordinary_rust_in_the_program() {
-        let (tokens, _) = expand(crate::lexer::lex("const K: u64 = 1;\nrecord Inc packs u64 { n: u24, r: u32 }\nfn f() {}").unwrap()).unwrap();
+        let (tokens, _) = expand(crate::lexer::lex("const K: u64 = 1;\nrecord Inc packs u64 { n: u24, r: u32 }\nfn f() {}").unwrap(), &[]).unwrap();
         let text = crate::lexer::pretty(&tokens);
         assert!(text.contains("pub fn inc_pack(n : u64, r : u64) -> u64"), "{text}");
         assert!(text.contains("pub fn inc_r(w : u64) -> u64 { (w >> 24) & 4294967295 }"), "{text}");
@@ -395,7 +435,7 @@ mod tests {
         assert!(text.starts_with("const K"), "{text}");
         assert!(text.ends_with("fn f() { }"), "{text}");
         // A `record` that is not an item stays what it was.
-        let (same, none) = expand(crate::lexer::lex("fn record(x: u64) -> u64 { record(x) }").unwrap()).unwrap();
+        let (same, none) = expand(crate::lexer::lex("fn record(x: u64) -> u64 { record(x) }").unwrap(), &[]).unwrap();
         assert!(none.is_empty() && crate::lexer::pretty(&same).contains("record(x)"));
     }
 }
