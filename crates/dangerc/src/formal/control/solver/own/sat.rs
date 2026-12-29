@@ -46,6 +46,9 @@ pub struct Sat {
     seen: Vec<bool>,
     /// Whether the clauses contradict each other whatever is assumed.
     broken: bool,
+    /// The clause that is being added.
+    adding: Vec<Lit>,
+    rup: Rup,
     /// How much it did, which depends on nothing but the clauses and the order of the questions.
     pub work: u64,
 }
@@ -53,6 +56,22 @@ pub struct Sat {
 impl Sat {
     pub fn new() -> Self {
         Sat { bump: 1.0, ..Sat::default() }
+    }
+
+    /// One that knows nothing, in the memory of this one. Making the lists anew took longer than most searches.
+    pub fn anew(mut self) -> Self {
+        let used = 2 * self.vars();
+        self.watches[..used].iter_mut().chain(&mut self.bin_watches[..used]).for_each(Vec::clear);
+        for all in [&mut self.clauses, &mut self.orig, &mut self.proof, &mut self.learned, &mut self.level, &mut self.reason, &mut self.trail, &mut self.heap, &mut self.place] {
+            all.clear();
+        }
+        self.value.clear();
+        self.phase.clear();
+        self.limits.clear();
+        self.activity.clear();
+        self.seen.clear();
+        (self.head, self.bump, self.broken, self.work) = (0, 1.0, false, 0);
+        self
     }
 
     pub fn vars(&self) -> usize {
@@ -72,8 +91,11 @@ impl Sat {
         self.activity.push(0.0);
         self.seen.push(false);
         self.value.extend([0, 0]);
-        self.watches.extend([Vec::new(), Vec::new()]);
-        self.bin_watches.extend([Vec::new(), Vec::new()]);
+        // Those of an earlier question are empty by now.
+        if self.watches.len() < self.value.len() {
+            self.watches.extend([Vec::new(), Vec::new()]);
+            self.bin_watches.extend([Vec::new(), Vec::new()]);
+        }
         self.place.push(NONE);
         self.insert(v);
         2 * v
@@ -81,7 +103,13 @@ impl Sat {
 
     pub fn add(&mut self, lits: &[Lit]) {
         self.back(0);
-        let mut raw: Vec<Lit> = Vec::with_capacity(lits.len());
+        let mut adding = std::mem::take(&mut self.adding);
+        adding.clear();
+        self.added(lits, &mut adding);
+        self.adding = adding;
+    }
+
+    fn added(&mut self, lits: &[Lit], raw: &mut Vec<Lit>) {
         for &l in lits {
             if raw.contains(&(l ^ 1)) {
                 return;
@@ -91,21 +119,16 @@ impl Sat {
             }
         }
         self.orig.push(raw.len() as u32);
-        self.orig.extend_from_slice(&raw);
-        let mut clause: Vec<Lit> = Vec::with_capacity(raw.len());
-        for &l in &raw {
-            if self.value[l as usize] == 1 {
-                return;
-            }
-            if self.value[l as usize] == 0 {
-                clause.push(l);
-            }
+        self.orig.extend_from_slice(raw);
+        if raw.iter().any(|l| self.value[*l as usize] == 1) {
+            return;
         }
-        match clause[..] {
+        raw.retain(|l| self.value[*l as usize] == 0);
+        match raw[..] {
             [] => self.broken = true,
             [l] => self.set(l, NONE),
             _ => {
-                self.store(&clause, 0);
+                self.store(raw, 0);
             }
         }
     }
@@ -478,113 +501,129 @@ impl Sat {
 
     /// Independently checks that the original clauses imply a contradiction via Reverse Unit
     /// Propagation (RUP) over the recorded learned clauses.
-    pub fn verify_unsat(&self) -> bool {
-        verify_rup(self.vars(), &self.orig, &self.proof)
+    pub fn verify_unsat(&mut self) -> bool {
+        let vars = self.vars();
+        verify_rup(&mut self.rup, vars, &self.orig, &self.proof)
     }
 }
 
-/// Standalone 2-watched-literal RUP verifier. Returns true only when `orig` + `proof` derives
-/// the empty clause purely by unit propagation.
-fn verify_rup(vars: usize, orig: &[u32], proof: &[u32]) -> bool {
-    struct Rup {
-        clauses: Vec<u32>,
-        watches: Vec<Vec<u32>>,
-        val: Vec<i8>,
-        trail: Vec<Lit>,
-        head: usize,
+/// A checker that shares nothing with the search but the clauses.
+#[derive(Default)]
+struct Rup {
+    clauses: Vec<u32>,
+    watches: Vec<Vec<u32>>,
+    val: Vec<i8>,
+    trail: Vec<Lit>,
+    head: usize,
+    open: Vec<Lit>,
+}
+impl Rup {
+    fn set(&mut self, l: Lit) -> bool {
+        match self.val[l as usize] {
+            1 => true,
+            -1 => false,
+            _ => {
+                self.val[l as usize] = 1;
+                self.val[(l ^ 1) as usize] = -1;
+                self.trail.push(l);
+                true
+            }
+        }
     }
-    impl Rup {
-        fn set(&mut self, l: Lit) -> bool {
-            match self.val[l as usize] {
-                1 => true,
-                -1 => false,
-                _ => {
-                    self.val[l as usize] = 1;
-                    self.val[(l ^ 1) as usize] = -1;
-                    self.trail.push(l);
-                    true
-                }
-            }
+    fn undo(&mut self, mark: usize) {
+        for l in self.trail.split_off(mark) {
+            self.val[l as usize] = 0;
+            self.val[(l ^ 1) as usize] = 0;
         }
-        fn undo(&mut self, mark: usize) {
-            for l in self.trail.split_off(mark) {
-                self.val[l as usize] = 0;
-                self.val[(l ^ 1) as usize] = 0;
-            }
-            self.head = mark;
-        }
-        fn propagate(&mut self) -> bool {
-            while self.head < self.trail.len() {
-                let gone = self.trail[self.head] ^ 1;
-                self.head += 1;
-                let mut all = std::mem::take(&mut self.watches[gone as usize]);
-                let (mut from, mut to, mut conflict) = (0, 0, false);
-                'next: while from < all.len() {
-                    let c = all[from];
-                    from += 1;
-                    all[to] = c;
-                    to += 1;
-                    if conflict {
-                        continue;
-                    }
-                    let at = c as usize;
-                    let len = self.clauses[at] as usize;
-                    let start = at + 1;
-                    if self.clauses[start] == gone {
-                        self.clauses.swap(start, start + 1);
-                    }
-                    let first = self.clauses[start];
-                    if self.val[first as usize] == 1 {
-                        continue;
-                    }
-                    for k in start + 2..start + len {
-                        let l = self.clauses[k];
-                        if self.val[l as usize] != -1 {
-                            self.clauses.swap(start + 1, k);
-                            self.watches[l as usize].push(c);
-                            to -= 1;
-                            continue 'next;
-                        }
-                    }
-                    if !self.set(first) {
-                        conflict = true;
-                    }
-                }
-                all.truncate(to);
-                self.watches[gone as usize] = all;
+        self.head = mark;
+    }
+    fn propagate(&mut self) -> bool {
+        while self.head < self.trail.len() {
+            let gone = self.trail[self.head] ^ 1;
+            self.head += 1;
+            let mut all = std::mem::take(&mut self.watches[gone as usize]);
+            let (mut from, mut to, mut conflict) = (0, 0, false);
+            'next: while from < all.len() {
+                let c = all[from];
+                from += 1;
+                all[to] = c;
+                to += 1;
                 if conflict {
-                    return false;
+                    continue;
+                }
+                let at = c as usize;
+                let len = self.clauses[at] as usize;
+                let start = at + 1;
+                if self.clauses[start] == gone {
+                    self.clauses.swap(start, start + 1);
+                }
+                let first = self.clauses[start];
+                if self.val[first as usize] == 1 {
+                    continue;
+                }
+                for k in start + 2..start + len {
+                    let l = self.clauses[k];
+                    if self.val[l as usize] != -1 {
+                        self.clauses.swap(start + 1, k);
+                        self.watches[l as usize].push(c);
+                        to -= 1;
+                        continue 'next;
+                    }
+                }
+                if !self.set(first) {
+                    conflict = true;
                 }
             }
-            true
+            all.truncate(to);
+            self.watches[gone as usize] = all;
+            if conflict {
+                return false;
+            }
         }
-        /// Adds a clause already known to hold at level 0. Returns false on level-0 conflict.
-        fn add_verified(&mut self, lits: &[Lit]) -> bool {
-            let mut open = Vec::with_capacity(lits.len());
-            for &l in lits {
-                if self.val[l as usize] == 1 {
-                    return true;
-                }
-                if self.val[l as usize] == 0 && !open.contains(&l) {
-                    open.push(l);
-                }
-            }
-            match open[..] {
-                [] => false,
-                [l] => self.set(l) && self.propagate(),
-                _ => {
-                    let at = self.clauses.len() as u32;
-                    self.clauses.push(open.len() as u32);
-                    self.clauses.extend_from_slice(&open);
-                    self.watches[open[0] as usize].push(at);
-                    self.watches[open[1] as usize].push(at);
-                    true
-                }
-            }
-        }
+        true
+    }
+    /// Adds a clause already known to hold at level 0. Returns false on level-0 conflict.
+    fn add_verified(&mut self, lits: &[Lit]) -> bool {
+        let mut open = std::mem::take(&mut self.open);
+        open.clear();
+        let sound = self.watched(lits, &mut open);
+        self.open = open;
+        sound
     }
 
-    let mut rup = Rup { clauses: Vec::new(), watches: vec![Vec::new(); 2 * vars], val: vec![0; 2 * vars], trail: Vec::new(), head: 0 };
+    fn watched(&mut self, lits: &[Lit], open: &mut Vec<Lit>) -> bool {
+        for &l in lits {
+            if self.val[l as usize] == 1 {
+                return true;
+            }
+            if self.val[l as usize] == 0 && !open.contains(&l) {
+                open.push(l);
+            }
+        }
+        match open[..] {
+            [] => false,
+            [l] => self.set(l) && self.propagate(),
+            _ => {
+                let at = self.clauses.len() as u32;
+                self.clauses.push(open.len() as u32);
+                self.clauses.extend_from_slice(open);
+                self.watches[open[0] as usize].push(at);
+                self.watches[open[1] as usize].push(at);
+                true
+            }
+        }
+    }
+}
+
+/// Whether `orig` and `proof` give the empty clause by unit propagation alone.
+fn verify_rup(rup: &mut Rup, vars: usize, orig: &[u32], proof: &[u32]) -> bool {
+    rup.clauses.clear();
+    rup.trail.clear();
+    rup.head = 0;
+    rup.val.clear();
+    rup.val.resize(2 * vars, 0);
+    rup.watches.iter_mut().for_each(Vec::clear);
+    rup.watches.resize_with(rup.watches.len().max(2 * vars), Vec::new);
     let mut i = 0;
     while i < orig.len() {
         let len = orig[i] as usize;
@@ -655,10 +694,12 @@ mod tests {
             (seed >> 33) % n
         };
         let (mut yes, mut no) = (0, 0);
+        // What one question leaves behind may not change the next.
+        let mut sat = Sat::new();
         for round in 0..1500 {
             let vars = 4 + round % 8;
             let clauses: Vec<Vec<Lit>> = (0..vars * 4).map(|_| (0..1 + draw(3)).map(|_| draw(2 * vars) as Lit).collect()).collect();
-            let mut sat = Sat::new();
+            sat = sat.anew();
             for _ in 0..vars {
                 sat.var();
             }
@@ -691,9 +732,10 @@ mod tests {
             (seed >> 33) % n
         };
         let mut verified = 0;
+        let mut sat = Sat::new();
         for round in 0..400 {
             let vars = 5 + round % 6;
-            let mut sat = Sat::new();
+            sat = sat.anew();
             for _ in 0..vars {
                 sat.var();
             }

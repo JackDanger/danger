@@ -23,8 +23,9 @@ pub struct Bits<'d> {
 }
 
 impl<'d> Bits<'d> {
-    pub fn new(dag: &'d Dag) -> Self {
-        let mut sat = Sat::new();
+    /// In the memory of an earlier `sat`.
+    pub fn new(dag: &'d Dag, sat: Sat) -> Self {
+        let mut sat = sat.anew();
         let yes = sat.var();
         sat.add(&[yes]);
         Bits { dag, sat, at: vec![None; dag.len()], bits: Vec::new(), ands: Map::default(), xors: Map::default(), reads: Map::default(), fixed: Map::default() }

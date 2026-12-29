@@ -12,7 +12,7 @@ mod sat;
 
 use bits::Bits;
 use dag::{Dag, Map, Op, FALSE, N, TRUE};
-use sat::Lit;
+use sat::{Lit, Sat};
 
 /// How often what a question states outright is put in place of what it equals.
 const ROUNDS: usize = 12;
@@ -59,6 +59,8 @@ pub(super) struct Own {
     model: Option<Model>,
     /// The work since it was last asked for.
     work: u64,
+    /// Empty between questions. Only its memory is kept.
+    sat: Sat,
 }
 
 /// A value for each unknown that has one. Any other is zero.
@@ -84,7 +86,7 @@ pub(super) fn wanted() -> bool {
 
 impl Own {
     pub fn new() -> Self {
-        Own { dag: Dag::new(), names: Map::default(), arrays: Map::default(), unknown: 0, scopes: vec![Vec::new()], read: 0, lost: None, model: None, work: 0 }
+        Own { dag: Dag::new(), names: Map::default(), arrays: Map::default(), unknown: 0, scopes: vec![Vec::new()], read: 0, lost: None, model: None, sat: Sat::new(), work: 0 }
     }
 
     pub fn work(&mut self) -> u64 {
@@ -191,17 +193,27 @@ impl Own {
         if self.dag.below(&left, |_| false).into_iter().any(|n| divided(&self.dag, n)) {
             return None;
         }
-        let mut bits = Bits::new(&self.dag);
+        let mut bits = Bits::new(&self.dag, std::mem::take(&mut self.sat));
         bits.bound(&left);
         left.iter().for_each(|n| bits.assert(*n));
         bits.agree();
         let answer = bits.sat.solve(&[], most);
         self.work += bits.sat.work + bits.sat.vars() as u64;
-        if answer?.is_err() {
-            let verified = bits.sat.verify_unsat();
-            debug_assert!(verified, "RUP verification failed on UNSAT answer");
-            return if verified { Some(None) } else { None };
-        }
+        let found = match answer {
+            None => None,
+            Some(Ok(())) => Some(Some(self.read(&bits, &said))),
+            Some(Err(_)) => {
+                let verified = bits.sat.verify_unsat();
+                debug_assert!(verified, "RUP verification failed on UNSAT answer");
+                verified.then_some(None)
+            }
+        };
+        self.sat = bits.sat;
+        found
+    }
+
+    /// The model that `bits` found, and in it what each word that `said` puts in place of another is.
+    fn read(&self, bits: &Bits<'_>, said: &[(N, N)]) -> Model {
         let read = |n: N| bits.found(n).map(|all| all.iter().enumerate().map(|(k, l)| u128::from(bits.sat.is_true(*l)) << k).sum::<u128>());
         let mut model = Model::default();
         for n in 0..self.dag.len() as N {
@@ -217,7 +229,7 @@ impl Own {
             let value = self.values(&model, &[*is])[0];
             model.words.insert(*var, value);
         }
-        Some(Some(model))
+        model
     }
 
     /// The numbers of a few named assertions of `script` that no assignment satisfies together with those that
@@ -231,7 +243,7 @@ impl Own {
         let (mut named, names): (Vec<N>, Vec<usize>) = all().filter_map(|(n, name)| Some((*n, (*name)?))).unzip();
         let len = self.dag.len();
         let left = settled(&mut self.dag, plain, &mut named, &mut Vec::new());
-        let mut bits = Bits::new(&self.dag);
+        let mut bits = Bits::new(&self.dag, std::mem::take(&mut self.sat));
         bits.bound(&left);
         left.iter().for_each(|n| bits.assert(*n));
         let each: Vec<Lit> = named.iter().map(|n| bits.truth(*n)).collect();
@@ -246,6 +258,7 @@ impl Own {
             }
         }
         self.work += bits.sat.work + bits.sat.vars() as u64;
+        self.sat = bits.sat;
         self.dag.cut(len);
         let core = core?;
         let mut out: Vec<usize> = core.iter().filter_map(|l| Some(names[each.iter().position(|e| e == l)?])).collect();
