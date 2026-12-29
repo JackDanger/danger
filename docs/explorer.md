@@ -186,8 +186,8 @@ equal nodes are stored once, so two states are equal exactly when their roots ar
 changes a few words adds a few nodes. The fingerprint is a sum over the leaves that are not all zeros, so a step's is the
 parent's with its changed leaves taken out and put back. The number of the state that has each root, one
 word for each node, answers "seen before?" without the discovery log, and a state to expand is read back from its root instead
-of replayed. The log then keeps 16 bytes a state, the parent, process and choice, in chunks that never
-move, and the tree keeps its leaves and nodes in 1 MiB chunks and its tables in 64 parts, so nothing
+of replayed. The log then keeps only each state's parent, process and choice, every full chunk of them packed
+into the bits that it needs (`check/bits.rs`), 1 to 3 bytes a state in all, and the tree keeps its leaves and nodes in 1 MiB chunks and its tables in 64 parts, so nothing
 asks for twice its size at once. If the tree runs out of room, the log gets each state's
 fingerprints back from its tree and the search goes on as below. Threads (`DANGER_CHECK_THREADS`, one per core by default) work
 ahead of the search, on up to 256 states each (`check/flow.rs`). They step them, cut the rows and check the
