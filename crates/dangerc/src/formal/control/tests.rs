@@ -2390,3 +2390,23 @@ fn reads_signed_word_remainders_and_bounds_off_runs() {
         assert!(report.findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == claim)), "{claim}: {:?}", report.findings);
     }
 }
+
+#[test]
+fn guesses_written_literals_beside_mailboxes() {
+    if !live_z3() {
+        return;
+    }
+    let source = "#[derive(Clone, Copy)]
+        enum Msg { Go, Told { ok: bool } }
+        proc sender {
+            let k: u8 = 3;
+            send to sink: Msg::Go;
+            send to sink: Msg::Told { ok: k == 3 };
+        }
+        proc sink mailbox<Msg> {
+            receive { Msg::Go => {} }
+            receive { Msg::Told { ok } => {} }
+        }
+        invariant told_ok: forall Msg::Told { ok } in sent { ok };";
+    assert_eq!(proof(source).invariant, "told_ok");
+}

@@ -234,9 +234,6 @@ Where one does not hold yet, the gap is a request below.
   that can repeat without an interleaving point": after the `store` the proof no longer knows that
   `i` is 9. A function that loops up to a param without a limit is refused too.
   Done when both prove, or a fact about the loop does.
-- **Guess the numbers that a program writes, beside mailboxes.** With `let k: u8 = 3;`, a claim that every
-  `Msg::Told { ok: k == 3 }` says `ok` stays open, because the guesses beside messages compare a local
-  with 0, 1 and the params only. Done when they also try the literals that the process gives it.
 - **Prove Paxos.** `examples/paxos.dg` with 23 lemmas about its messages spends the work limit at
   three acceptors and two proposers. It is stuck at the acceptor's handlers: the solver does not settle
   that `votes.iter().all(|(b, _, a)| *b <= acceptor[*a].promised)`, and that another value voted for at a

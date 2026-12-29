@@ -3,15 +3,17 @@
 
 use std::collections::BTreeSet;
 
-use super::super::facts::{watched, Arith, Atom, Fact, Order, Shape, View, Who, Word, ORDERS};
+use super::super::facts::{view, watched, Arith, Atom, Fact, Order, Shape, View, Who, Word, ORDERS};
 use super::super::steps::witness::ghostly;
 use super::super::steps::System;
-use super::super::term::Terms;
+use super::super::term::{Terms, T};
 use super::{messages, PAIRED};
 
 const MOST: usize = 60_000;
 /// The greatest bound guessed for a counter at each place.
 const SMALL: u64 = 3;
+/// The most distinct literal values guessed for one local of a process.
+const WRITTEN: usize = 6;
 
 pub(super) type Words = Vec<(Word, Shape)>;
 
@@ -85,6 +87,34 @@ impl Guesses<'_> {
         boundary.chain([self.system.world.procs[set].done]).collect()
     }
 
+    /// Comparisons of each local in `mine` with the literal numbers (> 1) that this process writes to it.
+    pub(super) fn written_locals(&self, terms: &Terms, slot: usize, mine: &Words) -> Vec<Atom> {
+        let init = view(terms, &self.system.init);
+        let nexts: Vec<View> = self.system.transitions.iter().filter(|t| t.slot == slot).map(|t| view(terms, &t.next)).collect();
+        let mut out = Vec::new();
+        for (word, shape) in mine {
+            let (Word::Local(_, name), Shape::Int(width, _)) = (word, shape) else { continue };
+            if messages::unit(self.system, word) == messages::Unit::Messages || name.ends_with(" variant") {
+                continue;
+            }
+            let mut values = BTreeSet::new();
+            let mut seen = BTreeSet::new();
+            let mut collect = |v: &View| {
+                if let Some((t, _)) = v.slots[slot].locals.get(name) {
+                    literal_values(terms, *t, &mut values, &mut seen);
+                }
+            };
+            collect(&init);
+            for next in &nexts {
+                collect(next);
+            }
+            for n in values.into_iter().filter(|n| *n > 1 && (*width == 64 || *n >> *width == 0)).take(WRITTEN) {
+                out.extend([Order::Eq, Order::Ne].map(|op| Atom::Compare(op, word.clone(), Word::Number(n))));
+            }
+        }
+        out
+    }
+
     /// The locals that some statement uses together with shared or aux state.
     pub(super) fn locals(&self, slot: usize) -> Words {
         let linked = &self.system.linked[self.system.state.slots[slot].set];
@@ -119,12 +149,14 @@ pub fn guesses(terms: &mut Terms, system: &System<'_>, private: bool) -> Vec<Fac
         }
     }
     for (who, slot) in &whos {
-        let own = all.atoms(&all.locals(*slot), &globals);
+        let mine = all.locals(*slot);
+        let mut own = all.atoms(&mine, &globals);
+        own.extend(all.written_locals(terms, *slot, &mine));
         for atom in &own {
             all.put(&[*who], &[], Some(atom));
         }
         let small = |(w, s): &(Word, Shape)| private && matches!(s, Shape::Int(_, false)) && messages::unit(system, w) == messages::Unit::Any;
-        let counters: Vec<Word> = all.locals(*slot).into_iter().filter(small).map(|(w, _)| w).collect();
+        let counters: Vec<Word> = mine.into_iter().filter(small).map(|(w, _)| w).collect();
         let bounds: Vec<Atom> = counters.iter().flat_map(|w| (1..=SMALL).map(|n| Atom::Compare(Order::Le, w.clone(), Word::Number(n)))).collect();
         for at in all.places(*slot) {
             all.put(&[*who], &[at], None);
@@ -147,6 +179,18 @@ pub fn guesses(terms: &mut Terms, system: &System<'_>, private: bool) -> Vec<Fac
         }
     }
     all.out
+}
+
+fn literal_values(terms: &Terms, t: T, out: &mut BTreeSet<u64>, seen: &mut BTreeSet<T>) {
+    if !seen.insert(t) {
+        return;
+    }
+    if let Some(n) = terms.as_bv(t) {
+        out.insert(n);
+    } else if let Some(("ite", [_, a, b])) = terms.applied(t) {
+        literal_values(terms, *a, out, seen);
+        literal_values(terms, *b, out, seen);
+    }
 }
 
 /// The params, or the values they are held at, that the program adds to or subtracts from words of

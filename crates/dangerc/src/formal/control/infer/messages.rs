@@ -113,6 +113,7 @@ pub fn guesses(all: &mut Guesses<'_>, terms: &Terms, whos: &[(Who, usize)], (glo
                 let set = system.state.slots[*slot].set;
                 let mine = all.locals(*slot);
                 let mut own = all.atoms(&mine, &Vec::new());
+                own.extend(all.written_locals(terms, *slot, &mine));
                 for (part, shape) in &parts {
                     for (local, _) in mine.iter().filter(|(l, other)| other == shape && comparable(system, part, l)) {
                         let ops = if *shape == Shape::Bool { &ORDERS[..0] } else { &ORDERS[..] };
@@ -165,6 +166,7 @@ pub fn obvious(system: &System<'_>, terms: &Terms, f: &Fact) -> bool {
         [Atom::Is(Word::Global(n), false)] => begins && counted(n),
         [Atom::Compare(Order::Eq, Word::Global(n), Word::Number(0))] => begins && counted(n),
         [Atom::Compare(_, Word::Local(_, n), Word::Number(0))] => begins || !posted(n) || matches!(rest[0], Atom::Compare(Order::Eq, ..)),
+        [Atom::Compare(Order::Eq | Order::Ne, Word::Local(_, n), Word::Number(_))] => !posted(n),
         _ => false,
     }
 }
