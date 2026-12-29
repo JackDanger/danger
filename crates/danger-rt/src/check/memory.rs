@@ -10,6 +10,20 @@ pub(super) fn has_room_for(more: u64) -> bool {
     free().is_some_and(|free| fits(more, free))
 }
 
+/// Has the allocator give large blocks back as soon as they are freed. The tables of the tree are made
+/// anew as they grow, by any thread, and glibc would keep the old ones for the thread that made them.
+pub(super) fn give_back_large_blocks() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+        // SAFETY: it sets a parameter of the allocator, which takes its own lock.
+        unsafe { mallopt(M_MMAP_THRESHOLD, 256 << 10) };
+    }
+}
+
 /// What `DANGER_STATE_MEMORY_MB` leaves the tree of rows, and what the tree has taken of it.
 static TREE_BUDGET: AtomicU64 = AtomicU64::new(0);
 static TREE_TAKEN: AtomicU64 = AtomicU64::new(0);
@@ -22,7 +36,7 @@ pub(super) fn budget_tree(bytes: u64) {
 
 /// Whether the tree may take `more` bytes: they fit in what `budget_tree` gave it, and the machine
 /// has room for them as `has_room_for` says. A part of a table that grows asks for what it adds, as
-/// the slots it had are given back. Only the search's own thread grows the tree.
+/// the slots it had are given back. One thread at a time grows the tree.
 pub(super) fn tree_may_take(more: u64) -> bool {
     let taken = TREE_TAKEN.load(Ordering::Relaxed);
     if taken.saturating_add(more) > TREE_BUDGET.load(Ordering::Relaxed) || !has_room_for(more) {

@@ -153,16 +153,14 @@ Where one does not hold yet, the gap is a request below.
   checker relabels with it only to compare states, and stubborn sets over the actions' reads and writes
   bring those models to a minute. `--symmetry` also turns off the threads' invariant checks (`expand_from`).
 - **Keep fewer bytes for each state.** A state costs a 16 B record (parent, process, choice), its
-  share of the tree of hash-consed 16-word leaves, and 4 B of root with its index: the progress line
-  says how much of each. newengine merge (556-word states) peaks at 1.41 GB RSS for 20,182,085 states
-  (70 B), and pl.dg `--model insert` at 270 MB for 3M (90 B; tree 39-58 B, index 20-27 B). The index
-  is an open table of 8 B slots kept under 5/8 full. Done when a state costs under 48 B, as LTSmin's
-  compact tree does with 8 B leaves and root numbers that are the index themselves.
-- **Decide steps on more than one thread.** The threads expand states ahead of the search while it decides
-  each step in order (`Explorer::decide`), and it is now what a wide search waits for: paxos takes 25.6 s
-  on 1 thread, 9.8 on 4 and 10.0 on 8 (load 11 to 15 on 8 cores), and most of the search thread's time
-  goes to adding leaves and nodes to the tree and to looking up roots. Done when the threads do that too,
-  with the same state numbers, and 8 threads run 6x faster than one on a quiet machine.
+  share of the tree of hash-consed 4-word leaves, its root (4 B) and 4 B for each node to name a root's
+  state: the progress line says how much of each. newengine merge (556-word states) peaks at 1.41 GB RSS for 20,182,085 states
+  (70 B), and pl.dg `--model insert` at 270 MB for 3M (90 B), both before a root's number was its
+  index. Done when a state costs under 48 B, as LTSmin's compact tree does with 8 B leaves.
+- **Measure how the explorer scales on a quiet machine.** Every thread expands states and adds them to
+  the tree, and one decides each step in order, which takes 0.35 s of paxos's 22 s of work. With a load
+  of 12 to 15 on 8 cores, paxos takes 22.0 s on 1 thread and 5.0 on 8. Done when 8 threads are measured
+  to run 6x faster than one with nothing else running, or what stops them is known.
 - **Pass a state's array by reference to a helper that only reads it.** A spec's helpers take
   `w: [u64; WN]` by value, so each call copies the state (4.4 KB on newengine): `can_turn` copies it
   for `running`, `up` and `can_fault` for every candidate step, and `memcpy` is a third of the time.

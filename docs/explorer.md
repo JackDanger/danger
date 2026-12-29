@@ -184,14 +184,15 @@ into a byte each (`check/rows.rs`), and keeps it in a tree (`check/tree.rs`). A 
 leaves under a tree whose nodes have four children (the root of some has two), which grows wider when a state's row outgrows it. Equal leaves and
 equal nodes are stored once, so two states are equal exactly when their roots are, and a step that
 changes a few words adds a few nodes. The fingerprint is a sum over the leaves that are not all zeros, so a step's is the
-parent's with its changed leaves taken out and put back. A table from root to state number answers
-"seen before?" without the discovery log, and a state to expand is read back from its root instead
+parent's with its changed leaves taken out and put back. The number of the state that has each root, one
+word for each node, answers "seen before?" without the discovery log, and a state to expand is read back from its root instead
 of replayed. The log then keeps 16 bytes a state, the parent, process and choice, in chunks that never
-move, and the tree keeps its leaves and nodes in 8 MiB chunks and its tables in 64 parts, so nothing
+move, and the tree keeps its leaves and nodes in 1 MiB chunks and its tables in 64 parts, so nothing
 asks for twice its size at once. If the tree runs out of room, the log gets each state's
 fingerprints back from its tree and the search goes on as below. Threads (`DANGER_CHECK_THREADS`, one per core by default) work
 ahead of the search, on up to 256 states each (`check/flow.rs`). They step them, cut the rows and check the
-invariants, transitions and refinements, and read the tree while the search thread adds to it. That thread
+invariants, transitions and refinements, and add each step's row to the tree, whose tables they share
+without a lock. A node's number depends on which thread came first, but a state's does not: the search thread
 decides each step in breadth-first order, and expands states itself when the next is not ready, so state numbers, counts and traces are the same for any number of threads.
 A spec's action makes all of its steps at once (`Model::steps`), so the
 threads take them from one call instead of one call each. A state with more than 4,096 steps goes on in this thread, so a search still stops at its bound or

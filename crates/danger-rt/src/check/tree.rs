@@ -3,19 +3,19 @@
 //! A row of words is cut into blocks of [`LEAF`] words, and the blocks are the leaves of a tree. Each
 //! distinct block is kept once, and so is each distinct node, which is the numbers of its [`WIDE`]
 //! children. A tree has a power of two of leaves, so its root may have only two. Two states are the
-//! same exactly when their roots are, since a number names one block or one node and nothing else. A step changes few blocks, so a new
-//! state adds a node or two to the ones it shares with all the others, where a row of its own takes
-//! hundreds of bytes.
+//! same exactly when their roots are, since a number names one block or one node and nothing else. A
+//! step changes few blocks, so a new state adds a node or two to the ones it shares with all the
+//! others, where a row of its own takes hundreds of bytes.
 //!
-//! Only the explorer's thread adds blocks and nodes. At the same time the threads that expand states
-//! look up what their steps' trees already have ([`Tree::shape`]). They may miss what was just added,
-//! and the explorer looks again before it adds what is missing ([`Tree::finish`]), in the order of the
-//! search, so the numbers do not depend on the threads. Nothing kept ever changes, and a table names
-//! a block or a node only once its words are there. To make room ([`Tree::grow`]) or a wider tree the
-//! explorer waits until no thread reads.
+//! Every thread that expands states adds the trees of their steps ([`Reading::add`]). Two that add the
+//! same block or node meet at the same free slot of its table, and the one that comes second takes the
+//! number of the first. So a number says nothing of the order of the search, which names its states by
+//! numbers of their own ([`Index`]). Nothing kept ever changes, and a table names a block or a node only
+//! once its words are there. To make room or a wider tree a thread waits until no other reads.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{RwLock, RwLockReadGuard};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 /// The words of a leaf.
 pub(super) const LEAF: usize = 4;
@@ -31,6 +31,13 @@ const NONE: u32 = u32::MAX;
 
 /// How many words a chunk of [`Chunks`] holds: 1 MiB, a whole number of leaves.
 const CHUNK: usize = 1 << 17;
+
+/// How many numbers a thread takes at a time for the blocks or the nodes that it adds: a chunk holds a
+/// whole number of times as many.
+const TAKE: usize = 64;
+
+/// How many roots a part of [`Index`] names.
+const NAMED: usize = 1 << 16;
 
 /// There is no room for one more until the tree grows.
 #[derive(Debug)]
@@ -63,12 +70,25 @@ impl Chunks {
         self.len() == self.chunks.len() * CHUNK
     }
 
-    /// Adds `words`, which do not cross a chunk's end. Only one thread does, and only if there is room.
-    fn push(&self, words: &[u64]) {
-        let len = self.len();
-        let chunk = &self.chunks[len / CHUNK][len % CHUNK..];
-        chunk.iter().zip(words).for_each(|(kept, word)| kept.store(*word, Ordering::Relaxed));
-        self.len.store(len + words.len(), Ordering::Relaxed);
+    /// The next numbers for things of `each` words, which the caller alone then has. None if there is no
+    /// room.
+    fn take(&self, each: usize) -> Option<Range<u32>> {
+        let room = self.chunks.len() * CHUNK;
+        let mut len = self.len();
+        while len < room {
+            match self.len.compare_exchange_weak(len, len + TAKE * each, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Some((len / each) as u32..(len / each + TAKE) as u32),
+                Err(now) => len = now,
+            }
+        }
+        None
+    }
+
+    /// Sets the words from `at`, whose number the caller has taken and no table names yet.
+    #[inline]
+    fn set<const N: usize>(&self, at: usize, words: &[u64; N]) {
+        let kept = &self.chunks[at / CHUNK][at % CHUNK..][..N];
+        kept.iter().zip(words).for_each(|(kept, word)| kept.store(*word, Ordering::Relaxed));
     }
 
     /// Makes room if there is none.
@@ -97,11 +117,16 @@ const SHARDS: usize = 64;
 /// A table from a key's hash to the number of what it names, in `SHARDS` parts.
 struct Table {
     shards: Vec<Shard>,
+    /// How many slots of each part are taken, apart from what every search reads.
+    taken: Vec<Taken>,
 }
+
+#[repr(align(64))]
+struct Taken(AtomicUsize);
 
 impl Table {
     fn new() -> Self {
-        Table { shards: (0..SHARDS).map(|_| Shard::new()).collect() }
+        Table { shards: (0..SHARDS).map(|_| Shard::new()).collect(), taken: (0..SHARDS).map(|_| Taken(AtomicUsize::new(0))).collect() }
     }
 
     #[inline]
@@ -114,18 +139,47 @@ impl Table {
         self.shards[Self::shard(hash)].find(hash, same)
     }
 
-    fn is_full(&self, hash: u64) -> bool {
-        self.shards[Self::shard(hash)].is_full()
-    }
-
-    /// Adds a number that `find` did not find. Only one thread does, and only if there is room.
-    fn add(&self, hash: u64, number: u32) {
-        self.shards[Self::shard(hash)].add(hash, number);
+    /// The number that `same` says is of what hashes to `hash`, or else the one that `next` gives it, and
+    /// whether that is so. `next` is asked once at most, and gives None if there is no room.
+    #[inline]
+    fn find_or_add(&self, hash: u64, same: impl Fn(u32) -> bool, next: impl FnOnce() -> Option<u32>) -> Result<(u32, bool), Short> {
+        let shard = &self.shards[Self::shard(hash)];
+        let tag = hash >> 32;
+        let mut at = shard.start(tag);
+        let mut next = Some(next);
+        let mut new = 0;
+        loop {
+            let mut slot = shard.slots[at].load(Ordering::Acquire);
+            if slot == 0 {
+                if let Some(next) = next.take() {
+                    if shard.is_full(self.taken[Self::shard(hash)].0.load(Ordering::Relaxed)) {
+                        return Err(Short);
+                    }
+                    new = next().ok_or(Short)?;
+                }
+                match shard.slots[at].compare_exchange(0, tag << 32 | (new as u64 + 1), Ordering::Release, Ordering::Acquire) {
+                    Ok(_) => {
+                        self.taken[Self::shard(hash)].0.fetch_add(1, Ordering::Relaxed);
+                        return Ok((new, true));
+                    }
+                    // Another thread took the slot first, maybe for the same.
+                    Err(taken) => slot = taken,
+                }
+            }
+            let number = (slot as u32).wrapping_sub(1);
+            if slot >> 32 == tag && same(number) {
+                return Ok((number, false));
+            }
+            at = shard.after(at);
+        }
     }
 
     /// Makes room in each part that has none, and in those that soon have none, as all fill alike.
     fn grow(&mut self, may_take: fn(u64) -> bool) -> bool {
-        self.shards.iter_mut().filter(|shard| shard.is_nearly_full()).all(|shard| shard.grow(may_take) || !shard.is_full())
+        self.shards.iter_mut().zip(&self.taken).all(|(shard, taken)| {
+            let taken = taken.0.load(Ordering::Relaxed);
+            !shard.is_nearly_full(taken) || shard.grow(may_take) || !shard.is_full(taken)
+        })
     }
 
     fn bytes(&self) -> usize {
@@ -138,7 +192,6 @@ impl Table {
 /// from its slots alone, in one pass that reads no block or node, and need not double to do it.
 struct Shard {
     slots: Vec<AtomicU64>,
-    len: AtomicUsize,
 }
 
 fn empty(size: usize) -> Option<Vec<AtomicU64>> {
@@ -149,8 +202,9 @@ fn empty(size: usize) -> Option<Vec<AtomicU64>> {
 }
 
 impl Shard {
+    /// Large enough that a part that is not full has a free slot for each of 256 threads.
     fn new() -> Self {
-        Shard { slots: (0..64).map(|_| AtomicU64::new(0)).collect(), len: AtomicUsize::new(0) }
+        Shard { slots: (0..1024).map(|_| AtomicU64::new(0)).collect() }
     }
 
     /// The slot at which a tag's search starts.
@@ -182,26 +236,21 @@ impl Shard {
     }
 
     #[inline]
-    fn is_full(&self) -> bool {
-        (self.len.load(Ordering::Relaxed) + 1) * 4 > self.slots.len() * 3
+    fn is_full(&self, taken: usize) -> bool {
+        (taken + 1) * 4 > self.slots.len() * 3
     }
 
-    fn is_nearly_full(&self) -> bool {
-        (self.len.load(Ordering::Relaxed) + 1) * 64 > self.slots.len() * 47
-    }
-
-    fn add(&self, hash: u64, number: u32) {
-        self.put((hash >> 32) << 32 | (number as u64 + 1));
-        self.len.store(self.len.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    fn is_nearly_full(&self, taken: usize) -> bool {
+        (taken + 1) * 64 > self.slots.len() * 47
     }
 
     #[inline]
-    fn put(&self, slot: u64) {
+    fn put(&mut self, slot: u64) {
         let mut at = self.start(slot >> 32);
-        while self.slots[at].load(Ordering::Relaxed) != 0 {
+        while *self.slots[at].get_mut() != 0 {
             at = self.after(at);
         }
-        self.slots[at].store(slot, Ordering::Release);
+        *self.slots[at].get_mut() = slot;
     }
 
     /// Doubles a small part, and makes a large one a quarter larger.
@@ -284,7 +333,7 @@ fn prints_of(at: usize, block: &[u64], h: u64) -> (u64, u64) {
     (mix(h ^ (at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)), mix(h.rotate_left(17) ^ (at as u64 + 1).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)))
 }
 
-/// The fingerprints of a row, from scratch: what [`Tree::shape`] gives in a tree of any width.
+/// The fingerprints of a row, from scratch: what [`Reading::add`] gives in a tree of any width.
 pub(super) fn prints(row: &[u64]) -> (u64, u64) {
     let mut all = Vec::with_capacity(row.len() + LEAF);
     all.push(row.len() as u64);
@@ -296,49 +345,8 @@ pub(super) fn prints(row: &[u64]) -> (u64, u64) {
     })
 }
 
-/// A step's tree as far as it is already kept: its root when the tree has every node of it, or else
-/// where the rest of it is among the [`Shapes`].
-#[derive(Clone, Copy)]
-pub(crate) struct Shape {
-    root: u32,
-    leaves: u32,
-    numbers: u32,
-    /// Its first new leaf, and the one after its last.
-    blocks: (u32, u32),
-}
-
-impl Shape {
-    /// The root, when the tree already has every node of it.
-    pub fn root(&self) -> Option<u32> {
-        (self.root != NONE).then_some(self.root)
-    }
-}
-
-/// What the trees of many steps lack, one after the other, so that a thread hands them all on at once
-/// and their room is used again.
-#[derive(Default)]
-pub(crate) struct Shapes {
-    /// The leaves that the tree did not have, as their place in their tree and words.
-    blocks: Vec<(u32, [u64; LEAF])>,
-    /// The number of each leaf and node of a tree, from the leaves up to the root, which is last, and
-    /// `NONE` where the tree does not have it yet.
-    numbers: Vec<u32>,
-}
-
-impl Shapes {
-    /// Where the next shape starts, for `end_at`.
-    pub fn end(&self) -> (usize, usize) {
-        (self.blocks.len(), self.numbers.len())
-    }
-
-    pub fn end_at(&mut self, (blocks, numbers): (usize, usize)) {
-        self.blocks.truncate(blocks);
-        self.numbers.truncate(numbers);
-    }
-}
-
-/// A state's tree, as the numbers of its leaves and nodes in the order of [`Shapes`], and its row with
-/// its length before it and zeros after it.
+/// A state's tree, as the number of each leaf and node from the leaves up to the root, which is last,
+/// and its row with its length before it and zeros after it.
 pub(crate) struct Read {
     padded: Vec<u64>,
     numbers: Vec<u32>,
@@ -358,69 +366,138 @@ impl Read {
     }
 }
 
-/// The state whose root is a given one, for the states that `roots` names.
+/// The state of each root: one word for each number that a root may have, zero or the state plus one.
+/// Only the search names states, and it reads its own names here without a lock.
+#[derive(Default)]
 pub(super) struct Index {
-    table: Table,
+    names: Vec<Arc<[AtomicU32]>>,
 }
 
 impl Index {
-    pub fn new() -> Self {
-        Index { table: Table::new() }
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.table.bytes()
-    }
-
+    /// The state that `add` gave the root. A root past what the tree had then has none.
     #[inline]
-    pub fn find(&self, root: u32, roots: &[u32]) -> Option<usize> {
-        self.table.find(mix(root as u64), |id| roots[id as usize] == root).map(|id| id as usize)
+    pub fn find(&self, root: u32) -> Option<usize> {
+        named(&self.names, root).map(|id| id as usize)
     }
 
-    /// Adds `id`, the next state, whose root is `root`, if there is room.
-    pub fn add(&mut self, root: u32, id: usize, may_take: fn(u64) -> bool) -> bool {
-        let Some(number) = u32::try_from(id).ok().filter(|&n| n != NONE) else { return false };
-        let hash = mix(root as u64);
-        if self.table.is_full(hash) && !self.table.grow(may_take) {
-            return false;
+    /// Names `id` as the state whose root is `root`, if it is a number that can be kept.
+    pub fn add(&mut self, root: u32, id: usize, tree: &Shared) -> bool {
+        let Some(id) = u32::try_from(id).ok().filter(|&id| id != NONE) else { return false };
+        if root as usize / NAMED >= self.names.len() {
+            self.names.clone_from(&tree.read().names);
         }
-        self.table.add(hash, number);
+        self.names[root as usize / NAMED][root as usize % NAMED].store(id + 1, Ordering::Relaxed);
         true
     }
 }
 
-/// The tree that the explorer adds to while other threads read it.
-pub(super) struct Shared(RwLock<Tree>);
+#[inline]
+fn named(names: &[Arc<[AtomicU32]>], root: u32) -> Option<u32> {
+    names.get(root as usize / NAMED)?[root as usize % NAMED].load(Ordering::Relaxed).checked_sub(1)
+}
+
+/// What a thread needs of its own to add to the tree: numbers that it has taken, and room to work in.
+#[derive(Default)]
+pub(super) struct Room {
+    blocks: Range<u32>,
+    nodes: Range<u32>,
+    numbers: Vec<u32>,
+}
+
+/// The tree that threads read and add to.
+pub(super) struct Shared {
+    tree: RwLock<Tree>,
+    /// Whether the tree could not grow. It does not try again.
+    full: AtomicBool,
+}
 
 impl Shared {
     pub fn new(tree: Tree) -> Self {
-        Shared(RwLock::new(tree))
+        Shared { tree: RwLock::new(tree), full: AtomicBool::new(false) }
     }
 
     pub fn read(&self) -> RwLockReadGuard<'_, Tree> {
-        self.0.read().unwrap_or_else(|e| e.into_inner())
+        self.tree.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The tree for a thread that reads and adds for a while. It may not call `read` at the same time.
+    pub fn reading<'a>(&'a self, room: &'a mut Room) -> Reading<'a> {
+        let tree = self.read();
+        Reading { leaves: tree.leaves, tree: Some(tree), shared: self, room }
     }
 
     /// Adds a row, and gives its root. None if it is too wide or there is no room.
     pub fn add(&self, row: &[u64]) -> Option<u32> {
-        let mut room = Shapes::default();
-        let shaped = self.read().shape(row, None, &mut room);
-        self.finish(shaped?.0, &mut room)
+        Some(self.reading(&mut Room::default()).add(row, None)?.root)
     }
 
-    /// Adds what `shape` lacks, which is in `room`, and gives its root. None once there is no room.
-    pub fn finish(&self, shape: Shape, room: &mut Shapes) -> Option<u32> {
-        loop {
-            if let Ok(root) = self.read().finish(shape, room) {
-                return Some(root);
-            }
-            self.0.write().unwrap_or_else(|e| e.into_inner()).grow().then_some(())?;
+    fn change<T>(&self, change: impl FnOnce(&mut Tree) -> Option<T>) -> Option<T> {
+        change(&mut self.tree.write().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn grow(&self) -> bool {
+        let grown = !self.full.load(Ordering::Relaxed) && self.change(|tree| tree.grow().then_some(())).is_some();
+        if !grown {
+            self.full.store(true, Ordering::Relaxed);
         }
+        grown
     }
 
     /// See [`Tree::widen`].
     pub fn widen(&self, width: usize, roots: &[u32]) -> Option<(Vec<u32>, Index)> {
-        self.0.write().unwrap_or_else(|e| e.into_inner()).widen(width, roots)
+        self.change(|tree| tree.widen(width, roots))
+    }
+
+    /// The root now of a row that was added when the tree had `leaves` leaves.
+    pub fn raise(&self, root: u32, leaves: usize) -> Option<u32> {
+        self.change(|tree| tree.raise(root, leaves))
+    }
+}
+
+/// See [`Shared::reading`].
+pub(super) struct Reading<'a> {
+    shared: &'a Shared,
+    tree: Option<RwLockReadGuard<'a, Tree>>,
+    leaves: usize,
+    room: &'a mut Room,
+}
+
+/// A row that the tree has: its root, its fingerprints, and its state if the search has named one.
+pub(super) struct Added {
+    pub root: u32,
+    pub prints: (u64, u64),
+    pub known: Option<u32>,
+}
+
+impl Reading<'_> {
+    pub fn tree(&self) -> &Tree {
+        self.tree.as_ref().expect("the tree is read again once it has grown")
+    }
+
+    /// The leaves of the tree for which `add` gives roots.
+    pub fn leaves(&self) -> usize {
+        self.leaves
+    }
+
+    /// Adds a row. With `from`, the tree of the state the step left and its fingerprints, only the blocks
+    /// that changed are looked up, and the nodes above them. None if there is no room, if the row is too
+    /// wide, or if the tree has become wider since this began, and `from` may be of the tree before.
+    #[inline]
+    pub fn add(&mut self, row: &[u64], from: Option<(&Read, (u64, u64))>) -> Option<Added> {
+        loop {
+            let tree = self.tree.as_ref().expect("the tree is read again once it has grown");
+            if tree.leaves != self.leaves || row.len() > tree.capacity() {
+                return None;
+            }
+            if let Ok((root, prints)) = tree.add(row, from, self.room) {
+                return Some(Added { root, prints, known: named(&tree.names, root) });
+            }
+            // The tree grows only once no thread reads it, this one too.
+            self.tree = None;
+            let grown = self.shared.grow();
+            self.tree = Some(self.shared.read());
+            grown.then_some(())?;
+        }
     }
 }
 
@@ -431,6 +508,8 @@ pub(super) struct Tree {
     block_table: Table,
     nodes: Chunks,
     node_table: Table,
+    /// See [`Index`].
+    names: Vec<Arc<[AtomicU32]>>,
     may_take: fn(u64) -> bool,
 }
 
@@ -439,7 +518,12 @@ impl Tree {
     /// fit one leaf need no node, and `widen` makes room for a longer one.
     pub fn new(width: usize, may_take: fn(u64) -> bool) -> Self {
         let leaves = (width + 1).div_ceil(LEAF).next_power_of_two();
-        Tree { leaves, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), may_take }
+        Tree { leaves, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), names: Vec::new(), may_take }
+    }
+
+    /// The memory that the names of the roots take.
+    pub fn name_bytes(&self) -> usize {
+        self.names.len() * NAMED * 4
     }
 
     /// The memory that the leaves, the nodes and their tables take.
@@ -478,33 +562,28 @@ impl Tree {
         self.node_table.find(hash_block(&node), |n| self.node(n) == Some(node))
     }
 
-    fn add_block(&self, block: &[u64]) -> Result<u32, Short> {
-        let hash = hash_block(block);
-        if let Some(found) = self.find_block(block, hash) {
-            return Ok(found);
-        }
-        if self.blocks.is_full() || self.block_table.is_full(hash) {
-            return Err(Short);
-        }
-        let number = (self.blocks.len() / LEAF) as u32;
-        // Kept before the table names it, so that it never names a missing block.
-        self.blocks.push(block);
-        self.block_table.add(hash, number);
+    #[inline]
+    fn add_block(&self, block: &[u64; LEAF], hash: u64, room: &mut Range<u32>) -> Result<u32, Short> {
+        let next = || {
+            let number = next_of(room, &self.blocks, LEAF)?;
+            self.blocks.set(number as usize * LEAF, block);
+            Some(number)
+        };
+        let (number, new) = self.block_table.find_or_add(hash, |n| same_leaf(&self.block(n), block), next)?;
+        room.start += u32::from(new);
         Ok(number)
     }
 
-    fn add_node(&self, children: &[u32]) -> Result<u32, Short> {
+    #[inline]
+    fn add_node(&self, children: &[u32], room: &mut Range<u32>) -> Result<u32, Short> {
         let node = node_of(children);
-        let hash = hash_block(&node);
-        if let Some(found) = self.node_table.find(hash, |n| self.node(n) == Some(node)) {
-            return Ok(found);
-        }
-        if self.nodes.is_full() || self.node_table.is_full(hash) {
-            return Err(Short);
-        }
-        let number = (self.nodes.len() / NODE) as u32;
-        self.nodes.push(&node);
-        self.node_table.add(hash, number);
+        let next = || {
+            let number = next_of(room, &self.nodes, NODE)?;
+            self.nodes.set(number as usize * NODE, &node);
+            Some(number)
+        };
+        let (number, new) = self.node_table.find_or_add(hash_block(&node), |n| self.node(n) == Some(node), next)?;
+        room.start += u32::from(new);
         Ok(number)
     }
 
@@ -515,10 +594,23 @@ impl Tree {
         numbered(&self.blocks, LEAF) && numbered(&self.nodes, NODE)
             && self.blocks.grow(self.may_take) && self.nodes.grow(self.may_take)
             && self.block_table.grow(self.may_take) && self.node_table.grow(self.may_take)
+            && self.name(self.leaves)
+    }
+
+    /// Makes room for the name of every number that a root of `leaves` leaves may have.
+    fn name(&mut self, leaves: usize) -> bool {
+        let numbers = if leaves == 1 { self.blocks.chunks.len() * CHUNK / LEAF } else { self.nodes.chunks.len() * CHUNK / NODE };
+        while self.names.len() * NAMED < numbers {
+            if !(self.may_take)(NAMED as u64 * 4) {
+                return false;
+            }
+            self.names.push((0..NAMED).map(|_| AtomicU32::new(0)).collect());
+        }
+        true
     }
 
     /// What `add` gives, once there is room for it.
-    fn growing(&mut self, add: impl Fn(&Self) -> Result<u32, Short>) -> Option<u32> {
+    fn growing(&mut self, mut add: impl FnMut(&Self) -> Result<u32, Short>) -> Option<u32> {
         loop {
             if let Ok(number) = add(self) {
                 return Some(number);
@@ -534,21 +626,36 @@ impl Tree {
         let mut all = Vec::new();
         all.try_reserve_exact(roots.len()).ok()?;
         all.extend_from_slice(roots);
-        let mut leaves = self.leaves;
+        let (mut leaves, mut room) = (self.leaves, Room::default());
         while leaves * LEAF - 1 < width {
             let zeros = self.zeros(Self::beside(leaves))?;
             for root in &mut all {
                 let children = self.doubled(*root, leaves, zeros)?;
-                *root = self.growing(|tree| tree.add_node(&children))?;
+                *root = self.growing(|tree| tree.add_node(&children, &mut room.nodes))?;
             }
             leaves *= 2;
         }
-        let mut index = Index::new();
+        let had = std::mem::take(&mut self.names);
+        if !self.name(leaves) {
+            self.names = had;
+            return None;
+        }
         for (id, &root) in all.iter().enumerate() {
-            index.add(root, id, self.may_take).then_some(())?;
+            self.names[root as usize / NAMED][root as usize % NAMED].store(id as u32 + 1, Ordering::Relaxed);
         }
         self.leaves = leaves;
-        Some((all, index))
+        Some((all, Index { names: self.names.clone() }))
+    }
+
+    /// See [`Shared::raise`].
+    fn raise(&mut self, mut root: u32, mut leaves: usize) -> Option<u32> {
+        while leaves < self.leaves {
+            let zeros = self.zeros(Self::beside(leaves))?;
+            let children = self.doubled(root, leaves, zeros)?;
+            root = self.growing(|tree| tree.add_node(&children, &mut (0..0)))?;
+            leaves *= 2;
+        }
+        Some(root)
     }
 
     /// How many leaves each tree of zeros has that joins a root of `leaves` leaves when they double: as
@@ -568,9 +675,9 @@ impl Tree {
 
     /// The root of a tree of zeros, whose leaves are a power of `WIDE`.
     fn zeros(&mut self, leaves: usize) -> Option<u32> {
-        let mut number = self.growing(|tree| tree.add_block(&[0; LEAF]))?;
+        let mut number = self.growing(|tree| tree.add_block(&[0; LEAF], hash_block(&[0; LEAF]), &mut (0..0)))?;
         for _ in 0..leaves.ilog(WIDE) {
-            number = self.growing(|tree| tree.add_node(&[number; WIDE]))?;
+            number = self.growing(|tree| tree.add_node(&[number; WIDE], &mut (0..0)))?;
         }
         Some(number)
     }
@@ -581,7 +688,8 @@ impl Tree {
         (0..leaves.ilog(WIDE)).try_fold(self.find_block(&leaf, hash_block(&leaf))?, |number, _| self.find_node(&[number; WIDE]))
     }
 
-    /// The root now of a state whose root was `root` when the tree had `leaves` leaves.
+    /// The root now of a state that the search kept and whose root was `root` when the tree had `leaves`
+    /// leaves.
     pub fn risen(&self, mut root: u32, mut leaves: usize) -> Option<u32> {
         while leaves < self.leaves {
             root = self.find_node(&self.doubled(root, leaves, self.kept_zeros(Self::beside(leaves))?)?)?;
@@ -590,33 +698,10 @@ impl Tree {
         Some(root)
     }
 
-    /// The numbers of a shape that was made when the tree had `had` leaves, as they are now.
-    fn widened(&self, mut numbers: Vec<u32>, mut had: usize) -> Option<Vec<u32>> {
-        while had < self.leaves {
-            let mut wider = Vec::with_capacity(size(2 * had));
-            let whole = levels(had).map(|(below, width, _)| (below, width)).chain([(numbers.len() - 1, 1)]);
-            // A root of two gives way to one of its children and two more beside them.
-            for (below, width) in whole.filter(|(_, width)| (had / width).ilog2().is_multiple_of(2)) {
-                wider.extend_from_slice(&numbers[below..below + width]);
-                wider.extend(std::iter::repeat_n(self.kept_zeros(had / width)?, width));
-            }
-            wider.push(NONE);
-            numbers = wider;
-            had *= 2;
-        }
-        Some(numbers)
-    }
-
-    /// What the tree has of `row`'s, and its fingerprints. With `from`, the tree of the state the
-    /// step left and its fingerprints, only the blocks that changed are looked up, and the nodes
-    /// above them. What the tree lacks goes to the end of `room`.
-    pub fn shape(&self, row: &[u64], from: Option<(&Read, (u64, u64))>, room: &mut Shapes) -> Option<(Shape, (u64, u64))> {
-        if row.len() > self.capacity() {
-            return None;
-        }
-        let begun = room.end();
-        room.numbers.reserve(size(self.leaves));
-        let numbers = &mut room.numbers;
+    /// See [`Reading::add`]. The row fits.
+    fn add(&self, row: &[u64], from: Option<(&Read, (u64, u64))>, room: &mut Room) -> Result<(u32, (u64, u64)), Short> {
+        let Room { blocks, nodes, numbers } = room;
+        numbers.clear();
         let mut prints = from.map_or((0, 0), |(_, prints)| prints);
         let old = from.map(|(read, _)| read);
         // The padded row is the length, the row and zeros: a leaf past the first lies in the row
@@ -624,8 +709,8 @@ impl Tree {
         let mut edge = [0u64; LEAF];
         for at in 0..self.leaves {
             let (first, last) = ((at * LEAF).max(1) - 1, ((at + 1) * LEAF - 1).min(row.len()));
-            let block: &[u64] = if at > 0 && last == first + LEAF {
-                &row[first..last]
+            let block: &[u64; LEAF] = if at > 0 && last == first + LEAF {
+                row[first..last].try_into().expect("a leaf")
             } else {
                 edge.fill(0);
                 let skip = usize::from(at == 0);
@@ -649,63 +734,20 @@ impl Tree {
             let hash = hash_block(block);
             let (x, y) = prints_of(at, block, hash);
             prints = (prints.0.wrapping_add(x), prints.1.wrapping_add(y));
-            match self.find_block(block, hash) {
-                Some(number) => numbers.push(number),
-                None => {
-                    numbers.push(NONE);
-                    room.blocks.push((at as u32, block.try_into().unwrap()));
-                }
-            }
+            numbers.push(self.add_block(block, hash, blocks)?);
         }
         for (below, width, wide) in levels(self.leaves) {
             for j in 0..width / wide {
                 let at = below + wide * j;
-                let children = &numbers[begun.1 + at..][..wide];
-                let number = if children.contains(&NONE) {
-                    NONE
-                } else if let Some(old) = old.filter(|old| old.numbers[at..at + wide] == *children) {
-                    old.numbers[below + width + j]
-                } else {
-                    self.find_node(children).unwrap_or(NONE)
+                let children = &numbers[at..at + wide];
+                let number = match old.filter(|old| old.numbers[at..at + wide] == *children) {
+                    Some(old) => old.numbers[below + width + j],
+                    None => self.add_node(children, nodes)?,
                 };
                 numbers.push(number);
             }
         }
-        let root = *numbers.last().expect("a tree has a root");
-        if root != NONE {
-            room.end_at(begun);
-        }
-        let shape = Shape { root, leaves: self.leaves as u32, numbers: begun.1 as u32, blocks: (begun.0 as u32, room.blocks.len() as u32) };
-        Some((shape, prints))
-    }
-
-    /// Adds what `shape` lacks, and gives its root. When there is no room it goes on from there once
-    /// the tree has grown.
-    fn finish(&self, shape: Shape, room: &mut Shapes) -> Result<u32, Short> {
-        let leaves = shape.leaves as usize;
-        if shape.root != NONE {
-            return Ok(self.risen(shape.root, leaves).expect("a wider tree has every root"));
-        }
-        let numbers = &mut room.numbers[shape.numbers as usize..][..size(leaves)];
-        let mut wider = Vec::new();
-        let numbers = if leaves == self.leaves {
-            numbers
-        } else {
-            wider.extend(self.widened(numbers.to_vec(), leaves).expect("a wider tree has every tree of zeros"));
-            &mut wider[..]
-        };
-        for (at, block) in &room.blocks[shape.blocks.0 as usize..shape.blocks.1 as usize] {
-            numbers[*at as usize] = self.add_block(block)?;
-        }
-        for (below, width, wide) in levels(self.leaves) {
-            for j in 0..width / wide {
-                let (at, here) = (below + wide * j, below + width + j);
-                if numbers[here] == NONE {
-                    numbers[here] = self.add_node(&numbers[at..at + wide])?;
-                }
-            }
-        }
-        Ok(*numbers.last().expect("a tree has a root"))
+        Ok((*numbers.last().expect("a tree has a root"), prints))
     }
 
     /// The row whose root this is, with its tree.
@@ -736,6 +778,15 @@ impl Tree {
     }
 }
 
+/// The next number of those that a thread has taken for things of `each` words, or of the next few.
+#[inline]
+fn next_of(room: &mut Range<u32>, chunks: &Chunks, each: usize) -> Option<u32> {
+    if room.start == room.end {
+        *room = chunks.take(each)?;
+    }
+    Some(room.start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,8 +799,12 @@ mod tests {
         (0..width as u64).map(|k| if (k * 7 + seed).is_multiple_of(11) { seed * 1000 + k } else { 0 }).collect()
     }
 
+    fn add(tree: &Shared, row: &[u64]) -> Added {
+        tree.reading(&mut Room::default()).add(row, None).unwrap()
+    }
+
     #[test]
-    fn a_tree_that_grows_wider_keeps_its_rows_and_the_shapes_made_before() {
+    fn a_tree_that_grows_wider_keeps_its_rows_and_the_roots_given_before() {
         for narrow in [true, false] {
             grows_wider(narrow);
         }
@@ -758,77 +813,76 @@ mod tests {
     fn grows_wider(narrow: bool) {
         let tree = shared(if narrow { 3 } else { 20 }, |_| true);
         let rows: Vec<_> = (0..40).map(|seed| if narrow { vec![seed; 1 + seed as usize % 3] } else { row(seed, 20 + seed as usize % 11) }).collect();
-        let (kept, late) = rows.split_at(20);
-        let roots: Vec<u32> = kept.iter().map(|r| tree.add(r).unwrap()).collect();
-        // One of a row that is kept, which has all its numbers, and one of a row that is new.
-        let mut room = Shapes::default();
-        let before: Vec<_> = kept.iter().chain(late).map(|r| tree.read().shape(r, None, &mut room).unwrap()).collect();
+        // The search has named the first half.
+        let before: Vec<_> = rows.iter().map(|r| add(&tree, r)).collect();
+        let had = tree.read().leaves();
+        let kept: Vec<u32> = before[..20].iter().map(|added| added.root).collect();
         let wide = row(3, 200);
         assert!(tree.add(&wide).is_none());
-        let (roots, index) = tree.widen(wide.len(), &roots).unwrap();
-        assert!((0..roots.len()).all(|id| index.find(roots[id], &roots) == Some(id)));
+        let mut room = Room::default();
+        let mut late = tree.reading(&mut room);
+        late.tree = None;
+        let (roots, index) = tree.widen(wide.len(), &kept).unwrap();
+        late.tree = Some(tree.read());
+        assert!(late.add(&rows[0], None).is_none(), "a thread that began before gives no root of another width");
+        drop(late);
+        assert!((0..roots.len()).all(|id| index.find(roots[id]) == Some(id)));
         let wide_root = tree.add(&wide).unwrap();
-        assert_eq!(tree.read().read(wide_root).unwrap().prints(), super::prints(&wide));
         assert_eq!(tree.read().read(wide_root).unwrap().words(), wide);
-        for (at, (r, (shape, prints))) in rows.iter().zip(before).enumerate() {
-            let root = tree.finish(shape, &mut room).unwrap();
-            let (now, same) = tree.read().shape(r, None, &mut room).unwrap();
-            assert_eq!((now.root(), same), (Some(root), prints), "{at}");
+        assert_eq!(tree.read().read(wide_root).unwrap().prints(), super::prints(&wide));
+        assert!(kept.iter().zip(&roots).all(|(&root, &now)| tree.read().risen(root, had) == Some(now)));
+        for (at, (r, before)) in rows.iter().zip(before).enumerate() {
+            let root = tree.raise(before.root, had).unwrap();
+            let now = add(&tree, r);
+            assert_eq!((now.root, now.prints), (root, before.prints), "{at}");
+            assert_eq!(now.known.map(|id| id as usize), (at < 20).then_some(at));
             assert!(roots.get(at).is_none_or(|&kept| kept == root), "{at}");
             assert_eq!(tree.read().read(root).unwrap().words(), r);
-            assert_eq!(tree.read().read(root).unwrap().prints(), prints);
+            assert_eq!(tree.read().read(root).unwrap().prints(), before.prints);
         }
     }
 
     #[test]
     fn equal_rows_have_equal_roots_and_read_back() {
         let tree = shared(100, |_| true);
+        let mut index = Index::default();
+        let rows: Vec<_> = (0..50).map(|seed| row(seed, 100 - (seed as usize % 3))).collect();
         let mut roots = Vec::new();
-        for seed in 0..50 {
-            let r = row(seed, 100 - (seed as usize % 3));
-            let mut room = Shapes::default();
-            let (shape, prints) = tree.read().shape(&r, None, &mut room).unwrap();
-            assert_eq!(prints, super::prints(&r));
-            let root = tree.finish(shape, &mut room).unwrap();
+        for (id, r) in rows.iter().enumerate() {
+            let Added { root, prints, known } = add(&tree, r);
+            assert_eq!((prints, known, index.find(root)), (super::prints(r), None, None));
             assert_eq!(tree.read().read(root).unwrap().words(), r);
+            assert!(index.add(root, id, &tree));
             roots.push(root);
         }
-        for seed in 0..50 {
-            let r = row(seed, 100 - (seed as usize % 3));
-            let mut room = Shapes::default();
-            let (shape, _) = tree.read().shape(&r, None, &mut room).unwrap();
-            assert_eq!((shape.root(), room.end()), (Some(roots[seed as usize]), (0, 0)), "a kept row is found whole");
+        for (id, r) in rows.iter().enumerate() {
+            let Added { root, known, .. } = add(&tree, r);
+            assert_eq!((root, known, index.find(root)), (roots[id], Some(id as u32), Some(id)));
         }
-        let mut sorted = roots.clone();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(sorted.len(), roots.len());
+        roots.sort();
+        roots.dedup();
+        assert_eq!(roots.len(), rows.len());
     }
 
     #[test]
-    fn a_step_from_a_kept_state_is_shaped_like_one_from_scratch() {
+    fn a_step_from_a_kept_state_has_the_root_of_the_same_row_from_scratch() {
         let tree = shared(200, |_| true);
         let first = row(3, 200);
-        let (root, prints) = (tree.add(&first).unwrap(), super::prints(&first));
-        let mut room = Shapes::default();
+        let Added { root, prints, .. } = add(&tree, &first);
         let read = tree.read().read(root).unwrap();
         let mut next = first.clone();
         next[17] = 99;
         next[150] = 0;
         next.push(5);
-        let (incremental, at) = tree.read().shape(&next, Some((&read, prints)), &mut room).unwrap();
-        let (whole, from_scratch) = tree.read().shape(&next, None, &mut room).unwrap();
-        assert_eq!(at, from_scratch);
-        assert_eq!(at, super::prints(&next));
-        let a = tree.finish(incremental, &mut room).unwrap();
-        let b = tree.finish(whole, &mut room).unwrap();
-        assert_eq!(a, b);
-        assert_eq!(tree.read().read(a).unwrap().words(), next);
+        let step = tree.reading(&mut Room::default()).add(&next, Some((&read, prints))).unwrap();
+        let whole = add(&tree, &next);
+        assert_eq!((step.root, step.prints), (whole.root, whole.prints));
+        assert_eq!(step.prints, super::prints(&next));
+        assert_eq!(tree.read().read(step.root).unwrap().words(), next);
         assert!(tree.add(&vec![1; 1000]).is_none(), "too wide for this tree");
         let mut wide = first.clone();
         wide.extend([7; 40]);
-        let root = tree.add(&wide).unwrap();
-        assert_eq!(tree.read().read(root).unwrap().words(), wide);
+        assert_eq!(tree.read().read(tree.add(&wide).unwrap()).unwrap().words(), wide);
     }
 
     #[test]
@@ -838,38 +892,29 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_that_reads_while_the_tree_grows_finds_only_what_is_kept() {
+    fn threads_that_add_the_same_rows_at_once_get_the_same_roots() {
         let tree = shared(20, |_| true);
-        let rows: Vec<_> = (0..20_000u64).map(|k| (0..20).map(|j| k * j % 97 + (k >> j)).collect::<Vec<u64>>()).collect();
-        let roots: Vec<u32> = std::thread::scope(|scope| {
-            for part in 0..3 {
-                let (tree, rows) = (&tree, &rows);
-                scope.spawn(move || {
-                    for r in rows.iter().skip(part).step_by(3) {
-                        let kept = tree.read();
-                        let (shape, prints) = kept.shape(r, None, &mut Shapes::default()).unwrap();
-                        assert_eq!(prints, super::prints(r));
-                        assert!(shape.root().is_none_or(|root| kept.read(root).unwrap().words() == r));
-                    }
-                });
-            }
-            rows.iter().map(|r| tree.add(r).unwrap()).collect()
+        let rows: Vec<_> = (0..30_000u64).map(|k| (0..20).map(|j| k * j % 97 + (k >> j)).collect::<Vec<u64>>()).collect();
+        let roots: Vec<Vec<u32>> = std::thread::scope(|scope| {
+            let add_all = || {
+                let mut room = Room::default();
+                rows.chunks(50).flat_map(|some| {
+                    let mut tree = tree.reading(&mut room);
+                    some.iter().map(|r| tree.add(r, None).unwrap().root).collect::<Vec<_>>()
+                }).collect()
+            };
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(add_all)).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
         });
-        // The same numbers as with one thread, and as many roots as rows that differ.
-        let alone = shared(20, |_| true);
-        for (r, &root) in rows.iter().zip(&roots) {
-            assert_eq!(alone.add(r), Some(root));
+        assert!(roots.iter().all(|of_one| *of_one == roots[0]));
+        for (r, &root) in rows.iter().zip(&roots[0]) {
             assert_eq!(tree.read().read(root).unwrap().words(), r);
         }
-    }
-
-    #[test]
-    fn a_root_rises_with_the_tree() {
-        let tree = shared(20, |_| true);
-        let root = tree.add(&row(5, 20)).unwrap();
-        let had = tree.read().leaves();
-        let (roots, _) = tree.widen(200, &[root]).unwrap();
-        assert_eq!(tree.read().risen(root, had), Some(roots[0]));
-        assert_eq!(tree.read().risen(roots[0], tree.read().leaves()), Some(roots[0]));
+        let (mut distinct, mut found) = (rows.clone(), roots[0].clone());
+        distinct.sort();
+        distinct.dedup();
+        found.sort();
+        found.dedup();
+        assert_eq!(distinct.len(), found.len());
     }
 }
