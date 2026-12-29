@@ -274,10 +274,6 @@ Where one does not hold yet, the gap is a request below.
   `gzippy_ring.dg`, `mpmc_queue.dg` and `termination.dg`. A read that is too old brings nothing nearer, but
   no fair run reads so for ever. SharedMergeTree's `part_lifecycle.dg` (`retired`, `debts_drain`,
   `blobs_freed`) was not at hand to try. Done when one example of each kind is proved.
-- **Expect a spec's lemma to be proved.** `check --spec NAME --prove` and `danger test` (with
-  `expect [] => proved CLAIM;` of a spec's invariant) prove a spec's invariants, but an `expect` of a
-  spec's `lemma` names no claim, since the explorer does not judge lemmas, and `split on` is left out
-  there. Done when a lemma can be expected, and `check --prove` proves a split spec by its cases.
 - **Prove a spec whose action runs a whole protocol step.** A spec over the SharedMergeTree world
   (`[u64; 1320]`, PartLifecycleS6 of `lc/ind/pi.dg`) has an action `world = turn(world, s)`, which
   runs six step functions. With the world symbolic, one step built 5.1M terms in 6-11 s, 4.9M of them

@@ -31,7 +31,7 @@ fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool
         // `proved CLAIM` of a claim that only a spec states is a proof of that spec.
         let spec = match e.expected(local) {
             Verdict::Proved { claim, .. } if !source.program.invariants.iter().chain(&source.program.lemmas).any(|i| i.name == *claim) => {
-                source.program.specs.iter().find(|s| s.invariants.iter().any(|i| i.name == *claim)).map(|s| s.name.clone())
+                source.program.specs.iter().find(|s| s.invariants.iter().chain(&s.lemmas).any(|i| i.name == *claim)).map(|s| s.name.clone())
             }
             _ => None,
         };

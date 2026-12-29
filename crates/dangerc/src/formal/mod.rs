@@ -400,12 +400,16 @@ impl Analysis {
             source.validate_case(&inv.variants, inv.model.as_deref(), inv.spec.as_deref())?;
             let of_spec = spec.map(|spec| {
                 let mut own = crate::Source::of_text(&source.file, source.text.clone())?;
-                crate::spec_proof::enter(&mut own, spec).map(|()| own)
+                let is_split = own.program.specs.iter().find(|s| s.name == spec).is_some_and(crate::spec_proof::splits);
+                crate::spec_proof::enter(&mut own, spec).map(|()| (own, is_split))
             });
             chosen.push((name, source, of_spec.transpose()?));
         }
         for (name, source, of_spec) in &chosen {
-            let (name, source) = (*name, of_spec.as_ref().unwrap_or(source));
+            let (name, source, is_split) = match of_spec {
+                Some((own, is_split)) => (*name, own, *is_split),
+                None => (*name, *source, false),
+            };
             let locate = |err| crate::located(&source.display, &source.text, err);
             let split = inv.prove && inv.fine && inv.spec.is_none();
             let mut program = if split { source.program.for_search() } else { source.program.for_build(crate::ast::Only::Model) };
@@ -418,7 +422,7 @@ impl Analysis {
                 source.shows_its_state()?;
                 inputs.push((source.file.clone(), source.text.clone()));
             }
-            prepared.push((name, source, program));
+            prepared.push((name, source, program, is_split));
         }
         if prepared.is_empty() {
             return if inv.prove {
@@ -447,7 +451,7 @@ impl Analysis {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = prepared
                     .iter()
-                    .map(|(name, source, program)| {
+                    .map(|(name, source, program, is_split)| {
                         let (antt, progress) = (&antt, &progress);
                         scope.spawn(move || {
                             if (inv.spec.is_some() || !inv.variants.is_empty()) && !inv.prove {
@@ -464,8 +468,13 @@ impl Analysis {
                                     )],
                                 };
                             }
+                            if *is_split {
+                                if let Some(spec_name) = spec {
+                                    return prove_split_spec(name, &source.file, program, &inv.variants, spec_name);
+                                }
+                            }
                             let proof = inv.prove.then_some(antt);
-                            analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof, progress.as_ref().map(|p| (p.0, p.1, &p.2)))
+                            analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof, progress.as_ref().map(|p| (p.0, p.1, &p.2)), spec.is_some())
                         })
                     })
                     .collect();
@@ -474,7 +483,7 @@ impl Analysis {
         } else {
             prepared
                 .iter()
-                .map(|(name, source, program)| {
+                .map(|(name, source, program, is_split)| {
                     if (inv.spec.is_some() || !inv.variants.is_empty()) && !inv.prove {
                         return ModuleReport {
                             name: (*name).into(),
@@ -489,15 +498,20 @@ impl Analysis {
                             )],
                         };
                     }
+                    if *is_split {
+                        if let Some(spec_name) = spec {
+                            return prove_split_spec(name, &source.file, program, &inv.variants, spec_name);
+                        }
+                    }
                     let proof = inv.prove.then_some(&antt);
-                    analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof, progress.as_ref().map(|p| (p.0, p.1, &p.2)))
+                    analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof, progress.as_ref().map(|p| (p.0, p.1, &p.2)), spec.is_some())
                 })
                 .collect()
         };
         let antt = antt.into_inner().expect("antt checks mutex poisoned");
         let mut parsed = Vec::new();
         let mut modules = Vec::with_capacity(results.len());
-        for ((name, source, program), mut module) in prepared.into_iter().zip(results) {
+        for ((name, source, program, _), mut module) in prepared.into_iter().zip(results) {
             if inv.prove {
                 let alone = crate::Invocation { spec: None, ..inv.clone() };
                 claims::confirm(&mut module.findings, source, &alone);
@@ -574,6 +588,107 @@ impl Analysis {
 
 type Progress = Option<(bool, &'static str, Vec<String>)>;
 
+fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[String], spec: &str) -> ModuleReport {
+    use control::cases::Fate;
+    let plan = crate::spec_proof::PLAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default();
+    let mut findings = Vec::new();
+    let analysis = "z3-cases";
+    let outcome = match control::cases::prove(program, variants, &plan, spec, true) {
+        Ok(outcome) => outcome,
+        Err(why) => {
+            findings.push(Finding::error(name, "unbounded", None, why));
+            return ModuleReport { name: name.to_owned(), path: path.to_path_buf(), orderings: Vec::new(), claims: Vec::new(), findings };
+        }
+    };
+    let covered = outcome.covers.is_empty();
+    for (action, split, state) in &outcome.covers {
+        let why = match state {
+            Ok(values) => {
+                let shown: Vec<String> = values.iter().take(48).map(|(n, v)| format!("{n} = {v}")).collect();
+                format!("a state where every claim holds and the guard does, but a split word is outside its domain: {}", if shown.is_empty() { "nothing".to_owned() } else { shown.join(", ") })
+            }
+            Err(why) => why.clone(),
+        };
+        findings.push(Finding::error(name, analysis, None, format!("the split of `{action}` on {split} does not cover its steps: {why}")));
+    }
+    let params: Vec<(String, ParamScope)> = program.params.iter().map(|p| (p.name.clone(), ParamScope::Every)).collect();
+    for (claim, line, lemma, fate) in &outcome.claims {
+        let noun = if *lemma { "lemma" } else { "invariant" };
+        let finding = match fate {
+            Fate::Proved if covered => {
+                let cert = Certificate {
+                    kind: danger_rt::claims::Kind::Invariant,
+                    invariant: claim.clone(),
+                    engine: Engine::Control,
+                    variants: variants.to_vec(),
+                    params: params.clone(),
+                    assumptions: Vec::new(),
+                    bounds: Vec::new(),
+                    order: MemoryOrder::SequentiallyConsistent,
+                    arithmetic: Arithmetic::Wraps,
+                    outlives_panics: true,
+                    given: Vec::new(),
+                };
+                Finding::pass(name, analysis, Some(*line), format!("{noun} `{claim}`: proved for runs of every length, by cases, whatever its arithmetic overflows to (z3)")).certified(cert)
+            }
+            Fate::Proved => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: a split does not cover its steps")),
+            Fate::Broken(ctis) => {
+                let stuck = ctis.iter().map(|c| c.text("    ")).collect::<Vec<_>>().join("\n");
+                Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: it is not inductive")).about(claims::Subject {
+                    kind: danger_rt::claims::Kind::Invariant,
+                    id: claim.clone(),
+                    reason: "it is not inductive".into(),
+                    stuck: Some(stuck),
+                    elsewhere: false,
+                    run: None,
+                    movers: Vec::new(),
+                    taken: false,
+                    declined: false,
+                    next: "state the missing helper fact as a `lemma` in the spec".into(),
+                })
+            }
+            Fate::Initial(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is broken: {why}")).about(claims::Subject {
+                kind: danger_rt::claims::Kind::Invariant,
+                id: claim.clone(),
+                reason: why.clone(),
+                stuck: None,
+                elsewhere: false,
+                run: None,
+                movers: Vec::new(),
+                taken: true,
+                declined: false,
+                next: "fix the spec or the claim".into(),
+            }),
+            Fate::Unknown(steps) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: z3 gave up on {} step(s)", steps.len())).about(claims::Subject {
+                kind: danger_rt::claims::Kind::Invariant,
+                id: claim.clone(),
+                reason: format!("z3 gave up on {} step(s)", steps.len()),
+                stuck: None,
+                elsewhere: false,
+                run: None,
+                movers: Vec::new(),
+                taken: false,
+                declined: true,
+                next: String::new(),
+            }),
+            Fate::Unsettled(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: {why}")).about(claims::Subject {
+                kind: danger_rt::claims::Kind::Invariant,
+                id: claim.clone(),
+                reason: why.clone(),
+                stuck: None,
+                elsewhere: false,
+                run: None,
+                movers: Vec::new(),
+                taken: false,
+                declined: false,
+                next: String::new(),
+            }),
+        };
+        findings.push(finding);
+    }
+    ModuleReport { name: name.to_owned(), path: path.to_path_buf(), orderings: Vec::new(), claims: Vec::new(), findings }
+}
+
 fn analyze_program_with_options_sync(
     name: &str,
     path: &Path,
@@ -582,6 +697,7 @@ fn analyze_program_with_options_sync(
     synthesize: bool,
     proof: Option<&std::sync::Mutex<antt::Checks>>,
     progress: Option<(bool, &'static str, &Vec<String>)>,
+    spec: bool,
 ) -> ModuleReport {
     let prove = proof.is_some();
     let mut findings = Vec::new();
@@ -610,7 +726,7 @@ fn analyze_program_with_options_sync(
     let mut inductive = unbounded::analyze_with_smt(name, &induction, lowered.as_ref(), &selected);
     let mut by_control = false;
     if let Some(lowered) = &lowered {
-        (inductive, by_control) = control::settle(name, path, &induction, &selected, inductive, lowered.is_ok());
+        (inductive, by_control) = control::settle(name, path, &induction, &selected, inductive, lowered.is_ok(), spec);
     }
     findings.extend(inductive);
     if proof.is_some() {
@@ -664,7 +780,7 @@ pub(crate) fn prove_claims(name: &str, path: &Path, program: &Program, selected:
     let induction = translation_val::discharge(name, program, &mut findings);
     let lowered = unbounded::lower_program_with_variants(&induction, selected);
     let scalar = unbounded::analyze_with_smt(name, &induction, Some(&lowered), selected);
-    findings.extend(control::settle(name, path, &induction, selected, scalar, lowered.is_ok()).0);
+    findings.extend(control::settle(name, path, &induction, selected, scalar, lowered.is_ok(), false).0);
     let answers = claims::answers(&findings, program, selected);
     (findings, answers)
 }
@@ -684,7 +800,7 @@ pub(crate) fn live_z3() -> bool {
 pub(crate) fn inductive(name: &str, program: &Program, selected: &[String]) -> Vec<Finding> {
     let lowered = unbounded::lower_program_with_variants(program, selected);
     let scalar = unbounded::analyze_with_smt(name, program, Some(&lowered), selected);
-    control::settle(name, Path::new(""), program, selected, scalar, lowered.is_ok()).0
+    control::settle(name, Path::new(""), program, selected, scalar, lowered.is_ok(), false).0
 }
 
 #[cfg(test)]
@@ -695,7 +811,7 @@ pub fn analyze_program(
     model: MemoryModel,
     synthesize: bool,
 ) -> ModuleReport {
-    analyze_program_with_options_sync(name, path, program, model, synthesize, None, None)
+    analyze_program_with_options_sync(name, path, program, model, synthesize, None, None, false)
 }
 
 fn json_escape(s: &str) -> String {

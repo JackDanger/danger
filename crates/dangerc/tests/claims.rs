@@ -246,6 +246,38 @@ fn a_claim_names_a_position_by_its_statement() {
 }
 
 #[test]
+fn expects_a_specs_lemma_and_proves_a_split_spec_by_cases() {
+    if !start::live_z3() {
+        return;
+    }
+    let p = Project::new("spec_lemma_split");
+    let source = "param N: u64 = 3;
+spec Two {
+    var x: u64 = 0;
+    var y: u64 = 0;
+    action up() when x < N { x += 1; y += 1; }
+    invariant le: y <= N;
+    lemma same: x == y;
+}
+spec Split {
+    var s: [u64; 2] = [0; 2];
+    action step(k: u64 in 0..2) when s[0] < 2 split on s[0] in 0..2 {
+        if s[0] == 0 { s[0] = 1; s[1] = 1; } else { s[0] = 2; s[1] = 2; }
+    }
+    invariant bounded: s[1] <= 2;
+    lemma tied: s[0] == s[1];
+}
+expect [] => proved same;
+expect [] => proved tied;
+expect [] => proved bounded;
+";
+    let tested = p.run(source, &["test"]);
+    assert_eq!(tested.code, 0, "{}", tested.text);
+    let checked = p.run(source, &["check", "--spec", "Split", "--prove"]);
+    assert_eq!(checked.code, 0, "{}", checked.text);
+}
+
+#[test]
 fn an_acceptance_excuses_a_gap_and_goes_stale_with_it() {
     let p = Project::new("accept");
     let accepts: String = ["small", "panic", "overflow", "deadlock", "leak"].map(|id| format!("accept {id}: \"why {id}\";\n")).concat();

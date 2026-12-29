@@ -5,7 +5,7 @@
 //! the claims ([`infer`]). A construct without an exact meaning is refused by line.
 
 mod beside;
-mod cases;
+pub(super) mod cases;
 mod cover;
 mod eval;
 mod facts;
@@ -82,10 +82,10 @@ pub(crate) fn proves_spec(name: String) {
 ///
 /// A program with accesses weaker than `seqcst` is read as it stands first. What that leaves open is
 /// tried with its words in one order, if no two such accesses race.
-pub(super) fn settle(module: &str, path: &Path, program: &Program, selected: &[String], scalar: Vec<Finding>, lowered: bool) -> (Vec<Finding>, bool) {
+pub(super) fn settle(module: &str, path: &Path, program: &Program, selected: &[String], scalar: Vec<Finding>, lowered: bool, spec: bool) -> (Vec<Finding>, bool) {
     let saved = races::saved(Book::load(path).and_then(|b| b.select(selected)).as_ref());
     let copied = |copy: Program| {
-        let (mut findings, by_control) = settle_as(module, path, &copy, selected, Vec::new(), true);
+        let (mut findings, by_control) = settle_as(module, path, &copy, selected, Vec::new(), true, spec);
         races::within(&copy, &mut findings);
         races::explained(&mut findings);
         (findings, by_control)
@@ -93,7 +93,7 @@ pub(super) fn settle(module: &str, path: &Path, program: &Program, selected: &[S
     if let Some(copy) = saved.then(|| races::in_order(program, selected)).flatten() {
         return copied(copy);
     }
-    let found = settle_as(module, path, program, selected, scalar, lowered);
+    let found = settle_as(module, path, program, selected, scalar, lowered, spec);
     if found.0.iter().all(|f| f.subject.is_none() && f.severity != super::Severity::Error) {
         return found;
     }
@@ -110,6 +110,7 @@ fn settle_as(
     selected: &[String],
     scalar: Vec<Finding>,
     lowered: bool,
+    spec: bool,
 ) -> (Vec<Finding>, bool) {
     let follows = super::claims::follows_steps(program);
     let scalar = if program.invariants.is_empty() || !follows { Vec::new() } else { scalar };
@@ -117,8 +118,8 @@ fn settle_as(
     let ordered = follows && !relates_weak(&steps::selected(program, selected), lowered);
     let book = Book::load(path);
     let seeds = book.as_ref().and_then(|b| b.select(selected));
-    let job = Job { path, seeds: seeds.as_ref(), ..Job::new(module, program, selected, solver::scale(BUDGET)) };
-    let declared = program.in_order || !program.transitions.is_empty() || (!program.invariants.is_empty() && (failed || !ordered));
+    let job = Job { path, seeds: seeds.as_ref(), spec, ..Job::new(module, program, selected, solver::scale(BUDGET)) };
+    let declared = spec || program.in_order || !program.transitions.is_empty() || (!program.invariants.is_empty() && (failed || !ordered));
     let mut all = match Attempts::new(&job) {
         Ok(all) => all,
         Err(halt) => {
@@ -254,11 +255,13 @@ struct Job<'j> {
     most: u64,
     /// The named parameter set, for the commands that a report prints.
     model: Option<&'j str>,
+    /// Proving a lowered spec, where lemmas are also certified as claims.
+    spec: bool,
 }
 
 impl<'j> Job<'j> {
     fn new(module: &'j str, program: &'j Program, selected: &'j [String], budget: u64) -> Self {
-        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, most: budget, model: None }
+        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, most: budget, model: None, spec: false }
     }
 }
 
@@ -547,7 +550,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
         let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _ } = self;
-        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _ } = job;
+        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _, spec: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
         format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
     }
@@ -1719,7 +1722,7 @@ fn report(
             None if goal.given => Finding::info(module, analysis, line, format!("{noun} `{}`: assumed, since an earlier run of this file proved it", goal.name)),
             None => {
                 let finding = Finding::pass(module, analysis, line, format!("{noun} `{}`: {scope} (z3)", goal.name));
-                if analysis != "lemma" {
+                if analysis != "lemma" || job.spec {
                     finding.certified(certificate(goal, program, selected, system, outcome, overflow))
                 } else {
                     finding
