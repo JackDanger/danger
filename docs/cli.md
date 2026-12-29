@@ -222,7 +222,11 @@ specification. Each process instance represents one operation. Choose the
 edge where its effect first becomes visible.
 
 - `#[linearizable(worker => increment)]` requires `worker` to perform the
-  enabled `increment()` action at completion. In
+  enabled `increment()` action at completion: the step in which its code
+  returns. Under `--fine` a lock is released by a later step of its own, so
+  a call whose effect is its last locked block linearizes in that block's
+  step, and the release that follows must leave the mapped state unchanged.
+  In
   [the counter](../examples/linear_counter.dg), a skipped increment
   stutters and a double increment matches another action. Plain refinement
   permits both, but the specified operation rejects them.

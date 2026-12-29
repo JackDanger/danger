@@ -349,7 +349,7 @@ pub fn generated(
         let point = before.__point_{label} == 0 && after.__point_{label} == 1;"#).unwrap();
                     format!("{proc} at {label}")
                 } else {
-                    out.push_str("        let point = !before.done() && after.done();\n");
+                    out.push_str("        let point = !before.returned() && after.returned();\n");
                     format!("completion of {proc}")
                 };
                 writeln!(out, r#"        if point {{
@@ -460,6 +460,10 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     } else {
         out.push_str("    pub fn done(&self) -> bool { self.pc == __DONE }\n");
     }
+    // Whether the call has returned: its code is done, though deferred unlocks and sends may still
+    // be pending. Those release a lock or deliver a message after the body's last step, so a
+    // completion linearization point is the step that returns, not the one that drains them.
+    out.push_str("    pub fn returned(&self) -> bool { self.pc == __DONE }\n");
     writeln!(out, "    pub fn started(&self) -> bool {{ self.pc != {entry} }}").unwrap();
     out.push_str("    pub fn panicked(&self) -> bool { false }\n");
 

@@ -3077,6 +3077,45 @@ fn linearization_matches_the_worker_identity_and_result_at_the_label() {
 }
 
 #[test]
+fn linearization_at_completion_is_the_return_not_the_deferred_unlock() {
+    // Under `--fine` (and when liveness splits locks) a lock is released by a later transition
+    // of its own. A call whose effect is its last locked block returns in that block's step; the
+    // unlock that follows must not be taken for the completion, or the effect lands outside
+    // every linearization point. `danger test` runs both atomicity modes.
+    let p = Project::new("linear_unlock");
+    p.file("locked.dg", r#"
+        variant early;
+        shared cell: Mutex<[u64; 2]> = [0; 2];
+        proc writer[i in 0..2] {
+            lock b = cell {
+                if early { b[i] = 1; }
+            }
+            lock b = cell {
+                b[i] = 1;
+            }
+        }
+        proc reader {
+            lock b = cell { let _seen: u64 = b[0]; }
+        }
+        spec Slots {
+            var slot: [u64; 2] = [0; 2];
+            action set(k: usize in 0..2usize) when slot[k] == 0 { slot[k] = 1; }
+            action look() {}
+        }
+        #[linearizable(writer => set(i), reader => look)]
+        refines Slots { slot: *cell }
+        expect [] => pass;
+        expect [early] => violates Slots;
+    "#);
+    let out = stdout(p.run(&["test", "locked.dg"]));
+    assert!(out.contains("default       fine    pass"), "{out}");
+    let run = p.run(&["check", "locked.dg", "--fine", "--variant", "early"]);
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{out}");
+    assert!(out.contains("abstract state changed outside a linearization point"), "{out}");
+}
+
+#[test]
 fn linearization_rejects_missing_or_repeated_points_even_when_the_action_stutters() {
     let p = Project::new("linear_visits");
     p.file("visit.dg", r#"
