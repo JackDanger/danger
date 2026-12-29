@@ -553,6 +553,14 @@ pub(crate) fn start_analysis(
             println!("warning: {}", finding.message);
         }
     }
+    if inv.optimize && failure.is_none() {
+        if let Some(out_path) = &inv.output {
+            let pfacts = analysis.report.emit_proof_facts();
+            if let Err(e) = std::fs::write(out_path, &pfacts) {
+                eprintln!("danger: cannot write {}: {e}", out_path.display());
+            }
+        }
+    }
     let failure = failure?;
     if inv.json {
         super::brief::emit(&format!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"outcome\":\"refused\",\"verdict\":null,\"exit_code\":{REFUSED},\"error\":{},\"formal\":{}}}",

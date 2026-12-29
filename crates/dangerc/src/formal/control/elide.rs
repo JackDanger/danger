@@ -177,16 +177,35 @@ pub fn elide_proved_checks(
     report: &ContractReport,
     rustc: bool,
 ) -> ElisionResult {
-    lower(source, program, &eligible_for_elision(program, report), rustc, true)
+    lower(source, program, &eligible_for_elision(program, report), rustc, true, true)
+}
+
+/// Lowers proved slice bounds checks for the Rattle + `mir-llvm` backend while
+/// preserving raw `+`/`-`/`*` operators so `mir-llvm --proof-facts` can emit
+/// `add`/`sub`/`mul nsw/nuw` directly (instead of discarding no-overflow proofs
+/// via `.wrapping_*` helper calls).
+pub fn elide_proved_for_mir_llvm(
+    source: &str,
+    program: &Program,
+    report: &ContractReport,
+) -> ElisionResult {
+    lower(source, program, &eligible_for_elision(program, report), false, true, false)
 }
 
 /// The workspace linker proved names in a different namespace. Only the
 /// closed, precondition-free projection rules can cross that boundary.
 pub(crate) fn project_workspace(source: &str, program: &Program, eligible: &BTreeSet<String>) -> ElisionResult {
-    lower(source, program, eligible, true, false)
+    lower(source, program, eligible, true, false, false)
 }
 
-fn lower(source: &str, program: &Program, eligible: &BTreeSet<String>, rustc: bool, arithmetic: bool) -> ElisionResult {
+fn lower(
+    source: &str,
+    program: &Program,
+    eligible: &BTreeSet<String>,
+    rustc: bool,
+    arithmetic: bool,
+    rewrite_wrapping: bool,
+) -> ElisionResult {
     if eligible.is_empty() {
         return ElisionResult {
             source: source.to_owned(),
@@ -234,7 +253,11 @@ fn lower(source: &str, program: &Program, eligible: &BTreeSet<String>, rustc: bo
             } else {
                 (body_src.to_owned(), 0)
             };
-            let (rewritten_body, arith_ops) = rewrite_body_arithmetic(&indexed_body);
+            let (rewritten_body, arith_ops) = if rewrite_wrapping {
+                rewrite_body_arithmetic(&indexed_body)
+            } else {
+                (indexed_body, 0)
+            };
             let ops = idx_ops + arith_ops;
             if ops == 0 {
                 continue;

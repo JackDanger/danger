@@ -283,6 +283,29 @@ impl VerifyReport {
             .chain(self.cross_module_findings.iter())
     }
 
+    /// Emit `mir-llvm --proof-facts` lines (`format 1`) from concurrency weak-memory
+    /// ordering synthesis. Any procedure whose synthesized weakest sound orderings
+    /// are all `Relaxed` under the verified memory model is emitted as
+    /// `atomic_order <proc> monotonic` (backed by `ContractElision.antt::atomic_weakening_sound`).
+    pub fn emit_proof_facts(&self) -> String {
+        let mut out = String::from(
+            "# Danger concurrency weak-memory proof facts (mir-llvm --proof-facts)\nformat 1\n",
+        );
+        let mut by_proc: std::collections::BTreeMap<String, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for module in &self.modules {
+            for s in &module.orderings {
+                by_proc.entry(s.proc.clone()).or_default().push(s.weakest_sound);
+            }
+        }
+        for (proc_name, orders) in by_proc {
+            if !orders.is_empty() && orders.iter().all(|o| *o == "relaxed") {
+                out.push_str(&format!("atomic_order {proc_name} monotonic\n"));
+            }
+        }
+        out
+    }
+
     pub fn to_text(&self, synthesize: bool) -> String {
         let mut out = format!("Danger formal analysis  [memory model: {}]\n", self.model.name());
         for module in &self.modules {

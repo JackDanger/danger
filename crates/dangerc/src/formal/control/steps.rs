@@ -1851,10 +1851,18 @@ fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> O
                     break;
                 }
             }
-            // Only a shared primitive slice parameter introduces a fresh length.
-            // Do not treat an unsized value, a mutable borrow, or an array as one.
+            // A shared or mutable primitive slice parameter introduces a fresh length.
+            // Do not treat an unsized value or an array as one.
             let parsed = match &p[colon + 1..] {
                 [amp, open, item, close] if amp.is("&") && open.is("[") && close.is("]") => {
+                    match parse_ty(&item.text) {
+                        elem @ (Ty::Int(..) | Ty::Bool) => Ty::Slice(Box::new(elem)),
+                        _ => Ty::Unknown(render(ty)),
+                    }
+                }
+                [amp, mut_kw, open, item, close]
+                    if amp.is("&") && mut_kw.is("mut") && open.is("[") && close.is("]") =>
+                {
                     match parse_ty(&item.text) {
                         elem @ (Ty::Int(..) | Ty::Bool) => Ty::Slice(Box::new(elem)),
                         _ => Ty::Unknown(render(ty)),

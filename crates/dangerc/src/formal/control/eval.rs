@@ -1455,6 +1455,12 @@ impl<'w> Eval<'w> {
                 let v = self.word(v, line)?;
                 Ok(Val::Words { elem, len, words: self.terms.store(words, index, v) })
             }
+            (Step::Index(index), Val::Slice { elem, len, words }) if steps.len() == 1 => {
+                let index = self.int(index.clone(), 64, line)?;
+                let v = self.coerce(v, &elem, line)?;
+                let v = self.word(v, line)?;
+                Ok(Val::Slice { elem, len, words: self.terms.store(words, index, v) })
+            }
             _ => refuse(line, "this assignment target"),
         }
     }
@@ -3714,7 +3720,14 @@ impl<'w> Eval<'w> {
                 }
                 Ok(Val::Array(out))
             }
-            Val::Slice { elem, .. } => Ok(self.fresh(&Ty::Slice(Box::new(elem.clone())), name)),
+            Val::Slice { elem, len, .. } => match scalar_of(elem) {
+                Some(sort) => Ok(Val::Slice {
+                    elem: elem.clone(),
+                    len: *len,
+                    words: self.terms.fresh(name, Sort::Array(sort)),
+                }),
+                None => refuse(line, format!("cannot havoc slice `{name}`")),
+            },
             Val::Words { elem, len, .. } => match scalar_of(elem) {
                 Some(sort) => Ok(Val::Words {
                     elem: elem.clone(),

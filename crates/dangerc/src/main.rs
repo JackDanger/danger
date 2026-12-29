@@ -1378,7 +1378,11 @@ fn prove_program_contracts(
         if let Some(out_path) = &invocation.output {
             let text = source.ok_or("--output requires one Rust source file")?;
             let stripped = cargo::contracts::strip_attributes(text)?;
-            let elided = formal::control::elide::elide_proved_checks(&stripped, program, &report, false);
+            let elided = if invocation.backend == Some(Backend::Rustc) {
+                formal::control::elide::elide_proved_checks(&stripped, program, &report, true)
+            } else {
+                formal::control::elide::elide_proved_for_mir_llvm(&stripped, program, &report)
+            };
             if let Some(parent) = out_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)
