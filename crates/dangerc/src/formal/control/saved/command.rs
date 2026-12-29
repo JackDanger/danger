@@ -697,7 +697,7 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
             blocks.push(Block { variants: request.variants.clone(), claim: name.into(), held: report.held.clone(), given: Vec::new(), facts: mine.clone(), solver: Some(super::solver()) });
         }
     }
-    let blocks = in_general(request, job, blocks);
+    let blocks = in_general(request, job, blocks, &report.refused);
     out.facts = blocks.iter().map(|b| (b.claim.clone(), b.facts.iter().map(|f| f.text.clone()).collect())).collect();
     keep(request, &mut out, book.unwrap_or_default(), blocks)?;
     Ok(out)
@@ -727,10 +727,13 @@ pub fn wider(program: &Program, facts: &ByClaim) -> Vec<ByClaim> {
     out
 }
 
-/// The same proofs with [`wider`] facts, if those still prove the claims.
-fn in_general(request: &Request, job: &Job<'_>, blocks: Vec<Block>) -> Vec<Block> {
+/// The same proofs with [`wider`] facts, if those still prove the claims. Those `refused` do not.
+fn in_general(request: &Request, job: &Job<'_>, blocks: Vec<Block>, refused: &[BTreeSet<String>]) -> Vec<Block> {
     let facts: ByClaim = blocks.iter().map(|b| (b.claim.clone(), b.facts.clone())).collect();
     for wide in wider(job.program, &facts) {
+        if refused.contains(&super::super::texts(&wide)) {
+            continue;
+        }
         let written: Vec<Block> = blocks.iter().map(|b| Block { facts: wide[&b.claim].clone(), ..b.clone() }).collect();
         let book = Book { blocks: written.clone(), problems: Vec::new() };
         let seeds = book.select(&request.variants);

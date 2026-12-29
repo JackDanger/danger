@@ -638,9 +638,25 @@ impl<'s, 'a> Search<'s, 'a> {
     }
 }
 
+/// When the part of an attempt that runs now began, for [`super::solver::tracing`].
+struct Phase(Option<std::time::Instant>);
+
+impl Phase {
+    fn new() -> Phase {
+        Phase(super::solver::tracing().then(std::time::Instant::now))
+    }
+
+    fn ends(&mut self, part: &str) {
+        let Some(began) = &mut self.0 else { return };
+        eprintln!("danger prove: {part}: {:.0} ms", began.elapsed().as_secs_f64() * 1e3);
+        *began = std::time::Instant::now();
+    }
+}
+
 impl Search<'_, '_> {
     fn go(&mut self, overflow: Overflow, plan: &Plan, mut failures: BTreeMap<usize, Failure>) -> Result<Outcome, Halt> {
         let system = self.system;
+        let mut phase = Phase::new();
         self.rechecks = matches!(&plan.source, Source::Given(facts) if facts.is_empty());
         // How many guesses at the front of the pool are proved by themselves.
         let mut firm = 0;
@@ -757,12 +773,14 @@ impl Search<'_, '_> {
             }
         };
         let alone = matches!(plan.source, Source::Outline { helped: false });
+        phase.ends("guesses");
         let mut cases = self.cases(&pool, overflow, alone)?;
         let start = self.start(&pool, overflow)?;
         let mut alive: Vec<bool> = vec![true; pool.len()];
         let covers = if system.world.mail.families.is_empty() { Vec::new() } else { messages::covers(&pool) };
         let mut proving: Vec<bool> = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
         self.possible(&start)?;
+        phase.ends("building the steps");
         let mut round = 0;
         if alone {
             self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
@@ -771,13 +789,16 @@ impl Search<'_, '_> {
             if !alone {
                 self.settle(&start, &cases, &mut alive, &covers, &proving, firm)?;
             }
+            phase.ends("settling the guesses");
             let alive = standing(&alive, &covers);
             if round == 0 && !system.world.mail.families.is_empty() {
                 self.focus(&mut cases, &pool, &alive, &proving, overflow)?;
             }
+            phase.ends("focusing");
             let names = std::mem::take(&mut self.names);
             let broken = self.broken(&start, &cases, &alive, &proving, (plan.say != Say::Names).then_some((&names, plan.say == Say::Steps)));
             self.names = names;
+            phase.ends("checking the claims");
             let broken = broken?;
             if broken.is_empty() {
                 break;
@@ -809,6 +830,7 @@ impl Search<'_, '_> {
         } else {
             builtins.iter().flat_map(|b| b.gaps.iter().filter_map(|g| Some((g.line?, g.kind?)))).collect()
         };
+        phase.ends("overflow and panic");
         let complete = failures.keys().all(|g| self.goals[*g].helper);
         let facts = if let (Some(most), true) = (plan.reduce, complete) {
             let names = std::mem::take(&mut self.names);
@@ -820,6 +842,7 @@ impl Search<'_, '_> {
         } else {
             None
         };
+        phase.ends("what to save");
         let helpers = pool.into_iter().zip(alive).filter(|(_, alive)| *alive).map(|(fact, _)| fact).collect();
         Ok(Outcome { failures, helpers, open, facts, builtins })
     }
