@@ -146,6 +146,48 @@ fn an_audit_agrees_with_a_check_of_every_broken_program() {
     }
 }
 
+/// Writes every broken program out, and holds a check of that file against the audit's own answer.
+fn written_agrees(name: &str, text: &str) -> usize {
+    let dir = Dir::new("written");
+    let whole = source(&dir.0, name, text);
+    let quick = |source: &Source| audit(source, &Request { file: source.file.clone(), quick: true, ..Request::default() });
+    let found = quick(&whole).unwrap();
+    assert!(found.stopped.is_none(), "{name}: {:?}", found.stopped);
+    let mut program = helpers::with_sources(&whole.program, &whole.file).unwrap().for_build(Only::Model);
+    program.apply_model(found.model.as_deref()).unwrap();
+    let (symbols, mut infos) = sema::analyze(&program).unwrap();
+    let broken = breaks::all(&program, &symbols, &mut infos, &found.variants, true);
+    let writer = written::Writer { text: &whole.text, broken: &broken, symbols: &symbols };
+    let mut compared = 0;
+    for (k, made) in broken.breaks.iter().enumerate() {
+        let finding = found.findings.iter().find(|f| f.made.id == made.id).unwrap();
+        let apart = ["_held_", "_unlocked_", "_stale_", "_short_"].iter().any(|kind| made.id.contains(kind));
+        if apart || matches!(finding.status, Status::Undecided | Status::Refused) {
+            continue;
+        }
+        let Some(text) = writer.file(k + 1) else {
+            let process = made.id.split('_').nth(1).unwrap();
+            assert!(whole.text.contains(&format!("machine {process}")), "{name}: {} cannot be written out", made.id);
+            continue;
+        };
+        let one = quick(&source(&dir.0, &format!("{name}_{k}"), &text)).unwrap_or_else(|why| panic!("{name}: {}: {why}\n{text}", made.id));
+        let failed = one.stopped.as_ref().is_some_and(|(how, _, _)| how == "broken");
+        assert_eq!(failed, finding.status == Status::Noticed, "{name}: {} is {:?}, but its file is {:?}\n{text}", made.id, finding.status, one.stopped);
+        compared += 1;
+    }
+    compared
+}
+
+#[test]
+fn a_broken_program_that_is_written_out_does_what_the_audit_says() {
+    let mut compared = 0;
+    for name in ["peterson", "stale_generation", "alternating_bit"] {
+        compared += written_agrees(name, &example(&format!("{name}.dg")));
+    }
+    compared += written_agrees("locked", LOCKED) + written_agrees("decisions", DECISIONS);
+    assert!(compared > 40, "only {compared} breaks");
+}
+
 const LOCKED: &str = "
 shared m: Mutex<u8> = 0;
 shared ready: u8 = 0;

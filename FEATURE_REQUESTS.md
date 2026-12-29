@@ -114,11 +114,14 @@ Where one does not hold yet, the gap is a request below.
 - **Refuse a local that is read after its block.** `proc p { { let x: u8 = load a; } store a = x; }` passes
   `danger check`, which reads the last value of `x`, while `danger build` says that `x` is not in scope. No
   program that builds is judged wrongly. Done when `check`, `test`, `audit` and `prove` give the build's answer.
-- **Audit unwinding models.** `danger audit` refuses a model that catches panics, or that calls code of its
-  package, because only the MIR explorer runs those. It would have to check each broken program there, as
-  `crates/dangerc/src/audit/tests.rs` does with the local checker. That needs a Danger build of Rattle, and
-  no released one is trusted yet (see `crates/dangerc/src/covered.rs`). Done when
-  `danger audit examples/unwind_worker.dg` answers as an ordinary check of each broken program does.
+- **Audit models that call their package.** `danger audit` refuses a model that calls code of its package, and
+  leaves a break in a `machine` that catches panics undecided. Each broken program is a file, which
+  `crates/dangerc/src/audit/written.rs` writes, so it would have to take the model's place in a copy of the
+  package. Done when `danger audit examples/mixed_cargo` answers as a check of each broken program does.
+- **Agree on `at(..)` behind a lock.** After `lock g = m { b = 2; } label here;` a process stands at `here`, as the
+  local checker says and `docs/syntax.md` means. The MIR explorer also judges a moment before it, so it reports
+  `p[0].b <= 1 || p[0].at(here)` as broken. `crates/dangerc/tests/support/regions.rs` makes the same mistake
+  (`Code::After`). Done when all three agree in the comparison of `tests/mir_agrees.rs`.
 - **Compare larger models with the MIR explorer.** `crates/dangerc/src/covered.rs` refuses its pass for a
   `struct`, a `machine`, a loop or a closure in a claim, and a weak ordering beside a lock, a mailbox or a
   liveness property. One word with `seqcst` and weaker operations has runs in C++ that the explorer does

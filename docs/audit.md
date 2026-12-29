@@ -140,6 +140,21 @@ messages.
 Neither answer says that a claim would notice a wrong ordering. A model that is judged by `--explorer mir`,
 such as one that relies on acquire and release, is refused by the audit, and nothing measures its claims.
 
+## Programs that catch panics
+
+Only the MIR explorer runs a file with `#![panic(unwind)]`, so the audit writes each broken program to a
+file of its own and checks that as `danger check --explorer mir` does. It needs a Danger build of Rattle.
+The answers say less than those of the local checker:
+
+- **noticed** and **refused** mean what they mean above.
+- **unnoticed** is every other break, also one that makes no difference. `next` names the file with the
+  broken program. Write a claim that it breaks, or accept the break.
+- The process of a `held` break stops at the end of the region, with the lock.
+- A break in a `machine` is **undecided**.
+- There are no suggested claims, and `danger test` runs no quick audit.
+
+A model that calls code of its package is still refused.
+
 ## Claims and variants
 
 The audit also reports a claim that no process can change, one that its type alone makes true, and

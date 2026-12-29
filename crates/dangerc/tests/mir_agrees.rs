@@ -343,3 +343,64 @@ fn a_panic_that_reaches_the_root_of_a_process_fails_unless_the_process_may_panic
         }
     }
 }
+
+/// Both workers add one, though the second panics under the lock behind that, and the last process looks
+/// once both are done.
+const COUNTED: &str = "#![panic(unwind)]
+shared total: Mutex<u8> = 0;
+shared done: u8 = 0;
+proc worker[i in 0..2] {
+    let caught = std::panic::catch_unwind(|| {
+        lock g = total { *g += 1; if i == 1 { panic!(\"late\"); } }
+    });
+    if caught.is_err() { fetch done += 1; } else { fetch done += 1; }
+}
+proc last {
+    load done until |d| d == 2;
+    lock g = total { aux { assert!(*g == 2, \"both\"); } }
+}
+invariant few: done <= 3;
+expect [] => pass;
+";
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn an_audit_of_a_program_that_catches_panics_answers_as_a_check_of_each_broken_program_does() {
+    let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("danger-mir-audit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let counted = dir.join("counted.dg");
+    std::fs::write(&counted, COUNTED).unwrap();
+    let known: [(&Path, &[(&str, &str)]); 2] = [
+        (
+            &home.join("examples/unwind_worker.dg"),
+            &[
+                ("break_worker_unlocked_ledger", "unnoticed"),
+                ("break_worker_held_ledger", "noticed"),
+                ("break_worker_bound_round", "unnoticed"),
+                ("break_auditor_unlocked_ledger", "unnoticed"),
+                ("break_auditor_held_ledger", "noticed"),
+            ],
+        ),
+        (
+            &counted,
+            &[
+                ("break_worker_unlocked_total", "noticed"),
+                ("break_worker_held_total", "noticed"),
+                ("break_worker_split_done", "noticed"),
+                ("break_worker_drop_done", "noticed"),
+                ("break_last_nowait_done", "noticed"),
+                ("break_few_turned_done", "noticed"),
+            ],
+        ),
+    ];
+    for (file, expected) in known {
+        let out = start::with_toolchain().env("DANGER_HOME", &home).env("DANGER_TARGET_DIR", dir.join("target")).args(["audit", "--json"]).arg(file).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        for (id, status) in expected {
+            let found = text.split("{\"id\":").find(|part| part.starts_with(&format!("\"{id}\"")));
+            assert!(found.is_some_and(|part| part.contains(&format!("\"status\":\"{status}\""))), "{id} is not {status}:\n{text}{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

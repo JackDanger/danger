@@ -419,10 +419,16 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
 }
 
 fn gap(request: &Request, f: &Finding) {
-    println!("  {}  {}:{}: {}\n    {}", f.made.id, request.file.display(), f.made.line, f.made.what, f.detail);
+    println!("  {}  {}:{}: {}", f.made.id, request.file.display(), f.made.line, f.made.what);
+    if !f.detail.is_empty() {
+        println!("    {}", f.detail);
+    }
 }
 
 fn run(f: &Finding, first: bool) {
+    if f.run.is_empty() {
+        return;
+    }
     println!("  the run{}:", if first { " with the first" } else { "" });
     let telling: Vec<&Taken> = f.run.iter().enumerate().filter(|(k, t)| !t.changes.is_empty() || k + 1 == f.run.len()).map(|(_, t)| t).collect();
     let shown = &telling[telling.len().saturating_sub(LONGEST_RUN)..];

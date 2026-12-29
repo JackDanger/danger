@@ -1,10 +1,12 @@
 //! `danger audit`: breaks the program on purpose and reports each break that no claim notices.
 
 pub mod breaks;
+mod explored;
 mod gen;
 pub mod lemmas;
 mod mutate;
 pub mod report;
+mod written;
 #[cfg(test)]
 mod tests;
 
@@ -329,12 +331,11 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     }
     source.validate_case(&variants, model.as_deref(), None)?;
     let mut audit = Audit { variants, model, remarks: remarks(&source.program), ..Audit::default() };
+    let _lock = crate::home::lock(&source.crate_dir.join("audit"))?;
     if let Some(why) = crate::cargo::models::reason(&source.program) {
-        let why = format!("{why}, and the local checker follows neither a panic past its process nor code outside the file");
-        audit.stopped = Some(("refused".into(), String::new(), why));
+        explored::audit(source, request, &mut audit, &why)?;
         return Ok(audit);
     }
-    let _lock = crate::home::lock(&source.crate_dir.join("audit"))?;
     let mut options = Vec::new();
     if let Some(states) = request.states {
         options.extend(["--max-states".to_string(), states.to_string()]);

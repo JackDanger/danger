@@ -134,6 +134,12 @@ pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[S
     Broken { program: broken, breaks: cutter.breaks, claims: found, orderings: cutter.orderings }
 }
 
+/// The number of the break of an assertion that this name stands for.
+pub fn assertion(claims: &[(usize, String)], name: &str) -> Option<usize> {
+    let place: usize = name.strip_prefix(LATER)?.parse().ok()?;
+    claims.iter().filter(|(_, claim)| claim.is_empty()).nth(place).map(|(number, _)| *number)
+}
+
 /// The constants that the breaks of assertions name.
 pub fn later(claims: &[(usize, String)]) -> String {
     let numbers = claims.iter().filter(|(_, name)| name.is_empty()).enumerate();
