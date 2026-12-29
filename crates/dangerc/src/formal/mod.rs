@@ -474,7 +474,12 @@ impl Analysis {
                                 }
                             }
                             let proof = inv.prove.then_some(antt);
-                            analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof, progress.as_ref().map(|p| (p.0, p.1, &p.2)), spec.is_some())
+                            analyze_program_with_options_sync(
+                                name,
+                                &source.file,
+                                program,
+                                SyncOptions { model, synthesize, proof, progress: progress.as_ref().map(|p| (p.0, p.1, &p.2)), spec: spec.is_some() },
+                            )
                         })
                     })
                     .collect();
@@ -504,7 +509,12 @@ impl Analysis {
                         }
                     }
                     let proof = inv.prove.then_some(&antt);
-                    analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof, progress.as_ref().map(|p| (p.0, p.1, &p.2)), spec.is_some())
+                    analyze_program_with_options_sync(
+                        name,
+                        &source.file,
+                        program,
+                        SyncOptions { model, synthesize, proof, progress: progress.as_ref().map(|p| (p.0, p.1, &p.2)), spec: spec.is_some() },
+                    )
                 })
                 .collect()
         };
@@ -689,16 +699,16 @@ fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[Stri
     ModuleReport { name: name.to_owned(), path: path.to_path_buf(), orderings: Vec::new(), claims: Vec::new(), findings }
 }
 
-fn analyze_program_with_options_sync(
-    name: &str,
-    path: &Path,
-    program: &Program,
+struct SyncOptions<'a> {
     model: MemoryModel,
     synthesize: bool,
-    proof: Option<&std::sync::Mutex<antt::Checks>>,
-    progress: Option<(bool, &'static str, &Vec<String>)>,
+    proof: Option<&'a std::sync::Mutex<antt::Checks>>,
+    progress: Option<(bool, &'static str, &'a Vec<String>)>,
     spec: bool,
-) -> ModuleReport {
+}
+
+fn analyze_program_with_options_sync(name: &str, path: &Path, program: &Program, opts: SyncOptions<'_>) -> ModuleReport {
+    let SyncOptions { model, synthesize, proof, progress, spec } = opts;
     let prove = proof.is_some();
     let mut findings = Vec::new();
     let (wm_findings, orderings) = weak_mem::analyze(name, program, model, synthesize);
@@ -811,7 +821,12 @@ pub fn analyze_program(
     model: MemoryModel,
     synthesize: bool,
 ) -> ModuleReport {
-    analyze_program_with_options_sync(name, path, program, model, synthesize, None, None, false)
+    analyze_program_with_options_sync(
+        name,
+        path,
+        program,
+        SyncOptions { model, synthesize, proof: None, progress: None, spec: false },
+    )
 }
 
 fn json_escape(s: &str) -> String {

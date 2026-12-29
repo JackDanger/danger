@@ -26,9 +26,23 @@ shared b: u8 = 0;
 proc p { loop { fetch a += 1; label mid; fetch b += 1; } }
 invariant lag: b <= a;
 ";
-/// No search finds that this counter stays even: facts read off runs leave signed words out.
-fn even() -> String {
-    TWICE.replace("u32", "i32").replace("n <= 2;", "n != 7;").replace("fetch n += 1;", "loop { fetch n += 2; }").replace("    label up;\n", "")
+/// No search finds that bit 1 of `n` stays clear: the counter steps by 4 and sets bit 0, so its gcd is 1.
+fn clear_bit() -> String {
+    "shared n: i32 = 0;
+proc p[i in 0..2] {
+    loop {
+        fetch n += 4;
+    }
+}
+proc r {
+    loop {
+        fetch n |= 1;
+    }
+}
+invariant two: n != 15;
+expect [] => pass;
+"
+    .into()
 }
 
 const TWICE: &str = "shared n: u32 = 0;
@@ -115,8 +129,8 @@ fn a_proof_is_saved_rechecked_and_kept_current() {
 
 #[test]
 fn a_saved_proof_names_the_solver_that_checked_it() {
-    let dir = Dir::new("solver", &even());
-    dir.prove(&["--try", "n % 2 == 0"], 0);
+    let dir = Dir::new("solver", &clear_bit());
+    dir.prove(&["--try", "(n & 2) == 0"], 0);
     let saved = dir.proof().unwrap();
     let line = saved.lines().find(|l| l.starts_with("solver \"z3 ")).unwrap_or_else(|| panic!("{saved}")).to_owned();
     assert!(!dir.prove(&["--check"], 0).contains("was checked with"), "{saved}");
@@ -231,27 +245,27 @@ fn a_proof_that_counts_processes_is_current_once_saved() {
     assert!(dir.prove(&["--check"], 0).contains("m.proof is current"));
 }
 
-/// No search finds `n % 2 == 0` for this program, so only what the file says can complete the proof.
+/// No search finds `(n & 2) == 0` for this program, so only what the file says can complete the proof.
 #[test]
 fn a_search_starts_from_the_saved_facts_that_still_hold() {
-    let even = even();
-    let dir = Dir::new("seeded", &even);
+    let src = clear_bit();
+    let dir = Dir::new("seeded", &src);
     dir.prove(&["--fresh"], 2);
-    dir.write("m.proof", "proof two { fact n < 4; fact n % 2 == 0; fact n != 6; fact gone == 1; }");
+    dir.write("m.proof", "proof two { fact n < 4; fact (n & 2) == 0; fact n != 6; fact gone == 1; }");
     let kept = dir.prove(&[], 0);
     assert!(kept.contains("every invariant is proved"), "{kept}");
     let saved = dir.proof().unwrap();
-    assert!(saved.contains("fact n % 2 == 0;") && saved.matches("    fact ").count() == 1, "{saved}");
-    dir.write("m.dg", &format!("shared other: u8 = 0;\nproc q {{ store other = 1; }}\n{}", even.replace("expect", "invariant low: other <= 1;\nexpect")));
+    assert!(saved.contains("fact (n & 2) == 0;") && saved.matches("    fact ").count() == 1, "{saved}");
+    dir.write("m.dg", &format!("shared other: u8 = 0;\nproc q {{ store other = 1; }}\n{}", src.replace("expect", "invariant low: other <= 1;\nexpect")));
     assert!(dir.prove(&[], 0).contains("every invariant is proved"));
 }
 
 #[test]
 fn the_end_of_the_json_names_each_claim_that_is_not_proved() {
-    let dir = Dir::new("end", "shared n: i32 = 0;\nshared m: u8 = 0;\nproc p[i in 0..2] { loop { fetch n += 2; store m = 1; } }\ninvariant seven: n != 7;\ninvariant nine: n != 9;\ninvariant fine: m <= 1;\n");
+    let dir = Dir::new("end", "shared n: i32 = 0;\nshared m: u8 = 0;\nproc p[i in 0..2] { loop { if i == 0 { fetch n += 4; } else { fetch n |= 1; } store m = 1; } }\ninvariant seven: n != 7;\ninvariant eleven: n != 11;\ninvariant fine: m <= 1;\n");
     let json = dir.prove(&["--json"], 2);
     let end = json.lines().next().unwrap().split("\"unproved\":").nth(1).unwrap_or_else(|| panic!("{json}"));
-    assert!(end.contains("{\"claim\":\"seven\",\"reason\":\"") && end.contains("{\"claim\":\"nine\",\"reason\":\"") && !end.contains("\"fine\""), "{end}");
+    assert!(end.contains("{\"claim\":\"seven\",\"reason\":\"") && end.contains("{\"claim\":\"eleven\",\"reason\":\"") && !end.contains("\"fine\""), "{end}");
     assert!(end.len() < 1500 && end.ends_with("]}"), "{end}");
 }
 
@@ -323,24 +337,24 @@ fn a_check_reads_the_file_and_never_writes_it() {
 
 #[test]
 fn a_suggested_fact_gets_one_word_for_an_answer() {
-    let dir = Dir::new("try", &even());
+    let dir = Dir::new("try", &clear_bit());
     let stuck = dir.prove(&[], 2);
     assert!(stuck.contains("next: no simple fact rules the step out") && stuck.contains("--try 'FACT'"), "{stuck}");
-    let escaped = dir.prove(&["--try", "n != 5"], 2);
+    let escaped = dir.prove(&["--try", "n != 11"], 2);
     assert!(escaped.contains("not_inductive: it may be true") && escaped.contains("stuck at the step of"), "{escaped}");
-    assert!(escaped.contains("next: danger prove m.dg --try 'n != 5' --try '"), "{escaped}");
+    assert!(escaped.contains("next: danger prove m.dg --try 'n != 11' --try '"), "{escaped}");
     let wrong = dir.prove(&["--try", "n < 4"], 2);
     assert!(wrong.contains("false: this run contradicts it") && wrong.contains("n == 4"), "{wrong}");
-    let placed = dir.prove(&["--try", "!p[1].at(\"fetch n += 2\") || n < 4"], 2);
+    let placed = dir.prove(&["--try", "!p[1].at(\"fetch n += 4\") || n < 4"], 2);
     assert!(placed.contains("false: this run contradicts it"), "{placed}");
     let idle = dir.prove(&["--try", "n >= 0"], 2);
     assert!(idle.contains("insufficient: ") && idle.contains("next: "), "{idle}");
     assert!(dir.prove(&["--try", "missing == 1"], 2).contains("refused: "));
     assert!(dir.prove(&["--try", "n == "], 4).contains("--try 'n == '"));
     assert_eq!(dir.proof(), None);
-    let json = dir.prove(&["--json", "--try", "n % 2 == 0"], 0);
+    let json = dir.prove(&["--json", "--try", "(n & 2) == 0"], 0);
     assert!(json.contains("\"result\":\"completes\"") && json.contains("\"status\":\"settled\"") && json.contains("\"wrote\":\"m.proof\""), "{json}");
-    assert!(dir.proof().unwrap().contains("fact n % 2 == 0;"));
+    assert!(dir.proof().unwrap().contains("fact (n & 2) == 0;"));
     let again = dir.prove(&["--try", "n >= 0"], 0);
     assert!(again.contains("does not need it") && again.contains("unchanged"), "{again}");
     dir.write("m.dg", "param N: u64 = 8;\nmodel { N = 2; }\nshared n: u64 = N;\nproc p { store n = 0; }\ninvariant small: n <= N;\n");
@@ -415,11 +429,20 @@ fn the_proofs_beside_the_examples_are_current() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let all: Vec<PathBuf> = fs::read_dir(examples).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "proof")).collect();
     assert!(!all.is_empty());
-    for proof in all {
-        let model = proof.with_extension("dg");
-        let out = start::prover().arg("prove").arg(&model).arg("--check").output().unwrap();
-        assert!(out.status.success(), "run `danger prove {}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout));
-    }
+    let failures: Vec<String> = std::thread::scope(|s| {
+        let jobs: Vec<_> = all
+            .iter()
+            .map(|proof| {
+                s.spawn(move || {
+                    let model = proof.with_extension("dg");
+                    let out = start::prover().arg("prove").arg(&model).arg("--check").output().unwrap();
+                    (!out.status.success()).then(|| format!("run `danger prove {}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout)))
+                })
+            })
+            .collect();
+        jobs.into_iter().filter_map(|j| j.join().unwrap()).collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Induction needs to know what `a` held at each place of `p`, and a search of all states does not.

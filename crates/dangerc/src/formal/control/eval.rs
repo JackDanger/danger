@@ -1709,17 +1709,17 @@ impl<'w> Eval<'w> {
                     if d == 1 {
                         return wrap(if op == "/" { a } else { self.terms.bv(w, 0) });
                     }
-                    if d.is_power_of_two() {
-                        let out = if op == "/" {
-                            let shift = self.terms.bv(w, u64::from(d.trailing_zeros()));
-                            self.terms.bin("bvlshr", a, shift)
-                        } else {
-                            let mask = self.terms.bv(w, d - 1);
-                            self.terms.bin("bvand", a, mask)
-                        };
-                        return wrap(out);
-                    }
                     if let Some(hi) = self.most(a) {
+                        if d.is_power_of_two() {
+                            let out = if op == "/" {
+                                let shift = self.terms.bv(w, u64::from(d.trailing_zeros()));
+                                self.terms.bin("bvlshr", a, shift)
+                            } else {
+                                let mask = self.terms.bv(w, d - 1);
+                                self.terms.bin("bvand", a, mask)
+                            };
+                            return wrap(out);
+                        }
                         let q_max = hi / d;
                         if q_max <= 256 {
                             let out = if op == "/" {
