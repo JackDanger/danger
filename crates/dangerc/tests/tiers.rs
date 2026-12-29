@@ -66,6 +66,28 @@ fn a_small_model_never_waits_for_the_optimizer() {
     assert!(dir.built("quick") && !dir.built("fast"), "{text}");
 }
 
+/// The same file, not an equal one, so that the second directory cannot have compiled it.
+#[cfg(unix)]
+#[test]
+fn a_checker_is_compiled_once_for_all_directories_that_share() {
+    use std::os::unix::fs::MetadataExt as _;
+    let shared = std::env::var_os("DANGER_SHARED_DIR").filter(|d| !d.is_empty()).map_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("shared"), PathBuf::from);
+    let source = counters(4);
+    let (one, two) = (Dir::new("one", &source), Dir::new("two", &source));
+    let check = |dir: &Dir| dir.ran(start::danger().env("DANGER_SHARED_DIR", &shared), &["check", "m.dg", "--json"]);
+    let files = |dir: &Dir| -> Vec<u64> {
+        let all = fs::read_dir(dir.0.join("cache/danger-build/quick")).unwrap().flatten();
+        all.filter(|f| f.file_name().to_string_lossy().contains("-check")).map(|f| f.metadata().unwrap().ino()).collect()
+    };
+    let (first, second) = (check(&one), check(&two));
+    assert_eq!((first.0, second.0), (0, 0), "{first:?} {second:?}");
+    assert!(files(&one).len() == 1 && files(&one) == files(&two), "{first:?} {second:?}");
+    fs::write(two.0.join("m.dg"), source.replace("a <= 4", "a <= 3")).unwrap();
+    let changed = check(&two);
+    assert_eq!((changed.0, check(&one).0), (1, 0), "{changed:?}");
+    assert!(files(&two).len() == 2 && files(&one).len() == 1, "{changed:?}");
+}
+
 #[test]
 fn a_large_model_is_explored_to_its_end() {
     let dir = Dir::new("large", &counters(600));

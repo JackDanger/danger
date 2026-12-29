@@ -108,7 +108,7 @@ exit. `--allow-slow-storage` makes it go on.
 
 A proof gives up after 15 minutes of wall-clock time and reports the claim undecided. The work limit, not the clock, decides every verdict, so on a slow or busy machine `DANGER_PROVE_GUARD=SECONDS` lets the same proof finish.
 
-What Z3 answered is kept beside the builds, under the exact Z3 program and the exact question, so a proof after an edit asks only what the edit changed. It also keeps which attempts at a proof spent all of their work, for this `danger`, this Z3 and this program, and does not repeat them. `DANGER_PROVE_ANSWERS=off` asks everything, and `verify` asks everything and fails if an answer or such an attempt ends differently from the kept one. Several target directories can share what is kept with `DANGER_SHARED_DIR=DIR`.
+What Z3 answered is kept beside the builds, under the exact Z3 program and the exact question, so a proof after an edit asks only what the edit changed. It also keeps which attempts at a proof spent all of their work, for this `danger`, this Z3 and this program, and does not repeat them. `DANGER_PROVE_ANSWERS=off` asks everything, and `verify` asks everything and fails if an answer or such an attempt ends differently from the kept one. Several target directories can share what is kept with `DANGER_SHARED_DIR=DIR`. They then share compiled checkers too, up to 1 GiB, so a new worktree does not compile again what another has.
 
 ### Shape lint
 

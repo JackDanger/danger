@@ -20,6 +20,8 @@ const KEPT: Duration = Duration::from_secs(600);
 
 /// How long a command waits for the runtime that another one compiles, before it compiles its own.
 const PATIENCE: Duration = Duration::from_secs(120);
+/// How many bytes of checkers all target directories may share.
+const SHARED: u64 = 1 << 30;
 
 /// How well a checker is compiled. What it answers is the same.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,33 +75,70 @@ impl Quick<'_> {
         let dir = self.dir();
         let binary = self.named(&runtime.library.display().to_string(), &text);
         let whole = crate::native_cache::says_all(&text);
-        if whole && binary.is_file() {
-            // Young again, so that nobody forgets it before it starts.
-            let _ = std::fs::File::open(&binary).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        if whole && young(&binary) {
             return Some(Built::Checker(binary, String::new()));
+        }
+        if let Some(kept) = Common::of(self.shared).filter(|_| whole) {
+            return self.common(&kept, &runtime, &text, &dir, binary);
         }
         let own = Own::new(&dir)?;
         let made = own.0.join("checker");
-        let build = |runtime: &Runtime| self.rustc(runtime, self.source).arg("-C").arg("strip=debuginfo").arg("-o").arg(&made).output().ok();
-        let mut output = build(&runtime)?;
-        let mut said = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() && OTHER_COMPILER.iter().any(|code| said.contains(code)) {
-            runtime.compile(self.runtime)?;
-            output = build(&runtime)?;
-            said = String::from_utf8_lossy(&output.stderr).into_owned();
-        }
-        if !output.status.success() {
-            return Some(Built::Refused(said));
-        }
+        let said = match self.compile(&runtime, self.source, &made)? {
+            Ok(said) => said,
+            Err(said) => return Some(Built::Refused(said)),
+        };
         self.forget_older(&dir);
         std::fs::rename(&made, &binary).ok()?;
         Some(Built::Checker(binary, said))
     }
 
+    /// Compiles `source` into `made`. What the compiler said, as an error if it refused.
+    fn compile(&self, runtime: &Runtime, source: &Path, made: &Path) -> Option<Result<String, String>> {
+        let build = || self.rustc(runtime, source).arg("-C").arg("strip=debuginfo").arg("-o").arg(made).output().ok();
+        let mut output = build()?;
+        let mut said = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() && OTHER_COMPILER.iter().any(|code| said.contains(code)) {
+            runtime.compile(self.runtime)?;
+            output = build()?;
+            said = String::from_utf8_lossy(&output.stderr).into_owned();
+        }
+        Some(if output.status.success() { Ok(said) } else { Err(said) })
+    }
+
+    /// The checker that all target directories share, compiled if there is none, under the name
+    /// `binary` in this one. It is compiled from a copy of its source beside it, because a program
+    /// says where its source is when it panics, and that must not be some other project.
+    fn common(&self, kept: &Common, runtime: &Runtime, text: &str, dir: &Path, binary: PathBuf) -> Option<Built> {
+        let key = self.key(&runtime.library.display().to_string(), text);
+        let checker = kept.0.join(format!("{}{}", &key[..32], std::env::consts::EXE_SUFFIX));
+        if !young(&checker) {
+            let own = Own::new(&kept.0)?;
+            let (copy, source, made) = (own.0.join("source"), kept.0.join(format!("{}.rs", &key[..32])), own.0.join("checker"));
+            std::fs::write(&copy, text).and_then(|()| std::fs::rename(&copy, &source)).ok()?;
+            match self.compile(runtime, &source, &made)? {
+                Ok(said) if said.is_empty() => {}
+                // The next target directory should hear it too.
+                Ok(said) => {
+                    std::fs::create_dir_all(dir).and_then(|()| std::fs::rename(&made, &binary).or_else(|_| std::fs::copy(&made, &binary).map(drop))).ok()?;
+                    return Some(Built::Checker(binary, said));
+                }
+                Err(said) => return Some(Built::Refused(said)),
+            }
+            kept.make_room();
+            std::fs::rename(&made, &checker).ok()?;
+        }
+        self.forget_older(dir);
+        let linked = std::fs::create_dir_all(dir).and_then(|()| std::fs::hard_link(&checker, &binary)).is_ok() || binary.is_file();
+        Some(Built::Checker(if linked { binary } else { checker }, String::new()))
+    }
+
     /// The name says all that went into the file, so two commands never disagree about it.
     fn named(&self, built_with: &str, text: &str) -> PathBuf {
-        let key = sha256_bytes(format!("{built_with}\n{:?}\n{}\n{text}", self.options(), self.variants.join("\n")).as_bytes());
-        self.dir().join(format!("{}-{}{}", self.name, &key[..16], std::env::consts::EXE_SUFFIX))
+        self.dir().join(format!("{}-{}{}", self.name, &self.key(built_with, text)[..16], std::env::consts::EXE_SUFFIX))
+    }
+
+    fn key(&self, built_with: &str, text: &str) -> String {
+        sha256_bytes(format!("{built_with}\n{:?}\n{}\n{text}", self.options(), self.variants.join("\n")).as_bytes())
     }
 
     /// Keeps what Cargo built under such a name, since Cargo has one for all variants.
@@ -151,6 +190,48 @@ impl Quick<'_> {
             let name = file.file_name();
             if name.to_string_lossy().strip_prefix(self.name).is_some_and(|rest| rest.starts_with('-')) && old(&file) {
                 let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+}
+
+/// Whether this file is there. If so it is young again, so that nobody forgets it before it starts.
+fn young(file: &Path) -> bool {
+    std::fs::File::open(file).map(|f| f.set_modified(std::time::SystemTime::now())).is_ok()
+}
+
+/// Where the checkers are that several target directories share, each named by all that went into it.
+struct Common(PathBuf);
+
+impl Common {
+    /// None unless the user named a place to share, since nobody else would find them.
+    fn of(shared: &Path) -> Option<Common> {
+        std::env::var_os("DANGER_SHARED_DIR").is_some_and(|d| !d.is_empty()).then(|| Common(shared.join("checkers")))
+    }
+
+    /// Forgets those that were not used for longest, once there are too many, but none that some
+    /// command may be about to start.
+    fn make_room(&self) {
+        let mut all: Vec<(Duration, u64, PathBuf)> = std::fs::read_dir(&self.0)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|file| {
+                let data = file.metadata().ok().filter(std::fs::Metadata::is_file)?;
+                Some((data.modified().ok()?.elapsed().unwrap_or_default(), data.len(), file.path()))
+            })
+            .collect();
+        let mut bytes: u64 = all.iter().map(|(_, n, _)| n).sum();
+        if bytes <= SHARED {
+            return;
+        }
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        for (age, size, file) in all {
+            if bytes <= SHARED / 4 * 3 || age <= KEPT {
+                break;
+            }
+            if std::fs::remove_file(file).is_ok() {
+                bytes -= size;
             }
         }
     }
