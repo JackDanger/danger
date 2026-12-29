@@ -361,16 +361,17 @@ fn attribute_groups(attrs: &[Token]) -> Vec<Tokens> {
     groups
 }
 
-/// Parses a single `#[requires(EXPR)]`, `#[ensures(EXPR)]`, `#[ensures(|ret| EXPR)]`, or
-/// `#[decreases(EXPR)]` attribute group. Returns `Ok(true)` if the group was consumed as a
-/// function contract attribute (and should therefore be stripped from emitted Rust).
+/// Parses a single `#[requires(EXPR)]`, `#[ensures(EXPR)]`, `#[ensures(|ret| EXPR)]`,
+/// `#[decreases(EXPR)]`, or `#[antt_proof("path/to/File.antt::theorem_name")]` attribute group.
+/// Returns `Ok(true)` if the group was consumed as a function contract attribute (and should
+/// therefore be stripped from emitted Rust).
 fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract) -> Result<bool> {
     // Expect `# [ name ( ... ) ]`.
     if group.len() < 4 || !group[0].is("#") || !group[1].is("[") || !group.last().is_some_and(|t| t.is("]")) {
         return Ok(false);
     }
     let name = group[2].text.as_str();
-    if !matches!(name, "requires" | "ensures" | "decreases") {
+    if !matches!(name, "requires" | "ensures" | "decreases" | "antt_proof") {
         return Ok(false);
     }
     let line = group[2].line;
@@ -399,6 +400,35 @@ fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract) -> Result<
             } else {
                 contract.ensures.push(EnsuresClause { ret: "result".to_owned(), expr: inner.to_vec(), line });
             }
+        }
+        "antt_proof" => {
+            if inner.len() != 1 || inner[0].kind != Kind::Literal {
+                return Err(Error::at(
+                    line,
+                    "`#[antt_proof(\"path/to/File.antt::theorem_name\")]` expects a single string literal",
+                ));
+            }
+            let Some(spec) = crate::cargo::unquote(&inner[0].text) else {
+                return Err(Error::at(
+                    line,
+                    "`#[antt_proof(\"path/to/File.antt::theorem_name\")]` expects a quoted string literal",
+                ));
+            };
+            let Some((raw_path, raw_thm)) = spec.rsplit_once("::") else {
+                return Err(Error::at(
+                    line,
+                    "`#[antt_proof(\"...\")]` must have the form `\"path/to/File.antt::theorem_name\"`",
+                ));
+            };
+            let path = raw_path.trim().to_owned();
+            let theorem = raw_thm.trim().to_owned();
+            if path.is_empty() || theorem.is_empty() {
+                return Err(Error::at(
+                    line,
+                    "`#[antt_proof(\"...\")]` requires both a non-empty `.antt` path and a theorem name",
+                ));
+            }
+            contract.antt_proof = Some(AnttProofRef { path, theorem, line });
         }
         _ => unreachable!(),
     }
@@ -841,7 +871,7 @@ impl Parser {
         if !contract.is_empty() && keyword != "fn" {
             return Err(Error::at(
                 start_line,
-                format!("`#[requires]`, `#[ensures]`, and `#[decreases]` only apply to `fn` items, not `{keyword}`"),
+                format!("`#[requires]`, `#[ensures]`, `#[decreases]`, and `#[antt_proof]` only apply to `fn` items, not `{keyword}`"),
             ));
         }
         let inlined = keyword == "fn" && name.as_ref().is_some_and(|n| self.functions.get(n).is_some());

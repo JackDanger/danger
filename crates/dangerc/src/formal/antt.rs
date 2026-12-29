@@ -407,6 +407,73 @@ impl Checker {
             .map_err(|e| format!("failed to run AnTT at {}: {e}", self.bin.display()))?;
         report::check(output, &dir.0, name, files, source)
     }
+
+    fn check_contract_file(&self, file_path: &Path, text: &str) -> Result<(), String> {
+        let dir = Scratch::new().map_err(|e| format!("cannot create AnTT work directory: {e}"))?;
+        let src = dir.0.join("src");
+        let (project_name, target_file) = if let Some(parent) = file_path.parent() {
+            let has_project = parent.join("Lib.antt").is_file()
+                || parent
+                    .parent()
+                    .is_some_and(|p| p.join("antt-project.json").is_file());
+            if has_project {
+                let project = Project::read(parent)?;
+                for (relative, bytes) in &project.files {
+                    let dst = src.join(relative);
+                    fs::create_dir_all(dst.parent().unwrap())
+                        .and_then(|()| fs::write(&dst, bytes))
+                        .map_err(|e| format!("cannot stage {}: {e}", relative.display()))?;
+                }
+                let fname = file_path
+                    .file_name()
+                    .ok_or_else(|| format!("invalid AnTT file path {}", file_path.display()))?;
+                (project.name, src.join(fname))
+            } else {
+                let stem = file_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| identifier(s))
+                    .unwrap_or("ContractProof");
+                let mod_file = src.join(format!("{stem}.antt"));
+                fs::create_dir_all(&src)
+                    .and_then(|()| fs::write(&mod_file, text))
+                    .and_then(|()| fs::write(src.join("Lib.antt"), format!("pub mod {stem}\n")))
+                    .map_err(|e| format!("cannot stage {}: {e}", file_path.display()))?;
+                ("danger_contract_proof".to_owned(), mod_file)
+            }
+        } else {
+            let mod_file = src.join("ContractProof.antt");
+            fs::create_dir_all(&src)
+                .and_then(|()| fs::write(&mod_file, text))
+                .and_then(|()| fs::write(src.join("Lib.antt"), "pub mod ContractProof\n"))
+                .map_err(|e| format!("cannot stage {}: {e}", file_path.display()))?;
+            ("danger_contract_proof".to_owned(), mod_file)
+        };
+        let lib = json_escape(self.lib.to_str().ok_or("AnTT library path must be UTF-8")?);
+        let manifest = format!(
+            r#"{{"name":"{project_name}","mounts":{{"std":"{lib}","native":"{lib}/native"}},"native-extensions":["nat"]}}"#
+        );
+        fs::write(dir.0.join("antt-project.json"), manifest)
+            .map_err(|e| format!("cannot stage AnTT manifest: {e}"))?;
+        let jobs = antt_jobs().to_string();
+        let output = danger_rt::lifeline::output(
+            Command::new(&self.bin)
+                .args(["check", "--no-cache", "-j", &jobs])
+                .arg(&target_file),
+        )
+        .map_err(|e| format!("failed to run AnTT at {}: {e}", self.bin.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = stderr
+                .lines()
+                .chain(stdout.lines())
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("AnTT rejected the proof");
+            return Err(format!("`antt check --no-cache` rejected {}: {detail}", file_path.display()));
+        }
+        Ok(())
+    }
 }
 
 struct Scratch(PathBuf);
@@ -549,6 +616,175 @@ pub(crate) fn audit_antt_text(rel: &Path, text: &str, out: &mut StaticAudit) {
         if has_word(&stripped, "unproved") || stripped.contains("proved = False") {
             out.unproved.push((rel.to_path_buf(), line_no));
         }
+    }
+}
+
+/// Outcome of verifying a `#[antt_proof("path/to/File.antt::theorem_name")]` fallback proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProofBridgeResult {
+    /// Static zero-axiom/zero-hole/zero-`unproved` audit passed, `theorem` is declared in the
+    /// `.antt` file, and (when `antt` is installed) `antt check --no-cache` accepted the file.
+    Verified {
+        kernel_checked: bool,
+        file: PathBuf,
+        theorem: String,
+    },
+    /// Rejected due to missing file, static audit failure (`axiom`, `?` hole, `unproved`),
+    /// missing theorem declaration, or AnTT kernel rejection.
+    Rejected {
+        reason: String,
+    },
+}
+
+/// Returns `true` if `theorem` is declared as a named item in AnTT source `text`
+/// (ignoring `-- ...` line comments, `{- ... -}` block comments, and string literals).
+pub(crate) fn has_theorem_declaration(text: &str, theorem: &str) -> bool {
+    let mut block_depth = 0usize;
+    for raw in text.lines() {
+        let mut stripped = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        let mut in_string = false;
+        while let Some(c) = chars.next() {
+            if block_depth == 0 && in_string {
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == '"' {
+                    in_string = false;
+                    stripped.push(' ');
+                }
+                continue;
+            }
+            if block_depth == 0 && c == '"' {
+                in_string = true;
+                stripped.push(' ');
+                continue;
+            }
+            if block_depth == 0 && c == '-' && chars.peek() == Some(&'-') {
+                break;
+            }
+            if c == '{' && chars.peek() == Some(&'-') {
+                block_depth += 1;
+                chars.next();
+                continue;
+            }
+            if block_depth > 0 && c == '-' && chars.peek() == Some(&'}') {
+                block_depth -= 1;
+                chars.next();
+                continue;
+            }
+            if block_depth == 0 {
+                stripped.push(c);
+            }
+        }
+        let mut rest = stripped.trim_start();
+        // Strip leading modifiers (`pub`, `abbrev`, `unfoldable`, `record`, `data`).
+        loop {
+            let mut advanced = false;
+            for kw in ["pub", "abbrev", "unfoldable", "record", "data"] {
+                if let Some(after) = rest.strip_prefix(kw) {
+                    if after.is_empty() || after.starts_with(char::is_whitespace) {
+                        rest = after.trim_start();
+                        advanced = true;
+                    }
+                }
+            }
+            if !advanced {
+                break;
+            }
+        }
+        if let Some(after) = rest.strip_prefix(theorem) {
+            let after_trim = after.trim_start();
+            // Must be a whole identifier followed by `:` (type signature) or parameter binders + `:`.
+            let boundary_ok = after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || after.starts_with(':');
+            if boundary_ok && (after_trim.starts_with(':') || after_trim.contains(':')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verifies a `#[antt_proof("path/to/File.antt::theorem_name")]` fallback proof for a contracted
+/// function whose body cannot be lowered to SMT:
+/// 1. Resolves `rel_path` relative to `source_path` (when relative).
+/// 2. Runs the static zero-axiom / zero-hole / zero-`unproved` audit (`audit_antt_text`).
+/// 3. Verifies `theorem` is declared in that `.antt` file.
+/// 4. When `antt` is available, runs `antt check --no-cache` on the file.
+pub(crate) fn verify_contract_proof(
+    source_path: &Path,
+    rel_path: &str,
+    theorem: &str,
+) -> ProofBridgeResult {
+    let candidate = Path::new(rel_path);
+    let file_path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        let base = source_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        base.join(candidate)
+    };
+    let text = match fs::read_to_string(&file_path) {
+        Ok(t) => t,
+        Err(e) => {
+            return ProofBridgeResult::Rejected {
+                reason: format!("cannot read AnTT proof file `{}`: {e}", file_path.display()),
+            };
+        }
+    };
+
+    // 1. Static zero-axiom / zero-hole / zero-`unproved` audit.
+    let mut audit = StaticAudit::default();
+    audit_antt_text(&file_path, &text, &mut audit);
+    if !audit.clean() {
+        let mut issues = Vec::new();
+        if let Some((_, line)) = audit.axioms.first() {
+            issues.push(format!("admitted `axiom` at line {line}"));
+        }
+        if let Some((_, line)) = audit.holes.first() {
+            issues.push(format!("`?` proof hole at line {line}"));
+        }
+        if let Some((_, line)) = audit.unproved.first() {
+            issues.push(format!("`unproved` marker at line {line}"));
+        }
+        return ProofBridgeResult::Rejected {
+            reason: format!(
+                "AnTT static audit failed for `{}`: {}",
+                file_path.display(),
+                issues.join("; ")
+            ),
+        };
+    }
+
+    // 2. Verify the named theorem is declared in the `.antt` file.
+    if !has_theorem_declaration(&text, theorem) {
+        return ProofBridgeResult::Rejected {
+            reason: format!(
+                "theorem `{theorem}` is not declared in `{}`",
+                file_path.display()
+            ),
+        };
+    }
+
+    // 3. When AnTT is available, kernel-check with `antt check --no-cache`.
+    match Checker::find() {
+        Ok(Some(checker)) => match checker.check_contract_file(&file_path, &text) {
+            Ok(()) => ProofBridgeResult::Verified {
+                kernel_checked: true,
+                file: file_path,
+                theorem: theorem.to_owned(),
+            },
+            Err(reason) => ProofBridgeResult::Rejected { reason },
+        },
+        Ok(None) => ProofBridgeResult::Verified {
+            kernel_checked: false,
+            file: file_path,
+            theorem: theorem.to_owned(),
+        },
+        Err(reason) => ProofBridgeResult::Rejected { reason },
     }
 }
 

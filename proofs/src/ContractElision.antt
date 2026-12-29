@@ -1,0 +1,105 @@
+-- Soundness of `--release` overflow and bounds-check elision from proved contracts.
+--
+-- When a contracted function proves:
+--   `requires(x) => !overflow(body, x) && !oob(body, x)`
+-- and every call site satisfies `requires(args)`, executing `body` with wrapping/unchecked
+-- arithmetic and unchecked indexing produces the exact same value as checked execution
+-- (`elided_matches_checked` and `all_calls_match`).
+--
+-- Conversely, `unproved_overflow_diverges` shows that eliding checks when `requires` is
+-- unproved can turn an `overflow_fault` into a silently wrapped `ok` value, justifying why
+-- Danger's release elision pass never elides a function whose contract or callers are unproved.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, ◌≡◌
+
+-- Outcome of checked execution: either a normal return value or a runtime safety fault.
+pub data Outcome (V : Type 0) : Type 0 where
+  ok : V → Outcome V
+  overflow_fault : Outcome V
+  oob_fault : Outcome V
+
+-- Helper discrimination lemmas: `ok v` is never equal to a fault.
+abbrev is_ok : {V : Type 0} → Outcome V → Bool
+is_ok (ok _) = true
+is_ok overflow_fault = false
+is_ok oob_fault = false
+
+pub ok_neq_overflow : {V : Type 0} → (v : V) → ok v ≢ overflow_fault
+ok_neq_overflow v eq = true≢false (ap is_ok eq)
+
+pub ok_neq_oob : {V : Type 0} → (v : V) → ok v ≢ oob_fault
+ok_neq_oob v eq = true≢false (ap is_ok eq)
+
+-- Concrete arithmetic elision: when the mathematical result fits in `[0, m)`,
+-- wrapping modulo `m` produces the exact same value as checked arithmetic.
+pub wrapping_add_matches_checked : (a b m : ℕ) → a + b < m → (a + b) % m ≡ a + b
+wrapping_add_matches_checked a b m h = mod-eq_of_lt h
+
+pub wrapping_mul_matches_checked : (a b m : ℕ) → a * b < m → (a * b) % m ≡ a * b
+wrapping_mul_matches_checked a b m h = mod-eq_of_lt h
+
+pub wrapping_sub_matches_checked : (a b m : ℕ) → a < m → b ≤ a → (a - b) % m ≡ a - b
+wrapping_sub_matches_checked a b m ha hba = mod-eq_of_lt (omega (ha, hba))
+
+-- Concrete bounds-check elision: checked indexing agrees with unchecked `get i` when `i < len`.
+abbrev pub checked_index : {V : Type 0} → (ℕ → V) → ℕ → ℕ → Outcome V
+checked_index get i len = cond (ltb i len) (ok (get i)) oob_fault
+
+pub unchecked_index_matches_checked :
+    {V : Type 0} → (get : ℕ → V) → (i len : ℕ) → ltb i len ≡ true →
+    checked_index get i len ≡ ok (get i)
+unchecked_index_matches_checked get i len h = rw h refl
+
+-- A contracted function whose precondition implies both overflow-freedom and bounds-safety,
+-- and whose checked and elided (wrapping/unchecked) semantics agree on safe inputs.
+pub record ContractedFn : Type 1 where
+  Arg : Type 0
+  Val : Type 0
+  requires : Arg → Type 0
+  no_overflow : Arg → Type 0
+  no_oob : Arg → Type 0
+  checked : Arg → Outcome Val
+  elided : Arg → Val
+  safe_agrees : (x : Arg) → no_overflow x → no_oob x → checked x ≡ ok (elided x)
+  contract_no_overflow : (x : Arg) → requires x → no_overflow x
+  contract_no_oob : (x : Arg) → requires x → no_oob x
+
+-- Main soundness theorem: at any call site satisfying `requires(args)`, elided execution
+-- produces the exact same value as checked execution.
+pub elided_matches_checked :
+    (f : ContractedFn) → (args : f.Arg) → f.requires args →
+    f.checked args ≡ ok (f.elided args)
+elided_matches_checked f args req =
+    f.safe_agrees args (f.contract_no_overflow args req) (f.contract_no_oob args req)
+
+-- Witness that a predicate `P` holds for every element of a list of call sites.
+pub data All {A : Type 0} (P : A → Type 0) : List A → Type 0 where
+  all_nil : All P []
+  all_cons : {x : A} {xs : List A} → P x → All P xs → All P (x ∷ xs)
+
+abbrev map : {A B : Type 0} → (A → B) → List A → List B
+map g [] = []
+map g (x ∷ xs) = g x ∷ map g xs
+
+-- Whole-program call-site soundness: if every call site in a trace satisfies `f.requires`,
+-- eliding checks across all calls yields the exact same outcome sequence as checked execution.
+pub all_calls_match :
+    (f : ContractedFn) → (calls : List f.Arg) → All f.requires calls →
+    map f.checked calls ≡ map (λ x. ok (f.elided x)) calls
+all_calls_match f [] all_nil = refl
+all_calls_match f (x ∷ xs) (all_cons req rest) =
+    rw (elided_matches_checked f x req, all_calls_match f xs rest) refl
+
+-- Necessity witness: without `requires` preventing overflow (e.g. `200 + 100` in `u8`, `m = 256`),
+-- checked addition faults while wrapping addition returns `ok 44`, which diverge.
+abbrev pub checked_add : ℕ → ℕ → ℕ → Outcome ℕ
+checked_add m a b = cond (ltb (a + b) m) (ok (a + b)) overflow_fault
+
+pub unproved_overflow_diverges : ok ((200 + 100) % 256) ≢ checked_add 256 200 100
+unproved_overflow_diverges = ok_neq_overflow 44

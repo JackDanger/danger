@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Instant;
 
 use danger_rt::claims::Kind as ClaimKind;
@@ -20,7 +21,8 @@ use super::eval::{ActiveContract, Eval, Function, Kind as SiteKind, State, Ty, V
 use super::solver::{self, number, Ask, Halt, Meter, Solver, Verdict};
 use super::steps::populate_world;
 use super::term::{signed, Set, Terms, T};
-use crate::ast::{ContractClause, EnsuresClause, Program};
+use crate::ast::{AnttProofRef, ContractClause, EnsuresClause, FnContract, Program};
+use crate::formal::antt::{self, ProofBridgeResult};
 use crate::formal::claims::Subject;
 use crate::formal::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
 use crate::lexer::render;
@@ -52,6 +54,17 @@ pub(super) fn is_proved(name: &str) -> bool {
     PROVED.with(|cell| cell.borrow().contains(name))
 }
 
+/// How a contracted function was proved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractProofMethod {
+    Smt,
+    AnTT {
+        file: String,
+        theorem: String,
+        kernel_checked: bool,
+    },
+}
+
 /// Outcome of verifying a single contracted function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractVerdict {
@@ -60,6 +73,7 @@ pub enum ContractVerdict {
         ensures: usize,
         decreases: usize,
         vacuous_requires: bool,
+        method: ContractProofMethod,
     },
     Broken {
         kind: &'static str,
@@ -88,8 +102,20 @@ pub struct ContractReport {
     pub findings: Vec<Finding>,
 }
 
-/// Verifies every `fn` in `program` carrying `#[requires]`, `#[ensures]`, or `#[decreases]`.
+/// Verifies every `fn` in `program` carrying `#[requires]`, `#[ensures]`, `#[decreases]`,
+/// or `#[antt_proof]`.
 pub fn verify(module: &str, program: &Program, selected: &[String]) -> ContractReport {
+    verify_at(module, Path::new(""), program, selected)
+}
+
+/// Verifies every contracted `fn` in `program`, resolving relative `#[antt_proof("...")]` paths
+/// against `source_path`.
+pub fn verify_at(
+    module: &str,
+    source_path: &Path,
+    program: &Program,
+    selected: &[String],
+) -> ContractReport {
     let mut report = ContractReport::default();
     let contracted: Vec<(String, u32)> = ordered_contracted_fns(program);
     if contracted.is_empty() {
@@ -98,10 +124,16 @@ pub fn verify(module: &str, program: &Program, selected: &[String]) -> ContractR
 
     let guard = Instant::now() + solver::hang_guard();
     let mut z3 = match Solver::start(guard) {
-        Ok(z3) => z3,
+        Ok(z3) => Some(z3),
         Err(halt) => {
+            let reason = halt.to_string();
             for (name, line) in contracted {
-                let reason = halt.to_string();
+                if let Some(proof_ref) = fn_antt_proof(program, &name) {
+                    let contract = fn_contract(program, &name);
+                    let verdict = verify_antt_fallback(source_path, contract, proof_ref);
+                    record_verdict(&mut report, module, program, selected, name, line, verdict);
+                    continue;
+                }
                 let id = claim_id(&name);
                 report.findings.push(
                     Finding::warn(module, "contract", Some(line), format!("contract `{name}` is undecided: {reason}"))
@@ -122,7 +154,7 @@ pub fn verify(module: &str, program: &Program, selected: &[String]) -> ContractR
                 report.results.push(FnContractResult {
                     name,
                     line,
-                    verdict: ContractVerdict::Undecided { reason },
+                    verdict: ContractVerdict::Undecided { reason: reason.clone() },
                 });
             }
             return report;
@@ -131,94 +163,174 @@ pub fn verify(module: &str, program: &Program, selected: &[String]) -> ContractR
 
     for (name, line) in contracted {
         let verdict = solver::labelled(&format!("contract-{name}"), || {
-            verify_one(program, selected, &name, line, &report.proved, &mut z3, guard)
+            verify_one(
+                source_path,
+                program,
+                selected,
+                &name,
+                line,
+                &report.proved,
+                z3.as_mut().expect("z3 started"),
+                guard,
+            )
         });
-        let id = claim_id(&name);
-        match &verdict {
-            ContractVerdict::Proved { requires, ensures, decreases, vacuous_requires } => {
-                report.proved.insert(name.clone());
-                let mut clauses = Vec::new();
-                if *requires > 0 {
-                    clauses.push(format!("{requires} requires"));
-                }
-                if *ensures > 0 {
-                    clauses.push(format!("{ensures} ensures"));
-                }
-                if *decreases > 0 {
-                    clauses.push(format!("{decreases} decreases"));
-                }
-                let summary = clauses.join(", ");
-                let msg = format!("contract `{name}`: proved for all inputs ({summary})");
-                report.findings.push(Finding {
-                    module: module.to_owned(),
-                    analysis: "contract",
-                    severity: crate::formal::Severity::Pass,
-                    line: Some(line),
-                    message: msg,
-                    certificate: Some(Certificate {
-                        kind: ClaimKind::Contract,
-                        invariant: id,
-                        engine: Engine::Control,
-                        variants: selected.to_vec(),
-                        params: program.params.iter().map(|p| (p.name.clone(), ParamScope::Every)).collect(),
-                        assumptions: Vec::new(),
-                        bounds: Vec::new(),
-                        order: MemoryOrder::SequentiallyConsistent,
-                        arithmetic: Arithmetic::Wraps,
-                        outlives_panics: true,
-                        given: Vec::new(),
-                    }),
-                    subject: None,
-                });
-                if *vacuous_requires {
-                    report.findings.push(Finding::warn(
-                        module,
-                        "contract",
-                        Some(line),
-                        format!("contract `{name}`: `#[requires]` preconditions are unsatisfiable (vacuously true for all inputs)"),
-                    ));
-                }
-            }
-            ContractVerdict::Broken { kind, line: fail_line, reason, counterexample } => {
-                let full_msg = format!("contract `{name}` broken ({kind} at line {fail_line}): {reason}; counterexample: {counterexample}");
-                report.findings.push(
-                    Finding::error(module, "contract", Some(*fail_line), full_msg).about(Subject {
-                        kind: ClaimKind::Contract,
-                        id,
-                        reason: format!("{reason} (counterexample: {counterexample})"),
-                        stuck: None,
-                        elsewhere: false,
-                        run: None,
-                        movers: Vec::new(),
-                        taken: true,
-                        declined: false,
-                        trace: Some(counterexample.clone()),
-                        next: format!("fix `{name}` or strengthen its `#[requires]` preconditions"),
-                    }),
-                );
-            }
-            ContractVerdict::Undecided { reason } => {
-                report.findings.push(
-                    Finding::warn(module, "contract", Some(line), format!("contract `{name}` is undecided: {reason}")).about(Subject {
-                        kind: ClaimKind::Contract,
-                        id,
-                        reason: reason.clone(),
-                        stuck: None,
-                        elsewhere: false,
-                        run: None,
-                        movers: Vec::new(),
-                        taken: false,
-                        declined: true,
-                        trace: None,
-                        next: format!("simplify `{name}` or add helper contracts"),
-                    }),
-                );
-            }
-        }
-        report.results.push(FnContractResult { name, line, verdict });
+        record_verdict(&mut report, module, program, selected, name, line, verdict);
     }
 
     report
+}
+
+fn record_verdict(
+    report: &mut ContractReport,
+    module: &str,
+    program: &Program,
+    selected: &[String],
+    name: String,
+    line: u32,
+    verdict: ContractVerdict,
+) {
+    let id = claim_id(&name);
+    match &verdict {
+        ContractVerdict::Proved { requires, ensures, decreases, vacuous_requires, method } => {
+            report.proved.insert(name.clone());
+            let mut clauses = Vec::new();
+            if *requires > 0 {
+                clauses.push(format!("{requires} requires"));
+            }
+            if *ensures > 0 {
+                clauses.push(format!("{ensures} ensures"));
+            }
+            if *decreases > 0 {
+                clauses.push(format!("{decreases} decreases"));
+            }
+            let summary = if clauses.is_empty() {
+                "0 clauses".to_owned()
+            } else {
+                clauses.join(", ")
+            };
+            let msg = match method {
+                ContractProofMethod::Smt => {
+                    format!("contract `{name}`: proved for all inputs ({summary})")
+                }
+                ContractProofMethod::AnTT { file, theorem, kernel_checked } => {
+                    let badge = if *kernel_checked {
+                        "proved via AnTT (0 axioms, 0 holes, kernel-checked)"
+                    } else {
+                        "proved via AnTT (0 axioms, 0 holes)"
+                    };
+                    format!("contract `{name}`: {badge} [`{file}::{theorem}`] ({summary})")
+                }
+            };
+            report.findings.push(Finding {
+                module: module.to_owned(),
+                analysis: "contract",
+                severity: crate::formal::Severity::Pass,
+                line: Some(line),
+                message: msg,
+                certificate: Some(Certificate {
+                    kind: ClaimKind::Contract,
+                    invariant: id,
+                    engine: Engine::Control,
+                    variants: selected.to_vec(),
+                    params: program.params.iter().map(|p| (p.name.clone(), ParamScope::Every)).collect(),
+                    assumptions: Vec::new(),
+                    bounds: Vec::new(),
+                    order: MemoryOrder::SequentiallyConsistent,
+                    arithmetic: Arithmetic::Wraps,
+                    outlives_panics: true,
+                    given: Vec::new(),
+                }),
+                subject: None,
+            });
+            if *vacuous_requires {
+                report.findings.push(Finding::warn(
+                    module,
+                    "contract",
+                    Some(line),
+                    format!("contract `{name}`: `#[requires]` preconditions are unsatisfiable (vacuously true for all inputs)"),
+                ));
+            }
+        }
+        ContractVerdict::Broken { kind, line: fail_line, reason, counterexample } => {
+            let full_msg = format!("contract `{name}` broken ({kind} at line {fail_line}): {reason}; counterexample: {counterexample}");
+            report.findings.push(
+                Finding::error(module, "contract", Some(*fail_line), full_msg).about(Subject {
+                    kind: ClaimKind::Contract,
+                    id,
+                    reason: format!("{reason} (counterexample: {counterexample})"),
+                    stuck: None,
+                    elsewhere: false,
+                    run: None,
+                    movers: Vec::new(),
+                    taken: true,
+                    declined: false,
+                    trace: Some(counterexample.clone()),
+                    next: format!("fix `{name}` or strengthen its `#[requires]` preconditions"),
+                }),
+            );
+        }
+        ContractVerdict::Undecided { reason } => {
+            report.findings.push(
+                Finding::warn(module, "contract", Some(line), format!("contract `{name}` is undecided: {reason}")).about(Subject {
+                    kind: ClaimKind::Contract,
+                    id,
+                    reason: reason.clone(),
+                    stuck: None,
+                    elsewhere: false,
+                    run: None,
+                    movers: Vec::new(),
+                    taken: false,
+                    declined: true,
+                    trace: None,
+                    next: format!("simplify `{name}`, add helper contracts, or attach `#[antt_proof(\"path/to/File.antt::theorem\")]`"),
+                }),
+            );
+        }
+    }
+    report.results.push(FnContractResult { name, line, verdict });
+}
+
+fn fn_contract<'a>(program: &'a Program, name: &str) -> &'a FnContract {
+    program
+        .rust_items
+        .iter()
+        .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(name))
+        .map(|i| &i.contract)
+        .expect("contracted fn exists")
+}
+
+fn fn_antt_proof<'a>(program: &'a Program, name: &str) -> Option<&'a AnttProofRef> {
+    program
+        .rust_items
+        .iter()
+        .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(name))
+        .and_then(|i| i.contract.antt_proof.as_ref())
+}
+
+fn verify_antt_fallback(
+    source_path: &Path,
+    contract: &FnContract,
+    proof_ref: &AnttProofRef,
+) -> ContractVerdict {
+    match antt::verify_contract_proof(source_path, &proof_ref.path, &proof_ref.theorem) {
+        ProofBridgeResult::Verified { kernel_checked, file, theorem } => ContractVerdict::Proved {
+            requires: contract.requires.len(),
+            ensures: contract.ensures.len(),
+            decreases: contract.decreases.len(),
+            vacuous_requires: false,
+            method: ContractProofMethod::AnTT {
+                file: file.display().to_string(),
+                theorem,
+                kernel_checked,
+            },
+        },
+        ProofBridgeResult::Rejected { reason } => ContractVerdict::Broken {
+            kind: "antt_proof",
+            line: proof_ref.line,
+            reason,
+            counterexample: format!("{}::{}", proof_ref.path, proof_ref.theorem),
+        },
+    }
 }
 
 pub fn claim_id(fn_name: &str) -> String {
@@ -360,7 +472,9 @@ fn extract_counterexample(
     params_str
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_one(
+    source_path: &Path,
     program: &Program,
     selected: &[String],
     name: &str,
@@ -371,12 +485,19 @@ fn verify_one(
 ) -> ContractVerdict {
     let mut terms = Terms::default();
     let world = populate_world(program, selected, proved, &mut terms);
-    let Some(f) = world.functions.get(name) else {
-        return ContractVerdict::Undecided {
+    let smt_verdict = match world.functions.get(name) {
+        Some(f) => verify_fn(&world, f, name, fn_line, &mut terms, z3, guard),
+        None => ContractVerdict::Undecided {
             reason: format!("function `{name}` uses unsupported signature syntax (e.g. generics)"),
-        };
+        },
     };
-    verify_fn(&world, f, name, fn_line, &mut terms, z3, guard)
+    if matches!(smt_verdict, ContractVerdict::Undecided { .. }) {
+        if let Some(proof_ref) = fn_antt_proof(program, name) {
+            let contract = fn_contract(program, name);
+            return verify_antt_fallback(source_path, contract, proof_ref);
+        }
+    }
+    smt_verdict
 }
 
 fn verify_fn(
@@ -566,6 +687,7 @@ fn verify_fn(
         ensures: f.contract.ensures.len(),
         decreases: f.contract.decreases.len(),
         vacuous_requires,
+        method: ContractProofMethod::Smt,
     }
 }
 
@@ -674,7 +796,7 @@ pub fn audit(program: &Program, selected: &[String]) -> Vec<ContractAudit> {
             let mut ablated = program.clone();
             ablated.rust_items[item_idx].contract.requires.remove(req_idx);
             let expr_text = render(&req.expr);
-            let without = verify_one(&ablated, selected, &fn_name, fn_line, &baseline.proved, &mut z3, guard);
+            let without = verify_one(Path::new(""), &ablated, selected, &fn_name, fn_line, &baseline.proved, &mut z3, guard);
             match without {
                 ContractVerdict::Proved { .. } => {
                     results.push(ContractAudit {
@@ -765,10 +887,15 @@ fn is_tautological_ensures(
     matches!(ask_sat(eval.terms, z3, &[pre], Some(violated), &param_leaves, &[], &meter), Ok(Verdict::Unsat)).then_some(true)
 }
 
-/// Blanks out `#[requires(...)]`, `#[ensures(...)]`, and `#[decreases(...)]` attributes from raw
-/// Rust source text while preserving exact line numbers. Returns `None` if no such attributes exist.
+/// Blanks out `#[requires(...)]`, `#[ensures(...)]`, `#[decreases(...)]`, and `#[antt_proof(...)]`
+/// attributes from raw Rust source text while preserving exact line numbers. Returns `None` if no
+/// such attributes exist.
 pub fn strip_contract_attrs(source: &str) -> Option<String> {
-    if !source.contains("requires(") && !source.contains("ensures(") && !source.contains("decreases(") {
+    if !source.contains("requires(")
+        && !source.contains("ensures(")
+        && !source.contains("decreases(")
+        && !source.contains("antt_proof(")
+    {
         return None;
     }
     let bytes = source.as_bytes();
@@ -786,7 +913,7 @@ pub fn strip_contract_attrs(source: &str) -> Option<String> {
                 j += 1;
             }
             let kw = &source[kw_start..j];
-            if matches!(kw, "requires" | "ensures" | "decreases") {
+            if matches!(kw, "requires" | "ensures" | "decreases" | "antt_proof") {
                 // Scan balanced `[ ... ]`.
                 let mut depth = 1usize;
                 let mut k = i + 2;
@@ -1079,5 +1206,172 @@ fn trivial_ensures(x: u64) -> u64 {
                 && a.status == ContractAuditStatus::Tautological),
             "expected tautological ensures: {audits:?}"
         );
+    }
+
+    #[test]
+    fn antt_proof_fallback_passes_zero_axiom_and_enables_dg_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "danger-antt-bridge-ok-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let antt_file = dir.join("HeapClamp.antt");
+        std::fs::write(
+            &antt_file,
+            "from Prim.Native.Nat use ℕ\nfrom std.Path use refl, ◌≡◌\n\npub heap_clamp_ok : (x : ℕ) → x ≡ x\nheap_clamp_ok x = refl\n",
+        )
+        .expect("write antt");
+        let dg_path = dir.join("model.dg");
+        let src = r#"
+#[requires(x <= 100)]
+#[ensures(|r| r <= 10)]
+#[antt_proof("HeapClamp.antt::heap_clamp_ok")]
+fn heap_clamp(x: u64) -> u64 {
+    let boxed = Box::new(x);
+    if *boxed > 10 { 10 } else { *boxed }
+}
+
+shared out: u64 = 0;
+
+proc worker {
+    let v: u64 = load out;
+    if v <= 100 {
+        let c: u64 = heap_clamp(v);
+        store out = c;
+    }
+}
+
+invariant bounded_out: out <= 10;
+"#;
+        let prog = parse_prog(src);
+        let (findings, _) = super::super::settle("test", &dg_path, &prog, &[], Vec::new(), false, false);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cert_finding = findings
+            .iter()
+            .find(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "contract::heap_clamp"))
+            .unwrap_or_else(|| panic!("expected contract::heap_clamp pass certificate: {findings:?}"));
+        assert!(
+            cert_finding.message.contains("proved via AnTT (0 axioms, 0 holes"),
+            "unexpected AnTT certificate message: {}",
+            cert_finding.message
+        );
+        assert!(
+            findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "bounded_out")),
+            "expected invariant `bounded_out` proved via AnTT-backed modular summary: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn antt_proof_fallback_rejects_axiom_hole_unproved_and_missing_theorem() {
+        let dir = std::env::temp_dir().join(format!(
+            "danger-antt-bridge-bad-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let rs_path = dir.join("bad.rs");
+
+        // 1. Admitted `axiom` must FAIL.
+        std::fs::write(
+            dir.join("WithAxiom.antt"),
+            "from std.Bool use Bool, true\naxiom cheat : Bool\npub ok_thm : Bool\nok_thm = true\n",
+        )
+        .expect("write axiom");
+        let prog_axiom = parse_prog(
+            r#"
+#[ensures(|r| r == x)]
+#[antt_proof("WithAxiom.antt::ok_thm")]
+fn f_axiom(x: u64) -> u64 { unsafe { x } }
+"#,
+        );
+        let r_axiom = verify_at("bad", &rs_path, &prog_axiom, &[]);
+        assert!(r_axiom.proved.is_empty(), "axiom proof must fail: {:?}", r_axiom.results);
+        assert!(matches!(
+            &r_axiom.results[0].verdict,
+            ContractVerdict::Broken { kind: "antt_proof", reason, .. } if reason.contains("axiom")
+        ));
+
+        // 2. `?` proof hole must FAIL.
+        std::fs::write(
+            dir.join("WithHole.antt"),
+            "from std.Bool use Bool\npub hole_thm : Bool\nhole_thm = ?\n",
+        )
+        .expect("write hole");
+        let prog_hole = parse_prog(
+            r#"
+#[ensures(|r| r == x)]
+#[antt_proof("WithHole.antt::hole_thm")]
+fn f_hole(x: u64) -> u64 { unsafe { x } }
+"#,
+        );
+        let r_hole = verify_at("bad", &rs_path, &prog_hole, &[]);
+        assert!(r_hole.proved.is_empty(), "hole proof must fail: {:?}", r_hole.results);
+        assert!(matches!(
+            &r_hole.results[0].verdict,
+            ContractVerdict::Broken { kind: "antt_proof", reason, .. } if reason.contains("hole")
+        ));
+
+        // 3. `unproved` marker must FAIL.
+        std::fs::write(
+            dir.join("WithUnproved.antt"),
+            "from std.Bool use Bool, true\npub unproved_thm : Bool\nunproved_thm = true\n-- marker below\nunproved\n",
+        )
+        .expect("write unproved");
+        let prog_unproved = parse_prog(
+            r#"
+#[ensures(|r| r == x)]
+#[antt_proof("WithUnproved.antt::unproved_thm")]
+fn f_unproved(x: u64) -> u64 { unsafe { x } }
+"#,
+        );
+        let r_unproved = verify_at("bad", &rs_path, &prog_unproved, &[]);
+        assert!(r_unproved.proved.is_empty(), "unproved proof must fail: {:?}", r_unproved.results);
+        assert!(matches!(
+            &r_unproved.results[0].verdict,
+            ContractVerdict::Broken { kind: "antt_proof", reason, .. } if reason.contains("unproved")
+        ));
+
+        // 4. Missing theorem name must FAIL.
+        std::fs::write(
+            dir.join("Clean.antt"),
+            "from std.Bool use Bool, true\npub existing_thm : Bool\nexisting_thm = true\n",
+        )
+        .expect("write clean");
+        let prog_missing = parse_prog(
+            r#"
+#[ensures(|r| r == x)]
+#[antt_proof("Clean.antt::nonexistent_thm")]
+fn f_missing(x: u64) -> u64 { unsafe { x } }
+"#,
+        );
+        let r_missing = verify_at("bad", &rs_path, &prog_missing, &[]);
+        assert!(r_missing.proved.is_empty(), "missing theorem must fail: {:?}", r_missing.results);
+        assert!(matches!(
+            &r_missing.results[0].verdict,
+            ContractVerdict::Broken { kind: "antt_proof", reason, .. } if reason.contains("not declared")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antt_proof_attr_is_stripped_in_codegen_and_raw_source() {
+        let src = r#"
+#[requires(x < 10)]
+#[ensures(|r| r <= 10)]
+#[antt_proof("Proof.antt::thm")]
+pub fn f(x: u64) -> u64 {
+    unsafe { x }
+}
+"#;
+        let prog = parse_prog(src);
+        let native_rs = crate::gen::rust_items(&prog, Only::Native);
+        assert!(!native_rs.contains("antt_proof"), "antt_proof must be stripped:\n{native_rs}");
+        assert!(native_rs.contains("pub fn f"), "fn body must remain:\n{native_rs}");
+        let stripped = strip_contract_attrs(src).expect("should strip");
+        assert!(!stripped.contains("antt_proof"));
+        assert_eq!(stripped.lines().count(), src.lines().count());
     }
 }

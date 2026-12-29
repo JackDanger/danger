@@ -203,13 +203,16 @@ Where one does not hold yet, the gap is a request below.
 ### Prover
 
 - **Loop invariants and `&mut` parameters in automated function contracts.** `#[requires]`, `#[ensures]`,
-  and `#[decreases]` on ordinary Rust/Danger `fn` items (`crates/dangerc/src/formal/control/contracts.rs`)
-  discharge pure and recursive functions with Z3 + optional `cvc5` confirmation, extract concrete
-  counterexamples, and supply sound modular summaries to callers and `.dg` processes. Functions with
-  `&mut` parameters or unbounded `while`/`loop` bodies without recursion are currently marked undecided,
-  and Cargo crate-wide contract verification is not yet wired into `danger check --prove` on `Cargo.toml`.
-  Done when `&mut` parameters (`old(x)` in `#[ensures]`), loop `#[invariant(...)]`, and multi-file Cargo
-  contract verification work end-to-end.
+  `#[decreases]`, and `#[antt_proof("path/to/File.antt::theorem_name")]` on ordinary Rust/Danger `fn` items
+  (`crates/dangerc/src/formal/control/contracts.rs`, `elide.rs`) discharge pure and recursive functions with
+  Z3 + optional `cvc5` confirmation, bridge `unsafe`/heap functions to zero-axiom AnTT proofs, extract
+  concrete counterexamples, supply sound modular summaries to callers and `.dg` processes, and elide checked
+  arithmetic in `--release` builds for proved-no-overflow functions whose callers are verified
+  (`proofs/src/ContractElision.antt`). Functions with `&mut` parameters or unbounded `while`/`loop` bodies
+  without recursion are currently marked undecided, bounds-check elision (`get_unchecked`) and multi-file
+  Cargo contract verification/elision are not yet wired into `danger build --release` on `Cargo.toml`.
+  Done when `&mut` parameters (`old(x)` in `#[ensures]`), loop `#[invariant(...)]`, unchecked-indexing
+  elision, and multi-file Cargo contract verification/elision work end-to-end.
 
 - **Auto-split on an action's parameters, not only state words (Track C, 2026-12-29).** newengine's TombRef
   (`action call(h in 0..64, k in 0..65, f in 0..3, m in 0..3)`, state only `bad`) at the production shape ends

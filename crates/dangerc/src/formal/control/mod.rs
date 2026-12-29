@@ -7,6 +7,7 @@
 mod beside;
 pub(super) mod cases;
 pub(crate) mod contracts;
+pub(crate) mod elide;
 mod cover;
 mod eval;
 mod facts;
@@ -116,7 +117,7 @@ fn settle_as(
     lowered: bool,
     spec: bool,
 ) -> (Vec<Finding>, bool) {
-    let contract_report = contracts::verify(module, program, selected);
+    let contract_report = contracts::verify_at(module, path, program, selected);
     if !contract_report.findings.is_empty()
         && program.procs.is_empty()
         && program.invariants.is_empty()

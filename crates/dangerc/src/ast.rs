@@ -178,17 +178,31 @@ pub struct EnsuresClause {
     pub line: u32,
 }
 
+/// A `#[antt_proof("path/to/File.antt::theorem_name")]` fallback proof certificate
+/// attached to a contracted function whose body cannot be lowered to SMT (e.g. `unsafe`,
+/// raw pointers, or `Vec`/`Box` heap operations).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnttProofRef {
+    pub path: String,
+    pub theorem: String,
+    pub line: u32,
+}
+
 /// Automated SMT-backed functional contract attached to an ordinary Rust/Danger `fn` item.
 #[derive(Debug, Clone, Default)]
 pub struct FnContract {
     pub requires: Vec<ContractClause>,
     pub ensures: Vec<EnsuresClause>,
     pub decreases: Vec<ContractClause>,
+    pub antt_proof: Option<AnttProofRef>,
 }
 
 impl FnContract {
     pub fn is_empty(&self) -> bool {
-        self.requires.is_empty() && self.ensures.is_empty() && self.decreases.is_empty()
+        self.requires.is_empty()
+            && self.ensures.is_empty()
+            && self.decreases.is_empty()
+            && self.antt_proof.is_none()
     }
 }
 

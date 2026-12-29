@@ -1104,15 +1104,45 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     }
     let home = Home::find()?;
     let base = home.work.join("danger-build/bin").join(home::source_key(&direct.source));
-    // If a standalone `.rs` file carries Danger function contracts (`#[requires]`/`#[ensures]`/`#[decreases]`),
+    // If a standalone `.rs` file carries Danger function contracts (`#[requires]`/`#[ensures]`/`#[decreases]`/`#[antt_proof]`),
     // strip them from a cached build copy (zero runtime cost, preserving line numbers) so rustc/LLVM/Rattle
-    // compile cleanly, and verify them with SMT when `--prove` is passed.
+    // compile cleanly, verify them with SMT/AnTT when `--prove` is passed, and in `--release` builds elide
+    // checked arithmetic for proved-no-overflow functions whose callers are verified (proved sound in
+    // `proofs/src/ContractElision.antt`).
     let mut compile_source = direct.source.clone();
     if !direct.is_rattle {
         if let Ok(raw_text) = std::fs::read_to_string(&direct.source) {
-            if let Some(stripped) = formal::control::contracts::strip_contract_attrs(&raw_text) {
+            if let Some(mut stripped) = formal::control::contracts::strip_contract_attrs(&raw_text) {
                 if invocation.prove && invocation.command == "check" {
                     return prove_direct_contracts(invocation, &direct.source, &raw_text);
+                }
+                if invocation.release && matches!(invocation.command.as_str(), "build" | "run") {
+                    if let Ok(tokens) = lexer::lex(&raw_text) {
+                        if let Ok(program) = parser::parse(tokens) {
+                            let stem = direct.source.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
+                            let report = formal::control::contracts::verify_at(
+                                stem,
+                                &direct.source,
+                                &program,
+                                &invocation.variants,
+                            );
+                            let elided = formal::control::elide::elide_proved_checks(
+                                &stripped,
+                                &program,
+                                &report,
+                            );
+                            if !elided.elided_fns.is_empty() {
+                                if invocation.verbose {
+                                    eprintln!(
+                                        "danger: elided {} checked arithmetic op(s) in proved function(s): {}",
+                                        elided.elided_ops,
+                                        elided.elided_fns.join(", ")
+                                    );
+                                }
+                                stripped = elided.source;
+                            }
+                        }
+                    }
                 }
                 std::fs::create_dir_all(&base)
                     .map_err(|e| format!("cannot create {}: {e}", base.display()))?;
@@ -1216,15 +1246,15 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     }
 }
 
-/// Runs automated SMT function-contract verification for `danger check FILE.rs --prove`.
+/// Runs automated SMT/AnTT function-contract verification for `danger check FILE.rs --prove`.
 fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> Result<ExitCode, String> {
-    use formal::control::contracts::{self, ContractVerdict};
+    use formal::control::contracts::{self, ContractProofMethod, ContractVerdict};
     let display = file.display().to_string();
     let locate = |e| located(&display, text, e);
     let tokens = lexer::lex(text).map_err(locate)?;
     let program = parser::parse(tokens).map_err(locate)?;
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
-    let report = contracts::verify(stem, &program, &invocation.variants);
+    let report = contracts::verify_at(stem, file, &program, &invocation.variants);
     if report.results.is_empty() {
         return Err(contracts::none_in(&display));
     }
@@ -1234,12 +1264,23 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
     for r in &report.results {
         let id = contracts::claim_id(&r.name);
         match &r.verdict {
-            ContractVerdict::Proved { requires, ensures, decreases, .. } => {
+            ContractVerdict::Proved { requires, ensures, decreases, method, .. } => {
                 let mut parts = Vec::new();
                 if *requires > 0 { parts.push(format!("{requires} requires")); }
                 if *ensures > 0 { parts.push(format!("{ensures} ensures")); }
                 if *decreases > 0 { parts.push(format!("{decreases} decreases")); }
-                let reason = format!("proved for all inputs ({})", parts.join(", "));
+                let clause_summary = if parts.is_empty() { "0 clauses".to_owned() } else { parts.join(", ") };
+                let reason = match method {
+                    ContractProofMethod::Smt => format!("proved for all inputs ({clause_summary})"),
+                    ContractProofMethod::AnTT { file, theorem, kernel_checked } => {
+                        let badge = if *kernel_checked {
+                            "proved via AnTT (0 axioms, 0 holes, kernel-checked)"
+                        } else {
+                            "proved via AnTT (0 axioms, 0 holes)"
+                        };
+                        format!("{badge} [`{file}::{theorem}`] ({clause_summary})")
+                    }
+                };
                 claims_out.push((id, r.line, "settled", reason, None, String::new()));
             }
             ContractVerdict::Broken { kind, line, reason, counterexample } => {
