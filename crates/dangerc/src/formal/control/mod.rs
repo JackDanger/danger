@@ -547,7 +547,16 @@ impl<'t, 'j> Attempts<'t, 'j> {
         if key.as_ref().is_some_and(solver::Tiring::is_known) {
             meter.exhaust()?;
         }
+        let started = solver::tracing().then(Instant::now);
         let tried = self.anew(pinned, plan, overflow, seeds, meter);
+        if let Some(started) = started {
+            let end = match &tried {
+                Ok(tried) => format!("{} of {} claims open", tried.missed, self.goals.len()),
+                Err(halt) => format!("ends early: {halt}"),
+            };
+            let held = if pinned.is_empty() { String::new() } else { format!(" with {} held", pinned.join(" and ")) };
+            eprintln!("danger prove: attempt {}{held}, overflow {overflow:?}: {end}, {} of {} units, {} ms", plan.source.name(), meter.spent(), meter.spent() + meter.left(), started.elapsed().as_millis());
+        }
         if let Some(key) = key {
             key.learn(matches!(tried, Err(Halt::Work)));
         }
@@ -1309,6 +1318,10 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         if !pins.is_empty() {
             attempts.push((&pins, plan(Source::Search)));
         }
+    }
+    // The lemmas often say all that a proof needs.
+    if !program.lemmas.is_empty() && job.search == Effort::Full && !mailboxes {
+        attempts.insert(0, (no_pins, plan(Source::Given(Vec::new()))));
     }
     let alone = !mailboxes && goals_alone(job, &all.goals);
     if alone {

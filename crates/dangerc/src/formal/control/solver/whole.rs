@@ -149,6 +149,7 @@ struct Reader<'c, 's> {
     /// The one name that stands for an index while what it holds is read.
     bound: Option<(&'s str, Read)>,
     divides: bool,
+    divisors: BTreeSet<(String, u32)>,
     /// Names given to a sum or a choice, and those that only rename.
     parts: HashMap<String, Parts>,
     renamed: HashMap<String, String>,
@@ -197,6 +198,10 @@ pub struct Whole {
     pub words: Vec<Word>,
     /// It divides long words by one that is not a number, which takes far too many bits to try.
     pub divides: bool,
+    /// Those that have a name in the script, with the width of each.
+    pub divisors: BTreeSet<(String, u32)>,
+    /// What is still in force of the script, in one scope.
+    pub flat: String,
 }
 
 /// `script`, which holds every command since the last reset, over integers. None if it uses a
@@ -223,7 +228,8 @@ pub fn read(script: &str) -> Option<Whole> {
         r.command(command.list())?;
     }
     r.measure();
-    (!(r.compared && r.even)).then_some(Whole { script: r.out, words: r.words, divides: r.divides })
+    let flat = if !r.divides { String::new() } else { scopes.iter().flatten().map(|c| c.text() + "\n").collect() };
+    (!(r.compared && r.even)).then_some(Whole { script: r.out, words: r.words, divides: r.divides, divisors: r.divisors, flat })
 }
 
 impl<'c, 's> Reader<'c, 's> {
@@ -530,6 +536,10 @@ impl<'c, 's> Reader<'c, 's> {
     /// linear, and enough for neighbours in a ring of any size.
     fn remainder(&mut self, a: &str, b: &str, w: u32) -> String {
         self.divides |= w > 16;
+        // A divisor made longer goes by the name of the word, which has its own width.
+        if let (true, Some(Sort::Word(w))) = (w > 16, self.sorts.get(b)) {
+            self.divisors.insert((b.to_owned(), *w));
+        }
         let out = self.unknown(Sort::Word(w));
         let rest = self.unknown(Sort::Word(w));
         writeln!(self.out, "(assert (and (= {a} (+ {rest} {out})) (=> (< 0 {b}) (< {out} {b})) (=> (= {b} 0) (= {out} {a}))))").unwrap();

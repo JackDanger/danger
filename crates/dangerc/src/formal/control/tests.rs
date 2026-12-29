@@ -55,6 +55,21 @@ fn refused(source: &str, line: u32, what: &str) {
     }
 }
 
+/// A process steps only from places that the selected variants reach, and what stands in others keeps
+/// its number.
+#[test]
+fn no_step_starts_in_the_code_of_a_variant_that_is_not_selected() {
+    let program = model(TICKET);
+    for (variants, left) in [(vec![], 2), (vec!["torn".to_owned()], 1)] {
+        let setup = super::steps::Setup { program: &program, selected: &variants, unlimited: false, pinned: &[], offsets: &[], witnesses: false, promise: None, asked: &[], facts: Vec::new(), most: None, ordered: false };
+        let system = super::steps::build(&setup, &mut super::term::Terms::default()).unwrap_or_else(|e| panic!("{}", e.what));
+        let places = &system.locations[0];
+        assert_eq!(places.iter().filter(|l| l.cut).count(), left, "{variants:?}");
+        assert!(system.stops.iter().all(|s| !places[s.from].cut), "{variants:?}");
+        assert_eq!(system.world.procs[0].places.len(), places.iter().filter(|l| l.cut || l.boundary).count());
+    }
+}
+
 /// The second time, the attempts that spent all of their work are known to, and nothing changes.
 #[test]
 fn an_attempt_that_spends_its_work_is_known_the_next_time() {

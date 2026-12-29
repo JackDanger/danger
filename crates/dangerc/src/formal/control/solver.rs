@@ -30,7 +30,10 @@ const LADDER: [(&str, u64); 5] = [
 const CASES: [(&str, u64); 2] = [("(check-sat)", 20_000_000), (BIT_BLAST, 20_000_000)];
 /// The same for a division of long words by one that is not a number, which has too many bits to
 /// blast.
-const DIVIDING: [(&str, u64); 3] = [(INTEGERS, 1_000_000), ("(check-sat)", 1_000_000), ("(check-sat-using smt)", 3_000_000)];
+///
+/// Often the question has a counterexample that the integers miss, since they know little of the
+/// multiples of a free number. With a small number in its place the same is easy to find.
+const DIVIDING: [(&str, u64); 4] = [(INTEGERS, 1_000_000), (PINNED, 2_000_000), (FLAT, 1_000_000), (FLAT_SMT, 3_000_000)];
 /// Every work limit of a proof, times [`scale`]: `DANGER_PROVE_WORK` is the work of one claim that
 /// reads only params, [`DEFAULT_WORK`] unless it is set, and every other limit grows with it. Each
 /// limit counts z3's own units, so a verdict does not depend on how busy the machine is.
@@ -108,7 +111,11 @@ fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
     }
     text.push_str(script);
     let last = tried.last().map_or("(check-sat)", |t| t.0);
-    let last = if last == INTEGERS { "(check-sat)" } else { last };
+    let last = match last {
+        INTEGERS | FLAT => "(check-sat)",
+        FLAT_SMT | PINNED => SMT,
+        last => last,
+    };
     let most = tried.last().map_or(0, |t| t.1);
     text.push_str(&format!("(set-option :rlimit {})\n{last}\n(get-info :reason-unknown)\n", if most == REST { 0 } else { most }));
     let _ = std::fs::create_dir_all(dir);
@@ -148,6 +155,12 @@ const EXPANDED: &str = "(check-sat-using (then (using-params simplify :expand_se
 /// blasts every whole array.
 const BIT_BLAST: &str = "(check-sat-using (then (using-params simplify :expand_select_store true :expand_select_ite true) propagate-values solve-eqs (using-params simplify :expand_select_store true :expand_select_ite true) bit-blast sat))";
 const INTEGERS: &str = "integers";
+/// The same questions to a process that is told all of them in one scope. At a `(push)` z3 turns
+/// everything before it into bits as it stands, so into a circuit for each division, which takes far
+/// longer than most answers and counts as no work.
+const FLAT: &str = "flat";
+const FLAT_SMT: &str = "flat smt";
+const PINNED: &str = "divisors pinned";
 const OWN: &str = "own";
 /// The most work on a question without z3, about 20 ms, since what takes longer seldom ends, and how
 /// much of it counts as one unit of z3's.
@@ -259,8 +272,13 @@ pub struct Solver {
     whole: Option<Option<whole::Whole>>,
     /// The solver that reads the same queries over integers.
     integers: Option<Box<Solver>>,
+    /// The one that reads them in one scope, and what it read or will read of this one.
+    plain: Option<Box<Solver>>,
+    flat: String,
     /// Whether the last model stands in a scope of its own.
     fixed: bool,
+    /// What the question divides long words by that is not a number.
+    divisors: Vec<(String, u32)>,
     /// Answers without z3 what it can.
     own: own::Own,
     /// Whether its last answer was kept, so that it has no values yet.
@@ -304,7 +322,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, fixed: false, own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
     }
 
     /// Gives up at `guard` from here on.
@@ -331,6 +349,7 @@ impl Solver {
         self.own = own::Own::new();
         self.script.clear();
         self.whole = None;
+        self.flat.clear();
         self.counted = 0;
         Ok(())
     }
@@ -340,14 +359,14 @@ impl Solver {
         self.fixed = false;
         self.talk.reset();
         self.counted = 0;
-        self.integers = None;
+        (self.integers, self.plain) = (None, None);
         let script = self.script.clone();
         self.write(&script)
     }
 
     /// Whether an answer was not kept yet, though the next one will be.
     pub fn missed(&self) -> bool {
-        self.talk.missed || self.integers.as_ref().is_some_and(|z3| z3.missed())
+        self.talk.missed || self.integers.iter().chain(&self.plain).any(|z3| z3.missed())
     }
 
     pub fn send(&mut self, text: &str) -> Result<(), Halt> {
@@ -356,6 +375,7 @@ impl Solver {
         }
         self.script.push_str(text);
         self.whole = None;
+        self.flat.clear();
         self.write(text)
     }
 
@@ -400,6 +420,9 @@ impl Solver {
         if self.answered == INTEGERS {
             return self.integers.as_mut().map_or(Ok(None), |z3| z3.core());
         }
+        if self.answered == FLAT {
+            return self.plain.as_mut().map_or(Ok(None), |z3| z3.core());
+        }
         if self.answered != LADDER[0].0 {
             return Ok(None);
         }
@@ -433,6 +456,8 @@ impl Solver {
     /// [`DIVIDING`] ladder settles and the [`LADDER`] does not.
     fn divides(&mut self) -> bool {
         self.whole = self.script.contains("(bvurem ").then(|| whole::read(&self.script));
+        self.divisors = self.whole.iter_mut().flatten().flat_map(|w| std::mem::take(&mut w.divisors)).collect();
+        self.flat = self.whole.iter_mut().flatten().map(|w| std::mem::take(&mut w.flat)).collect();
         matches!(&self.whole, Some(Some(w)) if w.divides)
     }
 
@@ -473,7 +498,13 @@ impl Solver {
             return Ok(verdict);
         }
         for (k, &(command, most)) in ladder.iter().enumerate() {
-            let asked = if command == INTEGERS { self.integers(meter, most) } else { self.ask(meter, command, most) };
+            let asked = match command {
+                INTEGERS => self.integers(meter, most),
+                PINNED => self.pinned(meter, most),
+                FLAT => self.flatly(meter, LADDER[0].0, most, ""),
+                FLAT_SMT => self.flatly(meter, SMT, most, ""),
+                _ => self.ask(meter, command, most),
+            };
             let verdict = match asked {
                 // A process that dies, as z3 does when it runs out of memory, says nothing of the
                 // query: the next command asks a new process the same, as long as one is left.
@@ -516,7 +547,8 @@ impl Solver {
 
     /// Like [`Self::check`], but gives up as soon as z3 does not see the answer at once.
     pub fn check_once(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
-        self.climb(&LADDER[..1], meter)
+        let ladder = if self.divides() { &[(FLAT, LADDER[0].1)] } else { &LADDER[..1] };
+        self.climb(ladder, meter)
     }
 
     /// The answer without z3, if there is one that counts here.
@@ -569,9 +601,52 @@ impl Solver {
         Ok(verdict)
     }
 
+    /// Asks for a counterexample in which every divisor is two. That there is none says nothing.
+    fn pinned(&mut self, meter: &Meter, most: u64) -> Result<Verdict, Halt> {
+        if self.divisors.is_empty() {
+            return Ok(Verdict::Unknown);
+        }
+        let all: Vec<String> = self.divisors.iter().map(|(name, w)| format!("(= {name} (_ bv2 {w}))")).collect();
+        // Over integers a remainder by a number is exact, which one by a word is not.
+        let mut pinned = self.flat.clone();
+        for (name, w) in &self.divisors {
+            for by in ["bvurem", "bvudiv"] {
+                pinned = by_number(&pinned, by, name, &format!("(_ bv2 {w})"));
+            }
+        }
+        pinned.push_str(&format!("(assert (and true {}))\n", all.join(" ")));
+        if let Some(whole) = whole::read(&pinned) {
+            if self.supposed(meter, most, &whole)? == Verdict::Sat {
+                return Ok(Verdict::Sat);
+            }
+        }
+        let verdict = self.flatly(meter, SMT, most, &format!("(assert (and true {}))\n", all.join(" ")))?;
+        Ok(if verdict == Verdict::Sat { verdict } else { Verdict::Unknown })
+    }
+
+    /// Asks a process that is told everything in one scope, and `more`.
+    fn flatly(&mut self, meter: &Meter, command: &'static str, most: u64, more: &str) -> Result<Verdict, Halt> {
+        let mut z3 = match self.plain.take() {
+            Some(z3) => z3,
+            None => Box::new(Solver::start(self.guard)?),
+        };
+        z3.reset()?;
+        z3.write(&self.flat)?;
+        z3.write(more)?;
+        meter.charge(std::mem::take(&mut z3.written))?;
+        let verdict = z3.ask(meter, command, most)?;
+        z3.answered = command;
+        self.plain = Some(z3);
+        Ok(verdict)
+    }
+
     /// Asks about the integers. Their model counts only once the words agree to it.
     fn integers(&mut self, meter: &Meter, most: u64) -> Result<Verdict, Halt> {
         let Some(whole) = self.whole.take().unwrap_or_else(|| whole::read(&self.script)) else { return Ok(Verdict::Unknown) };
+        self.supposed(meter, most, &whole)
+    }
+
+    fn supposed(&mut self, meter: &Meter, most: u64, whole: &whole::Whole) -> Result<Verdict, Halt> {
         let mut z3 = match self.integers.take() {
             Some(z3) => z3,
             None => Box::new(Solver::start(self.guard)?),
@@ -587,6 +662,10 @@ impl Solver {
             return Ok(verdict);
         }
         let Some(all) = whole.words.iter().zip(&values).map(|(w, v)| w.is(v)).collect::<Option<Vec<String>>>() else { return Ok(Verdict::Unknown) };
+        if !self.flat.is_empty() {
+            let verdict = self.flatly(meter, LADDER[0].0, TRIAL, &format!("(assert (and true {}))\n", all.join(" ")))?;
+            return Ok(if verdict == Verdict::Sat { verdict } else { Verdict::Unknown });
+        }
         self.write(&format!("(push)\n(assert (and true {}))\n", all.join(" ")))?;
         let verdict = self.ask(meter, LADDER[0].0, TRIAL)?;
         self.fixed = true;
@@ -630,9 +709,26 @@ impl Solver {
                 _ => return Err(Halt::Failed("z3 does not find the counterexample that there is".into())),
             }
         }
+        if matches!(self.answered, FLAT | FLAT_SMT | PINNED) || self.answered == INTEGERS && !self.flat.is_empty() {
+            return self.plain.as_mut().map_or_else(|| Err(Halt::Failed("no process has the model".into())), |z3| z3.values(terms));
+        }
         self.write(&format!("(get-value ({}))\n(echo \"end\")\n", terms.join(" ")))?;
         self.talk.values(self.guard, terms.len())
     }
+}
+
+/// `text` with `value` in place of the word `name` wherever `by` divides by it.
+fn by_number(text: &str, by: &str, name: &str, value: &str) -> String {
+    let (start, end) = (format!("({by} "), format!(" {name})"));
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        // Each part of a question has a line and a name of its own, so a division ends at the name.
+        match line.contains(&start).then(|| line.find(&end)).flatten() {
+            Some(k) => out.extend([&line[..k], " ", value, &line[k + end.len() - 1..]]),
+            None => out.push_str(line),
+        }
+    }
+    out
 }
 
 /// A query being asked, for [`tracing`].
@@ -795,6 +891,27 @@ mod tests {
         let Ok(mut again) = Solver::start(guard) else { return };
         again.send(&script).unwrap();
         assert_eq!(again.check_doubled(&Meter::new(1000, guard)), Err(Halt::Work));
+    }
+
+    /// The integers know too little of a multiple of `n` to have a true counterexample.
+    #[test]
+    fn a_question_that_divides_by_a_free_number_gets_its_counterexample() {
+        let guard = Instant::now() + GUARD;
+        let Ok(mut z3) = Solver::start(guard) else { return };
+        let meter = Meter::new(100_000_000, guard);
+        z3.off = true;
+        let mut text = String::from("(declare-const n (_ BitVec 64))\n(assert (bvule (_ bv2 64) n))\n");
+        for k in 0..8 {
+            text.push_str(&format!("(declare-const a{k} (_ BitVec 64))\n(assert (bvult (_ bv{} 64) a{k}))\n", (1u64 << 40) + 1000 * k));
+            text.push_str(&format!("(define-fun r{k} () (_ BitVec 64) (bvurem a{k} n))\n(assert (= r{k} (_ bv1 64)))\n"));
+        }
+        let distinct: Vec<String> = (0..8).flat_map(|k| (0..k).map(move |j| format!("(assert (not (= a{j} a{k})))\n"))).collect();
+        z3.send(&(text + &distinct.concat() + "(push)\n(assert (not (= a0 a1)))\n")).unwrap();
+        assert_eq!(z3.check(&meter).unwrap(), Verdict::Sat);
+        let values = z3.values(&["n", "a0", "a7", "r7"].map(str::to_owned)).unwrap();
+        let [n, first, last, rest] = [0, 1, 2, 3].map(|k| number(&values[k]).unwrap());
+        assert_eq!((first % n, last % n, rest), (1, 1, 1), "{values:?}");
+        assert!(meter.spent() < 4_000_000, "{}", meter.spent());
     }
 
     /// Unsat cores must still be available after a reset.
@@ -987,7 +1104,7 @@ mod tests {
         let mut meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
         let Ok(mut z3) = Solver::start(meter.guard()) else { return };
         let count = setting("DANGER_SOUNDNESS_WORDS", 300);
-        let (mut sat, mut unsat) = (0, 0);
+        let (mut sat, mut unsat, mut divided) = (0, 0, 0);
         for seed in setting("DANGER_SOUNDNESS_SEED", 4000)..setting("DANGER_SOUNDNESS_SEED", 4000) + count {
             if seed % 200 == 0 {
                 meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
@@ -1024,10 +1141,16 @@ mod tests {
             z3.send("").unwrap();
             let words = z3.ask(&meter, LADDER[0].0, 2_000_000).unwrap();
             assert!(!matches!((whole, words), (Verdict::Sat, Verdict::Unsat) | (Verdict::Unsat, Verdict::Sat)), "seed {seed}: {whole:?} over integers, {words:?} over words\n{text}");
+            z3.send("").unwrap();
+            z3.off = true;
+            let climbed = if z3.divides() { z3.check(&meter).unwrap() } else { Verdict::Unknown };
+            assert!(!matches!((climbed, words), (Verdict::Sat, Verdict::Unsat) | (Verdict::Unsat, Verdict::Sat)), "seed {seed}: {climbed:?} by every step, {words:?} over words\n{text}");
+            divided += u64::from(climbed != Verdict::Unknown);
             sat += u64::from(whole == Verdict::Sat);
             unsat += u64::from(whole == Verdict::Unsat && words == Verdict::Unsat);
         }
-        println!("words: {count} formulas, {sat} with a model of the integers, {unsat} without one, as the words agree");
+        println!("words: {count} formulas, {sat} with a model of the integers, {unsat} without one, as the words agree, {divided} that divide by a word");
+        assert!(divided > 0, "no question that divides by a word was decided");
         assert!(sat * 10 > count && unsat * 20 > count, "too few to mean anything: {sat}, {unsat} of {count}");
     }
 }

@@ -242,7 +242,7 @@ Where one does not hold yet, the gap is a request below.
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.
 - **Prove large models in seconds.** At load 20 the first `prove` of `termination.dg` takes 63 s,
-  of `two_phase_commit.dg` 73, of `mpmc_queue.dg` 56 to 93, and `paxos.dg` gives up after 29. Nearly all of
+  of `two_phase_commit.dg` 73, of `mpmc_queue.dg` 28 to 37, and `paxos.dg` gives up after 29. Nearly all of
   it is z3. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
   each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds
   for `gzippy_ring.dg`, 0.1 for `mpmc_queue.dg` and 3 for `termination.dg` and `two_phase_commit.dg`: each

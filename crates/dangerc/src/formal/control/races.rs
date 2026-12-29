@@ -62,7 +62,7 @@ fn claims(program: &Program, selected: &[String]) -> Option<Vec<String>> {
     let system = steps::build(&setup, &mut Terms::default()).ok()?;
     let mut all = Vec::new();
     for (set, locations) in system.locations.iter().enumerate() {
-        for (at, l) in locations.iter().enumerate() {
+        for (at, l) in locations.iter().enumerate().filter(|(_, l)| !l.cut) {
             let Some(op) = l.accesses() else { continue };
             let Some(place) = op.place().cloned() else { continue };
             // An access in the middle of a step could race where no state shows it.

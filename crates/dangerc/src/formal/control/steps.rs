@@ -64,6 +64,8 @@ pub struct Location<'a> {
     pub text: String,
     head: Head<'a>,
     pub boundary: bool,
+    /// Processes would pause here, but none that runs the selected variants gets here.
+    pub cut: bool,
     label: Option<String>,
     guards: Vec<Guard>,
     /// The `receive` arms around it, whose patterns bind names here.
@@ -124,6 +126,7 @@ impl<'a> Builder<'a> {
             text: text.to_owned(),
             head,
             boundary,
+            cut: false,
             label: None,
             guards: self.guards.clone(),
             arms: self.arms.clone(),
@@ -620,6 +623,15 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
     }
     let graphs: Vec<Graph> = locations.iter().zip(&lates).map(|(all, late)| witness::graph(&world, terms, all, late)).collect();
     let mut witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms, setup.promise.is_some_and(|p| p.limit.is_none())) } else { Witnesses::default() };
+    // The graph lacks the places after a deferred effect until the lists of these are known.
+    if !program.fine || lists.is_some() {
+        for (all, graph) in locations.iter_mut().zip(&graphs) {
+            for (at, location) in all.iter_mut().enumerate().filter(|(at, l)| l.boundary && !graph.contains_key(&(*at as u64))) {
+                debug_assert!(at > 0, "every process starts at its first place");
+                (location.boundary, location.cut) = (false, true);
+            }
+        }
+    }
     if setup.asked.iter().any(|t| t.iter().any(|t| t.is("count"))) {
         let any = arbitrary(program, &world, terms, &types, &tallied, &init)?;
         let other = arbitrary(program, &world, terms, &types, &tallied, &init)?;
@@ -1497,11 +1509,14 @@ impl Run<'_, '_> {
             }
             let left = path.late;
             let mut arrive = |e: &mut Eval<'_>, to: usize, when: Vec<T>, state: State, visits: BTreeMap<usize, (usize, usize)>| -> Result<()> {
-                if to == self.locations.len() || self.locations[to].boundary {
+                if to == self.locations.len() || self.locations[to].boundary || self.locations[to].cut {
                     let mut state = state;
                     let no = e.terms.bool(false);
                     let next = Some(to).filter(|to| *to < self.locations.len());
                     let to = self.late.ends(no, &mut state.slots[self.slot].locals, next, &left, l.line)?.unwrap_or(self.locations.len());
+                    if self.locations.get(to).is_some_and(|l| l.cut) {
+                        return refuse(l.line, "a step to a place that the selected variants seemed to leave out");
+                    }
                     state.slots[self.slot].pc = e.terms.bv(16, to as u64);
                     ended.push((when, state));
                 } else {

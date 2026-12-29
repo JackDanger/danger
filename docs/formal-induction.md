@@ -517,7 +517,9 @@ file that the proof did not assume and that would rule out the step's
 counterexamples: one that `--only` left out (assume it with `--assume`), or
 one that is broken itself, which is settled first, since a claim that breaks
 is not assumed by the round that proves the rest again. `DANGER_PROVE_JOBS` (2 by default) proves that
-many cases at once, and `DANGER_PROVE_TRACE` prints a line for each.
+many cases at once, and `DANGER_PROVE_TRACE=1` prints a line for each. It also prints one for each question to z3
+and for each attempt at a proof: where its facts come from, how many claims it leaves open, and the work
+and time it took. An attempt that spends its whole limit is where a slow proof loses its time.
 
 A proof by cases also answers for the built-in claims. `panic` and `overflow`
 are proved when no step of any case can panic or overflow, from a state where

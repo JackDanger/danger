@@ -488,6 +488,24 @@ pub enum Source {
     Sifted,
 }
 
+impl Source {
+    /// What a trace calls it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Source::Plain => "with plain guesses",
+            Source::Demanded(_) => "worked back from a built-in claim",
+            Source::Outline { .. } => "with an outline",
+            Source::Given(_) => "with given facts",
+            Source::Timed(_) => "with a deadline",
+            Source::Sifted => "at the guesses alone",
+            Source::Witnessed(..) => "at the built-in claims",
+            Source::Eventual(_) => "at an answer",
+            Source::Measured { .. } => "with facts read off runs",
+            Source::Search => "worked back from the claims",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub source: Source,
