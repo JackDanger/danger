@@ -61,9 +61,11 @@ pub fn rust_items(program: &Program, mode: Only) -> String {
             writeln!(out, "{declaration} {{\n{source}\n}}").unwrap();
         } else if let Some(open) = records.then(|| recorded_body(item)).flatten() {
             let name = item.name.as_deref().unwrap_or("");
-            writeln!(out, "{} __dg_called({k}, {name:?}); {}\n{default_impl}", render(&item.body[..=open]), render(&item.body[open + 1..])).unwrap();
+            let tail = strip_body_contract_tokens(&item.body[open + 1..]);
+            writeln!(out, "{} __dg_called({k}, {name:?}); {}\n{default_impl}", render(&item.body[..=open]), render(&tail)).unwrap();
         } else {
-            writeln!(out, "{}\n{default_impl}", render(&item.body)).unwrap();
+            let body = strip_body_contract_tokens(&item.body);
+            writeln!(out, "{}\n{default_impl}", render(&body)).unwrap();
         }
     }
     out
@@ -119,9 +121,41 @@ pub fn functions(program: &Program) -> Result<String, String> {
         if !item.attrs.is_empty() {
             writeln!(out, "{}", render(&item.attrs)).unwrap();
         }
-        writeln!(out, "{}\n", render(&item.body)).unwrap();
+        let body = strip_body_contract_tokens(&item.body);
+        writeln!(out, "{}\n", render(&body)).unwrap();
     }
     Ok(out)
+}
+
+/// Strips `#[invariant(...)]` and `#[decreases(...)]` attributes from function-body tokens so
+/// emitted native/model Rust compiles with zero runtime cost.
+fn strip_body_contract_tokens(tokens: &[Token]) -> Vec<Token> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is("#")
+            && tokens.get(i + 1).is_some_and(|t| t.is("["))
+            && tokens.get(i + 2).is_some_and(|t| matches!(t.text.as_str(), "invariant" | "decreases"))
+        {
+            let mut depth = 1usize;
+            let mut k = i + 2;
+            while k < tokens.len() && depth > 0 {
+                if tokens[k].is("[") {
+                    depth += 1;
+                } else if tokens[k].is("]") {
+                    depth -= 1;
+                }
+                k += 1;
+            }
+            if depth == 0 {
+                i = k;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// Methods whose call a constant may hold.

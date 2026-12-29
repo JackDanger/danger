@@ -393,6 +393,11 @@ fn collect_leaves(label: &str, val: &Val, terms: &Terms, out: &mut Vec<Leaf>) {
             term: *t,
             kind: LeafKind::Int { width: terms.width(*t), signed: *signed },
         }),
+        Val::Array(parts) => {
+            for (i, p) in parts.iter().enumerate() {
+                collect_leaves(&format!("{label}[{i}]"), p, terms, out);
+            }
+        }
         Val::Tuple(parts) => {
             for (i, p) in parts.iter().enumerate() {
                 collect_leaves(&format!("{label}.{i}"), p, terms, out);
@@ -431,9 +436,16 @@ fn extract_counterexample(
     z3: &mut Solver,
     terms: &Terms,
     param_leaves: &[Leaf],
+    extra_leaves: &[Leaf],
+    post_leaves: &[Leaf],
     ret_leaves: Option<&[Leaf]>,
 ) -> String {
-    let mut query_terms: Vec<String> = param_leaves.iter().map(|l| terms.text(l.term)).collect();
+    let mut query_terms: Vec<String> = param_leaves
+        .iter()
+        .chain(extra_leaves)
+        .chain(post_leaves)
+        .map(|l| terms.text(l.term))
+        .collect();
     if let Some(ret) = ret_leaves {
         query_terms.extend(ret.iter().map(|l| terms.text(l.term)));
     }
@@ -443,18 +455,30 @@ fn extract_counterexample(
     let Ok(vals) = z3.values(&query_terms) else {
         return "<model unavailable>".to_owned();
     };
-    let mut param_parts = Vec::new();
-    for (leaf, raw) in param_leaves.iter().zip(vals.iter()) {
-        param_parts.push(format!("{} = {}", leaf.label, format_leaf_value(leaf.kind, raw)));
+    let mut offset = 0;
+    let mut input_parts = Vec::new();
+    for (leaf, raw) in param_leaves.iter().chain(extra_leaves).zip(vals.iter()) {
+        input_parts.push(format!("{} = {}", leaf.label, format_leaf_value(leaf.kind, raw)));
+        offset += 1;
     }
-    let params_str = if param_parts.is_empty() {
+    let mut out = if input_parts.is_empty() {
         "()".to_owned()
     } else {
-        param_parts.join(", ")
+        input_parts.join(", ")
     };
+    if !post_leaves.is_empty() {
+        let post_vals = &vals[offset..offset + post_leaves.len()];
+        offset += post_leaves.len();
+        let post_parts: Vec<String> = post_leaves
+            .iter()
+            .zip(post_vals.iter())
+            .map(|(leaf, raw)| format!("{} = {}", leaf.label, format_leaf_value(leaf.kind, raw)))
+            .collect();
+        out.push_str(&format!(" => after: {}", post_parts.join(", ")));
+    }
     if let Some(ret) = ret_leaves {
         if !ret.is_empty() {
-            let ret_vals = &vals[param_leaves.len()..];
+            let ret_vals = &vals[offset..];
             let ret_parts: Vec<String> = ret
                 .iter()
                 .zip(ret_vals.iter())
@@ -466,10 +490,10 @@ fn extract_counterexample(
                     }
                 })
                 .collect();
-            return format!("{params_str} => returns {}", ret_parts.join(", "));
+            out.push_str(&format!(" => returns {}", ret_parts.join(", ")));
         }
     }
-    params_str
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -512,12 +536,7 @@ fn verify_fn(
     let mut eval = Eval::new(world, terms, State::default());
     let mut param_scope = BTreeMap::new();
     let mut param_leaves = Vec::new();
-    for (param_name, by_ref, ty) in &f.params {
-        if *by_ref {
-            return ContractVerdict::Undecided {
-                reason: format!("`&mut` parameter `{param_name}` is not yet supported in function contracts"),
-            };
-        }
+    for (param_name, _by_ref, ty) in &f.params {
         if matches!(ty, Ty::Unknown(_)) {
             return ContractVerdict::Undecided {
                 reason: format!("parameter `{param_name}` has an unsupported type"),
@@ -567,7 +586,7 @@ fn verify_fn(
 
     // 3. Evaluate body under `pre`.
     eval.path.push(pre);
-    let ret_val = match eval.eval_fn_body(f, param_scope.clone(), fn_line) {
+    let (ret_val, exit_scope, final_assumed) = match eval.eval_fn_body(f, param_scope.clone(), fn_line) {
         Ok(v) => v,
         Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
     };
@@ -577,19 +596,34 @@ fn verify_fn(
     let call_obligations = std::mem::take(&mut eval.call_obligations);
     let body_facts = std::mem::take(&mut eval.facts);
 
+    let mut mut_exit_leaves = Vec::new();
+    for (param_name, by_ref, _) in &f.params {
+        if *by_ref {
+            if let Some(v) = exit_scope.get(param_name) {
+                collect_leaves(&format!("*{param_name}"), v, eval.terms, &mut mut_exit_leaves);
+            }
+        }
+    }
+
     let mut ret_leaves = Vec::new();
     collect_leaves("result", &ret_val, eval.terms, &mut ret_leaves);
 
-    // 4. Evaluate `#[ensures]` clauses in parameter scope + return binder.
+    // 4. Evaluate `#[ensures]` clauses in exit parameter scope + return binder, with `old(...)`
+    //    resolving in entry `param_scope`.
+    eval.old_scope = Some(param_scope.clone());
     let mut ensures_terms: Vec<(u32, String, T)> = Vec::new();
     for ens in &f.contract.ensures {
-        let mut ens_scope = param_scope.clone();
+        let mut ens_scope = exit_scope.clone();
         ens_scope.insert(ens.ret.clone(), ret_val.clone());
         match eval.eval_clause_bool(&ens.expr, ens_scope, ens.line) {
             Ok(t) => ensures_terms.push((ens.line, render(&ens.expr), t)),
-            Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
+            Err(why) => {
+                eval.old_scope = None;
+                return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) };
+            }
         }
     }
+    eval.old_scope = None;
     let ens_sites = std::mem::take(&mut eval.sites);
 
     let meter = Meter::new(solver::scale(FN_WORK), guard);
@@ -608,14 +642,21 @@ fn verify_fn(
     let mut base_assumptions = vec![pre];
     base_assumptions.extend(body_facts.iter().copied());
 
-    // 5a. Check call-site contract obligations (callee `#[requires]` and recursive `#[decreases]`).
+    // 5a. Check call-site and loop contract obligations (callee `#[requires]`, recursive/loop
+    //     `#[decreases]`, and loop `#[invariant]` entry/preservation).
     for ob in &call_obligations {
-        match ask_sat(eval.terms, z3, &base_assumptions, Some(ob.when), &param_leaves, &ret_leaves, &meter) {
+        let mut extra_leaves = Vec::new();
+        for (label, val) in &ob.extra_leaves {
+            collect_leaves(label, val, eval.terms, &mut extra_leaves);
+        }
+        let mut all_leaves = param_leaves.clone();
+        all_leaves.extend(extra_leaves.iter().cloned());
+        match ask_sat(eval.terms, z3, &base_assumptions, Some(ob.when), &all_leaves, &ret_leaves, &meter) {
             Ok(Verdict::Unsat) => {}
             Ok(Verdict::Sat) => {
-                let cex = extract_counterexample(z3, eval.terms, &param_leaves, None);
+                let cex = extract_counterexample(z3, eval.terms, &param_leaves, &extra_leaves, &[], None);
                 return ContractVerdict::Broken {
-                    kind: "precondition",
+                    kind: ob.kind,
                     line: ob.line,
                     reason: ob.detail.clone(),
                     counterexample: cex,
@@ -640,7 +681,7 @@ fn verify_fn(
         match ask_sat(eval.terms, z3, &base_assumptions, Some(check_when), &param_leaves, &ret_leaves, &meter) {
             Ok(Verdict::Unsat) => {}
             Ok(Verdict::Sat) => {
-                let cex = extract_counterexample(z3, eval.terms, &param_leaves, None);
+                let cex = extract_counterexample(z3, eval.terms, &param_leaves, &[], &[], None);
                 let kind = if site.kind == SiteKind::Overflow { "overflow" } else { "panic" };
                 let verb = if site.kind == SiteKind::Overflow { "integer overflow" } else { "panic or assertion failure" };
                 return ContractVerdict::Broken {
@@ -659,13 +700,19 @@ fn verify_fn(
         }
     }
 
-    // 5c. Check every `#[ensures]` postcondition: `pre && body_facts => ens_t`.
+    // 5c. Check every `#[ensures]` postcondition: `pre && final_assumed && body_facts => ens_t`.
+    let mut ens_assumptions = base_assumptions;
+    if eval.terms.as_bool(final_assumed) != Some(true) {
+        ens_assumptions.push(final_assumed);
+    }
+    let mut post_and_ret_leaves = mut_exit_leaves.clone();
+    post_and_ret_leaves.extend(ret_leaves.iter().cloned());
     for (ens_line, ens_text, ens_t) in &ensures_terms {
         let violated = eval.terms.not(*ens_t);
-        match ask_sat(eval.terms, z3, &base_assumptions, Some(violated), &param_leaves, &ret_leaves, &meter) {
+        match ask_sat(eval.terms, z3, &ens_assumptions, Some(violated), &param_leaves, &post_and_ret_leaves, &meter) {
             Ok(Verdict::Unsat) => {}
             Ok(Verdict::Sat) => {
-                let cex = extract_counterexample(z3, eval.terms, &param_leaves, Some(&ret_leaves));
+                let cex = extract_counterexample(z3, eval.terms, &param_leaves, &[], &mut_exit_leaves, Some(&ret_leaves));
                 return ContractVerdict::Broken {
                     kind: "ensures",
                     line: *ens_line,
@@ -863,24 +910,33 @@ fn is_tautological_ensures(
     let world = populate_world(program, selected, proved, &mut terms);
     let f = world.functions.get(fn_name)?;
     let mut eval = Eval::new(&world, &mut terms, State::default());
-    let mut scope = BTreeMap::new();
+    let mut entry_scope = BTreeMap::new();
+    let mut exit_scope = BTreeMap::new();
     let mut param_leaves = Vec::new();
     for (p, by_ref, ty) in &f.params {
-        if *by_ref || matches!(ty, Ty::Unknown(_)) {
+        if matches!(ty, Ty::Unknown(_)) {
             return None;
         }
         let val = eval.fresh(ty, p);
         collect_leaves(p, &val, eval.terms, &mut param_leaves);
-        scope.insert(p.clone(), val);
+        entry_scope.insert(p.clone(), val.clone());
+        if *by_ref {
+            let post_val = eval.fresh(ty, &format!("__arb_post_{p}"));
+            exit_scope.insert(p.clone(), post_val);
+        } else {
+            exit_scope.insert(p.clone(), val);
+        }
     }
     let mut reqs = Vec::new();
     for r in &f.contract.requires {
-        reqs.push(eval.eval_clause_bool(&r.expr, scope.clone(), r.line).ok()?);
+        reqs.push(eval.eval_clause_bool(&r.expr, entry_scope.clone(), r.line).ok()?);
     }
     let pre = if reqs.is_empty() { eval.terms.bool(true) } else { eval.terms.and(&reqs) };
     let arb_ret = eval.fresh(&f.result, "__arb_ret");
-    scope.insert(ens.ret.clone(), arb_ret);
-    let ens_t = eval.eval_clause_bool(&ens.expr, scope, ens.line).ok()?;
+    exit_scope.insert(ens.ret.clone(), arb_ret);
+    eval.old_scope = Some(entry_scope);
+    let ens_t = eval.eval_clause_bool(&ens.expr, exit_scope, ens.line).ok()?;
+    eval.old_scope = None;
     let violated = eval.terms.not(ens_t);
     let meter = Meter::new(solver::scale(FN_WORK / 4), guard);
     // If `pre && !ens(arb_ret)` is UNSAT, then `ens` holds for EVERY possible return value!
@@ -1006,7 +1062,7 @@ pub(crate) fn probe_cheats(program: &Program, selected: &[String]) -> Vec<CheatP
             entry_measures: Vec::new(),
         });
         eval.path.push(pre);
-        let actual_ret = eval.eval_fn_body(f, param_scope.clone(), fn_line).ok();
+        let actual_ret = eval.eval_fn_body(f, param_scope.clone(), fn_line).ok().map(|(v, _, _)| v);
         let body_facts = std::mem::take(&mut eval.facts);
         eval.active_contract = None;
         eval.path.clear();
@@ -1112,7 +1168,8 @@ pub(crate) fn probe_cheats(program: &Program, selected: &[String]) -> Vec<CheatP
     out
 }
 
-/// Blanks out `#[requires(...)]`, `#[ensures(...)]`, `#[decreases(...)]`, and `#[antt_proof(...)]`
+/// Blanks out `#[requires(...)]`, `#[ensures(...)]`, `#[decreases(...)]`, `#[invariant(...)]`,
+/// and `#[antt_proof(...)]`
 /// attributes from raw Rust source text while preserving exact line numbers. Returns `None` if no
 /// such attributes exist.
 pub fn strip_contract_attrs(source: &str) -> Option<String> {
@@ -1120,6 +1177,7 @@ pub fn strip_contract_attrs(source: &str) -> Option<String> {
         && !source.contains("ensures(")
         && !source.contains("decreases(")
         && !source.contains("antt_proof(")
+        && !source.contains("invariant(")
     {
         return None;
     }
@@ -1138,7 +1196,7 @@ pub fn strip_contract_attrs(source: &str) -> Option<String> {
                 j += 1;
             }
             let kw = &source[kw_start..j];
-            if matches!(kw, "requires" | "ensures" | "decreases" | "antt_proof") {
+            if matches!(kw, "requires" | "ensures" | "decreases" | "invariant" | "antt_proof") {
                 // Scan balanced `[ ... ]`.
                 let mut depth = 1usize;
                 let mut k = i + 2;
@@ -1195,6 +1253,8 @@ mod tests {
     use crate::ast::Only;
     use crate::formal::control::solver::second::{self, Second};
 
+    static CVC5_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn parse_prog(src: &str) -> Program {
         crate::parser::parse(crate::lexer::lex(src).expect("lex")).expect("parse")
     }
@@ -1223,6 +1283,7 @@ fn safe_add(a: u64, b: u64) -> u64 {
 }
 "#;
         let prog = parse_prog(src);
+        let _guard = CVC5_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cvc5 = Second::find("/tmp/cvc5").ok();
         if cvc5.is_some() {
             second::record();
@@ -1598,5 +1659,253 @@ pub fn f(x: u64) -> u64 {
         let stripped = strip_contract_attrs(src).expect("should strip");
         assert!(!stripped.contains("antt_proof"));
         assert_eq!(stripped.lines().count(), src.lines().count());
+    }
+
+    #[test]
+    fn mut_ref_old_and_modular_summary_prove_with_z3_and_cvc5() {
+        let src = r#"
+#[requires(*x < 100)]
+#[ensures(*x == old(*x) + 1)]
+fn inc(x: &mut u64) {
+    *x += 1;
+}
+
+#[requires(*x < 99)]
+#[ensures(*x == old(*x) + 2)]
+fn inc_twice(x: &mut u64) {
+    inc(x);
+    inc(x);
+}
+"#;
+        let prog = parse_prog(src);
+        let _guard = CVC5_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cvc5 = Second::find("/tmp/cvc5").ok();
+        if cvc5.is_some() {
+            second::record();
+        }
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.contains("inc"), "inc should prove: {:?}", report.results);
+        assert!(report.proved.contains("inc_twice"), "inc_twice should prove via modular &mut summary: {:?}", report.results);
+        if let Some(second) = cvc5 {
+            let replayed = second.replay();
+            assert!(replayed.asked > 0, "cvc5 should replay at least one query");
+            assert!(replayed.against.is_empty(), "cvc5 disagreed: {:?}", replayed.against);
+            assert!(replayed.open.is_empty(), "cvc5 left queries open: {:?}", replayed.open);
+        }
+    }
+
+    #[test]
+    fn broken_mut_ref_postcondition_and_precondition_yield_counterexamples() {
+        let src = r#"
+#[requires(*x < 100)]
+#[ensures(*x == old(*x) + 1)]
+fn bad_inc(x: &mut u64) {
+    *x += 2;
+}
+
+#[requires(*x < 100)]
+#[ensures(*x == old(*x) + 1)]
+fn good_inc(x: &mut u64) {
+    *x += 1;
+}
+
+#[requires(*x < 100)]
+#[ensures(*x == old(*x) + 2)]
+fn bad_caller(x: &mut u64) {
+    good_inc(x);
+    good_inc(x);
+}
+"#;
+        let prog = parse_prog(src);
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.contains("good_inc"));
+        let bad = report.results.iter().find(|r| r.name == "bad_inc").unwrap();
+        match &bad.verdict {
+            ContractVerdict::Broken { kind, counterexample, .. } => {
+                assert_eq!(*kind, "ensures");
+                assert!(counterexample.contains("x ="), "expected input x in cex: {counterexample}");
+                assert!(counterexample.contains("after: *x ="), "expected post *x in cex: {counterexample}");
+            }
+            other => panic!("expected Broken ensures for bad_inc, got {other:?}"),
+        }
+        let caller = report.results.iter().find(|r| r.name == "bad_caller").unwrap();
+        match &caller.verdict {
+            ContractVerdict::Broken { kind, counterexample, .. } => {
+                assert_eq!(*kind, "precondition");
+                assert!(counterexample.contains("x = 99"), "expected x = 99 in cex: {counterexample}");
+            }
+            other => panic!("expected Broken precondition for bad_caller, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mut_array_and_shared_array_contracts_prove_and_catch_oob() {
+        let src = r#"
+#[requires(i < 4)]
+#[ensures(a[i] == v)]
+#[ensures(i == 0 || a[0] == old(a[0]))]
+fn set_elem(a: &mut [u64; 4], i: usize, v: u64) {
+    a[i] = v;
+}
+
+#[requires(i < 4)]
+#[ensures(|r| r == a[i])]
+fn get_elem(a: &[u64; 4], i: usize) -> u64 {
+    a[i]
+}
+
+#[ensures(a[i] == v)]
+fn set_oob(a: &mut [u64; 4], i: usize, v: u64) {
+    a[i] = v;
+}
+"#;
+        let prog = parse_prog(src);
+        let _guard = CVC5_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cvc5 = Second::find("/tmp/cvc5").ok();
+        if cvc5.is_some() {
+            second::record();
+        }
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.contains("set_elem"), "set_elem should prove: {:?}", report.results);
+        assert!(report.proved.contains("get_elem"), "get_elem should prove: {:?}", report.results);
+        let oob = report.results.iter().find(|r| r.name == "set_oob").unwrap();
+        match &oob.verdict {
+            ContractVerdict::Broken { kind, counterexample, .. } => {
+                assert_eq!(*kind, "panic");
+                assert!(counterexample.contains("i ="), "expected concrete i in cex: {counterexample}");
+            }
+            other => panic!("expected Broken panic for set_oob, got {other:?}"),
+        }
+        if let Some(second) = cvc5 {
+            let replayed = second.replay();
+            assert!(replayed.asked > 0, "cvc5 should replay at least one query");
+            assert!(replayed.against.is_empty(), "cvc5 disagreed: {:?}", replayed.against);
+            assert!(replayed.open.is_empty(), "cvc5 left queries open: {:?}", replayed.open);
+        }
+    }
+
+    #[test]
+    fn while_and_loop_invariants_with_decreases_prove_over_unbounded_n_with_cvc5() {
+        let src = r#"
+#[requires(n <= 1000000)]
+#[ensures(|ret| ret == n)]
+fn count_while(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i <= n)]
+    #[decreases(n - i)]
+    while i < n {
+        i += 1;
+    }
+    i
+}
+
+#[requires(n <= 1000000)]
+#[ensures(|ret| ret == n)]
+fn count_loop(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i <= n)]
+    #[decreases(n - i)]
+    loop {
+        if i == n {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+"#;
+        let prog = parse_prog(src);
+        let _guard = CVC5_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cvc5 = Second::find("/tmp/cvc5").ok();
+        if cvc5.is_some() {
+            second::record();
+        }
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.contains("count_while"), "count_while should prove: {:?}", report.results);
+        assert!(report.proved.contains("count_loop"), "count_loop should prove: {:?}", report.results);
+        if let Some(second) = cvc5 {
+            let replayed = second.replay();
+            assert!(replayed.asked > 0, "cvc5 should replay at least one query");
+            assert!(replayed.against.is_empty(), "cvc5 disagreed: {:?}", replayed.against);
+            assert!(replayed.open.is_empty(), "cvc5 left queries open: {:?}", replayed.open);
+        }
+    }
+
+    #[test]
+    fn broken_loop_invariants_and_decreases_fail_cleanly() {
+        let src = r#"
+#[requires(n <= 100)]
+#[ensures(|ret| ret == n)]
+fn bad_entry(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i > 0)]
+    while i < n {
+        i += 1;
+    }
+    i
+}
+
+#[requires(n <= 100)]
+#[ensures(|ret| ret == n)]
+fn bad_preservation(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i == 0)]
+    while i < n {
+        i += 1;
+    }
+    i
+}
+
+#[requires(n <= 100)]
+#[ensures(|ret| ret == n)]
+fn bad_decreases(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i <= n)]
+    #[decreases(i)]
+    while i < n {
+        i += 1;
+    }
+    i
+}
+"#;
+        let prog = parse_prog(src);
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.is_empty(), "none of the broken loops should prove: {:?}", report.results);
+        let entry = report.results.iter().find(|r| r.name == "bad_entry").unwrap();
+        assert!(matches!(&entry.verdict, ContractVerdict::Broken { kind: "invariant", reason, .. } if reason.contains("entry")), "unexpected bad_entry verdict: {:?}", entry.verdict);
+        let pres = report.results.iter().find(|r| r.name == "bad_preservation").unwrap();
+        assert!(matches!(&pres.verdict, ContractVerdict::Broken { kind: "invariant", reason, .. } if reason.contains("not preserved")), "unexpected bad_preservation verdict: {:?}", pres.verdict);
+        let dec = report.results.iter().find(|r| r.name == "bad_decreases").unwrap();
+        assert!(matches!(&dec.verdict, ContractVerdict::Broken { kind: "decreases", .. }), "unexpected bad_decreases verdict: {:?}", dec.verdict);
+    }
+
+    #[test]
+    fn loop_invariant_attrs_are_stripped_zero_cost() {
+        let src = r#"
+#[requires(n <= 1000)]
+#[ensures(|ret| ret == n)]
+pub fn count_to(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i <= n)]
+    #[decreases(n - i)]
+    while i < n {
+        i += 1;
+    }
+    i
+}
+"#;
+        let prog = parse_prog(src);
+        let native_rs = crate::gen::rust_items(&prog, Only::Native);
+        let model_rs = crate::gen::rust_items(&prog, Only::Model);
+        let fns_rs = crate::gen::functions(&prog).expect("functions");
+        for out in [&native_rs, &model_rs, &fns_rs] {
+            assert!(!out.contains("invariant"), "loop invariant attr must be stripped:\n{out}");
+            assert!(!out.contains("decreases"), "loop decreases attr must be stripped:\n{out}");
+            assert!(out.contains("while i < n"), "loop body must remain:\n{out}");
+        }
+        let stripped = strip_contract_attrs(src).expect("should strip raw .rs");
+        assert!(!stripped.contains("invariant"));
+        assert!(!stripped.contains("decreases"));
+        assert_eq!(stripped.lines().count(), src.lines().count(), "line numbers must be preserved");
     }
 }

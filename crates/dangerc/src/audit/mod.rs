@@ -271,10 +271,10 @@ fn of_file(request: &Request) -> Result<Audit, String> {
         }
         crate::formal::z3::prepare()?;
         let contracts = crate::formal::control::contracts::audit(&program, &request.variants);
-        let cheats = cheat::synthesize(&program, &request.variants);
-        if contracts.is_empty() && cheats.is_empty() {
+        if contracts.is_empty() {
             return Err(format!("no contract of {display} is proved, so there is none to audit. Run `danger prove {display}` first"));
         }
+        let cheats = cheat::synthesize(&program, &request.variants);
         return Ok(Audit {
             variants: request.variants.clone(),
             model: request.model.clone(),

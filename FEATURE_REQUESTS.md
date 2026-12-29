@@ -202,17 +202,18 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
-- **Loop invariants and `&mut` parameters in automated function contracts.** `#[requires]`, `#[ensures]`,
-  `#[decreases]`, and `#[antt_proof("path/to/File.antt::theorem_name")]` on ordinary Rust/Danger `fn` items
-  (`crates/dangerc/src/formal/control/contracts.rs`, `elide.rs`) discharge pure and recursive functions with
-  Z3 + optional `cvc5` confirmation, bridge `unsafe`/heap functions to zero-axiom AnTT proofs, extract
-  concrete counterexamples, supply sound modular summaries to callers and `.dg` processes, and elide checked
-  arithmetic in `--release` builds for proved-no-overflow functions whose callers are verified
-  (`proofs/src/ContractElision.antt`). Functions with `&mut` parameters or unbounded `while`/`loop` bodies
-  without recursion are currently marked undecided, bounds-check elision (`get_unchecked`) and multi-file
-  Cargo contract verification/elision are not yet wired into `danger build --release` on `Cargo.toml`.
-  Done when `&mut` parameters (`old(x)` in `#[ensures]`), loop `#[invariant(...)]`, unchecked-indexing
-  elision, and multi-file Cargo contract verification/elision work end-to-end.
+- **Cargo crate-wide contract verification, bounds-check elision, and early `return` inside invariant loops.**
+  Automated SMT function contracts (`crates/dangerc/src/formal/control/contracts.rs`, `elide.rs`) now discharge
+  pure, recursive, `&mut` (with `old(...)` in `#[ensures]`), fixed-size array (`&[T; N]` / `&mut [T; N]`), and
+  inductive loop (`#[invariant]` / `#[decreases]` on `while`/`loop`) functions with Z3 + `cvc5` confirmation,
+  bridge `unsafe`/heap functions to zero-axiom AnTT proofs (`#[antt_proof("path/to/File.antt::theorem_name")]`),
+  extract concrete counterexamples, supply sound modular summaries to callers and `.dg` processes, and elide
+  checked arithmetic in `--release` builds for proved-no-overflow functions whose callers are verified
+  (`proofs/src/ContractElision.antt`). Remaining gaps: Cargo crate-wide contract verification/elision is not yet
+  wired into `danger check --prove` / `danger build --release` on `Cargo.toml`, unchecked-indexing (`get_unchecked`)
+  elision is not yet implemented, and early `return` inside an `#[invariant]` loop is refused. Done when
+  multi-file Cargo contract verification/elision, bounds-check elision, and early `return` inside invariant loops
+  work end-to-end.
 
 - **Auto-split on an action's parameters, not only state words (Track C, 2026-12-29).** newengine's TombRef
   (`action call(h in 0..64, k in 0..65, f in 0..3, m in 0..3)`, state only `bad`) at the production shape ends

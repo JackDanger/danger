@@ -160,3 +160,107 @@ fn an_audit_of_contracts_that_are_not_proved_says_so() {
     let (code, out, err) = run(&["audit", path.to_str().unwrap()]);
     assert!(code == 4 && format!("{out}{err}").contains("is proved, so there is none to audit"), "{code}\n{out}\n{err}");
 }
+
+#[test]
+fn mut_ref_arrays_and_loop_invariants_prove_with_z3_cvc5_and_build_cleanly() {
+    let path = write_temp(
+        "mut_and_loops.rs",
+        r#"
+#[requires(*x < 100)]
+#[ensures(*x == old(*x) + 1)]
+pub fn inc(x: &mut u64) {
+    *x += 1;
+}
+
+#[requires(*x < 99)]
+#[ensures(*x == old(*x) + 2)]
+pub fn inc_twice(x: &mut u64) {
+    inc(x);
+    inc(x);
+}
+
+#[requires(i < 4)]
+#[ensures(a[i] == v)]
+pub fn set_elem(a: &mut [u64; 4], i: usize, v: u64) {
+    a[i] = v;
+}
+
+#[requires(n <= 1000000)]
+#[ensures(|ret| ret == n)]
+pub fn count_to(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i <= n)]
+    #[decreases(n - i)]
+    while i < n {
+        i += 1;
+    }
+    i
+}
+
+pub fn main() {
+    let mut x = 5;
+    inc_twice(&mut x);
+    assert_eq!(x, 7);
+    let mut a = [0u64; 4];
+    set_elem(&mut a, 2, 42);
+    assert_eq!(a[2], 42);
+    assert_eq!(count_to(10), 10);
+}
+"#,
+    );
+    let p = path.to_str().unwrap();
+
+    // 1. `danger prove FILE.rs --json` (+ `--solver /tmp/cvc5` when available)
+    let mut args = vec!["prove", p, "--json"];
+    if Path::new("/tmp/cvc5").exists() {
+        args.extend(["--solver", "/tmp/cvc5"]);
+    }
+    let (code, out, err) = run(&args);
+    assert_eq!(code, 0, "prove failed:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("\"status\":\"settled\""), "expected settled JSON:\n{out}");
+    assert!(out.contains("contract::inc"), "expected contract::inc:\n{out}");
+    assert!(out.contains("contract::inc_twice"), "expected contract::inc_twice:\n{out}");
+    assert!(out.contains("contract::set_elem"), "expected contract::set_elem:\n{out}");
+    assert!(out.contains("contract::count_to"), "expected contract::count_to:\n{out}");
+
+    // 2. `danger check FILE.rs --prove --brief`
+    let (code, out, err) = run(&["check", p, "--prove", "--brief"]);
+    assert_eq!(code, 0, "check --prove failed:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("\"outcome\":\"settled\""), "expected settled brief:\n{out}");
+
+    // 3. `danger check FILE.rs` compiles cleanly with rustc (all contract & loop attrs stripped)
+    let (code, out, err) = run(&["check", p]);
+    assert_eq!(code, 0, "rustc check failed:\nstdout:\n{out}\nstderr:\n{err}");
+}
+
+#[test]
+fn broken_mut_ref_and_loop_invariant_report_counterexamples() {
+    let path = write_temp(
+        "broken_mut_loop.rs",
+        r#"
+#[requires(*x < 100)]
+#[ensures(*x == old(*x) + 1)]
+pub fn bad_inc(x: &mut u64) {
+    *x += 2;
+}
+
+#[requires(n <= 100)]
+#[ensures(|ret| ret == n)]
+pub fn bad_loop(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i == 0)]
+    while i < n {
+        i += 1;
+    }
+    i
+}
+"#,
+    );
+    let p = path.to_str().unwrap();
+
+    let (code, out, err) = run(&["prove", p, "--json"]);
+    assert_eq!(code, 1, "expected exit 1 for broken mut/loop contracts:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("\"status\":\"broken\""), "expected broken status:\n{out}");
+    assert!(out.contains("after: *x ="), "expected concrete post *x counterexample:\n{out}");
+    assert!(out.contains("not preserved"), "expected loop invariant preservation failure:\n{out}");
+}

@@ -44,6 +44,19 @@ pub enum Pattern {
 pub const MUTABLY: char = 'm';
 
 #[derive(Clone, Debug)]
+pub struct LoopClause {
+    pub line: u32,
+    pub text: String,
+    pub expr: Expr,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LoopSpec {
+    pub invariants: Vec<LoopClause>,
+    pub decreases: Vec<LoopClause>,
+}
+
+#[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i128, Option<String>),
     Bool(bool),
@@ -70,8 +83,8 @@ pub enum ExprKind {
     /// A closure whose parameter is a pattern.
     Lambda(Pattern, Expr),
     For(String, Expr, Block),
-    While(Expr, Block),
-    Loop(Block),
+    While(Expr, Block, LoopSpec),
+    Loop(Block, LoopSpec),
     Break,
     Continue,
     Return(Option<Expr>),
@@ -299,7 +312,7 @@ impl<'a> Parser<'a> {
                 stmts.push(Item::Let { line, name, ty, value });
                 continue;
             }
-            let blockish = matches!(self.peek(), "if" | "match" | "for" | "while" | "loop" | "{");
+            let blockish = matches!(self.peek(), "if" | "match" | "for" | "while" | "loop" | "{" | "#");
             let e = if blockish { self.primary(true)? } else { self.expr(true)? };
             let ends = self.at >= self.tokens.len() || self.peek() == "}";
             if ends {
@@ -490,6 +503,43 @@ impl<'a> Parser<'a> {
             let b = self.block()?;
             return Ok(self.make(line, ExprKind::Block(b)));
         }
+        if self.peek() == "#" && self.nth(1) == "[" {
+            let mut spec = LoopSpec::default();
+            while self.peek() == "#" && self.nth(1) == "[" {
+                let attr_line = self.here();
+                self.at += 2;
+                let attr = self.ident()?;
+                if !matches!(attr.as_str(), "invariant" | "decreases") {
+                    return refuse(attr_line, format!("unsupported attribute `#[{attr}(..)]` inside a function body"));
+                }
+                self.expect("(")?;
+                let expr_start = self.at;
+                let expr = self.expr(true)?;
+                let text = crate::lexer::render(&self.tokens[expr_start..self.at]);
+                self.expect(")")?;
+                self.expect("]")?;
+                let clause = LoopClause { line: attr_line, text, expr };
+                if attr == "invariant" {
+                    spec.invariants.push(clause);
+                } else {
+                    spec.decreases.push(clause);
+                }
+            }
+            let loop_line = self.here();
+            if self.eat("while") {
+                if self.peek() == "let" {
+                    return refuse(loop_line, "`while let`");
+                }
+                let cond = self.expr(false)?;
+                let body = self.block()?;
+                return Ok(self.make(loop_line, ExprKind::While(cond, body, spec)));
+            }
+            if self.eat("loop") {
+                let body = self.block()?;
+                return Ok(self.make(loop_line, ExprKind::Loop(body, spec)));
+            }
+            return refuse(loop_line, "`#[invariant(..)]` and `#[decreases(..)]` may only be placed on `while` or `loop`");
+        }
         if !t.is_ident() {
             return refuse(line, format!("unsupported syntax at `{}`", t.text));
         }
@@ -541,11 +591,11 @@ impl<'a> Parser<'a> {
                 }
                 let cond = self.expr(false)?;
                 let body = self.block()?;
-                return Ok(self.make(line, ExprKind::While(cond, body)));
+                return Ok(self.make(line, ExprKind::While(cond, body, LoopSpec::default())));
             }
             "loop" => {
                 let body = self.block()?;
-                return Ok(self.make(line, ExprKind::Loop(body)));
+                return Ok(self.make(line, ExprKind::Loop(body, LoopSpec::default())));
             }
             "for" => {
                 let var = self.ident()?;

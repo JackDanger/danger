@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::syntax::{expression, known_expression, known_statements, refuse, Block, Expr, ExprKind, Item, Pattern, Refusal, Result, MUTABLY};
+use super::syntax::{expression, known_expression, known_statements, refuse, Block, Expr, ExprKind, Item, LoopSpec, Pattern, Refusal, Result, MUTABLY};
 use super::term::{Scalar, Sort, Terms, BOOL, T};
 use crate::ast::{Op, Rhs, Stmt, StmtKind, Tokens};
 use crate::lexer::{render, Token};
@@ -190,13 +190,15 @@ pub(super) struct ActiveContract {
     pub entry_measures: Vec<(Val, u32)>,
 }
 
-/// A contract obligation checked at a function call site (callee `#[requires]` or recursive
-/// `#[decreases]`).
+/// A contract obligation checked at a function call site (callee `#[requires]`, recursive
+/// `#[decreases]`) or inductive loop (`#[invariant]`, `#[decreases]`).
 #[derive(Clone, Debug)]
 pub(super) struct CallObligation {
+    pub kind: &'static str,
     pub when: T,
     pub line: u32,
     pub detail: String,
+    pub extra_leaves: Vec<(String, Val)>,
 }
 
 pub struct ProcShape {
@@ -397,6 +399,10 @@ pub struct Eval<'w> {
     pub(super) call_obligations: Vec<CallObligation>,
     /// Active function contract being verified, if any.
     pub(super) active_contract: Option<ActiveContract>,
+    /// Entry parameter scope for `old(...)` in `#[ensures]` and loop `#[invariant]`.
+    pub(super) old_scope: Option<BTreeMap<String, Val>>,
+    /// Path-local assumptions introduced after inductive loops (`inv && !cond`).
+    pub(super) assumed: T,
     /// Some value here stands for any of several, so one choice of it does not make a real run.
     pub drawn: bool,
     /// Constraints on the fresh constants an evaluation introduced.
@@ -565,6 +571,7 @@ enum Step {
 impl<'w> Eval<'w> {
     pub fn new(world: &'w World, terms: &'w mut Terms, state: State) -> Self {
         let no = terms.bool(false);
+        let yes = terms.bool(true);
         Eval {
             world,
             terms,
@@ -576,6 +583,8 @@ impl<'w> Eval<'w> {
             sites: Vec::new(),
             call_obligations: Vec::new(),
             active_contract: None,
+            old_scope: None,
+            assumed: yes,
             drawn: false,
             facts: Vec::new(),
             bounds: BTreeMap::new(),
@@ -621,6 +630,9 @@ impl<'w> Eval<'w> {
     pub(super) fn site(&mut self, when: T, line: u32, kind: Kind) {
         let fails = when;
         let mut all = self.path.clone();
+        if self.terms.as_bool(self.assumed) != Some(true) {
+            all.push(self.assumed);
+        }
         all.push(when);
         let when = self.terms.and(&all);
         let kind = if self.ghost && kind == Kind::Panic { Kind::Ghost } else { kind };
@@ -2159,8 +2171,12 @@ impl<'w> Eval<'w> {
                 self.arms(&on, arms, Some(ty), e.line)
             }
             (ExprKind::Block(b), _) => self.block(b, Some(ty)),
-            (ExprKind::Loop(body), _) => {
-                self.repeat(e.line, &mut |s| s.block(body, None).map(|_| ()))?;
+            (ExprKind::Loop(body, spec), _) => {
+                if !spec.invariants.is_empty() {
+                    self.verify_loop(None, body, spec, e.line)?;
+                } else {
+                    self.repeat(e.line, &mut |s| s.block(body, None).map(|_| ()))?;
+                }
                 Ok(Val::Unit)
             }
             _ => {
@@ -2245,7 +2261,7 @@ impl<'w> Eval<'w> {
             Is::If(..) | Is::Match(..) | Is::Block(_) => true,
             Is::Int(..) | Is::Bool(_) | Is::Text(_) | Is::Name(_) | Is::Assign(..) | Is::Cast(..) | Is::Call(..) => false,
             Is::Field(..) | Is::Index(..) | Is::Array(_) | Is::Repeat(..) | Is::Tuple(_) | Is::Struct(..) | Is::Range(..) => false,
-            Is::Closure(..) | Is::Lambda(..) | Is::For(..) | Is::While(..) | Is::Loop(_) | Is::Break | Is::Continue | Is::Return(_) => false,
+            Is::Closure(..) | Is::Lambda(..) | Is::For(..) | Is::While(..) | Is::Loop(..) | Is::Break | Is::Continue | Is::Return(_) => false,
         };
         let from = self.sites.len();
         let needed = self.needed;
@@ -2480,17 +2496,25 @@ impl<'w> Eval<'w> {
                 self.for_loop(var, range, line, &mut |s| s.block(body, None).map(|_| ()))?;
                 Ok(Val::Unit)
             }
-            ExprKind::While(cond, body) => {
-                self.repeat(line, &mut |s| {
-                    let cond = s.expr(cond)?;
-                    let cond = s.truth(cond, line)?;
-                    s.leave_unless(cond);
-                    s.when_active(line, &mut |s| s.block(body, None).map(|_| ()))
-                })?;
+            ExprKind::While(cond, body, spec) => {
+                if !spec.invariants.is_empty() {
+                    self.verify_loop(Some(cond), body, spec, line)?;
+                } else {
+                    self.repeat(line, &mut |s| {
+                        let cond = s.expr(cond)?;
+                        let cond = s.truth(cond, line)?;
+                        s.leave_unless(cond);
+                        s.when_active(line, &mut |s| s.block(body, None).map(|_| ()))
+                    })?;
+                }
                 Ok(Val::Unit)
             }
-            ExprKind::Loop(body) => {
-                self.repeat(line, &mut |s| s.block(body, None).map(|_| ()))?;
+            ExprKind::Loop(body, spec) => {
+                if !spec.invariants.is_empty() {
+                    self.verify_loop(None, body, spec, line)?;
+                } else {
+                    self.repeat(line, &mut |s| s.block(body, None).map(|_| ()))?;
+                }
                 Ok(Val::Unit)
             }
             ExprKind::Break => {
@@ -2748,7 +2772,7 @@ impl<'w> Eval<'w> {
             Some(false) => return otherwise(self),
             None => {}
         }
-        let before = (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.value.clone());
+        let before = (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.assumed, self.value.clone());
         let a = self.under(cond, true, then)?;
         let after = (
             std::mem::replace(&mut self.state, before.0),
@@ -2756,7 +2780,8 @@ impl<'w> Eval<'w> {
             std::mem::replace(&mut self.stop, before.2),
             std::mem::replace(&mut self.skip, before.3),
             std::mem::replace(&mut self.returned, before.4),
-            std::mem::replace(&mut self.value, before.5),
+            std::mem::replace(&mut self.assumed, before.5),
+            std::mem::replace(&mut self.value, before.6),
         );
         let not = self.terms.not(cond);
         let b = self.under(not, true, otherwise)?;
@@ -2776,8 +2801,9 @@ impl<'w> Eval<'w> {
         self.stop = self.terms.ite(cond, after.2, self.stop);
         self.skip = self.terms.ite(cond, after.3, self.skip);
         self.returned = self.terms.ite(cond, after.4, self.returned);
+        self.assumed = self.terms.ite(cond, after.5, self.assumed);
         let value = std::mem::replace(&mut self.value, Val::Never);
-        self.value = self.merge(cond, after.5, value, line)?;
+        self.value = self.merge(cond, after.6, value, line)?;
         Ok(())
     }
 
@@ -2871,7 +2897,7 @@ impl<'w> Eval<'w> {
                 }
                 None => {}
             }
-            left.push((leaves, (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.value.clone())));
+            left.push((leaves, (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.assumed, self.value.clone())));
             let no = self.terms.bool(false);
             (self.stop, self.returned) = (no, no);
             let on = self.terms.not(leaves);
@@ -3315,18 +3341,23 @@ impl<'w> Eval<'w> {
                 let holds = self.eval_clause_bool(&req.expr, scope.clone(), req.line)?;
                 let fails = self.terms.not(holds);
                 let mut all = self.path.clone();
+                if self.terms.as_bool(self.assumed) != Some(true) {
+                    all.push(self.assumed);
+                }
                 all.push(fails);
                 let when = self.terms.and(&all);
                 self.call_obligations.push(CallObligation {
+                    kind: "precondition",
                     when,
                     line,
                     detail: format!("violates `#[requires]` of `{callee_name}` (line {}) at call site line {line}", req.line),
+                    extra_leaves: Vec::new(),
                 });
                 self.site(fails, line, Kind::Panic);
             }
         }
         // Self-recursive call while verifying a function's own contract: check `#[decreases]` and
-        // apply the function's own `#[ensures]` inductively.
+        // apply the function's own `#[ensures]` inductively (including `&mut` parameters).
         if let Some(active) = self.active_contract.clone().filter(|ac| ac.name == callee_name) {
             if f.contract.decreases.is_empty() {
                 return refuse(line, format!("recursive call to `{callee_name}` without `#[decreases(...)]`"));
@@ -3336,51 +3367,109 @@ impl<'w> Eval<'w> {
                 let dec_ok = self.decreases_ok(&call_val, entry_val, line)?;
                 let fails = self.terms.not(dec_ok);
                 let mut all = self.path.clone();
+                if self.terms.as_bool(self.assumed) != Some(true) {
+                    all.push(self.assumed);
+                }
                 all.push(fails);
                 let when = self.terms.and(&all);
                 self.call_obligations.push(CallObligation {
+                    kind: "decreases",
                     when,
                     line,
                     detail: format!("recursive call to `{callee_name}` at line {line} does not strictly decrease `#[decreases]` measure (line {})", clause.line),
+                    extra_leaves: Vec::new(),
                 });
                 self.site(fails, line, Kind::Panic);
             }
+            let entry_scope = scope.clone();
+            let mut exit_scope = scope;
+            for (param, by_ref, ty) in &f.params {
+                if *by_ref {
+                    let fresh_v = self.fresh(ty, &format!("__rec_{callee_name}_{param}"));
+                    exit_scope.insert(param.clone(), fresh_v);
+                }
+            }
             let ret = self.fresh(&f.result, &format!("__rec_{callee_name}"));
-            let here = self.terms.and(&self.path);
+            let mut here_parts = self.path.clone();
+            if self.terms.as_bool(self.assumed) != Some(true) {
+                here_parts.push(self.assumed);
+            }
+            let here = self.terms.and(&here_parts);
+            let prev_old = self.old_scope.replace(entry_scope);
             for ens in &f.contract.ensures {
-                let mut ens_scope = scope.clone();
+                let mut ens_scope = exit_scope.clone();
                 ens_scope.insert(ens.ret.clone(), ret.clone());
                 let holds = self.eval_clause_bool(&ens.expr, ens_scope, ens.line)?;
                 let assumed = self.terms.implies(here, holds);
                 self.facts.push(assumed);
             }
+            self.old_scope = prev_old;
+            if let Some(base) = recv_base {
+                let (param, by_ref, _) = &f.params[0];
+                if *by_ref {
+                    let v = exit_scope[param].clone();
+                    self.assign(base, v)?;
+                }
+            }
+            for ((param, by_ref, _), arg) in rest_params.iter().zip(args) {
+                if *by_ref {
+                    let v = exit_scope[param].clone();
+                    self.assign(arg, v)?;
+                }
+            }
             return Ok(ret);
         }
-        // Sound modular summary: if `callee`'s contract was proved, has `#[ensures]` clauses, and
-        // takes no `&mut` parameters, use its proved postcondition summary without inlining its body.
-        if f.proved_summary
-            && !f.contract.ensures.is_empty()
-            && !self.stated
-            && f.params.iter().all(|(_, by_ref, _)| !*by_ref)
-        {
+        // Sound modular summary: if `callee`'s contract was proved and has `#[ensures]` clauses,
+        // havoc any `&mut` parameters to fresh symbolic values, assume the proved postconditions
+        // relating `old(param)` to post-call `param` and return value, and assign back to caller places.
+        if f.proved_summary && !f.contract.ensures.is_empty() && !self.stated {
+            let entry_scope = scope.clone();
+            let mut exit_scope = scope;
+            for (param, by_ref, ty) in &f.params {
+                if *by_ref {
+                    let fresh_v = self.fresh(ty, &format!("__contract_{callee_name}_{param}"));
+                    exit_scope.insert(param.clone(), fresh_v);
+                }
+            }
             let ret = self.fresh(&f.result, &format!("__contract_{callee_name}"));
-            let here = self.terms.and(&self.path);
+            let mut here_parts = self.path.clone();
+            if self.terms.as_bool(self.assumed) != Some(true) {
+                here_parts.push(self.assumed);
+            }
+            let here = self.terms.and(&here_parts);
+            let prev_old = self.old_scope.replace(entry_scope);
             for ens in &f.contract.ensures {
-                let mut ens_scope = scope.clone();
+                let mut ens_scope = exit_scope.clone();
                 ens_scope.insert(ens.ret.clone(), ret.clone());
                 let holds = self.eval_clause_bool(&ens.expr, ens_scope, ens.line)?;
                 let assumed = self.terms.implies(here, holds);
                 self.facts.push(assumed);
+            }
+            self.old_scope = prev_old;
+            if let Some(base) = recv_base {
+                let (param, by_ref, _) = &f.params[0];
+                if *by_ref {
+                    let v = exit_scope[param].clone();
+                    self.assign(base, v)?;
+                }
+            }
+            for ((param, by_ref, _), arg) in rest_params.iter().zip(args) {
+                if *by_ref {
+                    let v = exit_scope[param].clone();
+                    self.assign(arg, v)?;
+                }
             }
             return Ok(ret);
         }
         let body = known_statements(&f.body, line)?;
         let no = self.terms.bool(false);
+        let yes = self.terms.bool(true);
         let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
         let flags = (
             std::mem::replace(&mut self.stop, no),
             std::mem::replace(&mut self.skip, no),
             std::mem::replace(&mut self.returned, no),
+            std::mem::replace(&mut self.assumed, yes),
             std::mem::replace(&mut self.value, Val::Never),
             self.positive.take(),
         );
@@ -3394,8 +3483,10 @@ impl<'w> Eval<'w> {
         self.modules.pop();
         self.in_function -= 1;
         let inner = std::mem::replace(&mut self.scopes, scopes);
-        let (returned, value) = (self.returned, std::mem::replace(&mut self.value, flags.3));
-        (self.stop, self.skip, self.returned, self.positive) = (flags.0, flags.1, flags.2, flags.4);
+        let inner_assumed = self.assumed;
+        let (returned, value) = (self.returned, std::mem::replace(&mut self.value, flags.4));
+        (self.stop, self.skip, self.returned, self.positive) = (flags.0, flags.1, flags.2, flags.5);
+        self.assumed = self.terms.and(&[flags.3, inner_assumed]);
         let tail = tail?;
         // A body whose type is not `()` cannot fall off its end: Rust requires that its last
         // statement diverges, so a unit tail is unreachable. Merging it with the returned value
@@ -3432,6 +3523,19 @@ impl<'w> Eval<'w> {
             return self.enumerated(&ty, k, values, line);
         }
         match (name, args) {
+            ("old", [e]) if self.stated => {
+                let Some(old_scope) = self.old_scope.clone() else {
+                    return refuse(line, "`old(..)` is only allowed inside `#[ensures(..)]` or a loop `#[invariant(..)]`");
+                };
+                let prev_scopes = std::mem::replace(&mut self.scopes, vec![old_scope]);
+                let prev_old = self.old_scope.take();
+                self.borrowed.push(BTreeSet::new());
+                let res = self.used(e);
+                self.borrowed.pop();
+                self.old_scope = prev_old;
+                self.scopes = prev_scopes;
+                return res;
+            }
             ("Some", [e]) => {
                 let inner = Box::new(self.expr(e)?);
                 return Ok(Val::Option { some: self.terms.bool(true), inner });
@@ -3476,16 +3580,25 @@ impl<'w> Eval<'w> {
         }
     }
 
-    /// Evaluates a function body in `scope` and returns its coerced return value. Used by
-    /// `formal::control::contracts` to verify per-function contracts.
-    pub(super) fn eval_fn_body(&mut self, f: &Function, scope: BTreeMap<String, Val>, line: u32) -> Result<Val> {
+    /// Evaluates a function body in `scope` and returns `(return_val, exit_param_scope, assumed)`.
+    /// Used by `formal::control::contracts` to verify per-function contracts.
+    pub(super) fn eval_fn_body(
+        &mut self,
+        f: &Function,
+        scope: BTreeMap<String, Val>,
+        line: u32,
+    ) -> Result<(Val, BTreeMap<String, Val>, T)> {
         let body = known_statements(&f.body, line)?;
         let no = self.terms.bool(false);
+        let yes = self.terms.bool(true);
+        let entry_scope = scope.clone();
         let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
+        let prev_old = self.old_scope.replace(entry_scope);
         let flags = (
             std::mem::replace(&mut self.stop, no),
             std::mem::replace(&mut self.skip, no),
             std::mem::replace(&mut self.returned, no),
+            std::mem::replace(&mut self.assumed, yes),
             std::mem::replace(&mut self.value, Val::Never),
             self.positive.take(),
         );
@@ -3496,23 +3609,29 @@ impl<'w> Eval<'w> {
         self.borrowed.pop();
         self.results.pop();
         self.in_function -= 1;
-        let _inner = std::mem::replace(&mut self.scopes, scopes);
-        let (returned, value) = (self.returned, std::mem::replace(&mut self.value, flags.3));
-        (self.stop, self.skip, self.returned, self.positive) = (flags.0, flags.1, flags.2, flags.4);
+        self.old_scope = prev_old;
+        let inner = std::mem::replace(&mut self.scopes, scopes);
+        let final_assumed = std::mem::replace(&mut self.assumed, flags.3);
+        let (returned, value) = (self.returned, std::mem::replace(&mut self.value, flags.4));
+        (self.stop, self.skip, self.returned, self.positive) = (flags.0, flags.1, flags.2, flags.5);
         let tail = tail?;
         let tail = if matches!(tail, Val::Unit) && !matches!(f.result, Ty::Unit) { Val::Never } else { tail };
         let out = self.merge(returned, value, tail, line)?;
         if refers(&out) {
             return refuse(line, ESCAPES);
         }
-        self.coerce(out, &f.result, line)
+        let coerced = self.coerce(out, &f.result, line)?;
+        let exit_scope = inner.into_iter().next().unwrap_or_default();
+        Ok((coerced, exit_scope, final_assumed))
     }
 
     /// Evaluates a contract clause expression as a value in `scope`.
     pub(super) fn eval_clause_val(&mut self, tokens: &[Token], scope: BTreeMap<String, Val>, line: u32) -> Result<Val> {
         let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
         let stated = std::mem::replace(&mut self.stated, true);
+        self.borrowed.push(BTreeSet::new());
         let res = self.tokens(tokens, line);
+        self.borrowed.pop();
         self.stated = stated;
         self.scopes = scopes;
         res
@@ -3541,6 +3660,298 @@ impl<'w> Eval<'w> {
             }
             _ => refuse(line, "`#[decreases(...)]` expects an integer expression"),
         }
+    }
+
+    /// Evaluates a loop `#[invariant]` or `#[decreases]` expression in the current scopes.
+    fn eval_loop_expr(&mut self, expr: &Expr) -> Result<Val> {
+        let stated = std::mem::replace(&mut self.stated, true);
+        self.borrowed.push(BTreeSet::new());
+        let res = self.used(expr);
+        self.borrowed.pop();
+        self.stated = stated;
+        res
+    }
+
+    /// Havocs a value to a fresh symbolic value of the same shape/type.
+    fn havoc_val(&mut self, v: &Val, name: &str, line: u32) -> Result<Val> {
+        match v {
+            Val::Unit => Ok(Val::Unit),
+            Val::Bool(_) => Ok(Val::Bool(self.terms.fresh(name, BOOL))),
+            Val::Int { signed, t } => {
+                let w = self.terms.width(*t);
+                Ok(Val::Int { signed: *signed, t: self.terms.fresh(name, Sort::Scalar(Scalar::Bv(w))) })
+            }
+            Val::Array(parts) => {
+                let mut out = Vec::with_capacity(parts.len());
+                for (i, p) in parts.iter().enumerate() {
+                    out.push(self.havoc_val(p, &format!("{name}[{i}]"), line)?);
+                }
+                Ok(Val::Array(out))
+            }
+            Val::Words { elem, len, .. } => match scalar_of(elem) {
+                Some(sort) => Ok(Val::Words {
+                    elem: elem.clone(),
+                    len: *len,
+                    words: self.terms.fresh(name, Sort::Array(sort)),
+                }),
+                None => refuse(line, format!("cannot havoc array `{name}`")),
+            },
+            Val::Tuple(parts) => {
+                let mut out = Vec::with_capacity(parts.len());
+                for (i, p) in parts.iter().enumerate() {
+                    out.push(self.havoc_val(p, &format!("{name}.{i}"), line)?);
+                }
+                Ok(Val::Tuple(out))
+            }
+            Val::Struct(s, fields) => {
+                let mut out = BTreeMap::new();
+                for (k, fv) in fields {
+                    out.insert(k.clone(), self.havoc_val(fv, &format!("{name}.{k}"), line)?);
+                }
+                Ok(Val::Struct(s.clone(), out))
+            }
+            Val::Option { inner, .. } => Ok(Val::Option {
+                some: self.terms.fresh(&format!("{name}.is_some"), BOOL),
+                inner: Box::new(self.havoc_val(inner, &format!("{name}.Some"), line)?),
+            }),
+            Val::Result { good, bad, .. } => Ok(Val::Result {
+                ok: self.terms.fresh(&format!("{name}.is_ok"), BOOL),
+                good: Box::new(self.havoc_val(good, &format!("{name}.Ok"), line)?),
+                bad: Box::new(self.havoc_val(bad, &format!("{name}.Err"), line)?),
+            }),
+            Val::Lit(..) | Val::Lits(..) => refuse(line, UNWRITTEN),
+            _ => refuse(line, format!("cannot havoc loop-modified variable `{name}`")),
+        }
+    }
+
+    /// Inductively verifies a `while` or `loop` annotated with `#[invariant(...)]` (and optional
+    /// `#[decreases(...)]`):
+    /// 1. Entry: `active => inv(state_before_loop)`
+    /// 2. Preservation & body safety: havoc modified locals, assume `inv && cond`, run body once,
+    ///    assert `!overflow && !panic && inv(state_after_body)` (and `0 <= dec_after < dec_before`)
+    /// 3. Exit: havoc modified locals, assume `inv && !cond` (or break state for `loop`), and
+    ///    continue checking the rest of the function.
+    fn verify_loop(&mut self, cond: Option<&Expr>, body: &Block, spec: &LoopSpec, line: u32) -> Result<()> {
+        let mut modified = BTreeSet::new();
+        if let Some(c) = cond {
+            modified_vars_expr(c, &mut modified);
+        }
+        modified_vars_block(body, &mut modified);
+
+        let left = self.terms.or(&[self.stop, self.skip, self.returned]);
+        let not_left = self.terms.not(left);
+        let mut active_parts = self.path.clone();
+        if self.terms.as_bool(self.assumed) != Some(true) {
+            active_parts.push(self.assumed);
+        }
+        active_parts.push(not_left);
+        let entry_active = self.terms.and(&active_parts);
+
+        // 1. Entry: check each `#[invariant]` on entry to the loop.
+        let mut entry_leaves = Vec::new();
+        for scope in self.scopes.iter().skip(1) {
+            for (k, v) in scope {
+                entry_leaves.push((k.clone(), v.clone()));
+            }
+        }
+        for inv in &spec.invariants {
+            let v = self.eval_loop_expr(&inv.expr)?;
+            let holds = self.truth(v, inv.line)?;
+            let fails = self.terms.not(holds);
+            let when = self.terms.and(&[entry_active, fails]);
+            self.call_obligations.push(CallObligation {
+                kind: "invariant",
+                when,
+                line: inv.line,
+                detail: format!("loop invariant `{}` fails on loop entry (line {})", inv.text, inv.line),
+                extra_leaves: entry_leaves.clone(),
+            });
+            self.site(fails, inv.line, Kind::Panic);
+        }
+
+        // 2. Preservation & Body Safety: save outer state, havoc modified locals, assume `inv && cond`,
+        //    execute body once, and check `inv` preservation + `#[decreases]`.
+        let saved_scopes = self.scopes.clone();
+        let saved_stop = self.stop;
+        let saved_skip = self.skip;
+        let saved_returned = self.returned;
+        let saved_assumed = self.assumed;
+        let saved_value = self.value.clone();
+        let saved_path_len = self.path.len();
+        let saved_sure_len = self.sure.len();
+
+        let mut havoc_leaves = Vec::new();
+        for scope_idx in 0..self.scopes.len() {
+            let names: Vec<String> = self.scopes[scope_idx].keys().filter(|k| modified.contains(*k)).cloned().collect();
+            for name in names {
+                let cur = self.scopes[scope_idx][&name].clone();
+                let fresh = self.havoc_val(&cur, &format!("__loop_{name}"), line)?;
+                let label = if scope_idx == 0 { format!("loop({name})") } else { name.clone() };
+                havoc_leaves.push((label, fresh.clone()));
+                self.scopes[scope_idx].insert(name, fresh);
+            }
+        }
+        // Include unmodified locals from inner scopes in counterexample leaves for clarity.
+        for scope in self.scopes.iter().skip(1) {
+            for (name, val) in scope {
+                if !modified.contains(name) {
+                    havoc_leaves.push((name.clone(), val.clone()));
+                }
+            }
+        }
+
+        let mut inv_before_terms = Vec::with_capacity(spec.invariants.len());
+        for inv in &spec.invariants {
+            let v = self.eval_loop_expr(&inv.expr)?;
+            inv_before_terms.push(self.truth(v, inv.line)?);
+        }
+        let inv_before = self.terms.and(&inv_before_terms);
+
+        self.path.push(inv_before);
+        self.sure.push(inv_before);
+        let cond_t = match cond {
+            Some(c) => {
+                let v = self.expr(c)?;
+                self.truth(v, c.line)?
+            }
+            None => self.terms.bool(true),
+        };
+        self.path.push(cond_t);
+        self.sure.push(cond_t);
+
+        let mut dec_befores = Vec::with_capacity(spec.decreases.len());
+        for dec in &spec.decreases {
+            let v = self.eval_loop_expr(&dec.expr)?;
+            dec_befores.push(v);
+        }
+
+        let no = self.terms.bool(false);
+        let yes = self.terms.bool(true);
+        self.stop = no;
+        self.skip = no;
+        self.returned = no;
+        self.assumed = yes;
+
+        self.block(body, None)?;
+        if self.terms.as_bool(self.returned) != Some(false) {
+            return refuse(line, "early `return` inside a loop with `#[invariant]` is not yet supported");
+        }
+        let body_stop = self.stop;
+        let body_assumed = self.assumed;
+        let continues = self.terms.not(body_stop);
+
+        for inv in &spec.invariants {
+            let v = self.eval_loop_expr(&inv.expr)?;
+            let holds = self.truth(v, inv.line)?;
+            let fails = self.terms.not(holds);
+            let when = self.terms.and(&[entry_active, inv_before, cond_t, body_assumed, continues, fails]);
+            self.call_obligations.push(CallObligation {
+                kind: "invariant",
+                when,
+                line: inv.line,
+                detail: format!("loop invariant `{}` is not preserved by loop body (line {})", inv.text, inv.line),
+                extra_leaves: havoc_leaves.clone(),
+            });
+            let step_fails = self.terms.and(&[continues, fails]);
+            self.site(step_fails, inv.line, Kind::Panic);
+        }
+
+        for (dec, dec_before) in spec.decreases.iter().zip(&dec_befores) {
+            let dec_after = self.eval_loop_expr(&dec.expr)?;
+            let ok = self.decreases_ok(&dec_after, dec_before, dec.line)?;
+            let fails = self.terms.not(ok);
+            let when = self.terms.and(&[entry_active, inv_before, cond_t, body_assumed, continues, fails]);
+            self.call_obligations.push(CallObligation {
+                kind: "decreases",
+                when,
+                line: dec.line,
+                detail: format!("loop `#[decreases({})]` measure does not strictly decrease (line {})", dec.text, dec.line),
+                extra_leaves: havoc_leaves.clone(),
+            });
+            let step_fails = self.terms.and(&[continues, fails]);
+            self.site(step_fails, dec.line, Kind::Panic);
+        }
+
+        let body_scopes = std::mem::replace(&mut self.scopes, saved_scopes);
+        self.stop = saved_stop;
+        self.skip = saved_skip;
+        self.returned = saved_returned;
+        self.assumed = saved_assumed;
+        self.value = saved_value;
+        self.path.truncate(saved_path_len);
+        self.sure.truncate(saved_sure_len);
+
+        // 3. Exit: establish post-loop symbolic state and assumption `inv && !cond` (or break state).
+        match cond {
+            Some(c) if self.terms.as_bool(body_stop) == Some(false) => {
+                // Normal `while` loop without `break`.
+                for scope_idx in 0..self.scopes.len() {
+                    let names: Vec<String> = self.scopes[scope_idx].keys().filter(|k| modified.contains(*k)).cloned().collect();
+                    for name in names {
+                        let cur = self.scopes[scope_idx][&name].clone();
+                        let fresh = self.havoc_val(&cur, &format!("__exit_{name}"), line)?;
+                        self.scopes[scope_idx].insert(name, fresh);
+                    }
+                }
+                let mut inv_exit_terms = Vec::with_capacity(spec.invariants.len());
+                for inv in &spec.invariants {
+                    let v = self.eval_loop_expr(&inv.expr)?;
+                    inv_exit_terms.push(self.truth(v, inv.line)?);
+                }
+                let inv_exit = self.terms.and(&inv_exit_terms);
+                let sites_before = self.sites.len();
+                let cond_exit_v = self.expr(c)?;
+                let cond_exit = self.truth(cond_exit_v, c.line)?;
+                self.sites.truncate(sites_before);
+                let not_cond_exit = self.terms.not(cond_exit);
+                let exit_fact = self.terms.and(&[inv_exit, not_cond_exit]);
+                self.assumed = self.terms.and(&[self.assumed, exit_fact]);
+            }
+            None => {
+                // `loop { ... break; ... }` exits only via `break`.
+                if self.terms.as_bool(body_stop) == Some(false) {
+                    let no = self.terms.bool(false);
+                    self.assumed = no;
+                } else {
+                    self.scopes = body_scopes;
+                    let exit_fact = self.terms.and(&[inv_before, body_stop, body_assumed]);
+                    self.assumed = self.terms.and(&[self.assumed, exit_fact]);
+                }
+            }
+            Some(c) => {
+                // `while` loop that can also `break`: merge break exit and normal `!cond` exit.
+                for scope_idx in 0..self.scopes.len() {
+                    let names: Vec<String> = self.scopes[scope_idx].keys().filter(|k| modified.contains(*k)).cloned().collect();
+                    for name in names {
+                        let cur = self.scopes[scope_idx][&name].clone();
+                        let fresh = self.havoc_val(&cur, &format!("__exit_{name}"), line)?;
+                        self.scopes[scope_idx].insert(name, fresh);
+                    }
+                }
+                let mut inv_exit_terms = Vec::with_capacity(spec.invariants.len());
+                for inv in &spec.invariants {
+                    let v = self.eval_loop_expr(&inv.expr)?;
+                    inv_exit_terms.push(self.truth(v, inv.line)?);
+                }
+                let inv_exit = self.terms.and(&inv_exit_terms);
+                let sites_before = self.sites.len();
+                let cond_exit_v = self.expr(c)?;
+                let cond_exit = self.truth(cond_exit_v, c.line)?;
+                self.sites.truncate(sites_before);
+                let not_cond_exit = self.terms.not(cond_exit);
+                let while_exit_fact = self.terms.and(&[inv_exit, not_cond_exit]);
+                let break_exit_fact = self.terms.and(&[inv_before, cond_t, body_stop, body_assumed]);
+                let broke = self.terms.fresh("__loop_broke", BOOL);
+                let exit_scopes = std::mem::take(&mut self.scopes);
+                for (a, b) in body_scopes.into_iter().zip(exit_scopes) {
+                    let merged = self.merge_map(broke, a, b, line)?;
+                    self.scopes.push(merged);
+                }
+                let exit_fact = self.terms.ite(broke, break_exit_fact, while_exit_fact);
+                self.assumed = self.terms.and(&[self.assumed, exit_fact]);
+            }
+        }
+        Ok(())
     }
 
     fn method(&mut self, base: &Expr, name: &str, args: &[Expr], line: u32) -> Result<Val> {
@@ -4494,7 +4905,7 @@ fn sized_by_context(e: &Expr, flips: bool) -> bool {
 /// loop, skipped the turn or returned, and with what value.
 /// Whether a term is a member of what is searched, and whether the search ends at it.
 pub(super) type Ends<'e, 'a> = dyn FnMut(&mut Eval<'a>, T) -> Result<(T, T)> + 'e;
-type Paused = (State, Vec<BTreeMap<String, Val>>, T, T, T, Val);
+type Paused = (State, Vec<BTreeMap<String, Val>>, T, T, T, T, Val);
 
 /// Whether `e` is a literal that takes the type it is cast to, or a block that ends in one.
 fn written(e: &Expr) -> bool {
@@ -4523,6 +4934,105 @@ pub(super) fn span(domain: &Val) -> Need {
 fn fits(n: i128, width: u32, signed: bool) -> bool {
     let width = width.min(127);
     if signed { -(1i128 << (width - 1)) <= n && n < 1i128 << (width - 1) } else { -1 <= n && n < 1i128 << width }
+}
+
+/// Extracts the root variable name of an assignment target or `&mut` place expression.
+fn root_place_name(e: &Expr) -> Option<String> {
+    match &*e.kind {
+        ExprKind::Name(name) => Some(name.clone()),
+        ExprKind::Unary('*' | '&' | MUTABLY, inner) | ExprKind::Field(inner, _) | ExprKind::Index(inner, _) => {
+            root_place_name(inner)
+        }
+        _ => None,
+    }
+}
+
+/// Collects every variable name potentially modified by a block (via assignments or `&mut` calls).
+fn modified_vars_block(b: &Block, out: &mut BTreeSet<String>) {
+    for item in &b.stmts {
+        match item {
+            Item::Let { value: Some(e), .. } | Item::Unpack { value: e, .. } | Item::Expr(e) => {
+                modified_vars_expr(e, out);
+            }
+            Item::Let { value: None, .. } => {}
+        }
+    }
+    if let Some(e) = &b.value {
+        modified_vars_expr(e, out);
+    }
+}
+
+/// Collects every variable name potentially modified by an expression.
+fn modified_vars_expr(e: &Expr, out: &mut BTreeSet<String>) {
+    match &*e.kind {
+        ExprKind::Assign(_, target, rhs) => {
+            if let Some(name) = root_place_name(target) {
+                out.insert(name);
+            }
+            modified_vars_expr(target, out);
+            modified_vars_expr(rhs, out);
+        }
+        ExprKind::Unary(MUTABLY, inner) => {
+            if let Some(name) = root_place_name(inner) {
+                out.insert(name);
+            }
+            modified_vars_expr(inner, out);
+        }
+        ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Field(a, _) | ExprKind::Closure(_, a) | ExprKind::Lambda(_, a) => {
+            modified_vars_expr(a, out);
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Range(a, b, _) | ExprKind::Repeat(a, b) => {
+            modified_vars_expr(a, out);
+            modified_vars_expr(b, out);
+        }
+        ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => {
+            for a in args {
+                modified_vars_expr(a, out);
+            }
+        }
+        ExprKind::Method(base, _, args) => {
+            // Conservatively mark the receiver if it is a place (e.g., `&mut self` method).
+            if let Some(name) = root_place_name(base) {
+                out.insert(name);
+            }
+            modified_vars_expr(base, out);
+            for a in args {
+                modified_vars_expr(a, out);
+            }
+        }
+        ExprKind::Struct(_, fields) => {
+            for (_, v) in fields {
+                modified_vars_expr(v, out);
+            }
+        }
+        ExprKind::If(c, then, otherwise) => {
+            modified_vars_expr(c, out);
+            modified_vars_block(then, out);
+            if let Some(o) = otherwise {
+                modified_vars_expr(o, out);
+            }
+        }
+        ExprKind::Match(on, arms) => {
+            modified_vars_expr(on, out);
+            for (_, guard, body) in arms {
+                if let Some(g) = guard {
+                    modified_vars_expr(g, out);
+                }
+                modified_vars_expr(body, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Loop(b, _) => modified_vars_block(b, out),
+        ExprKind::While(c, b, _) => {
+            modified_vars_expr(c, out);
+            modified_vars_block(b, out);
+        }
+        ExprKind::For(_, range, b) => {
+            modified_vars_expr(range, out);
+            modified_vars_block(b, out);
+        }
+        ExprKind::Return(Some(v)) => modified_vars_expr(v, out),
+        _ => {}
+    }
 }
 
 /// With `DANGER_PROVE_PROFILE`, how many terms each statement line builds itself (not counting the
