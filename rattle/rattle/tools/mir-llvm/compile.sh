@@ -83,7 +83,15 @@ else
 fi
 case $target in
   x86_64) triple=x86_64-unknown-linux-gnu cpu=${CPU:-x86-64-v3} ;;
-  aarch64) triple=aarch64-unknown-linux-gnu cpu=${CPU:-armv8-a} ;;
+  aarch64)
+    triple=aarch64-unknown-linux-gnu cpu=${CPU:-armv8-a}
+    # Older callers pass --target-cpu through CPU. Clang distinguishes
+    # processor names (-mcpu) from architecture names (-march).
+    if [[ $cpu != armv* && $cpu != arm64* ]]; then
+      target_cpu=${target_cpu:-$cpu}
+      cpu=armv8-a
+    fi
+    ;;
   riscv64) triple=riscv64-unknown-linux-gnu cpu=${CPU:-rv64gc} ;;
   *) echo "no target $target" >&2; exit 2 ;;
 esac
@@ -110,8 +118,16 @@ for feature in ${target_features//,/ }; do
   esac
 done
 
+# Clang tokenizes @response files, including paths with spaces.
+write_response() {
+  sed 's/[\\"]/\\&/g; s/^/"/; s/$/"/' > "$response_file"
+}
+
 emit_options+=(--target-cpu "${target_cpu:-$cpu}")
 [ -n "$target_features" ] && emit_options+=(--target-feature "$target_features")
+# The runtime and unwinder use the target baseline. Program-only feature
+# switches (in particular +lse) must not change the fallback C code.
+runtime_machine=(--target="$triple" -march="$cpu" ${target_flags[@]+"${target_flags[@]}"} -O2)
 if [ "$hosted" = true ] && [ "$library" = false ]; then
   shards=${SHARDS:-0}
   if [ "$shards" -eq 0 ]; then
@@ -129,31 +145,36 @@ if [ "$hosted" = true ] && [ "$library" = false ]; then
     shard_dir="$output.shards"
     rm -rf "$shard_dir"
     mkdir -p "$shard_dir/ll"
-    shard_opt=$opt
     shard_lto=()
-    if [ "$lto" = true ] && [ "$opt" != 0 ] && [ "$opt" != 1 ]; then
+    # Only the final link knows the output relocation model. With -r,
+    # LLD can lower bitcode to non-PIC code even when passed -fPIC IR.
+    if [[ -n $response_file && $lto == true && $opt != 0 && $opt != 1 ]]; then
       shard_lto=(-flto=thin)
     fi
     jobs=${PARALLEL:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}
     shard_cache=${DANGER_SHARD_CACHE:-$HOME/.cache/danger/llvm-shards}
     mkdir -p "$shard_cache"
     clang_ver=$("$clang" --version | head -n 1)
-    cache_salt="$clang_ver|$triple|${program_machine[*]}|-O$shard_opt|${shard_lto[*]}"
+    shard_flags=(--target="$triple" "${program_machine[@]}" -O"$opt" ${shard_lto[@]+"${shard_lto[@]}"} -fPIC)
+    driver_hash=$(sha256sum < "$0")
+    cache_salt=$(printf '%s\0' "$clang_ver" "$driver_hash" "${shard_flags[@]}" | sha256sum)
     "$tool" emit --target "$target" ${emit_options[@]+"${emit_options[@]}"} \
       --shard-dir "$shard_dir/ll" --shards "$shards" \
       --shard-cache "$shard_cache" --cache-salt "$cache_salt" "${program[@]}"
     if [ -s "$shard_dir/ll/compile.txt" ]; then
+      # xargs appends its source/cache pair as the last argument.
+      # Pass the compiler and flags as separate arguments to the worker.
       xargs -a "$shard_dir/ll/compile.txt" -d '\n' -n 1 -P "$jobs" bash -c '
         set -euo pipefail
-        IFS=$'\''\t'\'' read -r src cached <<< "$1"
+        IFS=$'\''\t'\'' read -r src cached <<< "${!#}"
         tmp="$cached.tmp.$$"
-        "'"$clang"'" --target="'"$triple"'" '"${program_machine[*]}"' -O"'"$shard_opt"'" '"${shard_lto[*]}"' -fPIC -c "$src" -o "$tmp"
+        "${@:1:$#-1}" -c "$src" -o "$tmp"
         mv -f "$tmp" "$cached"
-      ' _
+      ' _ "$clang" "${shard_flags[@]}"
     fi
-    "$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${shard_lto[@]+"${shard_lto[@]}"} -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
+    "$clang" "${runtime_machine[@]}" -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
     if [ -n "$response_file" ]; then
-      { cat "$shard_dir/ll/objects.txt"; printf '%s\n' "$output.hosted.o"; } > "$response_file"
+      { cat "$shard_dir/ll/objects.txt"; printf '%s\n' "$output.hosted.o"; } | write_response
     else
       mapfile -t shard_objs < "$shard_dir/ll/objects.txt"
       "$lld" -r "${shard_objs[@]}" "$output.hosted.o" -o "$output"
@@ -164,21 +185,23 @@ if [ "$hosted" = true ] && [ "$library" = false ]; then
 fi
 "$tool" emit --target "$target" ${emit_options[@]+"${emit_options[@]}"} --output "$output.ll" "${program[@]}"
 if [ "$library" = true ]; then
-  lib_lto=()
-  if [ "$lto" = true ] && [ "$opt" != 0 ] && [ "$opt" != 1 ]; then
-    lib_lto=(-flto)
-  fi
-  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${lib_lto[@]+"${lib_lto[@]}"} -fPIC -c "$output.ll" -o "$output"
+  # Library consumers can use any native linker. An unlinked -flto
+  # output is LLVM bitcode, even when the output is named *.o.
+  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" -fPIC -c "$output.ll" -o "$output"
   exit 0
 fi
 if [ "$hosted" = true ]; then
   hosted_lto=()
-  if [ "$lto" = true ] && [ "$opt" != 0 ] && [ "$opt" != 1 ]; then
+  if [[ -n $response_file && $lto == true && $opt != 0 && $opt != 1 ]]; then
     hosted_lto=(-flto)
   fi
   "$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${hosted_lto[@]+"${hosted_lto[@]}"} -fPIC -c "$output.ll" -o "$output.program.o"
-  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${hosted_lto[@]+"${hosted_lto[@]}"} -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
-  "$lld" -r "$output.program.o" "$output.hosted.o" -o "$output"
+  "$clang" "${runtime_machine[@]}" -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
+  if [[ -n $response_file ]]; then
+    printf '%s\n' "$output.program.o" "$output.hosted.o" | write_response
+  else
+    "$lld" -r "$output.program.o" "$output.hosted.o" -o "$output"
+  fi
   exit 0
 fi
 lto_flags=()
@@ -186,7 +209,7 @@ if [ "$lto" = true ] && [ "$hosted" = false ] && [ "$opt" != 0 ] && [ "$opt" != 
   lto_flags=(-flto)
 fi
 codegen=(--target=$triple "${program_machine[@]}" -O"$opt" ${lto_flags[@]+"${lto_flags[@]}"})
-runtime_flags=(--target=$triple "${program_machine[@]}" -O"$opt" -ffreestanding -fno-builtin -fno-stack-protector -fno-pic)
+runtime_flags=("${runtime_machine[@]}" -ffreestanding -fno-builtin -fno-stack-protector -fno-pic)
 unwinder=() link_flags=() atomics=()
 if [ "$target" = aarch64 ]; then
   atomics_cache=${UNWINDER_CACHE:-$here/target/unwinder}/outline-atomics

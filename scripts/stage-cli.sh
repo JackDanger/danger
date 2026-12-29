@@ -42,11 +42,15 @@ fi
 cp -R crates/danger-rt "$lib/crates/"
 sed 's/"crates\/danger-rt", "crates\/dangerc"/"crates\/danger-rt"/' Cargo.toml > "$lib/Cargo.toml"
 cp examples/*.dg bench/agent/counter/counter.dg "$lib/examples/"
+mkdir -p "$lib/examples/network"
+cp examples/network/adversary.rs "$lib/examples/network/"
 work=$(mktemp -d "$PWD/target/stage.XXXXXXXX")
 trap 'find "$work" -depth -delete' EXIT
 unset DANGER_HOME DANGER_TOOLCHAIN DANGER_BUILD_HOST
 export CARGO_NET_OFFLINE=true DANGER_TARGET_DIR="$work/models"
 "$cli" --version | grep -F "Danger $VERSION "
+"$cli" example gst_link -o "$work/link.dg"
+"$cli" emit "$work/link.dg" >/dev/null
 "$cli" emit "$lib/examples/counter.dg" >/dev/null
 manifest=("$work"/models/danger/counter-*/Cargo.toml)
 [[ ${#manifest[@]} == 1 && -f ${manifest[0]} ]]

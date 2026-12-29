@@ -51,6 +51,8 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
                 "counter" => "Atomic increments and a lost update",
                 "bank" => "Transfers between accounts, each with its own lock",
                 "peterson" => "Mutual exclusion and starvation",
+                "byzantine_multicast" => "Authenticated voting under partial synchrony",
+                "gst_link" => "Retry before stabilization and bounded delivery afterward",
                 "alternating_bit" => "Reliable delivery over a lossy channel",
                 "epoch_reclamation" => "Concurrent memory reclamation",
                 "gzippy_ring" => "A bounded ring for parallel compression",
@@ -82,7 +84,16 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         println!("{}", file.display());
         return Ok(());
     }
-    let bytes = fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    // Saving or piping a bundled network example must leave a standalone model.
+    // --path above still names the original with its shared Rust module.
+    let bytes = if matches!(file.file_stem().and_then(|s| s.to_str()), Some("gst_link" | "byzantine_multicast")) {
+        let source = fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        let helper = file.with_file_name("network").join("adversary.rs");
+        let body = fs::read_to_string(&helper).map_err(|e| format!("cannot read {}: {e}", helper.display()))?;
+        source.replace("\r\n", "\n").replace("#[path = \"network/adversary.rs\"]\nmod network;", &format!("mod network {{\n{body}\n}}")).into_bytes()
+    } else {
+        fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?
+    };
     match options {
         [] => match io::stdout().write_all(&bytes) {
             Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(e.to_string()),

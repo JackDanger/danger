@@ -19,11 +19,15 @@ impl Features {
     }
 
     pub fn new(target: Target, cpu: Option<&str>, global: &[String]) -> Result<Features, String> {
+        let valid = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'));
+        if cpu.is_some_and(|name| !valid(name)) {
+            return Err("invalid target CPU name".into());
+        }
         let mut baseline: BTreeSet<String> = cpu_features(target, cpu).iter().map(|f| f.to_string()).collect();
         let mut kept = Vec::new();
         for flag in global {
             let (sign, name) = flag.split_at(flag.find(|c: char| c != '+' && c != '-').unwrap_or(flag.len()));
-            if name.is_empty() || !matches!(sign, "+" | "-") {
+            if !valid(name) || !matches!(sign, "+" | "-") {
                 return Err(format!("a target feature is +NAME or -NAME: {flag}"));
             }
             if sign == "+" {
@@ -119,7 +123,13 @@ impl Features {
 
     pub fn base_attributes(&self) -> String {
         let mut out = String::new();
-        if let Some(cpu) = &self.cpu {
+        // The driver resolves native locally. Architecture names used by
+        // clang -march are not LLVM processor names on ARM or RISC-V.
+        if let Some(cpu) = self.cpu.as_deref().filter(|cpu| {
+            *cpu != "native" && !cpu.contains('+') && !matches!((self.target, *cpu),
+                (Target::Aarch64, arch) if arch.starts_with("armv"))
+                && !matches!((self.target, *cpu), (Target::Riscv64, arch) if arch.starts_with("rv64"))
+        }) {
             out.push_str(&format!(" \"target-cpu\"=\"{cpu}\""));
         }
         if !self.global.is_empty() {
@@ -298,6 +308,15 @@ mod tests {
         let features = Features::new(Target::X86_64, Some("x86-64-v3"), &["-avx2".to_string()]).unwrap();
         assert!(!features.has(0, "avx2"));
         assert!(Features::new(Target::X86_64, None, &["avx".to_string()]).is_err());
+    }
+
+    #[test]
+    fn architecture_flags_do_not_become_processor_names() {
+        for (target, cpu) in [(Target::Aarch64, "armv8-a"), (Target::Riscv64, "rv64gc"), (Target::X86_64, "native")] {
+            assert!(Features::new(target, Some(cpu), &[]).unwrap().base_attributes().is_empty());
+        }
+        assert!(Features::new(Target::X86_64, Some("zen\""), &[]).is_err());
+        assert!(Features::new(Target::Aarch64, Some("apple-m1"), &[]).unwrap().base_attributes().contains("apple-m1"));
     }
 
     #[test]

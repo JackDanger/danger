@@ -1251,13 +1251,13 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
     let locate = |e| located(&display, text, e);
     let tokens = lexer::lex(text).map_err(locate)?;
     let program = parser::parse(tokens).map_err(locate)?;
-    prove_program_contracts(invocation, file, &program, Some(text), None)
+    prove_program_contracts(invocation, file, &program, None, Some(text))
 }
 
 fn prove_program_contracts(
     invocation: &Invocation, file: &Path, program: &ast::Program,
-    source_text: Option<&str>,
     files: Option<&std::collections::BTreeMap<String, PathBuf>>,
+    source: Option<&str>,
 ) -> Result<ExitCode, String> {
     use formal::control::contracts::{self, ContractProofMethod, ContractVerdict};
     let display = file.display().to_string();
@@ -1361,8 +1361,8 @@ fn prove_program_contracts(
     }
     if code == 0 {
         if let Some(out_path) = &invocation.output {
-            let text = source_text.ok_or_else(|| "--output emits elided Rust for a single .rs file, not a Cargo workspace".to_owned())?;
-            let stripped = contracts::strip_contract_attrs(text).unwrap_or_else(|| text.to_owned());
+            let text = source.ok_or("--output requires one Rust source file")?;
+            let stripped = cargo::contracts::strip_attributes(text)?;
             let elided = formal::control::elide::elide_proved_checks(&stripped, program, &report, false);
             if let Some(parent) = out_path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -1370,7 +1370,10 @@ fn prove_program_contracts(
                         .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
                 }
             }
-            std::fs::write(out_path, &elided.source)
+            // Never truncate the verified input, including via a link to it.
+            let mut output = std::fs::File::create_new(out_path)
+                .map_err(|e| format!("cannot create {}: {e}", out_path.display()))?;
+            std::io::Write::write_all(&mut output, elided.source.as_bytes())
                 .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
             eprintln!(
                 "danger: proved {}/{} contracts; elided {} check(s) in {} function(s): {}",

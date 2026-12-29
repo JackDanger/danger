@@ -2,7 +2,7 @@
 //! obligations in `verify_loop` can establish a candidate.
 use super::super::syntax::LoopClause;
 use super::{Block, Eval, Expr, ExprKind, Item, LoopSpec, Val};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(in super::super) struct Search {
@@ -21,6 +21,54 @@ fn clause(line: u32, op: &str, a: &Expr, b: &Expr) -> LoopClause {
         text: format!("{} {op} {}", show(a), show(b)),
         expr: Expr { line, kind: Box::new(ExprKind::Binary(op.into(), a.clone(), b.clone())) },
     }
+}
+
+// A stride suggests a relation. It never establishes one. Count all writes
+// to the same variable, including the longhand form of an update.
+fn stride(name: &str, op: &str, rhs: &Expr) -> Option<i128> {
+    let literal = |e: &Expr| match &*e.kind {
+        ExprKind::Int(n, _) => Some(*n),
+        _ => None,
+    };
+    let same = |e: &Expr| matches!(&*e.kind, ExprKind::Name(n) if n == name);
+    let (op, amount) = if op.is_empty() {
+        let ExprKind::Binary(bin, a, b) = &*rhs.kind else { return None };
+        if same(a) {
+            (bin.as_str(), literal(b)?)
+        } else if bin == "+" && same(b) {
+            ("+", literal(a)?)
+        } else {
+            return None;
+        }
+    } else {
+        (op, literal(rhs)?)
+    };
+    match op {
+        "+" => Some(amount),
+        "-" => amount.checked_neg(),
+        _ => None,
+    }
+}
+
+// The invariant must be safe to evaluate even on an arbitrary, unconstrained
+// loop head. Guard the multiplication with the exact largest input that fits.
+// The guard itself is part of the entry and preservation goals.
+fn scaled(line: u32, x: &Expr, y: &Expr, bits: u32, factor: i128) -> Option<LoopClause> {
+    let (ExprKind::Name(i), ExprKind::Name(j)) = (&*x.kind, &*y.kind) else { return None };
+    let max = (1_i128 << bits) - 1;
+    if !(2..=max).contains(&factor) {
+        return None;
+    }
+    let bound = max / factor;
+    let literal = |n| Expr { line, kind: Box::new(ExprKind::Int(n, None)) };
+    let binary = |op: &str, a, b| Expr { line, kind: Box::new(ExprKind::Binary(op.into(), a, b)) };
+    let fits = binary("<=", x.clone(), literal(bound));
+    let product = binary("*", x.clone(), literal(factor));
+    Some(LoopClause {
+        line,
+        text: format!("{i} <= {bound} && {j} == {i} * {factor}"),
+        expr: binary("&&", fits, binary("==", y.clone(), product)),
+    })
 }
 
 // Only accept assignments whose writes are evident from their left sides.
@@ -49,15 +97,22 @@ impl Eval<'_> {
         }
         let ExprKind::Binary(op, a, b) = &*guard.kind else { return None };
         let mut writes = Vec::new();
+        let mut strides = BTreeMap::new();
         for stmt in &body.stmts {
             let Item::Expr(e) = stmt else { return None };
-            let ExprKind::Assign(_, lhs, rhs) = &*e.kind else { return None };
+            let ExprKind::Assign(update, lhs, rhs) = &*e.kind else { return None };
             let ExprKind::Name(name) = &*lhs.kind else { return None };
             self.integer(name)?;
             if !arithmetic(rhs) {
                 return None;
             }
-            writes.push((name, lhs));
+            let step = stride(name, update, rhs);
+            strides.entry(name).and_modify(|total: &mut Option<i128>| {
+                *total = total.and_then(|old| old.checked_add(step?));
+            }).or_insert_with(|| {
+                writes.push((name, lhs));
+                step
+            });
         }
         if body.value.is_some() || writes.is_empty() {
             return None;
@@ -76,12 +131,21 @@ impl Eval<'_> {
             "!=" => vec![clause(line, "<=", a, b), clause(line, ">=", a, b)],
             _ => return None,
         };
-        // A second counter can track the guard's induction variable. Guess
-        // equality even if the entry values are only equal under a requires.
-        let (counter, var) = writes.iter().find(|(name, _)| [a, b].iter().any(|e| matches!(&*e.kind, ExprKind::Name(n) if n == *name)))?;
-        for (other, value) in &writes {
-            if other != counter && self.integer(other) == self.integer(counter) {
-                guesses.push(clause(line, "==", value, var));
+        // Use the ratio of constant strides when it is an integer. Otherwise
+        // try equality, which may hold only under the function precondition.
+        let &(counter, var) = writes.iter().find(|(name, _)| {
+            [a, b].iter().any(|e| matches!(&*e.kind, ExprKind::Name(n) if n == *name))
+        })?;
+        let (bits, signed) = self.integer(counter)?;
+        for (other, value) in writes {
+            if other != counter && self.integer(other) == Some((bits, signed)) {
+                let relation = match (strides[counter], strides[other]) {
+                    (Some(dx), Some(dy)) if !signed && dy.checked_rem(dx) == Some(0) => {
+                        scaled(line, var, value, bits, dy / dx)
+                    }
+                    _ => None,
+                };
+                guesses.push(relation.unwrap_or_else(|| clause(line, "==", value, var)));
                 if guesses.len() == 8 {
                     break;
                 }

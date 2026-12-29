@@ -249,6 +249,53 @@ gives zero-based indices at the choice points within that step. Replay
 rejects indices outside the current domain and missing or extra digits.
 Omit the entire field for an observation that does not specify choices.
 
+### Partial synchrony and Byzantine voters
+
+Two bounded specs share [network guards](../examples/network/adversary.rs).
+Save a standalone copy with `danger example gst_link -o link.dg` or
+`danger example byzantine_multicast -o votes.dg`. The command includes
+the guard code in the saved file.
+To use the guards in another model, copy the module under the model's directory
+and include it with `#[path = "network/adversary.rs"] mod network;`. Put
+`network::may_tick(stable, pending, age, bound)` on the clock action. Set
+`stable` once in a weakly fair `gst` action. The scheduler can postpone global
+stabilization (GST) for any finite number of actions. After GST the clock
+cannot advance past the deadline while honest messages are pending. Delivery
+must still drain those messages. The examples give delivery weak fairness.
+Time here counts model ticks, so an arbitrary number of actions may occur
+between two ticks.
+
+[Link](../examples/gst_link.dg) allows loss and retransmission of one request
+before GST. Its two-tick deadline starts at the later of GST and enqueue.
+The `late` variant permits an extra tick, and `no_retry` breaks eventual
+delivery when a packet is lost. Two coverage goals check that early loss and
+successful retry are reachable.
+
+[Multicast](../examples/byzantine_multicast.dg) sends one proposal from four
+authenticated voters to two recipients. A bit per sender records the first
+vote at each recipient. Honest voters send YES. An adversary can compromise
+any one voter, even after it has sent a vote. It can withhold a vote, vote NO
+or send conflicting votes to different recipients. The compromise budget
+counts identities across the whole run. With one fault, both recipients
+eventually get three YES votes. Trusting one NO permits false rejection.
+Two silent faults can prevent a quorum. The [AnTT bound](../proofs/src/Byzantine.antt)
+shows that the number of negative votes cannot exceed the fault budget given
+one authenticated slot per identity and no honest NO votes. The model assumes
+authentication. The theorem covers vote counting, leaving timing and progress
+to the finite explorer.
+
+```sh
+danger test examples/gst_link.dg
+danger test examples/byzantine_multicast.dg
+danger sim examples/byzantine_multicast.dg --spec Multicast --variant trust_one \
+  --seed 2 --fault 1:corrupt --fault 2:byzantine --write-trace false-rejection.json
+danger check examples/byzantine_multicast.dg --spec Multicast --variant trust_one --trace false-rejection.json
+```
+
+The last two commands reproduce a safety violation. Use `danger check` for
+the liveness claims. These examples use explicit spec actions. They leave
+native transports, unbounded queues, and multi-round consensus outside the model.
+
 ### Trace replay
 
 `danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--variant V].. [--json]` checks a trace that
@@ -385,8 +432,43 @@ proves the per-valuation implication and empty-clause rules.
 The receipt embeds the checked proof. The lock records digests of each paired
 `.smt2` and `.smt2.alethe` file and replays those proofs on every scan. An ordinary
 `--receipt` checks digests only. A self-digest cannot authenticate a producer.
-This command establishes unsatisfiability of the supplied query. It does not
+For a standalone SMT file the command establishes unsatisfiability of the supplied query. It does not
 establish that the query covers a particular Rust or Danger program.
+
+### Replay a Rust dependency contract without an SMT solver
+
+A file can contain one plain function with at most six Boolean arguments,
+a Boolean return type and one postcondition. Save this as the library root
+of a member in a [path-only workspace](formal-induction.md#rust-contracts-in-a-cargo-workspace).
+
+```rust
+#[ensures(|r| r == (b && a))]
+pub fn both(a: bool, b: bool) -> bool { a && b }
+```
+
+At the workspace root, replace `gate` with the member's directory.
+
+```sh
+danger certificate gate/src/lib.rs --export cvc5 --receipt gate.json
+danger verify-receipt gate.json gate/src/lib.rs
+danger lock .
+danger build --release --contracts --certified
+```
+
+Commit the source, `gate/src/lib.rs.alethe` and `danger.lock.json` together.
+The Rust translator substitutes the expression body for the result variable
+in the postcondition and asks whether the negation can hold. It accepts
+parentheses, Boolean literals, variables, `!`, `&&`, `||`, `==` and `!=`.
+Export fails if cvc5 returns a hole or unsupported rule, even for a true claim.
+
+The build regenerates each obligation from the locked input, replays every
+step, and matches the source digests to the snapshot passed to Cargo.
+Every file with a contract needs its own certificate. This mode does no
+SMT search and enables no unchecked operations. It proves the specified
+postconditions only. Unannotated clients, the Rust compiler and the
+translation into Boolean formulas remain outside the proof. A digest
+detects drift relative to a trusted lock. It cannot authenticate a lock
+that an attacker can also replace.
 
 ### Digests
 

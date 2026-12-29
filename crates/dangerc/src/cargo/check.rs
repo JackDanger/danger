@@ -32,7 +32,7 @@ pub(crate) fn check(
         {
             let linked = super::contracts::load(manifest)?;
             crate::formal::z3::prepare()?;
-            return crate::prove_program_contracts(request, manifest, &linked.program, None, Some(&linked.files));
+            return crate::prove_program_contracts(request, manifest, &linked.program, Some(&linked.files), None);
         }
         if request.prove || request.arch.is_some() || request.optimize || request.strict
             || request.module.is_some()

@@ -204,10 +204,17 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
-- **Infer affine loop invariants.** `danger check count.rs --prove` in
+- **Prove pointer attributes at each lowering site.** A verified Rust contract can now
+  emit a fresh file with `danger check FILE.rs --prove --output NEW.rs`. LLVM still needs
+  allocation and disjointness evidence before attaching `inbounds` to projections or
+  `noalias` to indirect arguments. Done when the before-allocation case in
+  [the proof track](docs/proof-track.md) keeps defined behavior and positive controls
+  produce the justified attributes.
+
+- **Infer offsets between loop counters.** `danger prove double.rs` in
   [the induction guide](docs/formal-induction.md#inferring-loop-invariants-in-function-contracts)
-  proves equal counters and their bounds with Houdini. Done when a second counter that advances
-  by two instead of one also proves `result == 2 * n` under `n <= u64::MAX / 2` without annotations.
+  infers `j == i * 2` when both counters start at zero. Done when starting `j` at one
+  also proves `result == 2 * n + 1` under `n <= u64::MAX / 2` without annotations.
 
 - **Extend [Cargo contracts](docs/formal-induction.md#rust-contracts-in-a-cargo-workspace) to imports.**
   Path-only workspaces now support proof, audit and a checked `build --release --contracts`.
@@ -410,10 +417,12 @@ Where one does not hold yet, the gap is a request below.
   `K_READ`, ..) gets them as constants in the ABI header, not as an `enum class` with a `_name`:
   only a `codes` family is one. Done when the author can say which prefixes are families without
   rewriting each as `codes`, or a lint names the families that should be.
-- **Crash during repair and network faults.** Storage specs now cover independently persisted
-  scalar words, `fsync();`, bounded crash epochs and an atomic recovery action in exhaustive
-  checks and seeded simulation. Done when recovery itself can crash between repair steps and
-  both engines support Byzantine delivery and eventual synchrony with the same traces.
+- **Crash during repair.** Storage specs cover independently persisted scalar words, `fsync();`,
+  bounded crash epochs and atomic recovery. Done when recovery can crash between repair steps.
+- **Network disciplines for mailboxes.** `examples/gst_link.dg` and `examples/byzantine_multicast.dg`
+  share guards for partial synchrony and a bounded set of corrupt identities. Done when a mailbox
+  declaration can generate the pending packets, deadlines and authenticated delivery actions across
+  multiple rounds, with the same traces in simulation and exhaustive checking.
 - **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
   slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
   builds its queue, where an env now hand-rolls one late slot in fixed words.
@@ -492,7 +501,9 @@ Where one does not hold yet, the gap is a request below.
 ### Proof lockfile, bisect & adversarial contract audit
 
 - **Carry all SMT obligations through a dependency build.** `danger certificate` checks
-  small Boolean Alethe refutations, with a receipt and lock entry. Done when `prove`
+  Boolean Rust postconditions. [Certified Cargo builds](docs/cli.md#replay-a-rust-dependency-contract-without-an-smt-solver)
+  replay them without a solver and keep distinct artifacts per source snapshot.
+  Done when `prove`
   exports its actual bitvector and array obligations, each dependency replays a complete
   proof against regenerated queries, and missing or unsupported steps prevent a pass.
 

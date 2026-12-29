@@ -1,5 +1,6 @@
 //! Boolean Alethe replay. Each bit represents one valuation of the declared
 //! constants. Prove each sequent by inclusion, without calling the producing solver.
+mod rust;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
@@ -180,13 +181,23 @@ impl<'a> Query<'a> {
                     };
                     let premises = match (*rule, tail) {
                         (
-                            "resolution" | "implies" | "and" | "or" | "reordering" | "contraction",
+                            "resolution" | "implies" | "and" | "or" | "reordering" | "contraction"
+                            | "not_equiv1" | "not_equiv2" | "not_implies1" | "not_implies2",
                             [Atom(":premises"), List(ps)],
                         ) if !ps.is_empty() => ps.as_slice(),
                         (
                             "false" | "true" | "or_pos" | "and_neg" | "implies_pos" | "not_not",
                             [],
                         ) => &[],
+                        ("and_pos" | "or_neg", [Atom(":args"), List(args)]) if matches!(args.as_slice(), [Atom(i)] if i.parse::<usize>().is_ok()) => {
+                            &[]
+                        }
+                        ("and", [Atom(":premises"), List(ps), Atom(":args"), List(args)])
+                            if ps.len() == 1
+                                && matches!(args.as_slice(), [Atom(i)] if i.parse::<usize>().is_ok()) =>
+                        {
+                            ps.as_slice()
+                        }
                         _ => return Err(format!("unsupported Alethe inference {rule}")),
                     };
                     let mut hypothesis = u64::MAX;
@@ -215,6 +226,14 @@ impl<'a> Query<'a> {
             return Err("missing final empty clause".into());
         }
         Ok(())
+    }
+}
+
+pub(super) fn obligation(path: &Path, text: &str) -> Result<String, String> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("rs") => rust::query(text),
+        Some("smt2") => Ok(text.to_owned()),
+        _ => Err("expected a .rs or .smt2 certificate input".into()),
     }
 }
 
@@ -252,13 +271,11 @@ fn export(cvc5: &OsString, text: &str) -> Result<String, String> {
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
-    const USAGE: &str = "usage: danger certificate FILE.smt2 [--export CVC5] [--receipt FILE]";
+    const USAGE: &str =
+        "usage: danger certificate FILE.smt2|FILE.rs [--export CVC5] [--receipt FILE]";
     let (file, mut args) = args.split_first().ok_or(USAGE)?;
     let input = Path::new(file);
-    let path = input.with_extension("smt2.alethe");
-    if input.extension().is_none_or(|e| e != "smt2") {
-        return Err(USAGE.into());
-    }
+    let path = input.with_added_extension("alethe");
     let (mut solver, mut receipt) = (None, None);
     while let [key, value, rest @ ..] = args {
         match key.to_str() {
@@ -272,6 +289,7 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         return Err(USAGE.into());
     }
     let text = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let text = obligation(input, &text)?;
     let proof = match solver {
         Some(exe) => export(exe, &text)?,
         None => std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?,
@@ -281,7 +299,12 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         std::fs::write(&path, &proof).map_err(|e| e.to_string())?;
     }
     if let Some(out) = receipt {
-        let scope = "Boolean QF_UF".to_string();
+        let scope = if input.extension().is_some_and(|e| e == "rs") {
+            "Boolean Rust postcondition"
+        } else {
+            "Boolean QF_UF"
+        }
+        .to_owned();
         receipt::write_certificate(
             out,
             &ReceiptInput {

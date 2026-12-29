@@ -318,23 +318,18 @@ impl History {
 
     /// Makes a lean log whole again, with each state's fingerprints from `prints`.
     pub fn fatten(&mut self, mut prints: impl FnMut(usize) -> (u64, u64)) -> io::Result<()> {
-        let Some(mut lean) = self.lean.take() else { return Ok(()) };
-        let mut id = 0;
-        // Each chunk goes as soon as it is copied, so the log never takes both forms whole.
-        lean.chunks.reverse();
-        loop {
-            let chunk = lean.chunks.pop();
-            let count = chunk.as_ref().map_or(lean.last.len(), |_| SLIM_CHUNK);
-            for at in 0..count {
-                let record = chunk.as_ref().map_or_else(|| lean.last[at], |chunk| chunk.get(at)).record();
-                let (hash, hash2) = prints(id);
-                self.push(hash, hash2, record.parent, record.pid as usize, record.choice)?;
-                id += 1;
-            }
-            if chunk.is_none() {
-                return Ok(());
-            }
+        let Some(lean) = self.lean.take() else { return Ok(()) };
+        // Consume full chunks in order, freeing each before expanding the
+        // next. Only the uncompressed tail has fewer than SLIM_CHUNK records.
+        let full = lean.chunks.into_iter().flat_map(|chunk| {
+            (0..SLIM_CHUNK).map(move |at| chunk.get(at))
+        });
+        for (id, slim) in full.chain(lean.last).enumerate() {
+            let record = slim.record();
+            let (hash, hash2) = prints(id);
+            self.push(hash, hash2, record.parent, record.pid as usize, record.choice)?;
         }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {

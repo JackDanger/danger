@@ -198,10 +198,15 @@ other target kinds and dependencies outside this subset. For a package
 with models under `src/`, check the models separately.
 
 The explicit `--contracts` release build takes the same checked snapshot,
-removes contract attributes, and builds a temporary workspace with Cargo's
+removes contract attributes, and builds an isolated workspace with Cargo's
 default release profile and the original package names, editions and target
 paths under `src/`. It omits custom profile and feature settings. The output
-is under `danger-contracts/release` in Cargo's target directory. The only
+is under `danger-contracts/<digest>/release` in Cargo's target directory.
+Danger hashes staged manifests, relative paths and source bytes to isolate
+the artifacts of distinct builds. It rechecks proofs on every invocation
+and reuses the files of an identical snapshot after comparing their contents.
+For Boolean postconditions, [certified builds](cli.md#replay-a-rust-dependency-contract-without-an-smt-solver)
+can replay all dependency certificates without SMT search. The only
 cross-module elisions are complete fixed-array readers and guarded scalar
 enum projections whose exact bodies pass the local checks. A caller's
 precondition alone never authorizes unsafe indexing. Ordinary Cargo builds
@@ -730,6 +735,29 @@ a sibling model. `danger prove count.rs --check` reruns inference and proof,
 then compares the saved text byte for byte. A missing or changed file leaves
 the check undecided. The sidecar supplies no assumptions. Selecting individual
 claims or variants skips this file.
+
+Unsigned counters of the same width may also advance at different rates. Save
+this function in `double.rs` and run `danger prove double.rs --solver cvc5`.
+
+```rust
+#[requires(n <= u64::MAX / 2)]
+#[ensures(|result| result == 2 * n)]
+fn double(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    while i < n { i += 1; j += 2; }
+    j
+}
+```
+
+Danger adds up literal increments and decrements for each counter. If the
+second stride is a positive integer multiple of the first, that ratio suggests
+an equality. Here the saved facts are `i <= n` and
+`i <= 9223372036854775807 && j == i * 2`. The first half of the second fact
+keeps multiplication safe even when evaluating the candidate on an arbitrary
+loop head. Both halves must hold on entry and after each iteration. An
+incorrect starting value or an overflowing update can defeat the proof.
+Run `danger prove double.rs --check` to recheck the facts in `double.rs.proof`.
 
 Inference applies to `while` guards comparing integer variables or literals
 with `<`, `>` or `!=`, with a body of arithmetic assignments to typed integer

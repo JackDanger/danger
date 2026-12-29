@@ -308,3 +308,36 @@ fn storage_rejects_ambiguous_flushes_and_unguarded_metadata_writes() {
         assert!(err.contains(reason), "{out}\n{err}");
     }
 }
+
+#[test]
+fn network_safety_failures_replay_and_liveness_requires_exploration() {
+    let s = Suite::new("network");
+    for (example, spec, bug, faults, claim, cover, liveness) in [
+        ("gst_link.dg", "Link", "late", &["1:send", "2:gst", "3:tick", "4:tick", "5:tick"][..],
+            "deadline", "retry_after_loss", "eventual_delivery"),
+        ("byzantine_multicast.dg", "Multicast", "trust_one", &["1:corrupt", "2:byzantine"][..],
+            "valid", "equivocation", "quorum"),
+    ] {
+        let exported = s.0.join(example);
+        let file = exported.to_str().unwrap();
+        let (code, out, err) = s.run(&["example", example, "-o", file]);
+        assert_eq!(code, 0, "{out}\n{err}");
+        let (code, out, err) = s.run(&["check", file, "--spec", spec]);
+        assert_eq!(code, 0, "{out}\n{err}");
+        assert!(out.contains(&format!("COVERED: {cover}")), "{out}");
+        assert!(out.contains(&format!("liveness `{liveness}` holds")), "{out}");
+
+        let trace = s.0.join(format!("{spec}.json"));
+        let trace = trace.to_str().unwrap();
+        let mut sim = vec!["sim", file, "--spec", spec, "--variant", bug, "--seed", "2", "--write-trace", trace];
+        for fault in faults {
+            sim.extend(["--fault", *fault]);
+        }
+        let replay = vec!["check", file, "--spec", spec, "--variant", bug, "--trace", trace];
+        for cmd in [sim, replay] {
+            let (code, out, err) = s.run(&cmd);
+            assert_eq!(code, 1, "{cmd:?}\n{out}\n{err}");
+            assert!(out.contains(&format!("INVARIANT VIOLATED: `{claim}`")), "{out}");
+        }
+    }
+}

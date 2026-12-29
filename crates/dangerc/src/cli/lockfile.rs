@@ -164,6 +164,9 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     children.sort();
     for path in children {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
             if SKIP_DIRS.contains(&name) {
                 continue;
@@ -251,13 +254,16 @@ pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
     let mut entries = Vec::new();
     for path in &files {
         let ext = path.extension().and_then(|e| e.to_str());
-        if ext == Some("smt2") {
-            let proof = path.with_extension("smt2.alethe");
+        if matches!(ext, Some("smt2" | "rs")) {
+            let proof = path.with_added_extension("alethe");
+            if proof.is_symlink() {
+                return Err(format!("expected a regular proof file at {}", proof.display()));
+            }
             if proof.is_file() {
                 let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
                 let query = read(path)?;
                 let certificate = read(&proof)?;
-                super::alethe::verify(&query, &certificate).map_err(|e| format!("{}: {e}", proof.display()))?;
+                super::alethe::verify(&super::alethe::obligation(path, &query)?, &certificate).map_err(|e| format!("{}: {e}", proof.display()))?;
                 entries.push(LockEntry {
                     file: posix_rel(&base_dir, path),
                     input_sha256: sha256_bytes(query.as_bytes()),
@@ -282,6 +288,9 @@ pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
         let input_sha256 = sha256_file(path)?;
         let claims_count = count_claims(path, &text);
 
+        if proofs.is_empty() && ext == Some("rs") && path.with_added_extension("alethe").is_file() {
+            continue;
+        }
         if proofs.is_empty() {
             entries.push(LockEntry {
                 file: rel_file,

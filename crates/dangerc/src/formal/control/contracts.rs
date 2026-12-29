@@ -1895,6 +1895,15 @@ fn drain(n: u64) -> u64 {
     while left > 0 { left -= 1; }
     left
 }
+
+#[requires(n <= u64::MAX / 2)]
+#[ensures(|result| result == 2 * n)]
+fn double(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    while i < n { i += 1; j += 2; }
+    j
+}
 "#);
         let _guard = CVC5_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cvc5 = Second::find("/tmp/cvc5").ok();
@@ -1902,18 +1911,55 @@ fn drain(n: u64) -> u64 {
             second::record();
         }
         let report = verify("test", &prog, &[]);
-        assert_eq!(report.proved.len(), 2, "{:?}", report.results);
+        assert_eq!(report.proved.len(), 3, "{:?}", report.results);
         let count = report.results.iter().find(|r| r.name == "count").unwrap();
         let ContractVerdict::Proved { inferred, .. } = &count.verdict else { unreachable!() };
         // The opposite bound fails on entry and k == i fails on the back edge.
         assert_eq!(inferred.len(), 2, "{inferred:?}");
         assert!(inferred.iter().any(|(_, i)| i == "i <= n"));
         assert!(inferred.iter().any(|(_, i)| i == "j == i"));
+        let double = report.results.iter().find(|r| r.name == "double").unwrap();
+        let ContractVerdict::Proved { inferred, .. } = &double.verdict else { unreachable!() };
+        assert!(inferred.iter().any(|(_, i)| i == "i <= 9223372036854775807 && j == i * 2"), "{inferred:?}");
         if let Some(second) = cvc5 {
             let replayed = second.replay();
             assert!(replayed.asked > 0);
             assert!(replayed.against.is_empty(), "{:?}", replayed.against);
             assert!(replayed.open.is_empty(), "{:?}", replayed.open);
+        }
+    }
+
+    #[test]
+    fn inferred_loop_checks_the_stride_origin_and_overflow() {
+        let prog = parse_prog(r#"
+#[ensures(|ret| ret == 8)]
+fn wrong_stride() -> u8 {
+    let mut i: u8 = 0;
+    let mut j: u8 = 0;
+    while i < 4 { i += 1; j += 3; }
+    j
+}
+
+#[ensures(|ret| ret == 8)]
+fn wrong_origin() -> u8 {
+    let mut i: u8 = 0;
+    let mut j: u8 = 1;
+    while i < 4 { i += 1; j += 2; }
+    j
+}
+
+#[ensures(|ret| ret == 0)]
+fn too_far() -> u8 {
+    let mut i: u8 = 0;
+    let mut j: u8 = 0;
+    while i < 2 { i += 1; j += 128; }
+    0
+}
+"#);
+        let report = verify("test", &prog, &[]);
+        for (name, expected) in [("wrong_stride", "ensures"), ("wrong_origin", "ensures"), ("too_far", "overflow")] {
+            let r = report.results.iter().find(|r| r.name == name).unwrap();
+            assert!(matches!(r.verdict, ContractVerdict::Broken { kind, .. } if kind == expected), "{r:?}");
         }
     }
 

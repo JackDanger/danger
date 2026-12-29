@@ -277,6 +277,15 @@ fn count(n: u64) -> u64 {
     while i != n { i += 1; j += 1; }
     j
 }
+
+#[requires(n <= u64::MAX / 2)]
+#[ensures(|result| result == 2 * n)]
+fn double(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    while i < n { i = i + 1; j = 2 + j; }
+    j
+}
 "#,
     );
     let p = path.to_str().unwrap();
@@ -289,8 +298,13 @@ fn count(n: u64) -> u64 {
     assert_eq!(code, 0, "{out}\n{err}");
     let saved = std::fs::read_to_string(&proof).unwrap();
     assert!(saved.contains("fact i <= n;") && saved.contains("fact j == i;"), "{saved}");
+    assert!(saved.contains("fact i <= 9223372036854775807 && j == i * 2;"), "{saved}");
     assert_eq!(run(&check).0, 0);
-    let tampered = saved.replace("i <= n", "i > n");
+    if Path::new("/tmp/cvc5").exists() {
+        let (code, out, err) = run(&["prove", p, "--check", "--solver", "/tmp/cvc5", "--json"]);
+        assert_eq!(code, 0, "{out}\n{err}");
+    }
+    let tampered = saved.replace("j == i * 2", "j == i * 3");
     std::fs::write(&proof, &tampered).unwrap();
     let (code, out, err) = run(&check);
     assert_eq!(code, 2, "{out}\n{err}");
@@ -320,7 +334,7 @@ fn cargo_contracts_link_external_modules_and_workspace_members() {
     let check = || run(&["check", path, "--prove", "--json"]);
     let (code, out, err) = check();
     assert_eq!(code, 0, "{out} {err}");
-    assert!(out.contains("math.rs") && out.contains("app/src/lib.rs"), "{out}");
+    assert!(out.contains("math.rs") && out.replace("\\\\", "/").contains("app/src/lib.rs"), "{out}");
     let (code, out, err) = run(&["audit", path, "--json"]);
     assert!(matches!(code, 0 | 1) && out.contains("contract"), "{code} {out} {err}");
     let build = || run(&["build", path, "--release", "--contracts"]);
@@ -334,4 +348,104 @@ fn cargo_contracts_link_external_modules_and_workspace_members() {
     assert_ne!(build().0, 0);
     write("app/src/lib.rs", &caller.replace("base::math", "unknown::math"));
     assert_eq!(check().0, 4);
+}
+
+#[test]
+fn certified_dependency_release_replays_the_locked_source_without_smt() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("certified-{}", std::process::id()));
+    for member in ["gate", "client"] {
+        std::fs::create_dir_all(root.join(member).join("src")).unwrap();
+    }
+    let write = |file: &str, text: &str| std::fs::write(root.join(file),text).unwrap();
+    write("Cargo.toml", "[workspace]\nmembers=['gate','client']\nresolver='2'\n");
+    write("gate/Cargo.toml","[package]\nname='gate'\nversion='0.1.0'\nedition='2021'\n");
+    write("client/Cargo.toml","[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ngate={path='../gate'}\n");
+    write("client/src/lib.rs","pub fn use_gate(a: bool) -> bool { gate::both(a, true) }");
+    let source = "#[ensures(|r| r == (b && a))] pub fn both(a: bool,b: bool)->bool { a && b }";
+    write("gate/src/lib.rs",source);
+    // Alethe output of cvc5 1.5.0 for the negated postcondition.
+    let proof = r#"
+(
+(assume a0 (not (= (and v0 v1) (and v1 v0))))
+(step t0 (cl (and v1 v0) (not v1) (not v0)) :rule and_neg)
+(step t1 (cl (and v1 v0) (not v0) (not v1)) :rule reordering :premises (t0))
+(step t2 (cl (and v0 v1) (not v0) (not v1)) :rule and_neg)
+(step t3 (cl (not (and v0 v1)) (not (and v1 v0))) :rule not_equiv2 :premises (a0))
+(step t4 (cl (not (and v1 v0)) v0) :rule and_pos :args (1))
+(step t5 (cl v0 (not (and v1 v0))) :rule reordering :premises (t4))
+(step t6 (cl (not (and v1 v0)) v1) :rule and_pos :args (0))
+(step t7 (cl v1 (not (and v1 v0))) :rule reordering :premises (t6))
+(step t8 (cl (not (and v1 v0))) :rule resolution :premises (t2 t3 t5 t7))
+(step t9 (cl (not (and v0 v1)) v0) :rule and_pos :args (0))
+(step t10 (cl v0 (not (and v0 v1))) :rule reordering :premises (t9))
+(step t11 (cl (and v0 v1) (and v1 v0)) :rule not_equiv1 :premises (a0))
+(step t12 (cl (and v0 v1)) :rule resolution :premises (t11 t8))
+(step t13 (cl v0) :rule resolution :premises (t10 t12))
+(step t14 (cl (not (and v0 v1)) v1) :rule and_pos :args (1))
+(step t15 (cl v1 (not (and v0 v1))) :rule reordering :premises (t14))
+(step t16 (cl v1) :rule resolution :premises (t15 t12))
+(step t17 (cl) :rule resolution :premises (t1 t8 t13 t16))
+)
+"#;
+    write("gate/src/lib.rs.alethe",proof);
+    let invoke = |args:&[&str]| start::danger().current_dir(&root).env("DANGER_Z3",root.join("no-solver")).args(args).output().unwrap();
+    let build = || invoke(&["build","--release","--contracts","--certified"]);
+    assert!(!build().status.success());
+    for args in [
+        &["certificate","gate/src/lib.rs","--receipt","receipt.json"][..],
+        &["verify-receipt","receipt.json"],
+        &["lock","."],
+    ] {
+        let output=invoke(args);
+        assert!(output.status.success(),"{output:?}");
+    }
+    let output=build();
+    assert!(output.status.success(),"{output:?}");
+    write("gate/src/lib.rs.alethe",&proof.replace(":rule and_pos",":rule hole"));
+    assert!(!build().status.success());
+    write("gate/src/lib.rs.alethe",proof);
+    write("gate/src/lib.rs",&source.replace("{ a && b }","{ a || b }"));
+    assert!(!build().status.success());
+    assert!(!invoke(&["lock","."]).status.success());
+    assert!(!invoke(&["verify-receipt","receipt.json"]).status.success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn release_cache_keeps_identical_inputs_and_isolates_changed_binaries() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contract-binary");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"),"[package]\nname='checked-example'\nversion='0.1.0'\nedition='2021'\n[workspace]\n").unwrap();
+    let build = |value| {
+        std::fs::write(root.join("src/main.rs"),format!(r#"
+            #[ensures(|r| r == {value})] fn value() -> u8 {{ {value} }}
+            fn main() {{ println!("{{}}", value()); }}"#)).unwrap();
+        let (code, out, err) = run(&["build", root.to_str().unwrap(), "--release", "--contracts"]);
+        assert_eq!(code,0,"{out} {err}");
+        let dir = err.rsplit_once("Built in ").unwrap().1.trim();
+        let exe = Path::new(dir).join(format!("checked-example{}", std::env::consts::EXE_SUFFIX));
+        let output = std::process::Command::new(&exe).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), format!("{value}"));
+        (exe.clone(),std::fs::metadata(exe).unwrap().modified().unwrap())
+    };
+    let original = build(1);
+    assert_eq!(original,build(1));
+    assert_ne!(original.0,build(2).0);
+    assert_eq!(original,build(1));
+}
+
+#[test]
+fn proved_output_uses_the_checked_source_and_cannot_truncate_it() {
+    let text = "#[ensures(|r| r == x)] pub fn identity(x: u8) -> u8 { x }";
+    let input = write_temp("emit-source.rs", text);
+    let out = input.with_file_name(format!("proved-{}.rs",std::process::id()));
+    let emit = |path:&Path| run(&["check",input.to_str().unwrap(),"--prove","--output",path.to_str().unwrap()]);
+    let (code, stdout, err) = emit(&out);
+    assert_eq!(code,0,"{stdout} {err}");
+    let built=std::fs::read_to_string(&out).unwrap();
+    assert!(built.contains("pub fn identity") && !built.contains("ensures"));
+    assert_ne!(emit(&input).0,0);
+    assert_eq!(std::fs::read_to_string(input).unwrap(),text);
+    std::fs::remove_file(out).unwrap();
 }

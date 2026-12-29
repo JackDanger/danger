@@ -95,3 +95,44 @@ All stdout hashes matched [default.csv](default.csv).
   53.740 ms tuned and 53.808 ms for rustc. Matrix multiplication alone went
   from 4.986 to 3.096 ms. On AMD the corresponding total medians were
   97.752, 93.846 and 90.351 ms. Most of the remaining gap was in the sieve.
+
+## Repeated checked Cargo builds on Apple M1 Pro
+
+The [paired timings](contracts-warm.csv) use the two-library fixture in
+`cargo_contracts_link_external_modules_and_workspace_members`. The base library
+defines an increment and an array reader. The app calls the increment. Both
+builds checked three contracts with Z3 5.5.0 and elided one projection.
+The local macOS machine was shared with other builds.
+
+Each round timed a fresh process for each command, reversing their order on
+alternate rounds. Round -1 warmed the caches. The other twelve rounds give
+these elapsed medians.
+
+| Command | Median (ms) | Libraries rebuilt per invocation |
+| --- | ---: | ---: |
+| `build --release --contracts` at `c56319011` | 306.85 | 2 |
+| Same command with a target directory per snapshot | 156.80 | 0 |
+| `check --prove --json` with the updated compiler | 80.94 | 0 |
+
+The cache still checks all proofs. It reuses Cargo outputs only for matching
+source and manifest bytes. In a separate correctness test, changing the library
+between two versions in the order A, A, B, A gave a separately compiled consumer
+the values 11, 11, 22, 11 and rebuilt 2, 0, 2, 0 libraries. These samples
+measure build time. They say nothing about the throughput of compiled code.
+
+## Rechecking the LLVM driver
+
+The revised driver and emitter rebuilt the same seven verified MIR inputs.
+Six executables matched the hashes from the unroll experiment. The
+`generic_dispatch` disassembly differed in the operand order of four
+`vpmuludq` instructions. In [24 quiet Intel samples per build](generic-dispatch.csv)
+the previous build took a median 218.924 ms, the revised build 220.145 ms,
+and rustc 318.006 ms. The [same binaries on AMD](generic-epyc.csv)
+took 448.698, 449.111 and 625.837 ms respectively over 24 samples each.
+All outputs matched. Both tables above describe the earlier runs.
+
+Clang 19 also linked the baseline AArch64 and Neoverse N1 targets.
+The driver passes a processor name to `-mcpu` and keeps `-march=armv8-a`
+for baseline runtime objects. Both builds ran under QEMU. The Neoverse N1
+build of `generic_dispatch` had an axiom-free verdict and matched the x86-64
+output. Emulation gives no native ARM runtime timings.

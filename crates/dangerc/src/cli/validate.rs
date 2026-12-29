@@ -93,7 +93,7 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
         && !compile
         && !inv.functions
         && inv.records.is_none()
-        && !(inv.command == "check" && inv.prove)
+        && !(inv.command == "check" && inv.prove && rust && !cargo && inv.file.extension().is_some_and(|s| s == "rs"))
     {
         return Err("--output applies only to build and run, `check --prove`, and `emit --functions`, `emit --records` and `emit --abi`".into());
     }

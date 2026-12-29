@@ -5,6 +5,7 @@ mod release;
 use crate::ast::{Program, RustItem, Tokens};
 use crate::formal::control::contracts::has_contracts;
 pub(super) use release::build;
+pub(crate) use release::strip as strip_attributes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,7 @@ struct Sources {
     items: Vec<(String, RustItem)>,
     modules: BTreeSet<String>,
     sources: BTreeMap<PathBuf, String>,
+    hashes: BTreeMap<PathBuf, String>,
     originals: BTreeMap<PathBuf, Program>,
     local_names: BTreeMap<String, String>,
     aliases: BTreeMap<(String, String), String>,
@@ -23,6 +25,7 @@ struct Sources {
 pub(crate) struct Linked {
     pub program: Program,
     sources: BTreeMap<PathBuf, String>,
+    hashes: BTreeMap<PathBuf, String>,
     originals: BTreeMap<PathBuf, Program>,
     local_names: BTreeMap<String, String>,
     metadata: super::json::Json,
@@ -66,6 +69,10 @@ impl Sources {
                 path.display()
             ));
         }
+        self.hashes.insert(
+            path.to_owned(),
+            crate::cli::toolchain::sha256_bytes(text.as_bytes()),
+        );
         self.sources.insert(path.to_owned(), stripped);
         self.originals.insert(path.to_owned(), program.clone());
         for item in program.rust_items {
@@ -163,36 +170,18 @@ impl Sources {
     }
 }
 
-/// Fast pre-check before spawning `cargo metadata`: true if any `.rs` file in `manifest`'s
-/// directory (or any relative `path = "..."` dependency referenced in `Cargo.toml`) mentions a
-/// Danger contract attribute. Keeps `danger check --prove` from invoking `cargo` on projects
-/// with neither `.dg` models nor Rust contracts.
+/// A plain package without contracts needs no Cargo process. Defer path
+/// dependencies, custom targets and workspace membership to Cargo itself.
+/// Do not interpret arbitrary strings in a manifest as directories to scan.
 fn has_any_contract_source(manifest: &Path) -> bool {
-    let Some(root) = manifest.parent() else { return false };
-    let mut roots = vec![root.to_path_buf()];
-    if let Ok(toml) = std::fs::read_to_string(manifest) {
-        for line in toml.lines() {
-            if let Some((_, rest)) = line.split_once("path") {
-                let rest = rest.trim_start();
-                if let Some(rest) = rest.strip_prefix('=') {
-                    let rest = rest.trim_start();
-                    if let Some(rest) = rest.strip_prefix('"') {
-                        if let Some((rel, _)) = rest.split_once('"') {
-                            let dep = root.join(rel);
-                            if dep.is_dir() {
-                                roots.push(dep);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let root = manifest.parent().filter(|r| !r.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let Ok(toml) = std::fs::read_to_string(manifest) else {return true};
+    if toml.contains("path") || toml.contains("members") || toml.contains("workspace.") {
+        return true;
     }
-    let mut visited = BTreeSet::new();
-    let mut stack = roots;
+    let mut stack = vec![root.join("src")];
     while let Some(dir) = stack.pop() {
-        let Ok(canon) = dir.canonicalize() else { continue };
-        if !visited.insert(canon) {
+        if dir.is_symlink() {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -207,10 +196,10 @@ fn has_any_contract_source(manifest: &Path) -> bool {
                 }
             } else if path.extension().is_some_and(|e| e == "rs") {
                 if let Ok(text) = std::fs::read_to_string(&path) {
-                    if text.contains("requires(")
-                        || text.contains("ensures(")
-                        || text.contains("decreases(")
-                        || text.contains("antt_proof(")
+                    if text.contains("requires")
+                        || text.contains("ensures")
+                        || text.contains("decreases")
+                        || text.contains("antt_proof")
                     {
                         return true;
                     }
@@ -338,6 +327,7 @@ pub(crate) fn load(manifest: &Path) -> Result<Linked, String> {
         program,
         metadata,
         sources: sources.sources,
+        hashes: sources.hashes,
         originals: sources.originals,
         local_names: sources.local_names,
         files: sources.files,

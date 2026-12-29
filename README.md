@@ -193,6 +193,13 @@ Danger is a single-repo workspace: the Rust CLI and local checker live in [`crat
 
 ## Where to go next
 
+- [Prove contracts across Cargo members](docs/formal-induction.md#rust-contracts-in-a-cargo-workspace)
+  or [replay a Boolean dependency proof](docs/cli.md#replay-a-rust-dependency-contract-without-an-smt-solver).
+- [Check linearization at completion](docs/cli.md#linearization-at-completion) against a sequential spec.
+- [Simulate a failure and replay its trace](docs/cli.md#deterministic-simulation) with
+  [crash recovery](docs/formal-analysis.md#storage-specifications) or
+  [partial synchrony and Byzantine voters](docs/cli.md#partial-synchrony-and-byzantine-voters).
+
 - [Installation](docs/installation.md) covers Homebrew, Windows, shell completion, and building from a checkout.
 - [Tutorial](docs/tutorial.md) walks through message loss, starvation, refinement, and memory ordering.
 - [Auditing claims](docs/audit.md) finds the bugs that a model's claims would let through.
