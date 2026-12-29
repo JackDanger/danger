@@ -542,18 +542,17 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
             let fits = terms.not(any);
             wanted.push((Want::NoOverflow, fits));
         }
-        let before = shown(&system, &mut terms, &system.state, spec);
-        let mut after = shown(&system, &mut terms, &t.next, spec);
-        let overflows: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Overflow).map(|s| s.when).collect();
-        let overflow = terms.or(&overflows);
-        after.push((OVERFLOWS.to_owned(), overflow));
-        let words: Vec<(String, T)> = before.iter().chain(&after).cloned().collect();
-        let others = unassumed(&system, &mut terms, &system.state, goals, alive)?;
         let all: Vec<T> = wanted.iter().map(|(_, w)| *w).collect();
         let every = terms.and(&all);
         if solver::labelled(&label, || refuted(z3, &terms, &given, every))? == Verdict::Unsat {
             continue;
         }
+        let before = shown(&system, &mut terms, &system.state, spec);
+        let mut after = shown(&system, &mut terms, &t.next, spec);
+        let overflow = terms.or(&overflows);
+        after.push((OVERFLOWS.to_owned(), overflow));
+        let words: Vec<(String, T)> = before.iter().chain(&after).cloned().collect();
+        let mut others: Option<Vec<(String, Left, Vec<T>)>> = None;
         for (g, w) in wanted {
             let answer = solver::labelled(&label, || witness(z3, &terms, &given, w, &words, before.len()))?;
             // Where z3 gives up on every site of a kind at once, it is asked of fewer at a time.
@@ -576,8 +575,12 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
                     let (pre, post) = values.split_at(before.len());
                     let wraps = post.last().is_some_and(|v| *v != 0);
                     let post = &post[..post.len() - 1];
+                    let rescuers = match &others {
+                        Some(list) => list,
+                        None => others.insert(unassumed(&system, &mut terms, &system.state, goals, alive)?),
+                    };
                     let mut rescued = Vec::new();
-                    for (name, why, holds) in &others {
+                    for (name, why, holds) in rescuers {
                         let mut with = given.clone();
                         with.extend(holds);
                         if solver::labelled(&label, || refuted(z3, &terms, &with, w))? == Verdict::Unsat {
@@ -919,12 +922,16 @@ fn merged(levels: Vec<(Plan, Outcome)>, cells: &Cells, split_on: &[String]) -> O
         }
     }
     let names: Vec<(String, String)> = cells.keys().map(|u| (u.clone(), names.get(u.as_str()).map_or_else(|| u.clone(), |s| (*s).to_owned()))).collect();
+    let mut split_broke_claim = false;
     for (k, (plan, o)) in levels.into_iter().enumerate() {
         for (g, (name, _, _, fate)) in o.claims.into_iter().enumerate() {
             let Some(claim) = claims.get_mut(g).filter(|c| c.0 == name) else {
                 out.settled = false;
                 continue;
             };
+            if k > 0 && matches!(fate, Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_)) {
+                split_broke_claim = true;
+            }
             claim.3 = match (std::mem::replace(&mut claim.3, Fate::Proved), fate) {
                 (failed @ (Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_)), _) => failed,
                 (_, failed @ (Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_))) => failed,
@@ -946,9 +953,20 @@ fn merged(levels: Vec<(Plan, Outcome)>, cells: &Cells, split_on: &[String]) -> O
         out.notes.extend(o.notes.into_iter().map(|n| if k == 0 { n } else { format!("split {k}: {n}") }));
     }
     // A claim that was unknown only in cases that were split is proved once no cell is unknown.
-    for claim in &mut claims {
-        if matches!(&claim.3, Fate::Unknown(s) if s.is_empty()) {
-            claim.3 = Fate::Proved;
+    // However, if a split level broke any claim, earlier levels proved other claims while assuming
+    // it held on cases that were not re-checked in the split level, so those proofs cannot stand.
+    if split_broke_claim {
+        out.settled = false;
+        for claim in &mut claims {
+            if !matches!(claim.3, Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_)) {
+                claim.3 = Fate::Unsettled("another claim failed in a split cell after earlier cases had assumed it".into());
+            }
+        }
+    } else {
+        for claim in &mut claims {
+            if matches!(&claim.3, Fate::Unknown(s) if s.is_empty()) {
+                claim.3 = Fate::Proved;
+            }
         }
     }
     out.claims = claims;

@@ -137,7 +137,17 @@ impl Quick<'_> {
             std::fs::rename(&made, &checker).ok()?;
         }
         self.forget_older(dir);
-        let linked = std::fs::create_dir_all(dir).and_then(|()| std::fs::hard_link(&checker, &binary)).is_ok() || binary.is_file();
+        let linked = std::fs::create_dir_all(dir)
+            .and_then(|()| {
+                std::fs::hard_link(&checker, &binary).or_else(|_| {
+                    let own = Own::new(dir).ok_or_else(|| std::io::Error::other("cannot stage shared checker copy"))?;
+                    let tmp = own.0.join("checker");
+                    std::fs::copy(&checker, &tmp)?;
+                    std::fs::rename(&tmp, &binary)
+                })
+            })
+            .is_ok()
+            || binary.is_file();
         if !linked && !checker.is_file() {
             return None;
         }

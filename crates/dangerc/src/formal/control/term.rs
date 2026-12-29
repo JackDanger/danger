@@ -209,7 +209,11 @@ impl Terms {
                     (_, [], Sort::Scalar(Scalar::Bv(w)), Sort::Scalar(Scalar::Bv(out))) if op.starts_with("(_ sign_extend") => {
                         Plain::Signed(*a, w as u8, out as u8)
                     }
-                    (_, [], Sort::Scalar(_), Sort::Scalar(Scalar::Bv(out))) if op.starts_with("(_") => Plain::Low(*a, out as u8),
+                    (_, [], Sort::Scalar(_), Sort::Scalar(Scalar::Bv(out)))
+                        if op.starts_with("(_ zero_extend") || (op.starts_with("(_ extract") && op.ends_with(" 0)")) =>
+                    {
+                        Plain::Low(*a, out as u8)
+                    }
                     _ => Plain::Other,
                 },
                 _ => Plain::Other,
