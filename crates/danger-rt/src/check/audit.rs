@@ -682,7 +682,8 @@ impl<S: Clone + Eq + Hash> Original<S> {
             .map(|id| &self.states[id as usize])
     }
 
-    fn explore<M: Audited<State = S>>(limit: usize) -> Result<Self, Failure> {
+    /// Without `compares`, no break is held against it, and what it shows is not kept.
+    fn explore<M: Audited<State = S>>(limit: usize, compares: bool) -> Result<Self, Failure> {
         let claims = Claims::of::<M>();
         let init = M::init();
         let processes = M::processes(&init);
@@ -741,7 +742,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
                             Err(StepError::StepLimit) => return Err(Failure::Unfinished("one step runs too long".into())),
                             Err(StepError::Panic { message, .. }) => return Err(fail(panic_claim(&message), message)),
                         };
-                        for saw in taken::<M>(&state, &next.state, pid) {
+                        for saw in if compares { taken::<M>(&state, &next.state, pid) } else { Vec::new() } {
                             all.seen.reads.entry((pid, saw.site)).or_default().entry(saw.value).or_insert_with(|| text_of(saw));
                         }
                         let to = match all.find(&next.state) {
@@ -778,21 +779,28 @@ impl<S: Clone + Eq + Hash> Original<S> {
                 all.asked.push(set);
                 all.rows.push(all.links.len() as u32);
             }
-            all.seen.next(&touches, M::process_name);
+            if compares {
+                all.seen.next(&touches, M::process_name);
+            }
             if first == all.links.len() && !outside {
                 if let Some((claim, why)) = stopped::<M>(&state, processes) {
                     return Err(fail(claim, why));
                 }
-                all.seen.ends.insert(end_hash::<M>(&state, processes));
-                all.seen.mail.insert(mail_hash::<M>(&state, processes));
-                let (last, whole) = last_hashes::<M>(&state, processes);
-                all.seen.last.insert(last);
-                all.seen.whole.insert(whole);
+                if compares {
+                    all.seen.ends.insert(end_hash::<M>(&state, processes));
+                    all.seen.mail.insert(mail_hash::<M>(&state, processes));
+                    let (last, whole) = last_hashes::<M>(&state, processes);
+                    all.seen.last.insert(last);
+                    all.seen.whole.insert(whole);
+                }
             }
             all.expanded += 1;
         }
         if let Some(race) = race {
             return Err(Failure::Refused(race));
+        }
+        if !compares {
+            return Ok(all);
         }
         let names = label_names::<M>(processes);
         all.seen.three = threes(processes).saturating_mul(all.states.len()) <= THREES;
@@ -1830,7 +1838,8 @@ where
     let room = if options.wide { 4 } else { 1 };
     options.states = options.states.min(room * ORIGINAL_BYTES / bytes);
     options.fresh = options.fresh.min(room * FRESH_BYTES / bytes);
-    let mut original = match Original::explore::<M>(options.states) {
+    let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::breaks()).collect());
+    let mut original = match Original::explore::<M>(options.states, !numbers.is_empty()) {
         Ok(original) => original,
         Err(failure) => {
             match failure {
@@ -1842,7 +1851,7 @@ where
         }
     };
     if original.complete() {
-        match progress::<M>(&original) {
+        match progress::<M>(&original, !numbers.is_empty()) {
             Ok(Ok((goals, possible))) => {
                 original.seen.progress = goals;
                 original.seen.possible = possible;
@@ -1867,7 +1876,6 @@ where
         return;
     }
 
-    let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::breaks()).collect());
     let look = |claims: &Claims<M::State>, k: usize, limit: usize, dives: usize| {
         ON.with(|on| on.set(numbers[k]));
         if let Some(site) = M::weaker(numbers[k]) {
@@ -2008,8 +2016,8 @@ const VALUES: usize = 32;
 type Goals = (Vec<Goal>, Vec<Goal>);
 
 /// The goals that every fair run of the original reaches again and again, those that it can only
-/// always still reach, or a claim about whole runs that it breaks.
-fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Goals, Stop>, String> {
+/// always still reach, or a claim about whole runs that it breaks. Only `compares` asks for goals.
+fn progress<M: Audited>(original: &Original<M::State>, compares: bool) -> Result<Result<Goals, Stop>, String> {
     let claims = Claims::of::<M>();
     let rows: Vec<Vec<Edge>> = (0..original.states.len() as u32)
         .map(|id| {
@@ -2041,6 +2049,9 @@ fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Goals, S
         if leaves(&graph, &p, fair, &outside)?.is_some() {
             return Ok(Err(Stop::Broken(property.name.clone())));
         }
+    }
+    if !compares {
+        return Ok(Ok((Vec::new(), Vec::new())));
     }
     let always = flags(original.states.iter(), |_| Ok(true))?;
     let of = |pid: usize| std::iter::once(Goal::Done(pid)).chain((0..M::label_names(pid).len().min(64) as u32).map(move |label| Goal::At { pid, label }));
