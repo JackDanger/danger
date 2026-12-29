@@ -5,6 +5,7 @@ mod doctor;
 pub(crate) mod examples;
 mod help;
 pub(crate) mod projects;
+pub(crate) mod sarif;
 pub(crate) mod toolchain;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

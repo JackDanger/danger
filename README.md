@@ -186,7 +186,9 @@ The standard installer includes the local checker. Rattle supports a subset of R
 Danger is a single-repo workspace: the Rust CLI and local checker live in [`crates/`](crates/) and the Danger fork of Rattle, AnTT, and `mir-llvm` lives in [`rattle/`](rattle/). See [CONTRIBUTING.md](CONTRIBUTING.md) to get a checkout building and tested in seconds.
 
 - **Rattle, AnTT, and the formal x86 model:** built on Anthropic's [`anthropics/rattle`](https://github.com/anthropics/rattle) (Apache 2.0; see [`rattle/NOTICE`](rattle/NOTICE) and [`rattle/CHANGES.md`](rattle/CHANGES.md)).
-- **ARM64 / Apple Silicon Rattle backend:** grateful to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 & macOS Rattle port and direct Mach-O / AArch64 backend we use, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, and [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for the verified ARM64 Rattle work.
+- **ARM64 / Apple Silicon Rattle backend:** grateful to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 & macOS Rattle port and direct Mach-O / AArch64 backend we use, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for the verified ARM64 Rattle work, and [Morten Punnerud-Engelstad (`punnerud/rattle-mpe`)](https://github.com/punnerud/rattle-mpe) for native Apple Silicon Rattle MPE, ARM64 executable-vs-MIR validation, and transparent proof-status tracking.
+- **Evidence auditing & CI reporting:** grateful to [`apenugon/maraca`](https://github.com/apenugon/maraca) (Apache 2.0) for the static AnTT axiom/proof-hole audit, vacuous-claim detection, and verification-evidence patterns we adapted, and to [`Krshs90/rattle-guard`](https://github.com/Krshs90/rattle-guard) for pioneering SARIF 2.1.0 CI reporting in the Rattle ecosystem.
+- **Community Rattle ecosystem:** grateful to [`openrattleorg/rattle`](https://github.com/openrattleorg/rattle) and [`rattle-foundation/rattle`](https://github.com/rattle-foundation/rattle) for continuing Rattle as an open community project.
 
 
 ## Where to go next
@@ -200,4 +202,4 @@ Danger is a single-repo workspace: the Rust CLI and local checker live in [`crat
 
 ## License
 
-Danger is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for full copyright and attribution details for included upstream and third-party components (`anthropics/rattle`, `xymoxy/rattle`, `openrattleorg/rattle`, `musl`, LLVM `compiler-rt`, and LLVM `libunwind`). Danger is not affiliated with, sponsored by, or endorsed by Anthropic PBC or Open Rattle.
+Danger is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for full copyright and attribution details for included upstream and third-party components (`anthropics/rattle`, `xymoxy/rattle`, `openrattleorg/rattle`, `apenugon/maraca`, `punnerud/rattle-mpe`, `musl`, LLVM `compiler-rt`, and LLVM `libunwind`). Danger is not affiliated with, sponsored by, or endorsed by Anthropic PBC or Open Rattle.

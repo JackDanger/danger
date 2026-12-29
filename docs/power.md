@@ -23,6 +23,14 @@ Danger is more powerful than a language L when four things hold:
 | Strictly more | Yes | See "The separation". Rattle has threads, atomics and `#[total]`, which assumes fairness to prove termination, but no processes, mailboxes, temporal properties, refinement or model checking, and no way to state them. Both run Rust's `Relaxed` as acquire/release. |
 | No speed lost | Yes | The Rattle back ends are Rattle's own. The LLVM back end is a second route, faster than Rattle O3 on four of the seven benchmarks in [llvm-backend.md](llvm-backend.md) and level on the contended queue; on `word_frequency` and `generic_dispatch` Rattle O3 is faster, and a build can pick either. |
 
+## Against Rattle community extensions
+
+Several community forks extend upstream Rattle in complementary directions (all Apache-2.0):
+
+- **[Rattle MPE (`punnerud/rattle-mpe`)](https://github.com/punnerud/rattle-mpe)** brings native Apple Silicon builds, a proved ARM64 baseline (building on `roscopeco/rattle`), executable-vs-MIR validation (`M7-validate`), and live code updates. Where Rattle MPE focuses on single-process ARM64/macOS verification down to machine words, Danger focuses on multi-process concurrency evidence (exhaustive schedule exploration, unbounded SMT induction with independent second-solver replay, weak-memory DRF-SC proofs, unbounded liveness, and mutation auditing) alongside Rattle/LLVM whole-program verdicts.
+- **[Maraca (`apenugon/maraca`)](https://github.com/apenugon/maraca)** adds zero-Bazel builds, static zero-axiom/zero-hole AnTT auditing, vacuous-contract detection, and SARIF 2.1.0 CI output (crediting `Krshs90/rattle-guard`). Danger incorporates static AnTT axiom/hole/unproved auditing in `danger check --prove`, vacuous-claim warnings in `danger check`, and `--sarif` output across `check`, `test`, `audit`, and `prove`.
+- **[Open Rattle (`openrattleorg/rattle`)](https://github.com/openrattleorg/rattle)** and **[Rattle Foundation (`rattle-foundation/rattle`)](https://github.com/rattle-foundation/rattle)** maintain community-driven Rattle toolchains and cross-platform targets; Danger syncs selected Apache-2.0 backend and library fixes from Open Rattle (see [`NOTICE`](../NOTICE)).
+
 ## Against Rust
 
 | Part | Holds? | Evidence |

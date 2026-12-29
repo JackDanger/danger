@@ -8,18 +8,20 @@ use crate::cargo::json::Json;
 /// How many characters of a reason are kept.
 const MOST: usize = 200;
 
-/// Whether `arg` asks for JSON.
+/// Whether `arg` asks for JSON (or SARIF rendered from it).
 pub(crate) fn asks_for_json(arg: &str) -> bool {
-    matches!(arg, "--json" | "--brief")
+    matches!(arg, "--json" | "--brief" | "--sarif")
 }
 
 fn own_args() -> impl Iterator<Item = String> {
     std::env::args_os().map(|a| a.to_string_lossy().into_owned()).take_while(|a| a != "--")
 }
 
-/// Prints the report of a command, whole or in brief.
+/// Prints the report of a command, whole, in brief, or as SARIF 2.1.0.
 pub(crate) fn emit(report: &str) {
-    if own_args().any(|a| a == "--brief") {
+    if own_args().any(|a| a == "--sarif") {
+        println!("{}", super::sarif::render(report));
+    } else if own_args().any(|a| a == "--brief") {
         let full: Vec<String> = own_args().skip(1).map(|a| if a == "--brief" { "--json".to_owned() } else { a }).collect();
         println!("{}", reduced(report, &crate::cli::report::command_text(&[vec!["danger".to_owned()], full].concat())));
     } else {
