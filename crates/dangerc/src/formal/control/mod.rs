@@ -152,8 +152,9 @@ fn settle_as(
         } else {
             (scalar, false)
         };
-        join(program, &mut findings, beside::settle(&mut all, job.seeds));
-        let told = response::settle(&job, &findings, &all.helpers);
+        let found = all.helpers.clone();
+        let (more, told) = both(|| beside::settle(&mut all, job.seeds), || response::settle(&job, &findings, &found));
+        join(program, &mut findings, more);
         findings.extend(told);
         let problems = book.iter().flat_map(|b| &b.problems);
         findings.extend(problems.map(|(line, why)| {
@@ -162,6 +163,22 @@ fn settle_as(
         }));
         findings.extend(contract_report.findings);
         (findings, by_control)
+    })
+}
+
+/// Runs both at once, on what this thread holds to be proved.
+fn both<A, B: Send>(here: impl FnOnce() -> A, there: impl FnOnce() -> B + Send) -> (A, B) {
+    let proved = contracts::proved();
+    #[cfg(test)]
+    let is_blind = is_blind();
+    std::thread::scope(|scope| {
+        let there = scope.spawn(move || {
+            #[cfg(test)]
+            let _blind = blind(is_blind);
+            contracts::with_proved(&proved, there)
+        });
+        let here = here();
+        (here, there.join().unwrap_or_else(|why| std::panic::resume_unwind(why)))
     })
 }
 
@@ -1360,14 +1377,15 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
         if has_facts {
             all.helpers.clear();
         }
-        join(job.program, &mut report.findings, beside::settle(&mut all, kept.as_ref().or(job.seeds)));
+        let seeds = kept.as_ref().or(job.seeds);
+        let (more, told) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found));
+        join(job.program, &mut report.findings, more);
         let deeper = std::mem::take(&mut all.deeper);
         report.refused = std::mem::take(&mut all.refused);
         report.more = !deeper.is_empty() || all.lost;
         if let Some(facts) = report.facts.as_mut() {
             facts.extend(deeper);
         }
-        let told = response::settle(&Job { seeds: kept.as_ref().or(job.seeds), ..*job }, &report.findings, &found);
         report.findings.extend(told);
     }
     races::within(job.program, &mut report.findings);

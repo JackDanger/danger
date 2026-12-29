@@ -42,6 +42,11 @@ pub(super) fn with_proved<R>(proved: &BTreeSet<String>, f: impl FnOnce() -> R) -
     out
 }
 
+/// The functions whose contracts are proved in the current verification pass.
+pub(super) fn proved() -> BTreeSet<String> {
+    PROVED.with(|cell| cell.borrow().clone())
+}
+
 /// Whether `name` has a proved functional contract in the current verification pass.
 pub(super) fn is_proved(name: &str) -> bool {
     PROVED.with(|cell| cell.borrow().contains(name))

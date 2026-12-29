@@ -26,6 +26,9 @@ pub const ME: &str = "__me";
 /// A range this short is proved for one after the other of its members.
 const FEW: u64 = 6;
 
+/// The work on a promise without a bound. The examples need at most half of it.
+const MOST: u64 = 6 * TRYING;
+
 /// What the steps count.
 #[derive(Clone, Debug)]
 pub struct Promise {
@@ -211,14 +214,14 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     if every.len() > pins.len() {
         turns.push((every, false));
     }
-    let meter = Meter::new(super::solver::scale(25 * TRYING), all.guard);
+    let meter = Meter::new(super::solver::scale(MOST), all.guard);
     let overflows = if unwrapped { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
     for (pinned, arbitrary) in &turns {
         let Some(promises) = each(program, property, promise, pinned, *arbitrary) else { continue };
         for overflow in overflows {
             let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
             for &lean in modes {
-                let turn_meter = (!lean && modes.len() > 1).then(|| Meter::new(super::solver::scale(5 * TRYING), all.guard));
+                let turn_meter = (!lean && modes.len() > 1).then(|| Meter::new(super::solver::scale(MOST), all.guard));
                 let active_meter = turn_meter.as_ref().unwrap_or(&meter);
                 let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, active_meter)).collect();
                 match found {

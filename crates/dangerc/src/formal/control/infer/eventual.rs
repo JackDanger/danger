@@ -128,15 +128,47 @@ struct Sample {
     edges: Vec<Edge>,
     /// What each counter says.
     words: Vec<Vec<u64>>,
-    /// For each group, each state and each slot of it, the comparisons that hold.
-    says: Vec<Vec<Vec<Vec<bool>>>>,
+    /// For each group, the places of its processes in every state.
+    stand: Vec<Stand>,
 }
 
-impl Sample {
-    fn place(&self, groups: &[Group], group: usize, atoms: &[usize], node: usize, k: usize) -> Option<Place> {
-        let at = self.at[node][groups[group].slots[k]]?;
-        let says = &self.says[group][node][k];
-        Some((at, atoms.iter().enumerate().map(|(n, a)| u64::from(says[*a]) << n).sum()))
+/// Where the processes of a group are in every state, one state after the other.
+#[derive(Default)]
+struct Stand {
+    /// The locations at which some process is.
+    spots: Vec<u64>,
+    /// The number of its location and the comparisons that hold there, for each slot.
+    here: Vec<Option<(u32, u128)>>,
+}
+
+/// No process.
+const NOBODY: u32 = u32::MAX;
+
+impl Stand {
+    fn new(slots: &[usize], at: &[Vec<Option<u64>>], says: &[Vec<Vec<bool>>]) -> Stand {
+        let spots: BTreeSet<u64> = at.iter().flat_map(|at| slots.iter().filter_map(|s| at[*s])).collect();
+        let spots: Vec<u64> = spots.into_iter().collect();
+        let said = |all: &Vec<bool>| all.iter().enumerate().map(|(a, holds)| u128::from(*holds) << a).sum();
+        let here = |(at, says): (&Vec<Option<u64>>, &Vec<Vec<bool>>)| -> Vec<_> {
+            slots.iter().zip(says).map(|(s, says)| Some((spots.binary_search(&at[*s]?).ok()? as u32, said(says)))).collect()
+        };
+        let here = at.iter().zip(says).flat_map(here).collect();
+        Stand { spots, here }
+    }
+
+    /// The number of each process's place as far as `atoms` tell places apart. It is below
+    /// [`Stand::places`].
+    fn numbers(&self, atoms: &[usize]) -> Vec<u32> {
+        let place = |(at, says): (u32, u128)| (at << atoms.len()) + atoms.iter().enumerate().map(|(n, a)| ((says >> a & 1) as u32) << n).sum::<u32>();
+        self.here.iter().map(|h| h.map_or(NOBODY, place)).collect()
+    }
+
+    fn places(&self, atoms: &[usize]) -> usize {
+        self.spots.len() << atoms.len()
+    }
+
+    fn place(&self, atoms: &[usize], number: usize) -> Place {
+        (self.spots[number >> atoms.len()], number as u64 & ((1 << atoms.len()) - 1))
     }
 }
 
@@ -475,7 +507,8 @@ impl Search<'_, '_> {
                 Sort::Map(_) => Value::Table(Arc::default(), 0),
             }
         };
-        let mut out = Sample { whole: Vec::new(), at: Vec::new(), able: Vec::new(), edges: Vec::new(), words: Vec::new(), says: groups.iter().map(|_| Vec::new()).collect() };
+        let mut out = Sample { whole: Vec::new(), at: Vec::new(), able: Vec::new(), edges: Vec::new(), words: Vec::new(), stand: Vec::new() };
+        let mut says: Vec<Vec<Vec<Vec<bool>>>> = groups.iter().map(|_| Vec::new()).collect();
         let me = system.world.me.as_ref().map(|m| m.0);
         let mut memo = Memo::new(terms.len());
         let most = STATES;
@@ -543,7 +576,7 @@ impl Search<'_, '_> {
             // The number of a state among those of the sample, if an answer is due there.
             let mut seen: HashMap<Vec<Option<Value>>, Option<usize>> = HashMap::new();
             let mut queue = VecDeque::from([start.clone()]);
-            let keep = |out: &mut Sample, memo: &mut Memo, pick: &mut dyn FnMut(Sort) -> Value| {
+            let mut keep = |out: &mut Sample, memo: &mut Memo, pick: &mut dyn FnMut(Sort) -> Value| {
                 if terms.word(due, memo, pick) == 0 {
                     return None;
                 }
@@ -552,7 +585,7 @@ impl Search<'_, '_> {
                 out.able.push(able.iter().map(|t| terms.word(*t, memo, pick) == 1).collect());
                 out.words.push(words.iter().map(|c| terms.word(c.word, memo, pick)).collect());
                 out.whole.push(false);
-                for (says, group) in out.says.iter_mut().zip(groups.iter()) {
+                for (says, group) in says.iter_mut().zip(groups.iter()) {
                     says.push((0..group.slots.len()).map(|k| group.atoms.iter().map(|a| terms.word(a[k], memo, pick) == 1).collect()).collect());
                 }
                 Some(out.at.len() - 1)
@@ -633,8 +666,9 @@ impl Search<'_, '_> {
                 self.meter.charge(memo.work())?;
             }
         }
-        for (says, group) in out.says.iter_mut().zip(groups) {
+        for (says, group) in says.iter_mut().zip(groups) {
             distinct(says, group);
+            out.stand.push(Stand::new(&group.slots, &out.at, says));
         }
         Ok(Some(out))
     }
@@ -971,35 +1005,27 @@ fn counted(sample: &Sample, left: &[&Edge], word: usize, slot: Option<usize>) ->
 /// The table that ranks the processes of a group by how far the steps in `left` let them go on, and
 /// which of these steps lower it.
 fn table(groups: &[Group], sample: &Sample, left: &[&Edge], group: usize, atoms: Vec<usize>) -> Option<(Table, Vec<bool>)> {
-    let mut number: BTreeMap<Place, usize> = BTreeMap::new();
-    let mut edges: Vec<BTreeSet<usize>> = Vec::new();
-    let mut moved: Vec<Vec<(usize, usize)>> = Vec::new();
-    for e in left {
-        let mut mine = Vec::new();
-        for k in 0..groups[group].slots.len() {
-            let (Some(a), Some(b)) = (sample.place(groups, group, &atoms, e.from, k), sample.place(groups, group, &atoms, e.to, k)) else { continue };
-            let mut of = |at: Place| {
-                let next = number.len();
-                *number.entry(at).or_insert_with(|| {
-                    edges.push(BTreeSet::new());
-                    next
-                })
-            };
-            let (a, b) = (of(a), of(b));
-            if a != b {
-                edges[a].insert(b);
-                mine.push((a, b));
-            }
+    let (stand, slots) = (&sample.stand[group], groups[group].slots.len());
+    let (at, places) = (stand.numbers(&atoms), stand.places(&atoms));
+    let row = places.div_ceil(64);
+    let (mut met, mut leads) = (vec![false; places], vec![0u64; places * row]);
+    let moves = |e: &Edge| {
+        let both = at[e.from * slots..][..slots].iter().zip(&at[e.to * slots..][..slots]);
+        both.filter(|(a, b)| **a != NOBODY && **b != NOBODY).map(|(a, b)| (*a as usize, *b as usize))
+    };
+    for (a, b) in left.iter().flat_map(|e| moves(e)) {
+        (met[a], met[b]) = (true, true);
+        if a != b {
+            leads[a * row + b / 64] |= 1 << (b % 64);
         }
-        moved.push(mine);
     }
-    let edges: Vec<Vec<usize>> = edges.into_iter().map(|e| e.into_iter().collect()).collect();
-    let heights = heights(number.len(), &edges);
-    let falls: Vec<bool> = moved.iter().map(|m| m.iter().any(|(a, b)| heights[*b] < heights[*a])).collect();
+    let edges: Vec<Vec<usize>> = (0..places).map(|a| (0..places).filter(|b| leads[a * row + b / 64] >> (b % 64) & 1 == 1).collect()).collect();
+    let heights = heights(places, &edges);
+    let falls: Vec<bool> = left.iter().map(|e| moves(e).any(|(a, b)| heights[b] < heights[a])).collect();
     if !falls.contains(&true) {
         return None;
     }
-    let ranks = number.into_iter().map(|(at, n)| (at, heights[n])).collect();
+    let ranks = (0..places).filter(|n| met[*n]).map(|n| (stand.place(&atoms, n), heights[n])).collect();
     Some((Table { group, atoms, ranks }, falls))
 }
 
@@ -1007,27 +1033,37 @@ fn table(groups: &[Group], sample: &Sample, left: &[&Edge], group: usize, atoms:
 fn helpers(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], size: usize, refuted: &Refuted) -> Option<Vec<Helpers>> {
     let mut bare: Vec<bool> = sample.whole.clone();
     let mut out = Vec::new();
-    let mut from: Vec<Vec<usize>> = vec![Vec::new(); sample.at.len()];
-    left.iter().for_each(|e| from[e.from].push(e.slot));
+    let mut moves: Vec<Vec<bool>> = sample.able.iter().map(|a| vec![false; a.len()]).collect();
+    left.iter().for_each(|e| moves[e.from][e.slot] = true);
+    if !helpable(groups, sample, fair, left, &moves) {
+        return None;
+    }
     for size in 0..=size {
-        loop {
-            let mut best: Option<(usize, Helpers, Vec<usize>)> = None;
-            for (g, group) in groups.iter().enumerate().filter(|(_, g)| fair[g.set]) {
-                for atoms in choices(group.atoms.len(), size).into_iter().filter(|a| !refuted.helpers.contains(&(g, a.clone()))) {
-                    let places = steady(groups, sample, left, &from, g, &atoms);
-                    if places.is_empty() {
-                        continue;
-                    }
-                    let helped = |n: &usize| (0..group.slots.len()).any(|k| sample.able[*n][group.slots[k]] && sample.place(groups, g, &atoms, *n, k).is_some_and(|at| places.contains(&at)));
-                    let more: Vec<usize> = (0..bare.len()).filter(|n| bare[*n]).filter(helped).collect();
-                    if !more.is_empty() && best.as_ref().is_none_or(|b| b.0 < more.len()) {
-                        best = Some((more.len(), Helpers { group: g, atoms, places }, more));
-                    }
+        // Those of each choice, with the states that have one. More helpers change neither.
+        let mut all: Vec<(Helpers, Vec<usize>)> = Vec::new();
+        for (g, group) in groups.iter().enumerate().filter(|(_, g)| fair[g.set]) {
+            for atoms in choices(group.atoms.len(), size).into_iter().filter(|a| !refuted.helpers.contains(&(g, a.clone()))) {
+                let (stand, slots) = (&sample.stand[g], group.slots.len());
+                let mut at = stand.numbers(&atoms);
+                for (n, able) in sample.able.iter().enumerate() {
+                    group.slots.iter().zip(&mut at[n * slots..]).filter(|(s, _)| !able[**s]).for_each(|(_, at)| *at = NOBODY);
+                }
+                let good = steady(&group.slots, sample, left, &moves, &at, stand.places(&atoms));
+                let helped = |n: &usize| bare[*n] && at[n * slots..][..slots].iter().any(|at| *at != NOBODY && good[*at as usize]);
+                let states: Vec<usize> = (0..bare.len()).filter(helped).collect();
+                if !states.is_empty() {
+                    let places = (0..good.len()).filter(|n| good[*n]).map(|n| stand.place(&atoms, n)).collect();
+                    all.push((Helpers { group: g, atoms, places }, states));
                 }
             }
-            let Some((_, helpers, more)) = best else { break };
-            more.into_iter().for_each(|n| bare[n] = false);
-            out.push(helpers);
+        }
+        while bare.contains(&true) {
+            all.iter_mut().for_each(|(_, states)| states.retain(|n| bare[*n]));
+            // The first of those that help most.
+            let Some(most) = all.iter().map(|a| a.1.len()).max().filter(|most| *most > 0) else { break };
+            let Some(best) = all.iter().position(|a| a.1.len() == most) else { break };
+            all[best].1.iter().for_each(|n| bare[*n] = false);
+            out.push(all[best].0.clone());
             if !bare.contains(&true) {
                 return Some(out);
             }
@@ -1036,37 +1072,57 @@ fn helpers(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], siz
     None
 }
 
-/// The places at which every able process of the group lowers the measure by its next step, and stays at
-/// such a place and able until something lowers it.
-fn steady(groups: &[Group], sample: &Sample, left: &[&Edge], from: &[Vec<usize>], group: usize, atoms: &[usize]) -> BTreeSet<Place> {
-    let slots = &groups[group].slots;
-    let at = |n: usize, k: usize| sample.able[n][slots[k]].then(|| sample.place(groups, group, atoms, n, k)).flatten();
-    let mut good = BTreeSet::new();
-    let mut bad = BTreeSet::new();
-    for (n, moves) in from.iter().enumerate().filter(|(n, _)| sample.whole[*n]) {
-        for (k, slot) in slots.iter().enumerate() {
-            if let Some(at) = at(n, k) {
-                if moves.contains(slot) { bad.insert(at) } else { good.insert(at) };
+/// Whether each state would have a helper if each process at each state were a place of its own. Places
+/// that many share ask for more, so otherwise there are no helpers of any size.
+fn helpable(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], moves: &[Vec<bool>]) -> bool {
+    let mut good: Vec<Vec<bool>> = sample.able.iter().zip(moves).zip(&sample.whole).map(|((able, moves), whole)| able.iter().zip(moves).map(|(able, moves)| *able && !(*whole && *moves)).collect()).collect();
+    #[cfg(test)]
+    let mut same = super::super::is_blind();
+    #[cfg(not(test))]
+    let mut same = false;
+    while !same {
+        same = true;
+        for e in left {
+            for k in (0..good[e.from].len()).filter(|k| *k != e.slot) {
+                if good[e.from][k] && !good[e.to][k] {
+                    good[e.from][k] = false;
+                    same = false;
+                }
             }
         }
     }
-    good.retain(|at| !bad.contains(at));
+    let helped = |n: usize| groups.iter().filter(|g| fair[g.set]).flat_map(|g| &g.slots).any(|k| good[n][*k]);
+    (0..good.len()).all(|n| !sample.whole[n] || helped(n))
+}
+
+/// The places at which every able process of the group lowers the measure by its next step, and stays at
+/// such a place and able until something lowers it. `at` has the place of each process that is able.
+fn steady(slots: &[usize], sample: &Sample, left: &[&Edge], moves: &[Vec<bool>], at: &[u32], places: usize) -> Vec<bool> {
+    let (mut good, mut bad) = (vec![false; places], vec![false; places]);
+    for (n, moves) in moves.iter().enumerate().filter(|(n, _)| sample.whole[*n]) {
+        for (slot, at) in slots.iter().zip(&at[n * slots.len()..]).filter(|(_, at)| **at != NOBODY) {
+            if moves[*slot] { bad[*at as usize] = true } else { good[*at as usize] = true };
+        }
+    }
+    good.iter_mut().zip(&bad).for_each(|(good, bad)| *good &= !bad);
     // The solver alone then tells a helper that does not stay one.
     #[cfg(test)]
     if super::super::is_blind() {
         return good;
     }
+    let is = |good: &[bool], at: u32| at != NOBODY && good[at as usize];
     loop {
-        let before = good.len();
+        let mut same = true;
         for e in left {
-            for k in (0..slots.len()).filter(|k| slots[*k] != e.slot) {
-                let Some(here) = at(e.from, k).filter(|at| good.contains(at)) else { continue };
-                if !at(e.to, k).is_some_and(|there| good.contains(&there)) {
-                    good.remove(&here);
+            for (k, _) in slots.iter().enumerate().filter(|(_, slot)| **slot != e.slot) {
+                let (here, there) = (at[e.from * slots.len() + k], at[e.to * slots.len() + k]);
+                if is(&good, here) && !is(&good, there) {
+                    good[here as usize] = false;
+                    same = false;
                 }
             }
         }
-        if good.len() == before {
+        if same {
             return good;
         }
     }
