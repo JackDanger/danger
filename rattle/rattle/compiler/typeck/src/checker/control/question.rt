@@ -138,11 +138,55 @@ impl Checker<'_> {
         let Some(ready) = self.argument_of(LangItem::Poll, whole) else {
             return failure;
         };
+        if self.lang_of(self.cx.ty(failure)) == Some(LangItem::Result)
+            && matches!(self.head(ready), Head::Unknown(_))
+        {
+            let placeholder = self.cx.add(ExprKind::Unreachable, whole, span);
+            self.late_poll_questions
+                .push((placeholder, span, whole, ready, failure));
+            return placeholder;
+        }
         let mut value = failure;
         if self.lang_of(ready) == Some(LangItem::Option) {
             value = self.construct(span, ready, FULL, &[(0, failure)]);
         }
         self.construct(span, whole, FULL, &[(0, value)])
+    }
+
+    pub(crate) fn settle_late_poll_questions(&mut self, force: bool)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if self.late_poll_questions.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.late_poll_questions);
+        let mut remaining = Vec::new();
+        let mut progressed = false;
+        for (placeholder, span, whole, ready, failure) in entries {
+            if !force && matches!(self.head(ready), Head::Unknown(_)) {
+                remaining.push((placeholder, span, whole, ready, failure));
+                continue;
+            }
+            let returned_ty = self.cx.ty(failure);
+            let value = match self.argument_of(LangItem::Option, ready) {
+                Some(inner) => {
+                    self.expect(span, returned_ty, inner);
+                    self.construct(span, ready, FULL, &[(0, failure)])
+                }
+                None => {
+                    self.expect(span, returned_ty, ready);
+                    failure
+                }
+            };
+            let built = self.construct(span, whole, FULL, &[(0, value)]);
+            self.cx.set_kind(placeholder, ExprKind::Value(built));
+            progressed = true;
+        }
+        self.late_poll_questions = remaining;
+        if progressed {
+            self.wake_goals();
+            self.solve();
+        }
     }
 
     /// The part of the function's result that an `Err` becomes.
@@ -255,11 +299,17 @@ impl Checker<'_> {
         let item = self.cx.item(id);
         let arguments = self.cx.fresh_arguments(item);
         let returned_ty = self.cx.make(Head::Named(id), &[], arguments.as_slice());
-        let wanted = match item.lang() {
-            Some(LangItem::Result) => self.fallible_part(),
-            _ => self.cx.frame().result,
-        };
-        self.expect(span, returned_ty, wanted);
+        let defer_poll = item.lang() == Some(LangItem::Result)
+            && self
+                .argument_of(LangItem::Poll, self.cx.frame().result)
+                .is_some_and(|ready| matches!(self.head(ready), Head::Unknown(_)));
+        if !defer_poll {
+            let wanted = match item.lang() {
+                Some(LangItem::Result) => self.fallible_part(),
+                _ => self.cx.frame().result,
+            };
+            self.expect(span, returned_ty, wanted);
+        }
         (returned_ty, arguments)
     }
 
