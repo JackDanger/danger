@@ -42,13 +42,16 @@ pub enum Shape {
     Named(String),
 }
 
+/// The fields of a struct or of a variant, by name.
+pub type Fields = Vec<(String, Shape)>;
+
 /// A struct or enum of the program that a message may carry.
 #[derive(Debug, Clone)]
 pub enum Item {
     /// Named fields, or a tuple struct's (named `0`, `1`, ..).
-    Struct { name: String, fields: Vec<(String, Shape)>, tuple: bool },
+    Struct { name: String, fields: Fields, tuple: bool },
     /// Each variant, with its fields, and whether they are named.
-    Enum { name: String, variants: Vec<(String, Vec<(String, Shape)>, bool)> },
+    Enum { name: String, variants: Vec<(String, Fields, bool)> },
 }
 
 impl Item {
@@ -127,7 +130,7 @@ pub fn items(program: &Program) -> Vec<Item> {
 }
 
 /// Fields `a: T, ..` or `T, ..`, with their shapes.
-fn fields(tokens: &[Token], named: bool, items: &[Item]) -> Option<Vec<(String, Shape)>> {
+fn fields(tokens: &[Token], named: bool, items: &[Item]) -> Option<Fields> {
     let mut out = Vec::new();
     for (k, part) in split_top(tokens, ",").into_iter().enumerate() {
         let mut part: &[Token] = &part;
@@ -531,7 +534,7 @@ pub fn cpp(program: &Program, stem: &str) -> (String, String) {
                 None => unreachable!("a named shape is an item"),
             },
             Some(Shape::Tuple(parts)) => {
-                let fields: Vec<(String, Shape)> = parts.iter().enumerate().map(|(k, s)| (k.to_string(), s.clone())).collect();
+                let fields: Fields = parts.iter().enumerate().map(|(k, s)| (k.to_string(), s.clone())).collect();
                 body.push_str(&post(&format!("{stem}_post_{p}"), &fields, None));
             }
             Some(other) => body.push_str(&post(&format!("{stem}_post_{p}"), &[("value".into(), other.clone())], None)),
