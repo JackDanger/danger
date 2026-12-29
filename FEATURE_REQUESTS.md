@@ -165,11 +165,14 @@ Where one does not hold yet, the gap is a request below.
   commute. Done when a spec can name its normal form apart from its actions (say `normal canon;`), the
   checker relabels with it only to compare states, and stubborn sets over the actions' reads and writes
   bring those models to a minute. `--symmetry` also turns off the threads' invariant checks (`expand_from`).
-- **Keep fewer bytes for each state.** A state costs a 16 B record (parent, process, choice), its
-  share of the tree of hash-consed 4-word leaves, its root (4 B) and 4 B for each node to name a root's
-  state: the progress line says how much of each. newengine merge (556-word states) peaks at 1.41 GB RSS for 20,182,085 states
-  (70 B), and pl.dg `--model insert` at 270 MB for 3M (90 B), both before a root's number was its
-  index. Done when a state costs under 48 B, as LTSmin's compact tree does with 8 B leaves.
+- **Keep fewer bytes for each state.** A state costs its share of the tree of hash-consed 4-word leaves
+  (40 to 58 B: 16 B a node or 32 B a leaf, and about 12 B of table for each), its root (4 B), 4 B for
+  each node to name a root's state, and 1 to 3 B of the discovery log: the progress line says how much of
+  each. three_counters.dg and paxos.dg cost 53 B a state, postgres_group.dg 73 B. A table slot of 4 B would
+  save about 6 B a node, but has no room for the hash that a part needs to grow, so every growth would read
+  all nodes again while the threads wait, and growing already takes a tenth of the time. Done when
+  postgres_group.dg costs under 48 B: with fewer new nodes for each state, by an order of the words that
+  puts together what changes together, or with nodes kept in the table itself.
 - **Measure how the explorer scales on a quiet machine.** Every thread expands states and adds them to
   the tree, and one decides each step in order, which takes 0.35 s of paxos's 22 s of work. With a load
   of 12 to 15 on 8 cores, paxos takes 22.0 s on 1 thread and 5.0 on 8. Done when 8 threads are measured
