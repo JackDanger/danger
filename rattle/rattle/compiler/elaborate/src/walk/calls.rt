@@ -320,16 +320,24 @@ impl<'a> Walk<'a> {
             ty = object;
         }
         let tuple = self.tuple_of(arguments);
-        let mut lang = self.call_trait(ty);
-        if lang == LangItem::FnMut
-            && matches!(self.cx.types.head(ty), Head::Closure(_))
-            && let ExprKind::Variable(variable) = self.tree.kind(function)
-            && !self.tree.variable(variable).is_mutable()
-        {
-            lang = LangItem::FnOnce;
-        }
         let result = self.tree.ty(to.expr);
-        let Some((method, callee)) = self.find_method(span, lang, ty, Some(tuple), result) else {
+        let found = match self.call_trait_opt(ty) {
+            Some(mut lang) => {
+                if lang == LangItem::FnMut
+                    && matches!(self.cx.types.head(ty), Head::Closure(_))
+                    && let ExprKind::Variable(variable) = self.tree.kind(function)
+                    && !self.tree.variable(variable).is_mutable()
+                {
+                    lang = LangItem::FnOnce;
+                }
+                self.find_method(span, lang, ty, Some(tuple), result)
+            }
+            None => match self.async_call_trait(ty) {
+                Some((trait_id, _)) => self.find_method_of(span, trait_id, ty, Some(tuple), result),
+                None => self.find_method(span, LangItem::FnOnce, ty, Some(tuple), result),
+            },
+        };
+        let Some((method, callee)) = found else {
             return;
         };
 
@@ -403,20 +411,37 @@ impl<'a> Walk<'a> {
     {
         let (ty, span) = (self.tree.ty(function), self.tree.span(to.expr));
         let tuple = self.tuple_of(arguments);
-        let mut lang = self.call_trait(ty);
-        if lang == LangItem::FnMut
-            && matches!(self.cx.types.head(ty), Head::Closure(_))
-            && let ExprKind::Variable(variable) = self.tree.kind(function)
-            && !self.tree.variable(variable).is_mutable()
-        {
-            lang = LangItem::FnOnce;
-        }
         let result = self.tree.ty(to.expr);
-        let Some((method, callee)) = self.find_method(span, lang, ty, Some(tuple), result) else {
+        let (used_up, found) = match self.call_trait_opt(ty) {
+            Some(mut lang) => {
+                if lang == LangItem::FnMut
+                    && matches!(self.cx.types.head(ty), Head::Closure(_))
+                    && let ExprKind::Variable(variable) = self.tree.kind(function)
+                    && !self.tree.variable(variable).is_mutable()
+                {
+                    lang = LangItem::FnOnce;
+                }
+                (
+                    lang == LangItem::FnOnce,
+                    self.find_method(span, lang, ty, Some(tuple), result),
+                )
+            }
+            None => match self.async_call_trait(ty) {
+                Some((trait_id, is_once)) => (
+                    is_once,
+                    self.find_method_of(span, trait_id, ty, Some(tuple), result),
+                ),
+                None => (
+                    true,
+                    self.find_method(span, LangItem::FnOnce, ty, Some(tuple), result),
+                ),
+            },
+        };
+        let Some((method, callee)) = found else {
             return;
         };
 
-        let waiting = self.wait_if_used_up(span, lang, place);
+        let waiting = self.wait_if_used_up(span, used_up, place);
         then!(self, todo, after self.packed(todo, span, tuple, arguments), [
             Task::CallWaiting(to, callee, method.passing(), waiting)
         ]);
@@ -446,13 +471,13 @@ impl<'a> Walk<'a> {
     }
 
     /// A closure that its call uses up waits as an operand, and is dropped as one if an argument jumps away.
-    fn wait_if_used_up(&mut self, span: Span, lang: LangItem, closure: Place) -> Place
+    fn wait_if_used_up(&mut self, span: Span, used_up: bool, closure: Place) -> Place
         requires closure { Has self.old closure }
         requires known { IsReady self.old }
         ensures keeps { Keeps self.old self.new }
         ensures has { Has self.new result }
     {
-        if lang != LangItem::FnOnce {
+        if !used_up {
             return closure;
         }
         let waiting = self.temporary(span, self.ty_of(closure));
@@ -462,24 +487,89 @@ impl<'a> Walk<'a> {
         waiting
     }
 
-    fn call_trait(&mut self, ty: Ty) -> LangItem
+    fn call_trait_opt(&mut self, ty: Ty) -> Option<LangItem>
         requires known { IsReady self.old × HasTy self.old ty }
         ensures { Keeps self.old self.new }
     {
         if let Head::Closure(index) = self.cx.types.head(ty)
             && let Some(captures) = self.cx.types.captures(index)
         {
-            return captures.kind;
+            return Some(captures.kind);
         }
         if self.may_implement(ty, LangItem::Fn) {
-            LangItem::Fn
+            Some(LangItem::Fn)
         } else if self.may_implement(ty, LangItem::FnMut) {
-            LangItem::FnMut
+            Some(LangItem::FnMut)
         } else if self.cx.types.head(ty) == Head::Dyn {
-            LangItem::DynFnOnce
+            Some(LangItem::DynFnOnce)
+        } else if self.may_implement(ty, LangItem::FnOnce) {
+            Some(LangItem::FnOnce)
         } else {
-            LangItem::FnOnce
+            None
         }
+    }
+
+    fn async_call_trait(&mut self, ty: Ty) -> Option<(base::ItemId, bool)>
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures { Keeps self.old self.new }
+    {
+        let ops = base::ItemId::root("core").child("ops");
+        for (name, is_once) in [
+            ("AsyncFn", false),
+            ("AsyncFnMut", false),
+            ("AsyncFnOnce", true),
+        ] {
+            let trait_id = ops.child(name);
+            if self.may_implement_id(ty, trait_id) {
+                return Some((trait_id, is_once));
+            }
+        }
+        None
+    }
+
+    fn may_implement_id(&mut self, ty: Ty, trait_id: base::ItemId) -> bool
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures { Keeps self.old self.new }
+    {
+        if self.cx.types.items().find_known(trait_id).is_none() {
+            return false;
+        }
+        if self.cx.types.head(ty) != Head::Dyn {
+            return self.cx.types.has_direct_candidate(trait_id, ty);
+        }
+        self.cx.types.dyn_bound(ty, trait_id).is_some()
+    }
+
+    fn find_method_of(
+        &mut self,
+        span: Span,
+        trait_id: base::ItemId,
+        self_ty: Ty,
+        other: Option<Ty>,
+        output: Ty,
+    ) -> Option<(TraitMethod, Callee)>
+        requires known {
+            IsReady self.old
+            × HasTy self.old self_ty
+            × HasAnyTy self.old other
+            × HasTy self.old output
+        }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (λ it. HasCallee self.new it.1) }
+    {
+        let method = self.cx.method_of(span, trait_id)?;
+        let Some(arguments) = self.cx.method_arguments(method.id, self_ty, other) else {
+            self.cx
+                .report(span, Error::Unimplemented(method.trait_id, self_ty));
+            return None;
+        };
+        let list = self.type_list(arguments.as_slice());
+        if self.cx.types.head(self_ty) == Head::Dyn {
+            return Some((method, Callee::Dyn(method.id, list)));
+        }
+        self.cx
+            .check_result(span, method.id, arguments.as_slice(), output);
+        Some((method, Callee::Item(method.id, list)))
     }
 
     fn may_implement(&mut self, ty: Ty, lang: LangItem) -> bool
