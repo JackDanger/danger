@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 const PAGE: usize = 2048;
-const EDGE_BYTES: usize = 13;
+const LABEL_BYTES: usize = 5;
 /// Pages read back that stay whatever their size.
 const FEWEST: usize = 8;
 
@@ -131,8 +131,9 @@ impl GoalCuts {
     }
 }
 
+/// The page that is being written.
 #[derive(Default)]
-struct Page {
+struct Open {
     // First state (relative to page start), first edge.
     runs: Vec<(usize, usize)>,
     edges: Vec<Edge>,
@@ -142,7 +143,7 @@ fn invalid() -> io::Error {
     io::Error::other("invalid page in the liveness graph")
 }
 
-impl Page {
+impl Open {
     fn push(&mut self, state: usize, edges: &[Edge]) -> io::Result<()> {
         if self.runs.last().is_some_and(|&(_, first)| self.edges[first..] == *edges) {
             return Ok(());
@@ -153,66 +154,203 @@ impl Page {
         self.edges.extend_from_slice(edges);
         Ok(())
     }
+}
+
+/// Numbers of as many bits each as the largest needs.
+#[derive(Default)]
+struct Bits {
+    width: u32,
+    words: Vec<u64>,
+}
+
+impl Bits {
+    fn new(width: u32, count: usize) -> io::Result<Self> {
+        let size = Self::size(width, count).ok_or_else(invalid)?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(size).map_err(io::Error::other)?;
+        words.resize(size, 0);
+        Ok(Bits { width, words })
+    }
+
+    /// The bits that numbers up to `most` need.
+    fn width(most: u64) -> u32 {
+        u64::BITS - most.leading_zeros()
+    }
+
+    /// The words that `count` numbers take.
+    fn size(width: u32, count: usize) -> Option<usize> {
+        Some(count.checked_mul(width as usize)?.div_ceil(64))
+    }
+
+    fn set(&mut self, i: usize, value: u64) {
+        if self.width == 0 {
+            return;
+        }
+        let at = i * self.width as usize;
+        let (word, shift) = (at / 64, (at % 64) as u32);
+        self.words[word] |= value << shift;
+        if shift + self.width > 64 {
+            self.words[word + 1] |= value >> (64 - shift);
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> u64 {
+        if self.width == 0 {
+            return 0;
+        }
+        let at = i * self.width as usize;
+        let (word, shift) = (at / 64, (at % 64) as u32);
+        let mut value = self.words[word] >> shift;
+        if shift + self.width > 64 {
+            value |= self.words[word + 1] << (64 - shift);
+        }
+        value & (u64::MAX >> (64 - self.width))
+    }
+}
+
+/// What an edge says besides where it leads.
+type Label = (u16, u16, bool);
+
+/// A finished page. An edge is where it leads, counted from the lowest that one of the page leads to, and
+/// the number of its label among the page's few. So it takes the bits that its page needs, and still has
+/// a place of its own.
+#[derive(Default)]
+struct Page {
+    /// One bit for each state, set if its edges are not those of the state before it, and how many
+    /// are set before each word.
+    runs: [u64; PAGE / 64],
+    before: [u16; PAGE / 64],
+    /// The first edge of each run, and then how many edges there are.
+    starts: Bits,
+    lowest: usize,
+    labels: Vec<Label>,
+    /// The bits of an edge that are its label.
+    label: u32,
+    edges: Bits,
+}
+
+impl Page {
+    fn of(open: &Open) -> io::Result<Self> {
+        let mut page = Page::default();
+        for &(row, _) in &open.runs {
+            page.runs[row / 64] |= 1 << (row % 64);
+        }
+        page.count();
+        page.starts = Bits::new(Bits::width(open.edges.len() as u64), open.runs.len() + 1)?;
+        open.runs.iter().enumerate().for_each(|(k, &(_, first))| page.starts.set(k, first as u64));
+        page.starts.set(open.runs.len(), open.edges.len() as u64);
+        let label = |e: &Edge| (e.pid, e.sender, e.spurious);
+        for edge in &open.edges {
+            if page.labels.last() != Some(&label(edge)) {
+                page.labels.try_reserve(1).map_err(io::Error::other)?;
+                page.labels.push(label(edge));
+            }
+        }
+        page.labels.sort_unstable();
+        page.labels.dedup();
+        page.labels.shrink_to_fit();
+        let targets = || open.edges.iter().map(|e| e.to).filter(|&to| to != ROOT);
+        page.lowest = targets().min().unwrap_or(0);
+        // Zero stands for `ROOT`.
+        let most = targets().max().map_or(0, |to| (to - page.lowest) as u64 + 1);
+        page.label = Bits::width((page.labels.len() as u64).saturating_sub(1));
+        let width = Bits::width(most) + page.label;
+        if width > 64 {
+            return Err(io::Error::other("state IDs no longer fit an edge"));
+        }
+        page.edges = Bits::new(width, open.edges.len())?;
+        for (k, edge) in open.edges.iter().enumerate() {
+            let to = if edge.to == ROOT { 0 } else { (edge.to - page.lowest) as u64 + 1 };
+            let label = page.labels.binary_search(&label(edge)).expect("each label is listed") as u64;
+            page.edges.set(k, to << page.label | label);
+        }
+        Ok(page)
+    }
+
+    /// Counts the runs before each word.
+    fn count(&mut self) {
+        let mut before = 0;
+        for (runs, kept) in self.runs.iter().zip(&mut self.before) {
+            *kept = before;
+            before += runs.count_ones() as u16;
+        }
+    }
+
+    /// The edges of the state at `row`, by their place.
+    #[inline]
+    fn row(&self, row: usize) -> Range<usize> {
+        let up_to = self.runs[row / 64] & (u64::MAX >> (63 - row % 64));
+        let run = self.before[row / 64] as usize + up_to.count_ones() as usize;
+        self.starts.get(run - 1) as usize..self.starts.get(run) as usize
+    }
+
+    #[inline]
+    fn edge(&self, i: usize) -> Edge {
+        let word = self.edges.get(i);
+        let (pid, sender, spurious) = self.labels[(word & ((1 << self.label) - 1)) as usize];
+        let to = word >> self.label;
+        Edge { to: if to == 0 { ROOT } else { self.lowest + to as usize - 1 }, pid, sender, spurious }
+    }
 
     fn bytes(&self) -> usize {
-        self.runs.capacity() * size_of::<(usize, usize)>() + self.edges.capacity() * size_of::<Edge>()
+        size_of::<Self>() + (self.starts.words.capacity() + self.edges.words.capacity()) * 8 + self.labels.capacity() * size_of::<Label>()
     }
 
     fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
-        let extra = self.edges.len().checked_mul(EDGE_BYTES)
-            .and_then(|n| n.checked_add(2 + self.runs.len() * 10)).ok_or_else(invalid)?;
-        out.try_reserve(extra).map_err(io::Error::other)?;
-        out.extend_from_slice(&(self.runs.len() as u16).to_le_bytes());
-        for &(row, start) in &self.runs {
-            out.extend_from_slice(&(row as u16).to_le_bytes());
-            out.extend_from_slice(&(start as u64).to_le_bytes());
+        let words = [self.lowest as u64, self.labels.len() as u64, u64::from(self.starts.width), u64::from(self.edges.width)];
+        out.try_reserve(8 * (words.len() + self.runs.len() + self.starts.words.len() + self.edges.words.len()) + LABEL_BYTES * self.labels.len()).map_err(io::Error::other)?;
+        for word in words.iter().chain(&self.runs).chain(&self.starts.words).chain(&self.edges.words) {
+            out.extend_from_slice(&word.to_le_bytes());
         }
-        for edge in &self.edges {
-            out.extend_from_slice(&(edge.to as u64).to_le_bytes());
-            out.extend_from_slice(&edge.pid.to_le_bytes());
-            out.extend_from_slice(&edge.sender.to_le_bytes());
-            out.push(u8::from(edge.spurious));
+        for (pid, sender, spurious) in &self.labels {
+            out.extend_from_slice(&pid.to_le_bytes());
+            out.extend_from_slice(&sender.to_le_bytes());
+            out.push(u8::from(*spurious));
         }
         Ok(())
     }
 
     fn decode(bytes: &[u8], count: usize) -> io::Result<Self> {
-        let (n, rest) = bytes.split_first_chunk::<2>().ok_or_else(invalid)?;
-        let runs = usize::from(u16::from_le_bytes(*n));
-        if !(1..=PAGE).contains(&runs) {
+        let mut rest = bytes;
+        let mut words = |n: usize| -> io::Result<Vec<u64>> {
+            let (these, others) = rest.split_at_checked(n.checked_mul(8).ok_or_else(invalid)?).ok_or_else(invalid)?;
+            rest = others;
+            Ok(these.as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)).collect())
+        };
+        let head = words(4)?;
+        let small = |word: u64| usize::try_from(word).map_err(|_| invalid());
+        let width = |word: u64| u32::try_from(word).ok().filter(|&width| width <= 64).ok_or_else(invalid);
+        let mut page = Page { lowest: small(head[0])?, runs: words(PAGE / 64)?.try_into().map_err(|_| invalid())?, ..Page::default() };
+        page.count();
+        let (labels, runs) = (small(head[1])?, page.runs.iter().map(|word| word.count_ones() as usize).sum::<usize>());
+        if page.runs[0] & 1 == 0 {
             return Err(invalid());
         }
-        let (table, data) = rest.split_at_checked(runs * 10).ok_or_else(invalid)?;
-        let (records, trailing) = data.as_chunks::<EDGE_BYTES>();
-        if !trailing.is_empty() {
+        page.starts.width = width(head[2])?;
+        page.starts.words = words(Bits::size(page.starts.width, runs + 1).ok_or_else(invalid)?)?;
+        let edges = small(page.starts.get(runs))?;
+        if page.starts.get(0) != 0 || (0..runs).any(|k| page.starts.get(k) > page.starts.get(k + 1)) {
             return Err(invalid());
         }
-        let mut page = Self::default();
-        page.runs.try_reserve_exact(runs).map_err(io::Error::other)?;
-        page.edges.try_reserve_exact(records.len()).map_err(io::Error::other)?;
-        for entry in table.as_chunks::<10>().0 {
-            let row = u16::from_le_bytes([entry[0], entry[1]]) as usize;
-            let off = u64::from_le_bytes(entry[2..].try_into().unwrap());
-            let start = usize::try_from(off).map_err(|_| invalid())?;
-            if row >= PAGE || start > records.len()
-                || page.runs.last().is_some_and(|&(last, prev)| last >= row || prev > start)
-            {
+        page.edges.width = width(head[3])?;
+        page.edges.words = words(Bits::size(page.edges.width, edges).ok_or_else(invalid)?)?;
+        page.label = Bits::width((labels as u64).saturating_sub(1));
+        let (all, trailing) = rest.as_chunks::<LABEL_BYTES>();
+        if !trailing.is_empty() || all.len() != labels || page.label > page.edges.width || edges > 0 && labels == 0 {
+            return Err(invalid());
+        }
+        for label in all {
+            let (pid, sender) = (u16::from_le_bytes([label[0], label[1]]), u16::from_le_bytes([label[2], label[3]]));
+            if pid >= 64 || label[4] > 1 {
                 return Err(invalid());
             }
-            page.runs.push((row, start));
+            page.labels.push((pid, sender, label[4] != 0));
         }
-        if page.runs[0] != (0, 0) {
+        let listed = |word: u64| word & ((1 << page.label) - 1) < labels as u64;
+        let known = |word: u64| word >> page.label == 0 || small(word >> page.label).is_ok_and(|to| page.lowest.checked_add(to - 1).is_some_and(|to| to < count));
+        if (0..edges).map(|k| page.edges.get(k)).any(|word| !listed(word) || !known(word)) {
             return Err(invalid());
-        }
-        for e in records {
-            let word = u64::from_le_bytes(e[..8].try_into().unwrap());
-            let to = usize::try_from(word).map_err(|_| invalid())?;
-            let pid = u16::from_le_bytes([e[8], e[9]]);
-            let sender = u16::from_le_bytes([e[10], e[11]]);
-            if (to != ROOT && to >= count) || pid >= 64 || e[12] > 1 {
-                return Err(invalid());
-            }
-            page.edges.push(Edge { to, pid, sender, spurious: e[12] != 0 });
         }
         Ok(page)
     }
@@ -234,11 +372,11 @@ impl Row {
     }
 
     pub fn get(&self, i: usize) -> Option<Edge> {
-        self.page.edges[self.first..self.end].get(i).map(|&e| self.resolve(e))
+        (i < self.end - self.first).then(|| self.resolve(self.page.edge(self.first + i)))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Edge> + '_ {
-        self.page.edges[self.first..self.end].iter().map(|&e| self.resolve(e))
+        (self.first..self.end).map(|k| self.resolve(self.page.edge(k)))
     }
 
     pub fn enabled(&self) -> u64 {
@@ -289,7 +427,7 @@ pub(super) struct Graph {
     // Each non-spurious edge t <- s with t <= s covers [t, s].
     // Store their union, also coalescing intervals on the same page.
     regions: Vec<Range<usize>>,
-    current: Page,
+    current: Open,
     pending: Vec<Edge>,
     hot: Vec<Arc<Page>>,
     resident: usize,
@@ -383,7 +521,7 @@ impl Graph {
         self.pending.clear();
         self.count += 1;
         if self.count.is_multiple_of(PAGE) {
-            self.seal();
+            self.seal()?;
         }
         Ok(())
     }
@@ -394,7 +532,7 @@ impl Graph {
         self.pending.clear();
         self.count += 1;
         if self.count.is_multiple_of(PAGE) {
-            self.seal();
+            self.seal()?;
             if self.resident >= history.snapshot_bytes() / 2 {
                 self.spill(history)?;
             }
@@ -402,11 +540,15 @@ impl Graph {
         Ok(())
     }
 
-    pub fn seal(&mut self) {
+    pub fn seal(&mut self) -> io::Result<()> {
         if !self.current.runs.is_empty() {
-            self.resident += self.current.bytes();
-            self.hot.push(Arc::new(std::mem::take(&mut self.current)));
+            let page = Page::of(&self.current)?;
+            self.resident += page.bytes();
+            self.hot.push(Arc::new(page));
+            self.current.runs.clear();
+            self.current.edges.clear();
         }
+        Ok(())
     }
 
     fn spill(&mut self, history: &mut History) -> io::Result<()> {
@@ -441,11 +583,8 @@ impl Graph {
         let page = Arc::new(Page::decode(&data, self.count)?);
         // Only full pages can spill. Validate the last row once per
         // load, never once per outgoing edge during traversal.
-        if (index + 1) * PAGE == self.count {
-            let first = page.runs.last().ok_or_else(invalid)?.1;
-            if page.edges[first..].iter().any(|e| e.to == ROOT) {
-                return Err(invalid());
-            }
+        if (index + 1) * PAGE == self.count && page.row(PAGE - 1).any(|k| page.edge(k).to == ROOT) {
+            return Err(invalid());
         }
         self.cache.borrow_mut().keep(index, &page);
         Ok(page)
@@ -456,15 +595,14 @@ impl Graph {
             return Err(invalid());
         }
         let page = self.page(id / PAGE)?;
-        let end = page.runs.partition_point(|&(first, _)| first <= id % PAGE);
-        let first = page.runs[end - 1].1;
-        let end = page.runs.get(end).map_or(page.edges.len(), |&(_, off)| off);
+        let Range { start: first, end } = page.row(id % PAGE);
         Ok(Row { page, id, first, end })
     }
 }
 
 /// Iterative Tarjan traversal. Emit one cyclic component at a time.
-/// ROOT in low means the vertex is no longer on the active stack.
+/// A state's number and the lowest that it reaches are one: the state begins its component exactly
+/// if no edge made its number less. States are counted from the start of their region.
 /// Skip acyclic singletons without allocating a vector for each.
 pub(super) struct Components<'a> {
     graph: &'a Graph,
@@ -472,19 +610,31 @@ pub(super) struct Components<'a> {
     regions: std::slice::Iter<'a, Range<usize>>,
     region: Range<usize>,
     root: usize,
-    counter: usize,
-    index: Vec<usize>,
-    low: Vec<usize>,
-    stack: Vec<usize>,
-    work: Vec<(usize, usize)>,
+    counter: u32,
+    lowest: Vec<u32>,
+    stack: Vec<u32>,
+    work: Vec<Frame>,
 }
+
+/// The number of a state not visited yet, and of one whose component is complete, which is above that
+/// of any other.
+const UNSEEN: u32 = 0;
+const DONE: u32 = u32::MAX;
+
+/// A state whose edges are followed: the next one, and whether an edge has led to a lower number.
+#[derive(Clone, Copy)]
+struct Frame {
+    state: u32,
+    next: u32,
+}
+
+const LOWERED: u32 = 1 << 31;
 
 impl<'a> Components<'a> {
     pub fn new(graph: &'a Graph, inside: &'a dyn Fn(usize) -> bool) -> Self {
         Self {
             graph, inside, regions: graph.regions.iter(), region: 0..0,
-            root: 0, counter: 0, index: Vec::new(), low: Vec::new(),
-            stack: Vec::new(), work: Vec::new(),
+            root: 0, counter: UNSEEN, lowest: Vec::new(), stack: Vec::new(), work: Vec::new(),
         }
     }
 
@@ -492,34 +642,44 @@ impl<'a> Components<'a> {
     // Thus no cycle can use two regions. Reuse just the largest
     // region's scratch space and skip any acyclic prefix or suffix.
     fn start_region(&mut self, range: Range<usize>) -> io::Result<()> {
-        for slots in [&mut self.index, &mut self.low] {
-            slots.clear();
-            slots.try_reserve_exact(range.len()).map_err(io::Error::other)?;
-            slots.resize(range.len(), ROOT);
+        if range.len() >= DONE as usize {
+            return Err(io::Error::other("the liveness graph has too many states"));
         }
+        self.lowest.clear();
+        self.lowest.try_reserve_exact(range.len()).map_err(io::Error::other)?;
+        self.lowest.resize(range.len(), UNSEEN);
         self.root = range.start;
         self.region = range;
-        self.counter = 0;
+        self.counter = UNSEEN;
         Ok(())
     }
 
-    fn visit(&mut self, id: usize) -> io::Result<()> {
-        let slot = id - self.region.start;
-        self.index[slot] = self.counter;
-        self.low[slot] = self.counter;
+    fn visit(&mut self, state: u32) -> io::Result<()> {
         self.counter += 1;
+        self.lowest[state as usize] = self.counter;
         self.stack.try_reserve(1).map_err(io::Error::other)?;
         self.work.try_reserve(1).map_err(io::Error::other)?;
-        self.stack.push(id);
-        self.work.push((id, 0));
+        self.stack.push(state);
+        self.work.push(Frame { state, next: 0 });
         Ok(())
+    }
+
+    /// Says that the state followed last reaches one with this number.
+    fn lower(&mut self, number: u32) {
+        if let Some(frame) = self.work.last_mut() {
+            let lowest = &mut self.lowest[frame.state as usize];
+            if number < *lowest {
+                *lowest = number;
+                frame.next |= LOWERED;
+            }
+        }
     }
 
     pub fn next_cycle(&mut self) -> io::Result<Option<Vec<usize>>> {
         loop {
             if self.work.is_empty() {
                 while self.root < self.region.end
-                    && (!(self.inside)(self.root) || self.index[self.root - self.region.start] != ROOT)
+                    && (!(self.inside)(self.root) || self.lowest[self.root - self.region.start] != UNSEEN)
                 {
                     self.root += 1;
                 }
@@ -528,49 +688,49 @@ impl<'a> Components<'a> {
                     self.start_region(range.clone())?;
                     continue;
                 }
-                self.visit(self.root)?;
+                self.visit((self.root - self.region.start) as u32)?;
             }
             let base = self.region.start;
-            let (v, mut next) = *self.work.last().unwrap();
-            let row = self.graph.row(v)?;
+            let Frame { state: v, next } = *self.work.last().unwrap();
+            let row = self.graph.row(base + v as usize)?;
+            let mut next = next & !LOWERED;
             let mut deeper = None;
-            while let Some(edge) = row.get(next) {
+            while let Some(edge) = row.get(next as usize) {
                 next += 1;
                 let w = edge.to;
                 if edge.spurious || !self.region.contains(&w) || !(self.inside)(w) {
                     continue;
                 }
-                if self.index[w - base] == ROOT {
-                    deeper = Some(w);
-                    break;
-                }
-                if self.low[w - base] != ROOT {
-                    self.low[v - base] = self.low[v - base].min(self.index[w - base]);
+                match self.lowest[w - base] {
+                    UNSEEN => {
+                        deeper = Some((w - base) as u32);
+                        break;
+                    }
+                    number => self.lower(number),
                 }
             }
             if let Some(w) = deeper {
-                self.work.last_mut().unwrap().1 = next;
+                let frame = self.work.last_mut().unwrap();
+                frame.next = frame.next & LOWERED | next;
                 self.visit(w)?;
                 continue;
             }
-            self.work.pop();
-            if let Some(&(parent, _)) = self.work.last() {
-                self.low[parent - base] = self.low[parent - base].min(self.low[v - base]);
-            }
-            if self.low[v - base] != self.index[v - base] {
+            let lowered = self.work.pop().unwrap().next & LOWERED != 0;
+            if lowered {
+                self.lower(self.lowest[v as usize]);
                 continue;
             }
-            if self.stack.last() == Some(&v) && !row.iter().any(|e| e.to == v && !e.spurious) {
+            if self.stack.last() == Some(&v) && !row.iter().any(|e| e.to == base + v as usize && !e.spurious) {
                 self.stack.pop();
-                self.low[v - base] = ROOT;
+                self.lowest[v as usize] = DONE;
                 continue;
             }
             let mut component = Vec::new();
             loop {
                 let w = self.stack.pop().unwrap();
-                self.low[w - base] = ROOT;
+                self.lowest[w as usize] = DONE;
                 component.try_reserve(1).map_err(io::Error::other)?;
-                component.push(w);
+                component.push(base + w as usize);
                 if w == v {
                     return Ok(Some(component));
                 }
@@ -596,7 +756,7 @@ mod tests {
             }
             graph.finish(i, &mut history).unwrap();
         }
-        graph.seal();
+        graph.seal().unwrap();
         graph
     }
 
@@ -613,9 +773,9 @@ mod tests {
             flags.push(id.is_multiple_of(3));
             graph.finish(id, &mut history).unwrap();
         }
-        graph.seal();
+        graph.seal().unwrap();
         assert!(graph.regions.is_empty());
-        assert_eq!(graph.hot.iter().map(|p| p.edges.len()).sum::<usize>(), 4);
+        assert_eq!(graph.hot.iter().map(|p| p.starts.get(p.runs.iter().map(|word| word.count_ones() as usize).sum()) as usize).sum::<usize>(), 4);
         for id in 0..n {
             assert_eq!(flags.get(id), id.is_multiple_of(3));
             let row = graph.row(id).unwrap();
@@ -646,6 +806,37 @@ mod tests {
         *graph.cache.borrow_mut() = Cache::default();
         assert!(graph.row(0).is_err());
         assert!(Components::new(&graph, &|_| true).next_cycle().is_err());
+    }
+
+    #[test]
+    fn pages_with_far_targets_and_many_labels_are_read_back() {
+        let far = (1 << 50) + 12_345;
+        for (step, labels) in [(1usize, 1usize), (far / PAGE, 1), (977, 700), (0, 64), (far / PAGE, 5000)] {
+            let mut open = Open::default();
+            let mut rows = Vec::new();
+            for row in 0..PAGE {
+                let edges: Vec<Edge> = (0..row % 5).map(|k| {
+                    let label = (row * 5 + k) % labels;
+                    let to = if (row + k).is_multiple_of(9) { ROOT } else { 77 + step * row };
+                    Edge { to, pid: (label % 64) as u16, sender: (label / 64) as u16, spurious: label.is_multiple_of(3) }
+                }).collect();
+                open.push(row, &edges).unwrap();
+                rows.push(edges);
+            }
+            let page = Page::of(&open).unwrap();
+            let mut data = Vec::new();
+            page.encode(&mut data).unwrap();
+            let read = Page::decode(&data, usize::MAX).unwrap();
+            for (row, edges) in rows.iter().enumerate() {
+                for page in [&page, &read] {
+                    assert_eq!(page.row(row).map(|k| page.edge(k)).collect::<Vec<_>>(), *edges, "{step} {labels} {row}");
+                }
+            }
+            assert!(Page::decode(&data, 77).is_err(), "a target past the last state");
+            for cut in [0, 1, data.len() / 2, data.len() - 1] {
+                assert!(Page::decode(&data[..cut], usize::MAX).is_err());
+            }
+        }
     }
 
     #[test]
@@ -787,7 +978,7 @@ mod tests {
         let mut components = Components::new(&graph, &|_| true);
         for len in [1, 3, 5] {
             assert_eq!(components.next_cycle().unwrap().unwrap().len(), len);
-            assert_eq!(components.index.len(), len);
+            assert_eq!(components.lowest.len(), len);
         }
         assert!(components.next_cycle().unwrap().is_none());
 

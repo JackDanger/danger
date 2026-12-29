@@ -2798,7 +2798,7 @@ impl<M: Model> Explorer<M> {
             say!("assuming every write eventually becomes visible to every thread (needed for liveness under weak orderings)");
         }
         if let Some(live) = &mut self.liveness {
-            live.edges.seal();
+            live.edges.seal()?;
         }
         let mut verdict = if cut > 0 { Verdict::PassWithin } else { Verdict::Pass };
         let untested = self.untested();
@@ -2997,8 +2997,8 @@ impl<M: Model> Explorer<M> {
         let Some(live) = &self.liveness else { return };
         let open: Vec<usize> = (0..self.properties.len()).filter(|&k| live.p[k].count_without(&live.q[k]) != 0 && !live.returns_at_goals(k)).collect();
         let threads = threads().min(open.len());
-        // The search for a cycle numbers each state twice, and keeps a stack of them.
-        let room = (live.edges.len() * threads * 4 * size_of::<usize>()) as u64;
+        // The search for a cycle numbers each state, and may come to hold all of them on its two stacks.
+        let room = (live.edges.len() * threads * 4 * size_of::<u32>()) as u64;
         if threads < 2 || live.edges.len() < ALONE || !memory::has_room_for(room) {
             return;
         }

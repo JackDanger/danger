@@ -108,7 +108,7 @@ mod tests {
                 }
                 graph.finish_in_memory(id).unwrap();
             }
-            graph.seal();
+            graph.seal().unwrap();
             let (start, goal_flags) = (flags(start, count), flags(goal, count));
             let steps = latest(&graph, &start, &goal_flags).unwrap();
             for id in (0..count).filter(|&id| start.get(id)) {

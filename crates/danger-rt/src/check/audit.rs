@@ -1478,7 +1478,9 @@ impl<'a, M: Audited> Search<'a, M> {
             }
             at += 1;
         }
-        graph.seal();
+        if let Err(why) = graph.seal() {
+            return Answer::Undecided(why.to_string());
+        }
         if let Some(why) = undecided {
             return Answer::Undecided(why);
         }
@@ -1895,7 +1897,7 @@ fn graph_of<S: Clone + Eq + Hash>(original: &Original<S>) -> Result<Graph, Strin
         }
         graph.finish_in_memory(at).map_err(|e| e.to_string())?;
     }
-    graph.seal();
+    graph.seal().map_err(|e| e.to_string())?;
     Ok(graph)
 }
 
