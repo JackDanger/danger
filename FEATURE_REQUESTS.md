@@ -205,13 +205,12 @@ Where one does not hold yet, the gap is a request below.
   checker relabels with it only to compare states, and stubborn sets over the actions' reads and writes
   bring those models to a minute. `--symmetry` also turns off the threads' invariant checks (`expand_from`).
 - **Keep fewer bytes for each state.** A state costs its share of the tree of hash-consed 4-word leaves
-  (8 B for a root of two children, 16 B for another node or 32 B for a leaf, and about 12 B of table for
-  each), 4 B to name each root's state, about 2 B to say its root, and 1 to 3 B of the discovery log: the
-  progress line says how much of each. three_counters.dg and postgres_group.dg cost 28 and 33 B a state,
-  near what a state that shares all but its root must, but paxos.dg costs about 50 B: most of its trees have
-  4 leaves right under a root of 16 B, and no order of its words was found to be better. A table slot of 4 B
-  would save about 6 B a node, but has no room for the hash that a part needs to grow, so every growth would
-  read all nodes again while the threads wait. Done when paxos.dg costs under 40 B.
+  (8 B for a root of two children, 16 B for another node or 32 B for a leaf, and about 6 B of table for a
+  node), 4 B to name each root's state, about 2 B to say its root, and 1 to 3 B of the discovery log: the
+  progress line says how much of each. three_counters.dg and postgres_group.dg cost 22 and 25 B a state,
+  near what a state that shares all but its root must, but paxos.dg costs 45 B: most of its trees have
+  4 leaves right under a root of 16 B, and no order of its words was found to be better. Done when paxos.dg
+  costs under 30 B.
 - **Measure how the explorer scales on a quiet machine.** Every thread expands states and adds them to
   the tree, and one decides each step in order, which takes 0.35 s of paxos's 22 s of work. With a load
   of 12 to 15 on 8 cores, paxos takes 22.0 s on 1 thread and 5.0 on 8. Done when 8 threads are measured

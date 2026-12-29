@@ -8,8 +8,8 @@
 const MOST_COUNTS: usize = 1 << 13;
 
 /// What a root of two children, another node and a leaf take, with their places in the tables.
-pub(super) const PAIR_BYTES: f64 = 20.0;
-pub(super) const NODE_BYTES: f64 = 28.0;
+pub(super) const PAIR_BYTES: f64 = 14.0;
+pub(super) const NODE_BYTES: f64 = 22.0;
 pub(super) const LEAF_BYTES: f64 = 44.0;
 
 /// How much less room for each state is worth a new tree.

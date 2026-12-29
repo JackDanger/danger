@@ -214,6 +214,15 @@ struct Shard {
     slots: Vec<AtomicU64>,
 }
 
+#[inline]
+fn is_full(slots: usize, taken: usize) -> bool {
+    (taken + 1) * 4 > slots * 3
+}
+
+fn is_nearly_full(slots: usize, taken: usize) -> bool {
+    (taken + 1) * 64 > slots * 47
+}
+
 fn empty(size: usize) -> Option<Vec<AtomicU64>> {
     let mut slots = Vec::new();
     slots.try_reserve_exact(size).ok()?;
@@ -240,11 +249,11 @@ impl Shard {
 
     #[inline]
     fn is_full(&self, taken: usize) -> bool {
-        (taken + 1) * 4 > self.slots.len() * 3
+        is_full(self.slots.len(), taken)
     }
 
     fn is_nearly_full(&self, taken: usize) -> bool {
-        (taken + 1) * 64 > self.slots.len() * 47
+        is_nearly_full(self.slots.len(), taken)
     }
 
     #[inline]
@@ -267,6 +276,129 @@ impl Shard {
         let old = std::mem::replace(&mut self.slots, slots);
         old.into_iter().map(AtomicU64::into_inner).filter(|&slot| slot != 0).for_each(|slot| self.put(slot));
         true
+    }
+}
+
+/// A table for the numbers of nodes, which are many and quick to read again. A slot holds a number plus one
+/// in its low `bits`, and as much of the hash as fits above it; zero is empty. A slot does not say where it
+/// goes in a larger table, so the table grows from the nodes themselves, in the order of their numbers.
+struct Slim {
+    shards: Vec<Vec<AtomicU32>>,
+    taken: Vec<Taken>,
+    bits: u32,
+}
+
+impl Slim {
+    fn new() -> Self {
+        let shard = || (0..1024).map(|_| AtomicU32::new(0)).collect();
+        // As many bits as the numbers of one chunk need.
+        Slim { shards: (0..SHARDS).map(|_| shard()).collect(), taken: (0..SHARDS).map(|_| Taken(AtomicUsize::new(0))).collect(), bits: CHUNK.ilog2() + 1 }
+    }
+
+    /// The slot at which a search starts, and what a slot of this hash has above the number.
+    #[inline]
+    fn start(&self, hash: u64, slots: usize) -> (usize, u32) {
+        ((((hash >> 32) * slots as u64) >> 32) as usize, ((hash >> 6) as u32) << self.bits)
+    }
+
+    /// As [`Table::find_or_add`].
+    #[inline]
+    fn find_or_add(&self, hash: u64, same: impl Fn(u32) -> bool, next: impl FnOnce() -> Option<u32>) -> Result<(u32, bool), Short> {
+        let shard = Table::shard(hash);
+        let (slots, taken) = (&self.shards[shard], &self.taken[shard].0);
+        if slots.is_empty() {
+            return Err(Short);
+        }
+        let (mut at, tag) = self.start(hash, slots.len());
+        let mut next = Some(next);
+        let mut new = 0;
+        loop {
+            let mut slot = slots[at].load(Ordering::Acquire);
+            if slot == 0 {
+                if let Some(next) = next.take() {
+                    if is_full(slots.len(), taken.load(Ordering::Relaxed)) {
+                        return Err(Short);
+                    }
+                    new = next().ok_or(Short)?;
+                }
+                match slots[at].compare_exchange(0, tag | (new + 1), Ordering::Release, Ordering::Acquire) {
+                    Ok(_) => {
+                        taken.fetch_add(1, Ordering::Relaxed);
+                        return Ok((new, true));
+                    }
+                    Err(theirs) => slot = theirs,
+                }
+            }
+            let number = (slot & ((1 << self.bits) - 1)) - 1;
+            if (slot ^ tag) >> self.bits == 0 && same(number) {
+                return Ok((number, false));
+            }
+            at = if at + 1 == slots.len() { 0 } else { at + 1 };
+        }
+    }
+
+    /// Makes room where there is none, or soon none, for numbers less than `most`. `hash` gives the hash of each
+    /// number less than `len` that is in use. The old slots go before the new ones come.
+    fn grow(&mut self, may_take: fn(u64) -> bool, most: usize, len: usize, hash: impl Fn(u32) -> Option<u64>) -> bool {
+        let taken: Vec<usize> = self.taken.iter().map(|taken| taken.0.load(Ordering::Relaxed)).collect();
+        let mut sizes: Vec<usize> = self.shards.iter().zip(&taken).map(|(slots, &taken)| match slots.len() {
+            had if !is_nearly_full(had, taken) => had,
+            had if had < 4096 => had * 2,
+            had => had + had / 2,
+        }).collect();
+        let more = sizes.iter().sum::<usize>() - self.shards.iter().map(Vec::len).sum::<usize>();
+        let fits = most < 1 << self.bits;
+        let grown = more == 0 || may_take(more as u64 * 4);
+        if !grown {
+            sizes = self.shards.iter().map(Vec::len).collect();
+        }
+        let has_room = sizes.iter().zip(&taken).all(|(&size, &taken)| !is_full(size, taken));
+        // Numbers that need more bits need no more room.
+        if fits && (more == 0 || !grown) {
+            return has_room;
+        }
+        self.shards.iter_mut().for_each(|slots| *slots = Vec::new());
+        self.bits = (most * 2).ilog2().min(30) + 1;
+        let mut shards = Vec::with_capacity(SHARDS);
+        for size in sizes {
+            let mut slots: Vec<AtomicU32> = Vec::new();
+            if slots.try_reserve_exact(size).is_err() {
+                // With no slots at all it finds and adds nothing, so no node gets a second number.
+                return false;
+            }
+            slots.resize_with(size, || AtomicU32::new(0));
+            shards.push(slots);
+        }
+        self.shards = shards;
+        for number in 0..len as u32 {
+            if let Some(hash) = hash(number) {
+                self.put(hash, number);
+            }
+        }
+        has_room
+    }
+
+    /// Whether a slot has the bits for a number.
+    #[inline]
+    fn holds(&self, number: u32) -> bool {
+        (number + 1) >> self.bits == 0
+    }
+
+    /// Puts a number in a free slot. No other has the same node. This thread has the table to itself, so
+    /// it need not wait for one slot before it goes on to the next, as an exchange would.
+    #[inline]
+    fn put(&mut self, hash: u64, number: u32) {
+        let shard = Table::shard(hash);
+        let (mut at, tag) = self.start(hash, self.shards[shard].len());
+        let slots = &mut self.shards[shard];
+        while *slots[at].get_mut() != 0 {
+            at = if at + 1 == slots.len() { 0 } else { at + 1 };
+        }
+        *slots[at].get_mut() = tag | (number + 1);
+    }
+
+    fn bytes(&self) -> usize {
+        self.shards.iter().map(|slots| slots.capacity() * 4).sum()
     }
 }
 
@@ -306,6 +438,13 @@ fn height(leaves: usize) -> u64 {
 fn node_of(children: &[u32]) -> [u64; NODE] {
     let child = |k: usize| u64::from(children.get(k).copied().unwrap_or(NONE));
     std::array::from_fn(|k| child(2 * k) << 32 | child(2 * k + 1))
+}
+
+/// A node as it is kept, and back: with its first word turned over, which is then never zero, as the first
+/// child of a node is less than `NUMBERS` and the height of a root of four has an even number of levels.
+#[inline]
+fn kept_node([first, rest]: [u64; NODE]) -> [u64; NODE] {
+    [!first, rest]
 }
 
 /// The levels of a tree from the leaves up to the root's children: where each starts among the
@@ -462,7 +601,7 @@ impl Shared {
     pub fn finish(&self) {
         self.over.store(true, Ordering::Relaxed);
         let mut tree = self.tree.write().unwrap_or_else(|e| e.into_inner());
-        (tree.block_table, tree.node_table, tree.pair_table, tree.names) = (Table::new(), Table::new(), Table::new(), Names::default());
+        (tree.block_table, tree.node_table, tree.pair_table, tree.names) = (Table::new(), Slim::new(), Slim::new(), Names::default());
     }
 
     /// The tree for a thread that reads and adds for a while. It may not call `read` at the same time.
@@ -603,9 +742,9 @@ pub(super) struct Tree {
     blocks: Chunks,
     block_table: Table,
     nodes: Chunks,
-    node_table: Table,
+    node_table: Slim,
     pairs: Chunks,
-    pair_table: Table,
+    pair_table: Slim,
     names: Names,
     order: Order,
     may_take: fn(u64) -> bool,
@@ -616,7 +755,7 @@ impl Tree {
     /// with the others, and a longer one more. Rows that fit one leaf need no node.
     pub fn new(width: usize, may_take: fn(u64) -> bool) -> Self {
         let least = (width + 1).div_ceil(LEAF).next_power_of_two();
-        Tree { least, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), pairs: Chunks::new(), pair_table: Table::new(), names: Names::default(), order: Order::AsItIs, may_take }
+        Tree { least, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Slim::new(), pairs: Chunks::new(), pair_table: Slim::new(), names: Names::default(), order: Order::AsItIs, may_take }
     }
 
     fn ordered(order: Order, may_take: fn(u64) -> bool) -> Self {
@@ -651,7 +790,7 @@ impl Tree {
 
     #[inline]
     fn node(&self, number: u32) -> Option<[u64; NODE]> {
-        self.nodes.get(number as usize * NODE)
+        self.nodes.get(number as usize * NODE).map(kept_node)
     }
 
     /// The children of a root that is no leaf.
@@ -675,25 +814,31 @@ impl Tree {
 
     #[inline]
     fn add_node(&self, node: [u64; NODE], room: &mut Range<u32>) -> Result<u32, Short> {
-        let next = || {
-            let number = next_of(room, &self.nodes, NODE)?;
-            self.nodes.set(number as usize * NODE, &node);
-            Some(number)
-        };
-        let (number, new) = self.node_table.find_or_add(hash_block(&node), |n| self.node(n) == Some(node), next)?;
-        room.start += u32::from(new);
-        Ok(number)
+        Self::add_small(&self.nodes, &self.node_table, kept_node(node), hash_block(&node), room)
     }
 
     #[inline]
     fn add_pair(&self, pair: [u64; 1], room: &mut Range<u32>) -> Result<u32, Short> {
+        Self::add_small(&self.pairs, &self.pair_table, pair, hash_block(&pair), room)
+    }
+
+    /// Adds words of which the first is not zero, as the table grows from all those that are not.
+    #[inline]
+    fn add_small<const N: usize>(chunks: &Chunks, table: &Slim, words: [u64; N], hash: u64, room: &mut Range<u32>) -> Result<u32, Short> {
+        let mut set = None;
         let next = || {
-            let number = next_of(room, &self.pairs, 1)?;
-            self.pairs.set(number as usize, &pair);
-            Some(number)
+            let number = next_of(room, chunks, N).filter(|&number| table.holds(number))?;
+            chunks.set(number as usize * N, &words);
+            set = Some(number);
+            set
         };
-        let (number, new) = self.pair_table.find_or_add(hash_block(&pair), |n| self.pairs.get(n as usize) == Some(pair), next)?;
-        room.start += u32::from(new);
+        let (number, new) = table.find_or_add(hash, |n| chunks.get(n as usize * N) == Some(words), next)?;
+        if new {
+            room.start += 1;
+        } else if let Some(unused) = set {
+            // Another thread added the same first. These words must not look like a second one.
+            chunks.set(unused as usize * N, &[0; N]);
+        }
         Ok(number)
     }
 
@@ -703,8 +848,15 @@ impl Tree {
         let numbered = |chunks: &Chunks, each: usize| !chunks.is_full() || (chunks.len() + CHUNK) / each <= NUMBERS as usize;
         numbered(&self.blocks, LEAF) && numbered(&self.nodes, NODE) && numbered(&self.pairs, 1)
             && self.blocks.grow(self.may_take) && self.nodes.grow(self.may_take) && self.pairs.grow(self.may_take)
-            && self.block_table.grow(self.may_take) && self.node_table.grow(self.may_take) && self.pair_table.grow(self.may_take)
+            && self.block_table.grow(self.may_take)
+            && Self::grow_small(&self.nodes, &mut self.node_table, self.may_take, |kept| hash_block(&kept_node(kept)))
+            && Self::grow_small(&self.pairs, &mut self.pair_table, self.may_take, |pair: [u64; 1]| hash_block(&pair))
             && self.name()
+    }
+
+    fn grow_small<const N: usize>(chunks: &Chunks, table: &mut Slim, may_take: fn(u64) -> bool, hash: impl Fn([u64; N]) -> u64) -> bool {
+        let most = chunks.chunks.len() * CHUNK / N;
+        table.grow(may_take, most, chunks.len() / N, |number| chunks.get(number as usize * N).filter(|words| words[0] != 0).map(&hash))
     }
 
     /// Makes room for the name of every number that a root may have.
@@ -1029,6 +1181,55 @@ mod tests {
             }
             assert!(unnamed > 0, "no budget ran out between the numbers and their names");
         }
+    }
+
+    #[test]
+    fn tables_that_grow_while_threads_add_the_same_rows_number_each_once() {
+        // Two leaves under a pair, eight under two nodes and a pair, and four under one node.
+        for width in [6, 30, 14] {
+            let tree = shared(width, |_| true);
+            let row = |n: u64| (0..width as u64).map(|at| if at < 3 { n % 600 } else if at + 3 >= width as u64 { n / 600 } else { 0 }).collect::<Vec<u64>>();
+            let roots: Vec<Vec<u32>> = std::thread::scope(|scope| {
+                let add_all = |turn: u64| {
+                    let (mut room, row, tree) = (Room::default(), &row, &tree);
+                    move || {
+                        // Half of the threads go the other way, so they meet, and all run into the same tables.
+                        let order = |n: u64| if turn.is_multiple_of(2) { n } else { 299_999 - n };
+                        let mut roots = vec![0; 300_000];
+                        for n in 0..300_000 {
+                            roots[order(n) as usize] = tree.reading(&mut room).add(&row(order(n)), None).unwrap().root;
+                        }
+                        roots
+                    }
+                };
+                let threads: Vec<_> = (0..4).map(|turn| scope.spawn(add_all(turn))).collect();
+                threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+            });
+            assert!(roots.iter().all(|of_one| *of_one == roots[0]), "{width}");
+            let distinct: HashSet<u32> = roots[0].iter().copied().collect();
+            assert_eq!(distinct.len(), 300_000);
+            let tree = tree.read();
+            let top = if width == 14 { &tree.node_table } else { &tree.pair_table };
+            let taken: usize = top.taken.iter().map(|taken| taken.0.load(Ordering::Relaxed)).sum();
+            let slots = top.shards.iter().flatten().filter(|slot| slot.load(Ordering::Relaxed) != 0).count();
+            assert_eq!((taken, slots), (300_000, 300_000), "{width}");
+            assert!((0..300_000).step_by(997).all(|n| tree.read(roots[0][n]).unwrap().words() == row(n as u64)));
+        }
+    }
+
+    #[test]
+    fn numbers_get_more_bits_even_when_there_is_no_room_for_more_slots() {
+        let mut table = Slim::new();
+        let hash = |number: u32| mix(u64::from(number) + 1);
+        let most = 1 << table.bits;
+        let add = |table: &Slim, number: u32| table.find_or_add(hash(number), |n| n == number, || Some(number)).unwrap();
+        (0..1_000).for_each(|number| assert_eq!(add(&table, number), (number, true)));
+        assert!(table.holds(most - 2) && !table.holds(most - 1));
+        assert!(table.grow(|_| false, most as usize, 1_000, |number| Some(hash(number))));
+        assert!(table.holds(most - 1));
+        assert_eq!(add(&table, most - 1), (most - 1, true));
+        assert_eq!(add(&table, most - 1), (most - 1, false));
+        (0..1_000).for_each(|number| assert_eq!(add(&table, number), (number, false)));
     }
 
     #[test]
