@@ -55,6 +55,34 @@ fn refused(source: &str, line: u32, what: &str) {
     }
 }
 
+/// The attempts at the built-in claims take the declared ones for granted only if they were proved
+/// without the absence of an overflow or a panic, and with no other param held.
+#[test]
+fn only_what_is_proved_outright_is_taken_for_granted() {
+    if !live_z3() {
+        return;
+    }
+    let granted = |step: &str, held: &[&str], later: &[&str]| {
+        let program = model(&format!("param N: usize = 2;
+            shared x: u8 = 0;
+            shared y: u8 = 0;
+            proc p[w in 0..N] {{ loop {{ let v = load x; {step} }} }}
+            invariant still: y == 0;"));
+        let job = Job::new("test", &program, &[], BUDGET);
+        let mut all = super::Attempts::new(&job).unwrap();
+        let (held, later) = [held, later].map(|names| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>()).into();
+        let tried = all.attempt(&held, &Plan { source: Source::Plain, reduce: None, say: Say::Steps }, None, BUDGET).unwrap();
+        assert_eq!(tried.missed, 0, "{step}: {:?}", tried.findings);
+        let (claims, _) = all.known(&later);
+        claims.iter().all(|g| g.given)
+    };
+    assert!(granted("if v < 9 { store x = 1; }", &[], &[]));
+    assert!(granted("if v < 9 { store x = 1; }", &["N"], &["N"]));
+    assert!(!granted("if v < 9 { store x = 1; }", &["N"], &[]));
+    assert!(!granted("store x = v + 255; if v > 0 { store y = v; }", &[], &[]));
+    assert!(!granted("assert!(v < 3); if v > 2 { store y = 1; } store x = 3;", &[], &[]));
+}
+
 /// A claim may hold because of a process that the proof does not look at, so that none of the others
 /// makes it true is no run that breaks it. Where they are all, it is.
 #[test]

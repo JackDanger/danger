@@ -283,7 +283,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
             }
             let meter = Meter::new(all.left / 4, all.guard);
             let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps));
-            let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Steps }, overflow, seeds, &meter);
+            let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
             all.left -= meter.spent();
             match tried {
                 Ok(tried) => {
@@ -331,7 +331,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         let known = sifted.get(pinned).and_then(|known| known.clone());
         let meter = Meter::new(all.left / 2, all.guard);
         let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), known);
-        let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
+        let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
         all.left -= meter.spent();
         match tried {
             Ok(tried) => {
@@ -480,13 +480,24 @@ fn beyond(
     given.add(facts);
     let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), sifted.map(ToOwned::to_owned));
     let meter = Meter::new(all.left / 2, all.guard);
-    let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, Some(&given), &meter);
+    let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, Some(&given), &meter);
     all.left -= meter.spent();
     match tried {
         Ok(tried) => Ok(Some(tried.answers)),
         Err(Halt::Clock) => Err(Halt::Clock),
         Err(_) => Ok(None),
     }
+}
+
+/// An attempt at the built-in claims, which takes for granted what is known of the declared ones.
+fn assuming(all: &mut Attempts<'_, '_>, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<super::Tried, Halt> {
+    let (claims, facts) = all.known(pinned);
+    let stated = std::mem::replace(&mut all.goals, claims);
+    all.sure = facts;
+    let tried = all.once(pinned, plan, overflow, seeds, meter);
+    all.goals = stated;
+    all.sure.clear();
+    tried
 }
 
 /// The claims that need none of the model's constraints on its params.

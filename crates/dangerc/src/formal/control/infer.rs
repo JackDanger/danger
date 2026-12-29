@@ -896,7 +896,8 @@ impl Search<'_, '_> {
                 self.discharge_flips(&mut cases, &alive, &proving)?;
             }
             if round == 0 && !system.world.mail.families.is_empty() {
-                self.focus(&mut cases, &pool, &alive, &proving, overflow)?;
+                let asked: Vec<bool> = proving.iter().zip(self.goals).map(|(p, goal)| *p && (!goal.given || plan.reduce.is_some())).collect();
+                self.focus(&mut cases, &pool, &alive, &asked, overflow)?;
             }
             phase.ends("focusing");
             let names = std::mem::take(&mut self.names);
