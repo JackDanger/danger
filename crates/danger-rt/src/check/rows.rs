@@ -350,6 +350,8 @@ impl<S> Clone for Rows<S> {
 thread_local! {
     /// Room to pack a row in, kept from one to the next.
     static PACKED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Room for the words of a row that is read.
+    static UNPACKED: std::cell::Cell<Vec<u64>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// The bytes that stand for no word below them: the end of a row, two common words, and the widths
@@ -379,6 +381,18 @@ impl Bytes<'_> {
         }
     }
 
+    #[inline]
+    fn any(&mut self, word: u64) {
+        if word < u64::from(TWO) { self.push(word as u8) } else { self.wide(word) }
+    }
+
+    /// Eight bytes at once.
+    #[inline]
+    fn push_all(&mut self, bytes: u64) {
+        self.out.push(self.word | bytes << self.bits);
+        self.word = if self.bits == 0 { 0 } else { bytes >> (64 - self.bits) };
+    }
+
     #[inline(never)]
     fn wide(&mut self, word: u64) {
         let (code, n) = match word {
@@ -396,48 +410,65 @@ impl Bytes<'_> {
 /// Writes `words` after what `out` holds, a byte for each small one. Each row of words has one form.
 fn pack(words: &[u64], out: &mut Vec<u64>) {
     let mut bytes = Bytes { out, word: 0, bits: 0 };
-    for &word in words {
-        if word < u64::from(TWO) {
-            bytes.push(word as u8);
+    let (eights, rest) = words.as_chunks::<8>();
+    for eight in eights {
+        if eight.iter().fold(true, |small, &word| small & (word < u64::from(TWO))) {
+            bytes.push_all(u64::from_le_bytes(eight.map(|word| word as u8)));
         } else {
-            bytes.wide(word);
+            eight.iter().for_each(|&word| bytes.any(word));
         }
     }
+    rest.iter().for_each(|&word| bytes.any(word));
     bytes.push(END);
     if bytes.bits > 0 {
         bytes.out.push(bytes.word);
     }
 }
 
-/// The words that [`pack`] wrote as `row`.
-fn unpack(row: &[u64]) -> Option<Vec<u64>> {
-    let mut words = Vec::with_capacity(row.len() * 8);
-    let mut bytes = row.iter().flat_map(|word| word.to_le_bytes());
-    loop {
-        let n = match bytes.next()? {
-            END => return Some(words),
-            ALL_ONES => {
-                words.push(u64::MAX);
-                continue;
-            }
-            ALL_ONES_32 => {
-                words.push(0xffff_ffff);
-                continue;
-            }
-            EIGHT => 8,
-            FOUR => 4,
-            TWO => 2,
-            small => {
-                words.push(u64::from(small));
-                continue;
-            }
-        };
-        let mut word = [0; 8];
-        for byte in &mut word[..n] {
-            *byte = bytes.next()?;
+/// How many of the bytes of `word`, from the low ones on, each stand for a small word.
+#[inline]
+fn small(word: u64) -> usize {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    // A byte is `TWO` or more exactly if its high bit is set and its low seven carry into that.
+    let codes = ((word & LOW) + u64::from(0x80 - (TWO & 0x7f)) * 0x0101_0101_0101_0101) & word & !LOW;
+    codes.trailing_zeros() as usize / 8
+}
+
+/// Puts the words that [`pack`] wrote as `row` over what `words` holds.
+fn unpack(row: &[u64], words: &mut Vec<u64>) -> Option<()> {
+    words.clear();
+    words.reserve(row.len() * 8 + 8);
+    let end = row.len() * 8;
+    // The eight bytes from any one on, with zeros after the last.
+    let eight = |at: usize| {
+        let (word, bits) = (at / 8, at % 8 * 8);
+        let low = row.get(word).copied().unwrap_or(0) >> bits;
+        if bits == 0 { low } else { low | row.get(word + 1).copied().unwrap_or(0) << (64 - bits) }
+    };
+    let mut at = 0;
+    while at < end {
+        let next = eight(at);
+        let count = small(next);
+        let len = words.len();
+        words.extend_from_slice(&next.to_le_bytes().map(u64::from));
+        words.truncate(len + count);
+        at += count;
+        if count == 8 {
+            continue;
         }
-        words.push(u64::from_le_bytes(word));
+        let (code, rest) = ((next >> (count * 8)) as u8, eight(at + 1));
+        let (word, more) = match code {
+            END => return Some(()),
+            ALL_ONES => (u64::MAX, 0),
+            ALL_ONES_32 => (0xffff_ffff, 0),
+            EIGHT => (rest, 8),
+            FOUR => (rest & 0xffff_ffff, 4),
+            _ => (rest & 0xffff, 2),
+        };
+        words.push(word);
+        at += 1 + more;
     }
+    None
 }
 
 impl<S: Words + Send + 'static> Rows<S> {
@@ -472,7 +503,10 @@ impl<S> Rows<S> {
     }
 
     pub fn decode(&self, row: &[u64]) -> Option<S> {
-        (self.decode)(&unpack(row)?)
+        let mut words = UNPACKED.take();
+        let state = unpack(row, &mut words).and_then(|()| (self.decode)(&words));
+        UNPACKED.set(words);
+        state
     }
 }
 
@@ -486,6 +520,49 @@ pub fn decode<S: Words>(words: &[u64]) -> Option<S> {
 mod tests {
     use super::*;
 
+    fn unpacked(row: &[u64]) -> Option<Vec<u64>> {
+        let mut words = vec![7; 3];
+        unpack(row, &mut words).map(|()| words)
+    }
+
+    /// The bytes that a packed row has, one word at a time.
+    fn bytes_of(words: &[u64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &word in words {
+            match word {
+                0..=249 => out.push(word as u8),
+                u64::MAX => out.push(ALL_ONES),
+                0xffff_ffff => out.push(ALL_ONES_32),
+                250..=0xffff => out.extend([&[TWO], &word.to_le_bytes()[..2]].concat()),
+                0x1_0000..=0xffff_fffe => out.extend([&[FOUR], &word.to_le_bytes()[..4]].concat()),
+                _ => out.extend([&[EIGHT], &word.to_le_bytes()[..]].concat()),
+            }
+        }
+        out.push(END);
+        out.resize(out.len().next_multiple_of(8), 0);
+        out
+    }
+
+    #[test]
+    fn rows_packed_eight_words_at_a_time_have_the_same_bytes() {
+        let edges = [0, 1, 127, 128, 249, 250, 255, 256, 0xffff, 0x1_0000, 0xffff_ffff, 0xfafb_fcfd_feff_f9ff, u64::MAX];
+        let mut seed = 1u64;
+        let mut next = |below: u64| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (seed >> 33) % below
+        };
+        for _ in 0..20_000 {
+            let rare = 1 + next(30);
+            let words: Vec<u64> = (0..next(40)).map(|_| if next(rare) == 0 { edges[next(13) as usize] } else { next(250) }).collect();
+            let mut row = Vec::new();
+            pack(&words, &mut row);
+            assert_eq!(row.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>(), bytes_of(&words));
+            assert_eq!(unpacked(&row), Some(words));
+            row.pop();
+            unpacked(&row);
+        }
+    }
+
     #[test]
     fn a_packed_row_gives_back_its_words() {
         let edges = [0, 1, 249, 250, 251, 254, 255, 256, 0xffff, 0x1_0000, 0xffff_fffe, 0xffff_ffff, 0x1_0000_0000, u64::MAX - 1, u64::MAX];
@@ -495,18 +572,18 @@ mod tests {
                 let words = &edges[skip..skip + n];
                 let mut row = Vec::new();
                 pack(words, &mut row);
-                assert_eq!(unpack(&row).as_deref(), Some(words));
+                assert_eq!(unpacked(&row).as_deref(), Some(words));
                 rows.insert(row);
             }
         }
         for zeros in 1..20 {
             let mut row = Vec::new();
             pack(&vec![0; zeros], &mut row);
-            assert_eq!(unpack(&row), Some(vec![0; zeros]));
+            assert_eq!(unpacked(&row), Some(vec![0; zeros]));
             rows.insert(row);
         }
         assert_eq!(rows.len(), edges.len() * (edges.len() + 1) / 2 + 1 + 18, "each row of its own");
-        assert_eq!(unpack(&[0]), None, "no end");
+        assert_eq!(unpacked(&[0]), None, "no end");
     }
 
     #[test]

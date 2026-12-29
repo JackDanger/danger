@@ -62,9 +62,10 @@ impl Order {
         all.extend((self.len()..len).map(word));
     }
 
-    /// The padded row that `put` had.
-    pub fn back(&self, all: &[u64]) -> Vec<u64> {
-        let mut row = all.to_vec();
+    /// Puts the padded row that `put` had over what `row` holds.
+    pub fn back(&self, all: &[u64], row: &mut Vec<u64>) {
+        row.clear();
+        row.extend_from_slice(all);
         match self {
             Order::AsItIs => {}
             Order::Words(words) => words.iter().zip(all).for_each(|(&at, &word)| row[at as usize] = word),
@@ -74,7 +75,6 @@ impl Order {
                 row.iter_mut().zip(few.as_chunks::<8>().0).for_each(|(word, bytes)| *word = u64::from_le_bytes(*bytes));
             }
         }
-        row
     }
 }
 
@@ -291,7 +291,9 @@ mod tests {
             order.put(word, 20, &mut all);
             assert_eq!((all.len(), all == row), (20, order.is_as_it_is()));
             assert_eq!(all[16..], row[16..]);
-            assert_eq!(order.back(&all), row);
+            let mut back = vec![9; 30];
+            order.back(&all, &mut back);
+            assert_eq!(back, row);
         }
     }
 

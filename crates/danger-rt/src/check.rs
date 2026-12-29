@@ -1490,11 +1490,13 @@ pub(crate) struct Steps<S> {
     events: Vec<Option<Event<S>>>,
     /// The guards that some step made true, of those that the search had not seen.
     saw: Vec<usize>,
+    /// Room for the row of a step.
+    words: Vec<u64>,
 }
 
 impl<S> Default for Steps<S> {
     fn default() -> Self {
-        Steps { events: Vec::new(), saw: Vec::new() }
+        Steps { events: Vec::new(), saw: Vec::new(), words: Vec::new() }
     }
 }
 
@@ -1547,8 +1549,9 @@ impl<S> Common<S> {
         let hand = Hand { rows: Some(rows), symmetry: &self.symmetry, processes: self.processes, raw: self.raw, states: self.states };
         share.states.clear();
         share.steps.clear();
+        let mut read = tree::Read::default();
         for &root in &share.roots {
-            let read = tree.tree().read(root).unwrap_or_else(|| replay_diverged());
+            tree.tree().read_over(root, &mut read).unwrap_or_else(|| replay_diverged());
             let state = Box::new(rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
             let rest = expand::<M>(&state, Some(&read), &hand, (ask, Some(&mut tree)), None, &mut share.steps);
             // A wide state goes on from where its thread stopped, so the search needs it.
@@ -1763,9 +1766,8 @@ fn expand<M: Model>(
     state: &M::State, from: Option<&tree::Read>, hand: &Hand<'_, M::State>, (claims, mut tree): (Option<Ask<'_, M::State>>, Option<&mut tree::Reading<'_>>),
     start: Option<Rest>, steps: &mut Steps<M::State>,
 ) -> Option<Rest> {
-    let Steps { events, saw } = steps;
+    let Steps { events, saw, words } = steps;
     let wide = events.len() + WIDE;
-    let mut words = Vec::new();
     let (first, mut start) = match start {
         Some(Rest { pid, choice, prefix }) => (pid, Some((choice, prefix))),
         None => (0, None),
@@ -1798,7 +1800,7 @@ fn expand<M: Model>(
                         return Some(Rest { pid, choice, prefix: Vec::new() });
                     }
                     let race = crate::hb::take();
-                    let what = What::Ran(ran::<M>(state, std::borrow::Cow::Borrowed(next), (sender, false), from, hand, claims, (&mut words, tree.as_deref_mut(), saw)));
+                    let what = What::Ran(ran::<M>(state, std::borrow::Cow::Borrowed(next), (sender, false), from, hand, claims, (words, tree.as_deref_mut(), saw)));
                     events.push(Some(Event { pid, choice, race, what }));
                     choice += 1;
                 }
@@ -1821,7 +1823,7 @@ fn expand<M: Model>(
                     let race = crate::hb::take();
                     let what = match stepped {
                         Ok(Step::Ran(Successor { state: next, sender, spurious })) => {
-                            What::Ran(ran::<M>(state, std::borrow::Cow::Owned(next), (sender, spurious), from, hand, claims, (&mut words, tree.as_deref_mut(), saw)))
+                            What::Ran(ran::<M>(state, std::borrow::Cow::Owned(next), (sender, spurious), from, hand, claims, (words, tree.as_deref_mut(), saw)))
                         }
                         Ok(Step::Stopped(status)) => What::Stopped(status),
                         Err(StepError::StepLimit) => What::StepLimit,

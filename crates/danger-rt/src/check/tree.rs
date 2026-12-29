@@ -370,10 +370,17 @@ impl Slim {
             shards.push(slots);
         }
         self.shards = shards;
-        for number in 0..len as u32 {
-            if let Some(hash) = hash(number) {
-                self.put(hash, number);
-            }
+        let mut batch = Vec::with_capacity(BATCH);
+        for first in (0..len as u32).step_by(BATCH) {
+            batch.clear();
+            batch.extend((first..(first + BATCH as u32).min(len as u32)).filter_map(|number| Some((hash(number)?, number))));
+            // Most slots are far from the processor. Read one after the other with nothing between them, they
+            // come at the same time.
+            std::hint::black_box(batch.iter().fold(0, |all, &(hash, _)| {
+                let slots = &self.shards[Table::shard(hash)];
+                all | slots[self.start(hash, slots.len()).0].load(Ordering::Relaxed)
+            }));
+            batch.iter().for_each(|&(hash, number)| self.put(hash, number));
         }
         has_room
     }
@@ -401,6 +408,9 @@ impl Slim {
         self.shards.iter().map(|slots| slots.capacity() * 4).sum()
     }
 }
+
+/// How many nodes go into a larger table at a time.
+const BATCH: usize = 64;
 
 /// Whether two leaves hold the same words: in line, as a call to `bcmp` costs more.
 #[inline]
@@ -496,6 +506,7 @@ pub(super) fn prints(row: &[u64]) -> (u64, u64) {
 
 /// A state's tree, as the number of each leaf and node from the leaves up to the root, which is last,
 /// and its row with its length before it and zeros after it.
+#[derive(Default)]
 pub(crate) struct Read {
     padded: Vec<u64>,
     /// The same words as the leaves have them, if the tree has an order of its own.
@@ -933,12 +944,21 @@ impl Tree {
 
     /// The row whose root this is, with its tree.
     pub fn read(&self, root: u32) -> Option<Read> {
+        let mut read = Read::default();
+        self.read_over(root, &mut read)?;
+        Some(read)
+    }
+
+    /// As `read`, over what `read` holds, which is of no use if there is no such row.
+    pub fn read_over(&self, root: u32, read: &mut Read) -> Option<()> {
+        let Read { padded, ordered, numbers } = read;
         let mut leaves = 1;
         if root & TALL != 0 {
             let [first, _] = self.top(root)?;
             leaves <<= first >> 62 | (first >> 30 & 3) << 2;
         }
-        let mut numbers = vec![NONE; size(leaves)];
+        numbers.clear();
+        numbers.resize(size(leaves), NONE);
         let mut top = numbers.len() - 1;
         numbers[top] = root;
         // From the root down: level by level, each node's children are just below it.
@@ -958,17 +978,17 @@ impl Tree {
             width *= wide;
             wide = WIDE;
         }
-        let mut padded = Vec::with_capacity(leaves * LEAF);
+        padded.clear();
         for &number in &numbers[..leaves] {
             padded.extend(self.blocks.get::<LEAF>(number as usize * LEAF)?);
         }
-        let mut ordered = Vec::new();
+        ordered.clear();
         if !self.order.is_as_it_is() {
-            let row = self.order.back(&padded);
-            ordered = std::mem::replace(&mut padded, row);
+            std::mem::swap(padded, ordered);
+            self.order.back(ordered, padded);
         }
         usize::try_from(padded[0]).ok().filter(|&n| n < leaves * LEAF)?;
-        Some(Read { padded, ordered, numbers })
+        Some(())
     }
 }
 
