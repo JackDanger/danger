@@ -474,7 +474,12 @@ are the host's choices: the checker tries each value of their domains that passe
 every answer the spec allows. `returns VAR` names the spec variable whose value after the step is
 the result; without it, the result is the last choice (or the tuple of the last ones, for a tuple
 result). A result is an integer, a bool, an array of them, or a tuple of up to 12 of those. A parameter of a bound action may have no domain (`v: u64`); such an action is taken only
-through its effects.
+through its effects. A typed choice that the guard fixes by an equality among its top-level `&&`s
+(`out == ver[p]`) is computed and checked against its domain, not looped over, so a call costs only
+the choices the guard leaves free (`fixtures/hosted/pinned.dg`). The spec's state may be of any
+size, with params as array lengths (`fixtures/hosted/big.dg`). A domain or guard reads a word of the
+state by value and anything else by reference, or as a copy where it borrows it (`f(&v)`), in the
+checker and in replay alike.
 
 In the model, a call to the effect is one step under the spec's lock: it fails when no answer is
 allowed. In the native build and the `--lib` build it calls the host's `extern "C"` function of the

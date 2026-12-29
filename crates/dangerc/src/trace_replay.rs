@@ -521,7 +521,8 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
                     .map(|(p, domain)| format!("if !({}).contains(&{p}) {{ return Ok(Done::Refused(format!(\"`{p}` = {{}} is outside its domain `{}`\", {p}))); }} ", render(domain), render(domain).replace('{', "{{").replace('}', "}}")))
                     .collect();
                 // A domain may read the spec's variables (`want in f(v)..f(v) + 1`).
-                let domain_lets: String = spec.vars.iter().map(|v| format!("#[allow(unused_variables)] let {0}: {1} = danger_s.{0}.clone(); ", v.name, render(&v.ty))).collect();
+                let read_by: Vec<Token> = a.params.iter().flat_map(|(_, d)| d.iter()).cloned().collect();
+                let domain_lets: String = spec.vars.iter().map(|v| if crate::gen::is_copy_prim(&render(&v.ty)) { format!("#[allow(unused_variables)] let {0}: {1} = danger_s.{0}; ", v.name, render(&v.ty)) } else if crate::array_ref::guard_can_borrow_var(&read_by, &v.name) { format!("#[allow(unused_variables)] let {0}: &{1} = &danger_s.{0}; ", v.name, render(&v.ty)) } else { format!("#[allow(unused_variables)] let {0}: {1} = danger_s.{0}.clone(); ", v.name, render(&v.ty)) }).collect();
                 let names: Vec<&str> = a.params.iter().map(|(p, _)| p.as_str()).collect();
                 let pass: String = names.iter().map(|p| format!(", {p}")).collect();
                 writeln!(

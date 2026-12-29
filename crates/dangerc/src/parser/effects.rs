@@ -64,6 +64,11 @@ pub enum Abi {
     Array(String, Tokens),
 }
 
+/// A type the model's spec code binds by value: one word.
+fn word(ty: &[Token]) -> bool {
+    crate::gen::is_copy_prim(&render(ty))
+}
+
 fn scalar(name: &str) -> bool {
     matches!(name, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" | "bool")
 }
@@ -359,16 +364,62 @@ fn state(out: &mut String, spec: &Spec) {
 }
 
 /// The loops over the choices, with `inner` innermost.
-fn choice_loops(effect: &Effect, inner: &str, label: &str) -> String {
+/// The choices that the guard fixes by an equality, `c == EXPR` or `EXPR == c` among its top-level
+/// `&&`s, where EXPR names neither `c` nor a later choice: each is computed, not looped over, so a
+/// call costs what the free choices do. Only a choice with a type is fixed, so that EXPR has it.
+fn pinned(effect: &Effect, guard: Option<&Tokens>) -> Vec<Option<Tokens>> {
+    let mut out = vec![None; effect.choices.len()];
+    let Some(guard) = guard else { return out };
+    let conjuncts = split_top(guard, "&&");
+    for (k, (c, _, ty)) in effect.choices.iter().enumerate() {
+        if ty.is_none() {
+            continue;
+        }
+        let later: Vec<&str> = effect.choices[k..].iter().map(|x| x.0.as_str()).collect();
+        let free = |e: &[Token]| !e.is_empty() && !e.iter().any(|t| later.contains(&t.text.as_str()));
+        for conjunct in &conjuncts {
+            if !split_top(conjunct, "||").len().eq(&1) {
+                continue;
+            }
+            let sides = split_top(conjunct, "==");
+            let [left, right] = sides.as_slice() else { continue };
+            let one = |side: &Tokens| matches!(side.as_slice(), [t] if t.text == *c);
+            if one(left) && free(right) {
+                out[k] = Some(right.clone());
+            } else if one(right) && free(left) {
+                out[k] = Some(left.clone());
+            }
+            if out[k].is_some() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `value` is in `domain`: a range by its bounds, anything else by its items.
+fn within(domain: &[Token], value: &str) -> String {
+    if split_top(domain, "..").len() == 2 || split_top(domain, "..=").len() == 2 {
+        format!("({}).contains(&{value})", render(domain))
+    } else {
+        format!("({}).into_iter().any(|__x| __x == {value})", render(domain))
+    }
+}
+
+fn choice_loops(effect: &Effect, pins: &[Option<Tokens>], inner: &str) -> String {
     let mut code = String::new();
-    for (k, (p, domain, ty)) in effect.choices.iter().enumerate() {
-        let lbl = if k == 0 && !label.is_empty() { format!("{label}: ") } else { String::new() };
-        let typed = ty.as_ref().map(|t| format!("let {p}: {} = {p}; ", render(t))).unwrap_or_default();
-        write!(code, "{lbl}for {p} in ({}).into_iter() {{ {typed}", render(domain)).unwrap();
+    for ((p, domain, ty), pin) in effect.choices.iter().zip(pins) {
+        match (pin, ty) {
+            (Some(value), Some(t)) => write!(code, "{{ let {p}: {} = {}; if {} {{ ", render(t), render(value), within(domain, p)).unwrap(),
+            _ => {
+                let typed = ty.as_ref().map(|t| format!("let {p}: {} = {p}; ", render(t))).unwrap_or_default();
+                write!(code, "for {p} in ({}).into_iter() {{ {typed}", render(domain)).unwrap();
+            }
+        }
     }
     code.push_str(inner);
-    for _ in &effect.choices {
-        code.push_str(" }");
+    for pin in pins {
+        code.push_str(if pin.is_some() { " } }" } else { " }" });
     }
     code
 }
@@ -379,10 +430,26 @@ fn helpers(out: &mut String, effect: &Effect, spec: &Spec) {
     let (name, s) = (&effect.name, &spec.name);
     let action = spec.actions.iter().find(|a| a.name == effect.action).unwrap();
     let params: String = effect.action_params.iter().zip(&effect.params).map(|((p, _), (_, ty))| format!(", {p}: {}", render(ty))).collect();
-    let reads: String = spec.vars.iter().map(|v| format!("let {0}: {1} = __dg_s.{0}.clone(); ", v.name, render(&v.ty))).collect();
+    // As the model's spec reads them: a word by value; anything else by reference where the guard
+    // and the domains only read it (`v[i]`, `f(v)`), and as a copy where they borrow it (`&v`).
+    let read_by: Vec<Token> = action.guard.iter().flatten().chain(effect.action_params.iter().flat_map(|(_, d)| d.iter())).cloned().collect();
+    let reads: String = spec
+        .vars
+        .iter()
+        .map(|v| {
+            if word(&v.ty) {
+                format!("let {0}: {1} = __dg_s.{0}; ", v.name, render(&v.ty))
+            } else if crate::array_ref::guard_can_borrow_var(&read_by, &v.name) {
+                format!("let {0}: &{1} = &__dg_s.{0}; ", v.name, render(&v.ty))
+            } else {
+                format!("let {0}: {1} = __dg_s.{0}.clone(); ", v.name, render(&v.ty))
+            }
+        })
+        .collect();
     let writes: String = spec.vars.iter().map(|v| format!("let mut {0}: {1} = __dg_s.{0}.clone(); ", v.name, render(&v.ty))).collect();
     let back: String = spec.vars.iter().map(|v| format!("__dg_s.{0} = {0}; ", v.name)).collect();
     let guard = action.guard.as_ref().map_or("true".to_string(), |g| render(g));
+    let pins = pinned(effect, action.guard.as_ref());
     let mut within = String::new();
     for ((p, domain), checked) in effect.action_params.iter().zip(&effect.checked) {
         if *checked {
@@ -407,12 +474,12 @@ fn helpers(out: &mut String, effect: &Effect, spec: &Spec) {
     writeln!(
         out,
         "#[allow(unused_variables, unused_mut, unused_parens, non_snake_case)]\npub fn __dg_eff_{name}_count(__dg_s: &__dg_spec_{s}{params}) -> usize {{ {reads}{within}let mut __dg_n: usize = 0; {} __dg_n }}",
-        choice_loops(effect, &format!("if {guard} {{ __dg_n += 1; }}"), "")
+        choice_loops(effect, &pins, &format!("if {guard} {{ __dg_n += 1; }}"))
     )
     .unwrap();
-    let search = choice_loops(effect, &format!("if {guard} {{ if __dg_n == __dg_k {{ __dg_found = Some({tuple}); break 'dg_search; }} __dg_n += 1; }}"), "'dg_search");
-    // A labelled block, so that a `break` finds its label with no choices to loop over too.
-    let search = if effect.choices.is_empty() { format!("'dg_search: {{ {search} }}") } else { search };
+    let search = choice_loops(effect, &pins, &format!("if {guard} {{ if __dg_n == __dg_k {{ __dg_found = Some({tuple}); break 'dg_search; }} __dg_n += 1; }}"));
+    // A labelled block, so that a `break` finds its label whichever choices are looped over.
+    let search = format!("'dg_search: {{ {search} }}");
     writeln!(
         out,
         "#[allow(unused_variables, unused_mut, unused_parens, unused_labels, non_snake_case, clippy::all)]\npub fn __dg_eff_{name}_take(__dg_s: &mut __dg_spec_{s}{params}, __dg_k: usize) -> {ret} {{ let {tuple} = {{ {reads}let mut __dg_n: usize = 0; let mut __dg_found = None; {search} __dg_found.expect(\"effect {name}: its answer is gone\") }}; {writes}{{ {} }} {back}{result} }}",

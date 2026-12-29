@@ -223,6 +223,11 @@ fn check_params(program: &Program, symbols: &Symbols) -> Result<()> {
                 ));
             }
         }
+        // The state of a spec that effects bind (`parser::effects`) has the spec's own types, whose
+        // array lengths may read params as a spec's `var` may.
+        if item.name.as_deref().is_some_and(|n| n.starts_with("__dg_spec_") || n.starts_with("__dg_eff_")) {
+            continue;
+        }
         let signature: &[Token] = if item.keyword == "fn" {
             let open = item.body.iter().position(|t| t.is("{")).unwrap_or(item.body.len());
             &item.body[..open]

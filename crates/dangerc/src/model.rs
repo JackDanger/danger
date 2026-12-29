@@ -1767,9 +1767,17 @@ fn spec_code(spec: &Spec, refinements: &[Refines], fixed: &std::collections::BTr
     let inits: Vec<String> = spec.vars.iter().map(|v| format!("{}: {}", v.name, render(&v.init))).collect();
     let rebuild: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
     writeln!(out, "impl {n} {{\n    pub fn init() -> Self {{ {n} {{ {} }} }}\n", inits.join(", ")).unwrap();
-    // A domain reads the state: a word by value (`n..=n`), anything else by reference.
-    let by_ref: String = spec.vars.iter().map(|v| if gen::is_copy_prim(&render(&v.ty)) { format!("let {0} = self.{0}; ", v.name) } else { format!("let {0} = &self.{0}; ", v.name) }).collect();
+    // A domain reads the state: a word by value (`n..=n`), anything else by reference, or as a copy
+    // where a domain borrows it (`f(&v)`), as a guard does.
+    let by_ref_of = |a: &Action| -> String {
+        let read_by: Vec<Token> = a.params.iter().flat_map(|(_, d)| d.iter()).cloned().collect();
+        spec.vars
+            .iter()
+            .map(|v| if gen::is_copy_prim(&render(&v.ty)) { format!("let {0} = self.{0}; ", v.name) } else if crate::array_ref::guard_can_borrow_var(&read_by, &v.name) { format!("let {0} = &self.{0}; ", v.name) } else { format!("let {0} = self.{0}.clone(); ", v.name) })
+            .collect()
+    };
     for a in &spec.actions {
+        let by_ref = by_ref_of(a);
         let bound = refinements.iter().filter(|r| r.spec == spec.name).flat_map(|r| &r.linearizable)
             .any(|p| p.action == a.name && p.argument.is_some());
         writeln!(out, "    pub fn action_{}(&self) -> Vec<Self> {{", a.name).unwrap();
@@ -1823,6 +1831,7 @@ fn spec_code(spec: &Spec, refinements: &[Refines], fixed: &std::collections::BTr
     // For a trace: the parameters of each successor `action_NAME` makes, in its order (the body pushes one
     // successor for each parameter tuple whose guard holds, so the guard alone lines them up).
     for a in &spec.actions {
+        let by_ref = by_ref_of(a);
         writeln!(out, "    #[allow(unused_mut, unused_variables)]\n    pub fn args_{}(&self) -> Vec<Vec<(String, String)>> {{\n        let mut __out = Vec::new();", a.name).unwrap();
         for (k, (param, domain)) in a.params.iter().enumerate() {
             writeln!(

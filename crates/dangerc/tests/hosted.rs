@@ -249,3 +249,47 @@ fn a_library_for_musl_links_into_a_static_musl_host() {
     assert!(ran.status.success(), "exit {:?}: {}{}", ran.status.code(), String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
     assert!(String::from_utf8_lossy(&ran.stdout).contains("musl ok 600"));
 }
+
+#[test]
+fn an_effect_binds_a_spec_wider_than_32_words() {
+    let test = start::danger().args(["test"]).arg(fixture("big.dg")).arg("--brief").output().unwrap();
+    assert!(test.status.success(), "{}", String::from_utf8_lossy(&test.stdout));
+    if Command::new("cc").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = scratch().join("big");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("libbig.a");
+    let out = start::danger().args(["build"]).arg(fixture("big.dg")).arg("--lib").arg("-o").arg(&lib).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let host = dir.join("big");
+    let built = Command::new("cc").arg(fixture("big.c")).arg(&lib).args(["-lpthread", "-ldl", "-lm", "-o"]).arg(&host).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let trace = dir.join("big.jsonl");
+    let _ = std::fs::remove_file(&trace);
+    let ran = Command::new(&host).env("DANGER_EFFECT_TRACE", &trace).output().unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    let out = start::danger().args(["replay"]).arg(fixture("big.dg")).arg("--trace").arg(&trace).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("VERDICT PASS checked=1 unchecked=0"), "{said}");
+}
+
+#[test]
+fn a_choice_that_the_guard_fixes_is_computed_not_enumerated() {
+    // Enumerated, `out in 0..u64::MAX` would never end: the check finishes because it is computed.
+    let mut child = start::danger().args(["check"]).arg(fixture("pinned.dg")).arg("--brief").stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("checking pinned.dg did not finish: a fixed choice was enumerated");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let mut said = String::new();
+    std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut said).unwrap();
+    assert!(status.success() && said.contains("\"outcome\":\"pass\""), "{said}");
+}
