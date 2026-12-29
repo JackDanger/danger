@@ -262,8 +262,11 @@ impl Filter {
     /// Whether the process in `slot` passes, if that is certain and nothing can fail on the way.
     pub fn passes(&self, world: &World, terms: &mut Terms, state: &State, slot: usize) -> Result<T> {
         let (exists, index) = (state.slots[slot].exists, state.slots[slot].index);
+        let shape = &world.procs[state.slots[slot].set];
+        let within = [terms.cmp("bvule", shape.lo, index), terms.cmp("bvult", index, shape.hi)];
         let mut e = Eval::new(world, terms, state.clone());
         e.path.push(exists);
+        e.path.extend(within);
         let mut bound = BTreeMap::new();
         let fits = e.fits(&self.pattern, &Val::Int { signed: false, t: index }, &mut bound, self.body.line)?;
         e.scopes.push(bound);

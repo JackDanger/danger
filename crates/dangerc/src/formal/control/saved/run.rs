@@ -70,7 +70,8 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
     let now = view(terms, &system.state);
     let every = || system.transitions.iter().chain(&system.mirrored);
     let states: Vec<_> = std::iter::once(&system.init).chain(every().map(|s| &s.next)).collect();
-    let unknown = unknown(terms, &system.state, &states);
+    let mut unknown = unknown(terms, &system.state, &states);
+    unknown.extend(system.witnesses.global_count_vars(&system.state));
     if reads(terms, bad, &unknown) {
         return None;
     }

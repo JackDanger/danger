@@ -1617,6 +1617,53 @@ fn a_claim_may_count_the_processes_at_a_position() {
     assert!(told.contains("only the model's N"), "a kept count cannot ask about another process: {told}");
 }
 
+/// A voter that sets its place in one of two arrays, with the claims that `claims` adds.
+fn voters(claims: &str) -> String {
+    format!(
+        "param N: usize = 64;\nmodel {{ N = 3; }}\naux left: [bool; N] = [false; N];\naux right: [bool; N] = [false; N];\nshared yes: usize = 0;\nshared no: usize = 0;\n\
+         proc voter[i in 0..N] {{\n    let c: usize = choose(0..2);\n    if c == 0 {{ fetch yes += 1; aux {{ left[i] = true; }} }} else {{ fetch no += 1; aux {{ right[i] = true; }} }}\n    label voted;\n}}\n\
+         lemma fresh: forall i in 0..N {{ voter[i].at(voted) || voter[i].done() || (!left[i] && !right[i]) }};\n\
+         lemma lefts: yes == (0..N).filter(|i| left[*i]).count();\nlemma rights: no == (0..N).filter(|i| right[*i]).count();\n{claims}"
+    )
+}
+
+/// That no voter is counted twice makes two majorities share one, however many voters there are. Two
+/// halves need not, and without that lemma nothing says so.
+#[test]
+fn two_majorities_share_a_member_whatever_the_size() {
+    if !live_z3() {
+        return;
+    }
+    let once = "lemma once: forall i in 0..N { !left[i] || !right[i] };\n";
+    let every = [("N".to_owned(), ParamScope::Every)];
+    assert_eq!(proof(&voters(&format!("{once}invariant one: !(yes > N / 2 && no > N / 2);"))).params, every);
+    assert_eq!(proof(&voters(&format!("{once}invariant most: yes + no <= N;"))).params, every);
+    let _blind = super::blind(true);
+    for wrong in ["!(yes >= N / 2 && no >= N / 2)", "yes + no < N", "yes <= no", "!(yes > N / 3 && no > N / 3)"] {
+        let four = voters(&format!("{once}invariant one: {wrong};")).replace("N = 3", "N = 4");
+        assert!(!proves(&four, &[]), "{wrong}");
+    }
+}
+
+/// Who passes one filter passes the other, so one count is no more than the other.
+#[test]
+fn a_count_of_some_is_no_more_than_the_count_of_all_of_them() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| {
+        format!(
+            "param N: usize = 64;\nmodel {{ N = 3; }}\nshared done: u64 = 0;\nproc p[i in 0..N] {{\n    let mut s: u8 = 0;\n    fetch done += 1; s = choose(1..3);\n    label over;\n    fetch done += 1;\n}}\n\
+             invariant c: {claim};"
+        )
+    };
+    let count = |filter: &str| format!("(0..N).filter(|i| {filter}).count()");
+    let (all, some) = (count("p[*i].s >= 1"), count("p[*i].s == 2"));
+    assert_eq!(proof(&source(&format!("{some} <= {all}"))).params, [("N".to_owned(), ParamScope::Every)]);
+    let _blind = super::blind(true);
+    assert!(!proves(&source(&format!("{all} <= {some}")), &[]));
+}
+
 #[test]
 fn a_wait_that_some_process_ends_is_no_deadlock() {
     if !live_z3() {

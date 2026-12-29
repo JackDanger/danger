@@ -274,9 +274,20 @@ holds for every `N`:
 invariant served: (0..N).filter(|i| worker[*i].done()).count() as u64 == serving;
 ```
 
-The filter may ask where a process is and what its locals hold, and nothing else: with a filter that
-reads a shared word or another process, the claim is proved only for a range with literal bounds.
-`count()` is a `usize` of 64 bits, so `as u64` keeps every value.
+The filter may ask where a process is, what its locals hold, and what shared words and `aux` state
+say of it, such as `voted[*i]`. With a filter that asks about another process, the claim is proved
+only for a range with literal bounds. `count()` is a `usize` of 64 bits, so `as u64` keeps every value.
+
+Where two filters count the same set, each step asks whether any process can pass both, or only one of
+them. If none can pass both, the two counts fit in the set together: so no two majorities are apart.
+State that no process votes twice, and that each tally is a count, and this holds for every `N`:
+
+```rust
+lemma once: forall i in 0..N { !left[i] || !right[i] };
+lemma lefts: yes == (0..N).filter(|i| left[*i]).count();
+lemma rights: no == (0..N).filter(|i| right[*i]).count();
+invariant one_winner: !(yes > N / 2 && no > N / 2);
+```
 
 When a claim is still left over, the report shows the step that breaks it and
 the least that must be true before that step. The step may start from an unreachable state. Rule it out

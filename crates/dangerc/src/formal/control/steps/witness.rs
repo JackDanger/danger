@@ -6,7 +6,6 @@
 //! two counters bounds their distance. None of it can change what the program does.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Mutex;
 
 use super::super::eval::{Eval, State, Val, World};
 use super::super::sets::Filter;
@@ -24,6 +23,8 @@ const LITERALS: usize = 8;
 const POINTERS: usize = 8;
 const COUNTS: usize = 6;
 const LINES: usize = 2;
+/// At most how many places that a step writes to are looked at for each count.
+const PLACES: usize = 4;
 
 pub fn ghostly(name: &str) -> bool {
     name.starts_with(MARK)
@@ -75,17 +76,21 @@ impl Pointer {
     }
 }
 
-/// Non-mover membership flips for a passing filter that reads globals on one transition.
-#[derive(Clone, Debug)]
-pub struct Flip {
-    pub gained_n: T,
-    pub lost_n: T,
-    /// Unconditional arithmetic bounds on `gained_n` and `lost_n` (fit within `size(set)` and match shown non-movers).
+/// What holds of a count if a question about the processes shown has no answer. They stand for any
+/// others, so what none of them can do none of the set does.
+#[derive(Clone, Copy, Debug)]
+pub struct Side {
+    pub unless: T,
+    pub gives: T,
+}
+
+/// What the counts of a step are known to do.
+#[derive(Clone, Debug, Default)]
+pub struct Tallied {
+    /// What holds whatever the claims say.
     pub bounds: Vec<T>,
-    /// `s.exists && !passes(old, s) && passes(next_nm, s)` for up to 2 arbitrary distinct non-mover slots.
-    pub gained: Vec<T>,
-    /// `s.exists && passes(old, s) && !passes(next_nm, s)` for up to 2 arbitrary distinct non-mover slots.
-    pub lost: Vec<T>,
+    /// Of each of these, the first whose question has no answer is worth knowing.
+    pub sides: Vec<Vec<Side>>,
 }
 
 #[derive(Default)]
@@ -101,8 +106,6 @@ pub struct Witnesses {
     pub takes: Vec<(usize, String, String)>,
     /// Counts of the processes of a set that pass a filter on their locals (and optionally globals).
     pub passing: Vec<(usize, Filter)>,
-    /// Per-transition flip obligations `(slot, from) -> Vec<Flip>` for filters that read globals.
-    flips: Mutex<BTreeMap<(usize, usize), Vec<Flip>>>,
     /// The words that steps only raise by one.
     raised: Vec<String>,
     sets: usize,
@@ -361,11 +364,6 @@ impl Witnesses {
         passing_name(self.passing.len() - 1)
     }
 
-    /// Flip obligations recorded for the transition of `slot` from `from`.
-    pub fn flips(&self, slot: usize, from: usize) -> Vec<Flip> {
-        self.flips.lock().unwrap().get(&(slot, from)).cloned().unwrap_or_default()
-    }
-
     /// State variables for kept counts whose filter reads globals (recounted with symbolic flip bounds).
     pub fn global_count_vars(&self, state: &State) -> Vec<T> {
         self.passing
@@ -420,7 +418,7 @@ impl Witnesses {
 
     /// Records in `next` what the process in `slot` did by stepping from `from`.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&self, world: &World, terms: &mut Terms, old: &State, next: &mut State, slot: usize, from: usize, takes: Option<&str>) {
+    pub fn step(&self, world: &World, terms: &mut Terms, old: &State, next: &mut State, slot: usize, from: usize, takes: Option<&str>) -> Tallied {
         let (set, me) = (old.slots[slot].set, old.slots[slot].index);
         for p in &self.pointers {
             if let (Some(array), Some(Val::Int { t: pick, .. })) = (&p.array, old.globals.get(&p.pick())) {
@@ -469,20 +467,21 @@ impl Witnesses {
             let t = terms.bin("bvsub", t, less);
             next.globals.insert(name, Val::Int { signed: false, t });
         }
-        self.recount(world, terms, old, next, slot, from);
+        self.recount(world, terms, old, next, slot, from)
     }
 
     /// Counts the process in `slot` anew after its step from `from`, and for filters that also read
     /// globals tracks any non-mover flips on every transition. Where that is not certain, nothing is
     /// known of the count.
-    fn recount(&self, world: &World, terms: &mut Terms, old: &State, next: &mut State, slot: usize, from: usize) {
+    fn recount(&self, world: &World, terms: &mut Terms, old: &State, next: &mut State, slot: usize, from: usize) -> Tallied {
         let mover_set = old.slots[slot].set;
         let mut before = old.clone();
         before.slots[slot].pc = terms.bv(16, from as u64);
         let mut next_nm = old.clone();
         next_nm.globals = next.globals.clone();
         let pinned_me = world.me.as_ref().map(|(t, _)| *t);
-        let mut step_flips = Vec::new();
+        let mut out = Tallied::default();
+        let named = written(terms, old, next);
         for (k, (target_set, filter)) in self.passing.iter().enumerate() {
             if !filter.uses_globals {
                 if *target_set != mover_set {
@@ -550,10 +549,11 @@ impl Witnesses {
             let total = size(world, terms, *target_set);
             let nm_total = if mover_set == *target_set { terms.bin("bvsub", total, one) } else { total };
             let nm_absent = terms.bin("bvsub", nm_total, base);
-            let mut bounds = vec![terms.cmp("bvule", lost_n, base), terms.cmp("bvule", gained_n, nm_absent)];
+            out.bounds.extend([terms.cmp("bvule", lost_n, base), terms.cmp("bvule", gained_n, nm_absent)]);
             let (mut shown_gained, mut shown_not_gained) = (zero, zero);
             let (mut shown_lost, mut shown_not_lost) = (zero, zero);
             let (mut gained_preds, mut lost_preds) = (Vec::new(), Vec::new());
+            let (mut mine_gained, mut mine_lost) = (zero, zero);
             for &(s, p_old, p_new) in &nm_passes {
                 let exists = old.slots[s].exists;
                 let not_old = terms.not(p_old);
@@ -572,14 +572,16 @@ impl Witnesses {
                 shown_not_gained = terms.bin("bvadd", shown_not_gained, ng_bit);
                 shown_lost = terms.bin("bvadd", shown_lost, l_bit);
                 shown_not_lost = terms.bin("bvadd", shown_not_lost, nl_bit);
-                if pinned_me != Some(old.slots[s].index) && gained_preds.len() < 2 {
+                if pinned_me == Some(old.slots[s].index) {
+                    (mine_gained, mine_lost) = (g_bit, l_bit);
+                } else if gained_preds.len() < 2 {
                     gained_preds.push(g);
                     lost_preds.push(l);
                 }
             }
             let max_gained = terms.bin("bvsub", nm_total, shown_not_gained);
             let max_lost = terms.bin("bvsub", nm_total, shown_not_lost);
-            bounds.extend([
+            out.bounds.extend([
                 terms.cmp("bvule", shown_gained, gained_n),
                 terms.cmp("bvule", gained_n, max_gained),
                 terms.cmp("bvule", shown_lost, lost_n),
@@ -589,11 +591,65 @@ impl Witnesses {
             let t = terms.bin("bvadd", t, gained_n);
             let t = if mover_set == *target_set { terms.bin("bvadd", t, mover_more) } else { t };
             next.globals.insert(name, Val::Int { signed: false, t });
-            step_flips.push(Flip { gained_n, lost_n, bounds, gained: gained_preds, lost: lost_preds });
+            for (n, by, mine) in [(gained_n, &gained_preds, mine_gained), (lost_n, &lost_preds, mine_lost)] {
+                let Some(&one_does) = by.first() else { continue };
+                let mut group = vec![Side { unless: one_does, gives: terms.eq(n, mine) }];
+                if let Some(&other) = by.get(1) {
+                    let most = terms.bin("bvadd", mine, one);
+                    group.push(Side { unless: terms.and(&[one_does, other]), gives: terms.cmp("bvule", n, most) });
+                }
+                out.sides.push(group);
+                let none = terms.eq(n, zero);
+                let some = terms.not(none);
+                for &w in &named {
+                    let real = within(world, terms, *target_set, w);
+                    let mut shown = Vec::new();
+                    for slot in non_movers.iter().map(|s| &old.slots[*s]) {
+                        let this = terms.eq(slot.index, w);
+                        shown.push(terms.and(&[slot.exists, this]));
+                    }
+                    let me = if mover_set == *target_set { terms.eq(old.slots[slot].index, w) } else { terms.bool(false) };
+                    let (here, other) = (terms.or(&shown), terms.not(me));
+                    let unless = terms.and(&[none, here]);
+                    let told = terms.and(&[real, other]);
+                    out.sides.push(vec![Side { unless, gives: terms.implies(told, some) }]);
+                }
+            }
         }
-        if !step_flips.is_empty() {
-            self.flips.lock().unwrap().insert((slot, from), step_flips);
+        out.sides.extend(self.related(world, terms, next));
+        out
+    }
+
+    /// Whether two counts of the same set have no process in common, so that they fit in it
+    /// together, or whether one has every process of the other. Two majorities thus share a member.
+    pub fn related(&self, world: &World, terms: &mut Terms, state: &State) -> Vec<Vec<Side>> {
+        let mut out = Vec::new();
+        for (k, (set, filter)) in self.passing.iter().enumerate() {
+            for (j, (_, other)) in self.passing.iter().enumerate().skip(k + 1).filter(|(_, (s, _))| s == set) {
+                let words = [k, j].map(|k| state.globals.get(&passing_name(k)));
+                let [Some(Val::Int { t: a, .. }), Some(Val::Int { t: b, .. })] = words else { continue };
+                let shown: Vec<usize> = (0..state.slots.len()).filter(|s| state.slots[*s].set == *set).collect();
+                let passes: Option<Vec<[T; 3]>> =
+                    shown.iter().map(|s| Some([state.slots[*s].exists, filter.passes(world, terms, state, *s).ok()?, other.passes(world, terms, state, *s).ok()?])).collect();
+                let Some(passes) = passes else { continue };
+                let size = size(world, terms, *set);
+                let room = terms.bin("bvsub", size, *b);
+                for (least, most, met) in [(*a, room, [true, true]), (*a, *b, [true, false]), (*b, *a, [false, true])] {
+                    let any: Vec<T> = passes
+                        .iter()
+                        .map(|[exists, a, b]| {
+                            let a = if met[0] { *a } else { terms.not(*a) };
+                            let b = if met[1] { *b } else { terms.not(*b) };
+                            terms.and(&[*exists, a, b])
+                        })
+                        .collect();
+                    let (any, gives) = (terms.or(&any), terms.cmp("bvule", least, most));
+                    let more = terms.not(gives);
+                    out.push(vec![Side { unless: terms.and(&[more, any]), gives }]);
+                }
+            }
         }
+        out
     }
 
     /// What is true of a count because it counts: every process shown is in it or not, and the
@@ -676,6 +732,21 @@ fn between(world: &World, terms: &mut Terms, state: &State, (set, name): (usize,
         most = terms.bin("bvsub", most, away);
     }
     out.extend([terms.cmp("bvule", least, n), terms.cmp("bvule", n, most)]);
+}
+
+/// Whether `index` is that of a process of `set`.
+fn within(world: &World, terms: &mut Terms, set: usize, index: T) -> T {
+    let (above, below) = (terms.cmp("bvule", world.procs[set].lo, index), terms.cmp("bvult", index, world.procs[set].hi));
+    terms.and(&[above, below])
+}
+
+/// The places at which a step writes to long arrays, a few of them.
+fn written(terms: &Terms, old: &State, next: &State) -> Vec<T> {
+    let words = |state: &State, name: &String| if let Some(Val::Words { words, .. }) = state.globals.get(name) { Some(*words) } else { None };
+    let changed: Vec<T> = next.globals.keys().filter_map(|name| words(next, name).filter(|now| words(old, name) != Some(*now))).collect();
+    let mut out = terms.indexes(&changed);
+    out.truncate(PLACES);
+    out
 }
 
 /// How many processes a set has.

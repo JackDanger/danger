@@ -28,6 +28,8 @@ const LADDER: [(&str, u64); 5] = [
     (BIT_BLAST, 3_000_000),
     (BIT_BLAST, 12_000_000),
 ];
+/// The rungs of [`Solver::check_aside`].
+const ASIDE: [(&str, u64); 2] = [("(check-sat)", 1_000_000), (SMT, 1_000_000)];
 /// The rungs of [`Solver::check_case`].
 const CASES: [(&str, u64); 2] = [("(check-sat)", 20_000_000), (BIT_BLAST, 20_000_000)];
 /// The same for a division of long words by one that is not a number, which has too many bits to
@@ -518,6 +520,11 @@ impl Solver {
         self.climb(&doubled, meter)
     }
 
+    /// For something that is worth knowing if it is seen soon, and that nothing waits for.
+    pub fn check_aside(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        self.climb(&ASIDE, meter)
+    }
+
     /// For a proof by cases, whose queries are large and plain: z3's own search first, with room to
     /// finish, then bit-blasting.
     pub fn check_case(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
@@ -580,8 +587,8 @@ impl Solver {
             };
             let verdict = match asked {
                 // A process that dies, as z3 does when it runs out of memory, says nothing of the
-                // query: the next command asks a new process the same, as long as one is left.
-                Err(Halt::Failed(why)) if died(&why) && k + 1 < ladder.len() => {
+                // query: the next command asks a new process the same.
+                Err(Halt::Failed(why)) if died(&why) => {
                     dump(&self.script, &ladder[..=k], &format!("z3 died at the last command: {why}; going on with the next"));
                     meter.charge(most)?;
                     self.again()?;

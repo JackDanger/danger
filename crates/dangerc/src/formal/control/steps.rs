@@ -365,6 +365,7 @@ pub struct Transition {
     pub sites: Vec<Site>,
     /// The step reads a value that stands for any of several.
     pub drawn: bool,
+    pub tallied: witness::Tallied,
 }
 
 /// A process about to step from a location: whether it can, and what may go wrong when it does.
@@ -2406,7 +2407,7 @@ impl Run<'_, '_> {
         }
         let stop = Stop { slot: self.slot, from, here: base.clone(), enabled, locked, facts: e.facts.clone(), sites: e.sites.clone(), drawn: e.drawn };
         let Some((guard, mut next)) = merged else { return Ok((None, stop)) };
-        self.witnesses.step(self.world, e.terms, state, &mut next, self.slot, from, self.takes(from).as_deref());
+        let tallied = self.witnesses.step(self.world, e.terms, state, &mut next, self.slot, from, self.takes(from).as_deref());
         if let (Some(promise), Val::Int { t: before, .. }) = (self.promise, state.globals.get(LATE).unwrap_or(&Val::Unit)) {
             let late = promise.late(self.world, e.terms, &next, Some(*before))?;
             next.globals.insert(LATE.to_owned(), Val::Int { signed: false, t: late });
@@ -2424,7 +2425,7 @@ impl Run<'_, '_> {
         let mut when = base;
         when.push(guard);
         when.append(&mut e.facts);
-        Ok((Some(Transition { slot: self.slot, from, when, next, sites: e.sites, drawn: e.drawn, arrival }), stop))
+        Ok((Some(Transition { slot: self.slot, from, when, next, sites: e.sites, drawn: e.drawn, arrival, tallied }), stop))
     }
 
     /// A wait for a value that the engine does not track.

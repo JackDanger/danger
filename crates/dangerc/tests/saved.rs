@@ -285,6 +285,20 @@ fn a_fact_that_the_proof_leaves_out_says_how_far_it_holds() {
     assert!(text.contains("it holds in every run, up to the first integer overflow, which it does not rule out at line 4"), "{text}");
 }
 
+/// The model only bounds a count that reads shared state, so a run in which it is some number within
+/// those bounds is none that the program has.
+#[test]
+fn a_true_fact_about_a_count_is_never_answered_with_a_made_up_run() {
+    let source = "param N: usize = 3;\naux right: [bool; N] = [false; N];\nshared no: usize = 0;\n\
+        proc voter[i in 0..N] {\n    fetch no += 1; aux { right[i] = true; }\n    label voted;\n}\ninvariant ok: no * no != 7 || no == 0;\n";
+    let dir = Dir::new("made-up", source);
+    let args = ["prove", "m.dg", "--try", "no * no == (0..N).filter(|i| right[*i]).count() * no"];
+    let out = start::prover().current_dir(&dir.0).env("DANGER_PROVE_WORK", "1000000").args(args).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("--try '") && !text.contains("refused: "), "{text}");
+    assert!(!text.contains("a run that contradicts it") && !text.contains("a run breaks it"), "{text}");
+}
+
 /// Both solvers have to say the same of every question. A script stands in for the other one.
 #[cfg(unix)]
 #[test]

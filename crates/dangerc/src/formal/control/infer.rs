@@ -40,7 +40,7 @@ use super::saved::stuck::{self, Stuck};
 use super::saved::written::{self, Names};
 use super::saved;
 use super::solver::{Alone, number, Ask, Halt, Meter, Solver, Verdict};
-use super::steps::witness::Flip;
+use super::steps::witness::Side;
 use super::steps::{System, Transition};
 use super::syntax::{expression, Expr, ExprKind, Result as Parsed};
 use super::term::{Env, Known, Map, Memo, Scalar, Set, Sort, Terms, Value, T};
@@ -288,10 +288,10 @@ pub struct Case {
     pub at: Vec<T>,
     /// Where evaluating a step obligation, given by its number, may overflow or panic.
     risky: Vec<(usize, Site)>,
-    /// Non-mover flip obligations for filters that read globals on this step.
-    flips: Vec<Flip>,
-    /// Discharged upper bounds (`gained_n == 0` / `<= 1`, `lost_n == 0` / `<= 1`) under surviving hypotheses.
-    flip_bounds: Vec<T>,
+    /// What may follow for the counts, if the hypotheses rule something out for every process.
+    sides: Vec<Vec<Side>>,
+    /// What does follow for them under the hypotheses that are left.
+    settled: Vec<T>,
 }
 
 impl Case {
@@ -316,8 +316,8 @@ impl Case {
             presumed: Vec::new(),
             at,
             risky: Vec::new(),
-            flips: Vec::new(),
-            flip_bounds: Vec::new(),
+            sides: Vec::new(),
+            settled: Vec::new(),
         }
     }
 }
@@ -710,11 +710,11 @@ pub fn offers(
     let proving: Vec<bool> = (0..goals.len()).map(|g| !refuted.contains_key(&g) && failed.get(&g).is_none_or(|f| !f.real && f.round >= round)).collect();
     let mut steps = search.cases(given, Overflow::Excluded, false)?;
     let start = search.start(given, Overflow::Excluded)?;
-    search.discharge_flips(&mut steps, &vec![true; given.len()], &proving)?;
+    search.discharge(&mut steps, &vec![true; given.len()], &proving)?;
     for case in &mut steps {
         let known: Vec<T> = case.before.iter().chain(&case.after).flatten().flatten().copied().collect();
         case.given.extend(known);
-        case.given.extend(&case.flip_bounds);
+        case.given.extend(&case.settled);
     }
     let mut found = Vec::new();
     for short in [true, false] {
@@ -935,7 +935,7 @@ impl Search<'_, '_> {
             phase.ends("settling the guesses");
             let alive = standing(&alive, &covers);
             if alone {
-                self.discharge_flips(&mut cases, &alive, &proving)?;
+                self.discharge(&mut cases, &alive, &proving)?;
             }
             if round == 0 && !system.world.mail.families.is_empty() {
                 let asked: Vec<bool> = proving.iter().zip(self.goals).map(|(p, goal)| *p && (!goal.given || plan.reduce.is_some())).collect();
@@ -986,7 +986,7 @@ impl Search<'_, '_> {
         let complete = failures.keys().all(|g| self.goals[*g].helper);
         let facts = if let (Some(most), true) = (plan.reduce, complete) {
             for case in &mut cases {
-                case.given.extend(&case.flip_bounds);
+                case.given.extend(&case.settled);
             }
             let names = std::mem::take(&mut self.names);
             let leaned = self.leans.take().filter(|_| !builtins.is_empty()).map(|l| l.on);
@@ -1072,12 +1072,12 @@ impl Search<'_, '_> {
         let (mut start, mut steps) = (self.start(given, overflow)?, self.cases(given, overflow, false)?);
         let proving: Vec<bool> = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
         let alive = vec![true; given.len()];
-        self.discharge_flips(&mut steps, &alive, &proving)?;
+        self.discharge(&mut steps, &alive, &proving)?;
         for case in std::iter::once(&mut start).chain(&mut steps) {
             let known: Vec<T> = case.before.iter().chain(&case.after).flatten().flatten().copied().collect();
             case.given.extend(known);
             case.given.extend(&case.network);
-            case.given.extend(&case.flip_bounds);
+            case.given.extend(&case.settled);
         }
         self.terms.short = true;
         let found = directed::Directed::new(self, start, steps, proving, demands).and_then(directed::Directed::facts);
@@ -1133,10 +1133,9 @@ impl Search<'_, '_> {
             pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
             let mut given = step.when.clone();
             given.extend(&system.shape);
-            let flips = system.witnesses.flips(step.slot, step.from);
-            for flip in &flips {
-                given.extend(&flip.bounds);
-            }
+            given.extend(&step.tallied.bounds);
+            let mut sides = step.tallied.sides.clone();
+            sides.extend(system.witnesses.related(&system.world, &mut self.terms, &pre));
             for site in &step.sites {
                 if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
                     given.push(self.terms.not(site.when));
@@ -1268,8 +1267,8 @@ impl Search<'_, '_> {
                 presumed,
                 at,
                 risky,
-                flips,
-                flip_bounds: Vec::new(),
+                sides,
+                settled: Vec::new(),
             });
             self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
         }
@@ -1481,7 +1480,7 @@ impl Search<'_, '_> {
         };
         let spoken: BTreeSet<usize> = lens.said.iter().map(|(k, _)| *k).collect();
         let mut out = case.given.clone();
-        out.extend(&case.flip_bounds);
+        out.extend(&case.settled);
         out.extend(&lens.network);
         for k in (0..alive.len()).filter(|k| alive[*k] && !spoken.contains(k)) {
             out.extend(case.before[k].iter().chain(&case.after[k]).flatten());
@@ -1604,8 +1603,8 @@ impl Search<'_, '_> {
             presumed: Vec::new(),
             at: fresh,
             risky: Vec::new(),
-            flips: Vec::new(),
-            flip_bounds: Vec::new(),
+            sides: Vec::new(),
+            settled: Vec::new(),
         })
     }
 
@@ -1644,23 +1643,20 @@ impl Search<'_, '_> {
     }
 
     fn hypotheses(&self, case: &Case, mut given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
-        given.extend(&case.flip_bounds);
+        given.extend(&case.settled);
         self.hypotheses_base(case, given, alive, proving)
     }
 
-    /// Discharges non-mover flip bounds (`gained_n == 0` / `<= 1`, `lost_n == 0` / `<= 1`) under the
-    /// currently surviving hypotheses `(alive, proving)` for each step that has `flips`.
-    /// Returns the indices of cases whose `flip_bounds` changed.
-    fn discharge_flips(&mut self, cases: &mut [Case], alive: &[bool], proving: &[bool]) -> Result<BTreeSet<usize>, Halt> {
-        if cases.iter().all(|c| c.flips.is_empty()) {
+    /// Settles for each step what holds of its counts under the claims and guesses that are left, and
+    /// returns the steps for which that changed.
+    fn discharge(&mut self, cases: &mut [Case], alive: &[bool], proving: &[bool]) -> Result<BTreeSet<usize>, Halt> {
+        if cases.iter().all(|c| c.sides.is_empty()) {
             return Ok(BTreeSet::new());
         }
         let mut changed = BTreeSet::new();
         let mut z3 = self.solver()?;
-        let zero = self.terms.bv(64, 0);
-        let one = self.terms.bv(64, 1);
         for (idx, case) in cases.iter_mut().enumerate() {
-            if case.flips.is_empty() {
+            if case.sides.is_empty() {
                 continue;
             }
             let own = if proving.contains(&true) { case.given.len() } else { case.own };
@@ -1669,28 +1665,20 @@ impl Search<'_, '_> {
             let mut declared = Set::default();
             self.assume(&mut z3, &hypotheses, &mut declared)?;
             let mut bounds = Vec::new();
-            for flip in &case.flips {
-                for (count_var, preds) in [(flip.gained_n, &flip.gained), (flip.lost_n, &flip.lost)] {
-                    let Some(&p0) = preds.first() else { continue };
-                    let none = self.terms.not(p0);
-                    let verdict = self.refute(&mut z3, &[none], &mut declared)?;
+            for group in &case.sides {
+                for side in group {
+                    let never = self.terms.not(side.unless);
+                    self.doubt(&mut z3, &[never], &mut declared)?;
+                    let verdict = z3.check_aside(self.meter)?;
                     z3.send("(pop)\n")?;
                     if verdict == Verdict::Unsat {
-                        bounds.push(self.terms.eq(count_var, zero));
-                        continue;
-                    }
-                    let Some(&p1) = preds.get(1) else { continue };
-                    let both = self.terms.and(&[p0, p1]);
-                    let at_most_one = self.terms.not(both);
-                    let verdict = self.refute(&mut z3, &[at_most_one], &mut declared)?;
-                    z3.send("(pop)\n")?;
-                    if verdict == Verdict::Unsat {
-                        bounds.push(self.terms.cmp("bvule", count_var, one));
+                        bounds.push(side.gives);
+                        break;
                     }
                 }
             }
-            if case.flip_bounds != bounds {
-                case.flip_bounds = bounds;
+            if case.settled != bounds {
+                case.settled = bounds;
                 changed.insert(idx);
             }
         }
@@ -1828,7 +1816,7 @@ impl Search<'_, '_> {
             alive[k] &= before.is_some();
         }
         let mut active = standing(alive, covers);
-        self.discharge_flips(cases, &active, proving)?;
+        self.discharge(cases, &active, proving)?;
         let mut check: Vec<Option<usize>> = std::iter::once(None).chain((0..cases.len()).map(Some)).collect();
         // Once nothing more falls, z3 has to agree about every step.
         let mut guided = true;
@@ -1876,7 +1864,7 @@ impl Search<'_, '_> {
                 alive[k] = false;
             }
             let before = std::mem::replace(&mut active, standing(alive, covers));
-            let shrunk = self.discharge_flips(cases, &active, proving)?;
+            let shrunk = self.discharge(cases, &active, proving)?;
             if active.iter().zip(&before).any(|(now, before)| *now && !before) {
                 check = std::iter::once(None).chain((0..cases.len()).map(Some)).collect();
                 continue;
