@@ -127,10 +127,11 @@ fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
 /// The same for a question put to z3 by itself, for which it simplifies the whole problem first.
 /// The first [`SHORT`] are cheap. [`SPLIT`] comes after the others: it settles few questions that
 /// they do not, and takes the longest by far to give up.
-const ALONE: [(&str, u64); 13] = [
-    ("(check-sat)", 100_000),
-    (SOLVED, 1_000_000),
-    ("(check-sat)", 3_000_000),
+const ALONE: [(&str, u64); 14] = [
+    (FREED, 100_000),
+    (SMT, 1_000_000),
+    ("(check-sat)", 1_000_000),
+    (FREED, 3_000_000),
     (EXPANDED, 1_000_000),
     (INTEGERS, 1_000_000),
     (BIT_BLAST, 3_000_000),
@@ -142,14 +143,17 @@ const ALONE: [(&str, u64); 13] = [
     (EXPANDED, 12_000_000),
     (BIT_BLAST, REST),
 ];
+/// The same for a question that the process has just answered with fewer hypotheses. The plain command
+/// goes on from what it learned then, and any other starts over.
+const AGAIN: [(&str, u64); 5] = [("(check-sat)", 300_000), (FREED, 1_000_000), (SMT, 1_000_000), (EXPANDED, 1_000_000), (INTEGERS, 1_000_000)];
 /// The work limit of a rung that may take all the work that the claim has left.
 const REST: u64 = u64::MAX;
 /// The same for whether many guesses hold at once.
 const MANY: [(&str, u64); 2] = [(SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
-const SHORT: usize = 7;
-/// Puts what equalities say in place first. Of 60 questions that the first rung left open it settled 36,
-/// at half the time of any other, and the plain solver 22 of the rest.
-const SOLVED: &str = "(check-sat-using (then simplify propagate-values solve-eqs smt))";
+const SHORT: usize = 8;
+/// Puts what equalities say in place first, and drops what a word that occurs once can always make
+/// true. It takes a quarter of the time of the plain command on the questions of two protocols.
+const FREED: &str = "(check-sat-using (then simplify propagate-values solve-eqs elim-uncnstr simplify smt))";
 /// Goes through the cases of a few clauses, and simplifies each case.
 const SPLIT: &str = "(check-sat-using (then simplify propagate-values solve-eqs (repeat (then split-clause simplify propagate-values solve-eqs) 4) smt))";
 const SMT: &str = "(check-sat-using smt)";
@@ -520,6 +524,11 @@ impl Solver {
             *from = (self.rung + first) % ladder.len();
         }
         Ok(verdict)
+    }
+
+    /// The same after a few more hypotheses, where nothing was reset.
+    pub fn check_again(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        self.climb(&AGAIN, meter)
     }
 
     fn climb(&mut self, ladder: &[(&'static str, u64)], meter: &Meter) -> Result<Verdict, Halt> {

@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use super::super::term::Set;
 use super::super::solver::{Alone, Halt, Meter, Solver, Verdict};
-use super::ask::Question;
+use super::ask::{Question, LAST_WAVE};
 use super::{Case, Kind, Say, Search, Site};
 
 /// The most questions at a time.
@@ -20,6 +20,8 @@ const MOST: usize = 8;
 struct Errand {
     place: usize,
     goals: Vec<usize>,
+    /// See [`super::ask::Lessons`].
+    wave: usize,
 }
 
 /// What the check works with, the initial states first.
@@ -56,13 +58,17 @@ impl Search<'_, '_> {
     /// Asks about every case from `from` on.
     pub(super) fn ask_ahead(&self, checked: &Checked<'_>, from: usize) {
         let mut errands: Vec<Errand> = Vec::new();
+        let mut before = vec![0; self.goals.len()];
         for (place, case) in checked.all.iter().enumerate().skip(from) {
             let open = |g: &usize| checked.proving[*g] && !self.goals[*g].given && case.claims[*g].is_some_and(|t| self.terms.as_bool(t) != Some(true));
             let (apart, together): (Vec<usize>, Vec<usize>) = self.order(case).into_iter().filter(open).partition(|g| self.singly(case, *g));
             let (own, together): (Vec<usize>, Vec<usize>) = together.into_iter().partition(|g| self.goals[*g].by.is_some());
-            errands.extend((!together.is_empty()).then_some(Errand { place, goals: together }));
-            errands.extend(own.into_iter().map(|g| Errand { place, goals: vec![g] }));
-            errands.extend(apart.into_iter().map(|g| Errand { place, goals: vec![g] }));
+            errands.extend((!together.is_empty()).then_some(Errand { place, goals: together, wave: 0 }));
+            errands.extend(own.into_iter().map(|g| Errand { place, goals: vec![g], wave: 0 }));
+            for g in apart {
+                errands.push(Errand { place, goals: vec![g], wave: self.lessons.wave(g, before[g]) });
+                before[g] += 1;
+            }
         }
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(errands.len());
         if workers < 2 {
@@ -86,21 +92,30 @@ impl Search<'_, '_> {
                 });
             }
         });
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| -> Result<(), Halt> {
-                    let mut own = self.apart(&meter);
-                    let mut z3 = own.solver()?;
-                    while let Some(errand) = errands.get(next.fetch_add(1, Relaxed)) {
-                        if errand.place <= end.load(Relaxed) {
-                            own.run(&mut z3, checked, errand, (&failed, &end))?;
+        let mut lessons = self.lessons.clone();
+        for wave in 0..=LAST_WAVE {
+            let errands: Vec<&Errand> = errands.iter().filter(|e| e.wave == wave).collect();
+            let (next, learned) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
+            std::thread::scope(|scope| {
+                for _ in 0..workers.min(errands.len()) {
+                    scope.spawn(|| -> Result<(), Halt> {
+                        let mut own = self.apart(&meter);
+                        own.lessons = lessons.clone();
+                        let mut z3 = own.solver()?;
+                        while let Some(errand) = errands.get(next.fetch_add(1, Relaxed)) {
+                            if errand.place <= end.load(Relaxed) {
+                                let used = own.run(&mut z3, checked, errand, (&failed, &end))?;
+                                learned.lock().unwrap().extend(used.map(|used| ((errand.place, errand.goals[0]), used)));
+                            }
                         }
-                    }
-                    Ok(())
-                });
+                        Ok(())
+                    });
+                }
+            });
+            for ((_, g), used) in learned.into_inner().unwrap() {
+                lessons.learn(g, &used);
             }
-        });
+        }
     }
 
     /// What a step is taken to know when the question is whether it overflows or panics.
@@ -113,7 +128,7 @@ impl Search<'_, '_> {
     pub(super) fn averted(&mut self, z3: &mut Solver, risk: &Risk<'_>, hypotheses: &[super::T], safe: super::T) -> Result<Verdict, Halt> {
         let known: Vec<super::T> = risk.when.iter().chain(&self.system.shape).copied().collect();
         let lemmas: Vec<super::T> = risk.case.known.iter().flatten().copied().collect();
-        Ok(self.judged(z3, &Question { known: &known, others: hypotheses, stated: &[], lemmas: &lemmas, claim: safe, skolems: &[] })?.0)
+        Ok(self.judged(z3, &Question { known: &known, others: hypotheses, stated: &[], lemmas: &lemmas, claim: safe, skolems: &[] }, None)?.0)
     }
 
     /// Asks whether each step in `all` can overflow or panic, as if none did. `open` are the places
@@ -231,6 +246,7 @@ impl Search<'_, '_> {
             rested: Default::default(),
             heard: Vec::new(),
             leans: None,
+            lessons: self.lessons.clone(),
         }
     }
 
@@ -257,18 +273,21 @@ impl Search<'_, '_> {
         Ok(())
     }
 
-    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize)) -> Result<(), Halt> {
+    /// Returns what a claim that is asked by itself rests on, empty if nobody knows.
+    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize)) -> Result<Option<Vec<super::T>>, Halt> {
         let Checked { all, alive, proving, first } = *checked;
         let case = all[errand.place];
         let mut declared = Set::default();
-        let (mut ready, mut told) = (false, false);
+        let (mut ready, mut told, mut rested) = (false, false, None);
         let open: Vec<usize> = errand.goals.iter().copied().filter(|g| failed[*g].load(Relaxed) >= errand.place).collect();
         let (mut grouped, mut sure) = (BTreeSet::new(), BTreeSet::new());
         for &g in &open {
             let Some(claim) = case.claims[g] else { continue };
             let verdict = if self.singly(case, g) {
                 let others = self.against(case, g, alive, proving, &BTreeSet::new());
-                self.focused(z3, case, g, &others)?.0
+                let (verdict, used) = self.focused(z3, case, g, &others)?;
+                rested = Some(used.unwrap_or_default());
+                verdict
             } else {
                 if !std::mem::replace(&mut ready, true) {
                     let hypotheses = self.against(case, g, alive, proving, &BTreeSet::new());
@@ -297,7 +316,7 @@ impl Search<'_, '_> {
                 }
             }
         }
-        Ok(())
+        Ok(rested)
     }
 
     /// Whether a claim is asked by itself, from few hypotheses on. In a program with messages all of them
@@ -311,10 +330,10 @@ impl Search<'_, '_> {
         let Some(t) = case.claims[g] else { return Ok((Verdict::Unknown, None)) };
         let Some(l) = case.lens(g) else {
             let skolems = case.chosen.get(g).map_or(&[][..], |c| &c.skolems);
-            return self.judged(z3, &Question { known: &case.given, others, stated: &[], lemmas: &[], claim: t, skolems });
+            return self.judged(z3, &Question { known: &case.given, others, stated: &[], lemmas: &[], claim: t, skolems }, Some(g));
         };
         let known: Vec<super::T> = case.given.iter().chain(&l.known[g]).copied().collect();
         let [stated, lemmas] = [&l.stated, &l.known].map(|all| all.iter().flatten().copied().collect::<Vec<super::T>>());
-        self.judged(z3, &Question { known: &known, others, stated: &stated, lemmas: &lemmas, claim: l.claim.unwrap_or(t), skolems: &case.chosen[g].skolems })
+        self.judged(z3, &Question { known: &known, others, stated: &stated, lemmas: &lemmas, claim: l.claim.unwrap_or(t), skolems: &case.chosen[g].skolems }, Some(g))
     }
 }

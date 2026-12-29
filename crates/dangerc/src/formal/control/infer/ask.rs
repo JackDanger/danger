@@ -18,6 +18,44 @@ const LARGE: usize = 4;
 /// The most terms in a hypothesis that counts as small.
 const SMALL: usize = 24;
 
+/// What proved each claim at the steps before, which the question about the next step starts from.
+///
+/// Steps are asked about in waves, and those of a wave learn from the waves before it only. So each
+/// question is the same one whether the steps are asked about in turn or many at a time.
+#[derive(Clone, Default)]
+pub(super) struct Lessons {
+    /// The terms from here on may stand for something else in another search.
+    shared: T,
+    /// For each claim, what each of its steps so far rested on.
+    each: Vec<Vec<Vec<T>>>,
+}
+
+/// How many steps of a claim come before each wave.
+const WAVES: [usize; 3] = [0, 1, 4];
+
+impl Lessons {
+    pub fn over(terms: &Terms, claims: usize) -> Lessons {
+        Lessons { shared: terms.len() as T, each: vec![Vec::new(); claims] }
+    }
+
+    /// The wave of the step of claim `g` that comes `more` steps after the ones learned from.
+    pub fn wave(&self, g: usize, more: usize) -> usize {
+        let place = self.each[g].len() + more;
+        WAVES.iter().rposition(|start| *start <= place).unwrap_or_default()
+    }
+
+    pub fn learn(&mut self, g: usize, used: &[T]) {
+        let shared = self.shared;
+        self.each[g].push(used.iter().copied().filter(|t| *t < shared).collect());
+    }
+
+    fn of(&self, g: usize) -> Set {
+        self.each.get(g).map(|all| all[..WAVES[self.wave(g, 0)]].iter().flatten().copied().collect()).unwrap_or_default()
+    }
+}
+
+pub(super) const LAST_WAVE: usize = WAVES.len() - 1;
+
 #[derive(Clone, Copy)]
 pub(super) struct Question<'a> {
     pub known: &'a [T],
@@ -51,17 +89,27 @@ impl Search<'_, '_> {
     }
 
     /// Whether the claim follows from what is `known` and from `others`. It starts from `known`
-    /// alone, and takes from `others` what each counterexample contradicts.
-    pub(super) fn judged(&mut self, z3: &mut Solver, question: &Question<'_>) -> Result<(Verdict, Option<Vec<T>>), Halt> {
+    /// alone and what proved claim `like` before, and takes from `others` what each counterexample contradicts.
+    pub(super) fn judged(&mut self, z3: &mut Solver, question: &Question<'_>, like: Option<usize>) -> Result<(Verdict, Option<Vec<T>>), Halt> {
         let mut whole = true;
         let Question { known, others, stated, lemmas, claim, skolems } = *question;
         let mut used = parts(&self.terms, known);
         let mut left = parts(&self.terms, others);
         let own: Set = used.iter().copied().collect();
-        left.retain(|t| !own.contains(t));
+        let lesson = like.map(|g| self.lessons.of(g)).unwrap_or_default();
+        used.extend(left.iter().filter(|t| lesson.contains(t) && !own.contains(t)));
+        left.retain(|t| !own.contains(t) && !lesson.contains(t));
         let first = [parts(&self.terms, stated).into_iter().collect(), parts(&self.terms, lemmas).into_iter().collect()];
-        for part in parts(&self.terms, &[claim]) {
-            match self.pursued(z3, &mut used, &mut left, &first, part, skolems)? {
+        let each = parts(&self.terms, &[claim]);
+        if each.len() > 1 {
+            match self.pursued(z3, &mut used, &mut left, &first, claim, None)? {
+                Verdict::Unsat => return Ok((Verdict::Unsat, Some(used))),
+                Verdict::Sat => return Ok((Verdict::Sat, None)),
+                Verdict::Unknown => {}
+            }
+        }
+        for part in each {
+            match self.pursued(z3, &mut used, &mut left, &first, part, Some(skolems))? {
                 Verdict::Unsat => continue,
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
                 Verdict::Unknown => {}
@@ -81,7 +129,7 @@ impl Search<'_, '_> {
     pub(super) fn by_few(&mut self, z3: &mut Solver, others: &[T], claim: T) -> Result<(Verdict, Vec<T>), Halt> {
         let (mut used, mut left) = (Vec::new(), parts(&self.terms, others));
         for part in parts(&self.terms, &[claim]) {
-            let verdict = self.pursued(z3, &mut used, &mut left, &Default::default(), part, &[])?;
+            let verdict = self.pursued(z3, &mut used, &mut left, &Default::default(), part, Some(&[]))?;
             if verdict != Verdict::Unsat {
                 return Ok((verdict, used));
             }
@@ -91,22 +139,36 @@ impl Search<'_, '_> {
 
     /// Whether a few hypotheses prove `claim`. They stay in `used`, since they may serve again. A
     /// question that is hard as a whole is split into cases. `Sat` says that some state agrees with
-    /// every hypothesis and not with the claim, and `Unknown` that all have to be asked at once.
-    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: &[T]) -> Result<Verdict, Halt> {
+    /// every hypothesis and not with the claim, and `Unknown` that all have to be asked at once. Without
+    /// `skolems` it gives up as soon as a question is hard.
+    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: Option<&[T]>) -> Result<Verdict, Halt> {
         let mut cases = vec![Vec::new()];
         let mut whole = true;
         let mut rounds = 0;
         let mut from = 0;
+        let mut declared = Set::default();
+        // What the solver has not heard yet of the question that it holds, if it holds one.
+        let mut news: Option<usize> = None;
         while let Some(case) = cases.last() {
-            let effort = if whole { Ask::Short } else { Ask::Full };
-            let (verdict, declared) = self.asked(z3, &[used, &case[..]].concat(), &[claim], effort, &mut from)?;
+            let effort = if skolems.is_none() { Ask::Glance } else if whole { Ask::Short } else { Ask::Full };
+            let verdict = match news.take() {
+                Some(known) => {
+                    self.assume(z3, &used[known..], &mut declared)?;
+                    if skolems.is_none() { z3.check_alone(effort, self.meter)? } else { z3.check_again(self.meter)? }
+                }
+                None => {
+                    let verdict;
+                    (verdict, declared) = self.asked(z3, &[used, &case[..]].concat(), &[claim], effort, &mut from)?;
+                    verdict
+                }
+            };
             match verdict {
                 Verdict::Unsat => {
                     cases.pop();
                     continue;
                 }
-                Verdict::Unknown if whole => {
-                    cases = self.split(z3, &[&used[..], left].concat(), skolems)?;
+                Verdict::Unknown if whole && skolems.is_some() => {
+                    cases = self.split(z3, &[&used[..], left].concat(), skolems.unwrap_or_default())?;
                     whole = false;
                     continue;
                 }
@@ -127,6 +189,7 @@ impl Search<'_, '_> {
             let from = used.len();
             used.extend(gained);
             used[from..].sort_unstable();
+            news = Some(from);
         }
         Ok(Verdict::Unsat)
     }

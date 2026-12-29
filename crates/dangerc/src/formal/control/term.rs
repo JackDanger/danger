@@ -1059,7 +1059,7 @@ impl Terms {
         writeln!(out, "(assert (or false {} (= {} {})))", apart.join(" "), self.text(a), self.text(b)).unwrap();
     }
 
-    fn variables(&self, t: T, out: &mut Set) {
+    pub(super) fn variables(&self, t: T, out: &mut Set) {
         match &self.nodes[t as usize].0 {
             Node::Var(_) => {
                 out.insert(t);

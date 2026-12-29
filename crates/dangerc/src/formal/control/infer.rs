@@ -534,6 +534,7 @@ pub struct Search<'s, 'a> {
     heard: Vec<Heard>,
     /// Kept where facts are chosen for a file.
     leans: Option<Leans>,
+    lessons: ask::Lessons,
 }
 
 /// The facts on which the absence of each panic and overflow rests, in a program with messages.
@@ -768,7 +769,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, rechecks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, rechecks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default() }
     }
 }
 
@@ -1909,6 +1910,8 @@ impl Search<'_, '_> {
         let ends: Vec<T> = self.system.start_sites.iter().filter(|s| s.kind.ends()).map(|s| s.when).collect();
         let mut z3 = self.solver()?;
         let mut asked_ahead = false;
+        self.terms.settle();
+        self.lessons = ask::Lessons::over(&self.terms, self.goals.len());
         let first = names.map(|(_, say)| say).filter(|say| *say != Say::Steps);
         'all: for n in 0..=cases.len() {
             if !asked_ahead && z3.missed() {
@@ -1954,6 +1957,7 @@ impl Search<'_, '_> {
                             }
                         }
                     }
+                    self.lessons.learn(g, used.as_deref().unwrap_or_default());
                     drop(self.rested.remove(&(n, g)));
                     self.rested.extend(used.map(|used| ((n, g), used)));
                     verdict
