@@ -441,9 +441,9 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let key = crate::cli::toolchain::sha256_bytes(format!("{text}\n{variants:?}").as_bytes());
     let bin = dir.join(format!("replay-{}", &key[..16]));
     if !bin.exists() {
-        // Named by what it holds and by this process, so that two replays at once build apart.
+        // Named by what it holds and by this process, so that two replays at once build apart. Not after a dot, since rustc drops an extension.
         let main = dir.join(format!("replay-{}.rs", &key[..16]));
-        let building = dir.join(format!("replay-{}.{}", &key[..16], std::process::id()));
+        let building = dir.join(format!("replay-{}-{}", &key[..16], std::process::id()));
         std::fs::write(&main, &text).map_err(|e| format!("cannot write {}: {e}", main.display()))?;
         let mut rustc = std::process::Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
         rustc.args(["--edition", "2021", "-O", "-C", "overflow-checks=on", "-o"]).arg(&building).arg(&main);
