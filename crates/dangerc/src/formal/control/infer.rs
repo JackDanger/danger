@@ -986,7 +986,7 @@ impl Search<'_, '_> {
         }
         self.leans = plan.reduce.filter(|_| system.partial()).map(|_| Leans::default());
         let builtins = if matches!(plan.source, Source::Witnessed(..) | Source::Checked(..)) { self.builtins(&start, &cases, &pool, &alive, &proving, overflow, !matches!(&plan.source, Source::Checked(_, _, about) if !about.contains(&Id::Deadlock)))? } else { Vec::new() };
-        let any_proved = proving.iter().zip(self.goals).any(|(p, g)| *p && !g.helper && !g.given);
+        let any_proved = proving.iter().zip(self.goals).any(|(p, g)| *p && !g.given);
         let open = if builtins.is_empty() {
             if any_proved { self.open(&start, &cases, &alive, &proving)? } else { BTreeSet::new() }
         } else {
