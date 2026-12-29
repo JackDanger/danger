@@ -812,6 +812,15 @@ can impose their own defaults.
 Treat incomplete or refused runs as missing verdicts. `danger check` gives each its own
 [exit code](cli.md#claims) on both paths.
 
+A model that draws many states keeps both explorers there for minutes
+without a word on stdout (`peterson.dg` with the MIR explorer was past
+130,000 states after 5 minutes), because the explorer prints its report
+only once the run has ended. `danger check` names the wait on its own:
+every 30 s it prints `mir explorer still running (Ns)` on stderr until
+the run ends. To end in a verdict instead of waiting the model out, bound
+the search after `--`: `-- --max-states N` reaches the bound and answers
+`RESULT: INCOMPLETE, N states`.
+
 ```sh
 # Explore a .dg file with the MIR explorer instead of the prototype interpreter
 danger check examples/peterson.dg --explorer mir -- --preemptions 2 --sequential

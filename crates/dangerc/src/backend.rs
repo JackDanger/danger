@@ -7,7 +7,9 @@ pub(super) use remote::RemoteBuild;
 pub(crate) use host::{BuildHost, Capture, LocalToolchain};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::sync::{Arc, atomic::AtomicBool};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub(super) const LIBRARY_SCRIPT: &str = include_str!("../../../scripts/rattle-library.sh");
 const BUILD_SCRIPT: &str = include_str!("../../../scripts/rattle-build.sh");
@@ -624,8 +626,62 @@ fn collect_proofs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
     Ok(())
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// How often a run that says nothing of itself names its elapsed time.
+const BEAT: Duration = Duration::from_secs(30);
+
+/// One line every `cadence`, until the surrounding run ends, naming what is
+/// still going: a run that says nothing on stdout is easy to read as lost,
+/// and a beat names the bound that would end it with a verdict of its own.
+struct Heartbeat {
+    stop: Arc<AtomicBool>,
+    beat: Option<thread::JoinHandle<()>>,
+}
+
+impl Heartbeat {
+    /// Beats only where the run's own diagnostics go and the caller looks
+    /// live; a captured or JSON run must hold completed results only.
+    fn started(
+        what: &str,
+        cadence: Duration,
+        live: bool,
+        say: Box<dyn FnMut(&str) + Send>,
+    ) -> Self {
+        if !live {
+            return Self { stop: Arc::new(AtomicBool::new(false)), beat: None };
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let beat = {
+            let stop = Arc::clone(&stop);
+            let what = what.to_owned();
+            thread::spawn(move || {
+                let mut say = say;
+                let started = Instant::now();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    thread::sleep(cadence);
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    say(&format!(
+                        "danger: {what} still running ({}s), and its report arrives only when it ends",
+                        started.elapsed().as_secs()
+                    ));
+                }
+            })
+        };
+        Self { stop, beat: Some(beat) }
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(beat) = self.beat.take() {
+            let _ = beat.join();
+        }
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4 + bytes.len() / 57 + 2);
     let mut column = 0;
     for chunk in bytes.chunks(3) {
@@ -826,7 +882,14 @@ impl Explore<'_> {
 
     pub fn run(&self) -> Result<ExploreOutput, String> {
         let host = self.host()?;
+        // The explorer says nothing on stdout until it hands over its report,
+        // and a large model keeps it there for minutes (dz-port's deltazippy.dg
+        // was silent after 90 s and still going). A beat every so often keeps
+        // a caller with a merged log from reading the run as lost, and points
+        // at the bound that would end it with a verdict of its own.
+        let beat = Heartbeat::started("mir explorer", BEAT, self.stream, Box::new(|line| eprintln!("{line}")));
         let output = host.run(self.build_script()?, if self.stream { Capture::Stdout } else { Capture::Both })?;
+        drop(beat);
         Ok(output.into())
     }
 
@@ -1038,6 +1101,50 @@ impl From<std::process::Output> for ExploreOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host run that says nothing until it ends is announced while it goes,
+    /// and stops when it does.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_run_is_announced_on_a_fixed_cadence() {
+        use std::sync::{Arc, Mutex};
+        let said = Arc::new(Mutex::new(Vec::new()));
+        {
+            let said = Arc::clone(&said);
+            let beat = Heartbeat::started(
+                "mir explorer",
+                Duration::from_millis(20),
+                true,
+                Box::new(move |line| {
+                    said.lock().unwrap().push(line.to_owned());
+                }),
+            );
+            thread::sleep(Duration::from_millis(50));
+            drop(beat);
+        }
+        let lines = said.lock().unwrap();
+        assert!(lines.len() >= 2 && lines.len() <= 4, "{lines:?}");
+        assert!(
+            lines[0].contains("mir explorer still running")
+                && lines[0].contains("its report arrives only when it ends"),
+            "{lines:?}"
+        );
+        // The end stops the beats: dropping joins the thread.
+        let last = lines.last().unwrap().clone();
+        drop(lines);
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(last, *said.lock().unwrap().last().unwrap_or(&last));
+    }
+
+    /// A captured or JSON run keeps its wait silent.
+    #[test]
+    fn a_captured_run_beats_nothing() {
+        let said = Heartbeat::started("mir explorer", Duration::from_millis(20), false, Box::new(|_| {
+            panic!("no beat may reach a captured run");
+        }));
+        thread::sleep(Duration::from_millis(40));
+        drop(said);
+    }
 
     /// `cargo test` runs with `DANGER_BUILD_HOST` unset, so this holds the
     /// documented local behaviour; remote setups keep x86-64 defaults.

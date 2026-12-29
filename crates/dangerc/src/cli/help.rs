@@ -346,6 +346,12 @@ once memory runs short. DANGER_STATE_DIR chooses the directory.
 DANGER_STATE_MEMORY_MB sets a fixed index and snapshot budget instead.
 DANGER_STATE_DISK_MB limits scratch space. Use 0 to stop before spilling.
 
+The MIR explorer prints its report only when a run ends: a model that
+draws many states keeps it minutes without a word on stdout (peterson.dg
+went past 130,000 states in 5 minutes), so check names the wait on its
+own on stderr every 30 s. `-- --max-states N` ends a run like that at the
+bound with INCOMPLETE, instead of waiting it out.
+
 Examples
   danger check --workspace --all-targets --json
   danger check lib.rs --json
