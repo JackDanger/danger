@@ -18,13 +18,14 @@ use std::time::{Duration, Instant};
 
 /// Each way to answer a query and the work it may take, cheapest first. The incremental solver
 /// settles most queries at once. The integers settle orders and sums of words, which stall every
-/// other solver at 64 bits. Bit-blasting settles the order facts over 64-bit words that stall
-/// it, and the last solver those that stall bit-blasting or need arrays.
+/// other solver at 64 bits. The solver that keeps nothing between questions settles most of the rest, and
+/// arrays. Bit-blasting comes last: it takes the longest by far to give up, and settles the order facts
+/// over 64-bit words that stall the others.
 const LADDER: [(&str, u64); 5] = [
     ("(check-sat)", 300_000),
     (INTEGERS, 1_000_000),
-    (BIT_BLAST, 3_000_000),
     (SMT, 3_000_000),
+    (BIT_BLAST, 3_000_000),
     (BIT_BLAST, 12_000_000),
 ];
 /// The rungs of [`Solver::check_case`].
@@ -280,6 +281,8 @@ pub struct Solver {
     written: u64,
     /// The command that settled the last query.
     answered: &'static str,
+    /// Which command of its ladder that was.
+    rung: usize,
     /// Every command since the last reset.
     script: String,
     /// The script over integers, if it was read for this query already.
@@ -336,7 +339,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", rung: 0, script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
     }
 
     /// Gives up at `guard` from here on.
@@ -498,13 +501,25 @@ impl Solver {
 
     /// Like [`Self::check`], where nothing was pushed since the last reset.
     pub fn check_alone(&mut self, effort: Ask, meter: &Meter) -> Result<Verdict, Halt> {
-        self.climb(match effort {
+        self.check_alone_from(effort, &mut 0, meter)
+    }
+
+    /// The same for one of several questions that are much alike. What settled the last one, `from`, is
+    /// tried first, since what gave up on that one mostly gives up on this one too.
+    pub fn check_alone_from(&mut self, effort: Ask, from: &mut usize, meter: &Meter) -> Result<Verdict, Halt> {
+        let ladder: &[(&'static str, u64)] = match effort {
             Ask::Glance => &ALONE[..1],
             Ask::Short => &ALONE[..SHORT],
             Ask::Full => &ALONE,
             Ask::Many => &MANY,
             Ask::Most => &MANY[..1],
-        }, meter)
+        };
+        let first = if *from < ladder.len() { *from } else { 0 };
+        let verdict = self.climb(&[&ladder[first..], &ladder[..first]].concat(), meter)?;
+        if verdict != Verdict::Unknown && self.answered != OWN {
+            *from = (self.rung + first) % ladder.len();
+        }
+        Ok(verdict)
     }
 
     fn climb(&mut self, ladder: &[(&'static str, u64)], meter: &Meter) -> Result<Verdict, Halt> {
@@ -543,7 +558,7 @@ impl Solver {
                 second::note(&self.script);
             }
             if verdict != Verdict::Unknown {
-                self.answered = command;
+                (self.answered, self.rung) = (command, k);
                 return Ok(verdict);
             }
         }

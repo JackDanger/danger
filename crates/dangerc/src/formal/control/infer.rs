@@ -532,6 +532,16 @@ pub struct Search<'s, 'a> {
     pub rested: BTreeMap<(usize, usize), Vec<T>>,
     /// What the goals said lately as hypotheses.
     heard: Vec<Heard>,
+    /// Kept where facts are chosen for a file.
+    leans: Option<Leans>,
+}
+
+/// The facts on which the absence of each panic and overflow rests, in a program with messages.
+#[derive(Default)]
+struct Leans {
+    /// Which fact each hypothesis comes from, if nothing else says it.
+    of: HashMap<T, usize>,
+    on: BTreeSet<usize>,
 }
 
 /// The goals as hypotheses of one state. The questions of a step read them again and again at the
@@ -596,8 +606,8 @@ pub enum Source {
     /// Last come the plain guesses that a [`Source::Sifted`] attempt over the same model proved, if one did.
     Witnessed(Vec<Fact>, Option<u64>, Option<Vec<Fact>>),
     /// Fast check of the built-in claims using only the given facts and proved invariants/lemmas,
-    /// without generating `plain::guesses`.
-    Checked(Vec<Fact>, Option<u64>),
+    /// without generating `plain::guesses`. Only these of them are looked at.
+    Checked(Vec<Fact>, Option<u64>, BTreeSet<Id>),
     /// The plain guesses about a program with mailboxes that hold with no claim's help, and nothing
     /// more. With arithmetic that wraps they hold in every run, so also in those up to an overflow
     /// and in those of few processes.
@@ -641,6 +651,8 @@ pub enum Say {
     Steps,
     /// Which. The attempt ends at the first claim that fails.
     First,
+    /// The same, and at the first given fact that fails too, for facts that are only worth having together.
+    Every,
     /// Which.
     Names,
 }
@@ -756,7 +768,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, rechecks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, rechecks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None }
     }
 }
 
@@ -809,7 +821,7 @@ impl Search<'_, '_> {
                 self.unrefuted(&mut pool)?;
                 pool
             }
-            Source::Given(facts) | Source::Checked(facts, _) => facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect(),
+            Source::Given(facts) | Source::Checked(facts, ..) => facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect(),
             Source::Timed(facts) => {
                 let mut pool = plain::guesses(&mut self.terms, system, true);
                 pool.extend(builtin::exclusion(system));
@@ -930,12 +942,16 @@ impl Search<'_, '_> {
             }
             phase.ends("focusing");
             let names = std::mem::take(&mut self.names);
-            let broken = self.broken(&start, &mut cases, (&pool, &alive, &proving), overflow, (plan.say != Say::Names).then_some((&names, plan.say == Say::Steps)));
+            let broken = self.broken(&start, &mut cases, (&pool, &alive, &proving), overflow, (plan.say != Say::Names).then_some((&names, plan.say)));
             self.names = names;
             phase.ends("checking the claims");
             let broken = broken?;
             if broken.is_empty() {
                 break;
+            }
+            if plan.say == Say::Every {
+                // The rest was not asked, so nothing counts as proved.
+                return Err(Halt::Failed("the given facts do not all hold".into()));
             }
             for (g, failure) in broken {
                 proving[g] = false;
@@ -958,7 +974,8 @@ impl Search<'_, '_> {
                 failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None });
             }
         }
-        let builtins = if matches!(plan.source, Source::Witnessed(..) | Source::Checked(..)) { self.builtins(&start, &cases, &pool, &alive, &proving, overflow)? } else { Vec::new() };
+        self.leans = plan.reduce.filter(|_| system.partial()).map(|_| Leans::default());
+        let builtins = if matches!(plan.source, Source::Witnessed(..) | Source::Checked(..)) { self.builtins(&start, &cases, &pool, &alive, &proving, overflow, !matches!(&plan.source, Source::Checked(_, _, about) if !about.contains(&Id::Deadlock)))? } else { Vec::new() };
         let open = if builtins.is_empty() {
             self.open(&start, &cases, &alive, &proving)?
         } else {
@@ -971,8 +988,9 @@ impl Search<'_, '_> {
                 case.given.extend(&case.flip_bounds);
             }
             let names = std::mem::take(&mut self.names);
+            let leaned = self.leans.take().filter(|_| !builtins.is_empty()).map(|l| l.on);
             let meter = Meter::new(most, self.meter.guard());
-            let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open, meter: &meter };
+            let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open, leaned: leaned.as_ref(), meter: &meter };
             let facts = reduce::facts(self, &names, &kept);
             self.names = names;
             Some(facts?)
@@ -1876,22 +1894,22 @@ impl Search<'_, '_> {
         case.before[k].iter().flatten().any(|t| self.terms.as_bool(*t) != Some(true))
     }
 
-    /// The goals that do not follow. With `names`, each says at which
-    /// step, unless a claim is among them and the flag beside the names is unset.
+    /// The goals that do not follow. With `names`, each says at which step, unless the attempt ends at
+    /// the first of them.
     pub fn broken(
         &mut self,
         start: &Case,
         cases: &mut [Case],
         (pool, alive, proving): (&[Fact], &[bool], &[bool]),
         overflow: Overflow,
-        names: Option<(&Names, bool)>,
+        names: Option<(&Names, Say)>,
     ) -> Result<Vec<(usize, Failure)>, Halt> {
         let mut out: BTreeMap<usize, Failure> = BTreeMap::new();
         let mut at: BTreeMap<usize, usize> = BTreeMap::new();
         let ends: Vec<T> = self.system.start_sites.iter().filter(|s| s.kind.ends()).map(|s| s.when).collect();
         let mut z3 = self.solver()?;
         let mut asked_ahead = false;
-        let first = matches!(names, Some((_, false)));
+        let first = names.map(|(_, say)| say).filter(|say| *say != Say::Steps);
         'all: for n in 0..=cases.len() {
             if !asked_ahead && z3.missed() {
                 self.terms.settle();
@@ -1918,13 +1936,13 @@ impl Search<'_, '_> {
                 let mut real = step.is_none() && !self.system.start_drawn;
                 // It fails only if nothing but what the proof looks at counts.
                 let mut unfound = false;
-                let verdict = if case.lens(g).is_some() {
+                let verdict = if self.singly(case, g) {
                     (ready, told, held) = (false, false, None);
                     let lost: BTreeSet<usize> = out.keys().copied().collect();
                     let others = self.against(case, g, alive, proving, &lost);
                     let (mut verdict, mut used) = self.focused(&mut z3, case, g, &others)?;
                     // A lemma focused only on earlier lemmas falls back to mutual induction if needed.
-                    if verdict != Verdict::Unsat && goal.lemma && goal.by.is_none() && self.goals[g + 1..].iter().any(|h| h.lemma) {
+                    if verdict != Verdict::Unsat && case.lens(g).is_some() && goal.lemma && goal.by.is_none() && self.goals[g + 1..].iter().any(|h| h.lemma) {
                         if let Some(step) = step {
                             let built = self.terms.len();
                             if let Some(wide) = self.focus_one((step, &mut cases[n - 1]), g, (pool, alive), overflow, Among::All)? {
@@ -1958,7 +1976,7 @@ impl Search<'_, '_> {
                     }
                     if grouped.insert(g) {
                         let open = |h: &usize| proving[*h] && !out.contains_key(h) && case.claims[*h].is_some_and(|t| self.terms.as_bool(t) != Some(true));
-                        let like = |h: &usize| (*h == g || self.alike(g, *h)) && case.lens(*h).is_none() && self.covers[*h].is_none() == self.covers[g].is_none();
+                        let like = |h: &usize| (*h == g || self.alike(g, *h)) && !self.singly(case, *h) && self.covers[*h].is_none() == self.covers[g].is_none();
                         let all: Vec<usize> = order.iter().copied().filter(|h| open(h) && like(h)).collect();
                         sure.extend(self.together(&mut z3, case, &all, &mut declared)?);
                         grouped.extend(all);
@@ -2017,15 +2035,15 @@ impl Search<'_, '_> {
                         at.insert(g, n);
                     }
                     out.insert(g, failure);
-                    if first && !goal.helper {
+                    if first == Some(Say::Every) || first.is_some() && !goal.helper {
                         break 'all;
                     }
                 }
             }
         }
         let lost: BTreeSet<usize> = out.keys().copied().collect();
-        let abandoned = |claims: bool| !claims && out.keys().any(|g| !self.goals[*g].helper);
-        if let Some((names, _)) = names.filter(|(_, claims)| !abandoned(*claims)) {
+        let abandoned = |say: Say| say == Say::Every || say == Say::First && out.keys().any(|g| !self.goals[*g].helper);
+        if let Some((names, _)) = names.filter(|(_, say)| !abandoned(*say)) {
             for (g, failure) in &mut out {
                 let Some((case, claim)) = at.get(g).and_then(|n: &usize| {
                     let case = if *n == 0 { start } else { &cases[*n - 1] };

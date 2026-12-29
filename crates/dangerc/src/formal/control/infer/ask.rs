@@ -33,11 +33,11 @@ impl Search<'_, '_> {
     /// Whether `claims` all follow from `hypotheses`, asked of a solver that keeps nothing else.
     /// `Unsat` says that they do.
     pub(super) fn follow(&self, z3: &mut Solver, hypotheses: &[T], claims: &[T], effort: Ask) -> Result<Verdict, Halt> {
-        Ok(self.asked(z3, hypotheses, claims, effort)?.0)
+        Ok(self.asked(z3, hypotheses, claims, effort, &mut 0)?.0)
     }
 
-    /// Also returns the terms that the solver knows by name.
-    fn asked(&self, z3: &mut Solver, hypotheses: &[T], claims: &[T], effort: Ask) -> Result<(Verdict, Set), Halt> {
+    /// Also returns the terms that the solver knows by name. `from` is what settled the last such question.
+    fn asked(&self, z3: &mut Solver, hypotheses: &[T], claims: &[T], effort: Ask, from: &mut usize) -> Result<(Verdict, Set), Halt> {
         z3.reset()?;
         let mut declared = Set::default();
         self.assume(z3, hypotheses, &mut declared)?;
@@ -47,7 +47,7 @@ impl Search<'_, '_> {
         }
         let broken: Vec<String> = claims.iter().map(|t| format!("(not {})", self.terms.text(*t))).collect();
         z3.send(&format!("{text}(assert (or false {}))\n", broken.join(" ")))?;
-        Ok((z3.check_alone(effort, self.meter)?, declared))
+        Ok((z3.check_alone_from(effort, from, self.meter)?, declared))
     }
 
     /// Whether the claim follows from what is `known` and from `others`. It starts from `known`
@@ -76,6 +76,19 @@ impl Search<'_, '_> {
         Ok((Verdict::Unsat, whole.then_some(used)))
     }
 
+    /// Whether `claim` follows from a few of `others`, and those that were tried. `Unknown` says that all
+    /// have to be asked at once.
+    pub(super) fn by_few(&mut self, z3: &mut Solver, others: &[T], claim: T) -> Result<(Verdict, Vec<T>), Halt> {
+        let (mut used, mut left) = (Vec::new(), parts(&self.terms, others));
+        for part in parts(&self.terms, &[claim]) {
+            let verdict = self.pursued(z3, &mut used, &mut left, &Default::default(), part, &[])?;
+            if verdict != Verdict::Unsat {
+                return Ok((verdict, used));
+            }
+        }
+        Ok((Verdict::Unsat, used))
+    }
+
     /// Whether a few hypotheses prove `claim`. They stay in `used`, since they may serve again. A
     /// question that is hard as a whole is split into cases. `Sat` says that some state agrees with
     /// every hypothesis and not with the claim, and `Unknown` that all have to be asked at once.
@@ -83,9 +96,10 @@ impl Search<'_, '_> {
         let mut cases = vec![Vec::new()];
         let mut whole = true;
         let mut rounds = 0;
+        let mut from = 0;
         while let Some(case) = cases.last() {
             let effort = if whole { Ask::Short } else { Ask::Full };
-            let (verdict, declared) = self.asked(z3, &[used, &case[..]].concat(), &[claim], effort)?;
+            let (verdict, declared) = self.asked(z3, &[used, &case[..]].concat(), &[claim], effort, &mut from)?;
             match verdict {
                 Verdict::Unsat => {
                     cases.pop();

@@ -554,7 +554,8 @@ one that is broken itself, which is settled first, since a claim that breaks
 is not assumed by the round that proves the rest again. `DANGER_PROVE_JOBS` (2 by default) proves that
 many cases at once, and `DANGER_PROVE_TRACE=1` prints a line for each. It also prints one for each question to z3
 and for each attempt at a proof: where its facts come from, how many claims it leaves open, and the work
-and time it took. An attempt that spends its whole limit is where a slow proof loses its time.
+and time it took. An attempt that spends its whole limit is where a slow proof loses its time. A line that
+starts with `open:` names a claim that an attempt could not prove, and the step at which it failed.
 
 A proof by cases also answers for the built-in claims. `panic` and `overflow`
 are proved when no step of any case can panic or overflow, from a state where
@@ -640,6 +641,10 @@ the last such arm, or 0. Only the prover keeps that message, so an `invariant` c
 guesses that the prover makes by itself. Where a panic, an overflow or a stuck state is left open,
 the prover works back from it, as for a declared claim, to facts that rule it out. These facts are proved
 together with the plain guesses, and `--check` fails if they no longer hold or no longer suffice.
+Where the plain guesses took long to find, the few that count are saved here too.
+
+`open;` in the block of such a claim, or of a `property`, says that a long search found no proof of it. A
+check does not search again once all that it cannot prove from the file is marked so. `danger prove lock.dg` does.
 
 `proof [torn] exclusion { .. }` is a proof of the variant `torn`. `hold CAP;`
 says that the proof keeps `CAP` at the model's value. `given overflow;` says

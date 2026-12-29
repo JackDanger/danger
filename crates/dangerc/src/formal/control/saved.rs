@@ -131,6 +131,8 @@ pub struct Block {
     /// The claims without which the proof says nothing. It is only compared with what a proof rests on.
     pub given: Vec<String>,
     pub facts: Vec<Fact>,
+    /// The prover found no proof of this built-in claim or property, so a check looks for none.
+    pub open: bool,
     /// The solver that checked it, if the file says so.
     pub solver: Option<String>,
 }
@@ -236,6 +238,7 @@ impl Book {
                 match &tokens[at..end] {
                     [word, name] if word.is("hold") && name.is_ident() => block.held.push(name.text.clone()),
                     [word, name] if word.is("given") && name.is_ident() => block.given.push(name.text.clone()),
+                    [word] if word.is("open") => block.open = true,
                     [word, ..] if word.is("fact") && count == MOST_FACTS => {
                         book.problems.push((first.line, format!("only the first {MOST_FACTS} facts are read")));
                     }
@@ -246,7 +249,7 @@ impl Book {
                         }
                         Err(why) => book.problems.push((first.line, why)),
                     },
-                    _ => book.problems.push((first.line, format!("expected `fact EXPR;`, `hold PARAM;` or `given CLAIM;`, found `{}`", first.text))),
+                    _ => book.problems.push((first.line, format!("expected `fact EXPR;`, `hold PARAM;`, `given CLAIM;` or `open;`, found `{}`", first.text))),
                 }
                 at = if tokens.get(end).is_some_and(|t| t.is(";")) { end + 1 } else { end };
             }
@@ -275,6 +278,9 @@ impl Book {
             for claim in &block.given {
                 out.push_str(&format!("    given {claim};\n"));
             }
+            if block.open {
+                out.push_str("    open;\n");
+            }
             for fact in &block.facts {
                 out.push_str(&format!("    fact {};\n", fact.text));
             }
@@ -291,6 +297,7 @@ impl Book {
             let all = seeds.get_or_insert_with(Seeds::default);
             all.held.extend(block.held.iter().cloned());
             all.solvers.extend(block.solver.iter().cloned());
+            all.open.extend(block.open.then(|| block.claim.clone()));
             all.claims.entry(block.claim.clone()).or_default().extend(block.given.iter().cloned());
             if BUILT_IN.contains(&block.claim.as_str()) {
                 all.beside.entry(block.claim.clone()).or_default().extend(block.facts.iter().cloned());
@@ -325,6 +332,8 @@ pub struct Seeds {
     /// What the claims that every program makes need beyond the plain guesses, which prove these facts
     /// together with them.
     pub beside: ByClaim,
+    /// Those of them, and the properties, that the last search left open.
+    pub open: BTreeSet<String>,
     pub held: BTreeSet<String>,
     /// Each claim that the file has a proof of, and what it says the proof rests on.
     pub claims: BTreeMap<String, BTreeSet<String>>,
@@ -439,7 +448,7 @@ fn header(tokens: &[Token], at: usize) -> Option<(Block, usize)> {
         at += 1;
     }
     let claim = tokens.get(at).filter(|t| t.is_ident())?.text.clone();
-    tokens.get(at + 1)?.is("{").then(|| (Block { variants: sorted(&variants), claim, held: Vec::new(), given: Vec::new(), facts: Vec::new(), solver: None }, at + 1))
+    tokens.get(at + 1)?.is("{").then(|| (Block { variants: sorted(&variants), claim, held: Vec::new(), given: Vec::new(), facts: Vec::new(), open: false, solver: None }, at + 1))
 }
 
 /// The end of the statement at `at`: its `;`, or the bracket that closes the block around it.

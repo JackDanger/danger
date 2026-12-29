@@ -37,6 +37,8 @@ pub struct Kept<'k> {
     pub alive: &'k [bool],
     pub proving: &'k [bool],
     pub open: &'k BTreeSet<(u32, Kind)>,
+    /// The facts that rule out the panics and overflows, if that is known.
+    pub leaned: Option<&'k BTreeSet<usize>>,
     /// What finding a few may cost. It takes nothing from the search, and the proof stands without it.
     pub meter: &'k Meter,
 }
@@ -47,6 +49,8 @@ pub struct Written {
     /// Those that each claim needs, by the claim's place among the goals. Nothing if the meter ended
     /// the search for them at once.
     pub few: Option<BTreeMap<usize, Vec<String>>>,
+    /// Those that rule out each panic and overflow that the proof does.
+    pub sites: Vec<String>,
     /// Every one, the shortest first.
     pub all: Vec<String>,
     /// Those of the search that all claims need together.
@@ -63,7 +67,7 @@ impl Kept<'_> {
 
 /// The facts that each claim needs. Where the meter ends the search early, more than it needs.
 pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Result<Written, Halt> {
-    let claims: Vec<usize> = (0..search.goals.len()).filter(|g| !search.goals[*g].helper).collect();
+    let claims: Vec<usize> = (0..search.goals.len()).filter(|g| !search.goals[*g].helper && !search.goals[*g].given).collect();
     if !kept.alive.contains(&true) && !search.goals.iter().zip(kept.proving).any(|(goal, proving)| *proving && goal.helper) {
         return Ok(Written { few: Some(claims.into_iter().map(|g| (g, Vec::new())).collect()), ..Written::default() });
     }
@@ -75,6 +79,8 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
         text.insert(Item::Goal(g), goal.name.to_owned());
     }
     let wanted: BTreeSet<Item> = claims.iter().map(|g| Item::Goal(*g)).collect();
+    let leaned: BTreeSet<Item> = kept.leaned.into_iter().flatten().map(|k| Item::Fact(*k)).collect();
+    let wanted: BTreeSet<Item> = wanted.into_iter().chain(leaned.iter().copied()).collect();
     let every: BTreeSet<Item> = text.keys().copied().chain(wanted.iter().copied()).collect();
     let ranges = text.keys().filter_map(|i| if let Item::Fact(k) = i { written::ranges(&search.terms, search.system, names, &kept.pool[*k]) } else { None });
     let mut all: Vec<String> = text.values().cloned().chain(ranges).collect::<BTreeSet<_>>().into_iter().collect();
@@ -83,14 +89,20 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     let mut needs = match grown(search, kept, &every, &wanted, &text, &mut unsaid) {
         Ok(needs) => needs,
         Err(Halt::Clock) => return Err(Halt::Clock),
-        Err(_) => return Ok(Written { all, unsaid, ..Written::default() }),
+        Err(halt) => {
+            if super::super::solver::tracing() {
+                let about = unsaid.as_ref().map_or_else(String::new, |(claim, about)| format!(": `{claim}` needs to know {about}"));
+                eprintln!("danger prove: no few facts to save, {halt}{about}");
+            }
+            return Ok(Written { all, unsaid, ..Written::default() });
+        }
     };
     let whole = |needs: &[Need<'_>]| {
         let places = needs.iter().filter(|n| n.owner.is_none()).flat_map(|n| &n.used);
         reached(needs, wanted.iter().chain(places).copied().collect())
     };
     let mut few = whole(&needs);
-    let mut order: Vec<Item> = few.iter().copied().filter(|i| text.contains_key(i)).collect();
+    let mut order: Vec<Item> = few.iter().copied().filter(|i| text.contains_key(i) && !leaned.contains(i)).collect();
     order.sort_by_key(|i| (std::cmp::Reverse(text[i].len()), *i));
     // What a claim needs of many facts, it needs of fewer. So one that stays now stays for good, and
     // several are tried at a time. Of those that can go only the first does, as the next may need it.
@@ -122,8 +134,10 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     if let Some(first) = out.values_mut().next() {
         first.extend(loose);
     }
+    let places = needs.iter().filter(|n| n.owner.is_none()).flat_map(|n| &n.used).chain(&leaned).copied().collect();
+    let sites = merged(reached(&needs, places).iter().filter_map(|i| text.get(i).cloned()).collect());
     let chosen = few.iter().filter_map(|i| if let Item::Fact(k) = i { Some(kept.pool[*k].clone()) } else { None }).collect();
-    Ok(Written { few: Some(out.into_iter().map(|(g, facts)| (g, merged(facts))).collect()), all, chosen, unsaid: None })
+    Ok(Written { few: Some(out.into_iter().map(|(g, facts)| (g, merged(facts))).collect()), sites, all, chosen, unsaid: None })
 }
 
 /// What each step rests on once `item` is gone, and with it every fact that cannot stand without
@@ -192,8 +206,9 @@ fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>,
                     let used = support(search, &mut search.guide(Alone::Any)?, kept.meter, &need, &whole, &Cost { needed, text })?.unwrap_or_default();
                     let about = used.iter().find_map(|i| if let Item::Fact(k) = i { (!text.contains_key(i)).then_some(&kept.pool[*k]) } else { None });
                     let claim = wanted.iter().find(|w| need.owner.is_none_or(|o| reached(&needs, BTreeSet::from([**w])).contains(&o)));
-                    if let (Some(fact), Some(Item::Goal(g))) = (about, claim) {
-                        *unsaid = Some((search.goals[*g].name.to_owned(), written::subject(system, fact)));
+                    if let Some(fact) = about {
+                        let name = if let Some(Item::Goal(g)) = claim { search.goals[*g].name } else { "panic" };
+                        *unsaid = Some((name.to_owned(), written::subject(system, fact)));
                     }
                     return Err(Halt::Failed("z3 did not repeat a step of the proof".into()));
                 };
@@ -207,7 +222,7 @@ fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>,
     let steps = system.transitions.iter().map(|s| (s.when.as_slice(), s.sites.as_slice()));
     let mut batch = Vec::new();
     for (place, (case, (when, sites))) in kept.all().zip([(system.starts.as_slice(), &[][..])].into_iter().chain(steps)).enumerate() {
-        for site in sites.iter().chain(&case.spilled).filter(|s| !kept.open.contains(&(s.line, s.kind))) {
+        for site in sites.iter().chain(&case.spilled).filter(|s| kept.leaned.is_none() && !kept.open.contains(&(s.line, s.kind))) {
             let base = when.iter().chain(&system.shape).chain(&case.network).copied().collect();
             batch.push(Need { owner: None, place, case, base, shown: vec![site.when], used: BTreeSet::new() });
         }
@@ -215,7 +230,9 @@ fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>,
     add(&mut needed, batch)?;
     let mut done: BTreeSet<Item> = BTreeSet::new();
     loop {
-        let fresh: Vec<Item> = needed.difference(&done).copied().collect();
+        // What was proved before needs no proof here.
+        let given = |i: &Item| matches!(i, Item::Goal(g) if search.goals[*g].given);
+        let fresh: Vec<Item> = needed.difference(&done).filter(|i| !given(i)).copied().collect();
         if fresh.is_empty() {
             return Ok(needs);
         }

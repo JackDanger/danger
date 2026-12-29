@@ -153,7 +153,7 @@ fn settle_as(
             (scalar, false)
         };
         let found = all.helpers.clone();
-        let (more, told) = both(|| beside::settle(&mut all, job.seeds), || response::settle(&job, &findings, &found));
+        let (more, (told, _)) = both(|| beside::settle(&mut all, job.seeds), || response::settle(&job, &findings, &found));
         join(program, &mut findings, more);
         findings.extend(told);
         let problems = book.iter().flat_map(|b| &b.problems);
@@ -287,6 +287,8 @@ struct Job<'j> {
     /// Name a few facts that suffice, and look for them for at most this much work.
     reduce: Option<u64>,
     search: Effort,
+    /// The given facts are only worth having if every one of them holds.
+    every: bool,
     /// What one search may spend.
     most: u64,
     /// The named parameter set, for the commands that a report prints.
@@ -297,7 +299,7 @@ struct Job<'j> {
 
 impl<'j> Job<'j> {
     fn new(module: &'j str, program: &'j Program, selected: &'j [String], budget: u64) -> Self {
-        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, most: budget, model: None, spec: false }
+        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, every: false, most: budget, model: None, spec: false }
     }
 }
 
@@ -351,6 +353,8 @@ struct Report {
     held: Vec<String>,
     /// The claims that every program makes needed facts beyond those given, or not all of those.
     more: bool,
+    /// The built-in claims that a file says are open.
+    open: BTreeSet<String>,
     /// Wordings of the facts to save that did not prove the claims again.
     refused: Vec<BTreeSet<String>>,
     /// Each fact that the last attempt started from.
@@ -365,6 +369,8 @@ struct Report {
 struct Found {
     /// A few that suffice.
     few: Option<ByClaim>,
+    /// A few that rule out each panic and overflow that the proof does.
+    sites: Vec<Fact>,
     /// As many as a file may hold.
     all: Vec<Fact>,
     /// Those that all claims need together, as the search found them.
@@ -389,9 +395,8 @@ struct Tried {
     /// Every goal that failed, the given facts after the claims.
     failed: BTreeMap<usize, infer::Failure>,
     overflows: bool,
-    /// Every claim is proved, and that rests on neither the absence of an overflow nor of a panic.
-    /// A check in `aux` code may be open: no step takes for granted that it passes.
-    outright: bool,
+    /// Every claim is proved, up to the first panic, and up to the first overflow too if this says so.
+    until: Option<bool>,
     /// What the proof used beyond the given facts.
     helpers: Vec<facts::Fact>,
     findings: Vec<Finding>,
@@ -478,9 +483,12 @@ fn sources(program: &Program) -> Vec<Token> {
     out
 }
 
-/// What a proof covers that rests on neither the absence of an overflow nor of a panic.
+/// What a proof covers. It says nothing of what comes after a panic, and an attempt at the built-in claims
+/// that may use it says no more.
 #[derive(Clone)]
 struct Outright {
+    /// It covers each run only up to the first overflow, so only an attempt that does the same may use it.
+    until: bool,
     /// The params that it held at the model's values.
     held: Vec<String>,
     /// It took messages to keep their order.
@@ -612,6 +620,8 @@ struct Attempts<'t, 'j> {
     helpers: Vec<facts::Fact>,
     /// What the claims that every program makes need beyond the plain guesses, as the source writes it.
     deeper: ByClaim,
+    /// The built-in claims that no attempt proves, where the facts of a file give all that the search did.
+    unproved: BTreeSet<String>,
     /// Such a fact that was given holds in no attempt.
     lost: bool,
     /// Wordings of the facts that did not prove the claims again.
@@ -656,13 +666,13 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeSet::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false })
     }
 
     /// The same, with these goals and with the steps of `promise` counted.
     fn promised(&self, goals: Vec<Goal<'j>>, promise: &response::Promise) -> Attempts<'t, 'j> {
         let (counts, promise) = (self.counts.clone(), Some(promise.clone()));
-        Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: self.helpers.clone(), deeper: ByClaim::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts, promise, ..*self }
+        Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: self.helpers.clone(), deeper: ByClaim::new(), unproved: BTreeSet::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts, promise, ..*self }
     }
 
     /// What the claims and `seeds` say.
@@ -684,6 +694,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let started = solver::tracing().then(Instant::now);
         let tried = self.anew(pinned, plan, overflow, seeds, meter);
         if let Some(started) = started {
+            tried.iter().flat_map(|t| &t.answers).for_each(beside::Answer::told);
             let end = match &tried {
                 Ok(tried) => format!("{} of {} claims open", tried.missed, self.goals.len()),
                 Err(halt) => format!("ends early: {halt}"),
@@ -700,8 +711,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// All that the outcome of an attempt depends on, apart from the programs that make it.
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
-        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _, deeper: _, lost: _, refused: _, outright: _, sure } = self;
-        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _, spec: _ } = job;
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _, deeper: _, unproved: _, lost: _, refused: _, outright: _, sure } = self;
+        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
         format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}", meter.left())
     }
@@ -710,7 +721,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let Job { program, selected, .. } = *self.job;
         let mut terms = Terms::default();
         let (witnesses, most) = match plan.source {
-            Source::Witnessed(_, most, _) | Source::Checked(_, most) => (true, most),
+            Source::Witnessed(_, most, _) | Source::Checked(_, most, _) => (true, most),
             Source::Sifted | Source::Eventual { .. } => (true, None),
             _ => (false, None),
         };
@@ -758,10 +769,12 @@ impl<'t, 'j> Attempts<'t, 'j> {
         }
         let given = fates.iter().filter(|(_, f)| matches!(f, Fate::Proved { .. })).count();
         let known = if matches!(&plan.source, Source::Given(facts) if facts.is_empty()) { format!("{given} saved helper facts proved again") } else { format!("{} helper facts found{}", outcome.helpers.len() + given, if self.job.reduce.is_some() { "" } else { ", which `danger prove` can cut to a few and save" }) };
+        let whole = !matches!(plan.source, Source::Sifted | Source::Demanded(..) | Source::Timed(..) | Source::Eventual { .. }) && outcome.failures.is_empty();
         let written = outcome.facts.take().unwrap_or_default();
         let read = |facts: &[String]| facts.iter().filter_map(|f| Fact::parse(f).ok()).take(MOST_FACTS).collect::<Vec<Fact>>();
         let facts = Found {
             few: written.few.map(|few| few.iter().map(|(g, facts)| (goals[*g].name.to_owned(), read(facts))).collect()),
+            sites: read(&written.sites),
             all: read(&written.all),
             chosen: written.chosen,
             unsaid: written.unsaid,
@@ -774,7 +787,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             refuted: outcome.failures.iter().filter(|(_, f)| f.real).map(|(g, f)| (*g, f.clone())).collect(),
             failed,
             overflows: outcome.open.iter().any(|(_, kind)| *kind == Kind::Overflow),
-            outright: !matches!(plan.source, Source::Sifted | Source::Demanded(..) | Source::Timed(..) | Source::Eventual { .. }) && outcome.failures.is_empty() && !outcome.open.iter().any(|(_, kind)| *kind != Kind::Ghost),
+            until: whole.then(|| overflow == Overflow::Excluded && outcome.open.iter().any(|(_, kind)| *kind == Kind::Overflow)),
             findings: report(self.job, &self.goals, &system, &outcome, overflow, &known),
             helpers: outcome.helpers.clone(),
             facts,
@@ -802,7 +815,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
             }
             for (source, share) in sources {
                 let meter = Meter::new(self.left.min(share), self.guard);
-                let wrapping = self.once(pinned, &Plan { source, say: Say::First, ..*plan }, Overflow::Wraps, seeds, &meter);
+                let say = if plan.say == Say::Every { Say::Every } else { Say::First };
+                let wrapping = self.once(pinned, &Plan { source, say, ..*plan }, Overflow::Wraps, seeds, &meter);
                 self.left -= meter.spent();
                 match wrapping {
                     Ok(wrapping) if wrapping.missed == 0 => {
@@ -817,19 +831,24 @@ impl<'t, 'j> Attempts<'t, 'j> {
         self.widened(pinned, tried, Overflow::Excluded, seeds)
     }
 
-    /// Takes note of an attempt that proved every claim outright, and of the facts that it proved with them.
+    /// Takes note of an attempt that proved every claim, and of the facts that it proved with them.
     fn note(&mut self, pinned: &[String], tried: &Tried) {
         let plain = !self.unlimited && self.promise.is_none() && self.counts.is_empty() && !self.goals.iter().any(|g| g.given);
-        if tried.outright && plain {
+        if let Some(until) = tried.until.filter(|_| plain) {
             let facts = tried.fates.iter().filter(|(_, fate)| matches!(fate, Fate::Proved { .. })).map(|(f, _)| f.text.clone()).collect();
-            self.outright.push(Outright { held: pinned.to_vec(), ordered: self.ordered, facts });
+            self.outright.push(Outright { until, held: pinned.to_vec(), ordered: self.ordered, facts });
         }
+    }
+
+    /// Whether the claims are proved with no more than `pinned` held, but only up to an overflow.
+    fn only_until(&self, pinned: &[String]) -> bool {
+        self.known(pinned, Overflow::Excluded).0.iter().any(|g| g.given) && !self.known(pinned, Overflow::Wraps).0.iter().any(|g| g.given)
     }
 
     /// The claims, `given` where an earlier attempt proved them all with no more than `pinned` held, and
     /// the facts that such attempts proved.
-    fn known(&self, pinned: &[String]) -> (Vec<Goal<'j>>, BTreeSet<String>) {
-        let covers = |o: &&Outright| !self.unlimited && o.ordered == self.ordered && o.held.iter().all(|h| pinned.contains(h));
+    fn known(&self, pinned: &[String], overflow: Overflow) -> (Vec<Goal<'j>>, BTreeSet<String>) {
+        let covers = |o: &&Outright| !self.unlimited && o.ordered == self.ordered && o.held.iter().all(|h| pinned.contains(h)) && (!o.until || overflow == Overflow::Excluded);
         let all: Vec<&Outright> = self.outright.iter().filter(covers).collect();
         let claims = self.goals.iter().map(|g| Goal { given: g.given || !all.is_empty(), ..*g }).collect();
         (claims, all.iter().flat_map(|o| o.facts.iter().cloned()).collect())
@@ -886,7 +905,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     }
 
     /// Checks the claims and `seeds` against each other, without a search.
-    fn recheck(&mut self, seeds: &Seeds, pins: &[String], reduce: Option<u64>) -> Result<Option<(Tried, Vec<String>)>, Halt> {
+    fn recheck(&mut self, seeds: &Seeds, pins: &[String], reduce: Option<u64>, say: Say) -> Result<Option<(Tried, Vec<String>)>, Halt> {
         let held: Vec<String> = seeds.held.iter().filter(|h| self.job.program.params.iter().any(|p| p.name == **h)).cloned().collect();
         let contexts = if !held.is_empty() {
             vec![held]
@@ -895,7 +914,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         } else {
             vec![Vec::new(), pins.to_vec()]
         };
-        let plan = Plan { source: Source::Given(Vec::new()), reduce, say: Say::Steps };
+        let plan = Plan { source: Source::Given(Vec::new()), reduce, say };
         let mut best: Option<(Tried, Vec<String>)> = None;
         for held in contexts {
             let share = self.left / 4;
@@ -1096,7 +1115,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn beside<'p>(&self, carried: &[Goal<'j>], next: &[Goal<'j>], attempts: &[(&'p [String], Plan)], seeds: Option<&Seeds>) -> VecDeque<Result<(Best<'p>, u64), Halt>> {
         let alone = |goal: Goal<'j>| {
             let goals = carried.iter().copied().chain([goal]).collect();
-            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts: self.counts.clone(), promise: None, ..*self };
+            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeSet::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts: self.counts.clone(), promise: None, ..*self };
             own.first(attempts, seeds).map(|(best, _)| (best, own.left))
         };
         if let [goal] = next {
@@ -1191,7 +1210,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             let held = attempts.iter().map(|(pinned, _)| *pinned).find(|pinned| *holds != pinned.is_empty()).unwrap_or(&[]);
             let helpers = if few.values().all(Vec::is_empty) { tried.helpers.clone() } else { Vec::new() };
             let given = Plan { source: Source::Given(helpers), reduce: self.job.reduce, say: Say::Steps };
-            let mut own = Attempts { goals: beside, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts: self.counts.clone(), promise: None, ..*self };
+            let mut own = Attempts { goals: beside, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeSet::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts: self.counts.clone(), promise: None, ..*self };
             own.left = self.left / (open.len() as u64 + 1);
             let before = own.left;
             let best = match own.attempt(held, &given, Some(&known), before.min(self.job.most)) {
@@ -1232,7 +1251,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             refuted: BTreeMap::new(),
             failed: BTreeMap::new(),
             overflows: false,
-            outright: false,
+            until: None,
             helpers: Vec::new(),
             findings,
             facts: Found::default(),
@@ -1244,11 +1263,11 @@ impl<'t, 'j> Attempts<'t, 'j> {
 
     /// The proof that `facts` alone give, or the claims that they leave open. It names none if its
     /// work ran out first.
-    fn again(&mut self, facts: &[Fact], held: &[String], reduce: Option<u64>) -> Result<Result<Tried, Vec<String>>, Halt> {
+    fn again(&mut self, facts: &[Fact], held: &[String], reduce: Option<u64>, say: Say) -> Result<Result<Tried, Vec<String>>, Halt> {
         let mut seeds = Seeds { held: held.iter().cloned().collect(), ..Seeds::default() };
         seeds.add(facts);
         self.left = self.job.budget;
-        let found = self.recheck(&seeds, &[], reduce)?;
+        let found = self.recheck(&seeds, &[], reduce, say)?;
         let open = |tried: &Tried| tried.failed.keys().filter_map(|g| self.goals.get(*g)).map(|g| g.name.to_owned()).collect();
         Ok(match found {
             Some((tried, _)) if tried.missed == 0 => Ok(tried),
@@ -1267,14 +1286,14 @@ impl<'t, 'j> Attempts<'t, 'j> {
             // The file says them of every process of a set where it can. What was suggested stays as it is.
             let suggested = self.job.seeds.is_some_and(|s| s.facts.iter().any(|f| f.tried));
             for wide in if suggested { Vec::new() } else { command::wider(self.job.program, few) } {
-                if let Ok(tried) = self.again(&together(&wide), held, None)? {
+                if let Ok(tried) = self.again(&together(&wide), held, None, Say::Every)? {
                     if tried.fates.iter().all(|(_, fate)| matches!(fate, Fate::Proved { .. })) {
                         return Ok(Ok((wide, tried.findings)));
                     }
                 }
                 self.refused.push(texts(&wide));
             }
-            if let Ok(tried) = self.again(&together(few), held, None)? {
+            if let Ok(tried) = self.again(&together(few), held, None, Say::Steps)? {
                 return Ok(Ok((few.clone(), tried.findings)));
             }
         }
@@ -1282,14 +1301,14 @@ impl<'t, 'j> Attempts<'t, 'j> {
             return Ok(Err(format!("the proof of `{claim}` needs to know {about}, and no fact in a file can say that")));
         }
 
-        let whole = match self.again(&found.all, held, self.job.reduce)? {
+        let whole = match self.again(&found.all, held, self.job.reduce, Say::Steps)? {
             Ok(whole) => whole,
             Err(open) if open.is_empty() => return Ok(Err(format!("checking the {} facts that the search found, as a file states them, reaches the work limit", found.all.len()))),
             Err(open) => return Ok(Err(format!("{} {} not proved again from the {} facts that the search found, as a file states them", names(&open), if open.len() == 1 { "is" } else { "are" }, found.all.len()))),
         };
         let first = self.goals.first().map(|g| g.name.to_owned()).unwrap_or_default();
         for facts in whole.facts.few.into_iter().chain([ByClaim::from([(first, whole.facts.all)])]) {
-            if let Ok(tried) = self.again(&together(&facts), held, None)? {
+            if let Ok(tried) = self.again(&together(&facts), held, None, Say::Steps)? {
                 return Ok(Ok((facts, tried.findings)));
             }
         }
@@ -1390,9 +1409,11 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
             all.helpers.clear();
         }
         let seeds = kept.as_ref().or(job.seeds);
-        let (more, told) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found));
+        let (more, (told, tired)) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found));
         join(job.program, &mut report.findings, more);
         let deeper = std::mem::take(&mut all.deeper);
+        report.open = std::mem::take(&mut all.unproved);
+        report.open.extend(tired);
         report.refused = std::mem::take(&mut all.refused);
         report.more = !deeper.is_empty() || all.lost;
         if let Some(facts) = report.facts.as_mut() {
@@ -1408,7 +1429,7 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
 /// engine proves the declared ones.
 fn alongside(job: &Job<'_>) -> Vec<Finding> {
     let mut findings = Attempts::new(job).map_or_else(|_| Vec::new(), |mut all| beside::settle(&mut all, None));
-    findings.extend(response::settle(job, &findings, &[]));
+    findings.extend(response::settle(job, &findings, &[]).0);
     races::within(job.program, &mut findings);
     findings
 }
@@ -1419,7 +1440,7 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         return in_order(all);
     }
     let job = all.job;
-    let bare = || Report { findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), more: false, refused: Vec::new(), fates: Vec::new(), offer: None, next: None };
+    let bare = || Report { findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), more: false, open: BTreeSet::new(), refused: Vec::new(), fates: Vec::new(), offer: None, next: None };
     let mut report = if all.goals.is_empty() && job.seeds.is_none_or(|s| s.facts.is_empty()) {
         bare()
     } else {
@@ -1474,7 +1495,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     let split = job.seeds.filter(|_| job.search != Effort::None).and_then(|s| all.adapted(s));
     if let Some(seeds) = job.seeds {
         for seeds in [Some(seeds), split.as_ref()].into_iter().flatten() {
-            let Some((mut tried, mut held)) = all.recheck(seeds, &pins, job.reduce)? else { continue };
+            let Some((mut tried, mut held)) = all.recheck(seeds, &pins, job.reduce, if job.every { Say::Every } else { Say::Steps })? else { continue };
             let proved = tried.missed == 0;
             if proved && seeds.held.is_empty() && held.len() > 1 {
                 // Greedily unpin range-only params first, then structural params, when `seeds.held` did not fix them.
@@ -1499,7 +1520,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 }
             }
             if proved || job.search == Effort::None {
-                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, unsaved: None, held, more: false, refused: Vec::new(), fates: tried.fates, offer: None, next: None };
+                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, unsaved: None, held, more: false, open: BTreeSet::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None };
                 if proved && job.reduce.is_some() {
                     match all.kept(&tried.facts, &report.held)? {
                         Ok((facts, _)) => report.facts = Some(facts),
@@ -1556,7 +1577,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     if best.is_none() && job.search == Effort::Full {
         all.left = all.left.max(job.budget / 2);
         let started = match fallback.take() {
-            None => all.recheck(&Seeds::default(), &pins, None)?.map(|(tried, _)| tried),
+            None => all.recheck(&Seeds::default(), &pins, None, Say::Steps)?.map(|(tried, _)| tried),
             started => started,
         };
         let started = started.or_else(|| alone.then(|| all.nothing(&refusals.join("; "))));
@@ -1656,7 +1677,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     }
     let Some((mut tried, pinned)) = best else {
         return match fallback {
-            Some(tried) => Ok(Report { findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held: Vec::new(), more: false, refused: Vec::new(), fates: tried.fates, offer: None, next: None }),
+            Some(tried) => Ok(Report { findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held: Vec::new(), more: false, open: BTreeSet::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None }),
             None => Err(Halt::Failed(refusals.join("; "))),
         };
     };
@@ -1672,7 +1693,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         }
     }
     let mut report = Report {
-        more: false, refused: Vec::new(),
+        more: false, open: BTreeSet::new(), refused: Vec::new(),
         next: (tried.missed > 0).then_some(line),
         offer,
         proved: tried.missed == 0,
@@ -1918,7 +1939,7 @@ pub(super) fn findings(program: &Program, budget: u64) -> Vec<Finding> {
     let mut all = Attempts::new(&job).unwrap();
     let mut out = search(&mut all).map_or_else(|_| Vec::new(), |r| r.findings);
     join(program, &mut out, beside::settle(&mut all, None));
-    let told = response::settle(&job, &out, &all.helpers);
+    let (told, _) = response::settle(&job, &out, &all.helpers);
     out.extend(told);
     out
 }

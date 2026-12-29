@@ -87,13 +87,13 @@ fn a_claim_rests_on_what_it_names() {
 }
 
 /// The attempts at the built-in claims take the declared ones for granted only if they were proved
-/// without the absence of an overflow or a panic, and with no other param held.
+/// with no other param held, and up to no overflow that the attempt goes beyond.
 #[test]
-fn only_what_is_proved_outright_is_taken_for_granted() {
+fn only_what_is_proved_for_the_same_runs_is_taken_for_granted() {
     if !live_z3() {
         return;
     }
-    let granted = |step: &str, held: &[&str], later: &[&str]| {
+    let granted = |step: &str, held: &[&str], later: &[&str], overflow: Overflow| {
         let program = model(&format!("param N: usize = 2;
             shared x: u8 = 0;
             shared y: u8 = 0;
@@ -104,14 +104,15 @@ fn only_what_is_proved_outright_is_taken_for_granted() {
         let (held, later) = [held, later].map(|names| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>()).into();
         let tried = all.attempt(&held, &Plan { source: Source::Plain, reduce: None, say: Say::Steps }, None, BUDGET).unwrap();
         assert_eq!(tried.missed, 0, "{step}: {:?}", tried.findings);
-        let (claims, _) = all.known(&later);
+        let (claims, _) = all.known(&later, overflow);
         claims.iter().all(|g| g.given)
     };
-    assert!(granted("if v < 9 { store x = 1; }", &[], &[]));
-    assert!(granted("if v < 9 { store x = 1; }", &["N"], &["N"]));
-    assert!(!granted("if v < 9 { store x = 1; }", &["N"], &[]));
-    assert!(!granted("store x = v + 255; if v > 0 { store y = v; }", &[], &[]));
-    assert!(!granted("assert!(v < 3); if v > 2 { store y = 1; } store x = 3;", &[], &[]));
+    assert!(granted("if v < 9 { store x = 1; }", &[], &[], Overflow::Wraps));
+    assert!(granted("if v < 9 { store x = 1; }", &["N"], &["N"], Overflow::Wraps));
+    assert!(!granted("if v < 9 { store x = 1; }", &["N"], &[], Overflow::Excluded));
+    assert!(!granted("store x = v + 255; if v > 0 { store y = v; }", &[], &[], Overflow::Wraps));
+    assert!(granted("store x = v + 255; if v > 0 { store y = v; }", &[], &[], Overflow::Excluded));
+    assert!(granted("assert!(v < 3); if v > 2 { store y = 1; } store x = 3;", &[], &[], Overflow::Wraps));
 }
 
 /// A claim may hold because of a process that the proof does not look at, so that none of the others

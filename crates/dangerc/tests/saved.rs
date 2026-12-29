@@ -653,6 +653,10 @@ fn what_a_built_in_claim_needs_beside_mailboxes_is_found_and_saved() {
     assert!(dir.prove(&["--check"], 0).contains("is current"));
     dir.write("m.proof", &format!("{}proof panic {{\n    fact WINDOW >= 0;\n}}\n", proof.split("proof panic {").next().unwrap()));
     assert!(dir.prove(&["--check"], 2).contains("does not hold what `panic`"));
+    let open: String = ["panic", "overflow", "deadlock"].iter().map(|c| format!("proof {c} {{\n    open;\n}}\n")).collect();
+    dir.write("m.proof", &format!("{}{open}", proof.split("proof panic {").next().unwrap()));
+    let (_, text) = dir.run("prove", &["--check"]);
+    assert!(text.contains("`panic` is not proved"), "a check does not look for what the file says is open: {text}");
     dir.write("m.dg", &MAILBOX_WINDOW.replace("seq - got <= WINDOW", "seq - got < WINDOW"));
     let (_, text) = dir.run("prove", &[]);
     assert!(!text.contains("`panic`: proved"), "{text}");

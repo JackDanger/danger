@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use super::super::term::Set;
 use super::super::solver::{Alone, Halt, Meter, Solver, Verdict};
 use super::ask::Question;
-use super::{Case, Kind, Search, Site};
+use super::{Case, Kind, Say, Search, Site};
 
 /// The most questions at a time.
 const MOST: usize = 8;
@@ -27,8 +27,8 @@ pub(super) struct Checked<'c> {
     pub all: &'c [&'c Case],
     pub alive: &'c [bool],
     pub proving: &'c [bool],
-    /// Whether the check ends at the first claim that fails.
-    pub first: bool,
+    /// Whether the check ends at the first claim that fails, or fact too.
+    pub first: Option<Say>,
 }
 
 /// The places where one step may overflow or panic, or the start.
@@ -57,8 +57,8 @@ impl Search<'_, '_> {
     pub(super) fn ask_ahead(&self, checked: &Checked<'_>, from: usize) {
         let mut errands: Vec<Errand> = Vec::new();
         for (place, case) in checked.all.iter().enumerate().skip(from) {
-            let open = |g: &usize| checked.proving[*g] && case.claims[*g].is_some_and(|t| self.terms.as_bool(t) != Some(true));
-            let (apart, together): (Vec<usize>, Vec<usize>) = self.order(case).into_iter().filter(open).partition(|g| case.lens(*g).is_some());
+            let open = |g: &usize| checked.proving[*g] && !self.goals[*g].given && case.claims[*g].is_some_and(|t| self.terms.as_bool(t) != Some(true));
+            let (apart, together): (Vec<usize>, Vec<usize>) = self.order(case).into_iter().filter(open).partition(|g| self.singly(case, *g));
             let (own, together): (Vec<usize>, Vec<usize>) = together.into_iter().partition(|g| self.goals[*g].by.is_some());
             errands.extend((!together.is_empty()).then_some(Errand { place, goals: together }));
             errands.extend(own.into_iter().map(|g| Errand { place, goals: vec![g] }));
@@ -187,6 +187,32 @@ impl Search<'_, '_> {
         });
     }
 
+    /// Asks for each pair whether its claim follows from `given` and its own hypotheses.
+    pub(super) fn each_ahead(&mut self, given: &[super::T], asked: &[(Vec<super::T>, super::T)]) {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(asked.len());
+        if workers < 2 {
+            return;
+        }
+        self.terms.settle();
+        let meter = Meter::new(self.meter.left(), self.meter.guard());
+        let (own, next) = (self.apart(&meter), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| -> Result<(), Halt> {
+                    let mut z3 = own.solver()?;
+                    while let Some((more, claim)) = asked.get(next.fetch_add(1, Relaxed)) {
+                        z3.reset()?;
+                        let mut declared = Set::default();
+                        let all: Vec<super::T> = given.iter().chain(more).copied().collect();
+                        own.assume(&mut z3, &all, &mut declared)?;
+                        own.refute(&mut z3, &[*claim], &mut declared)?;
+                    }
+                    Ok(())
+                });
+            }
+        });
+    }
+
     /// A search for the same claims that shares nothing that changes.
     fn apart<'m>(&'m self, meter: &'m Meter) -> Search<'m, 'm> {
         Search {
@@ -204,6 +230,7 @@ impl Search<'_, '_> {
             unknown: Set::default(),
             rested: Default::default(),
             heard: Vec::new(),
+            leans: None,
         }
     }
 
@@ -211,7 +238,7 @@ impl Search<'_, '_> {
     fn glance(&self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, failed: &[AtomicUsize], meter: &Meter) -> Result<(), Halt> {
         let Checked { all, alive, proving, .. } = *checked;
         let case = all[errand.place];
-        let Some(&g) = errand.goals.first().filter(|g| case.lens(**g).is_none()) else { return Ok(()) };
+        let Some(&g) = errand.goals.first().filter(|g| !self.singly(case, **g)) else { return Ok(()) };
         z3.reset()?;
         let mut declared = Set::default();
         self.assume(z3, &self.against(case, g, alive, proving, &BTreeSet::new()), &mut declared)?;
@@ -239,7 +266,7 @@ impl Search<'_, '_> {
         let (mut grouped, mut sure) = (BTreeSet::new(), BTreeSet::new());
         for &g in &open {
             let Some(claim) = case.claims[g] else { continue };
-            let verdict = if case.lens(g).is_some() {
+            let verdict = if self.singly(case, g) {
                 let others = self.against(case, g, alive, proving, &BTreeSet::new());
                 self.focused(z3, case, g, &others)?.0
             } else {
@@ -265,7 +292,7 @@ impl Search<'_, '_> {
             };
             if verdict != Verdict::Unsat {
                 failed[g].fetch_min(errand.place, Relaxed);
-                if first && !self.goals[g].helper {
+                if first == Some(Say::Every) || first.is_some() && !self.goals[g].helper {
                     end.fetch_min(errand.place, Relaxed);
                 }
             }
@@ -273,9 +300,19 @@ impl Search<'_, '_> {
         Ok(())
     }
 
-    /// Asks about a claim that has a view of its own of the step.
+    /// Whether a claim is asked by itself, from few hypotheses on. In a program with messages all of them
+    /// together are many.
+    pub(super) fn singly(&self, case: &Case, g: usize) -> bool {
+        case.lens(g).is_some() || (!self.system.world.mail.families.is_empty() && self.covers[g].is_none())
+    }
+
+    /// Asks about a claim that has a view of its own of the step, or none where the step has many hypotheses.
     pub(super) fn focused(&mut self, z3: &mut Solver, case: &Case, g: usize, others: &[super::T]) -> Result<(Verdict, Option<Vec<super::T>>), Halt> {
-        let (Some(l), Some(t)) = (case.lens(g), case.claims[g]) else { return Ok((Verdict::Unknown, None)) };
+        let Some(t) = case.claims[g] else { return Ok((Verdict::Unknown, None)) };
+        let Some(l) = case.lens(g) else {
+            let skolems = case.chosen.get(g).map_or(&[][..], |c| &c.skolems);
+            return self.judged(z3, &Question { known: &case.given, others, stated: &[], lemmas: &[], claim: t, skolems });
+        };
         let known: Vec<super::T> = case.given.iter().chain(&l.known[g]).copied().collect();
         let [stated, lemmas] = [&l.stated, &l.known].map(|all| all.iter().flatten().copied().collect::<Vec<super::T>>());
         self.judged(z3, &Question { known: &known, others, stated: &stated, lemmas: &lemmas, claim: l.claim.unwrap_or(t), skolems: &case.chosen[g].skolems })

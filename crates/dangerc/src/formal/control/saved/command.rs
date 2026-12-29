@@ -596,7 +596,7 @@ fn by_search(request: &Request, source: &crate::Source, run: &crate::Invocation,
     concluded(request, &mut out, program, findings);
     let blocks: Vec<Block> = goals
         .iter()
-        .map(|g| Block { variants: super::sorted(&request.variants), claim: (*g).clone(), held: held.clone(), given: Vec::new(), facts: Vec::new(), solver: Some(super::SEARCH.into()) })
+        .map(|g| Block { variants: super::sorted(&request.variants), claim: (*g).clone(), held: held.clone(), given: Vec::new(), facts: Vec::new(), open: false, solver: Some(super::SEARCH.into()) })
         .collect();
     let book = Book::load(&request.file).unwrap_or_default();
     if !request.check {
@@ -815,7 +815,8 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
         return stale(format!("{}:{}: this fact no longer holds: {}{why}", file.display(), fact.line, fact.text), Vec::new());
     }
     let names: Vec<&str> = stated(job.program).iter().map(|g| g.name).collect();
-    if let Some(gone) = seeds.claims.keys().find(|c| !names.contains(&c.as_str()) && !BUILT_IN.contains(&c.as_str())) {
+    let promised = |name: &str| job.program.properties.iter().any(|p| p.name == name);
+    if let Some(gone) = seeds.claims.keys().find(|c| !names.contains(&c.as_str()) && !promised(c) && !BUILT_IN.contains(&c.as_str())) {
         return stale(format!("{} has a proof of `{gone}`, which the program does not state", file.display()), Vec::new());
     }
     if report.held.iter().collect::<BTreeSet<_>>() != seeds.held.iter().collect() {
@@ -946,12 +947,14 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
         let lemma = program.lemmas.iter().any(|l| l.name == goal.name);
         if !lemma || !mine.is_empty() {
             let given = on.get(goal.name).into_iter().flatten().cloned().collect();
-            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine, solver: Some(super::solver()) });
+            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine, open: false, solver: Some(super::solver()) });
         }
     }
-    for name in BUILT_IN {
-        if let Some(mine) = facts.get(name) {
-            blocks.push(Block { variants: request.variants.clone(), claim: name.into(), held: report.held.clone(), given: Vec::new(), facts: mine.clone(), solver: Some(super::solver()) });
+    let none = Vec::new();
+    for name in program.properties.iter().map(|p| p.name.as_str()).chain(BUILT_IN) {
+        let open = report.open.contains(name);
+        if let Some(mine) = facts.get(name).or_else(|| open.then_some(&none)) {
+            blocks.push(Block { variants: request.variants.clone(), claim: name.into(), held: report.held.clone(), given: Vec::new(), facts: mine.clone(), open, solver: Some(super::solver()) });
         }
     }
     let blocks = in_general(request, job, blocks, &report.refused);
@@ -984,22 +987,21 @@ pub fn wider(program: &Program, facts: &ByClaim) -> Vec<ByClaim> {
     out
 }
 
-/// The same proofs with [`wider`] facts, if those still prove the claims. A wording of the declared claims
-/// that is among `refused` does not, so there only the built-in ones get another.
+/// The same proofs with [`wider`] facts for the declared claims, if those still prove the claims. A
+/// wording that is among `refused` does not.
 fn in_general(request: &Request, job: &Job<'_>, blocks: Vec<Block>, refused: &[BTreeSet<String>]) -> Vec<Block> {
     let facts: ByClaim = blocks.iter().map(|b| (b.claim.clone(), b.facts.clone())).collect();
     for mut wide in wider(job.program, &facts) {
-        let declared: ByClaim = wide.iter().filter(|(claim, _)| !BUILT_IN.contains(&claim.as_str())).map(|(c, f)| (c.clone(), f.clone())).collect();
-        if refused.contains(&super::super::texts(&declared)) {
-            wide.extend(declared.keys().map(|claim| (claim.clone(), facts[claim].clone())));
-        }
-        if super::super::texts(&wide) == super::super::texts(&facts) {
+        let declared = |all: &ByClaim| super::super::texts(&all.iter().filter(|(claim, _)| !BUILT_IN.contains(&claim.as_str())).map(|(c, f)| (c.clone(), f.clone())).collect());
+        // The others were tried where they were found.
+        wide.extend(facts.iter().filter(|(claim, _)| BUILT_IN.contains(&claim.as_str())).map(|(c, f)| (c.clone(), f.clone())));
+        if refused.contains(&declared(&wide)) || declared(&wide) == declared(&facts) {
             continue;
         }
         let written: Vec<Block> = blocks.iter().map(|b| Block { facts: wide[&b.claim].clone(), ..b.clone() }).collect();
         let book = Book { blocks: written.clone(), problems: Vec::new() };
         let seeds = book.select(&request.variants);
-        let again = Job { seeds: seeds.as_ref(), reduce: None, search: Effort::None, ..job.clone() };
+        let again = Job { seeds: seeds.as_ref(), reduce: None, search: Effort::None, every: true, ..job.clone() };
         if checked(request, &again, Some(&book)).saved == Some("current") {
             return written;
         }

@@ -232,12 +232,9 @@ Where one does not hold yet, the gap is a request below.
   `owe == 9 * (pend + pin) + intents` is a lemma made z3 give up; with increment-only ghosts
   (`owed += 19`, `repaid += 9`) `mops + owed <= credit + repaid` proves alone. Done when an
   unsigned subtraction guarded by a lemma's lower bound proves like the addition it replaces.
-- **Check a saved proof about messages in seconds.** Frame-skipping unchanged goals, trimming
-  `cases`/`around`/`balanced` to touched message families, and adding `INTEGERS` to `ALONE` cut
-  uncached `danger prove --check` (`DANGER_PROVE_ANSWERS=off`) from 49.4 to 31.5 CPU-s on
-  `examples/two_phase_commit.dg` and 155.7 to 51.7 CPU-s on `examples/termination.dg` (warm cache:
-  2.8 s and 3.3 s). Most remaining time is `Witnessed` built-in sifting/re-checking over all `pool`
-  families. Done when uncached `--check` finishes in seconds and only encodes touched messages.
+- **Check a saved proof about messages in seconds.** A check from an empty cache takes 19 CPU-seconds for
+  `examples/two_phase_commit.dg` and 40 for `examples/termination.dg`. Half of the questions only find out which
+  hypotheses a step needs, which the search knew. Done when uncached `--check` finishes in seconds and only encodes touched messages.
 - **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
   number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
   of `mutex` is 4.4 s of it. Done when the first run takes 2 s.
@@ -265,9 +262,10 @@ Where one does not hold yet, the gap is a request below.
 - **Prove protocols for any number of nodes.** With mailboxes the size of every process set stays at
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.
-- **Prove large models in seconds.** At load 20 the first `prove` of `termination.dg` takes 63 s,
-  of `two_phase_commit.dg` 73, and of `mpmc_queue.dg` 28 to 37. `paxos.dg` takes 52 CPU-seconds. Nearly all of
-  it is z3. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
+- **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 134 CPU-seconds for
+  `termination.dg`, 74 for `two_phase_commit.dg` and 125 for `mpmc_queue.dg`, and `prove --check` 40, 19 and 51.
+  Nearly all of it is z3. To measure this, give each run a new `DANGER_SHARED_DIR` and a new folder for the
+  program, since answers are kept by its path too. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
   each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds
   for `gzippy_ring.dg`, 0.1 for `mpmc_queue.dg` and 3 for `termination.dg` and `two_phase_commit.dg`: each
   attempt builds the model and reads every claim at every step again, though z3 is not asked. With

@@ -11,15 +11,18 @@ use super::super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamS
 use super::eval::Kind;
 use super::infer::{self, Gap, Id, Overflow, Plan, Say, Source};
 use super::saved::{Fact, Seeds};
-use super::solver::{Halt, Meter, SPENT};
+use super::solver::{scale, Halt, Meter, SPENT};
 use super::steps::{self, Setup};
 use super::term::Terms;
 use super::pure::Decided;
+use super::saved::{command, ByClaim};
 use super::{elsewhere, other_model, Attempts, Fate, Job};
 use crate::ast::Program;
 
 /// The share of the budget for these claims.
 const SHARE: u64 = 4;
+/// What a search has to cost for a file to say what it found, so that a check need not repeat it.
+const COSTLY: u64 = 10_000_000;
 /// The same where a program has messages or sets.
 const WIDE: u64 = 2;
 
@@ -39,6 +42,15 @@ pub(super) struct Answer {
     proof: Result<Covers, Gap>,
     /// A run at other params than the model's shows the gap.
     elsewhere: bool,
+}
+
+impl Answer {
+    /// Says why it leaves a claim open, for a trace.
+    pub(super) fn told(&self) {
+        if let (About::Every(id), Err(gap)) = (self.about, &self.proof) {
+            eprintln!("danger prove: open: `{}`{}: {}", kind(id).slug(), gap.line.map(|l| format!(" at line {l}")).unwrap_or_default(), gap.reason);
+        }
+    }
 }
 
 /// The runs that a proof covers.
@@ -104,6 +116,17 @@ impl Answers {
 
     fn of(&self, id: Id) -> &[Answer] {
         self.0.get(&About::Every(id)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether both prove the same, for the same runs.
+    fn same(&self, other: &Answers) -> bool {
+        let within = |a: &Answers, b: &Answers| {
+            a.0.iter().all(|(about, known)| {
+                let there = b.0.get(about).map_or(&[][..], Vec::as_slice);
+                known.iter().filter_map(|k| k.proof.as_ref().ok()).all(|k| there.iter().any(|t| t.proof.as_ref().is_ok_and(|t| k.within(t))))
+            })
+        };
+        within(self, other) && within(other, self)
     }
 
     /// The claims that no proof and no run settles.
@@ -259,10 +282,12 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     if !pins.is_empty() && !contexts.contains(&pins.as_slice()) {
         contexts.push(&pins);
     }
-    let overflows = if narrow.is_some() { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
-    let plan: Vec<(&[String], Overflow)> = contexts.iter().flat_map(|c| overflows.into_iter().map(move |o| (*c, o))).collect();
+    // Where the declared claims hold only up to an overflow, they need no proof in an attempt that ends there too.
+    let until: Vec<&[String]> = contexts.iter().copied().filter(|c| all.only_until(c)).collect();
+    let overflows = |c: &[String]| if narrow.is_some() || until.contains(&c) { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
+    let plan: Vec<(&[String], Overflow)> = contexts.iter().flat_map(|c| overflows(c).into_iter().map(move |o| (*c, o))).collect();
     // Where the attempt up to an overflow comes first, it is often the only one.
-    let shared = narrow.is_none() && program.procs.iter().any(|p| p.mailbox.is_some());
+    let shared = narrow.is_none() && until.is_empty() && program.procs.iter().any(|p| p.mailbox.is_some());
     let mut spent = false;
     let mut sifted: BTreeMap<Vec<String>, Option<Vec<super::facts::Fact>>> = BTreeMap::new();
     let mut witnessed: BTreeMap<(Vec<String>, bool), Vec<super::facts::Fact>> = BTreeMap::new();
@@ -282,7 +307,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
                 continue;
             }
             let meter = Meter::new(all.left / 4, all.guard);
-            let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps));
+            let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), BTreeSet::from(EVERY));
             let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
             all.left -= meter.spent();
             match tried {
@@ -300,6 +325,15 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
                 Err(halt) => last = Err(halt),
             }
         }
+    }
+    let before = all.left;
+    // What the facts of a file give, once they are all there. A search that gave no more left the rest open,
+    // and the file says so.
+    let mut quick = found.clone();
+    let left = quick.wanting();
+    if all.job.reduce.is_none() && !left.is_empty() && seeds.is_some_and(|s| left.iter().all(|id| s.open.contains(kind(*id).slug()))) {
+        all.lost = !lost.is_empty();
+        return Ok(found);
     }
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate() {
         let skip_excluded = overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned) && !found.wanting().contains(&Id::Panic)));
@@ -331,7 +365,9 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         let known = sifted.get(pinned).and_then(|known| known.clone());
         let meter = Meter::new(all.left / 2, all.guard);
         let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), known);
-        let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
+        // Facts are chosen for the panics and the overflows, not for a deadlock.
+        let reduce = all.job.reduce.filter(|_| has_known && !quick.wanting().is_empty() && !quick.wanting().contains(&Id::Deadlock));
+        let tried = assuming(all, pinned, &Plan { source, reduce, say: Say::Names }, overflow, seeds, &meter);
         all.left -= meter.spent();
         match tried {
             Ok(tried) => {
@@ -339,6 +375,10 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
                     lost.remove(&fact.text);
                 }
                 found.add(tried.answers);
+                let news: BTreeSet<Id> = quick.wanting().difference(&found.wanting()).copied().collect();
+                if reduce.is_some() && !news.is_empty() && meter.spent() > scale(COSTLY) {
+                    spelled(all, &mut quick, &news, (pinned, overflow, most), seeds, tried.facts.sites)?;
+                }
                 witnessed.insert((pinned.to_vec(), overflow == Overflow::Excluded), tried.helpers);
                 if tried.limited {
                     found.add(unlimited(all, pinned, overflow, most, seeds, true)?);
@@ -350,8 +390,47 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         }
     }
     all.lost = !lost.is_empty();
+    let same = quick.same(&found);
     deeper(all, &mut found, most, seeds, &sifted, &witnessed)?;
+    if all.job.reduce.is_some() && same && before - all.left > scale(COSTLY) {
+        all.unproved = found.wanting().into_iter().map(|id| kind(id).slug().to_owned()).collect();
+    }
     if found.0.is_empty() { last } else { Ok(found) }
+}
+
+/// Keeps `facts` for a file if they give a proof of `news` without the guesses that found it.
+fn spelled(
+    all: &mut Attempts<'_, '_>,
+    quick: &mut Answers,
+    news: &BTreeSet<Id>,
+    (pinned, overflow, most): (&[String], Overflow, Option<u64>),
+    seeds: Option<&Seeds>,
+    mut facts: Vec<Fact>,
+) -> Result<(), Halt> {
+    facts.retain(|f| !seeds.is_some_and(|s| s.facts.iter().any(|known| known.text == f.text)));
+    let Some(first) = news.first().filter(|_| !facts.is_empty()) else { return Ok(()) };
+    // The file says them of every process of a set where it can.
+    let slug = kind(*first).slug().to_owned();
+    let few = ByClaim::from([(slug.clone(), facts)]);
+    for facts in command::wider(all.job.program, &few).into_iter().chain([few]) {
+        let given = seeds.cloned().unwrap_or_default().with(&facts);
+        let meter = Meter::new(all.left / 4, all.guard);
+        let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), news.clone());
+        let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, Some(&given), &meter);
+        all.left -= meter.spent();
+        match tried {
+            Ok(tried) if tried.fates.iter().all(|(_, fate)| matches!(fate, Fate::Proved { .. })) => {
+                quick.add(tried.answers);
+                if quick.wanting().is_disjoint(news) {
+                    all.deeper.extend(facts);
+                    return Ok(());
+                }
+            }
+            Err(Halt::Clock) => return Err(Halt::Clock),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Another attempt at each claim that is open for want of a fact, with facts worked back from where
@@ -460,6 +539,20 @@ fn settled(
             size = if size == 1 { 0 } else { size.div_ceil(2) };
         }
     }
+    if let Some(first) = ids.first().filter(|_| any && all.job.reduce.is_some()) {
+        // The file says them of every process of a set where it can.
+        let proved = |found: &Answers| ids.iter().filter(|id| found.of(**id).iter().any(|a| a.proof.is_ok())).count();
+        for wide in command::wider(all.job.program, &ByClaim::from([(kind(*first).slug().to_owned(), few.clone())])) {
+            let (wide, mut now) = (wide.into_values().flatten().collect::<Vec<Fact>>(), Answers::default());
+            for overflow in [Overflow::Wraps, Overflow::Excluded] {
+                now.add(beyond(all, pinned, &wide, overflow, most, seeds, sifted)?.unwrap_or_default());
+            }
+            if proved(&now) >= proved(found) {
+                few = wide;
+                break;
+            }
+        }
+    }
     if let Some(first) = ids.first().filter(|_| any) {
         all.deeper.insert(kind(*first).slug().to_owned(), few);
     }
@@ -491,7 +584,7 @@ fn beyond(
 
 /// An attempt at the built-in claims, which takes for granted what is known of the declared ones.
 fn assuming(all: &mut Attempts<'_, '_>, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<super::Tried, Halt> {
-    let (claims, facts) = all.known(pinned);
+    let (claims, facts) = all.known(pinned, overflow);
     let stated = std::mem::replace(&mut all.goals, claims);
     all.sure = facts;
     let tried = all.once(pinned, plan, overflow, seeds, meter);
@@ -507,7 +600,7 @@ fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, 
     let source = if witnessed {
         Source::Witnessed(all.helpers.clone(), most, None)
     } else {
-        Source::Checked(all.helpers.clone(), most)
+        Source::Checked(all.helpers.clone(), most, BTreeSet::from(EVERY))
     };
     let plan = Plan { source, reduce: None, say: Say::Names };
     all.unlimited = true;

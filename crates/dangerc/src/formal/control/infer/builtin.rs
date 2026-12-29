@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use super::super::eval::{Eval, Kind, Reading, Site, State, Val};
 use super::super::mail::{group, Seen};
-use super::super::solver::{Halt, Solver, Verdict};
+use super::super::saved::stuck::shrink;
+use super::super::solver::{died, Ask, Halt, Solver, Verdict};
 use super::super::steps::witness::{count_name, ghostly, inside, size, INDEX};
 use super::super::response::ME;
 use super::super::steps::{element, held, Locks, Stop, System, LATE};
 use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
 use super::super::facts::{view, watched, Atom, Fact, Keys, Order, Shape, Who, Word};
-use super::{all_instances, claim, instances, Assumed, Case, Goal, Overflow, Search};
+use super::{all_instances, claim, instances, parts, Assumed, Case, Goal, Leans, Overflow, Search};
 
 /// The numbers that a word is compared with while an answer is due.
 const LITERALS: usize = 6;
@@ -527,6 +528,11 @@ pub(super) fn shown(terms: &mut Terms, system: &System<'_>, state: &State, point
     out
 }
 
+/// Whether the line of `site` is known to be open. A report names it once.
+fn told(gaps: &[Gap], site: &Site) -> bool {
+    gaps.iter().any(|g| (g.line, g.kind) == (Some(site.line), Some(site.kind)))
+}
+
 impl Search<'_, '_> {
     /// Like [`Self::holds`] where only some messages and members of sets are looked at: those that
     /// `roots` or the message that `mover` takes name, and those that what is known of them names. It
@@ -557,8 +563,16 @@ impl Search<'_, '_> {
         out.extend(network);
         out.extend(claims.into_iter().zip(known.proving).filter(|(_, proving)| **proving).filter_map(|(claim, _)| claim));
         let now = watched(&mut self.terms, system, state);
-        for (guess, _) in known.pool.iter().zip(known.alive).filter(|(_, alive)| **alive) {
-            out.extend(instances(&mut self.terms, system, (&now, state), guess, &at, keys).into_iter().flatten());
+        if let Some(leans) = &mut self.leans {
+            leans.of.clear();
+        }
+        let own: Set = if self.leans.is_some() { parts(&self.terms, &out).into_iter().collect() } else { Set::default() };
+        for (k, (guess, _)) in known.pool.iter().zip(known.alive).enumerate().filter(|(_, (_, alive))| **alive) {
+            let all: Vec<T> = instances(&mut self.terms, system, (&now, state), guess, &at, keys).into_iter().flatten().collect();
+            if let Some(leans) = &mut self.leans {
+                parts(&self.terms, &all).into_iter().filter(|t| !own.contains(t)).for_each(|t| { leans.of.entry(t).or_insert(k); });
+            }
+            out.extend(all);
         }
         out.sort_unstable();
         out.dedup();
@@ -590,6 +604,40 @@ impl Search<'_, '_> {
         Ok(out)
     }
 
+    /// Whether a few of `given` show `claim`. That they do not says nothing, nor does work that runs out.
+    fn little(&mut self, z3: &mut Solver, given: &[T], claim: T) -> Result<bool, Halt> {
+        let shown = self.by_few(z3, given, claim).and_then(|(verdict, used)| {
+            if verdict == Verdict::Unsat {
+                self.lean(z3, given, used, claim)?;
+            }
+            Ok(verdict == Verdict::Unsat)
+        });
+        if matches!(shown, Err(Halt::Work)) { Ok(false) } else { shown }
+    }
+
+    /// Takes note of the facts that `claim` rests on, which some of `used` show. It prefers to need none.
+    fn lean(&mut self, z3: &mut Solver, given: &[T], used: Vec<T>, claim: T) -> Result<(), Halt> {
+        let Some(leans) = self.leans.take() else { return Ok(()) };
+        let of = |t: &T| leans.of.get(t).copied();
+        let kept = if used.iter().all(|t| of(t).is_none()) {
+            Some(Vec::new())
+        } else {
+            let bare: Vec<T> = parts(&self.terms, given).into_iter().filter(|t| of(t).is_none()).collect();
+            if self.by_few(z3, &bare, claim)?.0 == Verdict::Unsat {
+                Some(Vec::new())
+            } else {
+                let facts: BTreeSet<usize> = used.iter().filter_map(of).collect();
+                shrink(facts.into_iter().collect(), |some| {
+                    let left: Vec<T> = used.iter().copied().filter(|t| of(t).is_none_or(|k| some.contains(&&k))).collect();
+                    Ok(self.follow(z3, &left, &[claim], Ask::Short)? == Verdict::Unsat)
+                })?
+            }
+        };
+        let on = leans.on.iter().copied().chain(kept.into_iter().flatten()).collect();
+        self.leans = Some(Leans { on, ..leans });
+        Ok(())
+    }
+
     /// The sites that some state satisfying `given` can reach, each assuming that the earlier
     /// ones, which would have ended the run, were passed.
     fn passes(&mut self, given: Vec<T>, sites: &[Site], shown: bool, overflow: Overflow, gaps: &mut Vec<Gap>) -> Result<(), Halt> {
@@ -597,15 +645,49 @@ impl Search<'_, '_> {
             return Ok(());
         }
         let mut z3 = self.solver()?;
+        let mut given = given;
+        let mut sites = sites;
+        if self.system.partial() {
+            // Few of the hypotheses usually tell. What is left is asked with all of them.
+            while let Some((site, rest)) = sites.split_first() {
+                let safe = self.terms.not(site.when);
+                if !told(gaps, site) && !self.little(&mut z3, &given, safe)? {
+                    break;
+                }
+                if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
+                    given.push(safe);
+                }
+                sites = rest;
+            }
+            if sites.is_empty() {
+                self.solvers.lock().unwrap().push(z3);
+                return Ok(());
+            }
+        }
         z3.reset()?;
         let mut declared = Set::default();
         self.assume(&mut z3, &given, &mut declared)?;
         for site in sites {
             let safe = self.terms.not(site.when);
+            if told(gaps, site) {
+                if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
+                    self.assume(&mut z3, &[safe], &mut declared)?;
+                }
+                continue;
+            }
             let example = match self.refute(&mut z3, &[safe], &mut declared) {
                 Ok(Verdict::Unsat) => None,
                 Ok(Verdict::Sat) if shown => Some(self.example(&mut z3, &declared).ok().flatten()),
                 Ok(_) | Err(Halt::Work) => Some(None),
+                Err(Halt::Failed(why)) if died(&why) => {
+                    // A new process knows only what the sites share, so it can show less but nothing wrong.
+                    z3 = self.solver()?;
+                    z3.reset()?;
+                    declared.clear();
+                    self.assume(&mut z3, &given, &mut declared)?;
+                    z3.send("(push)\n")?;
+                    Some(None)
+                }
                 Err(halt) => return Err(halt),
             };
             z3.send("(pop)\n")?;
@@ -630,6 +712,7 @@ impl Search<'_, '_> {
         alive: &[bool],
         proving: &[bool],
         overflow: Overflow,
+        deadlock: bool,
     ) -> Result<Vec<Builtin>, Halt> {
         let system = self.system;
         let reached = self.walked();
@@ -662,6 +745,9 @@ impl Search<'_, '_> {
             let sites = system.start_sites.iter().chain(system.stops.iter().flat_map(|s| &s.sites));
             let trivial = mine.is_empty() && !sites.into_iter().map(|s| &s.kind).chain(&evaluated).any(|k| breaks(*k, id));
             out.push(Builtin { id, gaps: mine, trivial });
+        }
+        if !deadlock {
+            return Ok(out);
         }
         let stuck = match reached.get(&Id::Deadlock) {
             Some(gap) => vec![gap.clone()],
@@ -755,6 +841,7 @@ impl Search<'_, '_> {
         let mut gaps = Vec::new();
         self.saturate(&mut z3, &mut given)?;
         let mut unordered: Option<Vec<T>> = None;
+        let mut asked: Vec<(usize, Vec<Vec<T>>)> = Vec::new();
         for set in 0..system.world.procs.len() {
             let mut victims = Vec::new();
             for (k, _) in state.slots.iter().enumerate().filter(|(_, s)| s.set == set) {
@@ -773,10 +860,19 @@ impl Search<'_, '_> {
             if self.terms.as_bool(victim) == Some(false) {
                 continue;
             }
+            let mut ways = self.arrangements(&state);
+            ways.iter_mut().for_each(|way| way.push(victim));
+            asked.push((set, ways));
+        }
+        if z3.missed() {
+            let no = self.terms.bool(false);
+            self.each_ahead(&given, &asked.iter().filter_map(|(_, ways)| Some((ways.first()?.clone(), no))).collect::<Vec<_>>());
+        }
+        for (set, ways) in asked {
+            let victim = ways.first().and_then(|way| way.last()).copied().unwrap_or_else(|| self.terms.bool(false));
             let mut example = None;
             let mut free = false;
-            for mut extra in self.arrangements(&state) {
-                extra.push(victim);
+            for extra in ways {
                 z3.reset()?;
                 let mut declared = Set::default();
                 let mut all = given.clone();
@@ -790,6 +886,7 @@ impl Search<'_, '_> {
                     }
                     Ok(Verdict::Sat) => example = self.example(&mut z3, &declared).ok().flatten(),
                     Ok(Verdict::Unknown) | Err(Halt::Work) => {}
+                    Err(Halt::Failed(why)) if died(&why) => z3 = self.solver()?,
                     Err(halt) => return Err(halt),
                 }
             }
@@ -835,6 +932,10 @@ impl Search<'_, '_> {
         match self.refute(z3, &[no], &mut declared) {
             Ok(verdict) => Ok(verdict == Verdict::Unsat),
             Err(Halt::Work) => Ok(false),
+            Err(Halt::Failed(why)) if died(&why) => {
+                *z3 = self.solver()?;
+                Ok(false)
+            }
             Err(halt) => Err(halt),
         }
     }
@@ -858,28 +959,41 @@ impl Search<'_, '_> {
     /// the counted locations is in them as a whole.
     pub(super) fn saturate(&mut self, z3: &mut Solver, given: &mut Vec<T>) -> Result<(), Halt> {
         let system = self.system;
-        let mut open: Vec<(usize, usize, bool)> =
-            system.witnesses.counts.iter().enumerate().flat_map(|(k, c)| c.within.keys().flat_map(move |s| [(k, *s, true), (k, *s, false)])).collect();
+        let mut open: Vec<(usize, usize, bool, T)> = Vec::new();
+        for (k, count) in system.witnesses.counts.iter().enumerate() {
+            for (set, within) in &count.within {
+                let Some(slot) = system.state.slots.iter().find(|s| s.set == *set) else { continue };
+                let here = inside(&mut self.terms, slot.pc, within);
+                for whole in [true, false] {
+                    let against = if whole { self.terms.not(here) } else { here };
+                    let some = self.terms.and(&[slot.exists, against]);
+                    open.push((k, *set, whole, self.terms.not(some)));
+                }
+            }
+        }
+        let mut asked_ahead = false;
         loop {
             let before = open.len();
             let mut left = Vec::new();
-            for (k, set, whole) in open {
-                let within = &system.witnesses.counts[k].within[&set];
-                let Some(slot) = system.state.slots.iter().find(|s| s.set == set) else { continue };
-                let here = inside(&mut self.terms, slot.pc, within);
-                let against = if whole { self.terms.not(here) } else { here };
+            for (turn, (k, set, whole, none)) in open.iter().copied().enumerate() {
+                if turn > 0 && !asked_ahead && z3.missed() {
+                    self.each_ahead(given, &open[turn..].iter().map(|(.., none)| (Vec::new(), *none)).collect::<Vec<_>>());
+                    asked_ahead = true;
+                }
                 z3.reset()?;
                 let mut declared = Set::default();
                 self.assume(z3, given, &mut declared)?;
-                let none = self.terms.and(&[slot.exists, against]);
-                let none = self.terms.not(none);
                 match self.refute(z3, &[none], &mut declared) {
                     Ok(Verdict::Unsat) => {
                         let Val::Int { t, .. } = system.state.globals[&count_name(k, set)] else { continue };
                         let n = if whole { size(&system.world, &mut self.terms, set) } else { self.terms.bv(64, 0) };
                         given.push(self.terms.eq(t, n));
                     }
-                    Ok(_) | Err(Halt::Work) => left.push((k, set, whole)),
+                    Ok(_) | Err(Halt::Work) => left.push((k, set, whole, none)),
+                    Err(Halt::Failed(why)) if died(&why) => {
+                        *z3 = self.solver()?;
+                        left.push((k, set, whole, none));
+                    }
                     Err(halt) => return Err(halt),
                 }
             }

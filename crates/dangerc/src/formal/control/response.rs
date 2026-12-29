@@ -6,6 +6,8 @@
 //! an invariant like any other. With it, some process has to be able to step whenever one waits, or a
 //! run could end there. No fairness is assumed, as `within` counts the steps of every process.
 
+use std::collections::BTreeSet;
+
 use super::super::{claims, Arithmetic, Finding};
 use super::eval::{Eval, State, Ty, Val, World};
 use super::facts::Fact;
@@ -110,39 +112,50 @@ fn counted(property: &Property) -> Option<(Promise, Tokens)> {
 }
 
 /// What to say of each `property` with a bound on its steps, given what became of the other claims.
-/// The count is of the steps of `--fine`, whichever ones those claims were proved with.
-pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> Vec<Finding> {
-    let mut out = eventually(job, findings, facts);
+/// The count is of the steps of `--fine`, whichever ones those claims were proved with. Those for which
+/// the search ran out of work come beside.
+pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> (Vec<Finding>, BTreeSet<String>) {
+    let (mut out, open) = eventually(job, findings, facts);
     let promises: Vec<_> = job.program.properties.iter().filter_map(|p| Some((p, counted(p)?))).collect();
     if promises.is_empty() {
-        return out;
+        return (out, open);
     }
     let mut fine = job.program.clone();
     crate::moments::defer(&mut fine);
     let job = Job { program: &fine, seeds: None, reduce: None, ..*job };
-    let Ok(all) = Attempts::new(&job) else { return out };
+    let Ok(all) = Attempts::new(&job) else { return (out, open) };
     let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
     out.extend(promises.iter().filter_map(|(property, (promise, claim))| one(&all, property, promise, claim, &proved)));
-    out
+    (out, open)
 }
 
-/// What to say of each `property` with no bound, if weak fairness is enough for it.
-fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> Vec<Finding> {
+/// What to say of each `property` with no bound, if weak fairness is enough for it. A check does not look
+/// again for what a file says is open.
+fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> (Vec<Finding>, BTreeSet<String>) {
+    let open = |p: &&Property| job.reduce.is_none() && job.seeds.is_some_and(|s| s.open.contains(&p.name));
     let line = |p: &Property| p.formula.parts().first().and_then(|p| p.first()).map_or(1, |t| t.line);
-    let promises: Vec<_> = job.program.properties.iter().filter_map(|p| Some((p, promise(&p.formula, None, line(p))?))).collect();
+    let promises: Vec<_> = job.program.properties.iter().filter(|p| !open(p)).filter_map(|p| Some((p, promise(&p.formula, None, line(p))?))).collect();
     // A process that may panic and stop there promises nothing.
     if promises.is_empty() || job.program.procs.iter().any(|p| p.may_panic) {
-        return Vec::new();
+        return (Vec::new(), BTreeSet::new());
     }
     let seeds = job.seeds;
     let mut fair = job.program.clone();
     crate::moments::part(&mut fair);
     let job = Job { program: &fair, seeds: None, reduce: None, ..*job };
-    let Ok(mut all) = Attempts::new(&job) else { return Vec::new() };
+    let Ok(mut all) = Attempts::new(&job) else { return (Vec::new(), BTreeSet::new()) };
     all.helpers = facts.to_vec();
     let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
     let unwrapped = findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.arithmetic != Arithmetic::Wraps);
-    promises.iter().filter_map(|(property, promise)| at_last(&all, property, promise, seeds, unwrapped, &proved)).collect()
+    let (mut out, mut open) = (Vec::new(), BTreeSet::new());
+    for (property, promise) in promises {
+        match at_last(&all, property, &promise, seeds, unwrapped, &proved) {
+            Ok(found) => out.extend(found),
+            Err(Halt::Work) => drop(open.insert(property.name.clone())),
+            Err(_) => {}
+        }
+    }
+    (out, open)
 }
 
 /// The promises that together are `property`, each to one process: to an arbitrary one, or to every
@@ -188,8 +201,8 @@ fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[Str
     Some(vec![one])
 }
 
-fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unwrapped: bool, holds: &dyn Fn(&str) -> bool) -> Option<Finding> {
-    let (program, sure) = (all.job.program, lex("true").ok()?);
+fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unwrapped: bool, holds: &dyn Fn(&str) -> bool) -> Result<Option<Finding>, Halt> {
+    let (program, sure) = (all.job.program, lex("true").unwrap_or_default());
     let mine = Goal { name: &property.name, line: promise.line, expr: &sure, step: false, lemma: false, helper: false, given: false, by: None };
     let goals: Vec<Goal<'_>> = all.goals.iter().filter(|g| (g.lemma || holds(g.name)) && !g.step).copied().chain([mine]).collect();
     let pins = all.pins.params.clone();
@@ -216,6 +229,7 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     }
     let meter = Meter::new(super::solver::scale(MOST), all.guard);
     let overflows = if unwrapped { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
+    let mut tired = false;
     for (pinned, arbitrary) in &turns {
         let Some(promises) = each(program, property, promise, pinned, *arbitrary) else { continue };
         for overflow in overflows {
@@ -225,15 +239,15 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
                 let active_meter = turn_meter.as_ref().unwrap_or(&meter);
                 let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, active_meter)).collect();
                 match found {
-                    Ok(found) => return together(found, property, program),
+                    Ok(found) => return Ok(together(found, property, program)),
                     Err(Halt::Failed(_)) => {}
-                    Err(Halt::Work) if turn_meter.is_some() => {}
-                    Err(Halt::Clock | Halt::Work) => return None,
+                    Err(Halt::Work) if turn_meter.is_some() => tired = true,
+                    Err(halt) => return Err(halt),
                 }
             }
         }
     }
-    None
+    if tired { Err(Halt::Work) } else { Ok(None) }
 }
 
 /// What proves the last of `goals`, a promise. A claim that does not hold on its own steps says
