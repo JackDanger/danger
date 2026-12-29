@@ -64,6 +64,7 @@ mod scopes;
 mod search;
 mod sema;
 mod spec_proof;
+mod protect;
 mod staticlib;
 mod statics;
 mod sugar;
@@ -112,6 +113,8 @@ struct Invocation {
     bin: Option<String>,
     bench: Option<String>,
     lib: bool,
+    /// `--libc musl`: a `--lib` archive for musl instead of glibc.
+    libc: Option<String>,
     selection: cargo::Selection,
     passthrough: Vec<String>,
     arch: Option<formal::MemoryModel>,
@@ -227,6 +230,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         bin: None,
         bench: None,
         lib: false,
+        libc: None,
         selection: cargo::Selection::default(),
         passthrough: Vec::new(),
         arch: None,
@@ -303,6 +307,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--bin" => invocation.bin = Some(args.next().ok_or("--bin takes a name")?),
             "--bench" => invocation.bench = Some(args.next().ok_or("--bench takes a name")?),
             "--lib" => invocation.lib = true,
+            "--libc" => invocation.libc = Some(args.next().filter(|l| l == "gnu" || l == "musl").ok_or("--libc takes gnu or musl")?),
             "--rattle-deps" => invocation.rattle_deps = true,
             "--features" => invocation.selection.features.push(args.next().ok_or("--features takes a list")?),
             "--no-default-features" => invocation.selection.no_default_features = true,
@@ -660,13 +665,27 @@ impl Source {
             let target_suffix = target.suffix();
             let release = if invocation.release { "-release" } else { "" };
             if staticlib {
-                return self.home.work.join("danger-build/lib").join(&self.key).join(format!("lib{}{variants}{target_suffix}{release}.a", self.stem));
+                let libc = if invocation.libc.as_deref() == Some("musl") { "-musl" } else { "" };
+                return self.home.work.join("danger-build/lib").join(&self.key).join(format!("lib{}{variants}{target_suffix}{libc}{release}.a", self.stem));
             }
             let draft = if draft { "-draft" } else { "" };
             let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
             self.home.work.join("danger-build/bin").join(&self.key).join(format!("{}{variants}-{}{target_suffix}{release}{draft}{suffix}", self.stem, backend.name()))
         });
         let rustc = if backend == Backend::Rustc { compiler::real(&self.home.shared()) } else { PathBuf::from("rustc") };
+        // On aarch64 Linux a `--lib` archive carries BTI and PAC in every object, and with `--libc musl`
+        // it links musl's standard library: both build their own ([`protect`]).
+        if invocation.libc.is_some() && !staticlib {
+            return Err(format!("{}: --libc goes with `danger build --lib`", self.display));
+        }
+        let musl = invocation.libc.as_deref() == Some("musl");
+        let protected = if staticlib && backend == Backend::Rustc && (musl || protect::wanted(target)) {
+            let triple = protect::triple(if musl { "musl" } else { "gnu" });
+            Some(protect::toolchain(&self.home.shared(), &triple, protect::wanted(target), invocation.verbose)?)
+        } else {
+            None
+        };
+        let rustc = protected.as_ref().map_or(rustc, |p| p.rustc.clone());
         let build = backend::Build {
             source: &self.native_source(),
             project_root: None,
@@ -683,8 +702,17 @@ impl Source {
         };
         if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
         if staticlib {
-            self.compile_native_with(&build, invocation.verbose, &["--crate-type=staticlib"])?;
+            let mut options = vec!["--crate-type=staticlib".to_string()];
+            options.extend(protected.as_ref().map(protect::Toolchain::options).unwrap_or_default());
+            self.compile_native_with(&build, invocation.verbose, &options.iter().map(String::as_str).collect::<Vec<_>>())?;
             self.seal_library(&output, &rustc, invocation.verbose)?;
+            if protected.as_ref().is_some_and(|p| !p.flags.is_empty()) {
+                // Without readelf on the host the build trusts the flags.
+                let bare = protect::unprotected(&output).unwrap_or_default();
+                if !bare.is_empty() {
+                    return Err(format!("{}: {} objects of {} lack the BTI and PAC notes, first {}", self.display, bare.len(), output.display(), bare[0]));
+                }
+            }
         } else if backend == Backend::Rustc {
             self.compile_native(&build, invocation.verbose)?;
         } else {

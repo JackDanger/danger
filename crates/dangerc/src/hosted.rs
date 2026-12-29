@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! int32_t  STEM_start(void);                 spawns every process and returns: 0, or -3 if it runs
-//! int32_t  STEM_join(void);                  waits for the processes that are not daemons
+//! int32_t  STEM_join(void);                  waits for the processes that are not daemons, then
+//!                                            ends the run; after a shutdown, its status
 //! int32_t  STEM_shutdown(int32_t mode);      0 drains, 1 cancels; returns once every thread ended
 //! int32_t  STEM_post(uint32_t pid, const uint8_t *msg, size_t len);
 //! uint32_t STEM_pid_PROC(uint32_t index);    the pid of PROC[index], or UINT32_MAX
@@ -292,8 +293,11 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
     // which nobody reads, takes what a process sends back to the sender of a post.
     let transport = rt.transport;
     out.push_str("\nmod __dg_lib {\nuse super::*;\nuse danger_rt::native::life;\nuse std::sync::atomic::{AtomicBool, Ordering::SeqCst};\nuse std::thread::JoinHandle;\n\n");
-    out.push_str("#[derive(Default)]\npub struct Run { pub waited: Vec<JoinHandle<()>>, pub others: Vec<JoinHandle<()>> }\n");
-    out.push_str("pub static RUN: std::sync::Mutex<Option<Run>> = std::sync::Mutex::new(None);\npub static PANICKED: AtomicBool = AtomicBool::new(false);\n");
+    // A run is started, then ended by its processes (`join`) or by the host (`shutdown`); its status
+    // stays until the next start, so a join after a shutdown gives it. Starts and ends take `LIFE`.
+    out.push_str("#[derive(Default)]\npub struct Run { pub generation: u64, pub waited: Vec<JoinHandle<()>>, pub others: Vec<JoinHandle<()>> }\n");
+    out.push_str("pub enum State { Idle, Running(Run), Ending(u64), Done(u64, i32) }\n");
+    out.push_str("pub static RUN: std::sync::Mutex<State> = std::sync::Mutex::new(State::Idle);\npub static LIFE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);\npub static PANICKED: AtomicBool = AtomicBool::new(false);\n");
     if rt.mail {
         writeln!(out, "pub static MAILBOXES: std::sync::RwLock<Option<&'static danger_rt::native::{transport}<__Message>>> = std::sync::RwLock::new(None);").unwrap();
     }
@@ -312,7 +316,7 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
     out.push_str(
         "pub fn quiet_cancels() {\n    static ONCE: std::sync::Once = std::sync::Once::new();\n    ONCE.call_once(|| {\n        let report = std::panic::take_hook();\n        std::panic::set_hook(Box::new(move |info| if !info.payload().is::<life::Cancelled>() { report(info) }));\n    });\n}\n\n",
     );
-    out.push_str("pub fn start() -> i32 {\n    let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());\n    if run.is_some() { return -3; }\n    quiet_cancels();\n    life::reset();\n    PANICKED.store(false, SeqCst);\n");
+    out.push_str("pub fn start() -> i32 {\n    let mut generation = LIFE.lock().unwrap_or_else(|e| e.into_inner());\n    let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());\n    if matches!(*run, State::Running(_)) { return -3; }\n    *generation += 1;\n    quiet_cancels();\n    life::reset();\n    PANICKED.store(false, SeqCst);\n");
     out.push_str("    let globals: &'static __Globals = Box::leak(Box::new(__Globals::new()));\n");
     if rt.mail {
         writeln!(out, "    let mailboxes: &'static danger_rt::native::{transport}<__Message> = Box::leak(Box::new(danger_rt::native::{transport}::new(pid::total() + 1)));").unwrap();
@@ -331,7 +335,7 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
             writeln!(out, "    life::on_cancel(Box::new(move || {{ drop({root}.lock()); globals.{lock}__released.notify_all(); }}));").unwrap();
         }
     }
-    out.push_str("    let mut started = Run::default();\n");
+    out.push_str("    let mut started = Run { generation: *generation, ..Run::default() };\n");
     for proc in &program.procs {
         let n = &proc.name;
         let start = gen::index_start(proc);
@@ -343,20 +347,13 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
         let list = if proc.daemon || proc.dormant { "others" } else { "waited" };
         writeln!(out, "    for k in 0..pid::count_{n}() {{ started.{list}.push(spawn(format!(\"{n}[{{k}}]\"), move || {call})); }}").unwrap();
     }
-    out.push_str("    life::OPEN.store(true, SeqCst);\n    *run = Some(started);\n    0\n}\n\n");
+    out.push_str("    life::OPEN.store(true, SeqCst);\n    *run = State::Running(started);\n    0\n}\n\n");
     out.push_str(
-        "pub fn join() -> i32 {\n\
-         \x20   let waited = match RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { Some(run) => std::mem::take(&mut run.waited), None => return -3 };\n\
-         \x20   for handle in waited { let _ = handle.join(); }\n\
-         \x20   if PANICKED.load(SeqCst) { -4 } else { 0 }\n}\n\n",
-    );
-    out.push_str(
-        "pub fn shutdown(mode: i32) -> i32 {\n\
-         \x20   if mode != 0 && mode != 1 { return -1; }\n\
-         \x20   let Some(run) = RUN.lock().unwrap_or_else(|e| e.into_inner()).take() else { return -3 };\n\
+        "/// Ends a run: no more posts, a drain if asked, then a cancel, and every thread joined. Takes `LIFE`.\n\
+         fn end(run: Run, drain: bool) -> i32 {\n\
          \x20   life::OPEN.store(false, SeqCst);\n\
          \x20   while life::POSTING.load(SeqCst) != 0 { std::thread::yield_now(); }\n\
-         \x20   if mode == 0 { while !life::quiescent(std::time::Duration::from_millis(10)) {} }\n\
+         \x20   if drain { while !life::quiescent(std::time::Duration::from_millis(10)) {} }\n\
          \x20   life::cancel();\n\
          \x20   for handle in run.waited.into_iter().chain(run.others) { let _ = handle.join(); }\n\
          \x20   // A concurrent join holds the handles it waits for: wait for those threads to end too.\n\
@@ -366,6 +363,44 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
         out.push_str("    *MAILBOXES.write().unwrap_or_else(|e| e.into_inner()) = None;\n");
     }
     out.push_str("    if PANICKED.load(SeqCst) { -4 } else { 0 }\n}\n\n");
+    out.push_str(
+        "/// Waits for the processes that are not daemons; when they end, the run ends (its daemons are\n\
+         /// cancelled). After a shutdown, the run's status.\n\
+         pub fn join() -> i32 {\n\
+         \x20   let found = match &mut *RUN.lock().unwrap_or_else(|e| e.into_inner()) {\n\
+         \x20       State::Running(run) => Some((run.generation, std::mem::take(&mut run.waited))),\n\
+         \x20       State::Done(_, status) => return *status,\n\
+         \x20       State::Idle => return -3,\n\
+         \x20       State::Ending(_) => None,\n\
+         \x20   };\n\
+         \x20   // A shutdown is ending the run: its status, once it has (`RUN` is not held while `LIFE` is awaited).\n\
+         \x20   let Some((generation, waited)) = found else {\n\
+         \x20       let _life = LIFE.lock().unwrap_or_else(|e| e.into_inner());\n\
+         \x20       return match &*RUN.lock().unwrap_or_else(|e| e.into_inner()) { State::Done(_, status) => *status, _ => -3 };\n\
+         \x20   };\n\
+         \x20   for handle in waited { let _ = handle.join(); }\n\
+         \x20   let _life = LIFE.lock().unwrap_or_else(|e| e.into_inner());\n\
+         \x20   let mut state = RUN.lock().unwrap_or_else(|e| e.into_inner());\n\
+         \x20   match std::mem::replace(&mut *state, State::Ending(generation)) {\n\
+         \x20       State::Running(run) if run.generation == generation => { drop(state); let status = end(run, false); *RUN.lock().unwrap_or_else(|e| e.into_inner()) = State::Done(generation, status); status }\n\
+         \x20       State::Done(g, status) if g == generation => { *state = State::Done(g, status); status }\n\
+         \x20       // A shutdown ended this run and another started: this run's status went with it.\n\
+         \x20       other => { *state = other; if PANICKED.load(SeqCst) { -4 } else { 0 } }\n\
+         \x20   }\n}\n\n",
+    );
+    out.push_str(
+        "pub fn shutdown(mode: i32) -> i32 {\n\
+         \x20   if mode != 0 && mode != 1 { return -1; }\n\
+         \x20   let _life = LIFE.lock().unwrap_or_else(|e| e.into_inner());\n\
+         \x20   let mut state = RUN.lock().unwrap_or_else(|e| e.into_inner());\n\
+         \x20   let run = match std::mem::replace(&mut *state, State::Idle) { State::Running(run) => run, other => { *state = other; return -3; } };\n\
+         \x20   *state = State::Ending(run.generation);\n\
+         \x20   drop(state);\n\
+         \x20   let generation = run.generation;\n\
+         \x20   let status = end(run, mode == 0);\n\
+         \x20   *RUN.lock().unwrap_or_else(|e| e.into_inner()) = State::Done(generation, status);\n\
+         \x20   status\n}\n\n",
+    );
     // The post: decoded for the process it is addressed to.
     out.push_str("pub fn post(to: usize, mut bytes: &[u8]) -> i32 {\n");
     if rt.mail {

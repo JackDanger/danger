@@ -257,6 +257,10 @@ Where one does not hold yet, the gap is a request below.
   program, but the checker explores no run that crashes and starts again. Done when `restarts N;` lets
   the checker reset processes, shared state and the network at any step, up to N times, while spec
   state that effects bind (the host's) persists.
+- **Branch protection without nightly.** A `--lib` archive for aarch64 carries BTI and PAC by building
+  the standard library with a nightly `cargo -Zbuild-std` (`crates/dangerc/src/protect.rs`), once a
+  compiler, about a minute. Done when it needs no nightly toolchain (a stable `-Zbranch-protection`, or a
+  protected std that Danger ships), and when the llvm back end sets `branch-target-enforcement` too.
 - **Effects of richer types.** An effect's arguments and result are integers, bools, arrays and tuples
   (the C ABI the host links). Done when a `String`, struct or `Result` crosses it, in the same wire form
   as `STEM_post`.

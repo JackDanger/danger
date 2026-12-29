@@ -191,7 +191,7 @@ macro_rules! tuples { ($(($($n:tt $t:ident),*)),*) => { $(impl<$($t: J),*> J for
     }
     fn to_j(&self) -> Json { Json::Arr(vec![$(self.$n.to_j()),*]) }
 })* } }
-tuples!((0 A, 1 B), (0 A, 1 B, 2 C), (0 A, 1 B, 2 C, 3 D));
+tuples!((0 T0, 1 T1), (0 T0, 1 T1, 2 T2), (0 T0, 1 T1, 2 T2, 3 T3), (0 T0, 1 T1, 2 T2, 3 T3, 4 T4), (0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5), (0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6), (0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7), (0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8), (0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9), (0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9, 10 T10), (0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9, 10 T10, 11 T11));
 
 /// The first place where `model` is not what the trace says, as `PATH: trace X, model Y`.
 fn differ(path: &str, trace: &Json, model: &Json) -> Option<String> {
@@ -252,7 +252,8 @@ fn number(j: &Json) -> Option<i128> {
     }
 }
 
-fn verdict_fail(at: &str, step: usize) -> ! { println!("VERDICT FAIL first={at} step={step}"); std::process::exit(1) }
+/// The verdict names the file and line always, `FILE:N`, where the other messages of one file say `line N`.
+fn verdict_fail(place: &str, step: usize) -> ! { println!("VERDICT FAIL first={place} step={step}"); std::process::exit(1) }
 
 pub fn main() {
     // A spec's state may be large: replay on a stack of its own that has room for it.
@@ -273,7 +274,7 @@ fn replay() {
     let several = files.len() > 1;
     // Each record with where it is, and the keys it is ordered by: a line without a key keeps the key
     // of the line before it in its file, so that a file's own order stands.
-    let mut records: Vec<(String, usize, Json, Vec<i128>)> = Vec::new();
+    let mut records: Vec<(String, String, Json, Vec<i128>)> = Vec::new();
     let mut dropped = false;
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap_or_else(|e| { println!("INVALID: cannot read {file}: {e}"); std::process::exit(4) });
@@ -299,15 +300,14 @@ fn replay() {
                     None => {}
                 }
             }
-            records.push((at, n, j, keys.clone()));
+            records.push((at, format!("{file}:{n}"), j, keys.clone()));
         }
     }
     if !order.is_empty() { records.sort_by(|a, b| a.3.cmp(&b.3)); }
     let mut state = initial();
     let mut effects = Effects::new(dropped);
     let mut steps = 0usize;
-    for (at, n, j, _) in &records {
-        let n = *n;
+    for (at, place, j, _) in &records {
         let invalid = |why: String| -> ! { println!("INVALID: {at}: {why}"); std::process::exit(4) };
         let args = match j.get("args") { Some(Json::Arr(a)) => a.clone(), None => Vec::new(), Some(_) => invalid("`args` is an array".into()) };
         let (what, done, expected) = if let Some(Json::Str(name)) = j.get("call") {
@@ -324,15 +324,14 @@ fn replay() {
             invalid("each line has a string `call`, `action` or `effect`".into())
         };
         steps += 1;
-        let _ = n;
         match done {
-            Err(why) if why.starts_with("PANIC ") => { println!("DIVERGED: {at}: {what}: the model panics: {}", &why[6..]); verdict_fail(at, steps) }
+            Err(why) if why.starts_with("PANIC ") => { println!("DIVERGED: {at}: {what}: the model panics: {}", &why[6..]); verdict_fail(place, steps) }
             Err(why) => invalid(why),
-            Ok(Done::Refused(why)) => { println!("DIVERGED: {at}: {what}: {why}"); verdict_fail(at, steps) }
+            Ok(Done::Refused(why)) => { println!("DIVERGED: {at}: {what}: {why}"); verdict_fail(place, steps) }
             Ok(Done::Value(got)) => {
                 if let Some(d) = expected.and_then(|e| differ(if j.get("call").is_some() { "result" } else { "after" }, e, &got)) {
                     println!("DIVERGED: {at}: {what}: {d}");
-                    verdict_fail(at, steps)
+                    verdict_fail(place, steps)
                 }
             }
         }

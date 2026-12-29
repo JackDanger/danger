@@ -120,9 +120,13 @@ fn an_effect_runs_its_spec_action_in_the_model_and_the_host_in_the_library() {
     Command::new(&host).env("LIE", "1").env("DANGER_EFFECT_TRACE", &trace).output().unwrap();
     let (code, said) = replay(&[&trace], &[]);
     assert_eq!(code, 1, "{said}");
-    assert!(said.contains("DIVERGED: line ") && said.contains("VERDICT FAIL first=line "), "{said}");
+    assert!(said.contains("DIVERGED: line ") && said.contains("VERDICT FAIL first=") && said.contains("LIE.jsonl:"), "{said}");
     // Several files of one run, merged by a key: in order they hold, out of order they do not.
     let text = std::fs::read_to_string(dir.join("OK.jsonl")).unwrap();
+    // An array result is written as a JSON array, and replayed as one (`keeper_vers`).
+    assert!(text.contains("\"effect\":\"keeper_vers\",\"args\":[],\"result\":["), "{text}");
+    // A tuple of eight words, which the replay above read back (`keeper_stat`).
+    assert!(text.lines().any(|l| l.contains("\"effect\":\"keeper_stat\"") && l.split("\"result\":[").nth(1).is_some_and(|r| r.split(']').next().unwrap().split(',').count() == 8)), "{text}");
     let (mut a, mut b) = (String::from("{\"trace\":\"part\",\"start_seq\":1,\"part\":0,\"dropped\":false}\n"), String::from("{\"trace\":\"part\",\"start_seq\":1,\"part\":1,\"dropped\":false}\n"));
     for (k, line) in text.lines().take(400).enumerate() {
         let keyed = format!("{{\"seq\":{k},{}\n", &line[1..]);
@@ -155,4 +159,93 @@ fn an_effect_is_called_as_a_statement_of_its_own() {
     let out = start::danger().args(["check"]).arg(&bad).arg("--brief").output().unwrap();
     assert_eq!(out.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&out.stdout).contains("is called as a statement of its own"), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// The members of an archive that lack the BTI or the PAC note, read from `readelf -n`.
+fn without_notes(archive: &Path) -> (usize, Vec<String>) {
+    let out = Command::new("readelf").arg("-n").arg(archive).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut members: Vec<(String, bool)> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(name) = line.strip_prefix("File: ") {
+            members.push((name.to_string(), false));
+        } else if let Some(features) = line.trim().strip_prefix("Properties: AArch64 feature: ") {
+            let has = |f: &str| features.split(',').any(|x| x.trim() == f);
+            members.last_mut().unwrap().1 |= has("BTI") && has("PAC");
+        }
+    }
+    (members.len(), members.into_iter().filter(|m| !m.1).map(|m| m.0).collect())
+}
+
+#[test]
+fn a_library_for_aarch64_carries_bti_and_pac_in_every_object() {
+    if !(cfg!(target_os = "linux") && cfg!(target_arch = "aarch64")) || Command::new("readelf").arg("--version").output().is_err() {
+        eprintln!("not aarch64 Linux with readelf: the notes are not read");
+        return;
+    }
+    let dir = scratch().join("notes");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("liblife.a");
+    let out = start::danger().args(["build"]).arg(fixture("life.dg")).arg("--lib").arg("-o").arg(&lib).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (members, bare) = without_notes(&lib);
+    assert!(members > 0, "readelf found no objects in {}", lib.display());
+    assert!(bare.is_empty(), "{} of {members} objects lack BTI and PAC: {:?}", bare.len(), &bare[..bare.len().min(5)]);
+    // The planted failure: the same build without protection, which this test tells apart.
+    let plain = dir.join("libplain.a");
+    let out = start::danger().args(["build"]).arg(fixture("life.dg")).arg("--lib").arg("-o").arg(&plain)
+        .env("DANGER_BRANCH_PROTECTION", "off").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (_, bare) = without_notes(&plain);
+    assert!(!bare.is_empty(), "an archive built without protection still reads as protected: the test checks nothing");
+}
+
+#[test]
+fn a_library_for_musl_links_into_a_static_musl_host() {
+    // Rust's own musl, from the nightly that builds the library's standard library.
+    let sysroot = Command::new("rustup").args(["run", "nightly", "rustc", "--print", "sysroot"]).output();
+    let Some(sysroot) = sysroot.ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())) else {
+        eprintln!("no nightly rustc: the musl library is not built");
+        return;
+    };
+    let triple = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
+    let musl = sysroot.join("lib/rustlib").join(&triple).join("lib/self-contained");
+    if !cfg!(target_os = "linux") || !musl.join("libc.a").is_file() || Command::new("gcc").arg("--version").output().is_err() {
+        eprintln!("no gcc or no {triple} target (rustup target add {triple} --toolchain nightly): the musl host is not linked");
+        return;
+    }
+    let dir = scratch().join("musl");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("liblife.a");
+    let out = start::danger().args(["build"]).arg(fixture("life.dg")).args(["--lib", "--libc", "musl", "-o"]).arg(&lib).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Nothing that only glibc defines.
+    let undefined = Command::new("nm").args(["-u", "--format=just-symbols"]).arg(&lib).output().unwrap();
+    let undefined = String::from_utf8_lossy(&undefined.stdout);
+    let glibc: Vec<&str> = undefined.lines().filter(|s| ["open64", "fstat64", "lseek64", "stat64", "mmap64", "__xstat64", "gnu_get_libc_version"].contains(s)).collect();
+    assert!(glibc.is_empty(), "the musl archive needs glibc's {glibc:?}");
+    if cfg!(target_arch = "aarch64") {
+        let (_, bare) = without_notes(&lib);
+        assert!(bare.is_empty(), "objects of the musl archive lack BTI and PAC: {:?}", &bare[..bare.len().min(5)]);
+    }
+    let object = dir.join("life_musl.o");
+    let compiled = Command::new("gcc").args(["-c", "-O1", "-fno-stack-protector", "-fno-pie", "-U_FORTIFY_SOURCE", "-o"]).arg(&object).arg(fixture("life_musl.c")).output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    let host = dir.join("life_musl");
+    let linked = Command::new("gcc")
+        // A cancel unwinds, which libunwind does by `.eh_frame_hdr`, as clang and lld link it.
+        .args(["-static", "-nostdlib", "-no-pie", "-Wl,--eh-frame-hdr", "-o"])
+        .arg(&host)
+        .args(["crt1.o", "crti.o", "crtbegin.o"].map(|o| musl.join(o)))
+        .arg(&object)
+        .arg(&lib)
+        .args(["libunwind.a", "libc.a"].map(|a| musl.join(a)))
+        .arg("-lgcc")
+        .args(["crtend.o", "crtn.o"].map(|o| musl.join(o)))
+        .output()
+        .unwrap();
+    assert!(linked.status.success(), "{}", String::from_utf8_lossy(&linked.stderr));
+    let ran = Command::new(&host).output().unwrap();
+    assert!(ran.status.success(), "exit {:?}: {}{}", ran.status.code(), String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    assert!(String::from_utf8_lossy(&ran.stdout).contains("musl ok 600"));
 }

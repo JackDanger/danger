@@ -404,8 +404,8 @@ Several `--trace` files, or a directory of `trace.S.P.jsonl` files, are merged i
 `--order KEY,..`: lines are sorted by those keys, and a line without them keeps the keys of the line
 before it in its file. A line with a `"trace"` key is a header and is skipped; a torn last line is
 ignored; after a line `{"dropped": N}` the steps are unchecked until the next line with a `before`.
-The last line of the output is `VERDICT PASS checked=N unchecked=M`, or `VERDICT FAIL first=AT
-step=K` where `AT` is `line N`, or `FILE:N` with several files. The JSON report has `traces` and
+The last line of the output is `VERDICT PASS checked=N unchecked=M`, or `VERDICT FAIL first=FILE:N
+step=K`. The JSON report has `traces` and
 `verdict`.
 
 ### A runtime that a host links
@@ -416,8 +416,8 @@ rustc back end. It prints nothing while it runs. Its C entries, for `rt.dg` with
 | Entry | Does | Returns |
 |---|---|---|
 | `int rt_start(void)` | spawns every process and returns at once | 0, or -3 if already running |
-| `int rt_join(void)` | waits until every process that is not `daemon` ends, or until a shutdown ends them all | 0, -4 if a process panicked, -3 if not started |
-| `int rt_shutdown(int mode)` | `0` drain: refuses new posts, waits until every post is taken in and every process waits with nothing to do, then cancels. `1` cancel: cancels at once | 0, -1 for a bad mode, -3 if not running |
+| `int rt_join(void)` | waits until every process that is not `daemon` ends, then ends the run (its daemons are cancelled); after a shutdown, returns at once | the run's status: 0, or -4 if a process panicked; -3 if never started |
+| `int rt_shutdown(int mode)` | `0` drain: refuses new posts, waits until every post is taken in and every process waits with nothing to do, then cancels. `1` cancel: cancels at once. Returns once every thread ended | the run's status, -1 for a bad mode, -3 if not running |
 | `int rt_cancelled(void)` | | 1 once a shutdown has cancelled |
 | `int rt_post(uint32_t pid, const uint8_t *msg, size_t len)` | puts a message in a process's mailbox, as from the host | 0, -1 no such mailbox, -2 malformed message, -3 not running |
 | `uint32_t rt_pid_PROC(uint32_t index)` | the pid of `PROC[index]` | the pid, or `UINT32_MAX` |
@@ -425,12 +425,27 @@ rustc back end. It prints nothing while it runs. Its C entries, for `rt.dg` with
 
 A cancel stops each process at its next step, or in the wait it is in (a `receive`, a lock, a
 `wait`): a process that holds a lock releases it as it unwinds, and the cancel shows to the host
-only as `rt_cancelled()`. After `rt_join` returns, `rt_start` starts the program again from its first
-state. A message is posted in the wire form: integers little-endian at their width (`usize` and
+only as `rt_cancelled()`. A run ends by itself (`rt_join` returns) or by `rt_shutdown`; either way
+`rt_start` then starts the program again from its first state, and until then `rt_join` gives the
+ended run's status. So a host stops with `rt_shutdown(0)` and then `rt_join()`, or `rt_join()` alone
+for a program that ends by itself. `rt_danger_start` is `rt_start` and `rt_join` in one call, for a
+host that gives the program its thread. A message is posted in the wire form: integers little-endian at their width (`usize` and
 `isize` as 8 bytes), a `bool` as one byte, an enum as a `u32` variant index and then its fields, a
 struct or tuple as its fields in order, an `Option` as a `u8` tag and then the value, a `Vec` or
 `String` as a `u32` length and then the items, and a `Pid` as a `u32`. The host sends as the pid
 after the last process.
+
+On aarch64 Linux every object of the archive carries the `GNU_PROPERTY_AARCH64_FEATURE_1_BTI` and
+`_PAC` notes, so a host that links with `-z force-bti` keeps them: the program and the standard
+library are compiled with `-Zbranch-protection=bti,pac-ret`. That takes a nightly rustc with
+`rust-src` (`rustup toolchain install nightly --component rust-src`, or `DANGER_NIGHTLY_RUSTC`),
+which builds the standard library once into the shared cache. The build checks the notes with
+`readelf -n`. `DANGER_BRANCH_PROTECTION=off` builds without them.
+
+`--libc musl` builds the archive for `ARCH-unknown-linux-musl`, with a standard library built for it
+the same way, so that a host linked with musl (as ClickHouse is) finds no glibc-only name such as
+`open64`. The host gives `_Unwind_*` (libunwind), as it does for C++.
+`tests/fixtures/hosted/life_musl.c` is such a host, linked statically against Rust's own musl.
 
 `danger emit FILE.dg --abi cpp` writes these entries as an `extern "C"` block, with typed wrappers
 that write the wire form: `rt_post_PROC_VARIANT(index, fields..)` for an enum mailbox,
@@ -454,7 +469,7 @@ parameters are the action's first parameters, by name and type. The action's rem
 are the host's choices: the checker tries each value of their domains that passes the guard, so
 every answer the spec allows. `returns VAR` names the spec variable whose value after the step is
 the result; without it, the result is the last choice (or the tuple of the last ones, for a tuple
-result). A parameter of a bound action may have no domain (`v: u64`); such an action is taken only
+result). A result is an integer, a bool, an array of them, or a tuple of up to 12 of those. A parameter of a bound action may have no domain (`v: u64`); such an action is taken only
 through its effects.
 
 In the model, a call to the effect is one step under the spec's lock: it fails when no answer is

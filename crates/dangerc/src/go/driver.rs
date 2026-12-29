@@ -1090,6 +1090,7 @@ fn make_model_invocation(
         bin: None,
         bench: None,
         lib: false,
+        libc: None,
         selection: crate::cargo::Selection::default(),
         passthrough: passthrough.to_vec(),
         arch: None,

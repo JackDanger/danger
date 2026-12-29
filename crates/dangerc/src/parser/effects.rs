@@ -134,7 +134,10 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
     let ret = if tokens.get(k).is_some_and(|t| t.is("->")) {
         k += 1;
         let start = k;
-        while k < tokens.len() && !tokens[k].is("by") && !tokens[k].is(";") {
+        // At depth 0 only: the `;` of `[u64; 4]` is inside the type.
+        let mut depth = 0i32;
+        while k < tokens.len() && !(depth == 0 && (tokens[k].is("by") || tokens[k].is(";"))) {
+            depth += ["(", "["].iter().any(|o| tokens[k].is(o)) as i32 - [")", "]"].iter().any(|c| tokens[k].is(c)) as i32;
             k += 1;
         }
         let ret = tokens[start..k].to_vec();
@@ -498,6 +501,12 @@ impl<A: __DgJson, B: __DgJson, C: __DgJson> __DgJson for (A, B, C) { fn j(&self)
 impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson> __DgJson for (A, B, C, D) { fn j(&self) -> String { format!("[{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j()) } }
 impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson> __DgJson for (A, B, C, D, E) { fn j(&self) -> String { format!("[{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j()) } }
 impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson> __DgJson for (A, B, C, D, E, F) { fn j(&self) -> String { format!("[{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson, G: __DgJson> __DgJson for (A, B, C, D, E, F, G) { fn j(&self) -> String { format!("[{},{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j(), self.6.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson, G: __DgJson, H: __DgJson> __DgJson for (A, B, C, D, E, F, G, H) { fn j(&self) -> String { format!("[{},{},{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j(), self.6.j(), self.7.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson, G: __DgJson, H: __DgJson, I: __DgJson> __DgJson for (A, B, C, D, E, F, G, H, I) { fn j(&self) -> String { format!("[{},{},{},{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j(), self.6.j(), self.7.j(), self.8.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson, G: __DgJson, H: __DgJson, I: __DgJson, J: __DgJson> __DgJson for (A, B, C, D, E, F, G, H, I, J) { fn j(&self) -> String { format!("[{},{},{},{},{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j(), self.6.j(), self.7.j(), self.8.j(), self.9.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson, G: __DgJson, H: __DgJson, I: __DgJson, J: __DgJson, K: __DgJson> __DgJson for (A, B, C, D, E, F, G, H, I, J, K) { fn j(&self) -> String { format!("[{},{},{},{},{},{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j(), self.6.j(), self.7.j(), self.8.j(), self.9.j(), self.10.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson, G: __DgJson, H: __DgJson, I: __DgJson, J: __DgJson, K: __DgJson, L: __DgJson> __DgJson for (A, B, C, D, E, F, G, H, I, J, K, L) { fn j(&self) -> String { format!("[{},{},{},{},{},{},{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j(), self.6.j(), self.7.j(), self.8.j(), self.9.j(), self.10.j(), self.11.j()) } }
 #[native]
 fn __dg_trace_file() -> &'static Option<std::sync::Mutex<std::fs::File>> {
     static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
@@ -563,7 +572,8 @@ fn calls(tokens: &[Token], effects: &[Effect]) -> Result<Vec<Token>> {
         let mut start = i;
         while start > 0 {
             let prev = &tokens[start - 1];
-            if depth[start - 1] == depth[i] && (prev.is(";") || prev.is("}")) || depth[start - 1] < depth[i] && prev.is("{") {
+            // A `}` has the depth of what it closes, one more than the statement after it.
+            if depth[start - 1] == depth[i] && prev.is(";") || depth[start - 1] == depth[i] + 1 && prev.is("}") || depth[start - 1] < depth[i] && prev.is("{") {
                 break;
             }
             if depth[start - 1] < depth[i] {

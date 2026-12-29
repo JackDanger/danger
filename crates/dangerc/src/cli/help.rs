@@ -207,6 +207,7 @@ Cargo projects
   -p, --package NAME         Select a workspace member
       --bin NAME             Build one executable
       --lib                  Build the library
+      --libc musl            With --lib: link against musl instead of glibc
   -F, --features LIST        Enable package features
       --no-default-features  Disable default features
       --all-features         Enable all package features

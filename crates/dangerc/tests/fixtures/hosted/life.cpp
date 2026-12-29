@@ -1,5 +1,6 @@
 // C++ host of life.dg: posts from several threads, drains, cancels and starts the library again.
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -53,10 +54,22 @@ int main() {
     auto m = add(5, 1);
     CHECK(life_post(life_pid_counter(0), m.data(), m.size()) == -3);
     CHECK(life_shutdown(0) == -3);
+    CHECK(life_join() == 0);                                      // after the end: the run's status
     // Again, and this time cancel while posts are queued: it returns, and some may go unseen.
     CHECK(life_start() == 0);
     for (int i = 0; i < 100000; ++i) life_post(life_pid_counter(i % 2), m.data(), m.size());
     CHECK(life_shutdown(SHUTDOWN_CANCEL) == 0);
+    CHECK(life_join() == 0);
+    CHECK(life_join() == 0);
+    // A process that panics: the run's status is -4, from shutdown and from join, and not the next run's.
+    CHECK(life_start() == 0);
+    CHECK(life_post_counter_Boom(1) == POST_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(life_shutdown(SHUTDOWN_CANCEL) == -4);
+    CHECK(life_join() == -4);
+    CHECK(life_start() == 0);
+    CHECK(life_shutdown(SHUTDOWN_DRAIN) == 0);
+    CHECK(life_join() == 0);
     std::printf("life ok sum %lu\n", (unsigned long) sum.load());
     return 0;
 }

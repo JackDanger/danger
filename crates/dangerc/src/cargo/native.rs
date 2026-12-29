@@ -89,6 +89,7 @@ pub(crate) fn protect_program_args(args: &mut Vec<OsString>) -> Result<(), Strin
                         flag,
                         "--backend"
                             | "--target-cpu"
+                            | "--libc"
                             | "-o"
                             | "--output"
                             | "--variant"
@@ -166,7 +167,7 @@ fn danger_options(
         }
         match flag {
             "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
-            | "--target-cpu" | "--output" | "--features" | "--variant" | "--model" | "--module"
+            | "--target-cpu" | "--libc" | "--output" | "--features" | "--variant" | "--model" | "--module"
             | "--spec" | "--explorer" | "--trace" | "--max-states" | "--edition" | "--arch"
             | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--check" | "--protect-specs" | "--receipt" => {
                 let value = inline
