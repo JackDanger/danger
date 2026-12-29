@@ -1725,6 +1725,21 @@ fn an_arm_never_binds_the_name_of_a_let() {
 }
 
 #[test]
+fn aux_code_copies_only_the_real_locals_it_could_move() {
+    let text = "param N: usize = 2; shared f: [u64; N] = [0; N]; aux w: [u64; N] = [0; N]; aux names: Vec<u64> = Vec::new();\n\
+                proc p[i in 0..N] { let ns: Vec<u64> = Vec::new(); let k: u64 = 1; store f[i] = 1; aux { names = ns; w[i] += k; } }";
+    let mut program = crate::parser::parse(crate::lexer::lex(text).unwrap()).unwrap().for_build(crate::ast::Only::Model);
+    let constraints = program.apply_model(None).unwrap();
+    let (symbols, infos) = crate::sema::analyze(&program).unwrap();
+    let code = crate::model::generate(&program, &symbols, &infos, &constraints, "t").unwrap();
+    // A move into aux state takes a copy, so the frame keeps its vector.
+    assert!(code.contains("let ns = ns.clone();"), "{code}");
+    // The index and other words are read as they are: no copy, and the processes stay interchangeable.
+    assert!(!code.contains("let i = i.clone();") && !code.contains("let k = k.clone();"), "{code}");
+    assert!(code.contains("fn interchangeable"), "{code}");
+}
+
+#[test]
 fn processes_that_can_learn_their_index_are_not_interchangeable() {
     let relabels = |body: &str, rest: &str| {
         let text = format!(
