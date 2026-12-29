@@ -447,6 +447,19 @@ impl<S: Words + Send + 'static> Rows<S> {
 }
 
 impl<S> Rows<S> {
+    /// Rows of a state that holds one which has rows, by its words.
+    pub(super) fn through(encode: fn(&S, &mut Vec<u64>), decode: fn(&[u64]) -> Option<S>) -> Self {
+        Rows { encode, decode }
+    }
+
+    pub(super) fn put(&self, state: &S, out: &mut Vec<u64>) {
+        (self.encode)(state, out);
+    }
+
+    pub(super) fn take(&self, words: &[u64]) -> Option<S> {
+        (self.decode)(words)
+    }
+
     /// Writes the row of `state` over what `out` holds.
     pub fn encode(&self, state: &S, out: &mut Vec<u64>) {
         out.clear();

@@ -10,6 +10,8 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use super::audit::{Audited, Cell};
+use super::packed::{Codec, Parts, Reader, Writer};
+use super::rows::Rows;
 use super::{Invariant, LeadsTo, Model, Options, Refinement, Status};
 use crate::claims::Kind;
 use crate::Oracle;
@@ -17,10 +19,10 @@ use crate::Oracle;
 /// A state whose type only its model knows.
 pub struct State(Box<dyn Held>);
 
-/// SAFETY: only [`audit`] shares a state between threads, and it asks that the model's own state is
-/// `Send` and `Sync`.
+/// SAFETY: a check moves states between threads only if the model has [`Rows`], which asks that its
+/// own state is `Send`. An [`audit`] asks for that and for `Sync`.
 unsafe impl Send for State {}
-/// SAFETY: see above.
+/// SAFETY: only an [`audit`] shares a state between threads: see above.
 unsafe impl Sync for State {}
 
 trait Held {
@@ -121,6 +123,8 @@ trait Table: Sync {
     fn mir_decides(&self) -> bool;
     fn stands_apart(&self, invariant: &str, pid: usize) -> bool;
     fn weak_orderings(&self) -> bool;
+    fn rows(&self) -> Option<Rows<State>>;
+    fn steps(&self, s: &State, pid: usize) -> Option<Vec<State>>;
 }
 
 struct Of<M>(PhantomData<fn() -> M>);
@@ -260,6 +264,18 @@ impl<M: Model<State: 'static>> Table for Of<M> {
     fn weak_orderings(&self) -> bool {
         M::weak_orderings()
     }
+
+    fn steps(&self, s: &State, pid: usize) -> Option<Vec<State>> {
+        Some(M::steps(s.get(), pid)?.into_iter().map(State::of).collect())
+    }
+
+    fn rows(&self) -> Option<Rows<State>> {
+        M::rows()?;
+        Some(Rows::through(
+            |s, out| M::rows().expect("it has rows").put(s.get(), out),
+            |words| M::rows()?.take(words).map(State::of),
+        ))
+    }
 }
 
 static TABLE: OnceLock<&'static dyn Table> = OnceLock::new();
@@ -373,6 +389,14 @@ impl Model for Named {
     fn weak_orderings() -> bool {
         table().weak_orderings()
     }
+
+    fn steps(s: &State, pid: usize) -> Option<Vec<State>> {
+        table().steps(s, pid)
+    }
+
+    fn rows() -> Option<Rows<State>> {
+        table().rows()
+    }
 }
 
 /// [`super::check`] with the explorer that this crate already holds.
@@ -402,6 +426,7 @@ trait AuditTable: Sync {
     fn cells(&self, s: &State) -> Vec<Cell>;
     fn values(&self, s: &State, out: &mut Vec<i64>);
     fn params(&self) -> Vec<(&'static str, &'static str, i64)>;
+    fn parts(&self) -> Option<Box<dyn Parts<State>>>;
 }
 
 impl<M: Audited<State: 'static>> AuditTable for Of<M> {
@@ -459,6 +484,37 @@ impl<M: Audited<State: 'static>> AuditTable for Of<M> {
 
     fn params(&self) -> Vec<(&'static str, &'static str, i64)> {
         M::params()
+    }
+
+    fn parts(&self) -> Option<Box<dyn Parts<State>>> {
+        Some(Box::new(Within(M::parts()?)))
+    }
+}
+
+/// The components of the state that a [`State`] holds.
+struct Within<S>(Box<dyn Parts<S>>);
+
+impl<S> Clone for Within<S> {
+    fn clone(&self) -> Self {
+        Within(self.0.over())
+    }
+}
+
+impl<S: Clone + Eq + Hash + Debug + 'static> Codec<State> for Within<S> {
+    fn pack(&mut self, state: &State, out: &mut Writer<'_>) -> Option<()> {
+        self.0.pack(state.get(), out)
+    }
+
+    fn unpack(&self, input: &mut Reader<'_>) -> Option<State> {
+        self.0.unpack(input).map(State::of)
+    }
+
+    fn matches(&self, input: &mut Reader<'_>, state: &State) -> Option<bool> {
+        self.0.matches(input, state.get())
+    }
+
+    fn settle(&mut self) {
+        self.0.settle();
     }
 }
 
@@ -523,6 +579,10 @@ impl Audited for Named {
 
     fn params() -> Vec<(&'static str, &'static str, i64)> {
         audited().params()
+    }
+
+    fn parts() -> Option<Box<dyn Parts<State>>> {
+        audited().parts()
     }
 }
 

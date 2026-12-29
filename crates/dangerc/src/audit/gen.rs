@@ -215,6 +215,6 @@ pub fn code(program: &Program, infos: &[ProcInfo], broken: &Broken, words: &Hash
     for p in &program.params {
         write!(out, "(\"{0}\", (&Look(&{0})).ty(), (&Look(&{0})).look()), ", p.name).unwrap();
     }
-    out.push_str("]\n    }\n}\n\n#[cfg(not(danger_quick))]\nuse danger_rt::audit::run as __audit;\n#[cfg(danger_quick)]\nuse danger_rt::check::erased::audit as __audit;\n\nfn main() {\n    __audit::<__TheModel>();\n}\n");
+    out.push_str("]\n    }\n\n    fn parts() -> Option<Box<dyn danger_rt::check::packed::Parts<__State>>> {\n        Some(Box::new(__Snapshots::default()))\n    }\n}\n\n#[cfg(not(danger_quick))]\nuse danger_rt::audit::run as __audit;\n#[cfg(danger_quick)]\nuse danger_rt::check::erased::audit as __audit;\n\nfn main() {\n    __audit::<__TheModel>();\n}\n");
     out
 }

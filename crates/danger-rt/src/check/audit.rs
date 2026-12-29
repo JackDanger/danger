@@ -16,11 +16,10 @@
 use std::cell::{Cell as Slot, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use super::graph::{Flags, Graph};
-use super::rows::Rows;
+use super::packed::{Index, Parts, Reader, Writer};
 use super::{successors, Edge, Invariant, LeadsTo, Model, Refinement, StateHash, Step, StepError, Status, PANIC_MESSAGE};
 
 mod suggest;
@@ -264,6 +263,10 @@ pub trait Audited: Model {
     fn values(s: &Self::State, out: &mut Vec<i64>);
     /// Each param a claim can name: its name, type and value.
     fn params() -> Vec<(&'static str, &'static str, i64)>;
+    /// How to keep a state as the numbers of its components, if the model can.
+    fn parts() -> Option<Box<dyn Parts<Self::State>>> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -276,53 +279,9 @@ struct Link {
 
 const NONE: u32 = u32::MAX;
 
-/// States by their hash: the last with each, and for each state the one before it with the same.
-#[derive(Default)]
-struct Index {
-    last: HashMap<u64, u32, std::hash::BuildHasherDefault<Same>>,
-    before: Vec<u32>,
-}
-
-/// The hash of what is a hash already.
-#[derive(Default)]
-struct Same(u64);
-
-impl Hasher for Same {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        bytes.iter().for_each(|&b| self.0 = self.0.rotate_left(8) ^ u64::from(b));
-    }
-
-    fn write_u64(&mut self, hash: u64) {
-        self.0 = hash;
-    }
-}
-
-impl Index {
-    /// Adds the next state.
-    fn push(&mut self, hash: u64) {
-        let id = self.before.len() as u32;
-        self.before.push(self.last.insert(hash, id).unwrap_or(NONE));
-    }
-
-    fn find(&self, hash: u64, is: impl Fn(u32) -> bool) -> Option<u32> {
-        let mut at = *self.last.get(&hash)?;
-        while at != NONE && !is(at) {
-            at = self.before[at as usize];
-        }
-        (at != NONE).then_some(at)
-    }
-}
-
 /// The original program's reachable states and steps.
 struct Original<S> {
-    /// How the model writes a state as a row, if it does.
-    writes: Option<Rows<S>>,
-    states: Vec<S>,
-    index: Index,
+    kept: Kept<S>,
     /// Where the steps of each process in each state start.
     rows: Vec<u32>,
     links: Vec<Link>,
@@ -361,12 +320,17 @@ struct Seen {
     mail: HashSet<u64>,
     /// What each process reads at each statement: the hash of each value, and its text.
     reads: HashMap<(usize, u64), std::collections::BTreeMap<u64, String>>,
-    /// Goals that every fair run of the original reaches again and again.
-    progress: Vec<Goal>,
+    /// Goals that every fair run of the original reaches again and again, each with its states where it
+    /// holds.
+    progress: Vec<(Goal, Flags)>,
+    /// Where each side of the claims about whole runs holds, as [`sides`] says it, if it is known of every
+    /// state, and the breaks that a side asked about, for which that may differ.
+    sides: Option<Vec<Flags>>,
+    asked: HashSet<u32>,
     /// Of a program that never ends, everything it can show, and the goals that it can still reach
     /// wherever it is.
     endless: Option<Reach>,
-    possible: Vec<Goal>,
+    possible: Vec<(Goal, Flags)>,
     /// The sites of the operations that some process came to, and of those that were next at the same
     /// time as one of another process on the same location, one of the two a write. That is what
     /// a race is under sequential consistency, where only a weak access can race.
@@ -717,10 +681,10 @@ enum Failure {
 
 impl<S: Clone + Eq + Hash> Original<S> {
     /// The states in which it ends.
-    fn ends(&self) -> impl Iterator<Item = &S> {
+    fn ends(&self) -> impl Iterator<Item = Held<'_, S>> {
         (0..self.expanded as u32)
             .filter(|&id| !self.outside[id as usize] && (0..self.processes).all(|pid| self.links(id, pid).is_empty()))
-            .map(|id| &self.states[id as usize])
+            .map(|id| self.kept.state(id as usize))
     }
 
     /// Without `compares`, no break is held against it, and what it shows is not kept.
@@ -728,11 +692,8 @@ impl<S: Clone + Eq + Hash> Original<S> {
         let claims = Claims::of::<M>();
         let init = M::init();
         let processes = M::processes(&init);
-        let mut packed = Vec::new();
         let mut all = Original {
-            writes: super::Explorer::<M>::writes_rows().map(|(rows, _)| rows),
-            states: vec![init.clone()],
-            index: Index::default(),
+            kept: Kept::new(M::parts()),
             rows: vec![0],
             links: Vec::new(),
             asked: Vec::new(),
@@ -743,8 +704,8 @@ impl<S: Clone + Eq + Hash> Original<S> {
             processes,
             ways: 0,
         };
-        let first = all.key(&init, &mut packed);
-        all.index.push(first);
+        let first = all.kept.note(&init);
+        all.kept.push(first, &init);
         let mut known: HashMap<Vec<u32>, u32> = HashMap::from([(Vec::new(), 0)]);
         let fail = |claim: &str, why: String| Failure::Broken { claim: claim.to_string(), why };
         let holds = |s: &S| {
@@ -764,9 +725,9 @@ impl<S: Clone + Eq + Hash> Original<S> {
             }
         }
         let mut race = None;
-        while all.expanded < all.states.len() && all.states.len() < limit {
+        while all.expanded < all.kept.len() && all.kept.len() < limit {
             let at = all.expanded;
-            let state = all.states[at].clone();
+            let state = all.kept.near(at);
             let outside = at != 0 && !claims.within(&state);
             all.outside.push(outside);
             let first = all.links.len();
@@ -790,8 +751,8 @@ impl<S: Clone + Eq + Hash> Original<S> {
                         for saw in if compares { taken::<M>(&state, &next.state, pid) } else { Vec::new() } {
                             all.seen.reads.entry((pid, saw.site)).or_default().entry(saw.value).or_insert_with(|| text_of(saw));
                         }
-                        let hash = all.key(&next.state, &mut packed);
-                        let had = all.find(hash, &next.state);
+                        let hash = all.kept.note(&next.state);
+                        let had = all.kept.find(hash, &next.state);
                         if had.is_none() {
                             holds(&next.state)?;
                         }
@@ -800,10 +761,9 @@ impl<S: Clone + Eq + Hash> Original<S> {
                                 return Err(fail(step.name(), why));
                             }
                         }
-                        let to = had.unwrap_or(all.states.len() as u32);
+                        let to = had.unwrap_or(all.kept.len() as u32);
                         if had.is_none() {
-                            all.index.push(hash);
-                            all.states.push(next.state);
+                            all.kept.push(hash, &next.state);
                         }
                         all.links.push(Link { to, pid: pid as u8, sender: next.sender, spurious: next.spurious });
                     }
@@ -844,12 +804,14 @@ impl<S: Clone + Eq + Hash> Original<S> {
         if let Some(race) = race {
             return Err(Failure::Refused(race));
         }
+        all.kept.settle();
         if !compares {
             return Ok(all);
         }
         let names = label_names::<M>(processes);
-        all.seen.three = threes(processes).saturating_mul(all.states.len()) <= THREES;
-        for state in &all.states {
+        all.seen.three = threes(processes).saturating_mul(all.kept.len()) <= THREES;
+        for state in all.kept.states() {
+            let state: &S = &state;
             all.seen.views.extend((0..processes).filter_map(|pid| view_hash::<M>(state, pid)));
             if all.seen.labels.insert(labels_hash::<M>(state, processes)) {
                 all.seen.together.extend(together::<M>(state, &names));
@@ -860,7 +822,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
             all.seen.beside.extend(beside::<M>(state, processes, memory).map(|(_, _, hash)| hash));
         }
         if all.seen.ends.is_empty() && all.complete() {
-            all.seen.endless = Some(Reach::of::<M>(all.states.iter(), processes));
+            all.seen.endless = Some(Reach::of::<M>(all.kept.states(), processes));
         }
         Ok(all)
     }
@@ -880,17 +842,17 @@ impl<S: Clone + Eq + Hash> Original<S> {
     fn with_claim(&self, claims: &Claims<S>, name: &str) -> Answer<S> {
         let noticed = || Answer::Noticed { claim: name.to_string(), run: Vec::new() };
         for claim in claims.invariants.iter().filter(|i| i.name == name) {
-            if !self.states.iter().all(|s| matches!(quietly(|| (claim.holds)(s)), Ok(true))) {
+            if !self.kept.states().all(|s| matches!(quietly(|| (claim.holds)(&s)), Ok(true))) {
                 return noticed();
             }
         }
         for claim in claims.steps.iter().filter(|s| s.name() == name) {
-            if !matches!(quietly(|| claim.check_init(&self.states[0])), Ok(Ok(()))) {
+            if !matches!(quietly(|| claim.check_init(&self.kept.state(0))), Ok(Ok(()))) {
                 return noticed();
             }
             for id in 0..self.expanded as u32 {
                 for link in (0..self.processes).flat_map(|pid| self.links(id, pid)) {
-                    let (from, to) = (&self.states[id as usize], &self.states[link.to as usize]);
+                    let (from, to) = (&self.kept.state(id as usize), &self.kept.state(link.to as usize));
                     if !matches!(quietly(|| claim.check_step(from, to)), Ok(Ok(()))) {
                         return noticed();
                     }
@@ -901,19 +863,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
     }
 
     fn complete(&self) -> bool {
-        self.expanded == self.states.len()
-    }
-
-    /// The hash that finds a state, of its row if it has one, which is far shorter. Writes that over
-    /// what `row` holds.
-    fn key(&self, s: &S, row: &mut Vec<u64>) -> u64 {
-        let Some(rows) = &self.writes else { return hash_of(s) };
-        rows.encode(s, row);
-        hash_of(row)
-    }
-
-    fn find(&self, hash: u64, s: &S) -> Option<u32> {
-        self.index.find(hash, |id| self.states[id as usize] == *s)
+        self.expanded == self.kept.len()
     }
 
     fn cell(&self, id: u32, pid: usize) -> usize {
@@ -1009,10 +959,10 @@ const TOLD: usize = 4;
 
 const TOO_MANY: &str = "the original program has more states than the audit explores";
 
-/// A state that is kept as it is, or one made again from its row.
+/// A state that is kept as it is, or one put together from its components.
 enum Held<'a, S> {
     Lent(&'a S),
-    Own(Rc<S>),
+    Own(S),
 }
 
 impl<S> std::ops::Deref for Held<'_, S> {
@@ -1026,49 +976,113 @@ impl<S> std::ops::Deref for Held<'_, S> {
     }
 }
 
-/// The states that only a broken program reaches, each as its row if the model writes rows, which take
-/// a fraction of the room.
-struct Fresh<S> {
-    rows: Option<Rows<S>>,
-    words: Vec<u64>,
-    /// Where the row of each state ends in `words`.
-    ends: Vec<usize>,
-    /// The states of a model that writes no rows.
-    whole: Vec<Rc<S>>,
+impl<S: Clone> Held<'_, S> {
+    fn into_owned(self) -> S {
+        match self {
+            Held::Lent(state) => state.clone(),
+            Held::Own(state) => state,
+        }
+    }
 }
 
-impl<S: Clone + Eq> Fresh<S> {
-    fn new(rows: Option<Rows<S>>) -> Self {
-        Fresh { rows, words: Vec::new(), ends: Vec::new(), whole: Vec::new() }
+/// States that were found, by number. Each is kept as the numbers of its components, and a component,
+/// such as the locals of one process, is kept once however many states have it. A step changes few of
+/// them. A number names one component and nothing else, so two states are the same exactly when their
+/// numbers are.
+struct Kept<S> {
+    parts: Option<Box<dyn Parts<S>>>,
+    words: Vec<u32>,
+    /// Where the numbers of each state end in `words`.
+    ends: Vec<usize>,
+    /// The states of a model that does not name its components.
+    whole: Vec<S>,
+    index: Index,
+    /// The numbers of the state that is expanded, and of the one that was noted last.
+    near: Vec<u32>,
+    now: Vec<u32>,
+}
+
+impl<S: Clone + Eq + Hash> Kept<S> {
+    fn new(parts: Option<Box<dyn Parts<S>>>) -> Self {
+        Kept { parts, words: Vec::new(), ends: Vec::new(), whole: Vec::new(), index: Index::default(), near: Vec::new(), now: Vec::new() }
+    }
+
+    /// An empty one with the same components.
+    fn over(&self) -> Self {
+        Kept::new(self.parts.as_ref().map(|parts| parts.over()))
+    }
+
+    /// Lets those that [`Kept::over`] makes share the components.
+    fn settle(&mut self) {
+        if let Some(parts) = &mut self.parts {
+            parts.settle();
+        }
     }
 
     fn len(&self) -> usize {
         self.ends.len() + self.whole.len()
     }
 
-    /// Adds a state and its row.
-    fn push(&mut self, s: &S, row: &[u64]) {
-        if self.rows.is_some() {
-            self.words.extend_from_slice(row);
-            self.ends.push(self.words.len());
-        } else {
-            self.whole.push(Rc::new(s.clone()));
+    /// The numbers of state `k`, or none if it is kept whole.
+    fn row(&self, k: usize) -> &[u32] {
+        match self.ends.get(k) {
+            Some(&end) => &self.words[k.checked_sub(1).map_or(0, |before| self.ends[before])..end],
+            None => &[],
         }
     }
 
-    fn kept(&self, k: usize) -> &[u64] {
-        &self.words[k.checked_sub(1).map_or(0, |before| self.ends[before])..self.ends[k]]
+    fn state(&self, k: usize) -> Held<'_, S> {
+        match &self.parts {
+            Some(parts) => Held::Own(parts.unpack(&mut Reader::new(self.row(k))).expect("what was written is read back")),
+            None => Held::Lent(&self.whole[k]),
+        }
     }
 
-    /// Whether state `k` is the one with this row.
-    fn is(&self, k: usize, s: &S, row: &[u64]) -> bool {
-        if self.rows.is_some() { self.kept(k) == row } else { *self.whole[k] == *s }
+    fn states(&self) -> impl Iterator<Item = Held<'_, S>> {
+        (0..self.len()).map(|k| self.state(k))
     }
 
-    fn get(&self, k: usize) -> Rc<S> {
-        match &self.rows {
-            Some(rows) => Rc::new(rows.decode(self.kept(k)).expect("a row that was written is read back")),
-            None => Rc::clone(&self.whole[k]),
+    /// Says that the states noted next are close to the one with this row.
+    fn beside(&mut self, row: &[u32]) {
+        self.near.clear();
+        self.near.extend_from_slice(row);
+    }
+
+    /// State `k`, whose steps are noted next.
+    fn near(&mut self, k: usize) -> S {
+        self.near.clear();
+        let end = self.ends.get(k).copied().unwrap_or(0);
+        let start = k.checked_sub(1).and_then(|before| self.ends.get(before).copied()).unwrap_or(0);
+        self.near.extend_from_slice(&self.words[start.min(end)..end]);
+        self.state(k).into_owned()
+    }
+
+    /// Finds the numbers of a state, and the hash by which it is found.
+    fn note(&mut self, s: &S) -> u64 {
+        let Some(parts) = &mut self.parts else { return hash_of(s) };
+        self.now.clear();
+        let mut room = usize::MAX;
+        parts.pack(s, &mut Writer::new(&mut room, &self.near, &mut self.now)).expect("there are fewer components than numbers");
+        hash_of(&self.now)
+    }
+
+    /// The state that was noted last, if it is one of these.
+    fn find(&self, hash: u64, s: &S) -> Option<u32> {
+        self.find_row(hash, s, &self.now)
+    }
+
+    fn find_row(&self, hash: u64, s: &S, row: &[u32]) -> Option<u32> {
+        self.index.find(hash, |k| if self.parts.is_some() { self.row(k as usize) == row } else { self.whole[k as usize] == *s })
+    }
+
+    /// Adds the state that was noted last.
+    fn push(&mut self, hash: u64, s: &S) {
+        self.index.push(hash);
+        if self.parts.is_some() {
+            self.words.extend_from_slice(&self.now);
+            self.ends.push(self.words.len());
+        } else {
+            self.whole.push(s.clone());
         }
     }
 }
@@ -1079,8 +1093,8 @@ struct Search<'a, M: Audited> {
     claims: &'a Claims<M::State>,
     number: u32,
     limit: usize,
-    fresh: Fresh<M::State>,
-    fresh_index: Index,
+    /// The states that only the broken program reaches.
+    fresh: Kept<M::State>,
     /// Each state in the order it was found, with the state and process it was found from.
     order: Vec<(u32, u32, u8)>,
     /// The place in that order of each state that was found.
@@ -1137,12 +1151,36 @@ enum Shows {
 
 impl<'a, M: Audited> Search<'a, M> {
     fn state(&self, id: u32) -> Held<'_, M::State> {
-        let base = self.original.states.len();
-        if (id as usize) < base { Held::Lent(&self.original.states[id as usize]) } else { Held::Own(self.fresh.get(id as usize - base)) }
+        let base = self.original.kept.len();
+        if (id as usize) < base { self.original.kept.state(id as usize) } else { self.fresh.state(id as usize - base) }
     }
 
     fn states(&self) -> impl Iterator<Item = Held<'_, M::State>> {
         self.order.iter().map(|&(id, _, _)| self.state(id))
+    }
+
+    /// What holds in each state in the order it was found, from what holds in those of the original and
+    /// in the new ones.
+    fn along(&self, original: &Flags, new: &Flags) -> Flags {
+        let base = self.original.kept.len();
+        let mut all = Flags::default();
+        for &(id, _, _) in &self.order {
+            let id = id as usize;
+            all.push(if id < base { original.get(id) } else { new.get(id - base) });
+        }
+        all
+    }
+
+    /// Where each side of the claims about whole runs holds, in that order.
+    fn sides(&self) -> impl Iterator<Item = Result<Flags, String>> + use<'_, 'a, M> {
+        let seen = &self.original.seen;
+        let known = seen.sides.as_ref().filter(|_| !seen.asked.contains(&self.number));
+        let (all, new) = match known {
+            Some(known) => (None, Some(known.iter().zip(sides::<M>(self.claims, self.fresh.states())))),
+            None => (Some(sides::<M>(self.claims, self.states())), None),
+        };
+        let new = new.into_iter().flatten().map(|(known, new)| Ok(self.along(known, &new?)));
+        all.into_iter().flatten().chain(new)
     }
 
     fn run(&self, at: usize) -> Vec<Shown> {
@@ -1187,7 +1225,7 @@ impl<'a, M: Audited> Search<'a, M> {
     /// Follows schedules past the bound. Every other one keeps to a process for a while, so that one
     /// can stand still in the middle of what a break took apart.
     fn dive(&self, dives: usize) -> Option<Answer<M::State>> {
-        let base = self.original.states.len() as u32;
+        let base = self.original.kept.len() as u32;
         let processes = self.original.processes;
         let asks = |id: u32| (0..processes).any(|pid| self.original.asks(id, pid, self.number));
         let broken = |id: u32| id >= base || (id as usize) < self.original.expanded && asks(id);
@@ -1206,7 +1244,7 @@ impl<'a, M: Audited> Search<'a, M> {
             };
             let mut path: Vec<(M::State, usize)> = Vec::new();
             let mut turn = below(processes);
-            let mut state = M::State::clone(&self.state(self.order[start].0));
+            let mut state = self.state(self.order[start].0).into_owned();
             let noticed = |claim: &str, path: &[(M::State, usize)], last: Option<Shown>| {
                 let mut run = self.run(start);
                 let first = self.state(self.order[start].0);
@@ -1273,7 +1311,7 @@ impl<'a, M: Audited> Search<'a, M> {
             return if self.original.complete() { Answer::Unreached } else { Answer::Undecided(TOO_MANY.into()) };
         }
         let processes = self.original.processes;
-        let base = self.original.states.len() as u32;
+        let base = self.original.kept.len() as u32;
         self.order.push((0, 0, 0));
         self.place = vec![NONE; base as usize];
         self.place[0] = 0;
@@ -1291,7 +1329,6 @@ impl<'a, M: Audited> Search<'a, M> {
         // Whether a step leads elsewhere than in the original. Without one, what the original's runs
         // do is what these do.
         let mut moved = false;
-        let mut packed = Vec::new();
         let mut at = 0;
         while at < self.order.len() {
             let id = self.order[at].0;
@@ -1306,9 +1343,15 @@ impl<'a, M: Audited> Search<'a, M> {
                 continue;
             }
             let original = self.original;
-            let state = if own { Held::Lent(&original.states[id as usize]) } else { Held::Own(self.fresh.get((id - base) as usize)) };
-            let state: &M::State = &state;
-            let cut = at != 0 && if own { original.outside[id as usize] } else { !self.claims.within(state) };
+            // Most of the original's states are only passed through.
+            let kept = std::cell::OnceCell::new();
+            if own {
+                self.fresh.beside(original.kept.row(id as usize));
+            } else {
+                let _ = kept.set(Held::Own(self.fresh.near((id - base) as usize)));
+            }
+            let state = || -> &M::State { kept.get_or_init(|| original.kept.state(id as usize)) };
+            let cut = at != 0 && if own { original.outside[id as usize] } else { !self.claims.within(state()) };
             outside.push(cut);
             if cut {
                 if let Err(why) = graph.finish_in_memory(at) {
@@ -1335,6 +1378,7 @@ impl<'a, M: Audited> Search<'a, M> {
                     continue;
                 }
                 ran = true;
+                let state = state();
                 reached |= own;
                 forget();
                 let original = self.original;
@@ -1359,8 +1403,8 @@ impl<'a, M: Audited> Search<'a, M> {
                     };
                     let read = taken::<M>(state, &next.state, pid);
                     let after = &next.state;
-                    let hash = original.key(after, &mut packed);
-                    let had = original.find(hash, after).or_else(|| self.find_fresh(hash, after, &packed));
+                    let hash = self.fresh.note(after);
+                    let had = original.kept.find_row(hash, after, &self.fresh.now).or_else(|| Some(base + self.fresh.find(hash, after)?));
                     let to = match had {
                         Some(id) => self.visit(id, at, pid),
                         None => {
@@ -1371,8 +1415,7 @@ impl<'a, M: Audited> Search<'a, M> {
                                 return Answer::Undecided("the searches beside it left no room".into());
                             }
                             let id = base + self.fresh.len() as u32;
-                            self.fresh_index.push(hash);
-                            self.fresh.push(after, &packed);
+                            self.fresh.push(hash, after);
                             let to = self.visit(id, at, pid);
                             for i in &self.claims.invariants {
                                 if !matches!(quietly(|| (i.holds)(after)), Ok(true)) {
@@ -1409,9 +1452,10 @@ impl<'a, M: Audited> Search<'a, M> {
                 moved |= before.next().is_some();
             }
             if ends_here && !ran {
-                ends.insert(end_hash::<M>(state, processes));
+                ends.insert(end_hash::<M>(state(), processes));
             }
             if ran && ends_here {
+                let state = state();
                 if let Some((claim, _)) = stopped::<M>(state, processes) {
                     return Answer::Noticed { claim: claim.to_string(), run: self.run(at) };
                 }
@@ -1458,8 +1502,10 @@ impl<'a, M: Audited> Search<'a, M> {
         }
         if moved && difference.is_none() && !self.original.seen.progress.is_empty() {
             let goals = &self.original.seen.progress;
-            for (&goal, held) in goals.iter().zip(holding::<M>(ran.states(), goals)) {
-                match ran.reaches_again(&held) {
+            let new = holding::<M>(self.fresh.states(), &goals.iter().map(|(goal, _)| *goal).collect::<Vec<_>>());
+            for ((goal, held), new) in goals.iter().zip(&new) {
+                let goal = *goal;
+                match ran.reaches_again(&self.along(held, new)) {
                     Err(why) => return Answer::Undecided(why),
                     Ok(None) => {}
                     Ok(Some(at)) => {
@@ -1484,8 +1530,8 @@ impl<'a, M: Audited> Search<'a, M> {
                     Err(why) => return Some(why),
                 };
                 let possible = &self.original.seen.possible;
-                let held = holding::<M>(self.states(), possible);
-                let stuck = possible.iter().zip(&held).find(|(_, held)| !always_possible(&sources, held)).map(|(goal, _)| goal);
+                let new = holding::<M>(self.fresh.states(), &possible.iter().map(|(goal, _)| *goal).collect::<Vec<_>>());
+                let stuck = possible.iter().zip(&new).find(|((_, held), new)| !always_possible(&sources, &self.along(held, new))).map(|((goal, _), _)| goal);
                 stuck.map(|goal| format!("it can come to where `{}` is out of reach for good, which it never did before", goal.expr::<M>()))
             });
             return match gone {
@@ -1506,12 +1552,12 @@ impl<'a, M: Audited> Search<'a, M> {
             Shows::View(pid) => odd.first().and_then(|cell| self.held_here(&self.state(witness), pid, cell)),
             _ => None,
         };
-        let ended = matches!(shows, Shows::End | Shows::Last | Shows::Whole).then(|| M::State::clone(&self.state(witness)));
+        let ended = matches!(shows, Shows::End | Shows::Last | Shows::Whole).then(|| self.state(witness).into_owned());
         let mut states = Vec::new();
         if witness >= base {
-            states.push(M::State::clone(&self.state(witness)));
+            states.push(self.state(witness).into_owned());
         }
-        states.extend((0..self.fresh.len().min(suggest::GAP_STATES)).map(|k| Rc::unwrap_or_clone(self.fresh.get(k))));
+        states.extend((0..self.fresh.len().min(suggest::GAP_STATES)).map(|k| self.fresh.state(k).into_owned()));
         let hint = match shows {
             Shows::Read(pid, saw) => match &self.known(pid, saw)[..] {
                 known @ [_, ..] if known.len() <= KNOWN => {
@@ -1523,11 +1569,6 @@ impl<'a, M: Audited> Search<'a, M> {
         };
         let gap = Gap { differs: what, run, states, ended, lost, odd, here, hint };
         if nobody { Answer::Unread(gap) } else { Answer::Unnoticed(gap) }
-    }
-
-    fn find_fresh(&self, hash: u64, s: &M::State, row: &[u64]) -> Option<u32> {
-        let found = self.fresh_index.find(hash, |k| self.fresh.is(k as usize, s, row))?;
-        Some(self.original.states.len() as u32 + found)
     }
 
     fn visit(&mut self, id: u32, from: usize, pid: usize) -> usize {
@@ -1577,17 +1618,17 @@ impl<'a, M: Audited> Search<'a, M> {
             Lost::Value { cell, value } => (cell, value),
         };
         let mut row = Vec::new();
-        let had = self.original.states.iter().find(|s| {
+        let had = self.original.kept.states().find(|s| {
             row.clear();
             M::values(s, &mut row);
             row.get(cell) == Some(&value)
         });
-        let cells = M::cells(&self.original.states[0]);
+        let cells = M::cells(&self.original.kept.state(0));
         let shown = match cells[cell].ty {
             "bool" => (value != 0).to_string(),
             _ if !cells[cell].coded => value.to_string(),
             _ => {
-                let texts = had.map(M::describe).unwrap_or_default();
+                let texts = had.map(|s| M::describe(&s)).unwrap_or_default();
                 let root = cells[cell].expr.trim_start_matches('*').split(['.', '[']).next().unwrap_or_default().to_string();
                 let text = texts.into_iter().find(|(key, _)| key.trim_start_matches("aux ") == root).map(|(_, text)| short(&text));
                 return format!("`{root}` is never {}, which it could be before", text.unwrap_or_default());
@@ -1618,10 +1659,10 @@ impl<'a, M: Audited> Search<'a, M> {
                 };
                 (format!("{} at {} as {}, {ever}", M::process_name(pid), saw.what, text_of(saw)), Vec::new())
             }
-            Shows::Memory => self.odd(s, self.original.states.iter(), "no process reads it, but the program goes on", |cell| matches!(cell.what, What::Shared | What::Aux)),
+            Shows::Memory => self.odd(s, self.original.kept.states(), "no process reads it, but the program goes on", |cell| matches!(cell.what, What::Shared | What::Aux)),
             &Shows::Beside(pid, label) => {
                 let view = view_hash::<M>(s, pid);
-                let there = self.original.states.iter().filter(|other| view_hash::<M>(other, pid) == view);
+                let there = self.original.kept.states().filter(|other| view_hash::<M>(other, pid) == view);
                 let at = label.map_or("done", |label| M::label_names(pid)[label as usize]);
                 let place = format!("no process reads it, but {} with locals it also had before is at {at}", M::process_name(pid));
                 self.odd(s, there, &place, |cell| matches!(cell.what, What::Shared | What::Aux))
@@ -1629,7 +1670,7 @@ impl<'a, M: Audited> Search<'a, M> {
             Shows::Joint(pids) => {
                 let place = |s: &M::State| -> Vec<u64> { pids.iter().map(|&pid| hash_with(0, |h| M::place(s, pid, h))).collect() };
                 let here = place(s);
-                let there = self.original.states.iter().filter(|other| place(other) == here);
+                let there = self.original.kept.states().filter(|other| place(other) == here);
                 let own: Vec<String> = pids.iter().map(|&pid| owner::<M>(pid)).collect();
                 let stand = |pid: usize| {
                     let label = M::labels(s, pid);
@@ -1648,7 +1689,7 @@ impl<'a, M: Audited> Search<'a, M> {
             &Shows::View(pid) => {
                 let (name, at) = (M::process_name(pid), M::location(s, pid));
                 let own = owner::<M>(pid);
-                let there = self.original.states.iter().filter(|other| M::location(other, pid) == at);
+                let there = self.original.kept.states().filter(|other| M::location(other, pid) == at);
                 self.odd(s, there, &format!("{name} is at {at}"), |cell| cell.what == What::Local && cell.of.starts_with(&own))
             }
         }
@@ -1656,7 +1697,7 @@ impl<'a, M: Audited> Search<'a, M> {
 
     /// Says which value a state has that none of the `others` has, or else which few values none of
     /// them has together.
-    fn odd<'s>(&self, s: &M::State, others: impl Iterator<Item = &'s M::State>, place: &str, about: impl Fn(&Cell) -> bool) -> Told
+    fn odd<'s>(&self, s: &M::State, others: impl Iterator<Item = Held<'s, M::State>>, place: &str, about: impl Fn(&Cell) -> bool) -> Told
     where
         M::State: 's,
     {
@@ -1667,7 +1708,7 @@ impl<'a, M: Audited> Search<'a, M> {
         let mut odd = Odd::new(cells, row.clone(), chosen);
         for other in others {
             row.clear();
-            M::values(other, &mut row);
+            M::values(&other, &mut row);
             odd.compare(&row);
         }
         odd.told(place, M::describe(s))
@@ -1695,7 +1736,8 @@ impl<'a, M: Audited> Search<'a, M> {
         M::values(s, &mut row);
         let (value, ty) = own.iter().find(|(p, _)| *p == pid).map(|&(_, c)| (row[c], cells[c].ty))?;
         let (mut low, mut high, mut seen) = (i64::MAX, i64::MIN, false);
-        for other in &self.original.states {
+        for other in self.original.kept.states() {
+            let other: &M::State = &other;
             if own.iter().all(|&(p, _)| M::location(other, p) != at) {
                 continue;
             }
@@ -1847,7 +1889,7 @@ fn fair_mask<M: Model>(processes: usize) -> u64 {
 
 fn graph_of<S: Clone + Eq + Hash>(original: &Original<S>) -> Result<Graph, String> {
     let mut graph = Graph::default();
-    for at in 0..original.states.len() {
+    for at in 0..original.kept.len() {
         for l in (0..original.processes).flat_map(|pid| original.links(at as u32, pid)) {
             graph.push(Edge { to: l.to as usize, pid: l.pid as u16, sender: l.sender, spurious: l.spurious }).map_err(|e| e.to_string())?;
         }
@@ -1932,21 +1974,16 @@ fn holding<M: Audited>(states: impl Iterator<Item = impl std::ops::Deref<Target 
 }
 
 /// Where the left and the right side of each `leads_to` hold, and then what is to hold for good.
-fn sides<M: Audited>(claims: &Claims<M::State>, states: impl Iterator<Item = impl std::ops::Deref<Target = M::State>>) -> impl Iterator<Item = Result<Flags, String>> {
+fn sides<M: Audited>(claims: &Claims<M::State>, states: impl Iterator<Item = impl std::ops::Deref<Target = M::State>>) -> Vec<Result<Flags, String>> {
     let pairs = claims.leads_to.len();
-    let all = flags(states, 2 * pairs + claims.persistence.len(), |k, s| match k.checked_sub(2 * pairs) {
+    flags(states, 2 * pairs + claims.persistence.len(), |k, s| match k.checked_sub(2 * pairs) {
         Some(k) => quietly(|| (claims.persistence[k].holds)(s)),
         None if k % 2 == 0 => quietly(|| (claims.leads_to[k / 2].p)(s)),
         None => quietly(|| (claims.leads_to[k / 2].q)(s)),
-    });
-    all.into_iter()
+    })
 }
 
 impl<M: Audited> Ran<'_, M> {
-    fn states(&self) -> impl Iterator<Item = Held<'_, M::State>> {
-        self.search.states()
-    }
-
     /// The claim about whole runs that fails, or the one that was never put to the test.
     fn liveness(&self) -> Result<Option<Answer<M::State>>, String> {
         let claims = self.search.claims;
@@ -1959,7 +1996,7 @@ impl<M: Audited> Ran<'_, M> {
             let claim = claim.split('[').next().unwrap_or_default().to_string();
             Ok(Some(Answer::Noticed { claim, run: self.search.run(at) }))
         };
-        let mut sides = sides::<M>(claims, self.states());
+        let mut sides = self.search.sides();
         let mut next = || sides.next().expect("each claim has its sides");
         let mut triggered: HashMap<&str, bool> = HashMap::new();
         for property in &claims.leads_to {
@@ -2081,9 +2118,11 @@ where
     };
     if original.complete() {
         match progress::<M>(&original, !numbers.is_empty()) {
-            Ok(Ok((goals, possible))) => {
-                original.seen.progress = goals;
-                original.seen.possible = possible;
+            Ok(Ok(goals)) => {
+                original.seen.progress = goals.reached;
+                original.seen.possible = goals.possible;
+                original.seen.sides = Some(goals.sides);
+                original.seen.asked = goals.asked;
             }
             Ok(Err(Stop::Broken(claim))) => {
                 out(format!("original\tbroken\t{}\ta run breaks it", field(&claim)));
@@ -2100,7 +2139,7 @@ where
         }
     }
     let bound = if options.states < asked { "memory" } else { "states" };
-    out(format!("original\tpass\t{}\t{}", original.states.len(), if original.complete() { "complete" } else { bound }));
+    out(format!("original\tpass\t{}\t{}", original.kept.len(), if original.complete() { "complete" } else { bound }));
     if options.quick && !original.complete() {
         return;
     }
@@ -2116,8 +2155,7 @@ where
             claims,
             number: numbers[k],
             limit,
-            fresh: Fresh::new(original.writes.clone()),
-            fresh_index: Index::default(),
+            fresh: original.kept.over(),
             order: Vec::new(),
             place: Vec::new(),
             room,
@@ -2226,7 +2264,7 @@ fn always_possible(sources: &[Vec<u32>], goal: &Flags) -> bool {
 /// Shared values that a program which never ends may come back to.
 fn returning<M: Audited>(original: &Original<M::State>) -> Vec<Goal> {
     let Some(reach) = &original.seen.endless else { return Vec::new() };
-    let cells = M::cells(&original.states[0]);
+    let cells = M::cells(&original.kept.state(0));
     let few = |had: &HashSet<i64>| (2..=RETURNING).contains(&had.len()) && !had.contains(&OPAQUE);
     let mut all: Vec<Goal> = reach
         .cells
@@ -2247,8 +2285,15 @@ fn returning<M: Audited>(original: &Original<M::State>) -> Vec<Goal> {
 const RETURNING: usize = 4;
 const VALUES: usize = 32;
 
-/// Those that a program must reach, and those that it can only always still reach.
-type Goals = (Vec<Goal>, Vec<Goal>);
+/// Those that a program must reach, and those that it can only always still reach. With them comes
+/// what [`Seen`] keeps of the sides of the claims about whole runs.
+#[derive(Default)]
+struct Goals {
+    reached: Vec<(Goal, Flags)>,
+    possible: Vec<(Goal, Flags)>,
+    sides: Vec<Flags>,
+    asked: HashSet<u32>,
+}
 
 /// The goals that every fair run of the original reaches again and again, those that it can only
 /// always still reach, or a claim about whole runs that it breaks. Only `compares` asks for goals.
@@ -2258,12 +2303,18 @@ fn progress<M: Audited>(original: &Original<M::State>, compares: bool) -> Result
     let sources = if original.seen.endless.is_some() { sources(&graph)? } else { Vec::new() };
     let fair = fair_mask::<M>(original.processes);
     let outside = |id: usize| original.outside[id];
-    let mut sides = sides::<M>(&claims, original.states.iter());
-    let mut next = || sides.next().expect("each claim has its sides");
+    let mut found = Goals::default();
+    let note = |_: &Held<M::State>| ASKED.with(|a| found.asked.extend(a.borrow_mut().drain(..)));
+    ASKED.with(|a| a.borrow_mut().clear());
+    let sides = sides::<M>(&claims, original.kept.states().inspect(note));
+    ASKED.with(|a| found.asked.extend(a.borrow_mut().drain(..)));
+    // A claim whose sides cannot be told ends the audit in its turn.
+    let mut next = sides.iter().map(|side| side.as_ref().map_err(String::clone));
+    let mut next = || next.next().expect("each claim has its sides");
     let mut triggered: HashMap<&str, bool> = HashMap::new();
     for property in &claims.leads_to {
         let (p, q) = (next()?, next()?);
-        if escapes(&graph, &p, &q, fair, &outside)?.is_some() || late(&graph, &p, &q, property.within)?.is_some() {
+        if escapes(&graph, p, q, fair, &outside)?.is_some() || late(&graph, p, q, property.within)?.is_some() {
             return Ok(Err(Stop::Broken(property.name.clone())));
         }
         *triggered.entry(property.name.split('[').next().unwrap_or_default()).or_default() |= p.any();
@@ -2273,25 +2324,25 @@ fn progress<M: Audited>(original: &Original<M::State>, compares: bool) -> Result
     }
     for property in &claims.persistence {
         let p = next()?;
-        if leaves(&graph, &p, fair, &outside)?.is_some() {
+        if leaves(&graph, p, fair, &outside)?.is_some() {
             return Ok(Err(Stop::Broken(property.name.clone())));
         }
     }
+    found.sides = sides.into_iter().collect::<Result<_, _>>()?;
     if !compares {
-        return Ok(Ok((Vec::new(), Vec::new())));
+        return Ok(Ok(found));
     }
-    let always = everywhere(original.states.len());
+    let always = everywhere(original.kept.len());
     let of = |pid: usize| std::iter::once(Goal::Done(pid)).chain((0..M::label_names(pid).len().min(64) as u32).map(move |label| Goal::At { pid, label }));
-    let (mut goals, mut possible) = (Vec::new(), Vec::new());
     let all: Vec<Goal> = (0..original.processes).flat_map(of).chain(returning::<M>(original)).collect();
-    for (&goal, q) in all.iter().zip(holding::<M>(original.states.iter(), &all)) {
+    for (&goal, q) in all.iter().zip(holding::<M>(original.kept.states(), &all)) {
         if q.any() && escapes(&graph, &always, &q, fair, &outside)?.is_none() {
-            goals.push(goal);
+            found.reached.push((goal, q));
         } else if q.any() && original.seen.endless.is_some() && always_possible(&sources, &q) {
-            possible.push(goal);
+            found.possible.push((goal, q));
         }
     }
-    Ok(Ok((goals, possible)))
+    Ok(Ok(found))
 }
 
 /// `work(k)` for each `k`, in order, computed on every core. The answers do not depend on which

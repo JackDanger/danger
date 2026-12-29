@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{hash_with, telling, Audited, Cell, Gap, Goal, Original, What, COMPARED, OPAQUE};
+use super::{hash_with, telling, Audited, Cell, Gap, Goal, Held, Original, What, COMPARED, OPAQUE};
 
 pub(super) struct Claim {
     /// `invariant`, `property` or `assert`. After an `@` come the lines that need a label for it.
@@ -150,7 +150,7 @@ where
     M::State: Send + Sync,
 {
     let mut found = progress::<M>(original, gaps);
-    let init = &original.states[0];
+    let init = &original.kept.state(0);
     let every = M::cells(init);
     let mut buffer = Vec::new();
     M::values(init, &mut buffer);
@@ -162,13 +162,13 @@ where
     let mut cells: Vec<Cell> = kept.iter().map(|&k| every[k].clone()).collect();
     let finished = cells.len();
     cells.push(Cell { nameable: true, expr: finished_expr::<M>(original.processes), ty: "bool", of: String::new(), coded: false, member: None, element: None, what: What::Done });
-    let stride = (original.states.len() * cells.len()).div_ceil(TABLE).max(1);
+    let stride = (original.kept.len() * cells.len()).div_ceil(TABLE).max(1);
     let width = cells.len();
     let mut table = Table::new(cells, finished, M::params());
     let mut row = Vec::new();
-    for s in original.states.iter().step_by(stride) {
+    for s in (0..original.kept.len()).step_by(stride).map(|k| original.kept.state(k)) {
         row.clear();
-        row_of::<M>(s, &mut buffer, all, &kept, &mut row);
+        row_of::<M>(&s, &mut buffer, all, &kept, &mut row);
         table.push(&row);
     }
     table.few = table.columns.iter().map(|column| at_most_eight(column)).collect();
@@ -202,9 +202,9 @@ where
         }
         let mut open: Vec<&Rule> = rules.iter().flatten().map(|(_, rule)| rule).collect();
         let before = table.count;
-        for s in &original.states {
+        for s in original.kept.states() {
             row.clear();
-            row_of::<M>(s, &mut buffer, all, &kept, &mut row);
+            row_of::<M>(&s, &mut buffer, all, &kept, &mut row);
             let held = open.len();
             open.retain(|rule| rule.holds(&row));
             if open.len() < held {
@@ -245,7 +245,7 @@ where
     let exact = super::in_parallel(broken.len(), || (), |(), k| {
         let gap = gaps.iter().find(|(n, _)| *n == broken[k].0).map(|(_, gap)| gap)?;
         let ended = gap.ended.as_ref().and_then(|s| table.exact::<M>(s, original.ends(), true, &kept, &named[k]));
-        let passed = gap.states.iter().take(TARGETS).find_map(|s| table.exact::<M>(s, original.states.iter(), false, &kept, &named[k]));
+        let passed = gap.states.iter().take(TARGETS).find_map(|s| table.exact::<M>(s, original.kept.states(), false, &kept, &named[k]));
         let [mut few, mut many] = [Vec::new(), Vec::new()];
         for ([first, last], kind, always) in ended.map(|e| (e, "property", "always eventually ")).into_iter().chain(passed.map(|p| (p, "invariant", ""))) {
             few.push((kind, first.0, format!("{always}{}", first.1)));
@@ -285,7 +285,7 @@ fn progress<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::Stat
         .enumerate()
         .map(|(k, (goal, breaks))| {
             let members: Vec<usize> = (0..original.processes).filter(|&p| goal.pid().is_some_and(|pid| set(p) == set(pid))).collect();
-            let everyone = members.len() > 1 && members.iter().all(|&pid| original.seen.progress.contains(&goal.of(pid)));
+            let everyone = members.len() > 1 && members.iter().all(|&pid| original.seen.progress.iter().any(|(other, _)| *other == goal.of(pid)));
             let expr = goal.expr::<M>();
             let (name, expr) = match (everyone, expr.split_once(']')) {
                 (true, Some((_, rest))) => (format!("suggested_{} for i in 0..{}", k + 1, members.len()), format!("{}[i]{rest}", set(members[0]))),
@@ -475,7 +475,7 @@ impl Table {
     /// process stands and the text of values that have no number, and the lines that need a label for
     /// that. For when nothing shorter tells the two apart. The second is the same with much more of the
     /// state, as a claim about a local or a label adds states that the original did not have.
-    fn exact<'s, M: Audited>(&self, s: &M::State, others: impl Iterator<Item = &'s M::State>, ended: bool, kept: &[usize], named: &[usize]) -> Option<[(Vec<String>, String); 2]>
+    fn exact<'s, M: Audited>(&self, s: &M::State, others: impl Iterator<Item = Held<'s, M::State>>, ended: bool, kept: &[usize], named: &[usize]) -> Option<[(Vec<String>, String); 2]>
     where
         M::State: 's,
     {
@@ -519,8 +519,8 @@ impl Table {
         for other in others {
             let mut set = vec![0u64; count.div_ceil(64).max(1)];
             row.clear();
-            row_of::<M>(other, &mut buffer, all, kept, &mut row);
-            let wrong = stands.iter().map(|&(pid, at, _, _)| place(other, pid) != at).chain(values.iter().map(|&(c, _)| row[c] != target[c]));
+            row_of::<M>(&other, &mut buffer, all, kept, &mut row);
+            let wrong = stands.iter().map(|&(pid, at, _, _)| place(&other, pid) != at).chain(values.iter().map(|&(c, _)| row[c] != target[c]));
             wrong.enumerate().filter(|(_, wrong)| *wrong).for_each(|(f, _)| set[f / 64] |= 1 << (f % 64));
             apart.insert(set);
             if apart.len() > COMPARED {
