@@ -1,7 +1,7 @@
 //! One incremental Z3 process with a strict line protocol: anything but an exact verdict is a
 //! failure. Searches are limited in units of work, which Z3 counts alike on every machine.
 
-mod answers;
+pub(super) mod answers;
 mod before;
 pub mod once;
 mod own;
@@ -12,7 +12,7 @@ mod whole;
 
 use before::Before;
 pub use tiring::Tiring;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Each way to answer a query and the work it may take, cheapest first. The incremental solver
@@ -227,6 +227,13 @@ pub struct Meter {
     guard: Instant,
 }
 
+/// Whether something ended early for a reason that another run need not have: time, or a lost z3.
+static CUT: AtomicBool = AtomicBool::new(false);
+
+pub fn was_cut() -> bool {
+    CUT.load(Relaxed)
+}
+
 impl Meter {
     pub fn new(limit: u64, guard: Instant) -> Self {
         Meter { limit, spent: AtomicU64::new(0), guard }
@@ -234,6 +241,7 @@ impl Meter {
 
     pub fn charge(&self, work: u64) -> Result<(), Halt> {
         if Instant::now() > self.guard {
+            CUT.store(true, Relaxed);
             return Err(Halt::Clock);
         }
         if self.spent.fetch_add(work, Relaxed) + work > self.limit { Err(Halt::Work) } else { Ok(()) }

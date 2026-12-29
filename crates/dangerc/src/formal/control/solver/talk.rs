@@ -142,7 +142,10 @@ impl Process {
     }
 
     fn start(options: &[String]) -> Result<Process, String> {
-        let failed = |e| format!("cannot run `z3`: {e}. Install it and put it on PATH");
+        let failed = |e| {
+            super::CUT.store(true, std::sync::atomic::Ordering::Relaxed);
+            format!("cannot run `z3`: {e}. Install it and put it on PATH")
+        };
         let mut child = crate::formal::z3::command().args(options).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
         let watched = danger_rt::lifeline::watch(&child);
         let input = child.stdin.take();
@@ -160,6 +163,7 @@ impl Process {
 }
 
 fn stopped(guard: Instant, why: &str) -> Halt {
+    super::CUT.store(true, std::sync::atomic::Ordering::Relaxed);
     if Instant::now() > guard { Halt::Clock } else { Halt::Failed(format!("z3 stopped: {why}")) }
 }
 
@@ -260,7 +264,10 @@ impl Talk {
     fn hear(&mut self, guard: Instant) -> Result<String, Halt> {
         let process = self.process.as_ref().ok_or_else(|| "z3 was not asked".to_owned())?;
         let heard = process.lines.recv_timeout(guard.saturating_duration_since(Instant::now())).map_err(|e| match e {
-            RecvTimeoutError::Timeout => Halt::Clock,
+            RecvTimeoutError::Timeout => {
+                super::CUT.store(true, std::sync::atomic::Ordering::Relaxed);
+                Halt::Clock
+            }
             RecvTimeoutError::Disconnected => stopped(guard, "no answer"),
         });
         if self.owed.is_empty() || heard.is_err() {

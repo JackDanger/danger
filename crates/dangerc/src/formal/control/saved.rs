@@ -10,6 +10,7 @@ pub mod command;
 mod package;
 pub mod reduce;
 pub mod run;
+mod settled;
 pub mod stuck;
 pub mod written;
 

@@ -127,6 +127,57 @@ fn a_proof_is_saved_rechecked_and_kept_current() {
     dir.prove(&["--check"], 2);
 }
 
+/// A proof that is repeated writes its answer again, so the time of that file says which it was.
+#[test]
+fn an_answer_is_given_again_only_while_nothing_that_it_rests_on_changed() {
+    let dir = Dir::new("settled", TICKET);
+    let run = |args: &[&str]| {
+        let out = start::prover().env("DANGER_TARGET_DIR", dir.0.join("target")).current_dir(&dir.0).args(["prove", "m.dg"]).args(args).output().unwrap();
+        (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+    };
+    let kept = |dir: &Dir| -> Vec<(PathBuf, std::time::SystemTime)> {
+        let all = fs::read_dir(dir.0.join("target/settled")).into_iter().flatten().flatten();
+        let mut all: Vec<_> = all.map(|f| (f.path(), f.metadata().unwrap().modified().unwrap())).collect();
+        all.sort();
+        all
+    };
+    let again = |args: &[&str]| {
+        let before = (run(args), kept(&dir));
+        let after = (run(args), kept(&dir));
+        (before.0 == after.0, before.1 == after.1, after.0)
+    };
+    assert_eq!(run(&[]).0, 0);
+    assert!(kept(&dir).is_empty(), "the first answer says that it wrote the file");
+    let mut kinds = 0;
+    for args in [&[][..], &["--check"], &["--json"]] {
+        let (same, given, said) = again(args);
+        assert!(same && given && said.0 == 0, "{args:?} {said:?}");
+        kinds += 1;
+        assert_eq!(kept(&dir).len(), kinds, "{args:?} {said:?}");
+    }
+    let (same, given, said) = again(&["--fresh"]);
+    assert!(same && given && said.0 == 0 && kept(&dir).len() == 3, "--fresh neither keeps an answer nor takes one: {said:?}");
+
+    let (file, time) = kept(&dir).into_iter().find(|(f, _)| fs::read_to_string(f).unwrap().contains("is current")).unwrap();
+    let whole = fs::read_to_string(&file).unwrap();
+    fs::write(&file, whole.replace("is current", "is perfect")).unwrap();
+    let said = run(&["--check"]);
+    assert!(said.0 == 0 && said.1.contains("is current") && fs::metadata(&file).unwrap().modified().unwrap() != time, "{said:?}");
+
+    let proof = dir.proof().unwrap();
+    let less: String = proof.lines().filter(|l| !l.contains("forall")).map(|l| format!("{l}\n")).collect();
+    assert_ne!(proof, less);
+    dir.write("m.proof", &less);
+    assert_eq!(run(&["--check"]).0, 2, "a fact is missing");
+    dir.write("m.proof", &proof);
+    assert_eq!(run(&["--check"]).0, 0);
+
+    dir.write("m.dg", &TICKET.replace("until |now| now == mine", "until |now| now <= mine"));
+    let broken = run(&["--check"]);
+    assert!(broken.0 != 0 && !broken.1.contains("is current"), "{broken:?}");
+    assert_ne!(run(&[]).0, 0);
+}
+
 #[test]
 fn a_saved_proof_names_the_solver_that_checked_it() {
     let dir = Dir::new("solver", &clear_bit());

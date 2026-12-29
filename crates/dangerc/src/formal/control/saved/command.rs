@@ -10,6 +10,7 @@ use danger_rt::claims::{Claims, Kind, Outcome, Status};
 
 use super::super::{alongside, entire, races, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::clause::general::{general, Reach, Set};
+use super::settled::Settled;
 use super::{BUILT_IN, beside, clause, package, searched, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
 use super::super::solver::second::{self, Replayed, Second};
@@ -206,25 +207,37 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     if let Some(all) = every(args) {
         return Ok(package::run(&all));
     }
+    let mut settled = None;
     let (json, answer) = match parse(args) {
         Err(why) => (args.iter().filter_map(|a| a.to_str()).any(brief::asks_for_json), Err(why)),
-        Ok(request) => (request.json, answer(&request)),
+        Ok(request) => (request.json, answer(&request, &format!("{args:?}"), &mut settled)),
     };
+    if let Some(said) = settled.as_mut().and_then(|s| s.said.take()) {
+        say(json, &said);
+        return Ok(ExitCode::from(SETTLED));
+    }
     let mut answer = answer.unwrap_or_else(|why| Answer { code: INVALID, headline: why, ..Answer::default() });
     if let Some(spec) = super::SPEC.get() {
         answer.in_words_of(spec);
     }
-    if json {
-        brief::emit(&answer.json());
-    } else if answer.code == INVALID {
+    if !json && answer.code == INVALID {
         eprintln!("danger: {}", answer.headline);
-    } else {
-        print!("{}", answer.text());
+        return Ok(ExitCode::from(answer.code));
     }
+    let said = if json { answer.json() } else { answer.text() };
+    if let Some(settled) = settled.filter(|_| answer.code == SETTLED && answer.wrote.is_none()) {
+        settled.keep(&said);
+    }
+    say(json, &said);
     Ok(ExitCode::from(answer.code))
 }
 
-fn answer(request: &Request) -> Result<Answer, String> {
+fn say(json: bool, said: &str) {
+    if json { brief::emit(said) } else { print!("{said}") }
+}
+
+/// Decides, unless `settled` is left with what the same command said before.
+fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Result<Answer, String> {
     let mut source = crate::Source::load(&request.file)?;
     source.validate_case(&request.variants, request.model.as_deref(), request.spec.as_deref())?;
     let spec = crate::spec_proof::chosen(&source.program, request.spec.as_deref()).map_err(|why| format!("{}: {why}", source.display))?.cloned();
@@ -242,6 +255,13 @@ fn answer(request: &Request) -> Result<Answer, String> {
         return Ok(Answer { code: UNDECIDED, headline: f.message.clone(), ..Answer::default() });
     }
     let program = if request.only.is_empty() { program } else { std::borrow::Cow::Owned(only(request, program.into_owned())?) };
+    let alone = request.only.is_empty() && request.assume.is_empty() && request.tries.is_empty() && request.solver.is_none() && !request.fresh;
+    if alone && !searched(&request.file, &request.variants) {
+        *settled = Settled::of(&source, options, beside(&request.file), &program);
+        if settled.as_ref().is_some_and(|s| s.said.is_some()) {
+            return Ok(Answer::default());
+        }
+    }
     let ledger = Ledger::of(&source, request);
     if !request.assume.is_empty() {
         let proved = ledger.read();
@@ -273,6 +293,9 @@ fn answer(request: &Request) -> Result<Answer, String> {
         let out = decide(request, &source.stem, &program)?;
         if whole && !saved && !request.check && out.code == UNDECIDED {
             found = by_search(request, &source, &run, &program)?;
+            if found.is_some() {
+                *settled = None;
+            }
         }
         found.get_or_insert(out);
     }

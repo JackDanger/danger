@@ -36,7 +36,7 @@ pub(super) fn wanted() -> Use {
 }
 
 /// Names the z3 program that answers. None if there is none.
-pub(super) fn name(z3: &Path, options: &[String]) -> Option<String> {
+pub(in super::super) fn name(z3: &Path, options: &[String]) -> Option<String> {
     let file = z3.canonicalize().ok()?;
     let about = file.metadata().ok()?;
     let age = about.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -44,7 +44,7 @@ pub(super) fn name(z3: &Path, options: &[String]) -> Option<String> {
 }
 
 /// The key of a question that follows those of `before`.
-pub(super) fn key(before: &str, text: &str) -> String {
+pub(in super::super) fn key(before: &str, text: &str) -> String {
     sha256_bytes(format!("{before}\n{text}").as_bytes())
 }
 
