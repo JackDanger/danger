@@ -24,7 +24,9 @@ pub fn numbered<S: AsRef<str>>(names: &[S]) -> Vec<Option<usize>> {
 /// The points that `statement` names, or the one that is `nth` of them. An access also stands for
 /// the statements that keep what it returns.
 pub fn meant<S: AsRef<str>>(names: &[S], numbers: &[Option<usize>], statement: &str, nth: Option<usize>) -> Vec<usize> {
-    let wanted = crate::lexer::lex(statement).map_or_else(|_| statement.to_owned(), |t| crate::lexer::pretty(&t));
+    let laid = |text: &str| crate::lexer::lex(text).map_or_else(|_| text.to_owned(), |t| crate::lexer::pretty(&t));
+    let done = statement.trim().strip_prefix("after `").and_then(|rest| rest.strip_suffix('`'));
+    let wanted = done.map_or_else(|| laid(statement), |done| format!("after `{}`", laid(done)));
     let whole = names.iter().any(|n| n.as_ref() == wanted);
     let access = ["fetch ", "load ", "swap ", "cas "].iter().any(|op| wanted.starts_with(op));
     let reads = |n: &str| !whole && access && n.strip_suffix(wanted.as_str()).is_some_and(|before| before.ends_with("= "));
@@ -135,5 +137,19 @@ impl Points {
             return Err(Error::at(*line, format!("{who} before a statement `{text}`{which}. The points are {known}")));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spaces_do_not_tell_statements_apart() {
+        let names = ["send to a[k] : Msg::Go { n }", "after `send to a[k] : Msg::Go { n }`"];
+        let found = |text| meant(&names, &numbered(&names), text, None);
+        assert_eq!(found("send to a[k]: Msg::Go { n }"), [0]);
+        assert_eq!(found("after `send to a[k]: Msg::Go { n }`"), [1]);
+        assert_eq!(found("after `send to a[k]: Msg::Stop`"), [] as [usize; 0]);
     }
 }
