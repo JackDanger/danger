@@ -256,6 +256,13 @@ Where one does not hold yet, the gap is a request below.
   at once and a `STEM_danger_join()`, so a host thread need not block in the start, a way for host
   code to `send` to a process without an ingress process that blocks in an `extern` call, and `--lib`
   with the llvm back end, whose output is the MIR the MIR explorer checks.
+- **Seal `--lib` archives on every platform, and see every export.** `danger build --lib` makes every
+  symbol but the Danger C ABI local (`crates/dangerc/src/staticlib.rs`, `tests/lib_symbols.rs`), for
+  ELF only: on macOS and Windows it refuses. Done when Mach-O seals with `ld -r
+  -exported_symbols_list` and COFF with an equivalent, each tested by a host that links two libraries.
+  Also: the exports are read from the native source, so a `#[no_mangle]` item that a macro expands to
+  is not exported (take them from rustc instead, as `cdylib` does), and the export list could be
+  written beside the archive, with a C header of the `STEM_*` entries, for a host's build to check.
 
 ### Prover
 

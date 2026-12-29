@@ -1,0 +1,593 @@
+//! The static library that `danger build FILE.dg --lib` writes exports the Danger C ABI and nothing else.
+//!
+//! rustc's `--crate-type=staticlib` is an archive of every object of the program, of `std`, `core`,
+//! `alloc`, `compiler_builtins` and the other crates, each with its symbols as the crate left them:
+//! `rust_eh_personality`, `__rust_alloc`, the weak `compiler_builtins` math (`fmaf128`, `__floatunditf`)
+//! and thousands of mangled `std` functions are strong or weak globals. A host that links one Danger
+//! library next to another, or next to any other Rust static library, gets duplicate definitions or,
+//! worse, one copy of `std` (its allocator, its panic count, its personality routine) answering calls
+//! from code that was compiled against another. Hidden visibility does not help: a hidden global is
+//! still one name to a static link.
+//!
+//! So the archive is sealed after it is compiled, whichever back end compiled it:
+//!
+//! 1. A partial link (`ld -r`) pulls, from the archive, the objects that the exported symbols reach,
+//!    into one relocatable object. Every reference between them is now inside one object.
+//! 2. `objcopy --keep-global-symbols` makes every defined symbol local except the exports; undefined
+//!    symbols (libc, `pthread`, `_Unwind_*`, the host's `extern "C"` effects) stay as they are. The
+//!    section groups (COMDAT) are dissolved, since a group keyed by a name such as
+//!    `DW.ref.rust_eh_personality` would otherwise let the host's link keep another library's copy and
+//!    drop this one's, and the bitcode that rustc embeds for its own LTO is dropped.
+//! 3. The object is read back, and its defined global symbols must be exactly the exports.
+//! 4. The archive is written again with that one object, and an index of the exports.
+//!
+//! The exports are generated from the native source that every back end compiles: each item marked
+//! `#[no_mangle]` or `#[export_name = ".."]` (either also as `unsafe(..)`), which is how Danger emits
+//! `STEM_danger_start` and the other `STEM_*` entries, and how a `.dg` file's own
+//! `#[no_mangle] pub extern "C" fn` items are written. No list is kept by hand.
+//!
+//! The partial link and objcopy are the ones that ship with the Rust toolchain (`rust-lld` and
+//! `rust-objcopy` in `lib/rustlib/HOST/bin`), so any ELF target works on any host; `ld.lld` or `ld`, and
+//! `llvm-objcopy` or `objcopy` on `PATH`, are the fall backs.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The C symbols that `source`, a Rust file, defines: every `#[no_mangle]` item's name, and every
+/// `#[export_name = "x"]` item's `x`.
+pub fn exported_names(source: &str) -> Vec<String> {
+    let tokens = rust_tokens(source);
+    let mut names = BTreeSet::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if let Some((end, exported)) = attribute(&tokens, i) {
+            if let Some(name) = exported.and_then(|e| match e {
+                Exported::Named(name) => Some(name),
+                Exported::Item => item_name(&tokens, end),
+            }) {
+                names.insert(name);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    names.into_iter().collect()
+}
+
+#[derive(Debug, PartialEq)]
+enum Token {
+    Ident(String),
+    Str(String),
+    Punct(char),
+}
+
+/// Rust's tokens, enough to find attributes and item names: comments are dropped, and string and
+/// character literals are single tokens, so that neither can be mistaken for an attribute.
+fn rust_tokens(source: &str) -> Vec<Token> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let at = |i: usize| chars.get(i).copied().unwrap_or('\0');
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && at(i + 1) == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && at(i + 1) == '*' {
+            let mut depth = 0;
+            while i < chars.len() {
+                if chars[i] == '/' && at(i + 1) == '*' {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && at(i + 1) == '/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if let Some((end, text)) = raw_string(&chars, i) {
+            tokens.push(Token::Str(text));
+            i = end;
+        } else if c == '"' || (c == 'b' || c == 'c') && at(i + 1) == '"' {
+            let mut j = if c == '"' { i + 1 } else { i + 2 };
+            let mut text = String::new();
+            while j < chars.len() && chars[j] != '"' {
+                if chars[j] == '\\' {
+                    j += 1;
+                }
+                if let Some(&ch) = chars.get(j) {
+                    text.push(ch);
+                }
+                j += 1;
+            }
+            tokens.push(Token::Str(text));
+            i = j + 1;
+        } else if c == '\'' {
+            // A character literal (`'a'`, `'\n'`, `'\u{1F600}'`) or a lifetime (`'a`).
+            if at(i + 1) == '\\' {
+                let mut j = i + 2;
+                while j < chars.len() && chars[j] != '\'' {
+                    j += 1;
+                }
+                i = j + 1;
+            } else if at(i + 2) == '\'' {
+                i += 3;
+            } else {
+                i += 1;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+            }
+        } else if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let mut word: String = chars[start..i].iter().collect();
+            // `r#name`, a raw identifier, is the symbol `name`.
+            if word == "r" && at(i) == '#' && (at(i + 1).is_alphabetic() || at(i + 1) == '_') {
+                let start = i + 1;
+                i = start;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                word = chars[start..i].iter().collect();
+            }
+            tokens.push(Token::Ident(word));
+        } else {
+            tokens.push(Token::Punct(c));
+            i += 1;
+        }
+    }
+    tokens
+}
+
+/// `r"..."`, `r#"..."#`, `br#"..."#` and `cr"..."` at `i`: where it ends, and its text.
+fn raw_string(chars: &[char], i: usize) -> Option<(usize, String)> {
+    let mut j = i;
+    if matches!(chars.get(j), Some('b' | 'c')) {
+        j += 1;
+    }
+    if chars.get(j) != Some(&'r') {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0;
+    while chars.get(j) == Some(&'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if chars.get(j) != Some(&'"') {
+        return None;
+    }
+    let start = j + 1;
+    let mut k = start;
+    while k < chars.len() {
+        if chars[k] == '"' && (1..=hashes).all(|h| chars.get(k + h) == Some(&'#')) {
+            return Some((k + 1 + hashes, chars[start..k].iter().collect()));
+        }
+        k += 1;
+    }
+    Some((chars.len(), chars[start..].iter().collect()))
+}
+
+enum Exported {
+    /// `#[no_mangle]`: the symbol is the item's name.
+    Item,
+    /// `#[export_name = "x"]`.
+    Named(String),
+}
+
+/// The attribute that starts at `i` (`#[..]` or `#![..]`): where it ends, and what it exports.
+fn attribute(tokens: &[Token], i: usize) -> Option<(usize, Option<Exported>)> {
+    if tokens.get(i) != Some(&Token::Punct('#')) {
+        return None;
+    }
+    let mut open = i + 1;
+    if tokens.get(open) == Some(&Token::Punct('!')) {
+        open += 1;
+    }
+    if tokens.get(open) != Some(&Token::Punct('[')) {
+        return None;
+    }
+    let mut depth = 0;
+    let mut end = open;
+    while end < tokens.len() {
+        match tokens[end] {
+            Token::Punct('[' | '(' | '{') => depth += 1,
+            Token::Punct(']' | ')' | '}') => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        end += 1;
+    }
+    let mut body = &tokens[open + 1..end.min(tokens.len())];
+    // `unsafe(no_mangle)` and `unsafe(export_name = "x")`, as edition 2024 writes them.
+    if let [Token::Ident(u), Token::Punct('('), inner @ .., Token::Punct(')')] = body {
+        if u == "unsafe" {
+            body = inner;
+        }
+    }
+    let exported = match body {
+        [Token::Ident(name)] if name == "no_mangle" => Some(Exported::Item),
+        [Token::Ident(name), Token::Punct('='), Token::Str(symbol)] if name == "export_name" => Some(Exported::Named(symbol.clone())),
+        _ => None,
+    };
+    Some((end + 1, exported))
+}
+
+/// The name of the function or static that starts at `i`, after any more attributes and qualifiers.
+fn item_name(tokens: &[Token], mut i: usize) -> Option<String> {
+    loop {
+        if let Some((end, _)) = attribute(tokens, i) {
+            i = end;
+            continue;
+        }
+        match tokens.get(i)? {
+            Token::Ident(word) if word == "fn" || word == "static" => {
+                i += 1;
+                if tokens.get(i) == Some(&Token::Ident("mut".into())) {
+                    i += 1;
+                }
+                return match tokens.get(i)? {
+                    Token::Ident(name) => Some(name.clone()),
+                    _ => None,
+                };
+            }
+            Token::Ident(word) if ["pub", "unsafe", "extern", "const", "async", "safe", "crate", "super", "self", "in"].contains(&word.as_str()) => i += 1,
+            // `pub(crate)`, `pub(in path)`, and the ABI string of `extern "C"`.
+            Token::Punct('(' | ')' | ':') | Token::Str(_) => i += 1,
+            _ => return None,
+        }
+    }
+}
+
+/// Seals the static library at `archive`, as the module says: afterwards its one object defines, as
+/// global symbols, exactly those of `exports` that the program defines, which this returns. `rustc` is
+/// the compiler whose toolchain's linker and objcopy are used.
+pub fn seal(archive: &Path, exports: &[String], rustc: &Path) -> Result<Vec<String>, String> {
+    if cfg!(any(target_vendor = "apple", windows)) {
+        return Err("--lib seals ELF static libraries only, so it builds on Linux (and other ELF systems) for now".into());
+    }
+    let tools = Tools::find(rustc)?;
+    let dir = archive.parent().unwrap_or(Path::new("."));
+    let base = archive.file_name().and_then(|n| n.to_str()).unwrap_or("lib.a");
+    let pid = std::process::id();
+    let linked = dir.join(format!(".{base}.{pid}.linked.o"));
+    let sealed = dir.join(format!(".{base}.{pid}.sealed.o"));
+    let keep = dir.join(format!(".{base}.{pid}.keep"));
+    let written = dir.join(format!(".{base}.{pid}.a"));
+    let result = seal_with(&tools, archive, exports, &linked, &sealed, &keep, &written);
+    for temp in [&linked, &sealed, &keep, &written] {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
+fn seal_with(tools: &Tools, archive: &Path, exports: &[String], linked: &Path, sealed: &Path, keep: &Path, written: &Path) -> Result<Vec<String>, String> {
+    // A name of the source that the program does not define (an item that a `cfg` left out) is not
+    // asked for again, or the partial link would leave it as an undefined reference of the library.
+    tools.partial_link(archive, exports, linked)?;
+    let first = elf::symbols(&std::fs::read(linked).map_err(|e| format!("cannot read {}: {e}", linked.display()))?)?;
+    let defined: BTreeSet<&str> = first.symbols.iter().filter(|s| s.defined && s.bind != elf::LOCAL).map(|s| s.name.as_str()).collect();
+    let exports: Vec<String> = exports.iter().filter(|e| defined.contains(e.as_str())).cloned().collect();
+    if exports.len() != defined.len() || first.symbols.iter().any(|s| !s.defined && exports.contains(&s.name)) {
+        tools.partial_link(archive, &exports, linked)?;
+    }
+    std::fs::write(keep, exports.iter().map(|e| format!("{e}\n")).collect::<String>()).map_err(|e| format!("cannot write {}: {e}", keep.display()))?;
+    tools.localize(linked, keep, sealed)?;
+    let object = std::fs::read(sealed).map_err(|e| format!("cannot read {}: {e}", sealed.display()))?;
+    let after = elf::symbols(&object)?;
+    let global: BTreeSet<&str> = after.symbols.iter().filter(|s| s.defined && s.bind != elf::LOCAL).map(|s| s.name.as_str()).collect();
+    let wanted: BTreeSet<&str> = exports.iter().map(String::as_str).collect();
+    if global != wanted {
+        let extra: Vec<&&str> = global.difference(&wanted).take(8).collect();
+        let missing: Vec<&&str> = wanted.difference(&global).collect();
+        return Err(format!(
+            "sealing {} left the wrong global symbols: {} more than the exports ({extra:?}), {} missing ({missing:?})",
+            archive.display(),
+            global.len().saturating_sub(wanted.len()),
+            missing.len()
+        ));
+    }
+    if after.groups > 0 {
+        return Err(format!("sealing {} left {} section groups", archive.display(), after.groups));
+    }
+    std::fs::write(written, ar::archive("danger.o", &object, &exports)).map_err(|e| format!("cannot write {}: {e}", written.display()))?;
+    std::fs::rename(written, archive).map_err(|e| format!("cannot replace {}: {e}", archive.display()))?;
+    Ok(exports)
+}
+
+struct Tools {
+    /// The linker and the arguments that make it GNU `ld`.
+    ld: (PathBuf, Vec<&'static str>),
+    objcopy: PathBuf,
+    /// The directory of the toolchain's `libLLVM`, which `rust-objcopy` loads.
+    llvm_lib: Option<PathBuf>,
+}
+
+impl Tools {
+    fn find(rustc: &Path) -> Result<Tools, String> {
+        let exe = std::env::consts::EXE_SUFFIX;
+        let ask = |args: &[&str]| -> Option<String> {
+            let out = Command::new(rustc).args(args).output().ok().filter(|o| o.status.success())?;
+            String::from_utf8(out.stdout).ok()
+        };
+        let sysroot = ask(&["--print", "sysroot"]).map(|s| PathBuf::from(s.trim()));
+        let host = ask(&["-vV"]).and_then(|v| v.lines().find_map(|l| l.strip_prefix("host: ").map(str::to_owned)));
+        let bin = sysroot.as_ref().zip(host.as_ref()).map(|(root, host)| root.join("lib/rustlib").join(host).join("bin"));
+        let on_path = |name: &str| -> Option<PathBuf> {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path).map(|dir| dir.join(format!("{name}{exe}"))).find(|p| p.is_file())
+        };
+        let lld = bin.as_ref().map(|b| b.join(format!("rust-lld{exe}"))).filter(|p| p.is_file());
+        let ld = match lld {
+            Some(lld) => (lld, vec!["-flavor", "gnu"]),
+            None => match on_path("ld.lld").or_else(|| on_path("ld")) {
+                Some(ld) => (ld, vec![]),
+                None => return Err("--lib needs a linker for its partial link: rust-lld of the Rust toolchain, ld.lld or ld".into()),
+            },
+        };
+        let own = bin.as_ref().map(|b| b.join(format!("rust-objcopy{exe}"))).filter(|p| p.is_file());
+        let (objcopy, llvm_lib) = match own {
+            Some(objcopy) => (objcopy, sysroot.map(|r| r.join("lib"))),
+            None => match on_path("llvm-objcopy").or_else(|| on_path("objcopy")) {
+                Some(objcopy) => (objcopy, None),
+                None => return Err("--lib needs objcopy: rust-objcopy of the Rust toolchain, llvm-objcopy or objcopy".into()),
+            },
+        };
+        Ok(Tools { ld, objcopy, llvm_lib })
+    }
+
+    fn partial_link(&self, archive: &Path, exports: &[String], output: &Path) -> Result<(), String> {
+        let mut ld = Command::new(&self.ld.0);
+        ld.args(&self.ld.1).arg("-r");
+        for name in exports {
+            ld.arg("-u").arg(name);
+        }
+        ld.arg(archive).arg("-o").arg(output);
+        run(ld, "partial link")
+    }
+
+    fn localize(&self, input: &Path, keep: &Path, output: &Path) -> Result<(), String> {
+        let mut objcopy = Command::new(&self.objcopy);
+        if let Some(lib) = &self.llvm_lib {
+            let var = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+            let mut paths = vec![lib.clone()];
+            paths.extend(std::env::var_os(var).iter().flat_map(std::env::split_paths));
+            objcopy.env(var, std::env::join_paths(paths).map_err(|e| e.to_string())?);
+        }
+        objcopy.arg(format!("--keep-global-symbols={}", keep.display()));
+        for section in [".group", ".llvmbc", ".llvmcmd"] {
+            objcopy.arg(format!("--remove-section={section}"));
+        }
+        objcopy.arg(input).arg(output);
+        run(objcopy, "objcopy")
+    }
+}
+
+fn run(mut command: Command, what: &str) -> Result<(), String> {
+    let out = command.output().map_err(|e| format!("cannot run {:?} for the {what}: {e}", command.get_program()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!("the {what} of the static library failed ({:?}):\n{}", command.get_program(), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// What sealing needs of an ELF relocatable object: its symbols, and how many section groups it has.
+pub mod elf {
+    pub const LOCAL: u8 = 0;
+
+    pub struct Symbol {
+        pub name: String,
+        pub bind: u8,
+        pub defined: bool,
+    }
+
+    pub struct Object {
+        pub symbols: Vec<Symbol>,
+        pub groups: usize,
+    }
+
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_GROUP: u32 = 17;
+
+    /// The symbols of a 64-bit little-endian ELF object (x86_64, AArch64 and RISC-V).
+    pub fn symbols(bytes: &[u8]) -> Result<Object, String> {
+        if bytes.get(..4) != Some(b"\x7fELF") {
+            return Err("--lib seals ELF static libraries only".into());
+        }
+        if bytes.get(4) != Some(&2) || bytes.get(5) != Some(&1) {
+            return Err("--lib seals 64-bit little-endian ELF objects only".into());
+        }
+        let u16_at = |o: usize| -> Result<u64, String> { bytes.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u64).ok_or_else(truncated) };
+        let u32_at = |o: usize| -> Result<u64, String> { bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64).ok_or_else(truncated) };
+        let u64_at = |o: usize| -> Result<u64, String> { bytes.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or_else(truncated) };
+        let shoff = u64_at(0x28)? as usize;
+        let shentsize = u16_at(0x3a)? as usize;
+        let mut shnum = u16_at(0x3c)? as usize;
+        // With 0xff00 sections or more, the count is the size of section 0.
+        if shnum == 0 && shoff != 0 {
+            shnum = u64_at(shoff + 32)? as usize;
+        }
+        let section = |i: usize| shoff + i * shentsize;
+        let mut symbols = Vec::new();
+        let mut groups = 0;
+        for i in 0..shnum {
+            let sh = section(i);
+            let kind = u32_at(sh + 4)? as u32;
+            if kind == SHT_GROUP {
+                groups += 1;
+            }
+            if kind != SHT_SYMTAB {
+                continue;
+            }
+            let (offset, size, link, entsize) = (u64_at(sh + 24)? as usize, u64_at(sh + 32)? as usize, u32_at(sh + 40)? as usize, u64_at(sh + 56)? as usize);
+            let strtab = section(link);
+            let (str_off, str_size) = (u64_at(strtab + 24)? as usize, u64_at(strtab + 32)? as usize);
+            let names = bytes.get(str_off..str_off + str_size).ok_or_else(truncated)?;
+            for s in (offset..offset + size).step_by(entsize.max(24)).skip(1) {
+                let name_at = u32_at(s)? as usize;
+                let name = names.get(name_at..).and_then(|n| n.split(|b| *b == 0).next()).ok_or_else(truncated)?;
+                let info = *bytes.get(s + 4).ok_or_else(truncated)?;
+                let shndx = u16_at(s + 6)?;
+                symbols.push(Symbol { name: String::from_utf8_lossy(name).into_owned(), bind: info >> 4, defined: shndx != 0 });
+            }
+        }
+        Ok(Object { symbols, groups })
+    }
+
+    fn truncated() -> String {
+        "a truncated ELF object".into()
+    }
+}
+
+/// A System V (GNU) archive of one object, with the index that linkers look symbols up in.
+mod ar {
+    fn header(out: &mut Vec<u8>, name: &str, size: usize) {
+        out.extend(format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 644).as_bytes());
+    }
+
+    pub fn archive(member: &str, object: &[u8], symbols: &[String]) -> Vec<u8> {
+        let mut index = Vec::new();
+        let names: usize = symbols.iter().map(|s| s.len() + 1).sum();
+        let index_size = 4 + 4 * symbols.len() + names;
+        let padded = index_size + index_size % 2;
+        let member_at = (8 + 60 + padded) as u32;
+        index.extend((symbols.len() as u32).to_be_bytes());
+        for _ in symbols {
+            index.extend(member_at.to_be_bytes());
+        }
+        for s in symbols {
+            index.extend(s.as_bytes());
+            index.push(0);
+        }
+        let mut out = b"!<arch>\n".to_vec();
+        header(&mut out, "/", index_size);
+        out.extend(&index);
+        if index_size % 2 == 1 {
+            out.push(b'\n');
+        }
+        header(&mut out, &format!("{member}/"), object.len());
+        out.extend(object);
+        if object.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_exports_are_the_no_mangle_and_export_name_items() {
+        let source = r##"
+            // #[no_mangle] fn in_a_comment() {}
+            /* #[no_mangle] fn in_a_block /* nested */ comment() {} */
+            const S: &str = "#[no_mangle] fn in_a_string() {}";
+            const R: &str = r#"#[no_mangle] fn in_a_raw_string() {}"#;
+            const C: char = '"';
+            fn lifetime<'a>(x: &'a str) -> &'a str { x }
+            #[no_mangle]
+            pub extern "C" fn rt_danger_start() -> i32 { 0 }
+            #[unsafe(no_mangle)]
+            pub(crate) unsafe extern "C" fn edition_2024() {}
+            #[no_mangle]
+            #[inline(never)]
+            pub static mut COUNTER: u64 = 0;
+            #[export_name = "renamed_symbol"]
+            pub extern "C" fn rust_name() {}
+            #[unsafe(export_name = "renamed_2024")]
+            pub extern "C" fn other() {}
+            #[no_mangle] pub extern "C" fn r#match() {}
+            impl X { #[no_mangle] pub extern "C" fn in_an_impl() {} }
+            #[inline] pub fn not_exported() {}
+            mod m { #[no_mangle] pub extern "C" fn nested() {} }
+            extern "C" { #[link_name = "host_fn"] fn imported(); }
+        "##;
+        assert_eq!(
+            exported_names(source),
+            ["COUNTER", "edition_2024", "in_an_impl", "match", "nested", "renamed_2024", "renamed_symbol", "rt_danger_start"]
+        );
+    }
+
+    /// Seals a small Rust staticlib for `target` (when the toolchain has its std) and reads it back.
+    fn seals_for(target: Option<&str>) {
+        let rustc = Path::new("rustc");
+        let Ok(out) = Command::new(rustc).args(["--print", "sysroot"]).output() else { return };
+        let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if let Some(target) = target {
+            if !sysroot.join("lib/rustlib").join(target).join("lib").is_dir() {
+                return;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("danger-seal-{}-{}", target.unwrap_or("host"), std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("sealme.rs");
+        std::fs::write(&source, "#[no_mangle]\npub extern \"C\" fn sealme_danger_start() -> i32 { std::thread::spawn(|| vec![1u8; 9].len() as i32).join().unwrap() }\n#[cfg(any())]\n#[no_mangle]\npub extern \"C\" fn sealme_left_out() {}\n").unwrap();
+        let archive = dir.join("libsealme.a");
+        let mut compile = Command::new(rustc);
+        compile.args(["--crate-type=staticlib", "-O", "--crate-name", "sealme"]).arg(&source).arg("-o").arg(&archive);
+        if let Some(target) = target {
+            compile.args(["--target", target]);
+        }
+        assert!(compile.status().unwrap().success());
+        let raw = std::fs::read(&archive).unwrap();
+        let names = exported_names(&std::fs::read_to_string(&source).unwrap());
+        assert_eq!(names, ["sealme_danger_start", "sealme_left_out"]);
+        // The item that `cfg` left out is not exported, nor left as an undefined reference.
+        assert_eq!(seal(&archive, &names, rustc).unwrap(), ["sealme_danger_start"]);
+        let sealed = std::fs::read(&archive).unwrap();
+        assert!(sealed.len() < raw.len());
+        let object = elf::symbols(&sealed[8 + 60 + 4 + 4 + 20 + 60..]).unwrap();
+        let global: Vec<&str> = object.symbols.iter().filter(|s| s.defined && s.bind != elf::LOCAL).map(|s| s.name.as_str()).collect();
+        assert_eq!(global, ["sealme_danger_start"]);
+        assert!(!object.symbols.iter().any(|s| s.name == "sealme_left_out"));
+        assert!(object.symbols.iter().any(|s| s.name == "rust_eh_personality" && s.bind == elf::LOCAL && s.defined));
+        assert!(object.symbols.iter().any(|s| s.name == "_Unwind_RaiseException" && !s.defined));
+        assert_eq!(object.groups, 0);
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let _ = std::fs::remove_file(f.unwrap().path());
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_staticlib_is_sealed_for_the_host() {
+        seals_for(None);
+    }
+
+    #[test]
+    fn a_staticlib_is_sealed_for_x86_64_and_aarch64() {
+        seals_for(Some("x86_64-unknown-linux-gnu"));
+        seals_for(Some("aarch64-unknown-linux-gnu"));
+    }
+
+    #[test]
+    fn an_archive_of_one_object_indexes_its_symbols() {
+        let a = ar::archive("danger.o", b"abc", &["f".into(), "gh".into()]);
+        assert!(a.starts_with(b"!<arch>\n/               "));
+        // count 2, two offsets, "f\0gh\0": 4 + 8 + 5 = 17 bytes, padded to 18.
+        assert_eq!(&a[8 + 48..8 + 58], b"17        ");
+        let member = 8 + 60 + 18;
+        assert_eq!(u32::from_be_bytes(a[68 + 4..68 + 8].try_into().unwrap()) as usize, member);
+        assert!(a[member..].starts_with(b"danger.o/       "));
+        assert_eq!(&a[member + 60..member + 63], b"abc");
+        assert_eq!(a.len() % 2, 0);
+    }
+}

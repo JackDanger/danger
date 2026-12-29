@@ -63,6 +63,7 @@ mod scopes;
 mod search;
 mod sema;
 mod spec_proof;
+mod staticlib;
 mod statics;
 mod sugar;
 mod suite;
@@ -678,6 +679,7 @@ impl Source {
         if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
         if staticlib {
             self.compile_native_with(&build, invocation.verbose, &["--crate-type=staticlib"])?;
+            self.seal_library(&output, &rustc, invocation.verbose)?;
         } else if backend == Backend::Rustc {
             self.compile_native(&build, invocation.verbose)?;
         } else {
@@ -693,6 +695,22 @@ impl Source {
         // Windows cannot replace a program that runs, so there the next build waits for it.
         let _running = cfg!(windows).then_some(lock);
         backend::run_program(&output, backend, target, &invocation.passthrough)
+    }
+
+    /// Leaves the static library at `output` exporting the Danger C ABI and nothing else
+    /// ([`staticlib`]): the `#[no_mangle]` and `#[export_name]` items of the native source.
+    fn seal_library(&self, output: &Path, rustc: &Path, verbose: bool) -> Result<(), String> {
+        let source = self.native_source();
+        let text = std::fs::read_to_string(&source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+        let exports = staticlib::seal(output, &staticlib::exported_names(&text), rustc)?;
+        let entry = format!("{}_danger_start", self.stem);
+        if !exports.contains(&entry) {
+            return Err(format!("{}: the static library does not define its entry {entry}", self.display));
+        }
+        if verbose {
+            eprintln!("danger: {} exports {}", output.display(), exports.join(" "));
+        }
+        Ok(())
     }
 
     /// Builds the native program with rustc, whose errors are told as errors in the `.dg` file.

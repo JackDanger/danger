@@ -413,6 +413,60 @@ effect on `shared` state: the checker explores the second, the library runs the 
 `crates/dangerc/tests/fixtures/hosted/` is a replica with a mailbox, a lock per partition and a
 Keeper multi, linked by a C++ host (`tests/hosted.rs`).
 
+#### What the library exports, and how a host links it
+
+The archive exports the Danger C ABI and nothing else. Its defined global symbols are exactly:
+
+- `STEM_*`, the entries that Danger generates (`STEM_danger_start`, and any other `STEM_` entry);
+- the file's own `#[no_mangle]` items (`fn` or `static`), and each `#[export_name = "NAME"]` item as
+  `NAME`, either also written `#[unsafe(..)]`.
+
+Every other definition is a local symbol: the program's own Rust functions, `std`, `core`, `alloc`,
+`compiler_builtins` (whose weak `fmaf128`, `__floatunditf` and the like would otherwise stand in for the
+host's), `panic_unwind`, `rust_eh_personality`, the allocator shim (`__rust_alloc` and the rest) and
+every dependency crate. The list is generated from the native source on each build, never kept by
+hand: an item that a `cfg` leaves out is not exported, and an item that a macro expands to is not seen.
+Undefined references stay as they are: libc, `pthread`, `_Unwind_*` (the system unwinder, which C++
+shares), and the host functions of the `extern "C"` blocks, which the host defines. Weak references
+(`__cxa_thread_atexit_impl`, `__dso_handle`) stay weak.
+
+Rust's `staticlib` is an archive of every crate's objects with their symbols as the crates left them,
+and hidden visibility would not help, since a hidden global is still one name to a static link. So the
+build seals rustc's archive, whichever back end compiled it: a partial link (`ld -r`, with `-u` for each
+export) of the objects that the exports reach into one relocatable object;
+`objcopy --keep-global-symbols` on it, which also drops the section groups (a COMDAT group such as
+`DW.ref.rust_eh_personality` would otherwise let the host's link keep one library's copy for both) and
+the bitcode that rustc embeds for its own LTO; a check that the object's defined globals are exactly
+the exports; and an archive of that one object. The tools are the toolchain's `rust-lld` and
+`rust-objcopy` (in `$(rustc --print sysroot)/lib/rustlib/HOST/bin`), which handle every ELF target, or
+else `ld.lld`/`ld` and `llvm-objcopy`/`objcopy` on `PATH`. `danger build --lib --verbose` prints the
+exports, and `nm -g --defined-only libSTEM.a` shows them.
+
+So a host may link several Danger libraries and other Rust static libraries, each with its own std,
+into one binary, with `-Wl,--whole-archive` or without, with LTO or without:
+
+```sh
+c++ host.o libalpha.a libbeta.a libother_rust.a -lpthread -ldl -o host
+```
+
+- Each library calls its own std. Its global allocator is its own (`System`, so libc `malloc`, which is
+  the process's: a host that replaces `malloc`, as ClickHouse does with jemalloc, serves Danger's
+  allocations too), and a `#[global_allocator]` in another Rust library neither replaces it nor is
+  replaced by it.
+- A panic that reaches a Danger `extern "C"` function aborts the process at that boundary (rustc's
+  `extern "C"` cannot unwind): it never unwinds into the host's `catch`. A panic that the library
+  catches itself uses its own, local personality routine. A host function that Danger calls must not
+  throw.
+- Thread locals, of the program and of its std, are the library's own.
+- Pass the library in the link as an archive or as its one object (`ar x libSTEM.a` gives `danger.o`);
+  the host's `--gc-sections` still drops what it does not reach, since every function keeps its own
+  section.
+
+`crates/dangerc/tests/lib_symbols.rs` checks all of this: a C++ host links two Danger libraries and a
+foreign Rust library built by another rustc release, plain, with `--whole-archive`, `--gc-sections`,
+LTO, gold and lld where the compiler has them; `nm` refuses any other export, and refuses rustc's
+unsealed archive of the same source, of which two do not link.
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.
