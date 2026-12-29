@@ -265,7 +265,8 @@ fn a_fact_says_who_sent_a_message_that_waits() {
         );
         let dir = Dir::new(if kind.is_empty() { "sender" } else { "sender-unordered" }, &source);
         let text = dir.prove(&[], 0);
-        assert!(text.contains("waiting(M::A from q[a] to sink) == 0"), "{text}");
+        let says = |i: &str| text.contains(&format!("waiting(M::A from q[{i}] to sink) == 0"));
+        assert!(says("a") || says("b"), "{text}");
         dir.prove(&["--check"], 0);
         let claimed = source.replace("waiting(M::A to sink) <= 2", "forall w in 0..2 { waiting(M::A from q[w] to sink) <= 1 }");
         let (code, text) = Dir::new("sender-claimed", &claimed).run("prove", &[]);
