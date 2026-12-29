@@ -297,6 +297,24 @@ fn the_mir_explorer_finds_just_the_outcomes_that_the_axioms_allow() {
 
 #[test]
 #[ignore = "needs a Rattle toolchain"]
+fn a_process_that_saw_a_newer_write_can_wait_forever_for_an_older_one() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_waits");
+    std::fs::create_dir_all(&folder).unwrap();
+    let programs = [("acquire", "store@release x = 2;", true), ("relaxed", "store@relaxed x = 2;", true), ("acquire", "store@release x = 2; store@release x = 0;", false)];
+    for (n, (order, writes, hangs)) in programs.iter().enumerate() {
+        let file = folder.join(format!("a{n}.dg"));
+        let source = format!("shared x: u8 = 0;\nproc p {{ let mut a: u8 = 0; a = load@{order} x until |v| v == 0; }}\nproc q {{ {writes} }}\n");
+        std::fs::write(&file, &source).unwrap();
+        for mode in [&[][..], &["--fine"]] {
+            let (_, text) = checked(&file, &folder.join("cache"), "mir", mode);
+            let found = text.lines().any(|l| l.split_whitespace().take(2).eq(["BROKEN", "deadlock"]));
+            assert!(found == *hangs && (found || text.contains("RESULT: PASS")), "{mode:?}\n{source}{text}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
 fn a_panic_that_reaches_the_root_of_a_process_fails_unless_the_process_may_panic() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_roots");
     std::fs::create_dir_all(&folder).unwrap();

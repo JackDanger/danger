@@ -727,6 +727,9 @@ have them.
 
 - **A relaxed read** keeps its process from reading an older value of that word, and passes on nothing else.
   Whoever learns of the read, as through a later release, cannot read an older value either.
+- **A weak wait.** A `load .. until` that finds the newest write, and not what it waits for, has seen that write
+  and finds no older one from then on. The explorer keeps this step, so a wait for a value that is
+  gone breaks `deadlock`.
 - **A relaxed write** passes on only what its process had seen at its last release fence. A
   read-modify-write also passes on what the write that it took did, so a chain of them hands over what
   the first released. A plain relaxed store, even by the same process, does not.

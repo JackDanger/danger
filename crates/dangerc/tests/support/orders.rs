@@ -271,7 +271,18 @@ impl State {
         };
         match *first {
             Code::Load(k, w, order) => read(w, Some(k), order, &|_| true, &mut |_| None),
-            Code::Until(k, w, n, order) => read(w, Some(k), order, &|v| v == n, &mut |_| None),
+            Code::Until(k, w, n, order) => {
+                read(w, Some(k), order, &|v| v == n, &mut |_| None);
+                let last = self.words[w].len() - 1;
+                if weak && self.seen[me][w] < last && self.words[w][last].value != n {
+                    let mut still = self.clone();
+                    still.seen[me][w] = last;
+                    if order.acquires {
+                        still.acquire(me, w, last);
+                    }
+                    out.push(still);
+                }
+            }
             Code::Update(k, w, Update::Swap(e), order) => read(w, Some(k), order, &|_| true, &mut |_| Some(self.value(me, e))),
             Code::Update(k, w, Update::Fetch(op, n), order) => {
                 let updated = |v: u8| match op {
