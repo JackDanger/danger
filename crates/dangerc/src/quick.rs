@@ -40,6 +40,18 @@ pub(crate) fn until<T>(stop: &Arc<AtomicBool>, build: impl FnOnce() -> T) -> T {
     built
 }
 
+/// Starts a program whose file this command may just have written. A process that another thread starts
+/// at that moment holds the file open for a while, and until then the system says that it is busy.
+pub(crate) fn started<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..200 {
+        match start() {
+            Err(why) if why.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::sleep(std::time::Duration::from_millis(5)),
+            done => return done,
+        }
+    }
+    start()
+}
+
 /// Builds one checker at a time in this process. One that nobody waits for any more is not built.
 pub(crate) fn in_turn<T>(build: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -457,4 +469,30 @@ pub(crate) fn all(quick: &[Quick<'_>]) -> Vec<Built> {
     }
     std::thread::scope(|scope| (0..workers).for_each(|_| drop(scope.spawn(work))));
     done.into_iter().map(|d| d.into_inner().unwrap_or(Built::Unknown)).collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_program_starts_once_nobody_writes_its_file() {
+        let path = std::env::temp_dir().join(format!("danger-busy-{}", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\necho ready\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let open = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let busy = Command::new(&path).output().unwrap_err();
+        assert_eq!(busy.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(open);
+        });
+        let output = started(|| Command::new(&path).output()).unwrap();
+        closes.join().unwrap();
+        assert_eq!(output.stdout, b"ready\n");
+        std::fs::remove_file(&path).unwrap();
+        let gone = started(|| Command::new(&path).output()).unwrap_err();
+        assert_eq!(gone.kind(), std::io::ErrorKind::NotFound, "any other failure is said at once");
+    }
 }

@@ -14,6 +14,7 @@ use crate::backend::{code_of, ExploreOutput};
 use crate::claims::Report;
 use crate::cli::report::{Case, Outcome};
 use crate::lexer::Token;
+use crate::quick::started;
 use crate::{Invocation, Source, Tier};
 
 /// How many states to look at before a proof. Most bugs show within them, at a fraction of the
@@ -229,7 +230,8 @@ pub(crate) fn within(cmd: Command, time: Duration) -> std::io::Result<Option<Exp
 
 /// Runs `cmd` to its end, or stops it once `over` says so.
 fn unless(mut cmd: Command, over: &dyn Fn() -> bool) -> std::io::Result<Option<ExploreOutput>> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = started(|| cmd.spawn())?;
     let all = |from: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut text = Vec::new();
@@ -321,10 +323,14 @@ fn local(binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Sh
     let mut cmd = command(binary, inv, case, limit, &slip);
     let failed = |e| failed(source, &e);
     let output: ExploreOutput = match show {
-        Show::Nothing => cmd.output().map_err(failed)?.into(),
-        Show::Progress => cmd.env("DANGER_CHECK_PROGRESS", "1").stderr(Stdio::inherit()).output().map_err(failed)?.into(),
+        Show::Nothing => started(|| cmd.output()).map_err(failed)?.into(),
+        Show::Progress => {
+            cmd.env("DANGER_CHECK_PROGRESS", "1").stderr(Stdio::inherit());
+            started(|| cmd.output()).map_err(failed)?.into()
+        }
         Show::Everything => {
-            let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(failed)?;
+            cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+            let mut child = started(|| cmd.spawn()).map_err(failed)?;
             let stdout = relay(child.stdout.take().expect("the output is piped"));
             let status = child.wait().map_err(failed)?;
             ExploreOutput { exit_code: code_of(status), stdout, stderr: String::new(), report: None }

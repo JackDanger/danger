@@ -181,10 +181,7 @@ fn says_pin(found: &str) -> bool {
 /// Run `--version` on a solver and report the version it says, or what went
 /// wrong, so a refusal can name the found version.
 fn examine(path: &Path) -> Result<String, String> {
-    let output = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
+    let output = crate::quick::started(|| Command::new(path).arg("--version").stdin(Stdio::null()).output())
         .map_err(|e| format!("it does not start: {e}"))?;
     if !output.status.success() {
         return Err(format!("exits {} on --version", output.status));
