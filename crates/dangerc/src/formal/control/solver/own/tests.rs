@@ -19,7 +19,7 @@ impl Draw {
         }
         let mut word = || self.word(depth - 1);
         let (x, y) = (word(), word());
-        match self.below(16) {
+        match self.below(19) {
             0 => format!("(ite {} {x} {y})", self.truth(depth - 1)),
             1 => format!("(bvneg {x})"),
             2 => format!("(bvnot {x})"),
@@ -27,7 +27,7 @@ impl Draw {
             4 => format!("((_ extract 2 0) ((_ zero_extend 2) {x}))"),
             5 | 6 => format!("(select m {x})"),
             7 => format!("(bvadd {x} {y} {})", self.word(depth - 1)),
-            n => format!("({} {x} {y})", ["bvadd", "bvsub", "bvmul", "bvudiv", "bvurem", "bvand", "bvor", "bvxor"][n - 8]),
+            n => format!("({} {x} {y})", ["bvadd", "bvsub", "bvmul", "bvudiv", "bvurem", "bvand", "bvor", "bvxor", "bvshl", "bvlshr", "bvashr"][n - 8]),
         }
     }
 
@@ -167,4 +167,66 @@ fn a_question_deeper_than_a_stack_is_answered() {
     script.push_str("(assert p)\n(assert (distinct t100000 a))\n");
     let small = std::thread::Builder::new().stack_size(256 << 10);
     assert_eq!(small.spawn(move || Own::new().check(&script, u64::MAX)).unwrap().join().unwrap(), Some(false));
+}
+
+#[test]
+fn bitvector_shifts_handle_constant_and_variable_amounts() {
+    // Constant shifts (zero-gate wiring), variable shifts (barrel shifter), and overflow >= width.
+    let cases = [
+        // 8-bit constant shifts
+        ("(declare-const x (_ BitVec 8))\n(assert (= x #x85))\n(assert (distinct (bvshl x (_ bv2 8)) #x14))\n", false),
+        ("(declare-const x (_ BitVec 8))\n(assert (= x #x85))\n(assert (distinct (bvlshr x (_ bv2 8)) #x21))\n", false),
+        ("(declare-const x (_ BitVec 8))\n(assert (= x #x85))\n(assert (distinct (bvashr x (_ bv2 8)) #xe1))\n", false),
+        ("(declare-const x (_ BitVec 8))\n(assert (= x #x45))\n(assert (distinct (bvashr x (_ bv2 8)) #x11))\n", false),
+        // Constant shift >= width
+        ("(declare-const x (_ BitVec 8))\n(assert (distinct (bvshl x (_ bv8 8)) (_ bv0 8)))\n", false),
+        ("(declare-const x (_ BitVec 8))\n(assert (distinct (bvlshr x (_ bv9 8)) (_ bv0 8)))\n", false),
+        ("(declare-const x (_ BitVec 8))\n(assert (bvslt x (_ bv0 8)))\n(assert (distinct (bvashr x (_ bv8 8)) #xff))\n", false),
+        ("(declare-const x (_ BitVec 8))\n(assert (bvsge x (_ bv0 8)))\n(assert (distinct (bvashr x (_ bv12 8)) #x00))\n", false),
+        // Variable shifts: find shift amount s such that (bvshl #x03 s) == #x30 -> s = 4
+        ("(declare-const s (_ BitVec 8))\n(assert (= (bvshl #x03 s) #x30))\n(assert (distinct s (_ bv4 8)))\n", false),
+        ("(declare-const s (_ BitVec 8))\n(assert (= (bvshl #x03 s) #x30))\n", true),
+        // Variable bvashr on negative value: s >= 8 forces #xff
+        ("(declare-const s (_ BitVec 8))\n(assert (bvuge s (_ bv8 8)))\n(assert (distinct (bvashr #x80 s) #xff))\n", false),
+        // 1-bit width edge case
+        ("(declare-const x (_ BitVec 1))\n(declare-const s (_ BitVec 1))\n(assert (distinct (bvashr x s) x))\n", false),
+        // 64-bit constant shift
+        ("(declare-const x (_ BitVec 64))\n(assert (= (bvshl x (_ bv1 64)) (bvadd x x)))\n", true),
+        ("(declare-const x (_ BitVec 64))\n(assert (distinct (bvshl x (_ bv1 64)) (bvadd x x)))\n", false),
+        // 128-bit constant shift
+        ("(declare-const x (_ BitVec 128))\n(assert (= x (_ bv1 128)))\n(assert (distinct (bvlshr (bvshl x (_ bv127 128)) (_ bv127 128)) (_ bv1 128)))\n", false),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(Own::new().check(script, u64::MAX), Some(expected), "{script}");
+    }
+}
+
+#[test]
+fn array_equality_and_distinct_are_exact() {
+    // Small index domain (3-bit) extensionality
+    let script = "(declare-const m1 (Array (_ BitVec 3) (_ BitVec 4)))\n\
+        (declare-const m2 (Array (_ BitVec 3) (_ BitVec 4)))\n\
+        (assert (= m1 m2))\n\
+        (assert (distinct (select m1 (_ bv5 3)) (select m2 (_ bv5 3))))\n";
+    assert_eq!(Own::new().check(script, u64::MAX), Some(false));
+
+    // Store-over-base equality on large index domain (64-bit)
+    let large = "(declare-const m (Array (_ BitVec 64) (_ BitVec 8)))\n\
+        (declare-const i (_ BitVec 64))\n\
+        (declare-const v (_ BitVec 8))\n\
+        (assert (= (store m i v) m))\n\
+        (assert (distinct (select m i) v))\n";
+    assert_eq!(Own::new().check(large, u64::MAX), Some(false));
+
+    // Const array equality on large index domain
+    let const_eq = "(declare-const v (_ BitVec 8))\n\
+        (assert (= ((as const (Array (_ BitVec 64) (_ BitVec 8))) v) ((as const (Array (_ BitVec 64) (_ BitVec 8))) (_ bv7 8))))\n\
+        (assert (distinct v (_ bv7 8)))\n";
+    assert_eq!(Own::new().check(const_eq, u64::MAX), Some(false));
+
+    // Distinct two unconstrained 64-bit arrays falls back to Z3 (None)
+    let fallback = "(declare-const a (Array (_ BitVec 64) (_ BitVec 8)))\n\
+        (declare-const b (Array (_ BitVec 64) (_ BitVec 8)))\n\
+        (assert (distinct a b))\n";
+    assert_eq!(Own::new().check(fallback, u64::MAX), None);
 }

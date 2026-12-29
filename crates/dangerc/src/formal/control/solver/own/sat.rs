@@ -27,6 +27,8 @@ pub struct Sat {
     proof: Vec<u32>,
     learned: Vec<u32>,
     watches: Vec<Vec<Watch>>,
+    /// Dedicated watches for binary clauses: never move, never forgotten, no clause-array lookup.
+    bin_watches: Vec<Vec<Watch>>,
     /// Of each literal: 1 if true, -1 if false, 0 if open.
     value: Vec<i8>,
     /// Of each variable: what it was last, when it was set, and the clause that set it.
@@ -71,6 +73,7 @@ impl Sat {
         self.seen.push(false);
         self.value.extend([0, 0]);
         self.watches.extend([Vec::new(), Vec::new()]);
+        self.bin_watches.extend([Vec::new(), Vec::new()]);
         self.place.push(NONE);
         self.insert(v);
         2 * v
@@ -111,8 +114,13 @@ impl Sat {
         let at = self.clauses.len() as u32;
         self.clauses.extend([clause.len() as u32, levels]);
         self.clauses.extend_from_slice(clause);
-        self.watches[clause[0] as usize].push(Watch { clause: at, other: clause[1] });
-        self.watches[clause[1] as usize].push(Watch { clause: at, other: clause[0] });
+        if clause.len() == 2 {
+            self.bin_watches[clause[0] as usize].push(Watch { clause: at, other: clause[1] });
+            self.bin_watches[clause[1] as usize].push(Watch { clause: at, other: clause[0] });
+        } else {
+            self.watches[clause[0] as usize].push(Watch { clause: at, other: clause[1] });
+            self.watches[clause[1] as usize].push(Watch { clause: at, other: clause[0] });
+        }
         at
     }
 
@@ -232,8 +240,23 @@ impl Sat {
         while conflict == NONE && self.head < self.trail.len() {
             let gone = self.trail[self.head] ^ 1;
             self.head += 1;
+            self.work += 1;
+            let bins = self.bin_watches[gone as usize].len();
+            for i in 0..bins {
+                let watch = self.bin_watches[gone as usize][i];
+                match self.value[watch.other as usize] {
+                    1 => {}
+                    -1 => {
+                        conflict = watch.clause;
+                        break;
+                    }
+                    _ => self.set(watch.other, watch.clause),
+                }
+            }
+            if conflict != NONE || self.watches[gone as usize].is_empty() {
+                continue;
+            }
             let mut all = std::mem::take(&mut self.watches[gone as usize]);
-            self.work += 1 + all.len() as u64;
             let (mut from, mut to) = (0, 0);
             'next: while let Some(&watch) = all.get(from) {
                 from += 1;
@@ -242,6 +265,7 @@ impl Sat {
                 if conflict != NONE || self.value[watch.other as usize] == 1 {
                     continue;
                 }
+                self.work += 1;
                 let lits = self.lits(watch.clause);
                 let at = lits.start;
                 if self.clauses[at] == gone {

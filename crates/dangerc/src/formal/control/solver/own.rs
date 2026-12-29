@@ -26,7 +26,7 @@ const DEEP: usize = 100;
 const WIDE: u32 = 128;
 
 /// An array expression tracked symbolically by read-over-write.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum ArrayExpr {
     Var { id: u128, index: u32, elem: u32 },
     Const { index: u32, elem: u32, val: N },
@@ -323,6 +323,9 @@ impl Own {
             ("bvmul", [_, _]) if same => dag.other(Op::Mul, width, 0, args),
             ("bvudiv", [_, _]) if same => dag.other(Op::Div, width, 0, args),
             ("bvurem", [_, _]) if same => dag.other(Op::Rem, width, 0, args),
+            ("bvshl", [_, _]) if same => dag.other(Op::Shl, width, 0, args),
+            ("bvlshr", [_, _]) if same => dag.other(Op::Lshr, width, 0, args),
+            ("bvashr", [_, _]) if same => dag.other(Op::Ashr, width, 0, args),
             ("bvand", [first, rest @ ..]) if same && !rest.is_empty() => rest.iter().fold(*first, |acc, b| dag.other(Op::Both, width, 0, &[acc, *b])),
             ("bvxor", [first, rest @ ..]) if same && !rest.is_empty() => rest.iter().fold(*first, |acc, b| dag.other(Op::Xor, width, 0, &[acc, *b])),
             ("bvor", [first, rest @ ..]) if same && !rest.is_empty() => rest.iter().fold(*first, |acc, b| {
@@ -383,6 +386,39 @@ impl Own {
                 }
             }
         })
+    }
+
+    fn array_eq(&mut self, a: &ArrayExpr, b: &ArrayExpr) -> Result<N, Lost> {
+        let (index, elem) = a.dims();
+        if (index, elem) != b.dims() {
+            return Err(Lost);
+        }
+        if a == b {
+            return Ok(TRUE);
+        }
+        match (a, b) {
+            (ArrayExpr::Const { val: v1, .. }, ArrayExpr::Const { val: v2, .. }) => return Ok(self.dag.eq(*v1, *v2)),
+            (ArrayExpr::Store { base, idx, val }, other) | (other, ArrayExpr::Store { base, idx, val }) if **base == *other => {
+                let old = self.select(base, *idx)?;
+                return Ok(self.dag.eq(old, *val));
+            }
+            (ArrayExpr::Store { base: b1, idx: i1, val: v1 }, ArrayExpr::Store { base: b2, idx: i2, val: v2 }) if b1 == b2 && i1 == i2 => {
+                return Ok(self.dag.eq(*v1, *v2));
+            }
+            _ => {}
+        }
+        // Extensional expansion for small index domains (at most 16 elements).
+        if index <= 4 {
+            let mut eqs = Vec::with_capacity(1 << index);
+            for k in 0..(1u128 << index) {
+                let idx = self.dag.word(index, k);
+                let va = self.select(a, idx)?;
+                let vb = self.select(b, idx)?;
+                eqs.push(self.dag.eq(va, vb));
+            }
+            return Ok(self.dag.and(&eqs));
+        }
+        Err(Lost)
     }
 }
 
@@ -678,6 +714,7 @@ impl<'a> Reader<'a> {
             }
             _ => {}
         }
+        let before_args = self.at;
         let mut args = Vec::new();
         loop {
             let from = self.at;
@@ -685,7 +722,18 @@ impl<'a> Reader<'a> {
                 return own.apply(op, &at, &args);
             }
             self.at = from;
-            args.push(self.term(own, depth + 1)?);
+            match self.term(own, depth + 1) {
+                Ok(arg) => args.push(arg),
+                Err(Lost) if args.is_empty() && at.is_empty() && matches!(op, "=" | "distinct") => {
+                    self.at = before_args;
+                    let a = self.array(own, depth + 1)?;
+                    let b = self.array(own, depth + 1)?;
+                    self.expect(")")?;
+                    let eq = own.array_eq(&a, &b)?;
+                    return Ok(if op == "distinct" { own.dag.not(eq) } else { eq });
+                }
+                Err(Lost) => return Err(Lost),
+            }
         }
     }
 }

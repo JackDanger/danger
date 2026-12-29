@@ -65,6 +65,9 @@ pub enum Op {
     Flip,
     Both,
     Xor,
+    Shl,
+    Lshr,
+    Ashr,
     /// Zeros before its argument.
     Widen,
     /// The bits from `num` on.
@@ -494,8 +497,22 @@ impl Dag {
                     _ => self.make(op, width, num, &[args[0].min(args[1]), args[0].max(args[1])]),
                 }
             }
+            Op::Div if known(1) == Some(0) => self.word(width, u128::MAX),
             Op::Div if known(1) == Some(1) => args[0],
+            Op::Div if known(1).is_some_and(u128::is_power_of_two) => {
+                let shift = self.word(width, u128::from(known(1).unwrap().trailing_zeros()));
+                self.other(Op::Lshr, width, 0, &[args[0], shift])
+            }
+            Op::Rem if known(1) == Some(0) => args[0],
             Op::Rem if known(1) == Some(1) => self.word(width, 0),
+            Op::Rem if known(1).is_some_and(u128::is_power_of_two) => {
+                let low = self.word(width, known(1).unwrap() - 1);
+                self.other(Op::Both, width, 0, &[args[0], low])
+            }
+            Op::Shl | Op::Lshr | Op::Ashr if known(1) == Some(0) => args[0],
+            Op::Shl | Op::Lshr | Op::Ashr if known(0) == Some(0) => self.word(width, 0),
+            Op::Shl | Op::Lshr if known(1).is_some_and(|s| s >= u128::from(width)) => self.word(width, 0),
+            Op::Ashr if known(0) == Some(mask(width)) => args[0],
             _ => self.make(op, width, num, args),
         }
     }
@@ -534,6 +551,25 @@ impl Dag {
             Op::Flip => !v(0),
             Op::Both => v(0) & v(1),
             Op::Xor => v(0) ^ v(1),
+            Op::Shl => {
+                let shift = v(1);
+                if shift >= u128::from(width) { 0 } else { v(0).wrapping_shl(shift as u32) }
+            }
+            Op::Lshr => {
+                let shift = v(1);
+                if shift >= u128::from(width) { 0 } else { v(0) >> (shift as u32) }
+            }
+            Op::Ashr => {
+                let shift = v(1);
+                let sign = (v(0) >> (width - 1)) & 1;
+                if shift >= u128::from(width) {
+                    if sign == 1 { u128::MAX } else { 0 }
+                } else if sign == 1 {
+                    (v(0) >> (shift as u32)) | u128::MAX.checked_shl(width - shift as u32).unwrap_or(0)
+                } else {
+                    v(0) >> (shift as u32)
+                }
+            }
             Op::Widen => v(0),
             Op::Extract => v(0) >> num,
             Op::Concat => (v(0) << self.width(args[1])) | v(1),

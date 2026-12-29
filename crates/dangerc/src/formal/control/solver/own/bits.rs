@@ -240,6 +240,9 @@ impl<'d> Bits<'d> {
             Op::Flip => flipped(0),
             Op::Both => pairs().map(|(a, b)| self.both(a, b)).collect(),
             Op::Xor => pairs().map(|(a, b)| self.differ(a, b)).collect(),
+            Op::Shl => self.shift(&args[0], &args[1], true, false),
+            Op::Lshr => self.shift(&args[0], &args[1], false, false),
+            Op::Ashr => self.shift(&args[0], &args[1], false, true),
             Op::Widen => args[0].iter().copied().chain(std::iter::repeat(NO)).take(width).collect(),
             Op::Extract => args[0][node.num as usize..][..width].to_vec(),
             Op::Concat => args[1].iter().chain(&args[0]).copied().collect(),
@@ -396,6 +399,51 @@ impl<'d> Bits<'d> {
         }
         left.pop();
         (out, left)
+    }
+
+    /// Shifts `a` by unsigned `b`. Constant shift bits wire directly with zero gates; variable
+    /// bits build a barrel shifter with an overflow check when `b >= w`.
+    fn shift(&mut self, a: &[Lit], b: &[Lit], left: bool, arith: bool) -> Vec<Lit> {
+        let w = a.len();
+        let fill = if arith { a[w - 1] } else { NO };
+        let mut high = Vec::new();
+        for (k, &bit) in b.iter().enumerate() {
+            if k >= 31 || (1usize << k) >= w {
+                if bit == YES {
+                    return vec![fill; w];
+                }
+                if bit != NO {
+                    high.push(bit ^ 1);
+                }
+            }
+        }
+        let mut cur = a.to_vec();
+        for (k, &bit) in b.iter().enumerate() {
+            if k >= 31 || (1usize << k) >= w {
+                break;
+            }
+            if bit == NO {
+                continue;
+            }
+            let step = 1usize << k;
+            let mut next = Vec::with_capacity(w);
+            for i in 0..w {
+                let shifted = if left {
+                    if i >= step { cur[i - step] } else { NO }
+                } else if i + step < w {
+                    cur[i + step]
+                } else {
+                    fill
+                };
+                next.push(self.choice(bit, shifted, cur[i]));
+            }
+            cur = next;
+        }
+        if !high.is_empty() {
+            let over = self.all(high) ^ 1;
+            cur = cur.into_iter().map(|c| self.choice(over, fill, c)).collect();
+        }
+        cur
     }
 }
 
