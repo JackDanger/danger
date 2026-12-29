@@ -11,27 +11,50 @@ passed=${CARGO_TARGET_DIR:-$root/target}/passed-parts
 out=$(mktemp -d)
 trap 'rm -f -- "$out"/*; rmdir -- "$out"' EXIT
 
+# Portable SHA-256 helpers (work on Linux sha256sum and stock macOS shasum / Bash 3.2).
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256_cmd=(sha256sum)
+else
+    sha256_cmd=(shasum -a 256)
+fi
+
+hash_nul_files() {
+    local -a batch=()
+    local f
+    while IFS= read -r -d '' f; do
+        batch+=("$f")
+        if ((${#batch[@]} >= 200)); then
+            "${sha256_cmd[@]}" -- "${batch[@]}" 2>&1 || true
+            batch=()
+        fi
+    done
+    if ((${#batch[@]} > 0)); then
+        "${sha256_cmd[@]}" -- "${batch[@]}" 2>&1 || true
+    fi
+}
+
 # Prints a line for each part: its name, and a hash of all that its result may depend on.
 inputs() {
-    local all tools rattle top part of
-    mapfile -t top < <(git -C "$root" ls-tree --name-only HEAD | grep -vx rattle)
-    all=$(git -C "$root" ls-files -z -co --exclude-standard --deduplicate -- "${top[@]}" |
-        (command cd "$root" && xargs -0 sha256sum 2>&1) || true
-        git -C "$root" ls-files -s -- "${top[@]}" | awk '$1 != 100644 { print $1, $4 }'
-        git -C "$root" diff --summary HEAD -- "${top[@]}" | grep 'mode change' || true)
+    local all tools rattle part of
+    all=$(
+        (command cd "$root" && git ls-files -z -co --exclude-standard --deduplicate -- ':!rattle' | hash_nul_files) || true
+        git -C "$root" ls-files -s -- ':!rattle' | awk '$1 != 100644 { print $1, $4 }'
+        git -C "$root" diff --summary HEAD -- ':!rattle' | grep 'mode change' || true
+    )
     tools=$(rustc -vV; "${DANGER_Z3:-z3}" --version 2>&1 || true; go version 2>&1 || true
         cat "${CARGO_HOME:-$HOME/.cargo}"/config{,.toml} 2>/dev/null || true
         env | grep -E '^(DANGER_|RATTLE|RUST|CC=|CFLAGS|GOFLAGS|CARGO_(PROFILE|BUILD|ENCODED|TARGET_.*_))' | grep -vE '^(RUST_TEST_THREADS|CARGO_TARGET_DIR)=' | sort || true)
-    rattle=$(git -C "$root" rev-parse HEAD:rattle; git -C "$root" diff HEAD -- rattle; (command cd "$root" && git ls-files -z -o --exclude-standard -- rattle | xargs -0r sha256sum); ls -lR "$root/rattle/rattle/build" 2>&1 || true)
+    rattle=$(git -C "$root" rev-parse HEAD:rattle; git -C "$root" diff HEAD -- rattle; (command cd "$root" && git ls-files -z -o --exclude-standard -- rattle | hash_nul_files); ls -lR "$root/rattle/rattle/build" 2>&1 || true)
     for part in "${parts[@]}"; do
         # A test file matters to the part that runs it, and what the compiler port holds to two parts.
         of=$all
         case $part in
             prover | soundness | units) of=$(grep -vE '  crates/dangerc/tests/[a-z_]+\.rs$' <<<"$all") ;;
+            long) of=$(grep -vE '  crates/dangerc/tests/[a-z_]+\.rs$' <<<"$all"; grep -E '/tests/(claims|soundness|audit)\.rs$' <<<"$all") ;;
             saved) of=$(grep -vE '  crates/dangerc/tests/[a-z_]+\.rs$' <<<"$all"; grep -E '/tests/saved\.rs$' <<<"$all") ;;
         esac
         case $part in units | rest) of+=$rattle ;; esac
-        echo "$part $(printf '%s\n' "$of" "$tools" | sha256sum | cut -d' ' -f1)"
+        echo "$part $(printf '%s\n' "$of" "$tools" | "${sha256_cmd[@]}" | cut -d' ' -f1)"
     done
 }
 

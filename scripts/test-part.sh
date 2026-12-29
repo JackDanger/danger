@@ -8,6 +8,9 @@ saved=(saved)
 # Each test has a target directory of its own, and may share what is named by its content.
 export DANGER_SHARED_DIR=${DANGER_SHARED_DIR:-$root/target/shared}
 cargo_test() { cargo test --manifest-path "$root/Cargo.toml" "$@"; }
+prover_half=(
+    formal::control::tests::a_
+)
 soundness_half=(
     formal::soundness::builtin_claims_hold_beside_sets_and_messages
     formal::soundness::proofs_
@@ -19,6 +22,8 @@ soundness_half=(
 )
 case ${1:-} in
     prover) cargo_test -p dangerc --bins -- formal::control ;;
+    prover-a) cargo_test -p dangerc --bins -- "${prover_half[@]}" ;;
+    prover-b) cargo_test -p dangerc --bins -- formal::control "${prover_half[@]/#/--skip=}" ;;
     soundness) cargo_test -p dangerc --bins -- formal::soundness ;;
     soundness-a) cargo_test -p dangerc --bins -- "${soundness_half[@]}" ;;
     soundness-b) cargo_test -p dangerc --bins -- formal::soundness "${soundness_half[@]/#/--skip=}" ;;
@@ -36,5 +41,5 @@ case ${1:-} in
         cargo_test --workspace --exclude dangerc || code=$?
         exit "$code"
         ;;
-    *) echo "usage: scripts/test-part.sh prover|soundness|soundness-a|soundness-b|units|long|saved|rest" >&2; exit 2 ;;
+    *) echo "usage: scripts/test-part.sh prover|prover-a|prover-b|soundness|soundness-a|soundness-b|units|long|saved|rest" >&2; exit 2 ;;
 esac
