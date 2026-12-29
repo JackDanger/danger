@@ -231,10 +231,6 @@ Where one does not hold yet, the gap is a request below.
   that `votes.iter().all(|(b, _, a)| *b <= acceptor[*a].promised)`, and that another value voted for at a
   lower ballot can no longer win, survive them, and spends two thirds of the limit there. Done when
   agreement is proved for every number of ballots, and the example has the lemmas.
-- **Prove that `two_phase_commit.dg` neither panics nor gets stuck.** `check --prove` shows that nothing
-  overflows there, and leaves `panic` and `deadlock` to the search. Both rest on who was asked and who was
-  told, which the counters of the coordinator's loops say only until the loop ends. Done when a few
-  lemmas about messages settle both.
 - **Prove what depends on the order of messages of one kind.** A proof keeps the order of two kinds of
   message from one sender, and lets two of one kind overtake each other. After `send Msg::Data { n: 1 };
   send Msg::Data { n: 2 }` to a default mailbox, `check` settles that 2 is not received first, and
