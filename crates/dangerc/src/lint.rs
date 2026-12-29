@@ -18,6 +18,10 @@
 //!   condition, then bounds a comparison: where every read it waits for fails, the bound admits
 //!   everything, as a failed listing taken for "no floor".
 //!
+//! A value that only looks like a size is marked so: `#[not_shape] const MAXA: u64 = 8;` for a
+//! constant (a retry cap, a code), and a `// not_shape` comment for the literals of one line. The
+//! lint counts the sites each mark suppresses, and warns of a mark that suppresses none.
+//!
 //! What the lint cannot see is a status read with the wrong meaning: `status != 0` for "absent",
 //! where an error is a third value. That needs the status's values in a type (see FEATURE_REQUESTS).
 
@@ -314,18 +318,91 @@ fn close_of(tokens: &[Token], open: usize) -> usize {
     crate::sugar::matching_close(tokens, open).unwrap_or(tokens.len() - 1)
 }
 
+/// The `#[not_shape] const NAME` items of a token stream, with their lines.
+pub(crate) fn not_shape_consts(tokens: &[Token]) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if !(t.is("#") && tokens.get(i + 1).is_some_and(|n| n.is("[")) && tokens.get(i + 2).is_some_and(|n| n.is("not_shape")) && tokens.get(i + 3).is_some_and(|n| n.is("]"))) {
+            continue;
+        }
+        // Past any other attribute and a `pub`, to the `const NAME`.
+        let mut k = i + 4;
+        while tokens.get(k).is_some_and(|n| n.is("#")) && tokens.get(k + 1).is_some_and(|n| n.is("[")) {
+            k = close_of(tokens, k + 1) + 1;
+        }
+        if tokens.get(k).is_some_and(|n| n.is("pub")) {
+            k += 1;
+            if tokens.get(k).is_some_and(|n| n.is("(")) {
+                k = close_of(tokens, k) + 1;
+            }
+        }
+        if let (Some(c), Some(name)) = (tokens.get(k), tokens.get(k + 1)) {
+            if c.is("const") && name.is_ident() {
+                out.push((name.text.clone(), t.line));
+            }
+        }
+    }
+    out
+}
+
+/// The lines of a source that carry a `// not_shape` comment.
+pub fn marked_lines(text: &str) -> BTreeSet<u32> {
+    let marked = |l: &str| l.match_indices("//").any(|(at, _)| l[at + 2..].trim_start().strip_prefix("not_shape").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
+    text.lines().enumerate().filter(|(_, l)| marked(l)).map(|(n, _)| n as u32 + 1).collect()
+}
+
+/// What the lint found, and what the `not_shape` marks kept from it.
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    pub shapes: Vec<Shape>,
+    pub found: Vec<Finding>,
+    /// The findings that a mark suppressed, each with the `#[not_shape]` constant that did, or
+    /// `None` for a `// not_shape` line.
+    pub suppressed: Vec<(Finding, Option<String>)>,
+    /// A mark that suppressed nothing: stale, or on a value the lint never reads as a bound.
+    pub warnings: Vec<(u32, String)>,
+}
+
 struct Linter<'a> {
     shapes: &'a [Shape],
     plain: BTreeMap<String, u64>,
     function: String,
     found: Vec<Finding>,
+    not_shape: BTreeSet<String>,
+    marks: &'a BTreeSet<u32>,
+    /// The `#[not_shape]` constant that the bound being read names.
+    via: Option<String>,
+    suppressed: Vec<(Finding, Option<String>)>,
+    used_consts: BTreeSet<String>,
+    used_lines: BTreeSet<u32>,
 }
 
 impl Linter<'_> {
     fn report(&mut self, line: u32, rule: &'static str, message: String) {
-        if !self.found.iter().any(|f| f.line == line && f.rule == rule && f.function == self.function) {
-            self.found.push(Finding { line, function: self.function.clone(), rule, message });
+        // A sentinel is no size: a mark does not hide it.
+        let by_const = self.via.clone().filter(|_| rule != "sentinel");
+        let by_line = rule != "sentinel" && self.marks.contains(&line);
+        if let Some(c) = &by_const {
+            self.used_consts.insert(c.clone());
+        } else if by_line {
+            self.used_lines.insert(line);
         }
+        let same = |f: &Finding| f.line == line && f.rule == rule && f.function == self.function;
+        let finding = Finding { line, function: self.function.clone(), rule, message };
+        if by_const.is_some() || by_line {
+            if !self.suppressed.iter().any(|(f, _)| same(f)) {
+                self.suppressed.push((finding, by_const));
+            }
+        } else if !self.found.iter().any(same) {
+            self.found.push(finding);
+        }
+    }
+
+    /// Reads a bound whose value comes from `t`, a literal or a constant.
+    fn bound_at(&mut self, t: &Token, what: &str, value: u64, count: Option<u64>) {
+        self.via = (t.is_ident() && self.not_shape.contains(&t.text)).then(|| t.text.clone());
+        self.bound(t.line, what, value, count);
+        self.via = None;
     }
 
     /// The shapes whose model value is `v`, or one more than `v`, and that grow in production. Sizes
@@ -383,7 +460,8 @@ impl Linter<'_> {
                 let Some(value) = value.and_then(|v| v.checked_add(u64::from(inclusive))) else { continue };
                 let count = start.and_then(|s| value.checked_sub(s));
                 let what = if end.is_ident() { format!("the range's end `{}` ({value}), a constant that is no shape parameter,", end.text) } else { format!("the range's end {value}") };
-                self.bound(end.line, &what, value, count);
+                let end = end.clone();
+                self.bound_at(&end, &what, value, count);
             }
             if matches!(t.text.as_str(), "<" | "<=" | ">" | ">=") && t.kind == Kind::Punct {
                 let const_val = |tok: &Token| literal(tok).or_else(|| self.plain.get(&tok.text).copied().filter(|_| tok.is_ident()));
@@ -405,7 +483,8 @@ impl Linter<'_> {
                 let bump = if lit_right { t.is("<=") || t.is(">") } else { t.is(">=") || t.is("<") };
                 let Some(value) = raw.checked_add(u64::from(bump)) else { continue };
                 let what = if lit.is_ident() { format!("the bound `{}` ({value}), a constant that is no shape parameter,", lit.text) } else { format!("the bound {}", lit.text) };
-                self.bound(lit.line, &what, value, None);
+                let lit = lit.clone();
+                self.bound_at(&lit, &what, value, None);
             }
         }
     }
@@ -509,16 +588,33 @@ impl Linter<'_> {
     }
 }
 
-/// Every finding of the lint in a program, with the shapes it read.
-pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>) -> Result<(Vec<Shape>, Vec<Finding>)> {
+/// Every finding of the lint in a program, with the shapes it read. `marks` are the lines of a
+/// `// not_shape` comment.
+pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>, marks: &BTreeSet<u32>) -> Result<Report> {
     let shapes = shapes(program, tokens, prod)?;
     if shapes.is_empty() {
-        return Ok((shapes, Vec::new()));
+        return Ok(Report { shapes, ..Report::default() });
     }
     let values = values(&consts(tokens), &BTreeMap::new());
     let shape_names: BTreeSet<&String> = shapes.iter().map(|s| &s.name).collect();
+    let marked = not_shape_consts(tokens);
+    if let Some((name, line)) = marked.iter().find(|(n, _)| shape_names.contains(n)) {
+        let s = shapes.iter().find(|s| &s.name == name).unwrap();
+        return Err(Error::at(*line, format!("`{name}` is `#[not_shape]`, and production makes it {} where the model has {}: it is a shape. Remove the attribute", s.prod, s.model)));
+    }
     let plain = values.into_iter().filter(|(name, _)| !shape_names.contains(name)).collect();
-    let mut linter = Linter { shapes: &shapes, plain, function: String::new(), found: Vec::new() };
+    let mut linter = Linter {
+        shapes: &shapes,
+        plain,
+        function: String::new(),
+        found: Vec::new(),
+        not_shape: marked.iter().map(|(n, _)| n.clone()).collect(),
+        marks,
+        via: None,
+        suppressed: Vec::new(),
+        used_consts: BTreeSet::new(),
+        used_lines: BTreeSet::new(),
+    };
     for item in &program.rust_items {
         if item.keyword != "fn" || item.only == Some(Only::Model) {
             continue;
@@ -526,9 +622,22 @@ pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>) -> Resu
         linter.function = item.name.clone().unwrap_or_default();
         linter.function(&item.body);
     }
-    let mut found = linter.found;
+    let mut warnings: Vec<(u32, String)> = Vec::new();
+    for (name, line) in &marked {
+        if !linter.used_consts.contains(name) {
+            warnings.push((*line, format!("`#[not_shape]` on `{name}` suppresses nothing: no bound the lint reads is `{name}`. Remove the attribute")));
+        }
+    }
+    for &line in marks {
+        if !linter.used_lines.contains(&line) {
+            warnings.push((line, "`// not_shape` suppresses nothing: the lint finds no bound on this line. Remove the comment".into()));
+        }
+    }
+    warnings.sort();
+    let Linter { mut found, mut suppressed, .. } = linter;
     found.sort_by_key(|f| f.line);
-    Ok((shapes, found))
+    suppressed.sort_by_key(|(f, _)| f.line);
+    Ok(Report { shapes, found, suppressed, warnings })
 }
 
 pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCode, String> {
@@ -563,7 +672,8 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
         Some(p) => Some(crate::lexer::lex(&std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?).map_err(|e| format!("{p}: {e}"))?),
         None => None,
     };
-    let (shapes, found) = lint(&program, &tokens, prod_tokens.as_deref()).map_err(at)?;
+    let marks = marked_lines(&text);
+    let Report { shapes, found, suppressed, warnings } = lint(&program, &tokens, prod_tokens.as_deref(), &marks).map_err(at)?;
     if shapes.is_empty() {
         return Err(format!("{file} declares no shape parameter: write `shape NAME: u64 = MODEL prod PROD;`, or give the production values with --prod FILE"));
     }
@@ -574,12 +684,15 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
             .iter()
             .map(|f| format!("{{\"line\":{},\"function\":{},\"rule\":{},\"message\":{}}}", f.line, q(&f.function), q(f.rule), q(&f.message)))
             .collect();
+        let warnings_json: Vec<String> = warnings.iter().map(|(l, m)| format!("{{\"at\":{l},\"warning\":{}}}", q(m))).collect();
         println!(
-            "{{\"version\":1,\"command\":\"lint\",\"input\":{},\"exit_code\":{},\"shapes\":[{}],\"findings\":[{}]}}",
+            "{{\"version\":1,\"command\":\"lint\",\"input\":{},\"exit_code\":{},\"shapes\":[{}],\"findings\":[{}],\"suppressed\":{},\"warnings\":[{}]}}",
             q(&file),
             u8::from(!found.is_empty()),
             shapes_json.join(","),
-            found_json.join(",")
+            found_json.join(","),
+            suppressed.len(),
+            warnings_json.join(",")
         );
     } else {
         let declared: Vec<String> = shapes.iter().filter(|s| s.declared).map(|s| format!("{} {} (prod {})", s.name, s.model, s.prod)).collect();
@@ -587,7 +700,16 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
         for f in &found {
             println!("{file}:{}: {} in `{}`: {}", f.line, f.rule, f.function, f.message);
         }
-        println!("{} finding{}", found.len(), if found.len() == 1 { "" } else { "s" });
+        for (line, message) in &warnings {
+            eprintln!("{file}:{line}: warning: {message}");
+        }
+        let by_const = suppressed.iter().filter(|(_, c)| c.is_some()).count();
+        let marked = if suppressed.is_empty() && warnings.is_empty() {
+            String::new()
+        } else {
+            format!("; {} suppressed as not_shape ({} by `#[not_shape]` constants, {} by `// not_shape` lines)", suppressed.len(), by_const, suppressed.len() - by_const)
+        };
+        println!("{} finding{}{marked}", found.len(), if found.len() == 1 { "" } else { "s" });
     }
     Ok(if found.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }

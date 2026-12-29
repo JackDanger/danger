@@ -780,9 +780,12 @@ impl Parser {
         let mut only = None;
         let mut kept_attrs = Vec::new();
         let mut contract = FnContract::default();
+        let mut not_shape = false;
         for group in attribute_groups(&attrs) {
             match render(&group).as_str() {
                 "# [ model ]" => only = Some(Only::Model),
+                // Read by `danger lint` from the tokens; no Rust is emitted for it.
+                "# [ not_shape ]" => not_shape = true,
                 "# [ native ]" => only = Some(Only::Native),
                 _ => {
                     if !parse_fn_contract_attr(&group, &mut contract)? {
@@ -831,6 +834,9 @@ impl Parser {
                 continue;
             }
             body.push(self.bump());
+        }
+        if not_shape && keyword != "const" {
+            return Err(Error::at(start_line, format!("`#[not_shape]` marks a `const` whose value is no size, not a `{keyword}`")));
         }
         if !contract.is_empty() && keyword != "fn" {
             return Err(Error::at(

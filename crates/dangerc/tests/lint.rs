@@ -90,3 +90,50 @@ fn a_shape_is_the_constant_at_its_model_size_when_checked() {
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("RESULT: PASS"), "{text}");
 }
+
+/// A file in the test's own directory.
+fn written(name: &str, text: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lint");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(name);
+    std::fs::write(&file, text).unwrap();
+    file
+}
+
+#[test]
+fn a_not_shape_mark_suppresses_its_sites_and_says_how_many() {
+    // NX is 8 in the model: MAXA (a retry cap) and TRIES equal it, and so does the literal 8.
+    let file = written(
+        "marked.dg",
+        "shape NX: u64 = 8 prod 64;\n\
+         #[not_shape] const MAXA: u64 = 8;\n\
+         const TRIES: u64 = 8;\n\
+         #[not_shape] const UNUSED: u64 = 8;\n\
+         fn again(n: u64) -> bool { n < MAXA }\n\
+         fn retry(n: u64) -> bool { n < TRIES }\n\
+         fn code(c: u64) -> bool { c >= 8 } // not_shape\n\
+         fn plain(c: u64) -> bool { c == 1 } // not_shape\n",
+    );
+    let (code, text) = run(&["lint", file.to_str().unwrap()]);
+    assert_eq!(code, 1, "{text}");
+    // The unannotated constant is still found; the marked constant and the marked line are not.
+    assert!(text.contains(":6: literal-bound in `retry`"), "{text}");
+    assert!(!text.contains("in `again`") && !text.contains("in `code`"), "{text}");
+    assert!(text.contains("1 finding; 2 suppressed as not_shape (1 by `#[not_shape]` constants, 1 by `// not_shape` lines)"), "{text}");
+    // A mark that suppresses nothing is a warning, and does not fail the lint by itself.
+    assert!(text.contains(":4: warning: `#[not_shape]` on `UNUSED` suppresses nothing"), "{text}");
+    assert!(text.contains(":8: warning: `// not_shape` suppresses nothing"), "{text}");
+    let (_, json) = run(&["lint", file.to_str().unwrap(), "--json"]);
+    assert!(json.contains("\"suppressed\":2,\"warnings\":[{\"at\":4,"), "{json}");
+    assert_eq!(findings(&json).len(), 1, "{json}");
+}
+
+#[test]
+fn not_shape_is_refused_on_a_shape_and_on_anything_but_a_const() {
+    let file = written("marked_shape.dg", "shape NX: u64 = 8 prod 64;\n#[not_shape] const W: u64 = NX * 2;\nfn f(n: u64) -> bool { n < W }\n");
+    let (code, text) = run(&["lint", file.to_str().unwrap()]);
+    assert!(code > 1 && text.contains("`W` is `#[not_shape]`, and production makes it 128"), "{text}");
+    let file = written("marked_fn.dg", "shape NX: u64 = 8 prod 64;\n#[not_shape] fn f(n: u64) -> bool { n < 3 }\n");
+    let (code, text) = run(&["lint", file.to_str().unwrap()]);
+    assert!(code > 1 && text.contains("`#[not_shape]` marks a `const`"), "{text}");
+}
