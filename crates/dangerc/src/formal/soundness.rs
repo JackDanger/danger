@@ -533,6 +533,15 @@ fn settled_builtin_claims_hold_in_every_run() {
     }
 }
 
+/// In one state of this program `c0` reads past the end of an array and `c1` shifts by too much. A proof
+/// up to the first overflow says nothing of that state, though a run that goes on breaks `c0` there.
+#[test]
+fn a_claim_that_panics_where_another_overflows_is_past_what_a_proof_covers() {
+    let placed = placing::Placed::random(&mut Rng::new(2_200_190));
+    assert!(placed.reached(false, true).broken[0]);
+    assert!(!placed.reached(false, false).broken[0]);
+}
+
 /// The same programs, with every claim that a program makes by itself.
 #[test]
 fn builtin_claims_mean_the_same_in_every_place() {
