@@ -502,10 +502,12 @@ fn a_tried_fact_about_messages_needs_a_claim_about_messages() {
 fn the_proofs_beside_the_examples_are_current() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let all: Vec<PathBuf> = fs::read_dir(examples).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "proof")).collect();
+    let mut all: Vec<PathBuf> = fs::read_dir(examples).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "proof")).collect();
     assert!(!all.is_empty());
+    // Start the largest saved proofs first so no slow proof runs alone at the tail.
+    all.sort_by_key(|p| std::cmp::Reverse(p.metadata().map_or(0, |m| m.len())));
     let next = AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(3).min(all.len()));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4).min(all.len()));
     let failures: Vec<String> = std::thread::scope(|s| {
         let jobs: Vec<_> = (0..workers)
             .map(|_| {
