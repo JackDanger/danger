@@ -47,13 +47,24 @@ impl<T, R> Flow<T, R> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Asks for one more piece of work.
+    /// Asks for one more piece of work. The search hands its shares over in batches, `ask_all`.
+    #[cfg(test)]
     pub fn ask(&self, work: T) {
+        self.ask_all(std::iter::once(work));
+    }
+
+    /// Asks for more work, taking the lock once for the batch and waking as many idle threads as
+    /// the batch can feed, so a hand-off of many shares pays one lock and one wake each, not four.
+    pub fn ask_all(&self, works: impl IntoIterator<Item = T>) {
         let mut queue = self.queue();
-        let number = queue.first + queue.results.len();
-        queue.results.push_back(None);
-        queue.waiting.push_back((number, work));
-        if queue.idle > 0 {
+        let mut added = 0;
+        for work in works {
+            let number = queue.first + queue.results.len();
+            queue.results.push_back(None);
+            queue.waiting.push_back((number, work));
+            added += 1;
+        }
+        for _ in 0..added.min(queue.idle) {
             self.more.notify_one();
         }
     }

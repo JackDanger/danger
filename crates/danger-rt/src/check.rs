@@ -1443,9 +1443,9 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
 /// How many states one thread takes at a time, at least once there are that many and at most, and
 /// how many for each thread are expanded ahead of the one that the search decides. The search asks
 /// for more once half of those are left.
-const SHARE: usize = 16;
-const MOST: usize = 64;
-const AHEAD: usize = 256;
+const SHARE: usize = 64;
+const MOST: usize = 256;
+const AHEAD: usize = 1024;
 
 /// How many states the search has when it learns an order of a row's words, and from how many of the first.
 const LEARN_AT: usize = if cfg!(test) { 600 } else { 1 << 17 };
@@ -2649,6 +2649,10 @@ impl<M: Model> Explorer<M> {
                     spare.iter_mut().for_each(|share: &mut Share<M::State>| share.tree = None);
                 }
                 asked = asked.max(current);
+                // The shares of one round go to the threads a few at a time: each hand-off pays
+                // one lock and one wake a fed thread where one `ask` a share paid four lock ops,
+                // and the threads still start on the first shares while the search makes the rest.
+                let mut batch = Vec::new();
                 while asked - current <= AHEAD * threads / 2 {
                     let mut share: Share<M::State> = spare.pop().unwrap_or_default();
                     if !self.share(asked, current, threads, &mut share)? {
@@ -2656,12 +2660,16 @@ impl<M: Model> Explorer<M> {
                         break;
                     }
                     asked += share.roots.len();
-                    flow.ask(Sent(share));
+                    batch.push(Sent(share));
+                    if batch.len() >= threads {
+                        flow.ask_all(batch.drain(..));
+                    }
                     if !started && asked - current >= 2 * SHARE {
                         start(threads - 1);
                         started = true;
                     }
                 }
+                flow.ask_all(batch);
                 if let Some(Sent(mut expanded)) = flow.take(&mut *expand) {
                     self.adopt(&mut expanded);
                     spare.push(std::mem::replace(&mut ready, expanded));
