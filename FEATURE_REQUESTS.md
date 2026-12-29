@@ -171,6 +171,10 @@ Where one does not hold yet, the gap is a request below.
 
 ### Checker
 
+- **A tuple struct with an array over 32 gets a Default too.** gen.rs now writes `impl Default` with
+  `std::array::from_fn` for a named-field struct with an array field, so spec state over 32 words checks
+  through its effects (G7; test `a_spec_with_an_array_over_32_words_is_checked_through_its_effect`).
+  A tuple struct or a generic one still derives, and fails over 32. Done: the same impl for those.
 - **Aux code copies a real local only when it moves it.** Today every hoisted real local an aux block
   names is bound by `.clone()` in the model, so `aux { names = ns; }` compiles and leaves `ns` (test
   `aux_code_that_moves_a_real_local_into_aux_state_compiles_and_leaves_the_local`). A read such as

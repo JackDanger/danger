@@ -1202,3 +1202,23 @@ invariant last: !p.done() || names.len() == 2;
     let run = p.run(source, &["check", "--json"]);
     assert_eq!((run.code, run.claim("kept").as_str(), run.claim("last").as_str()), (0, "settled checked", "settled checked"));
 }
+
+#[test]
+fn a_spec_with_an_array_over_32_words_is_checked_through_its_effect() {
+    let p = Project::new("wide-effect");
+    let source = "spec Big {
+    var a: [u64; 40] = [0; 40];
+    var n: u64 = 0;
+    action put(i: usize, r: u64 in 0..2u64) when i < 40 && n < 2 && r == a[i] { a[i] = a[i] + 1; n += 1; }
+}
+effect big_put(i: usize) -> u64 by Big.put;
+struct Wide { w: [[u8; 3]; 33], k: u64 }
+aux got: u64 = 9;
+aux wide_k: u64 = 1;
+proc p { let r: u64 = big_put(3); let s: u64 = big_put(3); let w: Wide = Wide::default(); aux { got = r + s; wide_k = w.k + w.w[32][2] as u64; } }
+invariant ok: got == 9 || got == 1;
+invariant blank: wide_k <= 1;
+";
+    let run = p.run(source, &["check", "--json"]);
+    assert_eq!((run.code, run.claim("ok").as_str(), run.claim("blank").as_str()), (0, "settled checked", "settled checked"), "{}", run.text);
+}

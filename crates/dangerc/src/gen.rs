@@ -42,7 +42,12 @@ pub fn rust_items(program: &Program, mode: Only) -> String {
                 all_tokens.windows(4).any(|w| w[0].is("Default") && w[1].is("for") && w[2].text == *name && (w[3].is("{") || w[3].is("<")))
             });
             if item.keyword == "struct" && !manual_default && !derived.iter().any(|d| d == "Default") {
-                derived.push("Default".into());
+                // An array field longer than 32 has no `Default` in Rust, so a derive would not compile:
+                // such a struct gets an impl that builds each array with `std::array::from_fn`.
+                match item.name.as_ref().and_then(|name| struct_default(name, &item.body)) {
+                    Some(manual) => default_impl = manual,
+                    None => derived.push("Default".into()),
+                }
             }
             writeln!(out, "#[derive({})]", derived.join(", ")).unwrap();
             if item.keyword == "enum" && !manual_default && !derived.iter().any(|d| d == "Default") {
@@ -258,6 +263,58 @@ pub fn envelope(program: &Program, symbols: &Symbols) -> String {
     }
     out.push_str("fn __addressed<M: __Envelope>(to: danger_rt::Pid<M>, message: M) -> (usize, __Message) { (to.index(), message.wrap()) }\n\n");
     out
+}
+
+/// `impl Default` for a plain struct with named fields of which one is an array, or None (derive it).
+fn struct_default(name: &str, body: &[Token]) -> Option<String> {
+    let open = body.iter().position(|t| t.is("{"))?;
+    if body[..open].iter().any(|t| t.is("<") || t.is("where")) || !body.last()?.is("}") {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut any_array = false;
+    for part in crate::sugar::split_top(&body[open + 1..body.len() - 1], ",") {
+        let mut at = 0;
+        while at < part.len() && part[at].is("#") {
+            at += 2; // `#` and its `[..]` group: split_top keeps the group's tokens, skip to its close
+            let mut depth = 1i32;
+            while at < part.len() && depth > 0 {
+                depth += part[at].is("[") as i32 - part[at].is("]") as i32;
+                at += 1;
+            }
+        }
+        if part.get(at).is_some_and(|t| t.is("pub")) {
+            at += 1;
+            if part.get(at).is_some_and(|t| t.is("(")) {
+                while at < part.len() && !part[at].is(")") {
+                    at += 1;
+                }
+                at += 1;
+            }
+        }
+        if at == part.len() {
+            continue;
+        }
+        let (field, colon, ty) = (part.get(at)?, part.get(at + 1)?, part.get(at + 2..)?);
+        if !field.is_ident() || !colon.is(":") || ty.is_empty() {
+            return None;
+        }
+        any_array |= ty[0].is("[");
+        fields.push(format!("{}: {}", field.text, default_of(ty)));
+    }
+    any_array.then(|| format!("impl Default for {name} {{ fn default() -> Self {{ {name} {{ {} }} }} }}\n", fields.join(", ")))
+}
+
+/// The default of a type: an array's by `std::array::from_fn`, at any length.
+fn default_of(ty: &[Token]) -> String {
+    if let [open, inner @ .., close] = ty {
+        if open.is("[") && close.is("]") {
+            if let [item, _len] = crate::sugar::split_top(inner, ";").as_slice() {
+                return format!("std::array::from_fn(|_| {})", default_of(item));
+            }
+        }
+    }
+    "Default::default()".into()
 }
 
 fn enum_default(name: &str, body: &[Token]) -> Option<String> {
