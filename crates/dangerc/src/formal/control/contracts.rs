@@ -1,0 +1,1073 @@
+//! Automated SMT-backed per-function functional contracts (`#[requires]`, `#[ensures]`, `#[decreases]`).
+//!
+//! For each ordinary Rust/Danger `fn` carrying contract attributes, lowers its parameters,
+//! preconditions, body, call-site obligations, and postconditions into [`Terms`] via [`Eval`] and
+//! discharges them with Z3 (recording every `unsat` query for optional independent second-solver
+//! confirmation via `--solver cvc5`).
+//!
+//! When a contract is proved, callers (both other functions and `.dg` processes) can verify the
+//! callee's `#[requires]` at call sites and use its proved `#[ensures]` as a sound modular summary
+//! without inlining the callee's body. When a contract fails, a concrete counterexample input (and
+//! return value, when applicable) is extracted from the Z3 model.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+use danger_rt::claims::Kind as ClaimKind;
+
+use super::eval::{ActiveContract, Eval, Function, Kind as SiteKind, State, Ty, Val};
+use super::solver::{self, number, Ask, Halt, Meter, Solver, Verdict};
+use super::steps::populate_world;
+use super::term::{signed, Set, Terms, T};
+use crate::ast::{ContractClause, EnsuresClause, Program};
+use crate::formal::claims::Subject;
+use crate::formal::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
+use crate::lexer::render;
+
+/// Work budget per contracted function, in Z3 rlimit units.
+const FN_WORK: u64 = 40_000_000;
+
+thread_local! {
+    /// Names of functions whose contracts have been proved in the current verification pass,
+    /// enabling sound modular summaries during step lowering in `steps::items`.
+    static PROVED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// Runs `f` with `proved` active as the set of functions eligible for modular contract summaries.
+pub(super) fn with_proved<R>(proved: &BTreeSet<String>, f: impl FnOnce() -> R) -> R {
+    let prev = PROVED.with(|cell| cell.replace(proved.clone()));
+    let out = f();
+    PROVED.with(|cell| *cell.borrow_mut() = prev);
+    out
+}
+
+/// Whether `name` has a proved functional contract in the current verification pass.
+pub(super) fn is_proved(name: &str) -> bool {
+    PROVED.with(|cell| cell.borrow().contains(name))
+}
+
+/// Outcome of verifying a single contracted function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractVerdict {
+    Proved {
+        requires: usize,
+        ensures: usize,
+        decreases: usize,
+        vacuous_requires: bool,
+    },
+    Broken {
+        kind: &'static str,
+        line: u32,
+        reason: String,
+        counterexample: String,
+    },
+    Undecided {
+        reason: String,
+    },
+}
+
+/// Structured result for one contracted function.
+#[derive(Debug, Clone)]
+pub struct FnContractResult {
+    pub name: String,
+    pub line: u32,
+    pub verdict: ContractVerdict,
+}
+
+/// Combined result of verifying all contracted functions in a program.
+#[derive(Debug, Default)]
+pub struct ContractReport {
+    pub proved: BTreeSet<String>,
+    pub results: Vec<FnContractResult>,
+    pub findings: Vec<Finding>,
+}
+
+/// Verifies every `fn` in `program` carrying `#[requires]`, `#[ensures]`, or `#[decreases]`.
+pub fn verify(module: &str, program: &Program, selected: &[String]) -> ContractReport {
+    let mut report = ContractReport::default();
+    let contracted: Vec<(String, u32)> = ordered_contracted_fns(program);
+    if contracted.is_empty() {
+        return report;
+    }
+
+    let guard = Instant::now() + solver::hang_guard();
+    let mut z3 = match Solver::start(guard) {
+        Ok(z3) => z3,
+        Err(halt) => {
+            for (name, line) in contracted {
+                let reason = halt.to_string();
+                let id = claim_id(&name);
+                report.findings.push(
+                    Finding::warn(module, "contract", Some(line), format!("contract `{name}` is undecided: {reason}"))
+                        .about(Subject {
+                            kind: ClaimKind::Contract,
+                            id,
+                            reason: reason.clone(),
+                            stuck: None,
+                            elsewhere: false,
+                            run: None,
+                            movers: Vec::new(),
+                            taken: false,
+                            declined: true,
+                            trace: None,
+                            next: "ensure Z3 is available (`danger doctor`)".into(),
+                        }),
+                );
+                report.results.push(FnContractResult {
+                    name,
+                    line,
+                    verdict: ContractVerdict::Undecided { reason },
+                });
+            }
+            return report;
+        }
+    };
+
+    for (name, line) in contracted {
+        let verdict = solver::labelled(&format!("contract-{name}"), || {
+            verify_one(program, selected, &name, line, &report.proved, &mut z3, guard)
+        });
+        let id = claim_id(&name);
+        match &verdict {
+            ContractVerdict::Proved { requires, ensures, decreases, vacuous_requires } => {
+                report.proved.insert(name.clone());
+                let mut clauses = Vec::new();
+                if *requires > 0 {
+                    clauses.push(format!("{requires} requires"));
+                }
+                if *ensures > 0 {
+                    clauses.push(format!("{ensures} ensures"));
+                }
+                if *decreases > 0 {
+                    clauses.push(format!("{decreases} decreases"));
+                }
+                let summary = clauses.join(", ");
+                let msg = format!("contract `{name}`: proved for all inputs ({summary})");
+                report.findings.push(Finding {
+                    module: module.to_owned(),
+                    analysis: "contract",
+                    severity: crate::formal::Severity::Pass,
+                    line: Some(line),
+                    message: msg,
+                    certificate: Some(Certificate {
+                        kind: ClaimKind::Contract,
+                        invariant: id,
+                        engine: Engine::Control,
+                        variants: selected.to_vec(),
+                        params: program.params.iter().map(|p| (p.name.clone(), ParamScope::Every)).collect(),
+                        assumptions: Vec::new(),
+                        bounds: Vec::new(),
+                        order: MemoryOrder::SequentiallyConsistent,
+                        arithmetic: Arithmetic::Wraps,
+                        outlives_panics: true,
+                        given: Vec::new(),
+                    }),
+                    subject: None,
+                });
+                if *vacuous_requires {
+                    report.findings.push(Finding::warn(
+                        module,
+                        "contract",
+                        Some(line),
+                        format!("contract `{name}`: `#[requires]` preconditions are unsatisfiable (vacuously true for all inputs)"),
+                    ));
+                }
+            }
+            ContractVerdict::Broken { kind, line: fail_line, reason, counterexample } => {
+                let full_msg = format!("contract `{name}` broken ({kind} at line {fail_line}): {reason}; counterexample: {counterexample}");
+                report.findings.push(
+                    Finding::error(module, "contract", Some(*fail_line), full_msg).about(Subject {
+                        kind: ClaimKind::Contract,
+                        id,
+                        reason: format!("{reason} (counterexample: {counterexample})"),
+                        stuck: None,
+                        elsewhere: false,
+                        run: None,
+                        movers: Vec::new(),
+                        taken: true,
+                        declined: false,
+                        trace: Some(counterexample.clone()),
+                        next: format!("fix `{name}` or strengthen its `#[requires]` preconditions"),
+                    }),
+                );
+            }
+            ContractVerdict::Undecided { reason } => {
+                report.findings.push(
+                    Finding::warn(module, "contract", Some(line), format!("contract `{name}` is undecided: {reason}")).about(Subject {
+                        kind: ClaimKind::Contract,
+                        id,
+                        reason: reason.clone(),
+                        stuck: None,
+                        elsewhere: false,
+                        run: None,
+                        movers: Vec::new(),
+                        taken: false,
+                        declined: true,
+                        trace: None,
+                        next: format!("simplify `{name}` or add helper contracts"),
+                    }),
+                );
+            }
+        }
+        report.results.push(FnContractResult { name, line, verdict });
+    }
+
+    report
+}
+
+pub fn claim_id(fn_name: &str) -> String {
+    format!("contract::{fn_name}")
+}
+
+/// Orders contracted functions so callees appear before callers where acyclic, preserving
+/// declaration order otherwise.
+fn ordered_contracted_fns(program: &Program) -> Vec<(String, u32)> {
+    let mut fns: Vec<(String, u32, BTreeSet<String>)> = Vec::new();
+    let names: BTreeSet<String> = program
+        .contracted_fns()
+        .filter_map(|i| i.name.clone())
+        .collect();
+    for item in program.contracted_fns() {
+        let Some(name) = item.name.clone() else { continue };
+        let line = item.body.first().map_or(1, |t| t.line);
+        let mut deps = BTreeSet::new();
+        for tok in &item.body {
+            if tok.text != name && names.contains(&tok.text) {
+                deps.insert(tok.text.clone());
+            }
+        }
+        fns.push((name, line, deps));
+    }
+    let mut out = Vec::with_capacity(fns.len());
+    let mut placed = BTreeSet::new();
+    while out.len() < fns.len() {
+        let next = fns
+            .iter()
+            .position(|(n, _, deps)| !placed.contains(n) && deps.iter().all(|d| placed.contains(d)))
+            .or_else(|| fns.iter().position(|(n, _, _)| !placed.contains(n)));
+        let Some(idx) = next else { break };
+        let (name, line, _) = &fns[idx];
+        placed.insert(name.clone());
+        out.push((name.clone(), *line));
+    }
+    out
+}
+
+/// Scalar leaf terms to query from Z3 for concrete counterexample extraction.
+#[derive(Clone)]
+struct Leaf {
+    label: String,
+    term: T,
+    kind: LeafKind,
+}
+
+#[derive(Clone, Copy)]
+enum LeafKind {
+    Bool,
+    Int { width: u32, signed: bool },
+}
+
+fn collect_leaves(label: &str, val: &Val, terms: &Terms, out: &mut Vec<Leaf>) {
+    match val {
+        Val::Bool(t) => out.push(Leaf { label: label.to_owned(), term: *t, kind: LeafKind::Bool }),
+        Val::Int { signed, t } => out.push(Leaf {
+            label: label.to_owned(),
+            term: *t,
+            kind: LeafKind::Int { width: terms.width(*t), signed: *signed },
+        }),
+        Val::Tuple(parts) => {
+            for (i, p) in parts.iter().enumerate() {
+                collect_leaves(&format!("{label}.{i}"), p, terms, out);
+            }
+        }
+        Val::Struct(_, fields) => {
+            for (k, v) in fields {
+                collect_leaves(&format!("{label}.{k}"), v, terms, out);
+            }
+        }
+        Val::Option { some, inner } => {
+            out.push(Leaf { label: format!("{label}.is_some"), term: *some, kind: LeafKind::Bool });
+            collect_leaves(&format!("{label}.Some"), inner, terms, out);
+        }
+        Val::Result { ok, good, bad } => {
+            out.push(Leaf { label: format!("{label}.is_ok"), term: *ok, kind: LeafKind::Bool });
+            collect_leaves(&format!("{label}.Ok"), good, terms, out);
+            collect_leaves(&format!("{label}.Err"), bad, terms, out);
+        }
+        _ => {}
+    }
+}
+
+fn format_leaf_value(kind: LeafKind, raw: &str) -> String {
+    match kind {
+        LeafKind::Bool => raw.trim().to_owned(),
+        LeafKind::Int { width, signed: is_signed } => match number(raw) {
+            Some(v) if is_signed => signed(width, v).to_string(),
+            Some(v) => v.to_string(),
+            None => raw.trim().to_owned(),
+        },
+    }
+}
+
+fn extract_counterexample(
+    z3: &mut Solver,
+    terms: &Terms,
+    param_leaves: &[Leaf],
+    ret_leaves: Option<&[Leaf]>,
+) -> String {
+    let mut query_terms: Vec<String> = param_leaves.iter().map(|l| terms.text(l.term)).collect();
+    if let Some(ret) = ret_leaves {
+        query_terms.extend(ret.iter().map(|l| terms.text(l.term)));
+    }
+    if query_terms.is_empty() {
+        return "()".to_owned();
+    }
+    let Ok(vals) = z3.values(&query_terms) else {
+        return "<model unavailable>".to_owned();
+    };
+    let mut param_parts = Vec::new();
+    for (leaf, raw) in param_leaves.iter().zip(vals.iter()) {
+        param_parts.push(format!("{} = {}", leaf.label, format_leaf_value(leaf.kind, raw)));
+    }
+    let params_str = if param_parts.is_empty() {
+        "()".to_owned()
+    } else {
+        param_parts.join(", ")
+    };
+    if let Some(ret) = ret_leaves {
+        if !ret.is_empty() {
+            let ret_vals = &vals[param_leaves.len()..];
+            let ret_parts: Vec<String> = ret
+                .iter()
+                .zip(ret_vals.iter())
+                .map(|(leaf, raw)| {
+                    if ret.len() == 1 && leaf.label == "result" {
+                        format_leaf_value(leaf.kind, raw)
+                    } else {
+                        format!("{} = {}", leaf.label, format_leaf_value(leaf.kind, raw))
+                    }
+                })
+                .collect();
+            return format!("{params_str} => returns {}", ret_parts.join(", "));
+        }
+    }
+    params_str
+}
+
+fn verify_one(
+    program: &Program,
+    selected: &[String],
+    name: &str,
+    fn_line: u32,
+    proved: &BTreeSet<String>,
+    z3: &mut Solver,
+    guard: Instant,
+) -> ContractVerdict {
+    let mut terms = Terms::default();
+    let world = populate_world(program, selected, proved, &mut terms);
+    let Some(f) = world.functions.get(name) else {
+        return ContractVerdict::Undecided {
+            reason: format!("function `{name}` uses unsupported signature syntax (e.g. generics)"),
+        };
+    };
+    verify_fn(&world, f, name, fn_line, &mut terms, z3, guard)
+}
+
+fn verify_fn(
+    world: &super::eval::World,
+    f: &Function,
+    name: &str,
+    fn_line: u32,
+    terms: &mut Terms,
+    z3: &mut Solver,
+    guard: Instant,
+) -> ContractVerdict {
+    let mut eval = Eval::new(world, terms, State::default());
+    let mut param_scope = BTreeMap::new();
+    let mut param_leaves = Vec::new();
+    for (param_name, by_ref, ty) in &f.params {
+        if *by_ref {
+            return ContractVerdict::Undecided {
+                reason: format!("`&mut` parameter `{param_name}` is not yet supported in function contracts"),
+            };
+        }
+        if matches!(ty, Ty::Unknown(_)) {
+            return ContractVerdict::Undecided {
+                reason: format!("parameter `{param_name}` has an unsupported type"),
+            };
+        }
+        let val = eval.fresh(ty, param_name);
+        collect_leaves(param_name, &val, eval.terms, &mut param_leaves);
+        param_scope.insert(param_name.clone(), val);
+    }
+
+    // 1. Evaluate `#[requires]` clauses in parameter scope.
+    let mut req_terms = Vec::new();
+    for req in &f.contract.requires {
+        match eval.eval_clause_bool(&req.expr, param_scope.clone(), req.line) {
+            Ok(t) => req_terms.push(t),
+            Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
+        }
+    }
+    let pre = if req_terms.is_empty() {
+        eval.terms.bool(true)
+    } else {
+        eval.terms.and(&req_terms)
+    };
+    // Clear sites from evaluating `requires` itself; we evaluate the body under `pre`.
+    let req_sites = std::mem::take(&mut eval.sites);
+
+    // 2. Evaluate `#[decreases]` entry measures (if any) before running the body.
+    let mut entry_measures = Vec::new();
+    for dec in &f.contract.decreases {
+        match eval.eval_clause_val(&dec.expr, param_scope.clone(), dec.line) {
+            Ok(val) => entry_measures.push((val, dec.line)),
+            Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
+        }
+    }
+    if !entry_measures.is_empty() {
+        eval.active_contract = Some(ActiveContract {
+            name: name.to_owned(),
+            entry_measures: entry_measures.clone(),
+        });
+    } else {
+        // Still set active_contract with empty measures so self-recursion without `#[decreases]` is refused.
+        eval.active_contract = Some(ActiveContract {
+            name: name.to_owned(),
+            entry_measures: Vec::new(),
+        });
+    }
+
+    // 3. Evaluate body under `pre`.
+    eval.path.push(pre);
+    let ret_val = match eval.eval_fn_body(f, param_scope.clone(), fn_line) {
+        Ok(v) => v,
+        Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
+    };
+    eval.active_contract = None;
+
+    let body_sites = std::mem::take(&mut eval.sites);
+    let call_obligations = std::mem::take(&mut eval.call_obligations);
+    let body_facts = std::mem::take(&mut eval.facts);
+
+    let mut ret_leaves = Vec::new();
+    collect_leaves("result", &ret_val, eval.terms, &mut ret_leaves);
+
+    // 4. Evaluate `#[ensures]` clauses in parameter scope + return binder.
+    let mut ensures_terms: Vec<(u32, String, T)> = Vec::new();
+    for ens in &f.contract.ensures {
+        let mut ens_scope = param_scope.clone();
+        ens_scope.insert(ens.ret.clone(), ret_val.clone());
+        match eval.eval_clause_bool(&ens.expr, ens_scope, ens.line) {
+            Ok(t) => ensures_terms.push((ens.line, render(&ens.expr), t)),
+            Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
+        }
+    }
+    let ens_sites = std::mem::take(&mut eval.sites);
+
+    let meter = Meter::new(solver::scale(FN_WORK), guard);
+
+    // Check if `#[requires]` is vacuously unsatisfiable.
+    let vacuous_requires = if !f.contract.requires.is_empty() {
+        matches!(
+            ask_sat(eval.terms, z3, &[pre], None, &param_leaves, &[], &meter),
+            Ok(Verdict::Unsat)
+        )
+    } else {
+        false
+    };
+
+    // Build base assumptions: `pre` + `body_facts`.
+    let mut base_assumptions = vec![pre];
+    base_assumptions.extend(body_facts.iter().copied());
+
+    // 5a. Check call-site contract obligations (callee `#[requires]` and recursive `#[decreases]`).
+    for ob in &call_obligations {
+        match ask_sat(eval.terms, z3, &base_assumptions, Some(ob.when), &param_leaves, &ret_leaves, &meter) {
+            Ok(Verdict::Unsat) => {}
+            Ok(Verdict::Sat) => {
+                let cex = extract_counterexample(z3, eval.terms, &param_leaves, None);
+                return ContractVerdict::Broken {
+                    kind: "precondition",
+                    line: ob.line,
+                    reason: ob.detail.clone(),
+                    counterexample: cex,
+                };
+            }
+            Ok(Verdict::Unknown) => {
+                return ContractVerdict::Undecided {
+                    reason: format!("solver gave up on {} (line {})", ob.detail, ob.line),
+                };
+            }
+            Err(halt) => return ContractVerdict::Undecided { reason: halt.to_string() },
+        }
+    }
+
+    // 5b. Check body overflow and panic sites (excluding sites already covered by call_obligations).
+    let obligation_whens: BTreeSet<T> = call_obligations.iter().map(|o| o.when).collect();
+    for site in req_sites.iter().chain(&body_sites).chain(&ens_sites) {
+        if !site.kind.ends() || obligation_whens.contains(&site.when) {
+            continue;
+        }
+        let check_when = eval.terms.and(&[pre, site.when]);
+        match ask_sat(eval.terms, z3, &base_assumptions, Some(check_when), &param_leaves, &ret_leaves, &meter) {
+            Ok(Verdict::Unsat) => {}
+            Ok(Verdict::Sat) => {
+                let cex = extract_counterexample(z3, eval.terms, &param_leaves, None);
+                let kind = if site.kind == SiteKind::Overflow { "overflow" } else { "panic" };
+                let verb = if site.kind == SiteKind::Overflow { "integer overflow" } else { "panic or assertion failure" };
+                return ContractVerdict::Broken {
+                    kind,
+                    line: site.line,
+                    reason: format!("possible {verb} in `{name}` under its `#[requires]` preconditions"),
+                    counterexample: cex,
+                };
+            }
+            Ok(Verdict::Unknown) => {
+                return ContractVerdict::Undecided {
+                    reason: format!("solver gave up checking safety at line {}", site.line),
+                };
+            }
+            Err(halt) => return ContractVerdict::Undecided { reason: halt.to_string() },
+        }
+    }
+
+    // 5c. Check every `#[ensures]` postcondition: `pre && body_facts => ens_t`.
+    for (ens_line, ens_text, ens_t) in &ensures_terms {
+        let violated = eval.terms.not(*ens_t);
+        match ask_sat(eval.terms, z3, &base_assumptions, Some(violated), &param_leaves, &ret_leaves, &meter) {
+            Ok(Verdict::Unsat) => {}
+            Ok(Verdict::Sat) => {
+                let cex = extract_counterexample(z3, eval.terms, &param_leaves, Some(&ret_leaves));
+                return ContractVerdict::Broken {
+                    kind: "ensures",
+                    line: *ens_line,
+                    reason: format!("postcondition `{ens_text}` fails"),
+                    counterexample: cex,
+                };
+            }
+            Ok(Verdict::Unknown) => {
+                return ContractVerdict::Undecided {
+                    reason: format!("solver gave up on postcondition `{ens_text}` (line {ens_line})"),
+                };
+            }
+            Err(halt) => return ContractVerdict::Undecided { reason: halt.to_string() },
+        }
+    }
+
+    ContractVerdict::Proved {
+        requires: f.contract.requires.len(),
+        ensures: f.contract.ensures.len(),
+        decreases: f.contract.decreases.len(),
+        vacuous_requires,
+    }
+}
+
+fn ask_sat(
+    terms: &Terms,
+    z3: &mut Solver,
+    assumptions: &[T],
+    goal: Option<T>,
+    param_leaves: &[Leaf],
+    ret_leaves: &[Leaf],
+    meter: &Meter,
+) -> Result<Verdict, Halt> {
+    if let Some(g) = goal {
+        if terms.as_bool(g) == Some(false) {
+            return Ok(Verdict::Unsat);
+        }
+    }
+    z3.reset()?;
+    let mut declared = Set::default();
+    let mut script = String::new();
+    for leaf in param_leaves.iter().chain(ret_leaves) {
+        terms.declare(leaf.term, &mut declared, &mut script);
+    }
+    for &a in assumptions {
+        terms.declare(a, &mut declared, &mut script);
+    }
+    if let Some(g) = goal {
+        terms.declare(g, &mut declared, &mut script);
+    }
+    for &a in assumptions {
+        script.push_str(&format!("(assert {})\n", terms.text(a)));
+    }
+    if let Some(g) = goal {
+        script.push_str(&format!("(assert {})\n", terms.text(g)));
+    }
+    z3.send(&script)?;
+    z3.check_alone(Ask::Full, meter)
+}
+
+// ---------------------------------------------------------------------------
+// Contract Auditing: precondition ablation & tautological postcondition check
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractAuditStatus {
+    LoadBearing,
+    Redundant,
+    Tautological,
+    Undecided,
+}
+
+impl ContractAuditStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LoadBearing => "load_bearing",
+            Self::Redundant => "redundant",
+            Self::Tautological => "tautological",
+            Self::Undecided => "undecided",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ContractAudit {
+    pub fn_name: String,
+    pub clause_kind: &'static str,
+    pub expr: String,
+    pub line: u32,
+    pub status: ContractAuditStatus,
+    pub reason: String,
+}
+
+/// Audits every contracted function in `program`:
+/// 1. **Precondition ablation**: drops each `#[requires]` clause one at a time from a baseline-proved
+///    function and checks if the contract still proves without it (detecting redundant preconditions).
+/// 2. **Tautological postcondition check**: checks if an `#[ensures]` clause holds for every possible
+///    return value ignoring the function body (detecting trivially weak postconditions).
+pub fn audit(program: &Program, selected: &[String]) -> Vec<ContractAudit> {
+    let contracted = ordered_contracted_fns(program);
+    if contracted.is_empty() {
+        return Vec::new();
+    }
+    let guard = Instant::now() + solver::hang_guard();
+    let Ok(mut z3) = Solver::start(guard) else {
+        return Vec::new();
+    };
+
+    let baseline = verify("audit", program, selected);
+    let mut results = Vec::new();
+
+    for (fn_name, fn_line) in contracted {
+        if !baseline.proved.contains(&fn_name) {
+            continue;
+        }
+        let Some(item_idx) = program
+            .rust_items
+            .iter()
+            .position(|i| i.keyword == "fn" && i.name.as_deref() == Some(fn_name.as_str()))
+        else {
+            continue;
+        };
+        let contract = &program.rust_items[item_idx].contract;
+
+        // 1. Precondition ablation
+        for (req_idx, req) in contract.requires.iter().enumerate() {
+            let mut ablated = program.clone();
+            ablated.rust_items[item_idx].contract.requires.remove(req_idx);
+            let expr_text = render(&req.expr);
+            let without = verify_one(&ablated, selected, &fn_name, fn_line, &baseline.proved, &mut z3, guard);
+            match without {
+                ContractVerdict::Proved { .. } => {
+                    results.push(ContractAudit {
+                        fn_name: fn_name.clone(),
+                        clause_kind: "requires",
+                        expr: expr_text.clone(),
+                        line: req.line,
+                        status: ContractAuditStatus::Redundant,
+                        reason: format!("`{fn_name}` still proves without `#[requires({expr_text})]`"),
+                    });
+                }
+                ContractVerdict::Broken { reason, .. } => {
+                    results.push(ContractAudit {
+                        fn_name: fn_name.clone(),
+                        clause_kind: "requires",
+                        expr: expr_text,
+                        line: req.line,
+                        status: ContractAuditStatus::LoadBearing,
+                        reason: format!("load-bearing: dropping this precondition fails ({reason})"),
+                    });
+                }
+                ContractVerdict::Undecided { reason } => {
+                    results.push(ContractAudit {
+                        fn_name: fn_name.clone(),
+                        clause_kind: "requires",
+                        expr: expr_text,
+                        line: req.line,
+                        status: ContractAuditStatus::Undecided,
+                        reason,
+                    });
+                }
+            }
+        }
+
+        // 2. Tautological postcondition check (does `ensures` hold for an arbitrary return value?)
+        for ens in &contract.ensures {
+            if let Some(true) = is_tautological_ensures(program, selected, &fn_name, ens, &baseline.proved, &mut z3, guard) {
+                let expr_text = render(&ens.expr);
+                results.push(ContractAudit {
+                    fn_name: fn_name.clone(),
+                    clause_kind: "ensures",
+                    expr: expr_text.clone(),
+                    line: ens.line,
+                    status: ContractAuditStatus::Tautological,
+                    reason: format!("`#[ensures({expr_text})]` holds for every possible return value regardless of `{fn_name}`'s body"),
+                });
+            }
+        }
+    }
+
+    results
+}
+
+fn is_tautological_ensures(
+    program: &Program,
+    selected: &[String],
+    fn_name: &str,
+    ens: &EnsuresClause,
+    proved: &BTreeSet<String>,
+    z3: &mut Solver,
+    guard: Instant,
+) -> Option<bool> {
+    let mut terms = Terms::default();
+    let world = populate_world(program, selected, proved, &mut terms);
+    let f = world.functions.get(fn_name)?;
+    let mut eval = Eval::new(&world, &mut terms, State::default());
+    let mut scope = BTreeMap::new();
+    let mut param_leaves = Vec::new();
+    for (p, by_ref, ty) in &f.params {
+        if *by_ref || matches!(ty, Ty::Unknown(_)) {
+            return None;
+        }
+        let val = eval.fresh(ty, p);
+        collect_leaves(p, &val, eval.terms, &mut param_leaves);
+        scope.insert(p.clone(), val);
+    }
+    let mut reqs = Vec::new();
+    for r in &f.contract.requires {
+        reqs.push(eval.eval_clause_bool(&r.expr, scope.clone(), r.line).ok()?);
+    }
+    let pre = if reqs.is_empty() { eval.terms.bool(true) } else { eval.terms.and(&reqs) };
+    let arb_ret = eval.fresh(&f.result, "__arb_ret");
+    scope.insert(ens.ret.clone(), arb_ret);
+    let ens_t = eval.eval_clause_bool(&ens.expr, scope, ens.line).ok()?;
+    let violated = eval.terms.not(ens_t);
+    let meter = Meter::new(solver::scale(FN_WORK / 4), guard);
+    // If `pre && !ens(arb_ret)` is UNSAT, then `ens` holds for EVERY possible return value!
+    matches!(ask_sat(eval.terms, z3, &[pre], Some(violated), &param_leaves, &[], &meter), Ok(Verdict::Unsat)).then_some(true)
+}
+
+/// Blanks out `#[requires(...)]`, `#[ensures(...)]`, and `#[decreases(...)]` attributes from raw
+/// Rust source text while preserving exact line numbers. Returns `None` if no such attributes exist.
+pub fn strip_contract_attrs(source: &str) -> Option<String> {
+    if !source.contains("requires(") && !source.contains("ensures(") && !source.contains("decreases(") {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut changed = false;
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'#' && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let kw_start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let kw = &source[kw_start..j];
+            if matches!(kw, "requires" | "ensures" | "decreases") {
+                // Scan balanced `[ ... ]`.
+                let mut depth = 1usize;
+                let mut k = i + 2;
+                let mut in_str = false;
+                while k < bytes.len() && depth > 0 {
+                    let b = bytes[k];
+                    if b == b'"' && (k == 0 || bytes[k - 1] != b'\\') {
+                        in_str = !in_str;
+                    } else if !in_str {
+                        if b == b'[' {
+                            depth += 1;
+                        } else if b == b']' {
+                            depth -= 1;
+                        }
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    for slot in &mut out[i..k] {
+                        if *slot != b'\n' {
+                            *slot = b' ';
+                        }
+                    }
+                    changed = true;
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    changed.then(|| String::from_utf8(out).expect("ASCII whitespace preserves UTF-8"))
+}
+
+/// Checks if a program has any contracted functions (convenience helper for callers).
+pub fn has_contracts(program: &Program) -> bool {
+    program.contracted_fns().next().is_some()
+}
+
+/// Helper to render a `ContractClause` expression for diagnostics.
+#[allow(dead_code)]
+pub(crate) fn clause_text(c: &ContractClause) -> String {
+    render(&c.expr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Only;
+    use crate::formal::control::solver::second::{self, Second};
+
+    fn parse_prog(src: &str) -> Program {
+        crate::parser::parse(crate::lexer::lex(src).expect("lex")).expect("parse")
+    }
+
+    #[test]
+    fn valid_pure_contract_proved_by_z3_and_cvc5() {
+        let src = r#"
+#[requires(lo <= hi)]
+#[ensures(|ret| ret >= lo && ret <= hi)]
+#[ensures(|ret| !(x >= lo && x <= hi) || ret == x)]
+fn clamp(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[requires(a <= 1000)]
+#[requires(b <= 1000)]
+#[ensures(result == a + b && result <= 2000)]
+fn safe_add(a: u64, b: u64) -> u64 {
+    a + b
+}
+"#;
+        let prog = parse_prog(src);
+        let cvc5 = Second::find("/tmp/cvc5").ok();
+        if cvc5.is_some() {
+            second::record();
+        }
+        let report = verify("test", &prog, &[]);
+        assert_eq!(report.results.len(), 2);
+        assert!(report.proved.contains("clamp"), "clamp should prove: {:?}", report.results);
+        assert!(report.proved.contains("safe_add"), "safe_add should prove: {:?}", report.results);
+        if let Some(second) = cvc5 {
+            let replayed = second.replay();
+            assert!(replayed.asked > 0, "cvc5 should replay at least one query");
+            assert!(replayed.against.is_empty(), "cvc5 disagreed: {:?}", replayed.against);
+            assert!(replayed.open.is_empty(), "cvc5 left queries open: {:?}", replayed.open);
+        }
+    }
+
+    #[test]
+    fn invalid_postcondition_yields_concrete_counterexample() {
+        let src = r#"
+#[requires(x < 100)]
+#[ensures(|ret| ret > x + 1)]
+fn bump(x: u64) -> u64 {
+    x + 1
+}
+"#;
+        let prog = parse_prog(src);
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.is_empty());
+        assert_eq!(report.results.len(), 1);
+        match &report.results[0].verdict {
+            ContractVerdict::Broken { kind, counterexample, .. } => {
+                assert_eq!(*kind, "ensures");
+                assert!(counterexample.contains("x ="), "expected concrete x in counterexample: {counterexample}");
+                assert!(counterexample.contains("returns"), "expected concrete return value in counterexample: {counterexample}");
+            }
+            other => panic!("expected Broken ensures, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_precondition_catches_overflow() {
+        let src = r#"
+#[ensures(|ret| ret >= x)]
+fn inc(x: u8) -> u8 {
+    x + 1
+}
+"#;
+        let prog = parse_prog(src);
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.is_empty());
+        match &report.results[0].verdict {
+            ContractVerdict::Broken { kind, counterexample, .. } => {
+                assert_eq!(*kind, "overflow");
+                assert!(counterexample.contains("x = 255"), "expected x = 255 overflow counterexample: {counterexample}");
+            }
+            other => panic!("expected Broken overflow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn callee_precondition_violation_caught_at_call_site() {
+        let src = r#"
+#[requires(d != 0)]
+#[ensures(|r| r <= n)]
+fn safe_div(n: u64, d: u64) -> u64 {
+    n / d
+}
+
+#[ensures(|r| r <= n)]
+fn bad_caller(n: u64, d: u64) -> u64 {
+    safe_div(n, d)
+}
+"#;
+        let prog = parse_prog(src);
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.contains("safe_div"));
+        assert!(!report.proved.contains("bad_caller"));
+        let caller = report.results.iter().find(|r| r.name == "bad_caller").unwrap();
+        match &caller.verdict {
+            ContractVerdict::Broken { kind, counterexample, .. } => {
+                assert_eq!(*kind, "precondition");
+                assert!(counterexample.contains("d = 0"), "expected d = 0 counterexample: {counterexample}");
+            }
+            other => panic!("expected Broken precondition, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recursive_decreases_and_inductive_ensures_prove() {
+        let src = r#"
+#[requires(n <= 100)]
+#[decreases(n)]
+#[ensures(|r| r <= n * 2)]
+fn double_rec(n: u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        2 + double_rec(n - 1)
+    }
+}
+"#;
+        let prog = parse_prog(src);
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.contains("double_rec"), "recursive contract should prove: {:?}", report.results);
+    }
+
+    #[test]
+    fn modular_composition_in_dg_process_uses_proved_summary() {
+        let src = r#"
+#[requires(n <= 10)]
+#[decreases(n)]
+#[ensures(|r| r <= n * 2)]
+fn bounded_rec(n: u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        2 + bounded_rec(n - 1)
+    }
+}
+
+shared val: u64 = 0;
+
+proc worker {
+    let x: u64 = load val;
+    if x <= 10 {
+        let y: u64 = bounded_rec(x);
+        store val = y;
+    }
+}
+
+invariant bounded: val <= 20;
+"#;
+        let prog = parse_prog(src);
+        let (findings, _) = super::super::settle("test", std::path::Path::new(""), &prog, &[], Vec::new(), false, false);
+        assert!(
+            findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "contract::bounded_rec")),
+            "expected contract::bounded_rec certificate: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "bounded")),
+            "expected invariant `bounded` proved via modular contract summary: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn native_and_model_codegen_strip_contract_attributes() {
+        let src = r#"
+#[requires(x < 100)]
+#[ensures(|ret| ret == x + 1)]
+#[decreases(x)]
+pub fn bump(x: u64) -> u64 {
+    x + 1
+}
+"#;
+        let prog = parse_prog(src);
+        let native_rs = crate::gen::rust_items(&prog, Only::Native);
+        let model_rs = crate::gen::rust_items(&prog, Only::Model);
+        let fns_rs = crate::gen::functions(&prog).expect("functions");
+        for out in [&native_rs, &model_rs, &fns_rs] {
+            assert!(!out.contains("requires"), "contract attrs must be stripped:\n{out}");
+            assert!(!out.contains("ensures"), "contract attrs must be stripped:\n{out}");
+            assert!(!out.contains("decreases"), "contract attrs must be stripped:\n{out}");
+            assert!(out.contains("pub fn bump"), "function body must remain:\n{out}");
+        }
+        let stripped = strip_contract_attrs(src).expect("should strip raw .rs");
+        assert!(!stripped.contains("requires"));
+        assert!(!stripped.contains("ensures"));
+        assert!(!stripped.contains("decreases"));
+        assert_eq!(stripped.lines().count(), src.lines().count(), "line numbers must be preserved");
+    }
+
+    #[test]
+    fn audit_detects_redundant_requires_and_tautological_ensures() {
+        let src = r#"
+#[requires(x < 100)]
+#[requires(y < 50)]
+#[ensures(|ret| ret == x + 1)]
+fn bump_with_extra_req(x: u64, y: u64) -> u64 {
+    x + 1
+}
+
+#[ensures(|ret| ret == ret)]
+fn trivial_ensures(x: u64) -> u64 {
+    x
+}
+"#;
+        let prog = parse_prog(src);
+        let audits = audit(&prog, &[]);
+        assert!(
+            audits.iter().any(|a| a.fn_name == "bump_with_extra_req"
+                && a.clause_kind == "requires"
+                && a.expr.contains("y")
+                && a.status == ContractAuditStatus::Redundant),
+            "expected redundant requires(y < 50): {audits:?}"
+        );
+        assert!(
+            audits.iter().any(|a| a.fn_name == "bump_with_extra_req"
+                && a.clause_kind == "requires"
+                && a.expr.contains("x")
+                && a.status == ContractAuditStatus::LoadBearing),
+            "expected load-bearing requires(x < 100): {audits:?}"
+        );
+        assert!(
+            audits.iter().any(|a| a.fn_name == "trivial_ensures"
+                && a.clause_kind == "ensures"
+                && a.status == ContractAuditStatus::Tautological),
+            "expected tautological ensures: {audits:?}"
+        );
+    }
+}

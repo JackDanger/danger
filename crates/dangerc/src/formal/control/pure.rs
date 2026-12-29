@@ -388,5 +388,5 @@ fn undecided(job: &Job<'_>, goal: &Goal<'_>, why: &str) -> Finding {
     if goal.lemma {
         return finding;
     }
-    finding.about(Subject { kind: danger_rt::claims::Kind::Invariant, id: goal.name.to_owned(), reason, stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, next })
+    finding.about(Subject { kind: danger_rt::claims::Kind::Invariant, id: goal.name.to_owned(), reason, stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, trace: None, next })
 }

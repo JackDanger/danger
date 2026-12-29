@@ -267,7 +267,7 @@ fn scalar(ty: &Tokens, init: &Tokens) -> bool {
 /// The enums of messages, and the import that a lock needs.
 fn item(item: &RustItem) -> Option<String> {
     const PLAIN: &[&str] = &["#", "[", "derive", "(", "Clone", "Copy", ")", "]", ",", "{", "}", ":", "enum", "u8", "bool"];
-    let RustItem { module_source, attrs, body, only: _, keyword, name, inlined: _ } = item;
+    let RustItem { module_source, attrs, body, only: _, keyword, name, inlined: _, contract: _ } = item;
     let plain = |t: &Token| PLAIN.iter().any(|p| t.is(p)) || t.is_ident() && t.text.starts_with(|c: char| c.is_alphabetic());
     let covered = match keyword.as_str() {
         "enum" => attrs.iter().chain(body).all(plain),

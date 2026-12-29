@@ -191,6 +191,15 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
+- **Loop invariants and `&mut` parameters in automated function contracts.** `#[requires]`, `#[ensures]`,
+  and `#[decreases]` on ordinary Rust/Danger `fn` items (`crates/dangerc/src/formal/control/contracts.rs`)
+  discharge pure and recursive functions with Z3 + optional `cvc5` confirmation, extract concrete
+  counterexamples, and supply sound modular summaries to callers and `.dg` processes. Functions with
+  `&mut` parameters or unbounded `while`/`loop` bodies without recursion are currently marked undecided,
+  and Cargo crate-wide contract verification is not yet wired into `danger check --prove` on `Cargo.toml`.
+  Done when `&mut` parameters (`old(x)` in `#[ensures]`), loop `#[invariant(...)]`, and multi-file Cargo
+  contract verification work end-to-end.
+
 - **Read a long output array at a symbolic index.** A claim that reads `out[J]` of a `[u64; 529]` step
   result for a param `J` ends in z3 "gave up" (SharedMergeTree step functions), so the claim is unrolled
   over literal `j` by hand. Every literal index proves since `BIT_BLAST` expands selects of stores. Done

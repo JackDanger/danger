@@ -361,6 +361,50 @@ fn attribute_groups(attrs: &[Token]) -> Vec<Tokens> {
     groups
 }
 
+/// Parses a single `#[requires(EXPR)]`, `#[ensures(EXPR)]`, `#[ensures(|ret| EXPR)]`, or
+/// `#[decreases(EXPR)]` attribute group. Returns `Ok(true)` if the group was consumed as a
+/// function contract attribute (and should therefore be stripped from emitted Rust).
+fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract) -> Result<bool> {
+    // Expect `# [ name ( ... ) ]`.
+    if group.len() < 4 || !group[0].is("#") || !group[1].is("[") || !group.last().is_some_and(|t| t.is("]")) {
+        return Ok(false);
+    }
+    let name = group[2].text.as_str();
+    if !matches!(name, "requires" | "ensures" | "decreases") {
+        return Ok(false);
+    }
+    let line = group[2].line;
+    if group.len() < 6 || !group[3].is("(") || !group[group.len() - 2].is(")") {
+        return Err(Error::at(line, format!("`#[{name}(...)]` expects a parenthesized expression")));
+    }
+    let inner = &group[4..group.len() - 2];
+    if inner.is_empty() {
+        return Err(Error::at(line, format!("`#[{name}(...)]` cannot be empty")));
+    }
+    match name {
+        "requires" => {
+            contract.requires.push(ContractClause { expr: inner.to_vec(), line });
+        }
+        "decreases" => {
+            contract.decreases.push(ContractClause { expr: inner.to_vec(), line });
+        }
+        "ensures" => {
+            if inner.len() >= 4 && inner[0].is("|") && inner[1].is_ident() && inner[2].is("|") {
+                let ret = inner[1].text.clone();
+                let expr = inner[3..].to_vec();
+                if expr.is_empty() {
+                    return Err(Error::at(line, "`#[ensures(|ret| ...)]` requires an expression after the binder"));
+                }
+                contract.ensures.push(EnsuresClause { ret, expr, line });
+            } else {
+                contract.ensures.push(EnsuresClause { ret: "result".to_owned(), expr: inner.to_vec(), line });
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(true)
+}
+
 fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Only>, bool, bool)> {
     let (mut only, mut total, mut may_panic) = (None, false, false);
     for group in attribute_groups(attrs) {
@@ -735,11 +779,16 @@ impl Parser {
         let start_line = self.line();
         let mut only = None;
         let mut kept_attrs = Vec::new();
+        let mut contract = FnContract::default();
         for group in attribute_groups(&attrs) {
             match render(&group).as_str() {
                 "# [ model ]" => only = Some(Only::Model),
                 "# [ native ]" => only = Some(Only::Native),
-                _ => kept_attrs.extend(group),
+                _ => {
+                    if !parse_fn_contract_attr(&group, &mut contract)? {
+                        kept_attrs.extend(group);
+                    }
+                }
             }
         }
         let mut body = Vec::new();
@@ -783,8 +832,14 @@ impl Parser {
             }
             body.push(self.bump());
         }
+        if !contract.is_empty() && keyword != "fn" {
+            return Err(Error::at(
+                start_line,
+                format!("`#[requires]`, `#[ensures]`, and `#[decreases]` only apply to `fn` items, not `{keyword}`"),
+            ));
+        }
         let inlined = keyword == "fn" && name.as_ref().is_some_and(|n| self.functions.get(n).is_some());
-        Ok(RustItem { module_source: None, attrs: kept_attrs, body, only, keyword, name, inlined })
+        Ok(RustItem { module_source: None, attrs: kept_attrs, body, only, keyword, name, inlined, contract })
     }
 
     fn index_range(&mut self) -> Result<Option<(String, Tokens, Tokens)>> {

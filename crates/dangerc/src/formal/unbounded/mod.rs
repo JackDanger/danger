@@ -285,6 +285,7 @@ fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, 
                 movers: Vec::new(),
                 taken: false,
                 declined: false,
+                trace: None,
                 next: String::new(),
             };
             Finding::error(module, "unbounded", line, format!("invariant `{}` not proved: {reason}", inv.name)).about(subject)

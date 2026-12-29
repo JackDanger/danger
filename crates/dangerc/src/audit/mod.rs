@@ -131,6 +131,8 @@ pub struct Audit {
     pub remarks: Vec<Remark>,
     /// Ablation results for declared `lemma`s (empty when the model has no lemmas or in `--quick` mode).
     pub lemmas: Vec<lemmas::LemmaAudit>,
+    /// Precondition ablation and postcondition weakness results for contracted `fn` items.
+    pub contracts: Vec<crate::formal::control::contracts::ContractAudit>,
     /// Why the original itself could not be audited: `broken`, `refused`, `vacuous` or `undecided`, the
     /// claim, and the reason.
     pub stopped: Option<(String, String, String)>,
@@ -208,8 +210,8 @@ fn request(args: &[OsString]) -> Result<Request, String> {
     let [file] = &files[..] else { return Err(format!("`danger audit` takes one .dg file or one Cargo package. {USAGE}")) };
     let named = file.file_name().is_some_and(|name| name == "Cargo.toml");
     let package = if named { Some(file.parent().unwrap_or(Path::new(""))) } else { file.join("Cargo.toml").is_file().then_some(file.as_path()) };
-    if package.is_none() && file.extension().is_none_or(|e| e != "dg") {
-        return Err(format!("{} is neither a .dg file nor a Cargo package. {USAGE}", file.display()));
+    if package.is_none() && file.extension().is_none_or(|e| !matches!(e.to_str(), Some("dg" | "rs"))) {
+        return Err(format!("{} is neither a .dg/.rs file nor a Cargo package. {USAGE}", file.display()));
     }
     request.package = package.map(Path::to_path_buf);
     request.file.clone_from(file);
@@ -252,6 +254,21 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
 }
 
 fn of_file(request: &Request) -> Result<Audit, String> {
+    if request.file.extension().is_some_and(|e| e == "rs") {
+        let text = std::fs::read_to_string(&request.file)
+            .map_err(|e| format!("cannot read {}: {e}", request.file.display()))?;
+        let display = request.file.display().to_string();
+        let locate = |e| crate::located(&display, &text, e);
+        let tokens = crate::lexer::lex(&text).map_err(locate)?;
+        let program = crate::parser::parse(tokens).map_err(locate)?;
+        let contracts = crate::formal::control::contracts::audit(&program, &request.variants);
+        return Ok(Audit {
+            variants: request.variants.clone(),
+            model: request.model.clone(),
+            contracts,
+            ..Audit::default()
+        });
+    }
     audit(&Source::load(&request.file)?, request)
 }
 
@@ -353,6 +370,9 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     }
     if !request.quick && audit.stopped.is_none() && lemmas::has_lemmas(&source.program) {
         audit.lemmas = lemmas::ablate(source, &audit.variants, audit.model.as_deref());
+    }
+    if !request.quick && audit.stopped.is_none() && crate::formal::control::contracts::has_contracts(&source.program) {
+        audit.contracts = crate::formal::control::contracts::audit(&source.program, &audit.variants);
     }
     Ok(audit)
 }

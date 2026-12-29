@@ -1,0 +1,145 @@
+//! End-to-end CLI tests for automated SMT-backed per-function contracts (`#[requires]`, `#[ensures]`, `#[decreases]`).
+#[path = "support/start.rs"]
+mod start;
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+fn run(args: &[&str]) -> (i32, String, String) {
+    let Output { status, stdout, stderr } = start::danger().args(args).output().expect("danger runs");
+    (
+        status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+fn write_temp(name: &str, content: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contracts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+#[test]
+fn prove_rs_contracts_with_z3_and_cvc5() {
+    let path = write_temp(
+        "valid.rs",
+        r#"
+#[requires(lo <= hi)]
+#[ensures(|ret| ret >= lo && ret <= hi)]
+pub fn clamp(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn main() {
+    assert_eq!(clamp(5, 1, 10), 5);
+}
+"#,
+    );
+    let p = path.to_str().unwrap();
+
+    // 1. `danger prove FILE.rs --json` (and with `--solver /tmp/cvc5` when available)
+    let mut args = vec!["prove", p, "--json"];
+    if Path::new("/tmp/cvc5").exists() {
+        args.extend(["--solver", "/tmp/cvc5"]);
+    }
+    let (code, out, err) = run(&args);
+    assert_eq!(code, 0, "prove failed:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("\"status\":\"settled\""), "expected settled JSON:\n{out}");
+    assert!(out.contains("contract::clamp"), "expected contract::clamp in JSON:\n{out}");
+
+    // 2. `danger check FILE.rs --prove --brief`
+    let (code, out, err) = run(&["check", p, "--prove", "--brief"]);
+    assert_eq!(code, 0, "check --prove failed:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("\"outcome\":\"settled\""), "expected settled brief:\n{out}");
+
+    // 3. `danger check FILE.rs` compiles cleanly with rustc (attributes stripped, zero runtime cost)
+    let (code, out, err) = run(&["check", p]);
+    assert_eq!(code, 0, "rustc check failed:\nstdout:\n{out}\nstderr:\n{err}");
+}
+
+#[test]
+fn prove_and_check_broken_contract_report_counterexample_in_json_and_sarif() {
+    let path = write_temp(
+        "broken.rs",
+        r#"
+#[ensures(|ret| ret > x)]
+pub fn overflow_inc(x: u8) -> u8 {
+    x + 1
+}
+"#,
+    );
+    let p = path.to_str().unwrap();
+
+    let (code, out, err) = run(&["prove", p, "--json"]);
+    assert_eq!(code, 1, "expected exit 1 for broken contract:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("\"status\":\"broken\""), "expected broken status:\n{out}");
+    assert!(out.contains("x = 255"), "expected concrete counterexample x = 255:\n{out}");
+
+    let (code, sarif, err) = run(&["check", p, "--prove", "--sarif"]);
+    assert_eq!(code, 1, "expected exit 1 for check --prove --sarif:\nstdout:\n{sarif}\nstderr:\n{err}");
+    assert!(sarif.contains("\"version\":\"2.1.0\""), "expected SARIF 2.1.0:\n{sarif}");
+    assert!(sarif.contains("danger/claim-broken"), "expected broken claim rule in SARIF:\n{sarif}");
+    assert!(sarif.contains("x = 255"), "expected counterexample in SARIF:\n{sarif}");
+}
+
+#[test]
+fn dg_model_calls_contracted_helper_and_proves_end_to_end() {
+    let path = write_temp(
+        "modular.dg",
+        r#"
+#[requires(n <= 10)]
+#[decreases(n)]
+#[ensures(|r| r <= n * 2)]
+fn double_rec(n: u64) -> u64 {
+    if n == 0 { 0 } else { 2 + double_rec(n - 1) }
+}
+
+shared val: u64 = 0;
+
+proc worker {
+    let x: u64 = load val;
+    if x <= 10 {
+        let y: u64 = double_rec(x);
+        store val = y;
+    }
+}
+
+invariant bounded: val <= 20;
+"#,
+    );
+    let p = path.to_str().unwrap();
+
+    // `danger check FILE.dg --prove --json` verifies both the contract and the model invariant.
+    let (code, out, err) = run(&["check", p, "--prove", "--json"]);
+    assert_eq!(code, 0, "dg check --prove failed:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("\"outcome\":\"settled\""), "expected settled outcome:\n{out}");
+    assert!(out.contains("contract::double_rec"), "expected contract::double_rec:\n{out}");
+}
+
+#[test]
+fn audit_catches_redundant_precondition_in_json_and_sarif() {
+    let path = write_temp(
+        "redundant.rs",
+        r#"
+#[requires(x < 100)]
+#[requires(y < 50)]
+#[ensures(|ret| ret == x + 1)]
+pub fn bump(x: u64, y: u64) -> u64 {
+    x + 1
+}
+"#,
+    );
+    let p = path.to_str().unwrap();
+
+    let (code, out, err) = run(&["audit", p, "--json"]);
+    assert_eq!(code, 2, "expected exit 2 (weak) for redundant precondition:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("\"status\":\"redundant\""), "expected redundant status:\n{out}");
+    assert!(out.contains("y < 50"), "expected y < 50 flagged as redundant:\n{out}");
+
+    let (code, sarif, err) = run(&["audit", p, "--sarif"]);
+    assert_eq!(code, 2, "expected exit 2 for audit --sarif:\nstdout:\n{sarif}\nstderr:\n{err}");
+    assert!(sarif.contains("danger/redundant-precondition"), "expected SARIF rule:\n{sarif}");
+}

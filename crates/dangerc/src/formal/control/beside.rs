@@ -539,10 +539,10 @@ pub(super) fn every(module: &str, program: &Program, variants: &[String], found:
         let open = |gap: &Gap, elsewhere: bool, next: String| {
             let Gap { line, reason, example: stuck, .. } = gap.clone();
             let run = (gap.real && !gap.pumped).then(|| gap.values.clone());
-            Finding::warn(module, "induction", line, format!("`{slug}` is not proved: {reason}")).about(Subject { kind: kind(id), id: slug.into(), reason, stuck, elsewhere, run, movers: Vec::new(), taken: false, declined: false, next })
+            Finding::warn(module, "induction", line, format!("`{slug}` is not proved: {reason}")).about(Subject { kind: kind(id), id: slug.into(), reason, stuck, elsewhere, run, movers: Vec::new(), taken: false, declined: false, trace: None, next })
         };
         if found.of(id).is_empty() {
-            let about = Subject { kind: kind(id), id: slug.into(), reason: halt.to_string(), stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: true, next: String::new() };
+            let about = Subject { kind: kind(id), id: slug.into(), reason: halt.to_string(), stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: true, trace: None, next: String::new() };
             out.push(Finding::warn(module, "induction", None, format!("`{slug}` is not proved: {halt}")).about(about));
         }
         for answer in found.of(id) {

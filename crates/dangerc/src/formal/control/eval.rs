@@ -178,6 +178,25 @@ pub struct Function {
     pub result: Ty,
     pub body: Vec<Token>,
     pub module: Option<String>,
+    pub contract: crate::ast::FnContract,
+    pub proved_summary: bool,
+}
+
+/// Active function contract being verified (for recursive `#[decreases]` checks and inductive
+/// self-call summaries).
+#[derive(Clone)]
+pub(super) struct ActiveContract {
+    pub name: String,
+    pub entry_measures: Vec<(Val, u32)>,
+}
+
+/// A contract obligation checked at a function call site (callee `#[requires]` or recursive
+/// `#[decreases]`).
+#[derive(Clone, Debug)]
+pub(super) struct CallObligation {
+    pub when: T,
+    pub line: u32,
+    pub detail: String,
 }
 
 pub struct ProcShape {
@@ -374,6 +393,10 @@ pub struct Eval<'w> {
     pub guards: Vec<Guard>,
     pub path: Vec<T>,
     pub sites: Vec<Site>,
+    /// Contract obligations (callee `#[requires]` or recursive `#[decreases]`) recorded at call sites.
+    pub(super) call_obligations: Vec<CallObligation>,
+    /// Active function contract being verified, if any.
+    pub(super) active_contract: Option<ActiveContract>,
     /// Some value here stands for any of several, so one choice of it does not make a real run.
     pub drawn: bool,
     /// Constraints on the fresh constants an evaluation introduced.
@@ -549,6 +572,8 @@ impl<'w> Eval<'w> {
             guards: Vec::new(),
             path: Vec::new(),
             sites: Vec::new(),
+            call_obligations: Vec::new(),
+            active_contract: None,
             drawn: false,
             facts: Vec::new(),
             bounds: BTreeMap::new(),
@@ -3277,6 +3302,75 @@ impl<'w> Eval<'w> {
             }
             scope.insert(param.clone(), v);
         }
+        let callee_name = call_desc
+            .strip_prefix("the call `")
+            .and_then(|s| s.strip_suffix("(..)`"))
+            .unwrap_or(call_desc);
+        // Check callee preconditions (`#[requires]`) at every executable call site.
+        if !f.contract.requires.is_empty() && !self.stated {
+            for req in &f.contract.requires {
+                let holds = self.eval_clause_bool(&req.expr, scope.clone(), req.line)?;
+                let fails = self.terms.not(holds);
+                let mut all = self.path.clone();
+                all.push(fails);
+                let when = self.terms.and(&all);
+                self.call_obligations.push(CallObligation {
+                    when,
+                    line,
+                    detail: format!("violates `#[requires]` of `{callee_name}` (line {}) at call site line {line}", req.line),
+                });
+                self.site(fails, line, Kind::Panic);
+            }
+        }
+        // Self-recursive call while verifying a function's own contract: check `#[decreases]` and
+        // apply the function's own `#[ensures]` inductively.
+        if let Some(active) = self.active_contract.clone().filter(|ac| ac.name == callee_name) {
+            if f.contract.decreases.is_empty() {
+                return refuse(line, format!("recursive call to `{callee_name}` without `#[decreases(...)]`"));
+            }
+            for (clause, (entry_val, _)) in f.contract.decreases.iter().zip(&active.entry_measures) {
+                let call_val = self.eval_clause_val(&clause.expr, scope.clone(), clause.line)?;
+                let dec_ok = self.decreases_ok(&call_val, entry_val, line)?;
+                let fails = self.terms.not(dec_ok);
+                let mut all = self.path.clone();
+                all.push(fails);
+                let when = self.terms.and(&all);
+                self.call_obligations.push(CallObligation {
+                    when,
+                    line,
+                    detail: format!("recursive call to `{callee_name}` at line {line} does not strictly decrease `#[decreases]` measure (line {})", clause.line),
+                });
+                self.site(fails, line, Kind::Panic);
+            }
+            let ret = self.fresh(&f.result, &format!("__rec_{callee_name}"));
+            let here = self.terms.and(&self.path);
+            for ens in &f.contract.ensures {
+                let mut ens_scope = scope.clone();
+                ens_scope.insert(ens.ret.clone(), ret.clone());
+                let holds = self.eval_clause_bool(&ens.expr, ens_scope, ens.line)?;
+                let assumed = self.terms.implies(here, holds);
+                self.facts.push(assumed);
+            }
+            return Ok(ret);
+        }
+        // Sound modular summary: if `callee`'s contract was proved, has `#[ensures]` clauses, and
+        // takes no `&mut` parameters, use its proved postcondition summary without inlining its body.
+        if f.proved_summary
+            && !f.contract.ensures.is_empty()
+            && !self.stated
+            && f.params.iter().all(|(_, by_ref, _)| !*by_ref)
+        {
+            let ret = self.fresh(&f.result, &format!("__contract_{callee_name}"));
+            let here = self.terms.and(&self.path);
+            for ens in &f.contract.ensures {
+                let mut ens_scope = scope.clone();
+                ens_scope.insert(ens.ret.clone(), ret.clone());
+                let holds = self.eval_clause_bool(&ens.expr, ens_scope, ens.line)?;
+                let assumed = self.terms.implies(here, holds);
+                self.facts.push(assumed);
+            }
+            return Ok(ret);
+        }
         let body = known_statements(&f.body, line)?;
         let no = self.terms.bool(false);
         let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
@@ -3376,6 +3470,73 @@ impl<'w> Eval<'w> {
             },
             ("total", [ExprKind::Name(word)]) => self.total(word, line),
             _ => refuse(line, format!("the call `{name}(..)`")),
+        }
+    }
+
+    /// Evaluates a function body in `scope` and returns its coerced return value. Used by
+    /// `formal::control::contracts` to verify per-function contracts.
+    pub(super) fn eval_fn_body(&mut self, f: &Function, scope: BTreeMap<String, Val>, line: u32) -> Result<Val> {
+        let body = known_statements(&f.body, line)?;
+        let no = self.terms.bool(false);
+        let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
+        let flags = (
+            std::mem::replace(&mut self.stop, no),
+            std::mem::replace(&mut self.skip, no),
+            std::mem::replace(&mut self.returned, no),
+            std::mem::replace(&mut self.value, Val::Never),
+            self.positive.take(),
+        );
+        self.in_function += 1;
+        self.results.push(f.result.clone());
+        self.borrowed.push(f.params.iter().filter(|(_, by_ref, _)| *by_ref).map(|(param, ..)| param.clone()).collect());
+        let tail = self.block(&body, Some(&f.result));
+        self.borrowed.pop();
+        self.results.pop();
+        self.in_function -= 1;
+        let _inner = std::mem::replace(&mut self.scopes, scopes);
+        let (returned, value) = (self.returned, std::mem::replace(&mut self.value, flags.3));
+        (self.stop, self.skip, self.returned, self.positive) = (flags.0, flags.1, flags.2, flags.4);
+        let tail = tail?;
+        let tail = if matches!(tail, Val::Unit) && !matches!(f.result, Ty::Unit) { Val::Never } else { tail };
+        let out = self.merge(returned, value, tail, line)?;
+        if refers(&out) {
+            return refuse(line, ESCAPES);
+        }
+        self.coerce(out, &f.result, line)
+    }
+
+    /// Evaluates a contract clause expression as a value in `scope`.
+    pub(super) fn eval_clause_val(&mut self, tokens: &[Token], scope: BTreeMap<String, Val>, line: u32) -> Result<Val> {
+        let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
+        let stated = std::mem::replace(&mut self.stated, true);
+        let res = self.tokens(tokens, line);
+        self.stated = stated;
+        self.scopes = scopes;
+        res
+    }
+
+    /// Evaluates a contract predicate (`#[requires]` / `#[ensures]`) as a boolean term in `scope`.
+    pub(super) fn eval_clause_bool(&mut self, tokens: &[Token], scope: BTreeMap<String, Val>, line: u32) -> Result<T> {
+        let v = self.eval_clause_val(tokens, scope, line)?;
+        self.truth(v, line)
+    }
+
+    /// Returns a boolean term asserting that `call_val` strictly decreases relative to `entry_val`
+    /// and remains non-negative (for well-founded termination).
+    fn decreases_ok(&mut self, call_val: &Val, entry_val: &Val, line: u32) -> Result<T> {
+        match (call_val, entry_val) {
+            (Val::Int { signed: s1, t: t1 }, Val::Int { signed: s2, t: t2 }) if s1 == s2 && self.terms.width(*t1) == self.terms.width(*t2) => {
+                let w = self.terms.width(*t1);
+                if *s1 {
+                    let zero = self.terms.bv(w, 0);
+                    let non_neg = self.terms.cmp("bvsge", *t1, zero);
+                    let lt = self.terms.cmp("bvslt", *t1, *t2);
+                    Ok(self.terms.and(&[non_neg, lt]))
+                } else {
+                    Ok(self.terms.cmp("bvult", *t1, *t2))
+                }
+            }
+            _ => refuse(line, "`#[decreases(...)]` expects an integer expression"),
         }
     }
 

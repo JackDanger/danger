@@ -6,6 +6,7 @@
 
 mod beside;
 pub(super) mod cases;
+pub(crate) mod contracts;
 mod cover;
 mod eval;
 mod facts;
@@ -114,38 +115,53 @@ fn settle_as(
     lowered: bool,
     spec: bool,
 ) -> (Vec<Finding>, bool) {
-    let follows = super::claims::follows_steps(program);
-    let scalar = if program.invariants.is_empty() || !follows { Vec::new() } else { scalar };
-    let failed = scalar.iter().any(|f| f.severity == super::Severity::Error);
-    let ordered = follows && !relates_weak(&steps::selected(program, selected), lowered);
-    let book = Book::load(path);
-    let seeds = book.as_ref().and_then(|b| b.select(selected));
-    let job = Job { path, seeds: seeds.as_ref(), spec, ..Job::new(module, program, selected, solver::scale(BUDGET)) };
-    let declared = spec || program.in_order || !program.transitions.is_empty() || (!program.invariants.is_empty() && (failed || !ordered));
-    let mut all = match Attempts::new(&job) {
-        Ok(all) => all,
-        Err(halt) => {
-            let beside = beside::every(module, program, selected, &Answers::default(), &halt);
-            let (mut findings, by_control) = if declared { settled(&job, Err(halt), scalar, lowered, failed, ordered) } else { (scalar, false) };
-            findings.extend(beside);
-            return (findings, by_control);
-        }
-    };
-    let (mut findings, by_control) = if declared {
-        let report = search(&mut all);
-        settled(&job, report, scalar, lowered, failed, ordered)
-    } else {
-        (scalar, false)
-    };
-    join(program, &mut findings, beside::settle(&mut all, job.seeds));
-    let told = response::settle(&job, &findings, &all.helpers);
-    findings.extend(told);
-    let problems = book.iter().flat_map(|b| &b.problems);
-    findings.extend(problems.map(|(line, why)| {
-        let file = saved::beside(path);
-        Finding::warn(module, "saved-proof", None, format!("{}:{line}: skipped, {why}", file.display()))
-    }));
-    (findings, by_control)
+    let contract_report = contracts::verify(module, program, selected);
+    if !contract_report.findings.is_empty()
+        && program.procs.is_empty()
+        && program.invariants.is_empty()
+        && program.transitions.is_empty()
+    {
+        return (contract_report.findings, true);
+    }
+    contracts::with_proved(&contract_report.proved, || {
+        let follows = super::claims::follows_steps(program);
+        let scalar = if program.invariants.is_empty() || !follows { Vec::new() } else { scalar };
+        let failed = scalar.iter().any(|f| f.severity == super::Severity::Error);
+        let ordered = follows && !relates_weak(&steps::selected(program, selected), lowered);
+        let book = Book::load(path);
+        let seeds = book.as_ref().and_then(|b| b.select(selected));
+        let job = Job { path, seeds: seeds.as_ref(), spec, ..Job::new(module, program, selected, solver::scale(BUDGET)) };
+        let declared = spec
+            || program.in_order
+            || !program.transitions.is_empty()
+            || (!program.invariants.is_empty() && (failed || !ordered || !contract_report.proved.is_empty()));
+        let mut all = match Attempts::new(&job) {
+            Ok(all) => all,
+            Err(halt) => {
+                let beside = beside::every(module, program, selected, &Answers::default(), &halt);
+                let (mut findings, by_control) = if declared { settled(&job, Err(halt), scalar, lowered, failed, ordered) } else { (scalar, false) };
+                findings.extend(beside);
+                findings.extend(contract_report.findings);
+                return (findings, by_control);
+            }
+        };
+        let (mut findings, by_control) = if declared {
+            let report = search(&mut all);
+            settled(&job, report, scalar, lowered, failed, ordered)
+        } else {
+            (scalar, false)
+        };
+        join(program, &mut findings, beside::settle(&mut all, job.seeds));
+        let told = response::settle(&job, &findings, &all.helpers);
+        findings.extend(told);
+        let problems = book.iter().flat_map(|b| &b.problems);
+        findings.extend(problems.map(|(line, why)| {
+            let file = saved::beside(path);
+            Finding::warn(module, "saved-proof", None, format!("{}:{line}: skipped, {why}", file.display()))
+        }));
+        findings.extend(contract_report.findings);
+        (findings, by_control)
+    })
 }
 
 /// Whether the proof covers every run of the program.
@@ -1264,7 +1280,7 @@ fn unsettled(job: &Job<'_>, goal: &Goal<'_>, reason: &str) -> Finding {
     if job.program.lemmas.iter().any(|l| l.name == goal.name) {
         return finding;
     }
-    finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, next })
+    finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, trace: None, next })
 }
 
 fn prove(job: &Job<'_>) -> Result<Report, Halt> {
@@ -1643,6 +1659,7 @@ fn stuck_at(module: &str, goal: &Goal<'_>, f: &infer::Failure, elsewhere: bool, 
         movers: f.movers.clone(),
         taken: false,
         declined: false,
+        trace: None,
         next,
     })
 }

@@ -122,6 +122,12 @@ impl Program {
         self.not_inlined.first().map_or(Ok(()), |e| Err(e.clone()))
     }
 
+    /// Returns an iterator over ordinary Rust `fn` items that carry at least one functional
+    /// contract attribute (`#[requires]`, `#[ensures]`, or `#[decreases]`).
+    pub fn contracted_fns(&self) -> impl Iterator<Item = &RustItem> {
+        self.rust_items.iter().filter(|i| i.keyword == "fn" && !i.contract.is_empty())
+    }
+
     /// Returns the name of an ordinary Rust `fn` in this `.dg` file that uses Danger
     /// operations (`load`/`store`/`fetch`/`cas`/`lock` on a `shared` item, or an `aux { ... }`
     /// block). The Rattle fork's MIR pipeline lowers and checks the function itself, for every
@@ -154,6 +160,36 @@ impl Program {
     }
 }
 
+/// A single `#[requires(EXPR)]` or `#[decreases(EXPR)]` clause on a function.
+#[derive(Debug, Clone)]
+pub struct ContractClause {
+    pub expr: Tokens,
+    pub line: u32,
+}
+
+/// A single `#[ensures(EXPR)]` or `#[ensures(|ret| EXPR)]` clause on a function.
+#[derive(Debug, Clone)]
+pub struct EnsuresClause {
+    /// Binder name for the return value (`"result"` by default, or `ret` from `|ret| EXPR`).
+    pub ret: String,
+    pub expr: Tokens,
+    pub line: u32,
+}
+
+/// Automated SMT-backed functional contract attached to an ordinary Rust/Danger `fn` item.
+#[derive(Debug, Clone, Default)]
+pub struct FnContract {
+    pub requires: Vec<ContractClause>,
+    pub ensures: Vec<EnsuresClause>,
+    pub decreases: Vec<ContractClause>,
+}
+
+impl FnContract {
+    pub fn is_empty(&self) -> bool {
+        self.requires.is_empty() && self.ensures.is_empty() && self.decreases.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RustItem {
     pub module_source: Option<String>,
@@ -164,6 +200,9 @@ pub struct RustItem {
     pub name: Option<String>,
     /// Whether each call is inlined into its process, so the generated Rust omits the function.
     pub inlined: bool,
+    /// Per-function functional contract (`#[requires]` / `#[ensures]` / `#[decreases]`), stripped
+    /// from emitted Rust so native/release builds pay zero runtime cost.
+    pub contract: FnContract,
 }
 
 #[derive(Debug, Clone)]

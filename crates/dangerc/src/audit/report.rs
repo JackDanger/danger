@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use super::lemmas::LemmaStatus;
 use super::{Audit, Audited, Finding, Request, Status, Suggestion, Taken};
 use crate::cli::quoted;
+use crate::formal::control::contracts::ContractAuditStatus;
 
 /// Whether no claim notices a break that something could notice, and nobody accepted it.
 fn is_gap(finding: &Finding) -> bool {
@@ -26,6 +27,7 @@ fn verdict(audit: &Audit) -> (&'static str, u8) {
     } else if audit.findings.iter().any(is_gap)
         || audit.remarks.iter().any(|r| r.accepted.is_none())
         || audit.lemmas.iter().any(|l| l.status == LemmaStatus::Redundant && l.accepted.is_none())
+        || audit.contracts.iter().any(|c| matches!(c.status, ContractAuditStatus::Redundant | ContractAuditStatus::Tautological))
     {
         ("weak", 2)
     } else if open(Status::Undecided) {
@@ -349,6 +351,18 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
             lemma.accepted.as_deref().unwrap_or_default()
         );
     }
+    for c in audit.contracts.iter().filter(|c| c.status == ContractAuditStatus::Redundant) {
+        println!(
+            "\nRedundant precondition (not load-bearing for `{}`):\n  {file}:{}: #[requires({})]: {}\n  next: remove `#[requires({})]` or strengthen `{}`'s `#[ensures]` postcondition",
+            c.fn_name, c.line, c.expr, c.reason, c.expr, c.fn_name
+        );
+    }
+    for c in audit.contracts.iter().filter(|c| c.status == ContractAuditStatus::Tautological) {
+        println!(
+            "\nWeak postcondition (tautological for `{}`):\n  {file}:{}: #[ensures({})]: {}\n  next: strengthen `#[ensures]` so it depends on `{}`'s return value",
+            c.fn_name, c.line, c.expr, c.reason, c.fn_name
+        );
+    }
     for f in audit.findings.iter().filter(|f| f.accepted.is_some()) {
         println!("\naccepted  {}  {file}:{}: {}\n  because {}", f.made.id, f.made.line, f.made.what, f.accepted.as_deref().unwrap_or_default());
     }
@@ -480,11 +494,32 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
             )
         })
         .collect();
+    let contracts = audit
+        .contracts
+        .iter()
+        .map(|c| {
+            let next = match c.status {
+                ContractAuditStatus::Redundant => Some(format!("remove `#[requires({})]` or strengthen `{}`'s `#[ensures]`", c.expr, c.fn_name)),
+                ContractAuditStatus::Tautological => Some(format!("strengthen `#[ensures]` on `{}`", c.fn_name)),
+                _ => None,
+            };
+            format!(
+                "{{\"function\":{},\"clause\":{},\"expr\":{},\"line\":{},\"status\":\"{}\",\"reason\":{},\"next\":{}}}",
+                quoted(&c.fn_name),
+                quoted(c.clause_kind),
+                quoted(&c.expr),
+                c.line,
+                c.status.as_str(),
+                quoted(&c.reason),
+                text(&next),
+            )
+        })
+        .collect();
     let stopped = audit.stopped.as_ref().map_or("null".to_string(), |(how, claim, why)| {
         format!("{{\"status\":{},\"claim\":{},\"reason\":{},\"next\":{}}}", quoted(how), quoted(claim), quoted(why), quoted(&format!("run `{}` and fix that first", command(request, audit, "check"))))
     });
     format!(
-        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"lemmas\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
+        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"lemmas\":{},\"contracts\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
         quoted(&request.file.to_string_lossy()),
         list(audit.variants.iter().map(|v| quoted(v)).collect()),
         text(&audit.model),
@@ -493,6 +528,7 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         list(findings),
         list(remarks),
         list(lemmas),
+        list(contracts),
         list(audit.stale.iter().map(|(id, line, why)| format!("{{\"id\":{},\"line\":{line},\"reason\":{}}}", quoted(id), quoted(why))).collect()),
         audit.build_seconds + audit.run_seconds,
     )

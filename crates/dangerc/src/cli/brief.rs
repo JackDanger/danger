@@ -59,6 +59,10 @@ fn open(all: &Json) -> Fields {
     if !lemmas.is_empty() {
         out.some("lemmas", lemmas.iter().filter(|l| todo(l)).map(|l| pick(l, &["name", "line", "status", "reason", "next"])).collect());
     }
+    let contracts = all.get("contracts").array();
+    if !contracts.is_empty() {
+        out.some("contracts", contracts.iter().filter(|c| todo(c)).map(|c| pick(c, &["function", "clause", "expr", "line", "status", "reason", "next"])).collect());
+    }
     let left = |m: &&Json| !matches!(m.get("outcome").text(), "killed" | "equivalent" | "invalid");
     out.copy(all, &["score", "totals"]);
     out.some("mutants", all.get("mutants").array().iter().filter(left).map(|m| pick(m, &["site", "line", "outcome", "claims", "reason"])).collect());

@@ -9,6 +9,8 @@ pub enum Kind {
     Transition,
     LeadsTo,
     Refinement,
+    /// Per-function functional contract (`#[requires]` / `#[ensures]` / `#[decreases]`).
+    Contract,
     /// Every `assert!` and explicit panic.
     Panic,
     Overflow,
@@ -24,6 +26,7 @@ impl Kind {
             Self::Transition => "transition",
             Self::LeadsTo => "leads_to",
             Self::Refinement => "refinement",
+            Self::Contract => "contract",
             Self::Panic => "panic",
             Self::Overflow => "overflow",
             Self::Deadlock => "deadlock",
@@ -276,11 +279,12 @@ const ELSEWHERE: &str = "elsewhere";
 const HEADER: &str = "danger claims 3";
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 9] = [
         Kind::Invariant,
         Kind::Transition,
         Kind::LeadsTo,
         Kind::Refinement,
+        Kind::Contract,
         Kind::Panic,
         Kind::Overflow,
         Kind::Deadlock,

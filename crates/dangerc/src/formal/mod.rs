@@ -655,6 +655,7 @@ fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[Stri
                     movers: Vec::new(),
                     taken: false,
                     declined: false,
+                    trace: None,
                     next: "state the missing helper fact as a `lemma` in the spec".into(),
                 })
             }
@@ -668,6 +669,7 @@ fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[Stri
                 movers: Vec::new(),
                 taken: true,
                 declined: false,
+                trace: None,
                 next: "fix the spec or the claim".into(),
             }),
             Fate::Unknown(steps) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: z3 gave up on {} step(s)", steps.len())).about(claims::Subject {
@@ -680,6 +682,7 @@ fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[Stri
                 movers: Vec::new(),
                 taken: false,
                 declined: true,
+                trace: None,
                 next: String::new(),
             }),
             Fate::Unsettled(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: {why}")).about(claims::Subject {
@@ -692,6 +695,7 @@ fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[Stri
                 movers: Vec::new(),
                 taken: false,
                 declined: false,
+                trace: None,
                 next: String::new(),
             }),
         };

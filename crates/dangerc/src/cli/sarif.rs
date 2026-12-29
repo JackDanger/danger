@@ -46,6 +46,8 @@ pub(crate) fn render(report: &str) -> String {
         ("danger/audit-break", "Uncovered audit break", "An intentional program break was not caught by any claim."),
         ("danger/audit-mutant", "Surviving mutation", "A mutated program still satisfied all claims."),
         ("danger/redundant-lemma", "Redundant lemma", "A declared lemma is not load-bearing for any proved claim."),
+        ("danger/redundant-precondition", "Redundant precondition", "A function #[requires] precondition is not load-bearing for its contract proof."),
+        ("danger/weak-postcondition", "Weak postcondition", "A function #[ensures] postcondition is tautological regardless of the function body."),
         ("danger/spec-drift", "Protected specification weakened", "A protected claim, lemma, expect, or accept was weakened or removed relative to the git baseline."),
         ("danger/model-warning", "Model warning", "A model-level soundness or vacuity warning."),
         ("danger/proof-error", "Proof or audit error", "A proof obligation or static AnTT proof audit failed."),
@@ -190,6 +192,27 @@ fn collect(node: &Json, fallback_file: Option<&str>, out: &mut Summary) {
         }
     }
 
+    for contract in node.get("contracts").array() {
+        let status = contract.get("status").str().unwrap_or("");
+        if matches!(status, "redundant" | "tautological") {
+            let fn_name = contract.get("function").str().unwrap_or("fn");
+            let expr = contract.get("expr").str().unwrap_or("");
+            let reason = contract.get("reason").str().unwrap_or("weak contract clause");
+            let rule = if status == "redundant" {
+                "danger/redundant-precondition"
+            } else {
+                "danger/weak-postcondition"
+            };
+            out.results.push(ResultItem {
+                rule,
+                level: "warning",
+                message: format!("contract `{fn_name}` ({expr}): {reason}"),
+                file: file.map(str::to_owned),
+                line: line_of(contract.get("line")),
+            });
+        }
+    }
+
     for drift in node.get("protect_specs").get("violations").array() {
         let kind = drift.get("kind").str().unwrap_or("spec_drift");
         let reason = drift.get("reason").str().unwrap_or("protected specification changed");
@@ -233,10 +256,16 @@ fn collect(node: &Json, fallback_file: Option<&str>, out: &mut Summary) {
     }
 
     for finding in node.get("findings").array() {
-        if finding.get("severity").str() == Some("error") && finding.get("analysis").str() == Some("antt-audit") {
-            let msg = finding.get("message").str().unwrap_or("AnTT static audit error");
+        if finding.get("severity").str() == Some("error") && matches!(finding.get("analysis").str(), Some("antt-audit" | "contract")) {
+            let msg = finding.get("message").str().unwrap_or("proof error");
+            let rule = if finding.get("analysis").str() == Some("contract") {
+                out.broken += 1;
+                "danger/claim-broken"
+            } else {
+                "danger/proof-error"
+            };
             out.results.push(ResultItem {
-                rule: "danger/proof-error",
+                rule,
                 level: "error",
                 message: msg.to_owned(),
                 file: file.map(str::to_owned),

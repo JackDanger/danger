@@ -20,7 +20,7 @@ use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--json | --brief | --sarif]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg|FILE.rs [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--solver PROGRAM] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--json | --brief | --sarif]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -135,7 +135,8 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             _ => return Err(format!("one file at a time. {USAGE}")),
         }
     }
-    if out.file.extension().is_none_or(|e| e != "dg") {
+    let is_rs = out.file.extension().is_some_and(|e| e == "rs");
+    if out.file.extension().is_none_or(|e| !matches!(e.to_str(), Some("dg" | "rs"))) {
         return Err(USAGE.into());
     }
     if !out.assume.is_empty() && out.only.is_empty() {
@@ -147,8 +148,16 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
     if out.check && (out.fresh || !out.tries.is_empty()) {
         return Err("--check only reads the saved proof, so it takes neither --try nor --fresh".into());
     }
-    if out.solver.is_some() && !out.check {
-        return Err("--solver replays a saved proof, so it goes with --check".into());
+    if out.solver.is_some() && !out.check && !is_rs {
+        // Allow `--solver` with `--check`, or directly on `.rs` contract files (and `.dg` contract-only files).
+        let contracts_only = std::fs::read_to_string(&out.file)
+            .ok()
+            .and_then(|text| crate::lexer::lex(&text).ok())
+            .and_then(|toks| crate::parser::parse(toks).ok())
+            .is_some_and(|p| p.procs.is_empty() && p.invariants.is_empty() && p.transitions.is_empty() && super::super::contracts::has_contracts(&p));
+        if !contracts_only {
+            return Err("--solver replays a saved proof, so it goes with --check".into());
+        }
     }
     out.variants = sorted(&out.variants);
     Ok(out)
@@ -361,8 +370,19 @@ fn say(json: bool, said: &str) {
 
 /// Decides, unless `settled` is left with what the same command said before.
 fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Result<Answer, String> {
+    let is_rs = request.file.extension().is_some_and(|e| e == "rs");
+    if is_rs {
+        return answer_contracts_file(request);
+    }
     let mut source = crate::Source::load(&request.file)?;
     source.validate_case(&request.variants, request.model.as_deref(), request.spec.as_deref())?;
+    if source.program.procs.is_empty()
+        && source.program.invariants.is_empty()
+        && source.program.transitions.is_empty()
+        && super::super::contracts::has_contracts(&source.program)
+    {
+        return answer_contracts_program(request, &source.stem, &source.program);
+    }
     let spec = crate::spec_proof::chosen(&source.program, request.spec.as_deref()).map_err(|why| format!("{}: {why}", source.display))?.cloned();
     let unlowered = spec.as_ref().map(|_| source.program.clone());
     if let Some(name) = spec.as_ref().map(|s| s.name.clone()) {
@@ -428,12 +448,15 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     if second.is_some() {
         second::record();
     }
+    let contract_report = super::super::contracts::verify(&source.stem, &program, &request.variants);
     let run = crate::Invocation { command: "prove".into(), file: request.file.clone(), variants: request.variants.clone(), model: request.model.clone(), ..crate::Invocation::default() };
     let whole = request.only.is_empty() && request.tries.is_empty() && spec.is_none();
     let saved = !request.fresh && searched(&request.file, &request.variants);
     let mut found = if whole && saved { by_search(request, &source, &run, &program)? } else { None };
     if found.is_none() {
-        let out = decide(request, &source.stem, &program)?;
+        let out = super::super::contracts::with_proved(&contract_report.proved, || {
+            decide(request, &source.stem, &program)
+        })?;
         if whole && !saved && !request.check && out.code == UNDECIDED {
             found = by_search(request, &source, &run, &program)?;
             if found.is_some() {
@@ -442,7 +465,20 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         }
         found.get_or_insert(out);
     }
-    let out = found.expect("one of the two answered");
+    let mut out = found.expect("one of the two answered");
+    if !contract_report.findings.is_empty() {
+        out.findings.extend(contract_report.findings);
+        if let Some(broken) = contract_report.results.iter().find_map(|r| match &r.verdict {
+            super::super::contracts::ContractVerdict::Broken { reason, counterexample, .. } => Some((&r.name, reason, counterexample)),
+            _ => None,
+        }) {
+            out.code = BROKEN;
+            out.headline = format!("contract `{}` is broken: {} (counterexample: {})", broken.0, broken.1, broken.2);
+        } else if out.code == SETTLED && contract_report.results.iter().any(|r| matches!(r.verdict, super::super::contracts::ContractVerdict::Undecided { .. })) {
+            out.code = UNDECIDED;
+            out.headline = "one or more function contracts are undecided".to_owned();
+        }
+    }
     ledger.record(&program, request, &out);
     let mut out = narrowed(request, out);
     if let Some(second) = second.filter(|_| out.code == SETTLED) {
@@ -460,7 +496,10 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
             *why = format!("it may be true: the prover names a run that contradicts it, but {doubt}, so it is not known to be one\n{}", why.split_once('\n').map_or("", |w| w.1));
         }
     }
-    if out.code == BROKEN && !out.findings.iter().any(|f| f.subject.as_ref().is_some_and(|about| about.run.is_some())) {
+    let has_confirmed_break = out.findings.iter().any(|f| {
+        f.subject.as_ref().is_some_and(|about| about.run.is_some() || (about.taken && about.kind == Kind::Contract))
+    });
+    if out.code == BROKEN && !has_confirmed_break {
         out.code = UNDECIDED;
     }
     if !request.check && matches!(out.code, SETTLED | UNDECIDED) {
@@ -471,6 +510,77 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
             out.headline = format!("`{}` is broken: {}", about.id, about.reason);
             out.next = Some(again(&request.file, &request.variants).replacen("danger prove", "danger check", 1));
         }
+    }
+    Ok(out)
+}
+
+fn answer_contracts_file(request: &Request) -> Result<Answer, String> {
+    let text = std::fs::read_to_string(&request.file)
+        .map_err(|e| format!("cannot read {}: {e}", request.file.display()))?;
+    let display = request.file.display().to_string();
+    let locate = |e| crate::located(&display, &text, e);
+    let tokens = crate::lexer::lex(&text).map_err(locate)?;
+    let program = crate::parser::parse(tokens).map_err(locate)?;
+    let stem = request
+        .file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module");
+    answer_contracts_program(request, stem, &program)
+}
+
+fn answer_contracts_program(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {
+    use super::super::contracts::{self, ContractVerdict};
+    if !contracts::has_contracts(program) {
+        return Ok(Answer {
+            code: SETTLED,
+            headline: format!("{}: no function contracts declared", request.file.display()),
+            ..Answer::default()
+        });
+    }
+    let second = request.solver.as_deref().map(Second::find).transpose()?;
+    if second.is_some() {
+        second::record();
+    }
+    let report = contracts::verify(module, program, &request.variants);
+    let total = report.results.len();
+    let proved = report.proved.len();
+    let broken = report.results.iter().find_map(|r| match &r.verdict {
+        ContractVerdict::Broken { reason, counterexample, .. } => Some((&r.name, reason, counterexample)),
+        _ => None,
+    });
+    let undecided = report
+        .results
+        .iter()
+        .any(|r| matches!(r.verdict, ContractVerdict::Undecided { .. }));
+    let (code, headline, next) = if let Some((name, reason, cex)) = broken {
+        (
+            BROKEN,
+            format!("contract `{name}` is broken: {reason} (counterexample: {cex})"),
+            Some(format!("fix `{name}` or strengthen its `#[requires]` preconditions")),
+        )
+    } else if undecided {
+        (
+            UNDECIDED,
+            format!("not proved: {proved} of {total} function contracts proved"),
+            None,
+        )
+    } else {
+        (
+            SETTLED,
+            format!("proved {proved} of {total} function contract{}", if total == 1 { "" } else { "s" }),
+            None,
+        )
+    };
+    let mut out = Answer {
+        code,
+        headline,
+        findings: report.findings,
+        next,
+        ..Answer::default()
+    };
+    if let Some(second) = second.filter(|_| out.code == SETTLED) {
+        agreed(&mut out, &second);
     }
     Ok(out)
 }
@@ -1020,12 +1130,13 @@ impl Answer {
             let subject = f.subject.as_ref();
             let field = |v: Option<&String>| v.map_or_else(|| "null".into(), |v| quoted(v));
             format!(
-                "{{\"severity\":{},\"analysis\":{},\"claim\":{},\"line\":{},\"message\":{},\"stuck\":{},\"next\":{}}}",
+                "{{\"severity\":{},\"analysis\":{},\"claim\":{},\"line\":{},\"message\":{},\"counterexample\":{},\"stuck\":{},\"next\":{}}}",
                 quoted(f.severity.label()),
                 quoted(f.analysis),
                 field(subject.map(|s| &s.id).or(f.certificate.as_ref().map(|c| &c.invariant))),
                 f.line.map_or_else(|| "null".into(), |l| l.to_string()),
                 quoted(&f.message),
+                field(subject.and_then(|s| s.trace.as_ref())),
                 field(subject.and_then(|s| s.stuck.as_ref())),
                 field(subject.map(|s| &s.next)),
             )

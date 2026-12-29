@@ -1055,6 +1055,7 @@ fn mod_items(item: &RustItem) -> Vec<RustItem> {
                 keyword,
                 name,
                 inlined: false,
+                contract: crate::ast::FnContract::default(),
             })
             .collect(),
     }
@@ -1121,7 +1122,10 @@ fn register_items(items: &[&RustItem], prefix: Option<&str>, world: &mut World, 
                         *ty = qualify_ty(ty.clone(), prefix, &local_types);
                     }
                     f.result = qualify_ty(f.result, prefix, &local_types);
-                    world.functions.insert(qualify_name(prefix, &name), f);
+                    f.contract = item.contract.clone();
+                    let qname = qualify_name(prefix, &name);
+                    f.proved_summary = super::contracts::is_proved(&qname) || super::contracts::is_proved(&name);
+                    world.functions.insert(qname, f);
                 }
             }
             "const" => {
@@ -1657,6 +1661,56 @@ fn apply_uses_consts(uses: &[ScopedUses], world: &mut World) {
     }
 }
 
+/// Populates `world` with types, constants, and functions from `program`, marking functions in
+/// `proved` as eligible for modular contract summaries.
+pub(super) fn populate_world(program: &Program, selected: &[String], proved: &std::collections::BTreeSet<String>, terms: &mut Terms) -> World {
+    let mut world = World::default();
+    for item in &program.rust_items {
+        let name = item.name.clone().unwrap_or_default();
+        match item.keyword.as_str() {
+            "enum" => {
+                if let Some(v) = variants(&item.body) {
+                    world.enums.insert(name, v);
+                }
+            }
+            "struct" => {
+                let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
+                let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { continue };
+                world.structs.insert(name, typed(crate::messages::named_fields(&item.body[open + 1..close])));
+            }
+            "fn" => {
+                if let Some(mut f) = method_fn(&item.body, None, None) {
+                    f.contract = item.contract.clone();
+                    f.proved_summary = proved.contains(&name);
+                    world.functions.insert(name, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    for v in &program.variants {
+        let on = terms.bool(selected.contains(&v.name));
+        world.constants.insert(v.name.clone(), Val::Bool(on));
+    }
+    for item in program.rust_items.iter().filter(|i| i.keyword == "const") {
+        let line = item.body.first().map_or(0, |t| t.line);
+        let parts = (item.body.iter().position(|t| t.is(":")), item.body.iter().position(|t| t.is("=")));
+        let (Some(colon), Some(equals)) = parts else { continue };
+        let ty = parse_ty(&render(&item.body[colon + 1..equals]));
+        let end = item.body.iter().rposition(|t| t.is(";")).unwrap_or(item.body.len());
+        if let Ok(v) = Eval::new(&world, terms, State::default()).typed_tokens(&item.body[equals + 1..end], &ty, line) {
+            world.constants.insert(item.name.clone().unwrap_or_default(), v);
+        }
+    }
+    for p in &program.params {
+        let ty = parse_ty(&render(&p.ty));
+        if let Ok(v) = Eval::new(&world, terms, State::default()).typed_tokens(&p.value, &ty, p.line) {
+            world.constants.insert(p.name.clone(), v);
+        }
+    }
+    world
+}
+
 /// The variants of an enum, each with its fields.
 fn variants(body: &[Token]) -> Option<Vec<Variant>> {
     let all = crate::messages::variants(body).filter(|v| v.len() < 256)?;
@@ -1731,7 +1785,7 @@ fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> O
         Some((arrow, ty)) if arrow.is("->") => parse_ty(&render(ty)),
         _ => Ty::Unit,
     };
-    Some(Function { params, result, body: body[brace + 1..body.len() - 1].to_vec(), module })
+    Some(Function { params, result, body: body[brace + 1..body.len() - 1].to_vec(), module, contract: crate::ast::FnContract::default(), proved_summary: false })
 }
 
 fn constants(

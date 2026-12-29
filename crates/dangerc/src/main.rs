@@ -375,8 +375,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
     }
     if invocation.prove {
         let builds = matches!(invocation.command.as_str(), "build" | "run");
-        if !(invocation.command == "check" && (is_dg || is_cargo) || builds && is_dg) {
-            return Err("--prove requires `danger check` on a .dg file or a Cargo package with .dg models, or `danger build` or `danger run` on a .dg file".into());
+        let is_rs = invocation.file.extension().is_some_and(|e| e == "rs");
+        if !(invocation.command == "check" && (is_dg || is_rs || is_cargo) || builds && is_dg) {
+            return Err("--prove requires `danger check` on a .dg/.rs file or a Cargo package with .dg models, or `danger build` or `danger run` on a .dg file".into());
         }
         if invocation.trace.is_some() {
             return Err("--prove proves every schedule; a recorded trace replays one. Run them separately.".into());
@@ -1103,6 +1104,34 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     }
     let home = Home::find()?;
     let base = home.work.join("danger-build/bin").join(home::source_key(&direct.source));
+    // If a standalone `.rs` file carries Danger function contracts (`#[requires]`/`#[ensures]`/`#[decreases]`),
+    // strip them from a cached build copy (zero runtime cost, preserving line numbers) so rustc/LLVM/Rattle
+    // compile cleanly, and verify them with SMT when `--prove` is passed.
+    let mut compile_source = direct.source.clone();
+    if !direct.is_rattle {
+        if let Ok(raw_text) = std::fs::read_to_string(&direct.source) {
+            if let Some(stripped) = formal::control::contracts::strip_contract_attrs(&raw_text) {
+                if invocation.prove && invocation.command == "check" {
+                    return prove_direct_contracts(invocation, &direct.source, &raw_text);
+                }
+                std::fs::create_dir_all(&base)
+                    .map_err(|e| format!("cannot create {}: {e}", base.display()))?;
+                let stripped_path = base.join(
+                    direct
+                        .source
+                        .file_name()
+                        .unwrap_or_else(|| std::ffi::OsStr::new("main.rs")),
+                );
+                if std::fs::read_to_string(&stripped_path).ok().as_deref() != Some(stripped.as_str()) {
+                    std::fs::write(&stripped_path, &stripped)
+                        .map_err(|e| format!("cannot write {}: {e}", stripped_path.display()))?;
+                }
+                compile_source = stripped_path;
+            } else if invocation.prove && invocation.command == "check" {
+                return prove_direct_contracts(invocation, &direct.source, &raw_text);
+            }
+        }
+    }
     let slow = base.join("slow");
     let draft = wanted_at_once(invocation, backend) && !slow.exists();
     let rustc = if backend == Backend::Rustc { compiler::real(&home.shared()) } else { PathBuf::from("rustc") };
@@ -1130,7 +1159,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         _ => &[],
     };
     let build = backend::Build {
-        source: &direct.source,
+        source: &compile_source,
         project_root: direct.project_root.as_deref(),
         crate_name: &direct.crate_name,
         variants: &invocation.variants,
@@ -1185,6 +1214,97 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
             backend::run_program(&output, backend, target, &invocation.passthrough)
         }
     }
+}
+
+/// Runs automated SMT function-contract verification for `danger check FILE.rs --prove`.
+fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> Result<ExitCode, String> {
+    use formal::control::contracts::{self, ContractVerdict};
+    let display = file.display().to_string();
+    let locate = |e| located(&display, text, e);
+    let tokens = lexer::lex(text).map_err(locate)?;
+    let program = parser::parse(tokens).map_err(locate)?;
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
+    let report = contracts::verify(stem, &program, &invocation.variants);
+    let mut claims_out = Vec::new();
+    let mut any_broken = false;
+    let mut any_undecided = false;
+    for r in &report.results {
+        let id = contracts::claim_id(&r.name);
+        match &r.verdict {
+            ContractVerdict::Proved { requires, ensures, decreases, .. } => {
+                let mut parts = Vec::new();
+                if *requires > 0 { parts.push(format!("{requires} requires")); }
+                if *ensures > 0 { parts.push(format!("{ensures} ensures")); }
+                if *decreases > 0 { parts.push(format!("{decreases} decreases")); }
+                let reason = format!("proved for all inputs ({})", parts.join(", "));
+                claims_out.push((id, r.line, "settled", reason, None, String::new()));
+            }
+            ContractVerdict::Broken { kind, line, reason, counterexample } => {
+                any_broken = true;
+                claims_out.push((
+                    id,
+                    *line,
+                    "broken",
+                    format!("{kind}: {reason}"),
+                    Some(counterexample.clone()),
+                    format!("fix `{}` or strengthen its `#[requires]` preconditions", r.name),
+                ));
+            }
+            ContractVerdict::Undecided { reason } => {
+                any_undecided = true;
+                claims_out.push((
+                    id,
+                    r.line,
+                    "undecided",
+                    reason.clone(),
+                    None,
+                    format!("simplify `{}` or add helper contracts", r.name),
+                ));
+            }
+        }
+    }
+    let (outcome, code) = if any_broken {
+        ("broken", 1u8)
+    } else if any_undecided {
+        ("undecided", 2u8)
+    } else {
+        ("settled", 0u8)
+    };
+    if invocation.json {
+        let claims_json: Vec<String> = claims_out
+            .iter()
+            .map(|(id, line, out, reason, trace, next)| {
+                let trace_json = trace.as_deref().map_or_else(|| "null".into(), cli::quoted);
+                let next_json = if next.is_empty() { "null".into() } else { cli::quoted(next) };
+                format!(
+                    "{{\"kind\":\"contract\",\"id\":{},\"file\":{},\"line\":{line},\"outcome\":{},\"reason\":{},\"trace\":{trace_json},\"next\":{next_json}}}",
+                    cli::quoted(id),
+                    cli::quoted(&display),
+                    cli::quoted(out),
+                    cli::quoted(reason),
+                )
+            })
+            .collect();
+        let json = format!(
+            "{{\"version\":1,\"command\":\"check\",\"file\":{},\"outcome\":{},\"exit_code\":{code},\"claims\":[{}]}}",
+            cli::quoted(&display),
+            cli::quoted(outcome),
+            claims_json.join(","),
+        );
+        cli::brief::emit(&json);
+    } else {
+        for f in &report.findings {
+            let line = f.line.map_or_else(String::new, |l| format!("line {l}: "));
+            println!("{}: {line}{}", f.severity.label(), f.message);
+        }
+        println!(
+            "RESULT: {} ({} of {} function contracts proved)",
+            outcome.to_uppercase(),
+            report.proved.len(),
+            report.results.len()
+        );
+    }
+    Ok(ExitCode::from(code))
 }
 
 fn drive() -> Result<ExitCode, String> {
