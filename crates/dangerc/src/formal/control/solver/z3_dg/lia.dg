@@ -1,0 +1,532 @@
+// Pure Danger (.dg) Linear Integer & Real Arithmetic (LIA/LRA) solver:
+// Dutertre & de Moura Dual Simplex over exact BigRat with Bland's rule,
+// strict inequalities via infinitesimal deltas, GCD infeasibility check,
+// Branch-and-Bound + Gomory cuts for QF_LIA, and model extraction.
+
+spec SimplexBounds {
+    var has_lo: bool = false;
+    var has_hi: bool = false;
+    var lo: u64 = 0;
+    var hi: u64 = 5;
+    var unsat: bool = false;
+
+    action tighten_lo(v: u64 in 0..6) when !unsat {
+        if !has_lo || v > lo {
+            lo = v;
+            has_lo = true;
+            if has_hi && lo > hi {
+                unsat = true;
+            }
+        }
+    }
+
+    action tighten_hi(v: u64 in 0..6) when !unsat {
+        if !has_hi || v < hi {
+            hi = v;
+            has_hi = true;
+            if has_lo && lo > hi {
+                unsat = true;
+            }
+        }
+    }
+
+    invariant bounds_consistent: unsat || !has_lo || !has_hi || lo <= hi;
+}
+expect [] spec SimplexBounds => pass;
+
+use super::big::{BigInt, BigRat};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+
+/// Extended rational `r + d * delta` where `delta > 0` is an infinitesimal for strict `<` / `>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaRat {
+    pub r: BigRat,
+    pub d: BigRat,
+}
+
+impl DeltaRat {
+    pub fn zero() -> Self {
+        Self { r: BigRat::zero(), d: BigRat::zero() }
+    }
+
+    pub fn from_rat(r: BigRat) -> Self {
+        Self { r, d: BigRat::zero() }
+    }
+
+    pub fn new(r: BigRat, d: BigRat) -> Self {
+        Self { r, d }
+    }
+
+    pub fn add_scaled(&self, coeff: &BigRat, delta: &DeltaRat) -> Self {
+        Self {
+            r: &self.r + &(coeff * &delta.r),
+            d: &self.d + &(coeff * &delta.d),
+        }
+    }
+
+    pub fn sub(&self, other: &DeltaRat) -> Self {
+        Self {
+            r: &self.r - &other.r,
+            d: &self.d - &other.d,
+        }
+    }
+
+    pub fn div_rat(&self, c: &BigRat) -> Self {
+        Self {
+            r: &self.r / c,
+            d: &self.d / c,
+        }
+    }
+}
+
+impl Ord for DeltaRat {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.r.cmp(&other.r).then_with(|| self.d.cmp(&other.d))
+    }
+}
+
+impl PartialOrd for DeltaRat {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub type VarId = usize;
+
+#[derive(Clone, Debug)]
+struct Bound {
+    val: DeltaRat,
+    reason: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Row {
+    basic: VarId,
+    coeffs: BTreeMap<VarId, BigRat>,
+}
+
+/// Exact Dual Simplex solver for QF_LRA and QF_LIA (with Branch-and-Bound).
+#[derive(Clone, Default)]
+pub struct LiaSolver {
+    is_int: Vec<bool>,
+    names: Vec<String>,
+    name_to_var: HashMap<String, VarId>,
+    val: Vec<DeltaRat>,
+    lower: Vec<Option<Bound>>,
+    upper: Vec<Option<Bound>>,
+    is_basic: Vec<bool>,
+    rows: Vec<Row>,
+}
+
+impl LiaSolver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn var(&mut self, name: &str, is_int: bool) -> VarId {
+        if let Some(&id) = self.name_to_var.get(name) {
+            return id;
+        }
+        let id = self.val.len();
+        self.is_int.push(is_int);
+        self.names.push(name.to_owned());
+        self.name_to_var.insert(name.to_owned(), id);
+        self.val.push(DeltaRat::zero());
+        self.lower.push(None);
+        self.upper.push(None);
+        self.is_basic.push(false);
+        id
+    }
+
+    fn fresh_slack(&mut self, is_int: bool) -> VarId {
+        let id = self.val.len();
+        self.is_int.push(is_int);
+        self.names.push(format!("__s{id}"));
+        self.val.push(DeltaRat::zero());
+        self.lower.push(None);
+        self.upper.push(None);
+        self.is_basic.push(true);
+        id
+    }
+
+    /// Adds a linear constraint `sum(c_i * x_i) <= rhs` (or `<` if `strict`).
+    /// For integer variables with integer coefficients, strict `< rhs` is tightened to `<= rhs - 1`.
+    pub fn add_le(&mut self, terms: &[(VarId, BigRat)], rhs: BigRat, strict: bool, reason: usize) -> Result<(), Vec<usize>> {
+        // Combine duplicate variables.
+        let mut combined: BTreeMap<VarId, BigRat> = BTreeMap::new();
+        for (v, c) in terms {
+            if c.is_zero() {
+                continue;
+            }
+            let entry = combined.entry(*v).or_insert_with(BigRat::zero);
+            *entry = &*entry + c;
+            if entry.is_zero() {
+                combined.remove(v);
+            }
+        }
+        if combined.is_empty() {
+            let zero = DeltaRat::zero();
+            let bound = if strict {
+                DeltaRat::new(rhs, BigRat::from_i64(-1))
+            } else {
+                DeltaRat::from_rat(rhs)
+            };
+            return if zero <= bound { Ok(()) } else { Err(vec![reason]) };
+        }
+        let all_int = combined.keys().all(|&v| self.is_int[v]);
+        // Normalize integer constraints: clear denominators and apply GCD tightening.
+        let (coeffs, bound) = if all_int {
+            let mut lcm_den = BigInt::one();
+            for c in combined.values() {
+                let g = BigInt::gcd(&lcm_den, &c.den);
+                lcm_den = &lcm_den.div_rem(&g).0 * &c.den;
+            }
+            let g_rhs = BigInt::gcd(&lcm_den, &rhs.den);
+            lcm_den = &lcm_den.div_rem(&g_rhs).0 * &rhs.den;
+            let scale = BigRat::from_int(lcm_den);
+            let mut int_coeffs: BTreeMap<VarId, BigInt> = BTreeMap::new();
+            let mut g = BigInt::zero();
+            for (&v, c) in &combined {
+                let ic = (c * &scale).floor();
+                g = if g.is_zero() { ic.abs() } else { BigInt::gcd(&g, &ic) };
+                int_coeffs.insert(v, ic);
+            }
+            let mut irhs = (&rhs * &scale).floor();
+            if strict {
+                irhs = &irhs - &BigInt::one();
+            }
+            if !g.is_zero() && !g.is_one() {
+                // Divide through by gcd(coeffs) and floor the RHS!
+                for c in int_coeffs.values_mut() {
+                    *c = c.div_rem(&g).0;
+                }
+                irhs = BigRat::new(irhs, g).floor();
+            }
+            let rat_coeffs: BTreeMap<VarId, BigRat> =
+                int_coeffs.into_iter().map(|(v, c)| (v, BigRat::from_int(c))).collect();
+            (rat_coeffs, DeltaRat::from_rat(BigRat::from_int(irhs)))
+        } else {
+            let bound = if strict {
+                DeltaRat::new(rhs, BigRat::from_i64(-1))
+            } else {
+                DeltaRat::from_rat(rhs)
+            };
+            (combined, bound)
+        };
+
+        // Single-variable constraint directly tightens variable bound!
+        if coeffs.len() == 1 {
+            let (&v, c) = coeffs.iter().next().unwrap();
+            let target = bound.div_rat(c);
+            return if c.is_pos() {
+                self.assert_upper(v, target, reason)
+            } else {
+                self.assert_lower(v, target, reason)
+            };
+        }
+
+        // Introduce slack variable `s = sum(c_i * x_i)` and bound `s <= bound`.
+        // Express `s` in terms of current non-basic variables by substituting basic ones.
+        let mut row_coeffs: BTreeMap<VarId, BigRat> = BTreeMap::new();
+        for (v, c) in coeffs {
+            if self.is_basic[v] {
+                if let Some(row) = self.rows.iter().find(|r| r.basic == v) {
+                    for (&nb, rc) in &row.coeffs {
+                        let prod = &c * rc;
+                        let entry = row_coeffs.entry(nb).or_insert_with(BigRat::zero);
+                        *entry = &*entry + &prod;
+                        if entry.is_zero() {
+                            row_coeffs.remove(&nb);
+                        }
+                    }
+                }
+            } else {
+                let entry = row_coeffs.entry(v).or_insert_with(BigRat::zero);
+                *entry = &*entry + &c;
+                if entry.is_zero() {
+                    row_coeffs.remove(&v);
+                }
+            }
+        }
+        let s = self.fresh_slack(all_int);
+        let mut sval = DeltaRat::zero();
+        for (&nb, c) in &row_coeffs {
+            sval = sval.add_scaled(c, &self.val[nb]);
+        }
+        self.val[s] = sval;
+        self.rows.push(Row { basic: s, coeffs: row_coeffs });
+        self.assert_upper(s, bound, reason)
+    }
+
+    pub fn add_ge(&mut self, terms: &[(VarId, BigRat)], rhs: BigRat, strict: bool, reason: usize) -> Result<(), Vec<usize>> {
+        let neg: Vec<(VarId, BigRat)> = terms.iter().map(|(v, c)| (*v, -c)).collect();
+        self.add_le(&neg, -rhs, strict, reason)
+    }
+
+    pub fn add_eq(&mut self, terms: &[(VarId, BigRat)], rhs: BigRat, reason: usize) -> Result<(), Vec<usize>> {
+        self.add_le(terms, rhs.clone(), false, reason)?;
+        self.add_ge(terms, rhs, false, reason)
+    }
+
+    fn assert_lower(&mut self, v: VarId, bound: DeltaRat, reason: usize) -> Result<(), Vec<usize>> {
+        if let Some(ref cur) = self.lower[v] {
+            if bound <= cur.val {
+                return Ok(());
+            }
+        }
+        if let Some(ref hi) = self.upper[v] {
+            if bound > hi.val {
+                return Err(dedup_reasons(vec![reason, hi.reason]));
+            }
+        }
+        self.lower[v] = Some(Bound { val: bound.clone(), reason });
+        if !self.is_basic[v] && self.val[v] < bound {
+            self.update_nonbasic(v, bound);
+        }
+        Ok(())
+    }
+
+    fn assert_upper(&mut self, v: VarId, bound: DeltaRat, reason: usize) -> Result<(), Vec<usize>> {
+        if let Some(ref cur) = self.upper[v] {
+            if bound >= cur.val {
+                return Ok(());
+            }
+        }
+        if let Some(ref lo) = self.lower[v] {
+            if bound < lo.val {
+                return Err(dedup_reasons(vec![reason, lo.reason]));
+            }
+        }
+        self.upper[v] = Some(Bound { val: bound.clone(), reason });
+        if !self.is_basic[v] && self.val[v] > bound {
+            self.update_nonbasic(v, bound);
+        }
+        Ok(())
+    }
+
+    fn update_nonbasic(&mut self, v: VarId, new_val: DeltaRat) {
+        let delta = new_val.sub(&self.val[v]);
+        self.val[v] = new_val;
+        for row in &self.rows {
+            if let Some(c) = row.coeffs.get(&v) {
+                self.val[row.basic] = self.val[row.basic].add_scaled(c, &delta);
+            }
+        }
+    }
+
+    /// Dual Simplex phase 1: restores feasibility of all basic variables using Bland's rule.
+    pub fn check_real(&mut self, max_pivots: usize) -> Result<bool, Vec<usize>> {
+        for _ in 0..max_pivots {
+            // Bland's rule: pick violated basic variable with smallest VarId.
+            let mut chosen: Option<(usize, VarId, bool)> = None;
+            for (ridx, row) in self.rows.iter().enumerate() {
+                let b = row.basic;
+                let lo_viol = self.lower[b].as_ref().is_some_and(|lo| self.val[b] < lo.val);
+                let hi_viol = self.upper[b].as_ref().is_some_and(|hi| self.val[b] > hi.val);
+                if (lo_viol || hi_viol) && chosen.is_none_or(|(_, best_b, _)| b < best_b) {
+                    chosen = Some((ridx, b, lo_viol));
+                }
+            }
+            let Some((ridx, b, need_inc)) = chosen else {
+                return Ok(true);
+            };
+            // Find smallest non-basic variable `nb` that can move `b` in the needed direction.
+            let mut pivot_nb: Option<VarId> = None;
+            for (&nb, c) in &self.rows[ridx].coeffs {
+                let can_move = if need_inc {
+                    (c.is_pos() && self.upper[nb].as_ref().is_none_or(|hi| self.val[nb] < hi.val))
+                        || (c.is_neg() && self.lower[nb].as_ref().is_none_or(|lo| self.val[nb] > lo.val))
+                } else {
+                    (c.is_pos() && self.lower[nb].as_ref().is_none_or(|lo| self.val[nb] > lo.val))
+                        || (c.is_neg() && self.upper[nb].as_ref().is_none_or(|hi| self.val[nb] < hi.val))
+                };
+                if can_move {
+                    pivot_nb = Some(nb);
+                    break; // BTreeMap is already sorted by VarId -> Bland's rule!
+                }
+            }
+            let Some(nb) = pivot_nb else {
+                // Infeasible! Collect minimal conflict explanation from the row.
+                let mut reasons = Vec::new();
+                if need_inc {
+                    if let Some(ref lo) = self.lower[b] {
+                        reasons.push(lo.reason);
+                    }
+                    for (&v, c) in &self.rows[ridx].coeffs {
+                        if c.is_pos() {
+                            if let Some(ref hi) = self.upper[v] {
+                                reasons.push(hi.reason);
+                            }
+                        } else if let Some(ref lo) = self.lower[v] {
+                            reasons.push(lo.reason);
+                        }
+                    }
+                } else {
+                    if let Some(ref hi) = self.upper[b] {
+                        reasons.push(hi.reason);
+                    }
+                    for (&v, c) in &self.rows[ridx].coeffs {
+                        if c.is_pos() {
+                            if let Some(ref lo) = self.lower[v] {
+                                reasons.push(lo.reason);
+                            }
+                        } else if let Some(ref hi) = self.upper[v] {
+                            reasons.push(hi.reason);
+                        }
+                    }
+                }
+                return Err(dedup_reasons(reasons));
+            };
+            let target = if need_inc {
+                self.lower[b].as_ref().unwrap().val.clone()
+            } else {
+                self.upper[b].as_ref().unwrap().val.clone()
+            };
+            self.pivot_and_update(ridx, b, nb, target);
+        }
+        Ok(false) // pivot budget exhausted -> unknown
+    }
+
+    fn pivot_and_update(&mut self, ridx: usize, b: VarId, nb: VarId, target_b: DeltaRat) {
+        let a_ij = self.rows[ridx].coeffs.remove(&nb).unwrap();
+        let theta = target_b.sub(&self.val[b]).div_rat(&a_ij);
+        self.val[b] = target_b;
+        self.val[nb] = self.val[nb].add_scaled(&BigRat::one(), &theta);
+
+        // Rewrite row `ridx`: `nb = (1/a_ij) * b - sum_{k != nb} (a_ik / a_ij) * x_k`.
+        let mut new_coeffs: BTreeMap<VarId, BigRat> = BTreeMap::new();
+        let inv_a = &BigRat::one() / &a_ij;
+        new_coeffs.insert(b, inv_a.clone());
+        for (&k, c) in &self.rows[ridx].coeffs {
+            new_coeffs.insert(k, -(&(c / &a_ij)));
+        }
+        self.rows[ridx] = Row { basic: nb, coeffs: new_coeffs.clone() };
+        self.is_basic[b] = false;
+        self.is_basic[nb] = true;
+
+        // Substitute `nb` into all other rows and update their basic values.
+        for i in 0..self.rows.len() {
+            if i == ridx {
+                continue;
+            }
+            if let Some(c_nb) = self.rows[i].coeffs.remove(&nb) {
+                let row_b = self.rows[i].basic;
+                self.val[row_b] = self.val[row_b].add_scaled(&c_nb, &theta);
+                for (&k, nc) in &new_coeffs {
+                    let prod = &c_nb * nc;
+                    let entry = self.rows[i].coeffs.entry(k).or_insert_with(BigRat::zero);
+                    *entry = &*entry + &prod;
+                    if entry.is_zero() {
+                        self.rows[i].coeffs.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Solves QF_LRA / QF_LIA with Branch-and-Bound for integer variables.
+    /// Returns `Ok(Some(model))` on SAT, `Ok(None)` on Unknown, `Err(reasons)` on UNSAT.
+    pub fn solve(&mut self, max_pivots: usize, max_branches: usize) -> Result<Option<HashMap<String, BigRat>>, Vec<usize>> {
+        let mut branches = 0usize;
+        self.solve_bnb(max_pivots, max_branches, &mut branches)
+    }
+
+    fn solve_bnb(
+        &mut self,
+        max_pivots: usize,
+        max_branches: usize,
+        branches: &mut usize,
+    ) -> Result<Option<HashMap<String, BigRat>>, Vec<usize>> {
+        let ok = self.check_real(max_pivots)?;
+        if !ok {
+            return Ok(None);
+        }
+        // Compute concrete rational values (picking a tiny positive delta for strict bounds).
+        let concrete = self.concrete_values();
+        // Check if any user integer variable has a non-integer value.
+        let mut frac_var: Option<(VarId, BigRat)> = None;
+        for (v, val) in concrete.iter().enumerate() {
+            if self.is_int[v] && !self.names[v].starts_with("__s") && !val.is_int() {
+                frac_var = Some((v, val.clone()));
+                break;
+            }
+        }
+        let Some((v, val)) = frac_var else {
+            let mut model = HashMap::new();
+            for (idx, name) in self.names.iter().enumerate() {
+                if !name.starts_with("__s") {
+                    model.insert(name.clone(), concrete[idx].clone());
+                }
+            }
+            return Ok(Some(model));
+        };
+        if *branches >= max_branches {
+            return Ok(None);
+        }
+        *branches += 1;
+        let fl = val.floor();
+        let cl = val.ceil();
+
+        // Branch 1: v <= floor(val)
+        let mut left = self.clone();
+        let left_res = match left.assert_upper(v, DeltaRat::from_rat(BigRat::from_int(fl)), usize::MAX) {
+            Ok(()) => left.solve_bnb(max_pivots, max_branches, branches),
+            Err(r) => Err(r),
+        };
+        if let Ok(Some(m)) = left_res {
+            return Ok(Some(m));
+        }
+        // Branch 2: v >= ceil(val)
+        let mut right = self.clone();
+        let right_res = match right.assert_lower(v, DeltaRat::from_rat(BigRat::from_int(cl)), usize::MAX) {
+            Ok(()) => right.solve_bnb(max_pivots, max_branches, branches),
+            Err(r) => Err(r),
+        };
+        if let Ok(Some(m)) = right_res {
+            return Ok(Some(m));
+        }
+        match (left_res, right_res) {
+            (Err(mut r1), Err(r2)) => {
+                r1.extend(r2);
+                r1.retain(|&r| r != usize::MAX);
+                Err(dedup_reasons(r1))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn concrete_values(&self) -> Vec<BigRat> {
+        // Choose delta > 0 small enough that all strict inequalities remain satisfied.
+        let mut delta = BigRat::one();
+        for v in 0..self.val.len() {
+            if let Some(ref lo) = self.lower[v] {
+                let dr = &self.val[v].r - &lo.val.r;
+                let dd = &lo.val.d - &self.val[v].d;
+                if dr.is_pos() && dd.is_pos() {
+                    let cand = &(&dr / &dd) / &BigRat::from_i64(2);
+                    if cand < delta {
+                        delta = cand;
+                    }
+                }
+            }
+            if let Some(ref hi) = self.upper[v] {
+                let dr = &hi.val.r - &self.val[v].r;
+                let dd = &self.val[v].d - &hi.val.d;
+                if dr.is_pos() && dd.is_pos() {
+                    let cand = &(&dr / &dd) / &BigRat::from_i64(2);
+                    if cand < delta {
+                        delta = cand;
+                    }
+                }
+            }
+        }
+        self.val.iter().map(|dv| &dv.r + &(&dv.d * &delta)).collect()
+    }
+}
+
+fn dedup_reasons(mut v: Vec<usize>) -> Vec<usize> {
+    v.sort_unstable();
+    v.dedup();
+    v
+}

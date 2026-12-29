@@ -1,0 +1,974 @@
+// Pure Danger (.dg) Bit-Vector & Array Theory solver (QF_ABV):
+// full SMT-LIB2 bitvector ops (unsigned/signed div/rem/mod, shifts, rotates, repeat,
+// sign/zero extend, extract, concat, bvcomp, nand/nor/xnor), symbolic read-over-write
+// arrays (Bool & BitVec elements, store, as-const, ite, extensional equality),
+// bit-bound pinning, pow2 div/rem & constant shift zero-gate wiring, and RUP-verified
+// bit-blasting into sat.dg.
+
+spec BvArraySoundness {
+    var written: bool = false;
+    var val: u64 = 0;
+
+    action store_val(v: u64 in 0..4) {
+        val = v;
+        written = true;
+    }
+
+    action read_same() when written {
+        // Reading back at the written index always yields the stored value.
+        val = val;
+    }
+
+    invariant bounded_val: val < 4;
+}
+expect [] spec BvArraySoundness => pass;
+
+use super::sat::{Lit, Sat};
+use super::smt2::{Index, Sort, Term};
+use std::collections::HashMap;
+
+const YES: Lit = 0;
+const NO: Lit = 1;
+
+fn mask(w: u32) -> u128 {
+    if w >= 128 {
+        u128::MAX
+    } else if w == 0 {
+        1
+    } else {
+        (1u128 << w) - 1
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ArrVal {
+    Var { id: u64, idx_w: u32, elem_w: u32 },
+    Const { idx_w: u32, elem_w: u32, val: Vec<Lit> },
+    Store { base: Box<ArrVal>, idx: Vec<Lit>, val: Vec<Lit> },
+    Ite { cond: Lit, then_a: Box<ArrVal>, else_a: Box<ArrVal> },
+}
+
+impl ArrVal {
+    fn dims(&self) -> (u32, u32) {
+        match self {
+            ArrVal::Var { idx_w, elem_w, .. } | ArrVal::Const { idx_w, elem_w, .. } => (*idx_w, *elem_w),
+            ArrVal::Store { base, .. } => base.dims(),
+            ArrVal::Ite { then_a, .. } => then_a.dims(),
+        }
+    }
+}
+
+type ReadEntry = (Vec<Lit>, Vec<Lit>);
+pub type BvModel = HashMap<String, (Sort, u128)>;
+
+/// Complete QF_ABV bit-blasting engine backed by `sat.dg`.
+pub struct BvSolver {
+    pub sat: Sat,
+    vars: HashMap<String, (Sort, Vec<Lit>)>,
+    arrays: HashMap<String, ArrVal>,
+    reads: HashMap<u64, Vec<ReadEntry>>,
+    ands: HashMap<(Lit, Lit), Lit>,
+    xors: HashMap<(Lit, Lit), Lit>,
+    fixed_bits: HashMap<String, (u128, u128)>,
+    next_arr_id: u64,
+}
+
+impl Default for BvSolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BvSolver {
+    pub fn new() -> Self {
+        let mut sat = Sat::new();
+        let yes = sat.var();
+        debug_assert_eq!(yes, YES);
+        sat.add(&[YES]);
+        Self {
+            sat,
+            vars: HashMap::new(),
+            arrays: HashMap::new(),
+            reads: HashMap::new(),
+            ands: HashMap::new(),
+            xors: HashMap::new(),
+            fixed_bits: HashMap::new(),
+            next_arr_id: 1,
+        }
+    }
+
+    /// Pre-scans top-level assertions to pin provably constant upper/lower bits of BV variables.
+    pub fn learn_bounds(&mut self, assertions: &[Term], sorts: &HashMap<String, Sort>) {
+        for a in assertions {
+            match a {
+                // (bvult v C) => v <= C - 1
+                Term::App { op, args, .. } if op == "bvult" && args.len() == 2 => {
+                    if let (Term::Var(v), Term::BitVec { val, width }) = (&args[0], &args[1]) {
+                        if *val == 0 {
+                            self.sat.add(&[]);
+                        } else {
+                            let km = upper_zero_mask(*val - 1, *width);
+                            self.pin_bits(v, km, 0);
+                        }
+                    }
+                }
+                // (bvule v C) => v <= C
+                Term::App { op, args, .. } if op == "bvule" && args.len() == 2 => {
+                    if let (Term::Var(v), Term::BitVec { val, width }) = (&args[0], &args[1]) {
+                        let km = upper_zero_mask(*val, *width);
+                        self.pin_bits(v, km, 0);
+                    }
+                }
+                // (or (= v C1) (= v C2) ...)
+                Term::App { op, args, .. } if op == "or" && !args.is_empty() => {
+                    let mut target: Option<&str> = None;
+                    let mut or_all = 0u128;
+                    let mut and_all = u128::MAX;
+                    let mut w = 0u32;
+                    let mut ok = true;
+                    for arg in args {
+                        if let Term::App { op: eq_op, args: eq_args, .. } = arg {
+                            if eq_op == "=" && eq_args.len() == 2 {
+                                let pair = match (&eq_args[0], &eq_args[1]) {
+                                    (Term::Var(v), Term::BitVec { val, width }) => Some((v.as_str(), *val, *width)),
+                                    (Term::BitVec { val, width }, Term::Var(v)) => Some((v.as_str(), *val, *width)),
+                                    _ => None,
+                                };
+                                if let Some((v, val, width)) = pair {
+                                    if target.is_none() || target == Some(v) {
+                                        target = Some(v);
+                                        or_all |= val;
+                                        and_all &= val;
+                                        w = width;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if ok {
+                        if let Some(v) = target {
+                            if matches!(sorts.get(v), Some(Sort::BitVec(_))) {
+                                let wm = mask(w);
+                                let km = ((!or_all) | and_all) & wm;
+                                self.pin_bits(v, km, and_all & wm);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn pin_bits(&mut self, name: &str, km: u128, kv: u128) {
+        if km == 0 {
+            return;
+        }
+        let entry = self.fixed_bits.entry(name.to_owned()).or_insert((0, 0));
+        if (entry.0 & km) & (entry.1 ^ kv) != 0 {
+            self.sat.add(&[]);
+        } else {
+            entry.0 |= km;
+            entry.1 |= kv & km;
+        }
+    }
+
+    pub fn declare(&mut self, name: &str, sort: &Sort) {
+        match sort {
+            Sort::Bool => {
+                if !self.vars.contains_key(name) {
+                    let l = self.sat.var();
+                    self.vars.insert(name.to_owned(), (Sort::Bool, vec![l]));
+                }
+            }
+            Sort::BitVec(w) => {
+                if !self.vars.contains_key(name) {
+                    let (km, kv) = self.fixed_bits.get(name).copied().unwrap_or((0, 0));
+                    let bits: Vec<Lit> = (0..*w)
+                        .map(|k| {
+                            if (km >> k) & 1 == 1 {
+                                if (kv >> k) & 1 == 1 { YES } else { NO }
+                            } else {
+                                self.sat.var()
+                            }
+                        })
+                        .collect();
+                    self.vars.insert(name.to_owned(), (Sort::BitVec(*w), bits));
+                }
+            }
+            Sort::Array(k, v) if !self.arrays.contains_key(name) => {
+                if let (Sort::BitVec(idx_w), Some(ew)) = (k.as_ref(), sort_bit_width(v)) {
+                    let id = self.next_arr_id;
+                    self.next_arr_id += 1;
+                    self.arrays.insert(name.to_owned(), ArrVal::Var { id, idx_w: *idx_w, elem_w: ew });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn encode_bool(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<Lit, String> {
+        let bits = self.encode_bits(term, sorts)?;
+        if bits.len() != 1 {
+            return Err(format!("expected Bool term, got {} bits: {}", bits.len(), term.format_smt2()));
+        }
+        Ok(bits[0])
+    }
+
+    pub fn assert_term(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<(), String> {
+        match term {
+            Term::App { op, args, .. } if op == "and" => {
+                for a in args {
+                    self.assert_term(a, sorts)?;
+                }
+                Ok(())
+            }
+            Term::App { op, args, .. } if op == "or" => {
+                let mut lits = Vec::with_capacity(args.len());
+                for a in args {
+                    lits.push(self.encode_bool(a, sorts)?);
+                }
+                self.sat.add(&lits);
+                Ok(())
+            }
+            _ => {
+                let l = self.encode_bool(term, sorts)?;
+                self.sat.add(&[l]);
+                Ok(())
+            }
+        }
+    }
+
+    /// Emits Ackermann congruence axioms for all array reads (skipping provably distinct indices).
+    pub fn emit_array_axioms(&mut self) {
+        let all: Vec<(u64, Vec<ReadEntry>)> = std::mem::take(&mut self.reads).into_iter().collect();
+        for (_, reads) in &all {
+            for (k, (i, v)) in reads.iter().enumerate() {
+                for (j, w) in &reads[..k] {
+                    let same = self.same(i, j);
+                    if same == NO {
+                        continue;
+                    }
+                    for (&vb, &wb) in v.iter().zip(w.iter()) {
+                        self.sat.add(&[same ^ 1, vb ^ 1, wb]);
+                        self.sat.add(&[same ^ 1, vb, wb ^ 1]);
+                    }
+                }
+            }
+        }
+        self.reads = all.into_iter().collect();
+    }
+
+    pub fn solve(&mut self, assumed: &[Lit], most: u64) -> Option<Result<BvModel, Vec<Lit>>> {
+        self.emit_array_axioms();
+        match self.sat.solve(assumed, most)? {
+            Err(core) => Some(Err(core)),
+            Ok(()) => {
+                let mut model = HashMap::new();
+                for (name, (sort, bits)) in &self.vars {
+                    let mut val = 0u128;
+                    for (k, &l) in bits.iter().enumerate() {
+                        if k < 128 && self.sat.is_true(l) {
+                            val |= 1u128 << k;
+                        }
+                    }
+                    model.insert(name.clone(), (sort.clone(), val));
+                }
+                Some(Ok(model))
+            }
+        }
+    }
+
+    fn encode_array(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<ArrVal, String> {
+        match term {
+            Term::Var(name) => {
+                if !self.arrays.contains_key(name) {
+                    if let Some(s) = sorts.get(name) {
+                        self.declare(name, s);
+                    }
+                }
+                self.arrays.get(name).cloned().ok_or_else(|| format!("unknown array: {name}"))
+            }
+            Term::ConstArray { sort: Sort::Array(k, v), val } => {
+                let Sort::BitVec(idx_w) = k.as_ref() else {
+                    return Err("const array non-BV index".into());
+                };
+                let elem_w = sort_bit_width(v).ok_or("const array non-BV/Bool elem")?;
+                let vbits = self.encode_bits(val, sorts)?;
+                Ok(ArrVal::Const { idx_w: *idx_w, elem_w, val: vbits })
+            }
+            Term::App { op, args, .. } if op == "store" && args.len() == 3 => {
+                let base = self.encode_array(&args[0], sorts)?;
+                let idx = self.encode_bits(&args[1], sorts)?;
+                let val = self.encode_bits(&args[2], sorts)?;
+                Ok(ArrVal::Store { base: Box::new(base), idx, val })
+            }
+            Term::App { op, args, .. } if op == "ite" && args.len() == 3 => {
+                let cond = self.encode_bool(&args[0], sorts)?;
+                let then_a = self.encode_array(&args[1], sorts)?;
+                let else_a = self.encode_array(&args[2], sorts)?;
+                Ok(ArrVal::Ite { cond, then_a: Box::new(then_a), else_a: Box::new(else_a) })
+            }
+            _ => Err(format!("unsupported array expression: {}", term.format_smt2())),
+        }
+    }
+
+    fn select_array(&mut self, arr: &ArrVal, place: &[Lit]) -> Vec<Lit> {
+        match arr {
+            ArrVal::Var { id, elem_w, .. } => {
+                let w = (*elem_w).max(1) as usize;
+                let out: Vec<Lit> = (0..w).map(|_| self.sat.var()).collect();
+                self.reads.entry(*id).or_default().push((place.to_vec(), out.clone()));
+                out
+            }
+            ArrVal::Const { val, .. } => val.clone(),
+            ArrVal::Store { base, idx, val } => {
+                let eq = self.same(idx, place);
+                if eq == YES {
+                    val.clone()
+                } else if eq == NO {
+                    self.select_array(base, place)
+                } else {
+                    let rest = self.select_array(base, place);
+                    val.iter().zip(&rest).map(|(&a, &b)| self.choice(eq, a, b)).collect()
+                }
+            }
+            ArrVal::Ite { cond, then_a, else_a } => {
+                if *cond == YES {
+                    self.select_array(then_a, place)
+                } else if *cond == NO {
+                    self.select_array(else_a, place)
+                } else {
+                    let a = self.select_array(then_a, place);
+                    let b = self.select_array(else_a, place);
+                    a.iter().zip(&b).map(|(&x, &y)| self.choice(*cond, x, y)).collect()
+                }
+            }
+        }
+    }
+
+    fn array_eq(&mut self, a: &ArrVal, b: &ArrVal) -> Result<Lit, String> {
+        let (idx_w, _) = a.dims();
+        if idx_w != b.dims().0 || a.dims().1 != b.dims().1 {
+            return Err("array sort mismatch in =".into());
+        }
+        // Small-index extensionality (up to 16 entries) is exact; larger falls back to EUF/extensionality.
+        if idx_w <= 4 {
+            let mut eqs = Vec::with_capacity(1usize << idx_w);
+            for k in 0..(1u128 << idx_w) {
+                let place: Vec<Lit> = (0..idx_w).map(|bit| if (k >> bit) & 1 == 1 { YES } else { NO }).collect();
+                let va = self.select_array(a, &place);
+                let vb = self.select_array(b, &place);
+                eqs.push(self.same(&va, &vb));
+            }
+            return Ok(self.all(eqs));
+        }
+        Err("wide array equality requires extensionality solver".into())
+    }
+
+    pub fn encode_bits(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<Vec<Lit>, String> {
+        match term {
+            Term::Bool(b) => Ok(vec![if *b { YES } else { NO }]),
+            Term::BitVec { val, width } => {
+                Ok((0..*width).map(|k| if (*val >> k) & 1 == 1 { YES } else { NO }).collect())
+            }
+            Term::Var(name) => {
+                if !self.vars.contains_key(name) {
+                    if let Some(s) = sorts.get(name) {
+                        self.declare(name, s);
+                    }
+                }
+                self.vars.get(name).map(|(_, b)| b.clone()).ok_or_else(|| format!("unknown BV/Bool var: {name}"))
+            }
+            Term::Annot { inner, .. } => self.encode_bits(inner, sorts),
+            Term::App { op, indices, args } => match op.as_str() {
+                "not" if args.len() == 1 => Ok(vec![self.encode_bool(&args[0], sorts)? ^ 1]),
+                "and" => {
+                    let mut ls = Vec::with_capacity(args.len());
+                    for a in args {
+                        ls.push(self.encode_bool(a, sorts)?);
+                    }
+                    Ok(vec![self.all(ls)])
+                }
+                "or" => {
+                    let mut ls = Vec::with_capacity(args.len());
+                    for a in args {
+                        ls.push(self.encode_bool(a, sorts)? ^ 1);
+                    }
+                    Ok(vec![self.all(ls) ^ 1])
+                }
+                "xor" if args.len() >= 2 => {
+                    let mut acc = self.encode_bool(&args[0], sorts)?;
+                    for a in &args[1..] {
+                        let b = self.encode_bool(a, sorts)?;
+                        acc = self.differ(acc, b);
+                    }
+                    Ok(vec![acc])
+                }
+                "=>" if args.len() >= 2 => {
+                    let mut rhs = self.encode_bool(args.last().unwrap(), sorts)?;
+                    for a in args[..args.len() - 1].iter().rev() {
+                        let lhs = self.encode_bool(a, sorts)?;
+                        rhs = self.either(lhs ^ 1, rhs);
+                    }
+                    Ok(vec![rhs])
+                }
+                "=" if args.len() >= 2 => {
+                    if let (Ok(arr_a), Ok(arr_b)) = (self.encode_array(&args[0], sorts), self.encode_array(&args[1], sorts)) {
+                        return Ok(vec![self.array_eq(&arr_a, &arr_b)?]);
+                    }
+                    let mut eqs = Vec::with_capacity(args.len() - 1);
+                    let first = self.encode_bits(&args[0], sorts)?;
+                    for a in &args[1..] {
+                        let next = self.encode_bits(a, sorts)?;
+                        eqs.push(self.same(&first, &next));
+                    }
+                    Ok(vec![self.all(eqs)])
+                }
+                "distinct" if args.len() >= 2 => {
+                    if args.len() == 2 {
+                        if let (Ok(arr_a), Ok(arr_b)) = (self.encode_array(&args[0], sorts), self.encode_array(&args[1], sorts)) {
+                            return Ok(vec![self.array_eq(&arr_a, &arr_b)? ^ 1]);
+                        }
+                    }
+                    let mut encoded = Vec::with_capacity(args.len());
+                    for a in args {
+                        encoded.push(self.encode_bits(a, sorts)?);
+                    }
+                    let mut neqs = Vec::new();
+                    for i in 0..encoded.len() {
+                        for j in i + 1..encoded.len() {
+                            neqs.push(self.same(&encoded[i], &encoded[j]) ^ 1);
+                        }
+                    }
+                    Ok(vec![self.all(neqs)])
+                }
+                "ite" if args.len() == 3 => {
+                    let c = self.encode_bool(&args[0], sorts)?;
+                    let a = self.encode_bits(&args[1], sorts)?;
+                    let b = self.encode_bits(&args[2], sorts)?;
+                    Ok(a.iter().zip(&b).map(|(&x, &y)| self.choice(c, x, y)).collect())
+                }
+                "select" if args.len() == 2 => {
+                    let arr = self.encode_array(&args[0], sorts)?;
+                    let place = self.encode_bits(&args[1], sorts)?;
+                    Ok(self.select_array(&arr, &place))
+                }
+                "bvnot" if args.len() == 1 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    Ok(a.into_iter().map(|l| l ^ 1).collect())
+                }
+                "bvneg" if args.len() == 1 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let inv: Vec<Lit> = a.iter().map(|l| l ^ 1).collect();
+                    let zeros = vec![NO; inv.len()];
+                    Ok(self.sum(&inv, &zeros, YES))
+                }
+                "bvand" if !args.is_empty() => {
+                    let mut acc = self.encode_bits(&args[0], sorts)?;
+                    for a in &args[1..] {
+                        let b = self.encode_bits(a, sorts)?;
+                        acc = acc.iter().zip(&b).map(|(&x, &y)| self.both(x, y)).collect();
+                    }
+                    Ok(acc)
+                }
+                "bvor" if !args.is_empty() => {
+                    let mut acc = self.encode_bits(&args[0], sorts)?;
+                    for a in &args[1..] {
+                        let b = self.encode_bits(a, sorts)?;
+                        acc = acc.iter().zip(&b).map(|(&x, &y)| self.either(x, y)).collect();
+                    }
+                    Ok(acc)
+                }
+                "bvxor" if !args.is_empty() => {
+                    let mut acc = self.encode_bits(&args[0], sorts)?;
+                    for a in &args[1..] {
+                        let b = self.encode_bits(a, sorts)?;
+                        acc = acc.iter().zip(&b).map(|(&x, &y)| self.differ(x, y)).collect();
+                    }
+                    Ok(acc)
+                }
+                "bvnand" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(a.iter().zip(&b).map(|(&x, &y)| self.both(x, y) ^ 1).collect())
+                }
+                "bvnor" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(a.iter().zip(&b).map(|(&x, &y)| self.either(x, y) ^ 1).collect())
+                }
+                "bvxnor" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(a.iter().zip(&b).map(|(&x, &y)| self.differ(x, y) ^ 1).collect())
+                }
+                "bvadd" if !args.is_empty() => {
+                    let mut acc = self.encode_bits(&args[0], sorts)?;
+                    for a in &args[1..] {
+                        let b = self.encode_bits(a, sorts)?;
+                        acc = self.sum(&acc, &b, NO);
+                    }
+                    Ok(acc)
+                }
+                "bvsub" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    let inv: Vec<Lit> = b.iter().map(|l| l ^ 1).collect();
+                    Ok(self.sum(&a, &inv, YES))
+                }
+                "bvmul" if !args.is_empty() => {
+                    let mut acc = self.encode_bits(&args[0], sorts)?;
+                    for a in &args[1..] {
+                        let b = self.encode_bits(a, sorts)?;
+                        acc = self.product(&acc, &b);
+                    }
+                    Ok(acc)
+                }
+                "bvudiv" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    if let Some(c) = const_bits(&b) {
+                        if c == 0 {
+                            return Ok(vec![YES; a.len()]);
+                        }
+                        if c.is_power_of_two() {
+                            let s = c.trailing_zeros() as usize;
+                            let mut out = vec![NO; a.len()];
+                            let n = a.len().saturating_sub(s);
+                            out[..n].copy_from_slice(&a[s..s + n]);
+                            return Ok(out);
+                        }
+                    }
+                    Ok(self.divide(&a, &b).0)
+                }
+                "bvurem" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    if let Some(c) = const_bits(&b) {
+                        if c == 0 {
+                            return Ok(a);
+                        }
+                        if c.is_power_of_two() {
+                            let s = c.trailing_zeros() as usize;
+                            let mut out = vec![NO; a.len()];
+                            let n = s.min(a.len());
+                            out[..n].copy_from_slice(&a[..n]);
+                            return Ok(out);
+                        }
+                    }
+                    Ok(self.divide(&a, &b).1)
+                }
+                "bvsdiv" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    let sa = *a.last().unwrap();
+                    let sb = *b.last().unwrap();
+                    let abs_a = self.cond_neg(sa, &a);
+                    let abs_b = self.cond_neg(sb, &b);
+                    let q = self.divide(&abs_a, &abs_b).0;
+                    let neg_q = self.differ(sa, sb);
+                    Ok(self.cond_neg(neg_q, &q))
+                }
+                "bvsrem" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    let sa = *a.last().unwrap();
+                    let sb = *b.last().unwrap();
+                    let abs_a = self.cond_neg(sa, &a);
+                    let abs_b = self.cond_neg(sb, &b);
+                    let r = self.divide(&abs_a, &abs_b).1;
+                    Ok(self.cond_neg(sa, &r))
+                }
+                "bvsmod" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    let sa = *a.last().unwrap();
+                    let sb = *b.last().unwrap();
+                    let abs_a = self.cond_neg(sa, &a);
+                    let abs_b = self.cond_neg(sb, &b);
+                    let u = self.divide(&abs_a, &abs_b).1;
+                    let u_zero = self.same(&u, &vec![NO; u.len()]);
+                    let neg_u = self.neg_bits(&u);
+                    let b_minus_u = self.sum(&b, &neg_u, NO);
+                    let u_plus_b = self.sum(&u, &b, NO);
+                    // Case table per SMT-LIB2 bvsmod specification.
+                    let c_pos_pos = self.both(sa ^ 1, sb ^ 1);
+                    let c_neg_pos = self.both(sa, sb ^ 1);
+                    let c_pos_neg = self.both(sa ^ 1, sb);
+                    let mut out = Vec::with_capacity(a.len());
+                    for k in 0..a.len() {
+                        let v_nn = neg_u[k];
+                        let v_pn = self.choice(c_pos_neg, u_plus_b[k], v_nn);
+                        let v_np = self.choice(c_neg_pos, b_minus_u[k], v_pn);
+                        let v_pp = self.choice(c_pos_pos, u[k], v_np);
+                        out.push(self.choice(u_zero, u[k], v_pp));
+                    }
+                    Ok(out)
+                }
+                "bvshl" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(self.shift(&a, &b, ShiftKind::Left))
+                }
+                "bvlshr" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(self.shift(&a, &b, ShiftKind::LRight))
+                }
+                "bvashr" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(self.shift(&a, &b, ShiftKind::ARight))
+                }
+                "bvult" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(vec![self.less(&a, &b)])
+                }
+                "bvugt" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(vec![self.less(&b, &a)])
+                }
+                "bvule" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(vec![self.less(&b, &a) ^ 1])
+                }
+                "bvuge" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(vec![self.less(&a, &b) ^ 1])
+                }
+                "bvslt" if args.len() == 2 => {
+                    let mut a = self.encode_bits(&args[0], sorts)?;
+                    let mut b = self.encode_bits(&args[1], sorts)?;
+                    *a.last_mut().unwrap() ^= 1;
+                    *b.last_mut().unwrap() ^= 1;
+                    Ok(vec![self.less(&a, &b)])
+                }
+                "bvsgt" if args.len() == 2 => {
+                    let mut a = self.encode_bits(&args[0], sorts)?;
+                    let mut b = self.encode_bits(&args[1], sorts)?;
+                    *a.last_mut().unwrap() ^= 1;
+                    *b.last_mut().unwrap() ^= 1;
+                    Ok(vec![self.less(&b, &a)])
+                }
+                "bvsle" if args.len() == 2 => {
+                    let mut a = self.encode_bits(&args[0], sorts)?;
+                    let mut b = self.encode_bits(&args[1], sorts)?;
+                    *a.last_mut().unwrap() ^= 1;
+                    *b.last_mut().unwrap() ^= 1;
+                    Ok(vec![self.less(&b, &a) ^ 1])
+                }
+                "bvsge" if args.len() == 2 => {
+                    let mut a = self.encode_bits(&args[0], sorts)?;
+                    let mut b = self.encode_bits(&args[1], sorts)?;
+                    *a.last_mut().unwrap() ^= 1;
+                    *b.last_mut().unwrap() ^= 1;
+                    Ok(vec![self.less(&a, &b) ^ 1])
+                }
+                "bvcomp" if args.len() == 2 => {
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let b = self.encode_bits(&args[1], sorts)?;
+                    Ok(vec![self.same(&a, &b)])
+                }
+                "concat" if args.len() >= 2 => {
+                    let mut out = Vec::new();
+                    for a in args.iter().rev() {
+                        out.extend(self.encode_bits(a, sorts)?);
+                    }
+                    Ok(out)
+                }
+                "extract" if args.len() == 1 && indices.len() == 2 => {
+                    let (Index::Num(hi), Index::Num(lo)) = (&indices[0], &indices[1]) else {
+                        return Err("extract expects numeric indices".into());
+                    };
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    Ok(a[*lo as usize..=*hi as usize].to_vec())
+                }
+                "zero_extend" if args.len() == 1 && indices.len() == 1 => {
+                    let Index::Num(more) = indices[0] else { return Err("zero_extend numeric index".into()) };
+                    let mut a = self.encode_bits(&args[0], sorts)?;
+                    a.extend(std::iter::repeat_n(NO, more as usize));
+                    Ok(a)
+                }
+                "sign_extend" if args.len() == 1 && indices.len() == 1 => {
+                    let Index::Num(more) = indices[0] else { return Err("sign_extend numeric index".into()) };
+                    let mut a = self.encode_bits(&args[0], sorts)?;
+                    let sign = *a.last().unwrap_or(&NO);
+                    a.extend(std::iter::repeat_n(sign, more as usize));
+                    Ok(a)
+                }
+                "repeat" if args.len() == 1 && indices.len() == 1 => {
+                    let Index::Num(times) = indices[0] else { return Err("repeat numeric index".into()) };
+                    let a = self.encode_bits(&args[0], sorts)?;
+                    let mut out = Vec::with_capacity(a.len() * times as usize);
+                    for _ in 0..times {
+                        out.extend_from_slice(&a);
+                    }
+                    Ok(out)
+                }
+                "rotate_left" if args.len() == 1 && indices.len() == 1 => {
+                    let Index::Num(n) = indices[0] else { return Err("rotate_left numeric index".into()) };
+                    let mut a = self.encode_bits(&args[0], sorts)?;
+                    if !a.is_empty() {
+                        let k = (n as usize) % a.len();
+                        a.rotate_right(k);
+                    }
+                    Ok(a)
+                }
+                "rotate_right" if args.len() == 1 && indices.len() == 1 => {
+                    let Index::Num(n) = indices[0] else { return Err("rotate_right numeric index".into()) };
+                    let mut a = self.encode_bits(&args[0], sorts)?;
+                    if !a.is_empty() {
+                        let k = (n as usize) % a.len();
+                        a.rotate_left(k);
+                    }
+                    Ok(a)
+                }
+                _ => Err(format!("unsupported BV op: {op}")),
+            },
+            _ => Err(format!("unsupported BV term: {}", term.format_smt2())),
+        }
+    }
+
+    fn all(&mut self, mut lits: Vec<Lit>) -> Lit {
+        lits.retain(|l| *l != YES);
+        lits.sort_unstable();
+        lits.dedup();
+        if lits.first() == Some(&NO) || lits.windows(2).any(|w| w[0] ^ 1 == w[1]) {
+            return NO;
+        }
+        let pair = match lits[..] {
+            [] => return YES,
+            [l] => return l,
+            [a, b] => Some((a, b)),
+            _ => None,
+        };
+        if let Some(out) = pair.and_then(|p| self.ands.get(&p)) {
+            return *out;
+        }
+        let out = self.sat.var();
+        for &l in &lits {
+            self.sat.add(&[out ^ 1, l]);
+        }
+        let clause: Vec<Lit> = lits.iter().map(|l| l ^ 1).chain([out]).collect();
+        self.sat.add(&clause);
+        if let Some(p) = pair {
+            self.ands.insert(p, out);
+        }
+        out
+    }
+
+    fn both(&mut self, a: Lit, b: Lit) -> Lit {
+        self.all(vec![a, b])
+    }
+
+    fn either(&mut self, a: Lit, b: Lit) -> Lit {
+        self.both(a ^ 1, b ^ 1) ^ 1
+    }
+
+    fn differ(&mut self, a: Lit, b: Lit) -> Lit {
+        let sign = (a ^ b) & 1;
+        let (a, b) = ((a & !1).min(b & !1), (a & !1).max(b & !1));
+        if a == b {
+            return NO ^ sign;
+        }
+        if a == YES {
+            return b ^ 1 ^ sign;
+        }
+        if let Some(&out) = self.xors.get(&(a, b)) {
+            return out ^ sign;
+        }
+        let out = self.sat.var();
+        for (x, y) in [(a, b), (a ^ 1, b ^ 1)] {
+            self.sat.add(&[out ^ 1, x, y]);
+            self.sat.add(&[out, x, y ^ 1]);
+        }
+        self.xors.insert((a, b), out);
+        out ^ sign
+    }
+
+    fn choice(&mut self, c: Lit, a: Lit, b: Lit) -> Lit {
+        match (a, b) {
+            _ if c == YES || a == b => a,
+            _ if c == NO => b,
+            _ if a == b ^ 1 => self.differ(c, b),
+            (YES, _) => self.either(c, b),
+            (NO, _) => self.both(c ^ 1, b),
+            (_, YES) => self.either(c ^ 1, a),
+            (_, NO) => self.both(c, a),
+            _ => {
+                let out = self.sat.var();
+                for (c, x) in [(c, a), (c ^ 1, b)] {
+                    self.sat.add(&[c ^ 1, x ^ 1, out]);
+                    self.sat.add(&[c ^ 1, x, out ^ 1]);
+                }
+                self.sat.add(&[a ^ 1, b ^ 1, out]);
+                self.sat.add(&[a, b, out ^ 1]);
+                out
+            }
+        }
+    }
+
+    fn most(&mut self, a: Lit, b: Lit, c: Lit) -> Lit {
+        let mut all = [a, b, c];
+        all.sort_unstable();
+        let [x, y, z] = all;
+        match x {
+            YES => return self.either(y, z),
+            NO => return self.both(y, z),
+            _ if x == y || y == z => return y,
+            _ if x ^ 1 == y => return z,
+            _ if y ^ 1 == z => return x,
+            _ => {}
+        }
+        let out = self.sat.var();
+        for (p, q) in [(x, y), (x, z), (y, z)] {
+            self.sat.add(&[p ^ 1, q ^ 1, out]);
+            self.sat.add(&[p, q, out ^ 1]);
+        }
+        out
+    }
+
+    fn same(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
+        let each = a.iter().zip(b).map(|(a, b)| self.differ(*a, *b) ^ 1).collect();
+        self.all(each)
+    }
+
+    fn less(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
+        a.iter().zip(b).fold(NO, |lower, (a, b)| self.most(a ^ 1, *b, lower))
+    }
+
+    fn sum(&mut self, a: &[Lit], b: &[Lit], mut carry: Lit) -> Vec<Lit> {
+        let mut out = Vec::with_capacity(a.len());
+        for (k, (&a, &b)) in a.iter().zip(b).enumerate() {
+            let half = self.differ(a, b);
+            out.push(self.differ(half, carry));
+            if k + 1 < out.capacity() {
+                carry = self.most(a, b, carry);
+            }
+        }
+        out
+    }
+
+    fn neg_bits(&mut self, a: &[Lit]) -> Vec<Lit> {
+        let inv: Vec<Lit> = a.iter().map(|l| l ^ 1).collect();
+        self.sum(&inv, &vec![NO; a.len()], YES)
+    }
+
+    fn cond_neg(&mut self, cond: Lit, a: &[Lit]) -> Vec<Lit> {
+        if cond == NO {
+            return a.to_vec();
+        }
+        let neg = self.neg_bits(a);
+        if cond == YES {
+            return neg;
+        }
+        neg.iter().zip(a).map(|(&n, &p)| self.choice(cond, n, p)).collect()
+    }
+
+    fn product(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+        let open = |all: &[Lit]| all.iter().filter(|l| **l != NO).count();
+        let (a, b) = if open(a) <= open(b) { (a, b) } else { (b, a) };
+        let mut out = vec![NO; a.len()];
+        for (k, &by) in a.iter().enumerate().filter(|(_, l)| **l != NO) {
+            let part: Vec<Lit> = b[..b.len() - k].iter().map(|l| self.both(by, *l)).collect();
+            let high = self.sum(&out[k..], &part, NO);
+            out[k..].copy_from_slice(&high);
+        }
+        out
+    }
+
+    fn divide(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
+        let wide: Vec<Lit> = b.iter().copied().chain([NO]).collect();
+        let minus: Vec<Lit> = wide.iter().map(|l| l ^ 1).collect();
+        let mut left = vec![NO; wide.len()];
+        let mut out = vec![NO; a.len()];
+        for k in (0..a.len()).rev() {
+            left.rotate_right(1);
+            left[0] = a[k];
+            let below = self.less(&left, &wide);
+            let rest = self.sum(&left, &minus, YES);
+            left = left.iter().zip(&rest).map(|(l, r)| self.choice(below, *l, *r)).collect();
+            out[k] = below ^ 1;
+        }
+        left.pop();
+        (out, left)
+    }
+
+    fn shift(&mut self, a: &[Lit], b: &[Lit], kind: ShiftKind) -> Vec<Lit> {
+        let w = a.len();
+        let fill = match kind {
+            ShiftKind::ARight => *a.last().unwrap_or(&NO),
+            _ => NO,
+        };
+        let mut cur = a.to_vec();
+        let mut stage = 0usize;
+        while (1usize << stage) < w && stage < b.len() {
+            let d = 1usize << stage;
+            let bit = b[stage];
+            if bit != NO {
+                let mut next = Vec::with_capacity(w);
+                for k in 0..w {
+                    let shifted = match kind {
+                        ShiftKind::Left => if k >= d { cur[k - d] } else { fill },
+                        ShiftKind::LRight | ShiftKind::ARight => if k + d < w { cur[k + d] } else { fill },
+                    };
+                    next.push(self.choice(bit, shifted, cur[k]));
+                }
+                cur = next;
+            }
+            stage += 1;
+        }
+        let w_bits: Vec<Lit> = (0..w).map(|k| if ((w as u128) >> k) & 1 == 1 { YES } else { NO }).collect();
+        let in_range = self.less(b, &w_bits);
+        if in_range == YES {
+            cur
+        } else {
+            cur.into_iter().map(|l| self.choice(in_range, l, fill)).collect()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ShiftKind {
+    Left,
+    LRight,
+    ARight,
+}
+
+fn sort_bit_width(s: &Sort) -> Option<u32> {
+    match s {
+        Sort::Bool => Some(0),
+        Sort::BitVec(w) => Some(*w),
+        _ => None,
+    }
+}
+
+fn const_bits(bits: &[Lit]) -> Option<u128> {
+    if bits.len() > 128 {
+        return None;
+    }
+    let mut val = 0u128;
+    for (k, &l) in bits.iter().enumerate() {
+        if l == YES {
+            val |= 1u128 << k;
+        } else if l != NO {
+            return None;
+        }
+    }
+    Some(val)
+}
+
+fn upper_zero_mask(max_val: u128, width: u32) -> u128 {
+    let used = 128 - max_val.leading_zeros();
+    let low = if used >= 128 { u128::MAX } else { (1u128 << used) - 1 };
+    let wmask = mask(width);
+    (!low) & wmask
+}

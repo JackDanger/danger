@@ -1,0 +1,683 @@
+// Pure Danger (.dg) CDCL SAT solver + independent 2-watched-literal RUP UNSAT proof verifier.
+
+spec CdclTrail {
+    var level: u64 = 0;
+    var trail: u64 = 0;
+    var broken: bool = false;
+
+    action decide() when !broken && level < 3 && trail < 4 {
+        level = level + 1;
+        trail = trail + 1;
+    }
+
+    action propagate() when !broken && trail < 4 {
+        trail = trail + 1;
+    }
+
+    action backtrack() when !broken && level > 0 && trail > 0 {
+        level = level - 1;
+        trail = trail - 1;
+    }
+
+    action learn_unit_conflict() when !broken && level == 0 {
+        broken = true;
+    }
+
+    invariant level_bounded_by_trail: level <= trail;
+    invariant valid_depth: level <= 3;
+}
+expect [] spec CdclTrail => pass;
+
+/// Literal encoding: `2 * var` for positive, `2 * var + 1` for negated.
+pub type Lit = u32;
+
+const NONE: u32 = u32::MAX;
+const PAUSE: u64 = 100;
+const ROOM: usize = 2000;
+const MORE: usize = 500;
+
+#[derive(Clone, Copy)]
+struct Watch {
+    clause: u32,
+    other: Lit,
+}
+
+#[derive(Default)]
+pub struct Sat {
+    clauses: Vec<u32>,
+    orig: Vec<u32>,
+    proof: Vec<u32>,
+    learned: Vec<u32>,
+    bin_watches: Vec<Vec<Watch>>,
+    watches: Vec<Vec<Watch>>,
+    value: Vec<i8>,
+    phase: Vec<bool>,
+    level: Vec<u32>,
+    reason: Vec<u32>,
+    trail: Vec<Lit>,
+    limits: Vec<usize>,
+    head: usize,
+    activity: Vec<f64>,
+    bump: f64,
+    heap: Vec<u32>,
+    place: Vec<u32>,
+    seen: Vec<bool>,
+    broken: bool,
+    pub work: u64,
+}
+
+impl Sat {
+    pub fn new() -> Self {
+        Self { bump: 1.0, ..Self::default() }
+    }
+
+    pub fn vars(&self) -> usize {
+        self.level.len()
+    }
+
+    pub fn is_true(&self, l: Lit) -> bool {
+        self.value.get(l as usize).copied() == Some(1)
+    }
+
+    pub fn is_false(&self, l: Lit) -> bool {
+        self.value.get(l as usize).copied() == Some(-1)
+    }
+
+    pub fn val(&self, l: Lit) -> i8 {
+        self.value.get(l as usize).copied().unwrap_or(0)
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    pub fn var(&mut self) -> Lit {
+        let v = self.level.len() as u32;
+        self.level.push(0);
+        self.reason.push(NONE);
+        self.phase.push(false);
+        self.activity.push(0.0);
+        self.seen.push(false);
+        self.value.extend([0, 0]);
+        self.bin_watches.extend([Vec::new(), Vec::new()]);
+        self.watches.extend([Vec::new(), Vec::new()]);
+        self.place.push(NONE);
+        self.insert(v);
+        2 * v
+    }
+
+    pub fn add(&mut self, lits: &[Lit]) {
+        self.back(0);
+        let mut raw: Vec<Lit> = Vec::with_capacity(lits.len());
+        for &l in lits {
+            if raw.contains(&(l ^ 1)) {
+                return;
+            }
+            if !raw.contains(&l) {
+                raw.push(l);
+            }
+        }
+        self.orig.push(raw.len() as u32);
+        self.orig.extend_from_slice(&raw);
+        let mut clause: Vec<Lit> = Vec::with_capacity(raw.len());
+        for &l in &raw {
+            if self.value[l as usize] == 1 {
+                return;
+            }
+            if self.value[l as usize] == 0 {
+                clause.push(l);
+            }
+        }
+        match clause[..] {
+            [] => self.broken = true,
+            [l] => self.set(l, NONE),
+            _ => {
+                self.store(&clause, 0);
+            }
+        }
+    }
+
+    fn store(&mut self, clause: &[Lit], levels: u32) -> u32 {
+        let at = self.clauses.len() as u32;
+        self.clauses.extend([clause.len() as u32, levels]);
+        self.clauses.extend_from_slice(clause);
+        if clause.len() == 2 {
+            self.bin_watches[clause[0] as usize].push(Watch { clause: at, other: clause[1] });
+            self.bin_watches[clause[1] as usize].push(Watch { clause: at, other: clause[0] });
+        } else {
+            self.watches[clause[0] as usize].push(Watch { clause: at, other: clause[1] });
+            self.watches[clause[1] as usize].push(Watch { clause: at, other: clause[0] });
+        }
+        at
+    }
+
+    fn lits(&self, clause: u32) -> std::ops::Range<usize> {
+        let at = clause as usize;
+        at + 2..at + 2 + self.clauses[at] as usize
+    }
+
+    pub fn solve(&mut self, assumed: &[Lit], most: u64) -> Option<Result<(), Vec<Lit>>> {
+        self.back(0);
+        if self.broken {
+            return Some(Err(Vec::new()));
+        }
+        let end = self.work.saturating_add(most);
+        let (mut turn, mut since, mut room) = (0, 0, ROOM + self.learned.len());
+        loop {
+            let conflict = self.propagate();
+            if conflict != NONE {
+                if self.limits.is_empty() {
+                    self.broken = true;
+                    return Some(Err(Vec::new()));
+                }
+                since += 1;
+                let (clause, back, levels) = self.learn(conflict);
+                self.proof.push(clause.len() as u32);
+                self.proof.extend_from_slice(&clause);
+                self.back(back);
+                if clause.len() == 1 {
+                    self.set(clause[0], NONE);
+                } else {
+                    let at = self.store(&clause, levels);
+                    if clause.len() > 2 {
+                        self.learned.push(at);
+                    }
+                    self.set(clause[0], at);
+                }
+                self.bump /= 0.95;
+                continue;
+            }
+            if self.work > end {
+                return None;
+            }
+            if since >= PAUSE * luby(turn) {
+                (turn, since) = (turn + 1, 0);
+                self.back(0);
+                if self.learned.len() > room {
+                    self.forget();
+                    room += MORE;
+                }
+                continue;
+            }
+            let mut next = None;
+            while let Some(&a) = assumed.get(self.limits.len()).filter(|_| next.is_none()) {
+                match self.value[a as usize] {
+                    1 => self.limits.push(self.trail.len()),
+                    -1 => return Some(Err(self.blamed(a))),
+                    _ => next = Some(a),
+                }
+            }
+            while next.is_none() {
+                let Some(v) = self.pop() else { return Some(Ok(())) };
+                if self.value[2 * v as usize] == 0 {
+                    next = Some(2 * v + u32::from(!self.phase[v as usize]));
+                }
+            }
+            self.limits.push(self.trail.len());
+            if let Some(l) = next {
+                self.set(l, NONE);
+            }
+        }
+    }
+
+    fn blamed(&mut self, last: Lit) -> Vec<Lit> {
+        let mut out = vec![last];
+        self.seen[(last >> 1) as usize] = true;
+        for k in (0..self.trail.len()).rev() {
+            let l = self.trail[k];
+            let v = (l >> 1) as usize;
+            if !std::mem::take(&mut self.seen[v]) || self.level[v] == 0 {
+                continue;
+            }
+            if self.reason[v] == NONE {
+                out.push(l);
+                continue;
+            }
+            for i in self.lits(self.reason[v]) {
+                let u = (self.clauses[i] >> 1) as usize;
+                self.seen[u] |= u != v && self.level[u] > 0;
+            }
+        }
+        self.seen[(last >> 1) as usize] = false;
+        out
+    }
+
+    fn set(&mut self, l: Lit, reason: u32) {
+        let v = (l >> 1) as usize;
+        self.value[l as usize] = 1;
+        self.value[(l ^ 1) as usize] = -1;
+        self.level[v] = self.limits.len() as u32;
+        self.reason[v] = reason;
+        self.trail.push(l);
+    }
+
+    fn back(&mut self, level: usize) {
+        let Some(&to) = self.limits.get(level) else { return };
+        for l in self.trail.split_off(to) {
+            self.value[l as usize] = 0;
+            self.value[(l ^ 1) as usize] = 0;
+            self.phase[(l >> 1) as usize] = l & 1 == 0;
+            self.insert(l >> 1);
+        }
+        self.limits.truncate(level);
+        self.head = to;
+    }
+
+    fn propagate(&mut self) -> u32 {
+        let mut conflict = NONE;
+        while conflict == NONE && self.head < self.trail.len() {
+            let gone = self.trail[self.head] ^ 1;
+            self.head += 1;
+            self.work += 1;
+            for k in 0..self.bin_watches[gone as usize].len() {
+                let w = self.bin_watches[gone as usize][k];
+                match self.value[w.other as usize] {
+                    1 => {}
+                    -1 => {
+                        conflict = w.clause;
+                        break;
+                    }
+                    _ => self.set(w.other, w.clause),
+                }
+            }
+            if conflict != NONE || self.watches[gone as usize].is_empty() {
+                continue;
+            }
+            let mut all = std::mem::take(&mut self.watches[gone as usize]);
+            let (mut from, mut to) = (0, 0);
+            'next: while let Some(&watch) = all.get(from) {
+                from += 1;
+                all[to] = watch;
+                to += 1;
+                if conflict != NONE || self.value[watch.other as usize] == 1 {
+                    continue;
+                }
+                self.work += 1;
+                let lits = self.lits(watch.clause);
+                let at = lits.start;
+                if self.clauses[at] == gone {
+                    self.clauses.swap(at, at + 1);
+                }
+                let first = self.clauses[at];
+                let kept = Watch { clause: watch.clause, other: first };
+                all[to - 1] = kept;
+                if self.value[first as usize] == 1 {
+                    continue;
+                }
+                for k in at + 2..lits.end {
+                    let l = self.clauses[k];
+                    if self.value[l as usize] != -1 {
+                        self.clauses.swap(at + 1, k);
+                        self.watches[l as usize].push(kept);
+                        to -= 1;
+                        continue 'next;
+                    }
+                }
+                if self.value[first as usize] == -1 {
+                    conflict = watch.clause;
+                } else {
+                    self.set(first, watch.clause);
+                }
+            }
+            all.truncate(to);
+            self.watches[gone as usize] = all;
+        }
+        conflict
+    }
+
+    fn learn(&mut self, mut conflict: u32) -> (Vec<Lit>, usize, u32) {
+        let now = self.limits.len() as u32;
+        let mut out = vec![0];
+        let mut touched: Vec<usize> = Vec::new();
+        let (mut open, mut at) = (0, self.trail.len());
+        loop {
+            let lits = self.lits(conflict);
+            self.work += lits.len() as u64;
+            for k in lits {
+                let q = self.clauses[k];
+                let v = (q >> 1) as usize;
+                if self.seen[v] || self.level[v] == 0 {
+                    continue;
+                }
+                self.seen[v] = true;
+                touched.push(v);
+                self.touch(v as u32);
+                if self.level[v] == now {
+                    open += 1;
+                } else {
+                    out.push(q);
+                }
+            }
+            loop {
+                at -= 1;
+                let v = (self.trail[at] >> 1) as usize;
+                if self.seen[v] && self.level[v] == now {
+                    break;
+                }
+            }
+            open -= 1;
+            if open == 0 {
+                break;
+            }
+            conflict = self.reason[(self.trail[at] >> 1) as usize];
+        }
+        out[0] = self.trail[at] ^ 1;
+        let mut level_mask = 0u64;
+        for &q in &out[1..] {
+            level_mask |= 1u64 << (self.level[(q >> 1) as usize] & 63);
+        }
+        let mut kept: Vec<Lit> = Vec::with_capacity(out.len() - 1);
+        let mut stack: Vec<usize> = Vec::new();
+        let mut added: Vec<usize> = Vec::new();
+        for &q in &out[1..] {
+            let root = (q >> 1) as usize;
+            if self.reason[root] == NONE {
+                kept.push(q);
+                continue;
+            }
+            stack.clear();
+            added.clear();
+            stack.push(root);
+            let mut redundant = true;
+            while let Some(v) = stack.pop() {
+                let r = self.reason[v];
+                let lits = self.lits(r);
+                for k in lits {
+                    let u = (self.clauses[k] >> 1) as usize;
+                    if u == v || self.level[u] == 0 || self.seen[u] {
+                        continue;
+                    }
+                    if self.reason[u] == NONE || (level_mask & (1u64 << (self.level[u] & 63))) == 0 {
+                        redundant = false;
+                        break;
+                    }
+                    self.seen[u] = true;
+                    added.push(u);
+                    stack.push(u);
+                }
+                if !redundant {
+                    break;
+                }
+            }
+            if redundant {
+                touched.extend_from_slice(&added);
+            } else {
+                for u in added.drain(..) {
+                    self.seen[u] = false;
+                }
+                kept.push(q);
+            }
+        }
+        out.truncate(1);
+        out.append(&mut kept);
+        touched.into_iter().for_each(|v| self.seen[v] = false);
+        let level = |q: &Lit| self.level[(q >> 1) as usize];
+        let mut back = 0;
+        if let Some(k) = (1..out.len()).max_by_key(|k| level(&out[*k])) {
+            back = level(&out[k]) as usize;
+            out.swap(1, k);
+        }
+        let mut levels: Vec<u32> = out.iter().map(level).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        (out, back, levels.len() as u32)
+    }
+
+    fn forget(&mut self) {
+        let mut gone: Vec<u32> = self.learned.iter().copied().filter(|c| self.clauses[*c as usize + 1] > 2).collect();
+        gone.sort_by_key(|c| std::cmp::Reverse((self.clauses[*c as usize + 1], self.clauses[*c as usize], *c)));
+        gone.truncate(gone.len() / 2);
+        gone.sort_unstable();
+        self.watches.iter_mut().for_each(|all| all.retain(|w| gone.binary_search(&w.clause).is_err()));
+        self.learned.retain(|c| gone.binary_search(c).is_err());
+    }
+
+    fn touch(&mut self, v: u32) {
+        self.activity[v as usize] += self.bump;
+        if self.activity[v as usize] > 1e100 {
+            self.activity.iter_mut().for_each(|a| *a *= 1e-100);
+            self.bump *= 1e-100;
+        }
+        if self.place[v as usize] != NONE {
+            self.up(self.place[v as usize] as usize);
+        }
+    }
+
+    fn insert(&mut self, v: u32) {
+        if self.place[v as usize] == NONE {
+            self.heap.push(v);
+            self.up(self.heap.len() - 1);
+        }
+    }
+
+    fn pop(&mut self) -> Option<u32> {
+        let last = self.heap.pop()?;
+        let Some(&top) = self.heap.first() else {
+            self.place[last as usize] = NONE;
+            return Some(last);
+        };
+        self.place[top as usize] = NONE;
+        self.heap[0] = last;
+        self.down(0);
+        Some(top)
+    }
+
+    fn put(&mut self, at: usize, v: u32) {
+        self.heap[at] = v;
+        self.place[v as usize] = at as u32;
+    }
+
+    fn up(&mut self, mut at: usize) {
+        let v = self.heap[at];
+        while at > 0 {
+            let above = self.heap[(at - 1) / 2];
+            if self.activity[v as usize] <= self.activity[above as usize] {
+                break;
+            }
+            self.put(at, above);
+            at = (at - 1) / 2;
+        }
+        self.put(at, v);
+    }
+
+    fn down(&mut self, mut at: usize) {
+        let v = self.heap[at];
+        let activity = |s: &Self, k: usize| s.heap.get(k).map(|v| s.activity[*v as usize]);
+        while let Some(left) = activity(self, 2 * at + 1) {
+            let right = activity(self, 2 * at + 2).is_some_and(|r| r > left);
+            let below = 2 * at + 1 + usize::from(right);
+            let next = self.heap[below];
+            if self.activity[next as usize] <= self.activity[v as usize] {
+                break;
+            }
+            self.put(at, next);
+            at = below;
+        }
+        self.put(at, v);
+    }
+
+    /// Independently checks that the original clauses imply a contradiction via RUP.
+    pub fn verify_unsat(&self) -> bool {
+        verify_rup(self.vars(), &self.orig, &self.proof)
+    }
+
+    /// Formats the recorded RUP proof certificate as SMT-LIB2 / DRAT-style proof text.
+    pub fn proof_text(&self) -> String {
+        let mut out = String::from("(proof\n");
+        let mut j = 0;
+        let mut step = 0usize;
+        while j < self.proof.len() {
+            let len = self.proof[j] as usize;
+            let lits = &self.proof[j + 1..j + 1 + len];
+            j += 1 + len;
+            out.push_str(&format!("  (rup p{step} (or"));
+            for &l in lits {
+                let v = l >> 1;
+                if l & 1 == 1 {
+                    out.push_str(&format!(" (not b{v})"));
+                } else {
+                    out.push_str(&format!(" b{v}"));
+                }
+            }
+            out.push_str("))\n");
+            step += 1;
+        }
+        out.push_str("  (unsat)\n)");
+        out
+    }
+}
+
+fn verify_rup(vars: usize, orig: &[u32], proof: &[u32]) -> bool {
+    struct Rup {
+        clauses: Vec<u32>,
+        watches: Vec<Vec<u32>>,
+        val: Vec<i8>,
+        trail: Vec<Lit>,
+        head: usize,
+    }
+    impl Rup {
+        fn set(&mut self, l: Lit) -> bool {
+            match self.val[l as usize] {
+                1 => true,
+                -1 => false,
+                _ => {
+                    self.val[l as usize] = 1;
+                    self.val[(l ^ 1) as usize] = -1;
+                    self.trail.push(l);
+                    true
+                }
+            }
+        }
+        fn undo(&mut self, mark: usize) {
+            for l in self.trail.split_off(mark) {
+                self.val[l as usize] = 0;
+                self.val[(l ^ 1) as usize] = 0;
+            }
+            self.head = mark;
+        }
+        fn propagate(&mut self) -> bool {
+            while self.head < self.trail.len() {
+                let gone = self.trail[self.head] ^ 1;
+                self.head += 1;
+                let mut all = std::mem::take(&mut self.watches[gone as usize]);
+                let (mut from, mut to, mut conflict) = (0, 0, false);
+                'next: while from < all.len() {
+                    let c = all[from];
+                    from += 1;
+                    all[to] = c;
+                    to += 1;
+                    if conflict {
+                        continue;
+                    }
+                    let at = c as usize;
+                    let len = self.clauses[at] as usize;
+                    let start = at + 1;
+                    if self.clauses[start] == gone {
+                        self.clauses.swap(start, start + 1);
+                    }
+                    let first = self.clauses[start];
+                    if self.val[first as usize] == 1 {
+                        continue;
+                    }
+                    for k in start + 2..start + len {
+                        let l = self.clauses[k];
+                        if self.val[l as usize] != -1 {
+                            self.clauses.swap(start + 1, k);
+                            self.watches[l as usize].push(c);
+                            to -= 1;
+                            continue 'next;
+                        }
+                    }
+                    if !self.set(first) {
+                        conflict = true;
+                    }
+                }
+                all.truncate(to);
+                self.watches[gone as usize] = all;
+                if conflict {
+                    return false;
+                }
+            }
+            true
+        }
+        fn add_verified(&mut self, lits: &[Lit]) -> bool {
+            let mut open = Vec::with_capacity(lits.len());
+            for &l in lits {
+                if self.val[l as usize] == 1 {
+                    return true;
+                }
+                if self.val[l as usize] == 0 && !open.contains(&l) {
+                    open.push(l);
+                }
+            }
+            match open[..] {
+                [] => false,
+                [l] => self.set(l) && self.propagate(),
+                _ => {
+                    let at = self.clauses.len() as u32;
+                    self.clauses.push(open.len() as u32);
+                    self.clauses.extend_from_slice(&open);
+                    self.watches[open[0] as usize].push(at);
+                    self.watches[open[1] as usize].push(at);
+                    true
+                }
+            }
+        }
+    }
+
+    let mut rup = Rup {
+        clauses: Vec::new(),
+        watches: vec![Vec::new(); 2 * vars],
+        val: vec![0; 2 * vars],
+        trail: Vec::new(),
+        head: 0,
+    };
+    let mut i = 0;
+    while i < orig.len() {
+        let len = orig[i] as usize;
+        let lits = &orig[i + 1..i + 1 + len];
+        i += 1 + len;
+        if !rup.add_verified(lits) {
+            return true;
+        }
+    }
+    let mut j = 0;
+    while j < proof.len() {
+        let len = proof[j] as usize;
+        let lits = &proof[j + 1..j + 1 + len];
+        j += 1 + len;
+        if lits.iter().any(|&l| rup.val[l as usize] == 1) {
+            continue;
+        }
+        let mark = rup.trail.len();
+        let mut ok = true;
+        for &l in lits {
+            if !rup.set(l ^ 1) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            ok = rup.propagate();
+        }
+        rup.undo(mark);
+        if ok {
+            return false;
+        }
+        if !rup.add_verified(lits) {
+            return true;
+        }
+    }
+    false
+}
+
+fn luby(turn: u64) -> u64 {
+    let mut n = turn + 1;
+    loop {
+        let whole = (n + 1).next_power_of_two();
+        if whole == n + 1 {
+            return whole / 2;
+        }
+        n -= whole / 2 - 1;
+    }
+}

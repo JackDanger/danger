@@ -434,6 +434,8 @@ fn main() -> ExitCode {
         gates::run(all)
     } else if verdict::asked(&all) {
         verdict::run(all)
+    } else if all.first().map(String::as_str) == Some("z3") {
+        formal::control::solver::z3_dg::cli_main(&all[1..]).map(|()| ExitCode::SUCCESS)
     } else if args.next().is_some_and(|command| command == interpret::COMMAND) {
         let rest: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
         interpret::main(&rest).map(|()| ExitCode::SUCCESS)

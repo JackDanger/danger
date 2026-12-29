@@ -20,7 +20,7 @@ mod response;
 mod saved;
 mod sets;
 mod sizes;
-mod solver;
+pub(crate) mod solver;
 mod steps;
 mod syntax;
 pub(crate) use saved::searched;

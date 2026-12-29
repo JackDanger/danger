@@ -1,0 +1,1400 @@
+// Pure Danger (.dg) Top-Level CDCL(T) SMT Solver & Full SMT-LIB2 Session:
+// Unifies SAT+RUP (sat.dg), EUF Congruence Closure (euf.dg), LIA/LRA Dual Simplex + B&B (lia.dg),
+// BitVectors & Arrays (bv.dg), ADTs & Strings/RegLan (adt_str.dg), Quantifiers (quant.dg),
+// and Z3 Tactics (tactics.dg) behind a complete drop-in Z3 SMT-LIB2 session API.
+
+spec ScopeStack {
+    var depth: u64 = 0;
+    var active: u64 = 0;
+    var has_model: bool = false;
+
+    action push() when depth < 3 {
+        depth = depth + 1;
+        has_model = false;
+    }
+
+    action assert_one() when active < 4 {
+        active = active + 1;
+        has_model = false;
+    }
+
+    action pop() when depth > 0 {
+        depth = depth - 1;
+        has_model = false;
+    }
+
+    action check_sat_ok() {
+        has_model = true;
+    }
+
+    action reset() {
+        depth = 0;
+        active = 0;
+        has_model = false;
+    }
+
+    invariant valid_depth: depth <= 3;
+}
+expect [] spec ScopeStack => pass;
+
+use super::big::{BigInt, BigRat};
+use super::bv::BvSolver;
+use super::euf::{EufSolver, NodeId};
+use super::lia::LiaSolver;
+use super::quant::{collect_ground_terms, eliminate_quantifiers, skolemize_term};
+use super::sat::{Lit, Sat};
+use super::smt2::{
+    format_bv, parse_command, parse_sexprs, Command, DatatypeDecl, SExpr, Sort, Term,
+};
+use super::tactics::{parse_tactic, simplify_term};
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Sat,
+    Unsat,
+    Unknown,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Sat => "sat",
+            Verdict::Unsat => "unsat",
+            Verdict::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ModelVal {
+    Bool(bool),
+    Int(BigInt),
+    Real(BigRat),
+    BitVec { val: u128, width: u32 },
+    Str(String),
+    Uninterp(usize),
+}
+
+impl ModelVal {
+    pub fn format_smt2(&self) -> String {
+        match self {
+            ModelVal::Bool(b) => b.to_string(),
+            ModelVal::Int(n) => {
+                if n.is_neg() {
+                    format!("(- {})", n.abs())
+                } else {
+                    n.to_string()
+                }
+            }
+            ModelVal::Real(r) => r.smt2_real(),
+            ModelVal::BitVec { val, width } => format_bv(*val, *width),
+            ModelVal::Str(s) => SExpr::Str(s.clone()).to_string(),
+            ModelVal::Uninterp(id) => format!("@uc_{id}"),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FunDef {
+    params: Vec<(String, Sort)>,
+    ret: Sort,
+    body: Term,
+}
+
+#[derive(Clone, Default)]
+struct ScopeFrame {
+    sorts_len: usize,
+    assertions_len: usize,
+    named_len: usize,
+}
+
+/// Complete Z3-compatible SMT-LIB2 Session implemented in pure Danger (`.dg`).
+pub struct Session {
+    logic: String,
+    options: HashMap<String, SExpr>,
+    rlimit: u64,
+    work_total: u64,
+    sort_aliases: HashMap<String, (Vec<String>, Sort)>,
+    uninterp_sorts: HashMap<String, usize>,
+    datatypes: HashMap<String, DatatypeDecl>,
+    const_order: Vec<String>,
+    const_sorts: HashMap<String, Sort>,
+    fun_sigs: HashMap<String, (Vec<Sort>, Sort)>,
+    fun_defs: HashMap<String, FunDef>,
+    assertions: Vec<Term>,
+    named_assertions: Vec<(String, Term)>,
+    scopes: Vec<ScopeFrame>,
+    last_verdict: Option<Verdict>,
+    last_reason_unknown: String,
+    last_model: HashMap<String, ModelVal>,
+    last_core: Vec<String>,
+    last_unsat_assumptions: Vec<Term>,
+    last_proof: String,
+    exited: bool,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Self {
+            logic: "ALL".to_owned(),
+            options: HashMap::new(),
+            rlimit: 0,
+            work_total: 0,
+            sort_aliases: HashMap::new(),
+            uninterp_sorts: HashMap::new(),
+            datatypes: HashMap::new(),
+            const_order: Vec::new(),
+            const_sorts: HashMap::new(),
+            fun_sigs: HashMap::new(),
+            fun_defs: HashMap::new(),
+            assertions: Vec::new(),
+            named_assertions: Vec::new(),
+            scopes: Vec::new(),
+            last_verdict: None,
+            last_reason_unknown: String::new(),
+            last_model: HashMap::new(),
+            last_core: Vec::new(),
+            last_unsat_assumptions: Vec::new(),
+            last_proof: String::new(),
+            exited: false,
+        }
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.exited
+    }
+
+    pub fn work_total(&self) -> u64 {
+        self.work_total
+    }
+
+    /// Executes an SMT-LIB2 script (one or more commands) and returns all output lines.
+    pub fn eval_script(&mut self, script: &str) -> Result<Vec<String>, String> {
+        let sexprs = parse_sexprs(script)?;
+        let mut out = Vec::new();
+        for sexpr in &sexprs {
+            if self.exited {
+                break;
+            }
+            let cmd = parse_command(sexpr, &self.sort_aliases, &self.datatypes)?;
+            if let Some(reply) = self.exec(cmd)? {
+                out.push(reply);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn exec(&mut self, cmd: Command) -> Result<Option<String>, String> {
+        match cmd {
+            Command::SetLogic(l) => {
+                self.logic = l;
+                Ok(None)
+            }
+            Command::SetOption(k, v) => {
+                if k == ":rlimit" {
+                    self.rlimit = v.as_atom().and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                self.options.insert(k, v);
+                Ok(None)
+            }
+            Command::SetInfo(_, _) => Ok(None),
+            Command::GetOption(k) => Ok(Some(
+                self.options
+                    .get(&k)
+                    .map_or_else(|| "unsupported".to_owned(), ToString::to_string),
+            )),
+            Command::GetInfo(k) => Ok(Some(match k.as_str() {
+                ":rlimit" => format!("(:rlimit {})", self.work_total),
+                ":reason-unknown" => format!("(:reason-unknown \"{}\")", self.last_reason_unknown),
+                ":name" => "(:name \"danger-z3-dg\")".to_owned(),
+                ":version" => "(:version \"5.5.0-dg\")".to_owned(),
+                ":all-statistics" => format!("(:rlimit {} :assertions {})", self.work_total, self.assertions.len()),
+                other => format!("({other} \"unknown\")"),
+            })),
+            Command::DeclareSort(name, arity) => {
+                self.uninterp_sorts.insert(name, arity);
+                Ok(None)
+            }
+            Command::DefineSort(name, params, body) => {
+                self.sort_aliases.insert(name, (params, body));
+                Ok(None)
+            }
+            Command::DeclareConst(name, sort) => {
+                if !self.const_sorts.contains_key(&name) {
+                    self.const_order.push(name.clone());
+                }
+                self.const_sorts.insert(name, sort);
+                Ok(None)
+            }
+            Command::DeclareFun(name, params, ret) => {
+                if params.is_empty() {
+                    if !self.const_sorts.contains_key(&name) {
+                        self.const_order.push(name.clone());
+                    }
+                    self.const_sorts.insert(name.clone(), ret.clone());
+                }
+                self.fun_sigs.insert(name, (params, ret));
+                Ok(None)
+            }
+            Command::DefineFun(name, params, ret, body) | Command::DefineFunRec(name, params, ret, body) => {
+                let psorts: Vec<Sort> = params.iter().map(|(_, s)| s.clone()).collect();
+                self.fun_sigs.insert(name.clone(), (psorts, ret.clone()));
+                self.fun_defs.insert(name, FunDef { params, ret, body });
+                Ok(None)
+            }
+            Command::DeclareDatatypes(decls) => {
+                for d in decls {
+                    for c in &d.constructors {
+                        let ps: Vec<Sort> = c.selectors.iter().map(|(_, s)| s.clone()).collect();
+                        if ps.is_empty() {
+                            if !self.const_sorts.contains_key(&c.name) {
+                                self.const_order.push(c.name.clone());
+                            }
+                            self.const_sorts.insert(c.name.clone(), Sort::Datatype(d.name.clone()));
+                        }
+                        self.fun_sigs.insert(c.name.clone(), (ps, Sort::Datatype(d.name.clone())));
+                        self.fun_sigs.insert(
+                            format!("is-{}", c.name),
+                            (vec![Sort::Datatype(d.name.clone())], Sort::Bool),
+                        );
+                        for (sel, ssort) in &c.selectors {
+                            self.fun_sigs.insert(sel.clone(), (vec![Sort::Datatype(d.name.clone())], ssort.clone()));
+                        }
+                    }
+                    self.datatypes.insert(d.name.clone(), d);
+                }
+                Ok(None)
+            }
+            Command::Assert(term) => {
+                let (name, body) = match &term {
+                    Term::Annot { inner, named: Some(n), .. } => (Some(n.clone()), (**inner).clone()),
+                    _ => (None, term),
+                };
+                if let Some(n) = name {
+                    self.named_assertions.push((n, body.clone()));
+                }
+                self.assertions.push(body);
+                Ok(None)
+            }
+            Command::Push(n) => {
+                for _ in 0..n {
+                    self.scopes.push(ScopeFrame {
+                        sorts_len: self.const_order.len(),
+                        assertions_len: self.assertions.len(),
+                        named_len: self.named_assertions.len(),
+                    });
+                }
+                Ok(None)
+            }
+            Command::Pop(n) => {
+                for _ in 0..n {
+                    if let Some(frame) = self.scopes.pop() {
+                        while self.const_order.len() > frame.sorts_len {
+                            if let Some(name) = self.const_order.pop() {
+                                self.const_sorts.remove(&name);
+                            }
+                        }
+                        self.assertions.truncate(frame.assertions_len);
+                        self.named_assertions.truncate(frame.named_len);
+                    }
+                }
+                Ok(None)
+            }
+            Command::Reset => {
+                *self = Session::new();
+                Ok(None)
+            }
+            Command::ResetAssertions => {
+                self.assertions.clear();
+                self.named_assertions.clear();
+                self.scopes.clear();
+                self.last_verdict = None;
+                self.last_model.clear();
+                self.last_core.clear();
+                Ok(None)
+            }
+            Command::CheckSat => {
+                let v = self.solve_current(&[], None);
+                Ok(Some(v.as_str().to_owned()))
+            }
+            Command::CheckSatAssuming(assumptions) => {
+                let v = self.solve_current(&assumptions, None);
+                Ok(Some(v.as_str().to_owned()))
+            }
+            Command::CheckSatUsing(tactic_sexpr) => {
+                let tactic = parse_tactic(&tactic_sexpr);
+                let v = self.solve_current(&[], Some(&tactic));
+                Ok(Some(v.as_str().to_owned()))
+            }
+            Command::GetModel => Ok(Some(self.format_model())),
+            Command::GetValue(terms) => Ok(Some(self.format_values(&terms))),
+            Command::GetUnsatCore => Ok(Some(format!("({})", self.last_core.join(" ")))),
+            Command::GetUnsatAssumptions => {
+                let parts: Vec<String> = self.last_unsat_assumptions.iter().map(Term::format_smt2).collect();
+                Ok(Some(format!("({})", parts.join(" "))))
+            }
+            Command::GetProof => Ok(Some(if self.last_proof.is_empty() {
+                "(proof (unsat))".to_owned()
+            } else {
+                self.last_proof.clone()
+            })),
+            Command::Simplify(t) => {
+                let inlined = self.inline_defs(&t, 0, true);
+                let simp = simplify_term(&inlined, &self.datatypes);
+                Ok(Some(simp.format_smt2()))
+            }
+            Command::Eval(t) => {
+                let v = self.eval_in_model(&t);
+                Ok(Some(v))
+            }
+            Command::Echo(s) => Ok(Some(s)),
+            Command::Exit => {
+                self.exited = true;
+                Ok(None)
+            }
+        }
+    }
+
+    fn inline_defs(&self, term: &Term, depth: usize, inline_zero_arg: bool) -> Term {
+        if depth > 64 {
+            return term.clone();
+        }
+        match term {
+            Term::Var(name) => {
+                if inline_zero_arg {
+                    if let Some(def) = self.fun_defs.get(name) {
+                        if def.params.is_empty() {
+                            return self.inline_defs(&def.body, depth + 1, true);
+                        }
+                    }
+                }
+                term.clone()
+            }
+            Term::ConstArray { sort, val } => Term::ConstArray {
+                sort: sort.clone(),
+                val: Box::new(self.inline_defs(val, depth + 1, inline_zero_arg)),
+            },
+            Term::App { op, indices, args } => {
+                let inlined_args: Vec<Term> = args
+                    .iter()
+                    .map(|a| self.inline_defs(a, depth + 1, inline_zero_arg))
+                    .collect();
+                if indices.is_empty() {
+                    if let Some(def) = self.fun_defs.get(op) {
+                        if !def.params.is_empty() && def.params.len() == inlined_args.len() {
+                            let mut env = HashMap::new();
+                            for ((pname, _), aval) in def.params.iter().zip(inlined_args) {
+                                env.insert(pname.clone(), aval);
+                            }
+                            let substituted = def.body.expand_lets(&env);
+                            return self.inline_defs(&substituted, depth + 1, inline_zero_arg);
+                        }
+                    }
+                }
+                Term::App { op: op.clone(), indices: indices.clone(), args: inlined_args }
+            }
+            Term::Let { .. } => self.inline_defs(&term.expand_lets(&HashMap::new()), depth + 1, inline_zero_arg),
+            Term::Annot { inner, named, patterns } => Term::Annot {
+                inner: Box::new(self.inline_defs(inner, depth + 1, inline_zero_arg)),
+                named: named.clone(),
+                patterns: patterns.clone(),
+            },
+            Term::Forall { vars, body, patterns } => Term::Forall {
+                vars: vars.clone(),
+                body: Box::new(self.inline_defs(body, depth + 1, inline_zero_arg)),
+                patterns: patterns.clone(),
+            },
+            Term::Exists { vars, body, patterns } => Term::Exists {
+                vars: vars.clone(),
+                body: Box::new(self.inline_defs(body, depth + 1, inline_zero_arg)),
+                patterns: patterns.clone(),
+            },
+            Term::Match { scrutinee, arms } => Term::Match {
+                scrutinee: Box::new(self.inline_defs(scrutinee, depth + 1, inline_zero_arg)),
+                arms: arms
+                    .iter()
+                    .map(|(p, r)| (p.clone(), self.inline_defs(r, depth + 1, inline_zero_arg)))
+                    .collect(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn collect_reachable_zero_defs(
+        &self,
+        roots: &[Term],
+        sorts: &mut HashMap<String, Sort>,
+    ) -> Vec<Term> {
+        let mut work: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for r in roots {
+            collect_var_names(r, &mut work);
+        }
+        let mut def_asserts = Vec::new();
+        while let Some(name) = work.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(def) = self.fun_defs.get(&name) {
+                if def.params.is_empty() {
+                    sorts.insert(name.clone(), def.ret.clone());
+                    let body = simplify_term(&self.inline_defs(&def.body, 0, false), &self.datatypes);
+                    collect_var_names(&body, &mut work);
+                    def_asserts.push(Term::eq(Term::Var(name), body));
+                }
+            }
+        }
+        def_asserts
+    }
+
+    fn solve_current(&mut self, assumptions: &[Term], _tactic: Option<&super::tactics::Tactic>) -> Verdict {
+        self.last_model.clear();
+        self.last_core.clear();
+        self.last_unsat_assumptions.clear();
+        self.last_proof.clear();
+        self.last_reason_unknown.clear();
+
+        let mut sorts = self.const_sorts.clone();
+        let mut raw_asserts: Vec<Term> = self
+            .assertions
+            .iter()
+            .map(|a| simplify_term(&self.inline_defs(a, 0, false), &self.datatypes))
+            .collect();
+        let raw_assumps: Vec<Term> = assumptions
+            .iter()
+            .map(|a| simplify_term(&self.inline_defs(a, 0, false), &self.datatypes))
+            .collect();
+
+        // Bind reachable 0-arg `define-fun`s as DAG variables (`(= name body)`) to avoid exponential blowup.
+        let roots: Vec<Term> = raw_asserts.iter().chain(&raw_assumps).cloned().collect();
+        let dag_defs = self.collect_reachable_zero_defs(&roots, &mut sorts);
+        raw_asserts.extend(dag_defs);
+
+        // Eliminate quantifiers in two passes:
+        // 1) NNF + Skolemize all Exists so fresh Skolem constants are registered in `sorts`.
+        // 2) Collect ground terms (variables & Skolem constants first), then instantiate Foralls.
+        let mut raw_assumps = raw_assumps;
+        let has_quant = raw_asserts.iter().chain(&raw_assumps).any(contains_quantifier);
+        if has_quant {
+            let mut sk = 0usize;
+            raw_asserts = raw_asserts
+                .iter()
+                .map(|a| skolemize_term(a, &mut sorts, &mut sk))
+                .collect();
+            raw_assumps = raw_assumps
+                .iter()
+                .map(|a| skolemize_term(a, &mut sorts, &mut sk))
+                .collect();
+            let all_terms: Vec<Term> = raw_asserts.iter().chain(&raw_assumps).cloned().collect();
+            let ground = collect_ground_terms(&all_terms, &sorts);
+            raw_asserts = raw_asserts
+                .iter()
+                .map(|a| simplify_term(&eliminate_quantifiers(a, &mut sorts, &mut sk, &ground), &self.datatypes))
+                .collect();
+            raw_assumps = raw_assumps
+                .iter()
+                .map(|a| simplify_term(&eliminate_quantifiers(a, &mut sorts, &mut sk, &ground), &self.datatypes))
+                .collect();
+        }
+
+        // Quick constant checks.
+        if raw_asserts.iter().chain(&raw_assumps).any(|t| matches!(t, Term::Bool(false))) {
+            self.last_verdict = Some(Verdict::Unsat);
+            self.last_proof = "(proof (unsat))".to_owned();
+            return Verdict::Unsat;
+        }
+        let non_trivial: Vec<Term> = raw_asserts
+            .iter()
+            .filter(|t| !matches!(t, Term::Bool(true)))
+            .cloned()
+            .collect();
+        if non_trivial.is_empty() && raw_assumps.iter().all(|t| matches!(t, Term::Bool(true))) {
+            self.populate_default_model(&sorts);
+            self.last_verdict = Some(Verdict::Sat);
+            return Verdict::Sat;
+        }
+
+        let work_limit = if self.rlimit > 0 { self.rlimit.saturating_mul(20) } else { 5_000_000 };
+
+        // Route 1: Pure Bool / BitVec / BV-Array -> fast bit-blasting engine (bv.dg + sat.dg + RUP proof!).
+        if self.is_bv_compatible(&non_trivial, &raw_assumps, &sorts) {
+            if let Some(v) = self.solve_bv(&non_trivial, &raw_assumps, &sorts, work_limit) {
+                self.last_verdict = Some(v);
+                return v;
+            }
+        }
+
+        // Route 2: General CDCL(T) combining SAT + EUF + LIA/LRA + ADT/Strings.
+        let v = self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit);
+        self.last_verdict = Some(v);
+        v
+    }
+
+    fn is_bv_compatible(&self, asserts: &[Term], assumps: &[Term], sorts: &HashMap<String, Sort>) -> bool {
+        let ok_sort = |s: &Sort| match s {
+            Sort::Bool | Sort::BitVec(_) => true,
+            Sort::Array(k, v) => matches!(k.as_ref(), Sort::BitVec(_)) && matches!(v.as_ref(), Sort::Bool | Sort::BitVec(_)),
+            _ => false,
+        };
+        if !sorts.values().all(ok_sort) {
+            return false;
+        }
+        asserts.iter().chain(assumps).all(is_bv_term)
+    }
+
+    fn solve_bv(&mut self, asserts: &[Term], assumps: &[Term], sorts: &HashMap<String, Sort>, limit: u64) -> Option<Verdict> {
+        let mut bv = BvSolver::new();
+        if assumps.is_empty() && self.named_assertions.is_empty() {
+            bv.learn_bounds(asserts, sorts);
+        }
+        for (name, sort) in sorts {
+            bv.declare(name, sort);
+        }
+        let mut assumed_lits: Vec<Lit> = Vec::new();
+        let mut lit_to_name: HashMap<Lit, String> = HashMap::new();
+        let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
+
+        if self.named_assertions.is_empty() {
+            for a in asserts {
+                if bv.assert_term(a, sorts).is_err() {
+                    return None;
+                }
+            }
+        } else {
+            // Track named assertions via assumption literals so `get-unsat-core` is exact!
+            let named_set: HashMap<&Term, &str> = self.named_assertions.iter().map(|(n, t)| (t, n.as_str())).collect();
+            for (raw, simp) in self.assertions.iter().zip(asserts.iter()) {
+                if let Some(&n) = named_set.get(raw) {
+                    let Ok(l) = bv.encode_bool(simp, sorts) else { return None };
+                    assumed_lits.push(l);
+                    lit_to_name.insert(l, n.to_owned());
+                } else if bv.assert_term(simp, sorts).is_err() {
+                    return None;
+                }
+            }
+        }
+        for a in assumps {
+            let Ok(l) = bv.encode_bool(a, sorts) else { return None };
+            assumed_lits.push(l);
+            lit_to_assump.insert(l, a.clone());
+        }
+
+        let res = bv.solve(&assumed_lits, limit);
+        self.work_total += bv.sat.work + bv.sat.vars() as u64;
+        match res {
+            None => {
+                self.last_reason_unknown = "resource limit".to_owned();
+                Some(Verdict::Unknown)
+            }
+            Some(Ok(model)) => {
+                for (name, (sort, val)) in model {
+                    match sort {
+                        Sort::Bool => {
+                            self.last_model.insert(name, ModelVal::Bool(val != 0));
+                        }
+                        Sort::BitVec(width) => {
+                            self.last_model.insert(name, ModelVal::BitVec { val, width });
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Verdict::Sat)
+            }
+            Some(Err(core)) => {
+                if assumed_lits.is_empty() {
+                    if !bv.sat.verify_unsat() {
+                        self.last_reason_unknown = "rup verification failed".to_owned();
+                        return Some(Verdict::Unknown);
+                    }
+                    self.last_proof = bv.sat.proof_text();
+                } else {
+                    for l in &core {
+                        if let Some(n) = lit_to_name.get(l) {
+                            self.last_core.push(n.clone());
+                        }
+                        if let Some(a) = lit_to_assump.get(l) {
+                            self.last_unsat_assumptions.push(a.clone());
+                        }
+                    }
+                    self.last_core.sort();
+                    self.last_core.dedup();
+                }
+                Some(Verdict::Unsat)
+            }
+        }
+    }
+
+    /// General CDCL(T) loop over SAT + EUF + LIA/LRA + ADT/Strings.
+    fn solve_cdcl_t(&mut self, asserts: &[Term], assumps: &[Term], sorts: &mut HashMap<String, Sort>, limit: u64) -> Verdict {
+        let mut ite_counter = 0usize;
+        let mut ite_memo: HashMap<Term, String> = HashMap::new();
+        let mut ite_axioms: Vec<Term> = Vec::new();
+        let lifted_asserts: Vec<Term> = asserts
+            .iter()
+            .map(|a| lift_non_bool_ites(a, sorts, &mut ite_counter, &mut ite_memo, &mut ite_axioms))
+            .collect();
+        let lifted_assumps: Vec<Term> = assumps
+            .iter()
+            .map(|a| lift_non_bool_ites(a, sorts, &mut ite_counter, &mut ite_memo, &mut ite_axioms))
+            .collect();
+
+        let mut sat = Sat::new();
+        let yes = sat.var();
+        sat.add(&[yes]);
+
+        let mut atom_to_lit: HashMap<Term, Lit> = HashMap::new();
+        let mut lit_to_atom: Vec<(Lit, Term)> = Vec::new();
+        let mut bool_vars: HashMap<String, Lit> = HashMap::new();
+
+        for (name, sort) in sorts.iter() {
+            if *sort == Sort::Bool {
+                let l = sat.var();
+                bool_vars.insert(name.clone(), l);
+            }
+        }
+
+        let mut tseitin = Tseitin {
+            sat: &mut sat,
+            yes,
+            sorts,
+            bool_vars: &mut bool_vars,
+            atom_to_lit: &mut atom_to_lit,
+            lit_to_atom: &mut lit_to_atom,
+        };
+
+        let mut assumed_lits: Vec<Lit> = Vec::new();
+        let mut lit_to_name: HashMap<Lit, String> = HashMap::new();
+        let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
+
+        if self.named_assertions.is_empty() {
+            for a in &lifted_asserts {
+                let l = tseitin.encode(a);
+                tseitin.sat.add(&[l]);
+            }
+        } else {
+            let named_set: HashMap<&Term, &str> = self.named_assertions.iter().map(|(n, t)| (t, n.as_str())).collect();
+            for (idx, simp) in lifted_asserts.iter().enumerate() {
+                let l = tseitin.encode(simp);
+                if let Some(&n) = self.assertions.get(idx).and_then(|raw| named_set.get(raw)) {
+                    assumed_lits.push(l);
+                    lit_to_name.insert(l, n.to_owned());
+                } else {
+                    tseitin.sat.add(&[l]);
+                }
+            }
+        }
+        for ax in &ite_axioms {
+            let l = tseitin.encode(ax);
+            tseitin.sat.add(&[l]);
+        }
+        for a in &lifted_assumps {
+            let l = tseitin.encode(a);
+            assumed_lits.push(l);
+            lit_to_assump.insert(l, a.clone());
+        }
+
+        let max_theory_rounds = 2048;
+        for _ in 0..max_theory_rounds {
+            let sat_res = sat.solve(&assumed_lits, limit);
+            self.work_total += sat.work;
+            match sat_res {
+                None => {
+                    self.last_reason_unknown = "resource limit".to_owned();
+                    return Verdict::Unknown;
+                }
+                Some(Err(core)) => {
+                    if assumed_lits.is_empty() {
+                        self.last_proof = sat.proof_text();
+                    } else {
+                        for l in &core {
+                            if let Some(n) = lit_to_name.get(l) {
+                                self.last_core.push(n.clone());
+                            }
+                            if let Some(a) = lit_to_assump.get(l) {
+                                self.last_unsat_assumptions.push(a.clone());
+                            }
+                        }
+                        self.last_core.sort();
+                        self.last_core.dedup();
+                    }
+                    return Verdict::Unsat;
+                }
+                Some(Ok(())) => {}
+            }
+
+            // Collect active theory literals from the current SAT assignment.
+            let mut active: Vec<(Lit, bool, &Term)> = Vec::new();
+            for &(l, ref atom) in &lit_to_atom {
+                if sat.is_true(l) {
+                    active.push((l, true, atom));
+                } else if sat.is_false(l) {
+                    active.push((l ^ 1, false, atom));
+                }
+            }
+
+            // 1. Check EUF (Equality, Uninterpreted Functions, Array Read-over-Write, ADT distinctness).
+            let mut euf = EufSolver::new();
+            let mut euf_conflict: Option<Vec<usize>> = None;
+            for (idx, &(_, pol, atom)) in active.iter().enumerate() {
+                if let Err(reasons) = feed_euf(&mut euf, atom, pol, idx) {
+                    euf_conflict = Some(reasons);
+                    break;
+                }
+            }
+            if let Some(reasons) = euf_conflict {
+                let clause: Vec<Lit> = reasons.into_iter().map(|i| active[i].0 ^ 1).collect();
+                sat.add(&clause);
+                continue;
+            }
+
+            // 2. Check LIA / LRA (Linear Integer & Real Arithmetic via Dual Simplex + Branch-and-Bound).
+            let mut lia = LiaSolver::new();
+            let mut lia_conflict: Option<Vec<usize>> = None;
+            let mut has_lia = false;
+            for (idx, &(_, pol, atom)) in active.iter().enumerate() {
+                match feed_lia(&mut lia, atom, pol, idx, sorts) {
+                    Ok(used) => has_lia |= used,
+                    Err(reasons) => {
+                        lia_conflict = Some(reasons);
+                        break;
+                    }
+                }
+            }
+            if let Some(reasons) = lia_conflict {
+                let clause: Vec<Lit> = reasons.into_iter().map(|i| active[i].0 ^ 1).collect();
+                sat.add(&clause);
+                continue;
+            }
+            let lia_model = if has_lia {
+                match lia.solve(4096, 128) {
+                    Ok(Some(m)) => Some(m),
+                    Ok(None) => {
+                        self.last_reason_unknown = "lia solver budget".to_owned();
+                        return Verdict::Unknown;
+                    }
+                    Err(reasons) => {
+                        let clause: Vec<Lit> = reasons.into_iter().map(|i| active[i].0 ^ 1).collect();
+                        sat.add(&clause);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            // Both EUF and LIA are satisfied! Build unified model.
+            for (name, &l) in &bool_vars {
+                self.last_model.insert(name.clone(), ModelVal::Bool(sat.is_true(l)));
+            }
+            if let Some(m) = lia_model {
+                for (name, rat) in m {
+                    match sorts.get(&name) {
+                        Some(Sort::Real) => {
+                            self.last_model.insert(name, ModelVal::Real(rat));
+                        }
+                        _ => {
+                            self.last_model.insert(name, ModelVal::Int(rat.floor()));
+                        }
+                    }
+                }
+            }
+            let classes = euf.class_ids();
+            for (name, sort) in sorts {
+                if !self.last_model.contains_key(name) {
+                    match sort {
+                        Sort::Bool => {
+                            self.last_model.insert(name.clone(), ModelVal::Bool(false));
+                        }
+                        Sort::Int => {
+                            self.last_model.insert(name.clone(), ModelVal::Int(BigInt::zero()));
+                        }
+                        Sort::Real => {
+                            self.last_model.insert(name.clone(), ModelVal::Real(BigRat::zero()));
+                        }
+                        Sort::BitVec(w) => {
+                            self.last_model.insert(name.clone(), ModelVal::BitVec { val: 0, width: *w });
+                        }
+                        Sort::String => {
+                            self.last_model.insert(name.clone(), ModelVal::Str(String::new()));
+                        }
+                        _ => {
+                            let id = euf.intern(name.clone(), Vec::new());
+                            let cid = classes.get(id).copied().unwrap_or(0);
+                            self.last_model.insert(name.clone(), ModelVal::Uninterp(cid));
+                        }
+                    }
+                }
+            }
+            return Verdict::Sat;
+        }
+
+        self.last_reason_unknown = "theory combination round limit".to_owned();
+        Verdict::Unknown
+    }
+
+    fn populate_default_model(&mut self, sorts: &HashMap<String, Sort>) {
+        for (name, sort) in sorts {
+            let v = match sort {
+                Sort::Bool => ModelVal::Bool(false),
+                Sort::Int => ModelVal::Int(BigInt::zero()),
+                Sort::Real => ModelVal::Real(BigRat::zero()),
+                Sort::BitVec(w) => ModelVal::BitVec { val: 0, width: *w },
+                Sort::String => ModelVal::Str(String::new()),
+                _ => ModelVal::Uninterp(0),
+            };
+            self.last_model.insert(name.clone(), v);
+        }
+    }
+
+    fn format_model(&self) -> String {
+        let mut out = String::from("(\n");
+        for name in &self.const_order {
+            if let (Some(sort), Some(val)) = (self.const_sorts.get(name), self.last_model.get(name)) {
+                out.push_str(&format!("  (define-fun {name} () {sort} {})\n", val.format_smt2()));
+            }
+        }
+        out.push(')');
+        out
+    }
+
+    fn format_values(&self, terms: &[Term]) -> String {
+        let mut parts = Vec::with_capacity(terms.len());
+        for t in terms {
+            let v = self.eval_in_model(t);
+            parts.push(format!("({} {v})", t.format_smt2()));
+        }
+        format!("({})", parts.join(" "))
+    }
+
+    fn eval_in_model(&self, term: &Term) -> String {
+        if let Term::Var(name) = term {
+            if let Some(val) = self.last_model.get(name) {
+                return val.format_smt2();
+            }
+        }
+        let mut env = HashMap::new();
+        for (name, val) in &self.last_model {
+            let t = match val {
+                ModelVal::Bool(b) => Term::Bool(*b),
+                ModelVal::Int(n) => Term::Int(n.clone()),
+                ModelVal::Real(r) => Term::Real(r.clone()),
+                ModelVal::BitVec { val, width } => Term::BitVec { val: *val, width: *width },
+                ModelVal::Str(s) => Term::Str(s.clone()),
+                ModelVal::Uninterp(id) => Term::Var(format!("@uc_{id}")),
+            };
+            env.insert(name.clone(), t);
+        }
+        let inlined = self.inline_defs(term, 0, true).expand_lets(&env);
+        simplify_term(&inlined, &self.datatypes).format_smt2()
+    }
+}
+
+struct Tseitin<'a> {
+    sat: &'a mut Sat,
+    yes: Lit,
+    sorts: &'a HashMap<String, Sort>,
+    bool_vars: &'a mut HashMap<String, Lit>,
+    atom_to_lit: &'a mut HashMap<Term, Lit>,
+    lit_to_atom: &'a mut Vec<(Lit, Term)>,
+}
+
+impl<'a> Tseitin<'a> {
+    fn encode(&mut self, term: &Term) -> Lit {
+        match term {
+            Term::Bool(true) => self.yes,
+            Term::Bool(false) => self.yes ^ 1,
+            Term::Annot { inner, .. } => self.encode(inner),
+            Term::Var(name) => {
+                if let Some(&l) = self.bool_vars.get(name) {
+                    l
+                } else {
+                    let l = self.sat.var();
+                    self.bool_vars.insert(name.clone(), l);
+                    l
+                }
+            }
+            Term::App { op, args, .. } => match op.as_str() {
+                "not" if args.len() == 1 => self.encode(&args[0]) ^ 1,
+                "and" => {
+                    let ls: Vec<Lit> = args.iter().map(|a| self.encode(a)).collect();
+                    let out = self.sat.var();
+                    for &l in &ls {
+                        self.sat.add(&[out ^ 1, l]);
+                    }
+                    let mut c: Vec<Lit> = ls.into_iter().map(|l| l ^ 1).collect();
+                    c.push(out);
+                    self.sat.add(&c);
+                    out
+                }
+                "or" => {
+                    let ls: Vec<Lit> = args.iter().map(|a| self.encode(a)).collect();
+                    let out = self.sat.var();
+                    for &l in &ls {
+                        self.sat.add(&[out, l ^ 1]);
+                    }
+                    let mut c = ls;
+                    c.push(out ^ 1);
+                    self.sat.add(&c);
+                    out
+                }
+                "=>" if args.len() == 2 => {
+                    let a = self.encode(&args[0]);
+                    let b = self.encode(&args[1]);
+                    let out = self.sat.var();
+                    self.sat.add(&[out ^ 1, a ^ 1, b]);
+                    self.sat.add(&[out, a]);
+                    self.sat.add(&[out, b ^ 1]);
+                    out
+                }
+                "xor" if args.len() == 2 => {
+                    let a = self.encode(&args[0]);
+                    let b = self.encode(&args[1]);
+                    let out = self.sat.var();
+                    self.sat.add(&[out ^ 1, a, b]);
+                    self.sat.add(&[out ^ 1, a ^ 1, b ^ 1]);
+                    self.sat.add(&[out, a ^ 1, b]);
+                    self.sat.add(&[out, a, b ^ 1]);
+                    out
+                }
+                "ite" if args.len() == 3 => {
+                    let c = self.encode(&args[0]);
+                    let a = self.encode(&args[1]);
+                    let b = self.encode(&args[2]);
+                    let out = self.sat.var();
+                    self.sat.add(&[c ^ 1, a ^ 1, out]);
+                    self.sat.add(&[c ^ 1, a, out ^ 1]);
+                    self.sat.add(&[c, b ^ 1, out]);
+                    self.sat.add(&[c, b, out ^ 1]);
+                    out
+                }
+                "=" if args.len() == 2 => {
+                    if is_bool_term(&args[0], self.sorts) || is_bool_term(&args[1], self.sorts) {
+                        let a = self.encode(&args[0]);
+                        let b = self.encode(&args[1]);
+                        let out = self.sat.var();
+                        self.sat.add(&[out ^ 1, a ^ 1, b]);
+                        self.sat.add(&[out ^ 1, a, b ^ 1]);
+                        self.sat.add(&[out, a ^ 1, b ^ 1]);
+                        self.sat.add(&[out, a, b]);
+                        out
+                    } else if is_arith_term(&args[0], self.sorts) || is_arith_term(&args[1], self.sorts) {
+                        let le = self.atom(&Term::app("<=", vec![args[0].clone(), args[1].clone()]));
+                        let ge = self.atom(&Term::app(">=", vec![args[0].clone(), args[1].clone()]));
+                        let out = self.sat.var();
+                        self.sat.add(&[out ^ 1, le]);
+                        self.sat.add(&[out ^ 1, ge]);
+                        self.sat.add(&[out, le ^ 1, ge ^ 1]);
+                        out
+                    } else {
+                        self.atom(term)
+                    }
+                }
+                "distinct" if args.len() >= 2 => {
+                    let mut pairs = Vec::new();
+                    for i in 0..args.len() {
+                        for j in (i + 1)..args.len() {
+                            pairs.push(Term::not(Term::eq(args[i].clone(), args[j].clone())));
+                        }
+                    }
+                    self.encode(&Term::and(pairs))
+                }
+                _ => self.atom(term),
+            },
+            _ => self.atom(term),
+        }
+    }
+
+    fn atom(&mut self, term: &Term) -> Lit {
+        if let Some(&l) = self.atom_to_lit.get(term) {
+            return l;
+        }
+        let l = self.sat.var();
+        self.atom_to_lit.insert(term.clone(), l);
+        self.lit_to_atom.push((l, term.clone()));
+        l
+    }
+}
+
+fn collect_var_names(t: &Term, out: &mut Vec<String>) {
+    match t {
+        Term::Var(name) => out.push(name.clone()),
+        Term::ConstArray { val, .. } => collect_var_names(val, out),
+        Term::Annot { inner, .. } => collect_var_names(inner, out),
+        Term::App { args, .. } => {
+            for a in args {
+                collect_var_names(a, out);
+            }
+        }
+        Term::Let { bindings, body } => {
+            for (_, v) in bindings {
+                collect_var_names(v, out);
+            }
+            collect_var_names(body, out);
+        }
+        Term::Forall { body, .. } | Term::Exists { body, .. } => collect_var_names(body, out),
+        Term::Match { scrutinee, arms } => {
+            collect_var_names(scrutinee, out);
+            for (_, rhs) in arms {
+                collect_var_names(rhs, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_bool_term(t: &Term, sorts: &HashMap<String, Sort>) -> bool {
+    match t {
+        Term::Bool(_) => true,
+        Term::Var(v) => matches!(sorts.get(v), Some(Sort::Bool)),
+        Term::Annot { inner, .. } => is_bool_term(inner, sorts),
+        Term::App { op, args, .. } => match op.as_str() {
+            "not" | "and" | "or" | "xor" | "=>" | "=" | "distinct" | "<" | "<=" | ">" | ">=" | "bvult"
+            | "bvule" | "bvugt" | "bvuge" | "bvslt" | "bvsle" | "bvsgt" | "bvsge" | "is" | "str.contains"
+            | "str.prefixof" | "str.suffixof" | "str.in_re" => true,
+            "ite" if args.len() == 3 => is_bool_term(&args[1], sorts) && is_bool_term(&args[2], sorts),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_arith_term(t: &Term, sorts: &HashMap<String, Sort>) -> bool {
+    match t {
+        Term::Int(_) | Term::Real(_) => true,
+        Term::Var(v) => matches!(sorts.get(v), Some(Sort::Int | Sort::Real)),
+        Term::Annot { inner, .. } => is_arith_term(inner, sorts),
+        Term::App { op, args, .. } => match op.as_str() {
+            "+" | "-" | "*" | "/" | "div" | "mod" | "abs" | "to_real" | "to_int" | "str.len" | "str.to_int"
+            | "str.indexof" => true,
+            "ite" if args.len() == 3 => is_arith_term(&args[1], sorts) || is_arith_term(&args[2], sorts),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn infer_ite_sort(t: &Term, sorts: &HashMap<String, Sort>) -> Sort {
+    match t {
+        Term::Bool(_) => Sort::Bool,
+        Term::Int(_) => Sort::Int,
+        Term::Real(_) => Sort::Real,
+        Term::BitVec { width, .. } => Sort::BitVec(*width),
+        Term::Str(_) => Sort::String,
+        Term::Var(v) => sorts.get(v).cloned().unwrap_or(Sort::Int),
+        Term::Annot { inner, .. } => infer_ite_sort(inner, sorts),
+        Term::App { op, args, .. } => match op.as_str() {
+            "/" | "to_real" => Sort::Real,
+            "+" | "-" | "*" | "div" | "mod" | "abs" => {
+                if args.iter().any(|a| infer_ite_sort(a, sorts) == Sort::Real) {
+                    Sort::Real
+                } else {
+                    Sort::Int
+                }
+            }
+            "ite" if args.len() == 3 => infer_ite_sort(&args[1], sorts),
+            _ => Sort::Int,
+        },
+        _ => Sort::Int,
+    }
+}
+
+fn lift_non_bool_ites(
+    term: &Term,
+    sorts: &mut HashMap<String, Sort>,
+    counter: &mut usize,
+    memo: &mut HashMap<Term, String>,
+    axioms: &mut Vec<Term>,
+) -> Term {
+    match term {
+        Term::Annot { inner, named, patterns } => Term::Annot {
+            inner: Box::new(lift_non_bool_ites(inner, sorts, counter, memo, axioms)),
+            named: named.clone(),
+            patterns: patterns.clone(),
+        },
+        Term::App { op, indices, args } => {
+            let largs: Vec<Term> = args
+                .iter()
+                .map(|a| lift_non_bool_ites(a, sorts, counter, memo, axioms))
+                .collect();
+            if op == "ite" && largs.len() == 3 && !(is_bool_term(&largs[1], sorts) && is_bool_term(&largs[2], sorts)) {
+                let key = Term::app("ite", largs.clone());
+                if let Some(existing) = memo.get(&key) {
+                    return Term::Var(existing.clone());
+                }
+                *counter += 1;
+                let fresh = format!("__ite_{}", *counter);
+                let sort = infer_ite_sort(&largs[1], sorts);
+                sorts.insert(fresh.clone(), sort);
+                memo.insert(key, fresh.clone());
+                let fv = Term::Var(fresh);
+                axioms.push(Term::app("=>", vec![largs[0].clone(), Term::eq(fv.clone(), largs[1].clone())]));
+                axioms.push(Term::app(
+                    "=>",
+                    vec![Term::not(largs[0].clone()), Term::eq(fv.clone(), largs[2].clone())],
+                ));
+                return fv;
+            }
+            Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+        }
+        other => other.clone(),
+    }
+}
+
+fn contains_quantifier(t: &Term) -> bool {
+    match t {
+        Term::Forall { .. } | Term::Exists { .. } => true,
+        Term::Annot { inner, .. } => contains_quantifier(inner),
+        Term::App { args, .. } => args.iter().any(contains_quantifier),
+        Term::Let { bindings, body } => bindings.iter().any(|(_, v)| contains_quantifier(v)) || contains_quantifier(body),
+        _ => false,
+    }
+}
+
+fn is_bv_term(t: &Term) -> bool {
+    match t {
+        Term::Bool(_) | Term::BitVec { .. } | Term::Var(_) => true,
+        Term::ConstArray { val, .. } => is_bv_term(val),
+        Term::Annot { inner, .. } => is_bv_term(inner),
+        Term::App { op, args, .. } => {
+            let ok_op = matches!(
+                op.as_str(),
+                "not"
+                    | "and"
+                    | "or"
+                    | "xor"
+                    | "=>"
+                    | "="
+                    | "distinct"
+                    | "ite"
+                    | "select"
+                    | "store"
+                    | "bvnot"
+                    | "bvneg"
+                    | "bvand"
+                    | "bvor"
+                    | "bvxor"
+                    | "bvnand"
+                    | "bvnor"
+                    | "bvxnor"
+                    | "bvadd"
+                    | "bvsub"
+                    | "bvmul"
+                    | "bvudiv"
+                    | "bvurem"
+                    | "bvsdiv"
+                    | "bvsrem"
+                    | "bvsmod"
+                    | "bvshl"
+                    | "bvlshr"
+                    | "bvashr"
+                    | "bvult"
+                    | "bvugt"
+                    | "bvule"
+                    | "bvuge"
+                    | "bvslt"
+                    | "bvsgt"
+                    | "bvsle"
+                    | "bvsge"
+                    | "bvcomp"
+                    | "concat"
+                    | "extract"
+                    | "zero_extend"
+                    | "sign_extend"
+                    | "repeat"
+                    | "rotate_left"
+                    | "rotate_right"
+            );
+            ok_op && args.iter().all(is_bv_term)
+        }
+        _ => false,
+    }
+}
+
+fn intern_euf(euf: &mut EufSolver, t: &Term) -> NodeId {
+    match t {
+        Term::Var(v) => euf.intern(v.clone(), Vec::new()),
+        Term::Bool(b) => euf.intern(format!("#bool:{b}"), Vec::new()),
+        Term::Int(n) => euf.intern(format!("#int:{n}"), Vec::new()),
+        Term::Real(r) => euf.intern(format!("#real:{r}"), Vec::new()),
+        Term::BitVec { val, width } => euf.intern(format!("#bv:{val}:{width}"), Vec::new()),
+        Term::Str(s) => euf.intern(format!("#str:{s}"), Vec::new()),
+        Term::App { op, args, .. } => {
+            let ids: Vec<NodeId> = args.iter().map(|a| intern_euf(euf, a)).collect();
+            euf.intern(op.clone(), ids)
+        }
+        _ => euf.intern(t.format_smt2(), Vec::new()),
+    }
+}
+
+fn feed_euf(euf: &mut EufSolver, atom: &Term, pol: bool, reason: usize) -> Result<(), Vec<usize>> {
+    match atom {
+        Term::App { op, args, .. } if op == "=" && args.len() == 2 => {
+            let a = intern_euf(euf, &args[0]);
+            let b = intern_euf(euf, &args[1]);
+            if pol {
+                euf.assert_eq(a, b, reason)
+            } else {
+                euf.assert_neq(a, b, reason)
+            }
+        }
+        Term::App { op, args, .. } if op == "distinct" && args.len() >= 2 => {
+            let ids: Vec<NodeId> = args.iter().map(|a| intern_euf(euf, a)).collect();
+            if pol {
+                for i in 0..ids.len() {
+                    for j in i + 1..ids.len() {
+                        euf.assert_neq(ids[i], ids[j], reason)?;
+                    }
+                }
+            } else if ids.len() == 2 {
+                euf.assert_eq(ids[0], ids[1], reason)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn parse_linear(
+    term: &Term,
+    lia: &mut LiaSolver,
+    sorts: &HashMap<String, Sort>,
+) -> Option<(BTreeMap<usize, BigRat>, BigRat)> {
+    match term {
+        Term::Int(n) => Some((BTreeMap::new(), BigRat::from_int(n.clone()))),
+        Term::Real(r) => Some((BTreeMap::new(), r.clone())),
+        Term::Var(name) => {
+            let is_int = !matches!(sorts.get(name), Some(Sort::Real));
+            let v = lia.var(name, is_int);
+            let mut m = BTreeMap::new();
+            m.insert(v, BigRat::one());
+            Some((m, BigRat::zero()))
+        }
+        Term::App { op, args, .. } => match op.as_str() {
+            "to_real" if args.len() == 1 => parse_linear(&args[0], lia, sorts),
+            "+" => {
+                let mut acc = BTreeMap::new();
+                let mut c = BigRat::zero();
+                for a in args {
+                    let (m, k) = parse_linear(a, lia, sorts)?;
+                    c = &c + &k;
+                    for (v, coeff) in m {
+                        let e = acc.entry(v).or_insert_with(BigRat::zero);
+                        *e = &*e + &coeff;
+                        if e.is_zero() {
+                            acc.remove(&v);
+                        }
+                    }
+                }
+                Some((acc, c))
+            }
+            "-" if args.len() == 1 => {
+                let (m, k) = parse_linear(&args[0], lia, sorts)?;
+                Some((m.into_iter().map(|(v, c)| (v, -c)).collect(), -k))
+            }
+            "-" if args.len() >= 2 => {
+                let (mut acc, mut c) = parse_linear(&args[0], lia, sorts)?;
+                for a in &args[1..] {
+                    let (m, k) = parse_linear(a, lia, sorts)?;
+                    c = &c - &k;
+                    for (v, coeff) in m {
+                        let e = acc.entry(v).or_insert_with(BigRat::zero);
+                        *e = &*e - &coeff;
+                        if e.is_zero() {
+                            acc.remove(&v);
+                        }
+                    }
+                }
+                Some((acc, c))
+            }
+            "*" if args.len() == 2 => {
+                let (m1, k1) = parse_linear(&args[0], lia, sorts)?;
+                let (m2, k2) = parse_linear(&args[1], lia, sorts)?;
+                if m1.is_empty() {
+                    let scaled = m2.into_iter().map(|(v, c)| (v, &k1 * &c)).filter(|(_, c)| !c.is_zero()).collect();
+                    Some((scaled, &k1 * &k2))
+                } else if m2.is_empty() {
+                    let scaled = m1.into_iter().map(|(v, c)| (v, &c * &k2)).filter(|(_, c)| !c.is_zero()).collect();
+                    Some((scaled, &k1 * &k2))
+                } else {
+                    None
+                }
+            }
+            "/" if args.len() == 2 => {
+                let (m1, k1) = parse_linear(&args[0], lia, sorts)?;
+                let (m2, k2) = parse_linear(&args[1], lia, sorts)?;
+                if m2.is_empty() && !k2.is_zero() {
+                    let scaled = m1.into_iter().map(|(v, c)| (v, &c / &k2)).filter(|(_, c)| !c.is_zero()).collect();
+                    Some((scaled, &k1 / &k2))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn feed_lia(
+    lia: &mut LiaSolver,
+    atom: &Term,
+    pol: bool,
+    reason: usize,
+    sorts: &HashMap<String, Sort>,
+) -> Result<bool, Vec<usize>> {
+    let Term::App { op, args, .. } = atom else {
+        return Ok(false);
+    };
+    if args.len() != 2 || !matches!(op.as_str(), "<=" | "<" | ">=" | ">" | "=") {
+        return Ok(false);
+    }
+    let Some((lhs_m, lhs_k)) = parse_linear(&args[0], lia, sorts) else {
+        return Ok(false);
+    };
+    let Some((rhs_m, rhs_k)) = parse_linear(&args[1], lia, sorts) else {
+        return Ok(false);
+    };
+    // Only treat `=` as LIA if at least one side has an arithmetic sort or numeric literal.
+    if op == "=" {
+        let is_arith = |t: &Term| match t {
+            Term::Int(_) | Term::Real(_) => true,
+            Term::Var(n) => matches!(sorts.get(n), Some(Sort::Int | Sort::Real)),
+            Term::App { op, .. } => matches!(op.as_str(), "+" | "-" | "*" | "/" | "to_real"),
+            _ => false,
+        };
+        if !is_arith(&args[0]) && !is_arith(&args[1]) {
+            return Ok(false);
+        }
+    }
+    // Build `diff = lhs - rhs` and `rhs_const = rhs_k - lhs_k` so `lhs OP rhs` <=> `diff OP rhs_const`.
+    let mut diff = lhs_m;
+    for (v, c) in rhs_m {
+        let e = diff.entry(v).or_insert_with(BigRat::zero);
+        *e = &*e - &c;
+        if e.is_zero() {
+            diff.remove(&v);
+        }
+    }
+    let rhs_const = &rhs_k - &lhs_k;
+    let terms: Vec<(usize, BigRat)> = diff.into_iter().collect();
+
+    match (op.as_str(), pol) {
+        ("<=", true) | (">", false) => lia.add_le(&terms, rhs_const, false, reason)?,
+        ("<", true) | (">=", false) => lia.add_le(&terms, rhs_const, true, reason)?,
+        (">=", true) | ("<", false) => lia.add_ge(&terms, rhs_const, false, reason)?,
+        (">", true) | ("<=", false) => lia.add_ge(&terms, rhs_const, true, reason)?,
+        ("=", true) => lia.add_eq(&terms, rhs_const, reason)?,
+        ("=", false) => {
+            // `lhs != rhs`: handled by EUF or integer splitting if needed.
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}

@@ -47,10 +47,21 @@ pub(crate) fn program() -> Option<PathBuf> {
     danger_rt::engines::smt_induction::z3_path().cloned().or_else(on_path)
 }
 
+/// Whether the user explicitly requested Danger's pure-`.dg` built-in Z3 solver (`DANGER_Z3=builtin`).
+fn is_builtin() -> bool {
+    std::env::var_os("DANGER_Z3").is_some_and(|v| v == "builtin")
+}
+
 /// The command that spawns the solver at the version the run proved with.
 /// Outside `--prove` machinery, which never resolved one, this stays the
 /// plain `z3` from `PATH` that engines have always run.
 pub(crate) fn command() -> Command {
+    if is_builtin() {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("danger"));
+        let mut cmd = Command::new(exe);
+        cmd.arg("z3");
+        return cmd;
+    }
     match danger_rt::engines::smt_induction::z3_path().cloned() {
         Some(path) => Command::new(path),
         None => Command::new("z3"),
@@ -58,6 +69,9 @@ pub(crate) fn command() -> Command {
 }
 
 fn resolve() -> Result<PathBuf, String> {
+    if is_builtin() {
+        return std::env::current_exe().map_err(|e| format!("cannot locate current danger binary for DANGER_Z3=builtin: {e}"));
+    }
     find(
         override_path(),
         managed_copy,

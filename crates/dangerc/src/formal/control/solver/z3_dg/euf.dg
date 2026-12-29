@@ -1,0 +1,323 @@
+// Pure Danger (.dg) Equality and Uninterpreted Functions (EUF) theory solver:
+// incremental Union-Find with undo log, congruence closure, disequality checking,
+// proof-forest conflict explanations, and model extraction.
+
+spec CongruenceClosure {
+    var classes: u64 = 3;
+    var merges: u64 = 0;
+    var conflict: bool = false;
+
+    action merge_two() when !conflict && classes > 1 {
+        classes = classes - 1;
+        merges = merges + 1;
+    }
+
+    action detect_diseq_conflict() when !conflict && merges > 0 {
+        conflict = true;
+    }
+
+    action undo_merge() when merges > 0 {
+        classes = classes + 1;
+        merges = merges - 1;
+        conflict = false;
+    }
+
+    invariant conservation: classes + merges == 3;
+    invariant positive_classes: classes >= 1;
+}
+expect [] spec CongruenceClosure => pass;
+
+use std::collections::{HashMap, HashSet};
+
+pub type NodeId = usize;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AppKey {
+    pub sym: String,
+    pub args: Vec<NodeId>,
+}
+
+#[derive(Clone, Debug)]
+struct EufNode {
+    sym: String,
+    args: Vec<NodeId>,
+    parent: NodeId,
+    rank: u32,
+    use_list: Vec<NodeId>,
+}
+
+#[derive(Clone, Debug)]
+enum Undo {
+    Merge { child: NodeId, old_parent: NodeId, parent: NodeId, old_rank: u32, old_use_len: usize },
+    SigInsert { sig: AppKey, old: Option<NodeId> },
+    EdgePush,
+    DiseqPush,
+}
+
+/// Reason edge in the proof forest explaining why two nodes became equal.
+#[derive(Clone, Debug)]
+struct ProofEdge {
+    a: NodeId,
+    b: NodeId,
+    reason: Option<usize>, // assertion/literal id for direct equalities; None for congruence
+    congruence: Option<(NodeId, NodeId)>,
+}
+
+/// Incremental Congruence Closure solver for QF_UF and Nelson-Oppen combination.
+#[derive(Clone, Default)]
+pub struct EufSolver {
+    nodes: Vec<EufNode>,
+    intern: HashMap<AppKey, NodeId>,
+    sig_table: HashMap<AppKey, NodeId>,
+    diseqs: Vec<(NodeId, NodeId, usize)>,
+    proof_edges: Vec<ProofEdge>,
+    undo: Vec<Undo>,
+    marks: Vec<usize>,
+}
+
+impl EufSolver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn intern(&mut self, sym: impl Into<String>, args: Vec<NodeId>) -> NodeId {
+        let sym = sym.into();
+        let key = AppKey { sym: sym.clone(), args: args.clone() };
+        if let Some(&id) = self.intern.get(&key) {
+            return id;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(EufNode {
+            sym: sym.clone(),
+            args: args.clone(),
+            parent: id,
+            rank: 0,
+            use_list: Vec::new(),
+        });
+        self.intern.insert(key, id);
+        if !args.is_empty() {
+            let mut reps = Vec::with_capacity(args.len());
+            for &a in &args {
+                let r = self.find(a);
+                self.nodes[r].use_list.push(id);
+                reps.push(r);
+            }
+            let sig = AppKey { sym, args: reps };
+            if let Some(&existing) = self.sig_table.get(&sig) {
+                let _ = self.merge_internal(id, existing, None, Some((id, existing)));
+            } else {
+                let old = self.sig_table.insert(sig.clone(), id);
+                self.undo.push(Undo::SigInsert { sig, old });
+            }
+        }
+        id
+    }
+
+    pub fn find(&self, mut x: NodeId) -> NodeId {
+        while self.nodes[x].parent != x {
+            x = self.nodes[x].parent;
+        }
+        x
+    }
+
+    pub fn are_equal(&self, a: NodeId, b: NodeId) -> bool {
+        self.find(a) == self.find(b)
+    }
+
+    pub fn push(&mut self) {
+        self.marks.push(self.undo.len());
+    }
+
+    pub fn pop(&mut self) {
+        let Some(mark) = self.marks.pop() else { return };
+        while self.undo.len() > mark {
+            match self.undo.pop().unwrap() {
+                Undo::Merge { child, old_parent, parent, old_rank, old_use_len } => {
+                    self.nodes[child].parent = old_parent;
+                    self.nodes[parent].rank = old_rank;
+                    self.nodes[parent].use_list.truncate(old_use_len);
+                }
+                Undo::SigInsert { sig, old } => {
+                    if let Some(prev) = old {
+                        self.sig_table.insert(sig, prev);
+                    } else {
+                        self.sig_table.remove(&sig);
+                    }
+                }
+                Undo::EdgePush => {
+                    self.proof_edges.pop();
+                }
+                Undo::DiseqPush => {
+                    self.diseqs.pop();
+                }
+            }
+        }
+    }
+
+    /// Asserts `a = b` with reason ID `reason`. Returns `Err(conflict_reasons)` if a disequality is violated.
+    pub fn assert_eq(&mut self, a: NodeId, b: NodeId, reason: usize) -> Result<(), Vec<usize>> {
+        self.merge_internal(a, b, Some(reason), None)?;
+        self.check_diseqs()
+    }
+
+    /// Asserts `a != b` with reason ID `reason`. Returns `Err(conflict_reasons)` if already equal.
+    pub fn assert_neq(&mut self, a: NodeId, b: NodeId, reason: usize) -> Result<(), Vec<usize>> {
+        self.diseqs.push((a, b, reason));
+        self.undo.push(Undo::DiseqPush);
+        if self.find(a) == self.find(b) {
+            let mut reasons = self.explain(a, b);
+            reasons.push(reason);
+            reasons.sort_unstable();
+            reasons.dedup();
+            return Err(reasons);
+        }
+        Ok(())
+    }
+
+    /// Checks all asserted disequalities; returns minimal conflict explanation on contradiction.
+    pub fn check_diseqs(&self) -> Result<(), Vec<usize>> {
+        for &(a, b, reason) in &self.diseqs {
+            if self.find(a) == self.find(b) {
+                let mut reasons = self.explain(a, b);
+                reasons.push(reason);
+                reasons.sort_unstable();
+                reasons.dedup();
+                return Err(reasons);
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_internal(
+        &mut self,
+        a: NodeId,
+        b: NodeId,
+        reason: Option<usize>,
+        congruence: Option<(NodeId, NodeId)>,
+    ) -> Result<(), Vec<usize>> {
+        type MergeWork = (NodeId, NodeId, Option<usize>, Option<(NodeId, NodeId)>);
+        let mut pending: Vec<MergeWork> = vec![(a, b, reason, congruence)];
+        while let Some((x, y, r, cg)) = pending.pop() {
+            let rx = self.find(x);
+            let ry = self.find(y);
+            if rx == ry {
+                continue;
+            }
+            self.proof_edges.push(ProofEdge { a: x, b: y, reason: r, congruence: cg });
+            self.undo.push(Undo::EdgePush);
+
+            let (parent, child) = if self.nodes[rx].rank >= self.nodes[ry].rank {
+                (rx, ry)
+            } else {
+                (ry, rx)
+            };
+            let old_rank = self.nodes[parent].rank;
+            let old_use_len = self.nodes[parent].use_list.len();
+            self.nodes[child].parent = parent;
+            if self.nodes[parent].rank == self.nodes[child].rank {
+                self.nodes[parent].rank += 1;
+            }
+            let child_uses = self.nodes[child].use_list.clone();
+            self.nodes[parent].use_list.extend_from_slice(&child_uses);
+            self.undo.push(Undo::Merge {
+                child,
+                old_parent: child,
+                parent,
+                old_rank,
+                old_use_len,
+            });
+
+            // Recompute signatures for every parent application in child's use list.
+            for &u in &child_uses {
+                let sig = self.signature(u);
+                if let Some(&existing) = self.sig_table.get(&sig) {
+                    if self.find(existing) != self.find(u) {
+                        pending.push((u, existing, None, Some((u, existing))));
+                    }
+                } else {
+                    let old = self.sig_table.insert(sig.clone(), u);
+                    self.undo.push(Undo::SigInsert { sig, old });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn signature(&self, id: NodeId) -> AppKey {
+        let node = &self.nodes[id];
+        let args = node.args.iter().map(|&a| self.find(a)).collect();
+        AppKey { sym: node.sym.clone(), args }
+    }
+
+    /// Collects the assertion reason IDs justifying `a = b` by BFS over proof edges.
+    pub fn explain(&self, a: NodeId, b: NodeId) -> Vec<usize> {
+        if a == b {
+            return Vec::new();
+        }
+        let mut adj: Vec<Vec<(NodeId, usize)>> = vec![Vec::new(); self.nodes.len()];
+        for (idx, e) in self.proof_edges.iter().enumerate() {
+            adj[e.a].push((e.b, idx));
+            adj[e.b].push((e.a, idx));
+        }
+        let mut reasons = Vec::new();
+        let mut work = vec![(a, b)];
+        let mut visited_pairs: HashSet<(NodeId, NodeId)> = HashSet::new();
+        while let Some((src, dst)) = work.pop() {
+            if src == dst || !visited_pairs.insert((src.min(dst), src.max(dst))) {
+                continue;
+            }
+            // BFS from src to dst
+            let mut prev: Vec<Option<(NodeId, usize)>> = vec![None; self.nodes.len()];
+            let mut seen = vec![false; self.nodes.len()];
+            let mut queue = std::collections::VecDeque::new();
+            seen[src] = true;
+            queue.push_back(src);
+            while let Some(cur) = queue.pop_front() {
+                if cur == dst {
+                    break;
+                }
+                for &(nxt, eidx) in &adj[cur] {
+                    if !seen[nxt] {
+                        seen[nxt] = true;
+                        prev[nxt] = Some((cur, eidx));
+                        queue.push_back(nxt);
+                    }
+                }
+            }
+            let mut cur = dst;
+            while let Some((p, eidx)) = prev[cur] {
+                let edge = &self.proof_edges[eidx];
+                if let Some(r) = edge.reason {
+                    reasons.push(r);
+                } else if let Some((u, v)) = edge.congruence {
+                    for (&au, &av) in self.nodes[u].args.iter().zip(&self.nodes[v].args) {
+                        if au != av {
+                            work.push((au, av));
+                        }
+                    }
+                }
+                cur = p;
+            }
+        }
+        reasons.sort_unstable();
+        reasons.dedup();
+        reasons
+    }
+
+    /// Assigns a canonical integer representative ID to each equivalence class for model extraction.
+    pub fn class_ids(&self) -> Vec<usize> {
+        let mut rep_to_id: HashMap<NodeId, usize> = HashMap::new();
+        let mut out = Vec::with_capacity(self.nodes.len());
+        for i in 0..self.nodes.len() {
+            let r = self.find(i);
+            let next = rep_to_id.len();
+            let cid = *rep_to_id.entry(r).or_insert(next);
+            out.push(cid);
+        }
+        out
+    }
+}

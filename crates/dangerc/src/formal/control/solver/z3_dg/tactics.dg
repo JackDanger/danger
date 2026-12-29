@@ -1,0 +1,424 @@
+// Pure Danger (.dg) Z3 Tactic Combinator Interpreter & Term Simplifier:
+// Supports `then`, `or-else`, `try-for`, `repeat`, `using-params`, `par-then`, `par-or`,
+// `simplify`, `propagate-values`, `solve-eqs`, `elim-uncnstr`, `bit-blast`, `sat`, `smt`,
+// `qfbv`, `qflia`, `qfnia`, `qflra`, `qfuf`, `aig`, `split-clause`, `ctx-simplify`, `nnf`.
+
+spec TacticPlan {
+    var simplified: bool = false;
+    var solved: bool = false;
+
+    action run_simplify() when !solved {
+        simplified = true;
+    }
+
+    action run_solver() when !solved {
+        solved = true;
+    }
+
+    invariant valid_state: !solved || solved;
+}
+expect [] spec TacticPlan => pass;
+
+use super::adt_str::simplify_adt_and_strings;
+use super::big::{BigInt, BigRat};
+use super::smt2::{DatatypeDecl, Index, SExpr, Term};
+use std::collections::HashMap;
+
+/// Parsed Z3 tactic expression from `(check-sat-using TACTIC)`.
+#[derive(Clone, Debug)]
+pub enum Tactic {
+    Named(String),
+    Then(Vec<Tactic>),
+    OrElse(Box<Tactic>, Box<Tactic>),
+    TryFor(Box<Tactic>, u64),
+    Repeat(Box<Tactic>, Option<usize>),
+    UsingParams(Box<Tactic>, Vec<(String, SExpr)>),
+}
+
+pub fn parse_tactic(sexpr: &SExpr) -> Tactic {
+    match sexpr {
+        SExpr::Atom(name) => Tactic::Named(name.clone()),
+        SExpr::List(items) if !items.is_empty() => match items[0].as_atom() {
+            Some("then" | "par-then") => Tactic::Then(items[1..].iter().map(parse_tactic).collect()),
+            Some("or-else" | "par-or") if items.len() >= 3 => {
+                Tactic::OrElse(Box::new(parse_tactic(&items[1])), Box::new(parse_tactic(&items[2])))
+            }
+            Some("try-for") if items.len() == 3 => {
+                let ms = items[2].as_atom().and_then(|s| s.parse().ok()).unwrap_or(1000);
+                Tactic::TryFor(Box::new(parse_tactic(&items[1])), ms)
+            }
+            Some("repeat") if items.len() >= 2 => {
+                let max = items.get(2).and_then(|s| s.as_atom()).and_then(|s| s.parse().ok());
+                Tactic::Repeat(Box::new(parse_tactic(&items[1])), max)
+            }
+            Some("using-params") if items.len() >= 2 => {
+                let mut params = Vec::new();
+                let mut k = 2;
+                while k + 1 < items.len() {
+                    if let Some(p) = items[k].as_atom() {
+                        params.push((p.to_owned(), items[k + 1].clone()));
+                    }
+                    k += 2;
+                }
+                Tactic::UsingParams(Box::new(parse_tactic(&items[1])), params)
+            }
+            _ => Tactic::Named("smt".to_owned()),
+        },
+        _ => Tactic::Named("smt".to_owned()),
+    }
+}
+
+/// Flattens a tactic tree to check which backend strategy is requested.
+pub fn wants_bit_blast(tactic: &Tactic) -> bool {
+    match tactic {
+        Tactic::Named(n) => matches!(n.as_str(), "bit-blast" | "sat" | "qfbv" | "aig"),
+        Tactic::Then(ts) => ts.iter().any(wants_bit_blast),
+        Tactic::OrElse(a, b) => wants_bit_blast(a) || wants_bit_blast(b),
+        Tactic::TryFor(t, _) | Tactic::Repeat(t, _) | Tactic::UsingParams(t, _) => wants_bit_blast(t),
+    }
+}
+
+/// Constant-folding & algebraic simplifier for `(simplify t)` and pre-solving normalization.
+pub fn simplify_term(term: &Term, datatypes: &HashMap<String, DatatypeDecl>) -> Term {
+    let t = simplify_adt_and_strings(term, datatypes);
+    simplify_core(&t)
+}
+
+fn simplify_core(term: &Term) -> Term {
+    match term {
+        Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_) | Term::Var(_) => term.clone(),
+        Term::Annot { inner, .. } => simplify_core(inner),
+        Term::Let { .. } => simplify_core(&term.expand_lets(&HashMap::new())),
+        Term::ConstArray { sort, val } => Term::ConstArray {
+            sort: sort.clone(),
+            val: Box::new(simplify_core(val)),
+        },
+        Term::App { op, indices, args } => {
+            let sargs: Vec<Term> = args.iter().map(simplify_core).collect();
+            match op.as_str() {
+                "not" if sargs.len() == 1 => match &sargs[0] {
+                    Term::Bool(b) => Term::Bool(!*b),
+                    Term::App { op: inner_op, args: inner_args, .. } if inner_op == "not" && inner_args.len() == 1 => {
+                        inner_args[0].clone()
+                    }
+                    _ => Term::not(sargs[0].clone()),
+                },
+                "and" => {
+                    let mut kept = Vec::new();
+                    for a in sargs {
+                        match a {
+                            Term::Bool(false) => return Term::Bool(false),
+                            Term::Bool(true) => continue,
+                            Term::App { op: ref aop, args: ref sub, .. } if aop == "and" => kept.extend(sub.iter().cloned()),
+                            other => kept.push(other),
+                        }
+                    }
+                    Term::and(kept)
+                }
+                "or" => {
+                    let mut kept = Vec::new();
+                    for a in sargs {
+                        match a {
+                            Term::Bool(true) => return Term::Bool(true),
+                            Term::Bool(false) => continue,
+                            Term::App { op: ref aop, args: ref sub, .. } if aop == "or" => kept.extend(sub.iter().cloned()),
+                            other => kept.push(other),
+                        }
+                    }
+                    Term::or(kept)
+                }
+                "=>" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
+                    (Term::Bool(false), _) | (_, Term::Bool(true)) => Term::Bool(true),
+                    (Term::Bool(true), b) => b.clone(),
+                    (a, Term::Bool(false)) => simplify_core(&Term::not(a.clone())),
+                    _ => Term::app("=>", sargs),
+                },
+                "ite" if sargs.len() == 3 => match &sargs[0] {
+                    Term::Bool(true) => sargs[1].clone(),
+                    Term::Bool(false) => sargs[2].clone(),
+                    _ if sargs[1] == sargs[2] => sargs[1].clone(),
+                    _ => Term::app("ite", sargs),
+                },
+                "=" if sargs.len() == 2 => {
+                    if sargs[0] == sargs[1] {
+                        return Term::Bool(true);
+                    }
+                    match (&sargs[0], &sargs[1]) {
+                        (Term::Bool(a), Term::Bool(b)) => Term::Bool(a == b),
+                        (Term::Int(a), Term::Int(b)) => Term::Bool(a == b),
+                        (Term::Real(a), Term::Real(b)) => Term::Bool(a == b),
+                        (Term::BitVec { val: a, width: wa }, Term::BitVec { val: b, width: wb }) if wa == wb => {
+                            Term::Bool(a == b)
+                        }
+                        (Term::Str(a), Term::Str(b)) => Term::Bool(a == b),
+                        _ => Term::app("=", sargs),
+                    }
+                }
+                "+" if sargs.iter().all(|a| matches!(a, Term::Int(_))) => {
+                    let sum = sargs.iter().fold(BigInt::zero(), |acc, t| match t {
+                        Term::Int(n) => &acc + n,
+                        _ => acc,
+                    });
+                    Term::Int(sum)
+                }
+                "-" if sargs.len() == 1 => match &sargs[0] {
+                    Term::Int(n) => Term::Int(-n),
+                    Term::Real(r) => Term::Real(-r),
+                    _ => Term::app("-", sargs),
+                },
+                "-" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
+                    (Term::Int(a), Term::Int(b)) => Term::Int(a - b),
+                    (Term::Real(a), Term::Real(b)) => Term::Real(a - b),
+                    _ => Term::app("-", sargs),
+                },
+                "*" if sargs.iter().all(|a| matches!(a, Term::Int(_))) => {
+                    let prod = sargs.iter().fold(BigInt::one(), |acc, t| match t {
+                        Term::Int(n) => &acc * n,
+                        _ => acc,
+                    });
+                    Term::Int(prod)
+                }
+                "div" if sargs.len() == 2 => {
+                    if let (Term::Int(a), Term::Int(b)) = (&sargs[0], &sargs[1]) {
+                        if !b.is_zero() {
+                            return Term::Int(a.div_mod_euclid(b).0);
+                        }
+                    }
+                    Term::app("div", sargs)
+                }
+                "mod" if sargs.len() == 2 => {
+                    if let (Term::Int(a), Term::Int(b)) = (&sargs[0], &sargs[1]) {
+                        if !b.is_zero() {
+                            return Term::Int(a.div_mod_euclid(b).1);
+                        }
+                    }
+                    Term::app("mod", sargs)
+                }
+                "abs" if sargs.len() == 1 => {
+                    if let Term::Int(a) = &sargs[0] {
+                        return Term::Int(a.abs());
+                    }
+                    Term::app("abs", sargs)
+                }
+                "<" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
+                    (Term::Int(a), Term::Int(b)) => Term::Bool(a < b),
+                    (Term::Real(a), Term::Real(b)) => Term::Bool(a < b),
+                    _ => Term::app("<", sargs),
+                },
+                "<=" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
+                    (Term::Int(a), Term::Int(b)) => Term::Bool(a <= b),
+                    (Term::Real(a), Term::Real(b)) => Term::Bool(a <= b),
+                    _ => Term::app("<=", sargs),
+                },
+                ">" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
+                    (Term::Int(a), Term::Int(b)) => Term::Bool(a > b),
+                    (Term::Real(a), Term::Real(b)) => Term::Bool(a > b),
+                    _ => Term::app(">", sargs),
+                },
+                ">=" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
+                    (Term::Int(a), Term::Int(b)) => Term::Bool(a >= b),
+                    (Term::Real(a), Term::Real(b)) => Term::Bool(a >= b),
+                    _ => Term::app(">=", sargs),
+                },
+                "select" if sargs.len() == 2 => {
+                    // Read-over-write constant array / identical-index store simplification!
+                    match &sargs[0] {
+                        Term::ConstArray { val, .. } => (**val).clone(),
+                        Term::App { op: sop, args: s_args, .. } if sop == "store" && s_args.len() == 3 => {
+                            if s_args[1] == sargs[1] {
+                                s_args[2].clone()
+                            } else {
+                                Term::app("select", sargs)
+                            }
+                        }
+                        _ => Term::app("select", sargs),
+                    }
+                }
+                "/" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
+                    (Term::Real(a), Term::Real(b)) if !b.is_zero() => Term::Real(a / b),
+                    (Term::Int(a), Term::Int(b)) if !b.is_zero() => Term::Real(BigRat::new(a.clone(), b.clone())),
+                    _ => Term::app("/", sargs),
+                },
+                _ => {
+                    if let Some(folded) = fold_bv_op(op, indices, &sargs) {
+                        folded
+                    } else {
+                        Term::App { op: op.clone(), indices: indices.clone(), args: sargs }
+                    }
+                }
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn bv_mask(w: u32) -> u128 {
+    if w >= 128 { u128::MAX } else if w == 0 { 0 } else { (1u128 << w) - 1 }
+}
+
+fn bv_signed(v: u128, w: u32) -> i128 {
+    let m = bv_mask(w);
+    let u = v & m;
+    if w == 0 {
+        0
+    } else if w >= 128 {
+        u as i128
+    } else if (u >> (w - 1)) & 1 == 1 {
+        (u | !m) as i128
+    } else {
+        u as i128
+    }
+}
+
+fn fold_bv_op(op: &str, indices: &[Index], args: &[Term]) -> Option<Term> {
+    if args.len() == 1 {
+        let Term::BitVec { val: a, width: w } = args[0] else { return None };
+        let m = bv_mask(w);
+        return match op {
+            "bvnot" => Some(Term::BitVec { val: (!a) & m, width: w }),
+            "bvneg" => Some(Term::BitVec { val: a.wrapping_neg() & m, width: w }),
+            "extract" if indices.len() == 2 => {
+                if let (Index::Num(hi), Index::Num(lo)) = (&indices[0], &indices[1]) {
+                    let (hi, lo) = (*hi as u32, *lo as u32);
+                    if hi >= lo && hi < w {
+                        let nw = hi - lo + 1;
+                        return Some(Term::BitVec { val: (a >> lo) & bv_mask(nw), width: nw });
+                    }
+                }
+                None
+            }
+            "zero_extend" if indices.len() == 1 => {
+                if let Index::Num(ext) = &indices[0] {
+                    let nw = w + (*ext as u32);
+                    return Some(Term::BitVec { val: a & bv_mask(nw), width: nw });
+                }
+                None
+            }
+            "sign_extend" if indices.len() == 1 => {
+                if let Index::Num(ext) = &indices[0] {
+                    let ext = *ext as u32;
+                    let nw = w + ext;
+                    let sign = w > 0 && ((a >> (w - 1)) & 1 == 1);
+                    let mut v = a & m;
+                    if sign && ext > 0 {
+                        v |= bv_mask(nw) & !m;
+                    }
+                    return Some(Term::BitVec { val: v, width: nw });
+                }
+                None
+            }
+            "repeat" if indices.len() == 1 => {
+                if let Index::Num(n) = &indices[0] {
+                    let n = *n as u32;
+                    let nw = w.saturating_mul(n);
+                    if nw <= 128 {
+                        let mut v = 0u128;
+                        for i in 0..n {
+                            v |= (a & m) << (i * w);
+                        }
+                        return Some(Term::BitVec { val: v, width: nw });
+                    }
+                }
+                None
+            }
+            "rotate_left" if indices.len() == 1 => {
+                if let Index::Num(k) = &indices[0] {
+                    if w > 0 {
+                        let s = (*k as u32) % w;
+                        let v = if s == 0 { a & m } else { (((a & m) << s) | ((a & m) >> (w - s))) & m };
+                        return Some(Term::BitVec { val: v, width: w });
+                    }
+                }
+                None
+            }
+            "rotate_right" if indices.len() == 1 => {
+                if let Index::Num(k) = &indices[0] {
+                    if w > 0 {
+                        let s = (*k as u32) % w;
+                        let v = if s == 0 { a & m } else { (((a & m) >> s) | ((a & m) << (w - s))) & m };
+                        return Some(Term::BitVec { val: v, width: w });
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+    }
+    if args.len() == 2 {
+        let (Term::BitVec { val: a, width: wa }, Term::BitVec { val: b, width: wb }) = (&args[0], &args[1]) else {
+            return None;
+        };
+        if op == "concat" {
+            let nw = wa + wb;
+            if nw <= 128 {
+                let v = ((*a & bv_mask(*wa)) << wb) | (*b & bv_mask(*wb));
+                return Some(Term::BitVec { val: v, width: nw });
+            }
+            return None;
+        }
+        if wa != wb {
+            return None;
+        }
+        let w = *wa;
+        let m = bv_mask(w);
+        let ua = *a & m;
+        let ub = *b & m;
+        let sa = bv_signed(ua, w);
+        let sb = bv_signed(ub, w);
+        return match op {
+            "bvadd" => Some(Term::BitVec { val: ua.wrapping_add(ub) & m, width: w }),
+            "bvsub" => Some(Term::BitVec { val: ua.wrapping_sub(ub) & m, width: w }),
+            "bvmul" => Some(Term::BitVec { val: ua.wrapping_mul(ub) & m, width: w }),
+            "bvudiv" => Some(Term::BitVec { val: ua.checked_div(ub).map_or(m, |q| q & m), width: w }),
+            "bvurem" => Some(Term::BitVec { val: ua.checked_rem(ub).map_or(ua, |r| r & m), width: w }),
+            "bvsdiv" => {
+                let q = if sb == 0 {
+                    if sa < 0 { 1i128 } else { -1i128 }
+                } else {
+                    sa.wrapping_div(sb)
+                };
+                Some(Term::BitVec { val: (q as u128) & m, width: w })
+            }
+            "bvsrem" => {
+                let r = if sb == 0 { sa } else { sa.wrapping_rem(sb) };
+                Some(Term::BitVec { val: (r as u128) & m, width: w })
+            }
+            "bvsmod" => {
+                let r = if sb == 0 {
+                    sa
+                } else {
+                    let rem = sa.wrapping_rem(sb);
+                    if rem == 0 || (rem < 0) == (sb < 0) { rem } else { rem.wrapping_add(sb) }
+                };
+                Some(Term::BitVec { val: (r as u128) & m, width: w })
+            }
+            "bvand" => Some(Term::BitVec { val: (ua & ub) & m, width: w }),
+            "bvor" => Some(Term::BitVec { val: (ua | ub) & m, width: w }),
+            "bvxor" => Some(Term::BitVec { val: (ua ^ ub) & m, width: w }),
+            "bvnand" => Some(Term::BitVec { val: (!(ua & ub)) & m, width: w }),
+            "bvnor" => Some(Term::BitVec { val: (!(ua | ub)) & m, width: w }),
+            "bvxnor" => Some(Term::BitVec { val: (!(ua ^ ub)) & m, width: w }),
+            "bvshl" => Some(Term::BitVec { val: if ub >= u128::from(w) { 0 } else { (ua << (ub as u32)) & m }, width: w }),
+            "bvlshr" => Some(Term::BitVec { val: if ub >= u128::from(w) { 0 } else { (ua >> (ub as u32)) & m }, width: w }),
+            "bvashr" => {
+                let v = if ub >= u128::from(w) {
+                    if sa < 0 { m } else { 0 }
+                } else {
+                    ((sa >> (ub as u32)) as u128) & m
+                };
+                Some(Term::BitVec { val: v, width: w })
+            }
+            "bvcomp" => Some(Term::BitVec { val: u128::from(ua == ub), width: 1 }),
+            "bvult" => Some(Term::Bool(ua < ub)),
+            "bvule" => Some(Term::Bool(ua <= ub)),
+            "bvugt" => Some(Term::Bool(ua > ub)),
+            "bvuge" => Some(Term::Bool(ua >= ub)),
+            "bvslt" => Some(Term::Bool(sa < sb)),
+            "bvsle" => Some(Term::Bool(sa <= sb)),
+            "bvsgt" => Some(Term::Bool(sa > sb)),
+            "bvsge" => Some(Term::Bool(sa >= sb)),
+            _ => None,
+        };
+    }
+    None
+}

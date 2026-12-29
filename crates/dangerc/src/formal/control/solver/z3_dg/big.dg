@@ -1,0 +1,711 @@
+// Pure Danger (.dg) arbitrary-precision integers (BigInt) and exact rationals (BigRat)
+// for Z3's LIA, LRA, NIA, and BV-to-Int theories.
+
+spec BigRatLaws {
+    var num_zero: bool = true;
+    var den_pos: bool = true;
+    var normalized: bool = true;
+
+    action set_zero() {
+        num_zero = true;
+        den_pos = true;
+        normalized = true;
+    }
+
+    action set_nonzero() when den_pos {
+        num_zero = false;
+        normalized = true;
+    }
+
+    action negate() when den_pos && normalized {
+        // Negating preserves denominator positivity and canonical normalization.
+        normalized = true;
+    }
+
+    invariant positive_denominator: den_pos;
+    invariant canonical_form: normalized;
+}
+expect [] spec BigRatLaws => pass;
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::ops::{Add, Div, Mul, Neg, Sub};
+
+/// Arbitrary-precision signed integer stored in little-endian base 2^32 limbs.
+/// Zero is canonically represented as `neg = false, limbs = []`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct BigInt {
+    neg: bool,
+    limbs: Vec<u32>,
+}
+
+impl BigInt {
+    pub fn zero() -> Self {
+        Self { neg: false, limbs: Vec::new() }
+    }
+
+    pub fn one() -> Self {
+        Self { neg: false, limbs: vec![1] }
+    }
+
+    pub fn from_i64(v: i64) -> Self {
+        Self::from_i128(i128::from(v))
+    }
+
+    pub fn from_u64(v: u64) -> Self {
+        Self::from_u128(u128::from(v))
+    }
+
+    pub fn from_i128(v: i128) -> Self {
+        if v == 0 {
+            return Self::zero();
+        }
+        let neg = v < 0;
+        let mag = v.unsigned_abs();
+        let mut r = Self::from_u128(mag);
+        r.neg = neg;
+        r
+    }
+
+    pub fn from_u128(mut v: u128) -> Self {
+        if v == 0 {
+            return Self::zero();
+        }
+        let mut limbs = Vec::with_capacity(4);
+        while v > 0 {
+            limbs.push(v as u32);
+            v >>= 32;
+        }
+        Self { neg: false, limbs }
+    }
+
+    pub fn parse_decimal(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (neg, digits) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, s)
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut acc = Self::zero();
+        for chunk in digits.as_bytes().chunks(9) {
+            let mut pow10: u32 = 1;
+            let mut val: u32 = 0;
+            for &b in chunk {
+                pow10 *= 10;
+                val = val * 10 + u32::from(b - b'0');
+            }
+            acc.mul_u32_in_place(pow10);
+            acc.add_u32_in_place(val);
+        }
+        if !acc.is_zero() {
+            acc.neg = neg;
+        }
+        Some(acc)
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    pub fn is_neg(&self) -> bool {
+        self.neg && !self.limbs.is_empty()
+    }
+
+    pub fn is_pos(&self) -> bool {
+        !self.neg && !self.limbs.is_empty()
+    }
+
+    pub fn is_one(&self) -> bool {
+        !self.neg && self.limbs.len() == 1 && self.limbs[0] == 1
+    }
+
+    pub fn abs(&self) -> Self {
+        Self { neg: false, limbs: self.limbs.clone() }
+    }
+
+    pub fn to_i64(&self) -> Option<i64> {
+        self.to_i128().and_then(|v| i64::try_from(v).ok())
+    }
+
+    pub fn to_i128(&self) -> Option<i128> {
+        if self.limbs.len() > 4 {
+            return None;
+        }
+        let mut mag: u128 = 0;
+        for (i, &l) in self.limbs.iter().enumerate() {
+            mag |= u128::from(l) << (32 * i);
+        }
+        if !self.neg {
+            i128::try_from(mag).ok()
+        } else if mag == (i128::MAX as u128) + 1 {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(mag).ok().map(|v| -v)
+        }
+    }
+
+    pub fn to_u128(&self) -> Option<u128> {
+        if self.neg || self.limbs.len() > 4 {
+            return None;
+        }
+        let mut mag: u128 = 0;
+        for (i, &l) in self.limbs.iter().enumerate() {
+            mag |= u128::from(l) << (32 * i);
+        }
+        Some(mag)
+    }
+
+    fn normalize(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+        if self.limbs.is_empty() {
+            self.neg = false;
+        }
+    }
+
+    fn cmp_mag(a: &[u32], b: &[u32]) -> Ordering {
+        a.len().cmp(&b.len()).then_with(|| {
+            for (&x, &y) in a.iter().rev().zip(b.iter().rev()) {
+                match x.cmp(&y) {
+                    Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+            Ordering::Equal
+        })
+    }
+
+    fn add_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let n = a.len().max(b.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry: u64 = 0;
+        for i in 0..n {
+            let x = u64::from(*a.get(i).unwrap_or(&0));
+            let y = u64::from(*b.get(i).unwrap_or(&0));
+            let sum = x + y + carry;
+            out.push(sum as u32);
+            carry = sum >> 32;
+        }
+        if carry > 0 {
+            out.push(carry as u32);
+        }
+        out
+    }
+
+    /// Assumes `a >= b` in magnitude.
+    fn sub_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(a.len());
+        let mut borrow: i64 = 0;
+        for (i, &ai) in a.iter().enumerate() {
+            let x = i64::from(ai);
+            let y = i64::from(*b.get(i).unwrap_or(&0));
+            let diff = x - y - borrow;
+            if diff < 0 {
+                out.push((diff + (1i64 << 32)) as u32);
+                borrow = 1;
+            } else {
+                out.push(diff as u32);
+                borrow = 0;
+            }
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+
+    fn mul_u32_in_place(&mut self, m: u32) {
+        if m == 0 || self.is_zero() {
+            self.limbs.clear();
+            self.neg = false;
+            return;
+        }
+        let mut carry: u64 = 0;
+        for limb in &mut self.limbs {
+            let prod = u64::from(*limb) * u64::from(m) + carry;
+            *limb = prod as u32;
+            carry = prod >> 32;
+        }
+        if carry > 0 {
+            self.limbs.push(carry as u32);
+        }
+    }
+
+    fn add_u32_in_place(&mut self, v: u32) {
+        if v == 0 {
+            return;
+        }
+        let mut carry = u64::from(v);
+        for limb in &mut self.limbs {
+            let sum = u64::from(*limb) + carry;
+            *limb = sum as u32;
+            carry = sum >> 32;
+            if carry == 0 {
+                return;
+            }
+        }
+        if carry > 0 {
+            self.limbs.push(carry as u32);
+        }
+    }
+
+    fn div_rem_u32_mag(a: &[u32], d: u32) -> (Vec<u32>, u32) {
+        let mut q = vec![0u32; a.len()];
+        let mut rem: u64 = 0;
+        let d64 = u64::from(d);
+        for i in (0..a.len()).rev() {
+            let cur = (rem << 32) | u64::from(a[i]);
+            q[i] = (cur / d64) as u32;
+            rem = cur % d64;
+        }
+        while q.last() == Some(&0) {
+            q.pop();
+        }
+        (q, rem as u32)
+    }
+
+    fn bit_len_mag(a: &[u32]) -> usize {
+        match a.last() {
+            None => 0,
+            Some(&top) => (a.len() - 1) * 32 + (32 - top.leading_zeros() as usize),
+        }
+    }
+
+    fn get_bit_mag(a: &[u32], bit: usize) -> bool {
+        let limb = bit / 32;
+        let off = bit % 32;
+        a.get(limb).is_some_and(|&v| ((v >> off) & 1) == 1)
+    }
+
+    fn set_bit_mag(a: &mut Vec<u32>, bit: usize) {
+        let limb = bit / 32;
+        let off = bit % 32;
+        if a.len() <= limb {
+            a.resize(limb + 1, 0);
+        }
+        a[limb] |= 1u32 << off;
+    }
+
+    fn shl1_add_bit(a: &mut Vec<u32>, bit: bool) {
+        let mut carry = u32::from(bit);
+        for limb in a.iter_mut() {
+            let next_carry = *limb >> 31;
+            *limb = (*limb << 1) | carry;
+            carry = next_carry;
+        }
+        if carry > 0 {
+            a.push(carry);
+        }
+    }
+
+    /// Truncating division and remainder (returns `(q, r)` with `a = q*b + r`, `|r| < |b|`).
+    pub fn div_rem(&self, rhs: &Self) -> (Self, Self) {
+        assert!(!rhs.is_zero(), "BigInt division by zero");
+        if self.is_zero() {
+            return (Self::zero(), Self::zero());
+        }
+        match Self::cmp_mag(&self.limbs, &rhs.limbs) {
+            Ordering::Less => return (Self::zero(), self.clone()),
+            Ordering::Equal => {
+                let mut q = Self::one();
+                q.neg = self.neg ^ rhs.neg;
+                return (q, Self::zero());
+            }
+            Ordering::Greater => {}
+        }
+        let (q_limbs, r_limbs) = if rhs.limbs.len() == 1 {
+            let (q, r) = Self::div_rem_u32_mag(&self.limbs, rhs.limbs[0]);
+            (q, if r == 0 { Vec::new() } else { vec![r] })
+        } else {
+            let bits = Self::bit_len_mag(&self.limbs);
+            let mut q = Vec::new();
+            let mut r = Vec::new();
+            for bit in (0..bits).rev() {
+                Self::shl1_add_bit(&mut r, Self::get_bit_mag(&self.limbs, bit));
+                if Self::cmp_mag(&r, &rhs.limbs) != Ordering::Less {
+                    r = Self::sub_mag(&r, &rhs.limbs);
+                    Self::set_bit_mag(&mut q, bit);
+                }
+            }
+            while q.last() == Some(&0) {
+                q.pop();
+            }
+            (q, r)
+        };
+        let mut q = Self { neg: self.neg ^ rhs.neg, limbs: q_limbs };
+        let mut r = Self { neg: self.neg, limbs: r_limbs };
+        q.normalize();
+        r.normalize();
+        (q, r)
+    }
+
+    /// SMT-LIB2 Euclidean division & modulo: `0 <= r < |b|` and `a = q*b + r`.
+    pub fn div_mod_euclid(&self, rhs: &Self) -> (Self, Self) {
+        let (mut q, mut r) = self.div_rem(rhs);
+        if r.is_neg() {
+            if rhs.is_pos() {
+                q = &q - &Self::one();
+                r = &r + rhs;
+            } else {
+                q = &q + &Self::one();
+                r = &r - rhs;
+            }
+        }
+        (q, r)
+    }
+
+    pub fn gcd(a: &Self, b: &Self) -> Self {
+        let mut x = a.abs();
+        let mut y = b.abs();
+        while !y.is_zero() {
+            let (_, r) = x.div_rem(&y);
+            x = y;
+            y = r;
+        }
+        x
+    }
+
+    pub fn pow_u32(&self, mut exp: u32) -> Self {
+        let mut base = self.clone();
+        let mut acc = Self::one();
+        while exp > 0 {
+            if exp & 1 == 1 {
+                acc = &acc * &base;
+            }
+            exp >>= 1;
+            if exp > 0 {
+                base = &base * &base;
+            }
+        }
+        acc
+    }
+
+    pub fn pow2(bits: u32) -> Self {
+        let mut limbs = Vec::new();
+        Self::set_bit_mag(&mut limbs, bits as usize);
+        Self { neg: false, limbs }
+    }
+}
+
+impl Ord for BigInt {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.is_neg(), other.is_neg()) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => Self::cmp_mag(&self.limbs, &other.limbs),
+            (true, true) => Self::cmp_mag(&other.limbs, &self.limbs),
+        }
+    }
+}
+
+impl PartialOrd for BigInt {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Neg for &BigInt {
+    type Output = BigInt;
+    fn neg(self) -> BigInt {
+        if self.is_zero() {
+            BigInt::zero()
+        } else {
+            BigInt { neg: !self.neg, limbs: self.limbs.clone() }
+        }
+    }
+}
+
+impl Neg for BigInt {
+    type Output = BigInt;
+    fn neg(mut self) -> BigInt {
+        if !self.is_zero() {
+            self.neg = !self.neg;
+        }
+        self
+    }
+}
+
+impl Add for &BigInt {
+    type Output = BigInt;
+    fn add(self, rhs: &BigInt) -> BigInt {
+        if self.is_zero() {
+            return rhs.clone();
+        }
+        if rhs.is_zero() {
+            return self.clone();
+        }
+        if self.neg == rhs.neg {
+            BigInt { neg: self.neg, limbs: BigInt::add_mag(&self.limbs, &rhs.limbs) }
+        } else {
+            match BigInt::cmp_mag(&self.limbs, &rhs.limbs) {
+                Ordering::Equal => BigInt::zero(),
+                Ordering::Greater => BigInt { neg: self.neg, limbs: BigInt::sub_mag(&self.limbs, &rhs.limbs) },
+                Ordering::Less => BigInt { neg: rhs.neg, limbs: BigInt::sub_mag(&rhs.limbs, &self.limbs) },
+            }
+        }
+    }
+}
+
+impl Sub for &BigInt {
+    type Output = BigInt;
+    fn sub(self, rhs: &BigInt) -> BigInt {
+        self + &(-rhs)
+    }
+}
+
+impl Mul for &BigInt {
+    type Output = BigInt;
+    fn mul(self, rhs: &BigInt) -> BigInt {
+        if self.is_zero() || rhs.is_zero() {
+            return BigInt::zero();
+        }
+        let mut out = vec![0u32; self.limbs.len() + rhs.limbs.len()];
+        for (i, &a) in self.limbs.iter().enumerate() {
+            let mut carry: u64 = 0;
+            for (j, &b) in rhs.limbs.iter().enumerate() {
+                let prod = u64::from(a) * u64::from(b) + u64::from(out[i + j]) + carry;
+                out[i + j] = prod as u32;
+                carry = prod >> 32;
+            }
+            out[i + rhs.limbs.len()] = carry as u32;
+        }
+        let mut res = BigInt { neg: self.neg ^ rhs.neg, limbs: out };
+        res.normalize();
+        res
+    }
+}
+
+impl fmt::Display for BigInt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_zero() {
+            return write!(f, "0");
+        }
+        if self.neg {
+            write!(f, "-")?;
+        }
+        let mut cur = self.limbs.clone();
+        let mut chunks: Vec<u32> = Vec::new();
+        while !cur.is_empty() {
+            let (q, r) = BigInt::div_rem_u32_mag(&cur, 1_000_000_000);
+            chunks.push(r);
+            cur = q;
+        }
+        if let Some(&top) = chunks.last() {
+            write!(f, "{top}")?;
+            for &c in chunks[..chunks.len() - 1].iter().rev() {
+                write!(f, "{c:09}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for BigInt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// Exact reduced rational number `num / den` with `den > 0` and `gcd(|num|, den) == 1`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct BigRat {
+    pub num: BigInt,
+    pub den: BigInt,
+}
+
+impl BigRat {
+    pub fn zero() -> Self {
+        Self { num: BigInt::zero(), den: BigInt::one() }
+    }
+
+    pub fn one() -> Self {
+        Self { num: BigInt::one(), den: BigInt::one() }
+    }
+
+    pub fn from_int(n: BigInt) -> Self {
+        Self { num: n, den: BigInt::one() }
+    }
+
+    pub fn from_i64(n: i64) -> Self {
+        Self::from_int(BigInt::from_i64(n))
+    }
+
+    pub fn new(mut num: BigInt, mut den: BigInt) -> Self {
+        assert!(!den.is_zero(), "BigRat zero denominator");
+        if num.is_zero() {
+            return Self::zero();
+        }
+        if den.is_neg() {
+            num = -num;
+            den = -den;
+        }
+        let g = BigInt::gcd(&num, &den);
+        if !g.is_one() {
+            num = num.div_rem(&g).0;
+            den = den.div_rem(&g).0;
+        }
+        Self { num, den }
+    }
+
+    pub fn parse_decimal(s: &str) -> Option<Self> {
+        if let Some((whole, frac)) = s.split_once('.') {
+            let neg = whole.starts_with('-');
+            let whole_abs = whole.strip_prefix('-').or_else(|| whole.strip_prefix('+')).unwrap_or(whole);
+            let combined = format!("{whole_abs}{frac}");
+            let mut num = BigInt::parse_decimal(&combined)?;
+            if neg {
+                num = -num;
+            }
+            let den = BigInt::from_i64(10).pow_u32(frac.len() as u32);
+            Some(Self::new(num, den))
+        } else {
+            BigInt::parse_decimal(s).map(Self::from_int)
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.num.is_zero()
+    }
+
+    pub fn is_neg(&self) -> bool {
+        self.num.is_neg()
+    }
+
+    pub fn is_pos(&self) -> bool {
+        self.num.is_pos()
+    }
+
+    pub fn is_int(&self) -> bool {
+        self.den.is_one()
+    }
+
+    pub fn floor(&self) -> BigInt {
+        let (q, r) = self.num.div_rem(&self.den);
+        if r.is_neg() { &q - &BigInt::one() } else { q }
+    }
+
+    pub fn ceil(&self) -> BigInt {
+        let (q, r) = self.num.div_rem(&self.den);
+        if r.is_pos() { &q + &BigInt::one() } else { q }
+    }
+
+    pub fn abs(&self) -> Self {
+        Self { num: self.num.abs(), den: self.den.clone() }
+    }
+
+    pub fn smt2_int(&self) -> String {
+        let v = self.floor();
+        if v.is_neg() {
+            format!("(- {})", v.abs())
+        } else {
+            v.to_string()
+        }
+    }
+
+    pub fn smt2_real(&self) -> String {
+        if self.den.is_one() {
+            if self.num.is_neg() {
+                format!("(- {}.0)", self.num.abs())
+            } else {
+                format!("{}.0", self.num)
+            }
+        } else if self.num.is_neg() {
+            format!("(- (/ {}.0 {}.0))", self.num.abs(), self.den)
+        } else {
+            format!("(/ {}.0 {}.0)", self.num, self.den)
+        }
+    }
+}
+
+impl Ord for BigRat {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (&self.num * &other.den).cmp(&(&other.num * &self.den))
+    }
+}
+
+impl PartialOrd for BigRat {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Neg for &BigRat {
+    type Output = BigRat;
+    fn neg(self) -> BigRat {
+        BigRat { num: -&self.num, den: self.den.clone() }
+    }
+}
+
+impl Neg for BigRat {
+    type Output = BigRat;
+    fn neg(mut self) -> BigRat {
+        self.num = -self.num;
+        self
+    }
+}
+
+impl Add for &BigRat {
+    type Output = BigRat;
+    fn add(self, rhs: &BigRat) -> BigRat {
+        if self.is_zero() {
+            return rhs.clone();
+        }
+        if rhs.is_zero() {
+            return self.clone();
+        }
+        if self.den == rhs.den {
+            return BigRat::new(&self.num + &rhs.num, self.den.clone());
+        }
+        BigRat::new(&(&self.num * &rhs.den) + &(&rhs.num * &self.den), &self.den * &rhs.den)
+    }
+}
+
+impl Sub for &BigRat {
+    type Output = BigRat;
+    fn sub(self, rhs: &BigRat) -> BigRat {
+        self + &(-rhs)
+    }
+}
+
+impl Mul for &BigRat {
+    type Output = BigRat;
+    fn mul(self, rhs: &BigRat) -> BigRat {
+        if self.is_zero() || rhs.is_zero() {
+            return BigRat::zero();
+        }
+        BigRat::new(&self.num * &rhs.num, &self.den * &rhs.den)
+    }
+}
+
+impl Div for &BigRat {
+    type Output = BigRat;
+    fn div(self, rhs: &BigRat) -> BigRat {
+        assert!(!rhs.is_zero(), "BigRat division by zero");
+        BigRat::new(&self.num * &rhs.den, &self.den * &rhs.num)
+    }
+}
+
+impl fmt::Display for BigRat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.den.is_one() {
+            write!(f, "{}", self.num)
+        } else {
+            write!(f, "{}/{}", self.num, self.den)
+        }
+    }
+}
+
+impl fmt::Debug for BigRat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}

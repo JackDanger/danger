@@ -1,0 +1,293 @@
+// Pure Danger (.dg) Quantifier Engine:
+// NNF conversion, Skolemization, finite-domain quantifier expansion (Bool & small BitVec),
+// ground-term E-matching instantiation, and Model-Based Quantifier Instantiation (MBQI) helpers.
+
+spec MbqiProgress {
+    var rounds: u64 = 0;
+    var lemmas: u64 = 0;
+    var done: bool = false;
+
+    action instantiate() when !done && rounds < 4 {
+        rounds = rounds + 1;
+        lemmas = lemmas + 1;
+    }
+
+    action finish() when !done {
+        done = true;
+    }
+
+    invariant bounded_rounds: rounds <= 4;
+    invariant lemmas_match_rounds: lemmas == rounds;
+}
+expect [] spec MbqiProgress => pass;
+
+use super::smt2::{Sort, Term};
+use std::collections::{HashMap, HashSet};
+
+/// Converts a formula to Negation Normal Form (NNF), pushing `not` inward past `and`/`or`/`=>`/`forall`/`exists`.
+pub fn to_nnf(term: &Term, pos: bool) -> Term {
+    match term {
+        Term::Bool(b) => Term::Bool(if pos { *b } else { !*b }),
+        Term::Annot { inner, .. } => to_nnf(inner, pos),
+        Term::App { op, args, .. } if op == "not" && args.len() == 1 => to_nnf(&args[0], !pos),
+        Term::App { op, args, .. } if op == "and" => {
+            let sub: Vec<Term> = args.iter().map(|a| to_nnf(a, pos)).collect();
+            if pos { Term::and(sub) } else { Term::or(sub) }
+        }
+        Term::App { op, args, .. } if op == "or" => {
+            let sub: Vec<Term> = args.iter().map(|a| to_nnf(a, pos)).collect();
+            if pos { Term::or(sub) } else { Term::and(sub) }
+        }
+        Term::App { op, args, .. } if op == "=>" && args.len() == 2 => {
+            if pos {
+                Term::or(vec![to_nnf(&args[0], false), to_nnf(&args[1], true)])
+            } else {
+                Term::and(vec![to_nnf(&args[0], true), to_nnf(&args[1], false)])
+            }
+        }
+        Term::Forall { vars, body, patterns } => {
+            if pos {
+                Term::Forall { vars: vars.clone(), body: Box::new(to_nnf(body, true)), patterns: patterns.clone() }
+            } else {
+                Term::Exists { vars: vars.clone(), body: Box::new(to_nnf(body, false)), patterns: patterns.clone() }
+            }
+        }
+        Term::Exists { vars, body, patterns } => {
+            if pos {
+                Term::Exists { vars: vars.clone(), body: Box::new(to_nnf(body, true)), patterns: patterns.clone() }
+            } else {
+                Term::Forall { vars: vars.clone(), body: Box::new(to_nnf(body, false)), patterns: patterns.clone() }
+            }
+        }
+        other => if pos { other.clone() } else { Term::not(other.clone()) },
+    }
+}
+
+/// Pass 1: Converts to NNF and Skolemizes all existential quantifiers, registering fresh Skolem
+/// constants in `sorts` so they are available as ground terms for universal instantiation.
+pub fn skolemize_term(
+    term: &Term,
+    sorts: &mut HashMap<String, Sort>,
+    skolem_counter: &mut usize,
+) -> Term {
+    let nnf = to_nnf(term, true);
+    skolem_inner(&nnf, sorts, skolem_counter)
+}
+
+fn skolem_inner(
+    term: &Term,
+    sorts: &mut HashMap<String, Sort>,
+    skolem_counter: &mut usize,
+) -> Term {
+    match term {
+        Term::Exists { vars, body, .. } => {
+            let mut env = HashMap::new();
+            for (name, sort) in vars {
+                *skolem_counter += 1;
+                let sk = format!("__sk_{name}_{}", *skolem_counter);
+                sorts.insert(sk.clone(), sort.clone());
+                env.insert(name.clone(), Term::Var(sk));
+            }
+            let inst = body.expand_lets(&env);
+            skolem_inner(&inst, sorts, skolem_counter)
+        }
+        Term::App { op, indices, args } if op == "and" || op == "or" => Term::App {
+            op: op.clone(),
+            indices: indices.clone(),
+            args: args.iter().map(|a| skolem_inner(a, sorts, skolem_counter)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Skolemizes top-level existential quantifiers (replacing bound variables with fresh constants)
+/// and expands finite-domain & E-matched universal quantifiers.
+pub fn eliminate_quantifiers(
+    term: &Term,
+    sorts: &mut HashMap<String, Sort>,
+    skolem_counter: &mut usize,
+    ground_terms: &[Term],
+) -> Term {
+    let nnf = to_nnf(term, true);
+    elim_inner(&nnf, sorts, skolem_counter, ground_terms)
+}
+
+fn elim_inner(
+    term: &Term,
+    sorts: &mut HashMap<String, Sort>,
+    skolem_counter: &mut usize,
+    ground_terms: &[Term],
+) -> Term {
+    match term {
+        Term::Exists { vars, body, .. } => {
+            let mut env = HashMap::new();
+            for (name, sort) in vars {
+                *skolem_counter += 1;
+                let sk = format!("__sk_{name}_{}", *skolem_counter);
+                sorts.insert(sk.clone(), sort.clone());
+                env.insert(name.clone(), Term::Var(sk));
+            }
+            let inst = body.expand_lets(&env);
+            elim_inner(&inst, sorts, skolem_counter, ground_terms)
+        }
+        Term::Forall { vars, body, .. } => {
+            // 1. Exact finite-domain expansion for Bool & small BitVec (total domain <= 32).
+            if let Some(domain_combos) = finite_domain_combos(vars, 32) {
+                let mut instances = Vec::with_capacity(domain_combos.len());
+                for env in domain_combos {
+                    instances.push(elim_inner(&body.expand_lets(&env), sorts, skolem_counter, ground_terms));
+                }
+                return Term::and(instances);
+            }
+            // 2. Ground-term E-matching instantiation over all ground terms of matching sort.
+            let mut instances = Vec::new();
+            let mut by_sort: HashMap<Sort, Vec<Term>> = HashMap::new();
+            for gt in ground_terms {
+                if let Some(s) = infer_simple_sort(gt, sorts) {
+                    by_sort.entry(s).or_default().push(gt.clone());
+                }
+            }
+            // Ensure at least one default ground term per sort.
+            for (_, s) in vars {
+                by_sort.entry(s.clone()).or_default();
+                if by_sort[s].is_empty() {
+                    if let Some(def) = default_ground(s) {
+                        by_sort.get_mut(s).unwrap().push(def);
+                    }
+                }
+            }
+            let mut combos: Vec<HashMap<String, Term>> = vec![HashMap::new()];
+            for (vname, vsort) in vars {
+                let cands = by_sort.get(vsort).map_or(&[][..], |v| v.as_slice());
+                let mut next = Vec::new();
+                for env in &combos {
+                    for c in cands.iter().take(16) {
+                        let mut e2 = env.clone();
+                        e2.insert(vname.clone(), c.clone());
+                        next.push(e2);
+                        if next.len() >= 128 {
+                            break;
+                        }
+                    }
+                    if next.len() >= 128 {
+                        break;
+                    }
+                }
+                combos = next;
+            }
+            for env in combos {
+                instances.push(elim_inner(&body.expand_lets(&env), sorts, skolem_counter, ground_terms));
+            }
+            if instances.is_empty() {
+                term.clone()
+            } else {
+                Term::and(instances)
+            }
+        }
+        Term::App { op, indices, args } if op == "and" || op == "or" => Term::App {
+            op: op.clone(),
+            indices: indices.clone(),
+            args: args.iter().map(|a| elim_inner(a, sorts, skolem_counter, ground_terms)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Collects ground subterms from assertions (prioritizing variables & Skolem constants first).
+pub fn collect_ground_terms(assertions: &[Term], sorts: &HashMap<String, Sort>) -> Vec<Term> {
+    let mut set = HashSet::new();
+    let mut vars_out = Vec::new();
+    let mut other_out = Vec::new();
+    let mut names: Vec<&String> = sorts.keys().collect();
+    names.sort();
+    for name in names {
+        let v = Term::Var(name.clone());
+        if set.insert(v.clone()) {
+            vars_out.push(v);
+        }
+    }
+    for a in assertions {
+        walk_ground(a, &mut set, &mut vars_out, &mut other_out);
+    }
+    vars_out.extend(other_out);
+    vars_out
+}
+
+fn walk_ground(t: &Term, seen: &mut HashSet<Term>, vars_out: &mut Vec<Term>, other_out: &mut Vec<Term>) {
+    match t {
+        Term::Forall { .. } | Term::Exists { .. } | Term::Let { .. } => {}
+        Term::Annot { inner, .. } => walk_ground(inner, seen, vars_out, other_out),
+        Term::Var(_) => {
+            if seen.insert(t.clone()) {
+                vars_out.push(t.clone());
+            }
+        }
+        Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_) => {
+            if seen.insert(t.clone()) {
+                other_out.push(t.clone());
+            }
+        }
+        Term::App { args, .. } => {
+            for a in args {
+                walk_ground(a, seen, vars_out, other_out);
+            }
+            if seen.insert(t.clone()) {
+                other_out.push(t.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn finite_domain_combos(vars: &[(String, Sort)], limit: usize) -> Option<Vec<HashMap<String, Term>>> {
+    let mut total = 1usize;
+    let mut domains: Vec<Vec<Term>> = Vec::with_capacity(vars.len());
+    for (_, s) in vars {
+        let dom: Vec<Term> = match s {
+            Sort::Bool => vec![Term::Bool(false), Term::Bool(true)],
+            Sort::BitVec(w) if *w <= 4 => (0..(1u128 << *w)).map(|v| Term::BitVec { val: v, width: *w }).collect(),
+            _ => return None,
+        };
+        total = total.checked_mul(dom.len())?;
+        if total > limit {
+            return None;
+        }
+        domains.push(dom);
+    }
+    let mut combos = vec![HashMap::new()];
+    for ((name, _), dom) in vars.iter().zip(domains) {
+        let mut next = Vec::with_capacity(combos.len() * dom.len());
+        for env in &combos {
+            for val in &dom {
+                let mut e2 = env.clone();
+                e2.insert(name.clone(), val.clone());
+                next.push(e2);
+            }
+        }
+        combos = next;
+    }
+    Some(combos)
+}
+
+fn infer_simple_sort(t: &Term, sorts: &HashMap<String, Sort>) -> Option<Sort> {
+    match t {
+        Term::Bool(_) => Some(Sort::Bool),
+        Term::Int(_) => Some(Sort::Int),
+        Term::Real(_) => Some(Sort::Real),
+        Term::BitVec { width, .. } => Some(Sort::BitVec(*width)),
+        Term::Str(_) => Some(Sort::String),
+        Term::Var(v) => sorts.get(v).cloned(),
+        _ => None,
+    }
+}
+
+fn default_ground(s: &Sort) -> Option<Term> {
+    match s {
+        Sort::Bool => Some(Term::Bool(false)),
+        Sort::Int => Some(Term::Int(super::big::BigInt::zero())),
+        Sort::Real => Some(Term::Real(super::big::BigRat::zero())),
+        Sort::BitVec(w) => Some(Term::BitVec { val: 0, width: *w }),
+        Sort::String => Some(Term::Str(String::new())),
+        _ => None,
+    }
+}

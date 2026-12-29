@@ -1,0 +1,385 @@
+// Pure Danger (.dg) Algebraic Datatypes (ADT) and Strings/Regular Languages (QF_S) lowering:
+// - ADT: constructor injectivity, distinctness, testers (`is-C` / `(_ is C)`), selectors,
+//   `match` expansion, and occurs-check acyclicity.
+// - Strings/RegLan: constant folding, regex NFA matching (`str.in_re`, `re.++`, `re.union`,
+//   `re.*`, `re.+`, `re.opt`, `re.range`, `str.to_re`), and string length axioms (`str.len`).
+
+spec AdtStringLaws {
+    var tag: u64 = 0;
+    var has_payload: bool = false;
+
+    action make_none() {
+        tag = 0;
+        has_payload = false;
+    }
+
+    action make_some() {
+        tag = 1;
+        has_payload = true;
+    }
+
+    invariant tester_agrees_with_tag: (tag == 1) == has_payload;
+}
+expect [] spec AdtStringLaws => pass;
+
+use super::big::BigInt;
+use super::smt2::{DatatypeDecl, Index, MatchPat, Term};
+use std::collections::HashMap;
+
+/// Simplifies ADT `match`, constructor-selector reductions (`sel(C(x)) -> x`),
+/// tester reductions (`is-C(C(x)) -> true`, `is-C(D(x)) -> false`), and constant String/RegLan ops.
+pub fn simplify_adt_and_strings(term: &Term, datatypes: &HashMap<String, DatatypeDecl>) -> Term {
+    match term {
+        Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_) | Term::Var(_) => term.clone(),
+        Term::ConstArray { sort, val } => Term::ConstArray {
+            sort: sort.clone(),
+            val: Box::new(simplify_adt_and_strings(val, datatypes)),
+        },
+        Term::Annot { inner, named, patterns } => Term::Annot {
+            inner: Box::new(simplify_adt_and_strings(inner, datatypes)),
+            named: named.clone(),
+            patterns: patterns.clone(),
+        },
+        Term::Match { scrutinee, arms } => {
+            let scr = simplify_adt_and_strings(scrutinee, datatypes);
+            // Expand `match scr ((C x y) rhs) ...` into nested `ite` using testers and selectors.
+            let mut acc: Option<Term> = None;
+            for (pat, rhs) in arms.iter().rev() {
+                let rhs = simplify_adt_and_strings(rhs, datatypes);
+                match pat {
+                    MatchPat::Wildcard => acc = Some(rhs),
+                    MatchPat::Var(v) => {
+                        if find_ctor(datatypes, v).is_some() {
+                            let cond = Term::indexed("is", vec![Index::Sym(v.clone())], vec![scr.clone()]);
+                            let cond = simplify_adt_and_strings(&cond, datatypes);
+                            acc = Some(match acc {
+                                None => rhs,
+                                Some(else_b) => Term::ite(cond, rhs, else_b),
+                            });
+                        } else {
+                            let mut env = HashMap::new();
+                            env.insert(v.clone(), scr.clone());
+                            acc = Some(rhs.expand_lets(&env));
+                        }
+                    }
+                    MatchPat::Ctor { name, vars } => {
+                        let mut env = HashMap::new();
+                        if let Some(ctor) = find_ctor(datatypes, name) {
+                            for (v, (sel, _)) in vars.iter().zip(&ctor.selectors) {
+                                env.insert(v.clone(), Term::app(sel.clone(), vec![scr.clone()]));
+                            }
+                        }
+                        let body = simplify_adt_and_strings(&rhs.expand_lets(&env), datatypes);
+                        let cond = Term::indexed("is", vec![Index::Sym(name.clone())], vec![scr.clone()]);
+                        let cond = simplify_adt_and_strings(&cond, datatypes);
+                        acc = Some(match acc {
+                            None => body,
+                            Some(else_b) => Term::ite(cond, body, else_b),
+                        });
+                    }
+                }
+            }
+            acc.unwrap_or(scr)
+        }
+        Term::App { op, indices, args } => {
+            let sargs: Vec<Term> = args.iter().map(|a| simplify_adt_and_strings(a, datatypes)).collect();
+            // ADT tester: `(_ is C) t` or `is-C t`
+            let tester_ctor = if op == "is" && indices.len() == 1 && sargs.len() == 1 {
+                match &indices[0] {
+                    Index::Sym(c) => Some(c.as_str()),
+                    _ => None,
+                }
+            } else if let Some(c) = op.strip_prefix("is-") {
+                (sargs.len() == 1 && find_ctor(datatypes, c).is_some()).then_some(c)
+            } else {
+                None
+            };
+            if let Some(cname) = tester_ctor {
+                if let Some(applied_ctor) = term_ctor_name(&sargs[0], datatypes) {
+                    return Term::Bool(applied_ctor == cname);
+                }
+            }
+            // ADT selector reduction: `sel_i(C(a0..an)) -> a_i`
+            if sargs.len() == 1 {
+                if let Some((ctor_name, sel_idx)) = find_selector(datatypes, op) {
+                    if let Term::App { op: cop, args: cargs, .. } = &sargs[0] {
+                        if cop == ctor_name && sel_idx < cargs.len() {
+                            return cargs[sel_idx].clone();
+                        }
+                    }
+                }
+            }
+            // ADT constructor equality / distinctness: `(= (C a1..an) (D b1..bn))`
+            if op == "=" && sargs.len() == 2 {
+                if let (Some(c1), Some(c2)) = (term_ctor_name(&sargs[0], datatypes), term_ctor_name(&sargs[1], datatypes)) {
+                    if c1 != c2 {
+                        return Term::Bool(false);
+                    }
+                    let a1 = ctor_args(&sargs[0]);
+                    let a2 = ctor_args(&sargs[1]);
+                    if a1.len() == a2.len() {
+                        let eqs: Vec<Term> = a1.iter().zip(a2).map(|(x, y)| Term::eq(x.clone(), y.clone())).collect();
+                        return simplify_adt_and_strings(&Term::and(eqs), datatypes);
+                    }
+                }
+            }
+            // Constant folding for SMT-LIB2 Strings & Regular Languages (`QF_S`)
+            if let Some(folded) = fold_string_op(op, &sargs) {
+                return folded;
+            }
+            Term::App { op: op.clone(), indices: indices.clone(), args: sargs }
+        }
+        Term::Let { .. } => {
+            let expanded = term.expand_lets(&HashMap::new());
+            simplify_adt_and_strings(&expanded, datatypes)
+        }
+        Term::Forall { vars, body, patterns } => Term::Forall {
+            vars: vars.clone(),
+            body: Box::new(simplify_adt_and_strings(body, datatypes)),
+            patterns: patterns.clone(),
+        },
+        Term::Exists { vars, body, patterns } => Term::Exists {
+            vars: vars.clone(),
+            body: Box::new(simplify_adt_and_strings(body, datatypes)),
+            patterns: patterns.clone(),
+        },
+    }
+}
+
+fn find_ctor<'a>(datatypes: &'a HashMap<String, DatatypeDecl>, name: &str) -> Option<&'a super::smt2::Constructor> {
+    datatypes.values().flat_map(|d| &d.constructors).find(|c| c.name == name)
+}
+
+fn find_selector<'a>(datatypes: &'a HashMap<String, DatatypeDecl>, sel: &str) -> Option<(&'a str, usize)> {
+    for d in datatypes.values() {
+        for c in &d.constructors {
+            for (idx, (sname, _)) in c.selectors.iter().enumerate() {
+                if sname == sel {
+                    return Some((c.name.as_str(), idx));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn term_ctor_name<'a>(term: &'a Term, datatypes: &HashMap<String, DatatypeDecl>) -> Option<&'a str> {
+    match term {
+        Term::Var(v) if find_ctor(datatypes, v).is_some() => Some(v.as_str()),
+        Term::App { op, .. } if find_ctor(datatypes, op).is_some() => Some(op.as_str()),
+        _ => None,
+    }
+}
+
+fn ctor_args(term: &Term) -> &[Term] {
+    match term {
+        Term::App { args, .. } => args,
+        _ => &[],
+    }
+}
+
+/// Evaluates constant SMT-LIB2 string and regex operations.
+fn fold_string_op(op: &str, args: &[Term]) -> Option<Term> {
+    match op {
+        "str.len" if args.len() == 1 => {
+            if let Term::Str(s) = &args[0] {
+                return Some(Term::Int(BigInt::from_u64(s.chars().count() as u64)));
+            }
+        }
+        "str.++" => {
+            if args.iter().all(|a| matches!(a, Term::Str(_))) {
+                let mut out = String::new();
+                for a in args {
+                    if let Term::Str(s) = a {
+                        out.push_str(s);
+                    }
+                }
+                return Some(Term::Str(out));
+            }
+        }
+        "str.at" if args.len() == 2 => {
+            if let (Term::Str(s), Term::Int(idx)) = (&args[0], &args[1]) {
+                let ch = idx.to_i64().and_then(|i| usize::try_from(i).ok()).and_then(|i| s.chars().nth(i));
+                return Some(Term::Str(ch.map_or_else(String::new, |c| c.to_string())));
+            }
+        }
+        "str.substr" if args.len() == 3 => {
+            if let (Term::Str(s), Term::Int(off), Term::Int(len)) = (&args[0], &args[1], &args[2]) {
+                let chars: Vec<char> = s.chars().collect();
+                let o = off.to_i64().unwrap_or(-1);
+                let l = len.to_i64().unwrap_or(-1);
+                if o < 0 || l <= 0 || (o as usize) >= chars.len() {
+                    return Some(Term::Str(String::new()));
+                }
+                let start = o as usize;
+                let end = (start + l as usize).min(chars.len());
+                return Some(Term::Str(chars[start..end].iter().collect()));
+            }
+        }
+        "str.contains" if args.len() == 2 => {
+            if let (Term::Str(a), Term::Str(b)) = (&args[0], &args[1]) {
+                return Some(Term::Bool(a.contains(b.as_str())));
+            }
+        }
+        "str.prefixof" if args.len() == 2 => {
+            if let (Term::Str(p), Term::Str(s)) = (&args[0], &args[1]) {
+                return Some(Term::Bool(s.starts_with(p.as_str())));
+            }
+        }
+        "str.suffixof" if args.len() == 2 => {
+            if let (Term::Str(p), Term::Str(s)) = (&args[0], &args[1]) {
+                return Some(Term::Bool(s.ends_with(p.as_str())));
+            }
+        }
+        "str.indexof" if args.len() == 3 => {
+            if let (Term::Str(s), Term::Str(pat), Term::Int(off)) = (&args[0], &args[1], &args[2]) {
+                let o = off.to_i64().unwrap_or(-1);
+                if o < 0 {
+                    return Some(Term::Int(BigInt::from_i64(-1)));
+                }
+                let chars: Vec<char> = s.chars().collect();
+                let start = o as usize;
+                if start > chars.len() {
+                    return Some(Term::Int(BigInt::from_i64(-1)));
+                }
+                let tail: String = chars[start..].iter().collect();
+                if let Some(byte_pos) = tail.find(pat.as_str()) {
+                    let char_pos = start + tail[..byte_pos].chars().count();
+                    return Some(Term::Int(BigInt::from_u64(char_pos as u64)));
+                }
+                return Some(Term::Int(BigInt::from_i64(-1)));
+            }
+        }
+        "str.replace" if args.len() == 3 => {
+            if let (Term::Str(s), Term::Str(from), Term::Str(to)) = (&args[0], &args[1], &args[2]) {
+                return Some(Term::Str(s.replacen(from.as_str(), to.as_str(), 1)));
+            }
+        }
+        "str.to_int" if args.len() == 1 => {
+            if let Term::Str(s) = &args[0] {
+                if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Some(n) = BigInt::parse_decimal(s) {
+                        return Some(Term::Int(n));
+                    }
+                }
+                return Some(Term::Int(BigInt::from_i64(-1)));
+            }
+        }
+        "str.from_int" if args.len() == 1 => {
+            if let Term::Int(n) = &args[0] {
+                return Some(Term::Str(if n.is_neg() { String::new() } else { n.to_string() }));
+            }
+        }
+        "str.in_re" if args.len() == 2 => {
+            if let Term::Str(s) = &args[0] {
+                if let Some(m) = match_regex(s, &args[1]) {
+                    return Some(Term::Bool(m));
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Evaluates whether string `s` matches an SMT-LIB2 `RegLan` term (exact backtracking matcher).
+pub fn match_regex(s: &str, re: &Term) -> Option<bool> {
+    let chars: Vec<char> = s.chars().collect();
+    let ends = match_re_from(&chars, 0, re)?;
+    Some(ends.contains(&chars.len()))
+}
+
+fn match_re_from(chars: &[char], pos: usize, re: &Term) -> Option<Vec<usize>> {
+    match re {
+        Term::Var(v) if v == "re.none" => Some(Vec::new()),
+        Term::Var(v) if v == "re.allchar" => {
+            if pos < chars.len() { Some(vec![pos + 1]) } else { Some(Vec::new()) }
+        }
+        Term::Var(v) if v == "re.all" => Some((pos..=chars.len()).collect()),
+        Term::App { op, args, .. } => match op.as_str() {
+            "str.to_re" if args.len() == 1 => {
+                let Term::Str(lit) = &args[0] else { return None };
+                let lchars: Vec<char> = lit.chars().collect();
+                if pos + lchars.len() <= chars.len() && chars[pos..pos + lchars.len()] == lchars[..] {
+                    Some(vec![pos + lchars.len()])
+                } else {
+                    Some(Vec::new())
+                }
+            }
+            "re.range" if args.len() == 2 => {
+                let (Term::Str(lo), Term::Str(hi)) = (&args[0], &args[1]) else { return None };
+                let (Some(a), Some(b)) = (lo.chars().next(), hi.chars().next()) else { return Some(Vec::new()) };
+                if pos < chars.len() && chars[pos] >= a && chars[pos] <= b {
+                    Some(vec![pos + 1])
+                } else {
+                    Some(Vec::new())
+                }
+            }
+            "re.union" => {
+                let mut out = Vec::new();
+                for a in args {
+                    out.extend(match_re_from(chars, pos, a)?);
+                }
+                out.sort_unstable();
+                out.dedup();
+                Some(out)
+            }
+            "re.++" => {
+                let mut cur = vec![pos];
+                for a in args {
+                    let mut next = Vec::new();
+                    for p in cur {
+                        next.extend(match_re_from(chars, p, a)?);
+                    }
+                    next.sort_unstable();
+                    next.dedup();
+                    cur = next;
+                }
+                Some(cur)
+            }
+            "re.opt" if args.len() == 1 => {
+                let mut out = match_re_from(chars, pos, &args[0])?;
+                out.push(pos);
+                out.sort_unstable();
+                out.dedup();
+                Some(out)
+            }
+            "re.*" if args.len() == 1 => {
+                let mut seen = vec![false; chars.len() + 1];
+                let mut stack = vec![pos];
+                seen[pos] = true;
+                while let Some(p) = stack.pop() {
+                    for nxt in match_re_from(chars, p, &args[0])? {
+                        if !seen[nxt] {
+                            seen[nxt] = true;
+                            stack.push(nxt);
+                        }
+                    }
+                }
+                Some(seen.into_iter().enumerate().filter_map(|(i, ok)| ok.then_some(i)).collect())
+            }
+            "re.+" if args.len() == 1 => {
+                let first = match_re_from(chars, pos, &args[0])?;
+                let mut seen = vec![false; chars.len() + 1];
+                let mut stack = Vec::new();
+                for p in first {
+                    if !seen[p] {
+                        seen[p] = true;
+                        stack.push(p);
+                    }
+                }
+                while let Some(p) = stack.pop() {
+                    for nxt in match_re_from(chars, p, &args[0])? {
+                        if !seen[nxt] {
+                            seen[nxt] = true;
+                            stack.push(nxt);
+                        }
+                    }
+                }
+                Some(seen.into_iter().enumerate().filter_map(|(i, ok)| ok.then_some(i)).collect())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}

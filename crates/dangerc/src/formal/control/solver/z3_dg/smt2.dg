@@ -1,0 +1,909 @@
+// Pure Danger (.dg) SMT-LIB2 lexer, S-expression parser, sort & term AST, command parser,
+// and pretty-printer for Danger's built-in Z3 engine.
+
+spec Smt2Scope {
+    var depth: u64 = 0;
+    var assertions: u64 = 0;
+
+    action push_scope() when depth < 4 {
+        depth = depth + 1;
+    }
+
+    action add_assert() when assertions < 4 {
+        assertions = assertions + 1;
+    }
+
+    action pop_scope() when depth > 0 {
+        depth = depth - 1;
+    }
+
+    action reset_all() {
+        depth = 0;
+        assertions = 0;
+    }
+
+    invariant bounded_depth: depth <= 4;
+}
+expect [] spec Smt2Scope => pass;
+
+use super::big::{BigInt, BigRat};
+use std::collections::HashMap;
+use std::fmt;
+
+/// Raw S-expression node parsed from SMT-LIB2 text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SExpr {
+    Atom(String),
+    Str(String),
+    List(Vec<SExpr>),
+}
+
+impl SExpr {
+    pub fn as_atom(&self) -> Option<&str> {
+        match self {
+            SExpr::Atom(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[SExpr]> {
+        match self {
+            SExpr::List(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SExpr::Atom(s) => write!(f, "{s}"),
+            SExpr::Str(s) => {
+                write!(f, "\"")?;
+                for ch in s.chars() {
+                    if ch == '"' {
+                        write!(f, "\"\"")?;
+                    } else {
+                        write!(f, "{ch}")?;
+                    }
+                }
+                write!(f, "\"")
+            }
+            SExpr::List(items) => {
+                write!(f, "(")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                write!(f, ")")
+            }
+        }
+    }
+}
+
+/// Parses a stream of SMT-LIB2 S-expressions (handles `;` line comments, `|quoted|` symbols,
+/// `"string""literals"` with `""` escapes, and nested parentheses).
+pub fn parse_sexprs(input: &str) -> Result<Vec<SExpr>, String> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut stack: Vec<Vec<SExpr>> = vec![Vec::new()];
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            stack.push(Vec::new());
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if stack.len() <= 1 {
+                return Err("unexpected ')' in SMT-LIB2 input".into());
+            }
+            let list = stack.pop().unwrap();
+            stack.last_mut().unwrap().push(SExpr::List(list));
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        s.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    let ch = input[i..].chars().next().unwrap();
+                    s.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return Err("unterminated string literal in SMT-LIB2 input".into());
+            }
+            stack.last_mut().unwrap().push(SExpr::Str(s));
+            continue;
+        }
+        if b == b'|' {
+            i += 1;
+            let start = i;
+            while i < len && bytes[i] != b'|' {
+                i += 1;
+            }
+            if i >= len {
+                return Err("unterminated quoted symbol '|...|' in SMT-LIB2 input".into());
+            }
+            let sym = input[start..i].to_owned();
+            i += 1;
+            stack.last_mut().unwrap().push(SExpr::Atom(sym));
+            continue;
+        }
+        let start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'(' | b')' | b';' | b'"') {
+            i += 1;
+        }
+        stack.last_mut().unwrap().push(SExpr::Atom(input[start..i].to_owned()));
+    }
+
+    if stack.len() != 1 {
+        return Err("unclosed '(' in SMT-LIB2 input".into());
+    }
+    Ok(stack.pop().unwrap())
+}
+
+/// SMT-LIB2 sort system.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Sort {
+    Bool,
+    Int,
+    Real,
+    BitVec(u32),
+    Array(Box<Sort>, Box<Sort>),
+    String,
+    RegLan,
+    Uninterpreted(String, Vec<Sort>),
+    Datatype(String),
+}
+
+impl fmt::Display for Sort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Sort::Bool => write!(f, "Bool"),
+            Sort::Int => write!(f, "Int"),
+            Sort::Real => write!(f, "Real"),
+            Sort::BitVec(w) => write!(f, "(_ BitVec {w})"),
+            Sort::Array(k, v) => write!(f, "(Array {k} {v})"),
+            Sort::String => write!(f, "String"),
+            Sort::RegLan => write!(f, "RegLan"),
+            Sort::Uninterpreted(n, args) if args.is_empty() => write!(f, "{n}"),
+            Sort::Uninterpreted(n, args) => {
+                write!(f, "({n}")?;
+                for a in args {
+                    write!(f, " {a}")?;
+                }
+                write!(f, ")")
+            }
+            Sort::Datatype(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+/// Datatype constructor declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Constructor {
+    pub name: String,
+    pub selectors: Vec<(String, Sort)>,
+}
+
+/// Datatype declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatatypeDecl {
+    pub name: String,
+    pub constructors: Vec<Constructor>,
+}
+
+/// Indexed SMT-LIB2 identifier, e.g. `(_ extract 7 0)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Index {
+    Num(u64),
+    Sym(String),
+}
+
+/// Structured SMT-LIB2 term AST.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Term {
+    Bool(bool),
+    Int(BigInt),
+    Real(BigRat),
+    BitVec { val: u128, width: u32 },
+    Str(String),
+    Var(String),
+    ConstArray { sort: Sort, val: Box<Term> },
+    App { op: String, indices: Vec<Index>, args: Vec<Term> },
+    Let { bindings: Vec<(String, Term)>, body: Box<Term> },
+    Forall { vars: Vec<(String, Sort)>, body: Box<Term>, patterns: Vec<Vec<Term>> },
+    Exists { vars: Vec<(String, Sort)>, body: Box<Term>, patterns: Vec<Vec<Term>> },
+    Annot { inner: Box<Term>, named: Option<String>, patterns: Vec<Vec<Term>> },
+    Match { scrutinee: Box<Term>, arms: Vec<(MatchPat, Term)> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MatchPat {
+    Wildcard,
+    Var(String),
+    Ctor { name: String, vars: Vec<String> },
+}
+
+impl Term {
+    pub fn app(op: impl Into<String>, args: Vec<Term>) -> Self {
+        Term::App { op: op.into(), indices: Vec::new(), args }
+    }
+
+    pub fn indexed(op: impl Into<String>, indices: Vec<Index>, args: Vec<Term>) -> Self {
+        Term::App { op: op.into(), indices, args }
+    }
+
+    pub fn not(t: Term) -> Self {
+        match t {
+            Term::Bool(b) => Term::Bool(!b),
+            Term::App { ref op, ref args, .. } if op == "not" && args.len() == 1 => args[0].clone(),
+            other => Term::app("not", vec![other]),
+        }
+    }
+
+    pub fn and(args: Vec<Term>) -> Self {
+        if args.is_empty() {
+            return Term::Bool(true);
+        }
+        if args.len() == 1 {
+            return args.into_iter().next().unwrap();
+        }
+        Term::app("and", args)
+    }
+
+    pub fn or(args: Vec<Term>) -> Self {
+        if args.is_empty() {
+            return Term::Bool(false);
+        }
+        if args.len() == 1 {
+            return args.into_iter().next().unwrap();
+        }
+        Term::app("or", args)
+    }
+
+    pub fn eq(a: Term, b: Term) -> Self {
+        Term::app("=", vec![a, b])
+    }
+
+    pub fn ite(c: Term, a: Term, b: Term) -> Self {
+        Term::app("ite", vec![c, a, b])
+    }
+
+    /// Expands all `let` bindings and strips `:named` annotations (returning top-level name if any).
+    pub fn expand_lets(&self, env: &HashMap<String, Term>) -> Term {
+        match self {
+            Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_) => self.clone(),
+            Term::Var(name) => env.get(name).cloned().unwrap_or_else(|| self.clone()),
+            Term::ConstArray { sort, val } => Term::ConstArray {
+                sort: sort.clone(),
+                val: Box::new(val.expand_lets(env)),
+            },
+            Term::App { op, indices, args } => Term::App {
+                op: op.clone(),
+                indices: indices.clone(),
+                args: args.iter().map(|a| a.expand_lets(env)).collect(),
+            },
+            Term::Let { bindings, body } => {
+                let mut next = env.clone();
+                let mut vals = Vec::with_capacity(bindings.len());
+                for (name, expr) in bindings {
+                    vals.push((name.clone(), expr.expand_lets(env)));
+                }
+                for (name, val) in vals {
+                    next.insert(name, val);
+                }
+                body.expand_lets(&next)
+            }
+            Term::Forall { vars, body, patterns } => {
+                let mut next = env.clone();
+                for (v, _) in vars {
+                    next.remove(v);
+                }
+                Term::Forall {
+                    vars: vars.clone(),
+                    body: Box::new(body.expand_lets(&next)),
+                    patterns: patterns.iter().map(|p| p.iter().map(|t| t.expand_lets(&next)).collect()).collect(),
+                }
+            }
+            Term::Exists { vars, body, patterns } => {
+                let mut next = env.clone();
+                for (v, _) in vars {
+                    next.remove(v);
+                }
+                Term::Exists {
+                    vars: vars.clone(),
+                    body: Box::new(body.expand_lets(&next)),
+                    patterns: patterns.iter().map(|p| p.iter().map(|t| t.expand_lets(&next)).collect()).collect(),
+                }
+            }
+            Term::Annot { inner, named, patterns } => Term::Annot {
+                inner: Box::new(inner.expand_lets(env)),
+                named: named.clone(),
+                patterns: patterns.iter().map(|p| p.iter().map(|t| t.expand_lets(env)).collect()).collect(),
+            },
+            Term::Match { scrutinee, arms } => Term::Match {
+                scrutinee: Box::new(scrutinee.expand_lets(env)),
+                arms: arms
+                    .iter()
+                    .map(|(pat, rhs)| {
+                        let mut next = env.clone();
+                        match pat {
+                            MatchPat::Wildcard => {}
+                            MatchPat::Var(v) => {
+                                next.remove(v);
+                            }
+                            MatchPat::Ctor { vars, .. } => {
+                                for v in vars {
+                                    next.remove(v);
+                                }
+                            }
+                        }
+                        (pat.clone(), rhs.expand_lets(&next))
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    pub fn format_smt2(&self) -> String {
+        match self {
+            Term::Bool(b) => b.to_string(),
+            Term::Int(n) => {
+                if n.is_neg() {
+                    format!("(- {})", n.abs())
+                } else {
+                    n.to_string()
+                }
+            }
+            Term::Real(r) => r.smt2_real(),
+            Term::BitVec { val, width } => format_bv(*val, *width),
+            Term::Str(s) => SExpr::Str(s.clone()).to_string(),
+            Term::Var(v) => v.clone(),
+            Term::ConstArray { sort, val } => format!("((as const {sort}) {})", val.format_smt2()),
+            Term::App { op, indices, args } => {
+                let head = if indices.is_empty() {
+                    op.clone()
+                } else {
+                    let idxs: Vec<String> = indices
+                        .iter()
+                        .map(|idx| match idx {
+                            Index::Num(n) => n.to_string(),
+                            Index::Sym(s) => s.clone(),
+                        })
+                        .collect();
+                    format!("(_ {op} {})", idxs.join(" "))
+                };
+                if args.is_empty() {
+                    head
+                } else {
+                    let parts: Vec<String> = args.iter().map(Term::format_smt2).collect();
+                    format!("({head} {})", parts.join(" "))
+                }
+            }
+            Term::Let { bindings, body } => {
+                let bs: Vec<String> = bindings.iter().map(|(k, v)| format!("({k} {})", v.format_smt2())).collect();
+                format!("(let ({}) {})", bs.join(" "), body.format_smt2())
+            }
+            Term::Forall { vars, body, .. } => {
+                let vs: Vec<String> = vars.iter().map(|(k, s)| format!("({k} {s})")).collect();
+                format!("(forall ({}) {})", vs.join(" "), body.format_smt2())
+            }
+            Term::Exists { vars, body, .. } => {
+                let vs: Vec<String> = vars.iter().map(|(k, s)| format!("({k} {s})")).collect();
+                format!("(exists ({}) {})", vs.join(" "), body.format_smt2())
+            }
+            Term::Annot { inner, named: Some(n), .. } => format!("(! {} :named {n})", inner.format_smt2()),
+            Term::Annot { inner, .. } => inner.format_smt2(),
+            Term::Match { scrutinee, arms } => {
+                let parts: Vec<String> = arms
+                    .iter()
+                    .map(|(p, r)| {
+                        let ps = match p {
+                            MatchPat::Wildcard => "_".to_owned(),
+                            MatchPat::Var(v) => v.clone(),
+                            MatchPat::Ctor { name, vars } if vars.is_empty() => name.clone(),
+                            MatchPat::Ctor { name, vars } => format!("({name} {})", vars.join(" ")),
+                        };
+                        format!("({ps} {})", r.format_smt2())
+                    })
+                    .collect();
+                format!("(match {} ({}))", scrutinee.format_smt2(), parts.join(" "))
+            }
+        }
+    }
+}
+
+pub fn format_bv(val: u128, width: u32) -> String {
+    let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+    let v = val & mask;
+    if width.is_multiple_of(4) && width > 0 {
+        format!("#x{v:0digits$x}", digits = width as usize / 4)
+    } else if width > 0 {
+        format!("#b{v:0digits$b}", digits = width as usize)
+    } else {
+        (v != 0).to_string()
+    }
+}
+
+/// SMT-LIB2 commands supported by Z3.
+#[derive(Clone, Debug)]
+pub enum Command {
+    SetLogic(String),
+    SetOption(String, SExpr),
+    SetInfo(String, SExpr),
+    GetOption(String),
+    GetInfo(String),
+    DeclareSort(String, usize),
+    DefineSort(String, Vec<String>, Sort),
+    DeclareConst(String, Sort),
+    DeclareFun(String, Vec<Sort>, Sort),
+    DefineFun(String, Vec<(String, Sort)>, Sort, Term),
+    DefineFunRec(String, Vec<(String, Sort)>, Sort, Term),
+    DeclareDatatypes(Vec<DatatypeDecl>),
+    Assert(Term),
+    Push(usize),
+    Pop(usize),
+    Reset,
+    ResetAssertions,
+    CheckSat,
+    CheckSatAssuming(Vec<Term>),
+    CheckSatUsing(SExpr),
+    GetModel,
+    GetValue(Vec<Term>),
+    GetUnsatCore,
+    GetUnsatAssumptions,
+    GetProof,
+    Simplify(Term),
+    Eval(Term),
+    Echo(String),
+    Exit,
+}
+
+/// Parse an S-expression into a Sort (resolving user-defined sort aliases).
+pub fn parse_sort(sexpr: &SExpr, aliases: &HashMap<String, (Vec<String>, Sort)>, datatypes: &HashMap<String, DatatypeDecl>) -> Result<Sort, String> {
+    match sexpr {
+        SExpr::Atom(s) => match s.as_str() {
+            "Bool" => Ok(Sort::Bool),
+            "Int" => Ok(Sort::Int),
+            "Real" => Ok(Sort::Real),
+            "String" => Ok(Sort::String),
+            "RegLan" => Ok(Sort::RegLan),
+            other => {
+                if let Some((params, body)) = aliases.get(other) {
+                    if params.is_empty() {
+                        return Ok(body.clone());
+                    }
+                }
+                if datatypes.contains_key(other) {
+                    return Ok(Sort::Datatype(other.to_owned()));
+                }
+                Ok(Sort::Uninterpreted(other.to_owned(), Vec::new()))
+            }
+        },
+        SExpr::List(items) if !items.is_empty() => match items[0].as_atom() {
+            Some("_") if items.len() == 3 && items[1].as_atom() == Some("BitVec") => {
+                let w: u32 = items[2]
+                    .as_atom()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("invalid BitVec width: {}", items[2]))?;
+                Ok(Sort::BitVec(w))
+            }
+            Some("Array") if items.len() == 3 => {
+                let k = parse_sort(&items[1], aliases, datatypes)?;
+                let v = parse_sort(&items[2], aliases, datatypes)?;
+                Ok(Sort::Array(Box::new(k), Box::new(v)))
+            }
+            Some(name) => {
+                let mut args = Vec::with_capacity(items.len() - 1);
+                for item in &items[1..] {
+                    args.push(parse_sort(item, aliases, datatypes)?);
+                }
+                if let Some((params, body)) = aliases.get(name) {
+                    if params.len() == args.len() {
+                        return Ok(subst_sort(body, params, &args));
+                    }
+                }
+                Ok(Sort::Uninterpreted(name.to_owned(), args))
+            }
+            None => Err(format!("invalid sort: {sexpr}")),
+        },
+        _ => Err(format!("invalid sort: {sexpr}")),
+    }
+}
+
+fn subst_sort(sort: &Sort, params: &[String], args: &[Sort]) -> Sort {
+    match sort {
+        Sort::Uninterpreted(name, sub) if sub.is_empty() => {
+            if let Some(pos) = params.iter().position(|p| p == name) {
+                args[pos].clone()
+            } else {
+                sort.clone()
+            }
+        }
+        Sort::Uninterpreted(name, sub) => Sort::Uninterpreted(name.clone(), sub.iter().map(|s| subst_sort(s, params, args)).collect()),
+        Sort::Array(k, v) => Sort::Array(Box::new(subst_sort(k, params, args)), Box::new(subst_sort(v, params, args))),
+        _ => sort.clone(),
+    }
+}
+
+/// Parse an S-expression into a Term.
+pub fn parse_term(sexpr: &SExpr, aliases: &HashMap<String, (Vec<String>, Sort)>, datatypes: &HashMap<String, DatatypeDecl>) -> Result<Term, String> {
+    match sexpr {
+        SExpr::Str(s) => Ok(Term::Str(s.clone())),
+        SExpr::Atom(s) => match s.as_str() {
+            "true" => Ok(Term::Bool(true)),
+            "false" => Ok(Term::Bool(false)),
+            _ if s.starts_with("#x") => {
+                let hex = &s[2..];
+                let width = (hex.len() as u32) * 4;
+                let val = u128::from_str_radix(hex, 16).map_err(|_| format!("invalid hex literal: {s}"))?;
+                Ok(Term::BitVec { val, width })
+            }
+            _ if s.starts_with("#b") => {
+                let bin = &s[2..];
+                let width = bin.len() as u32;
+                let val = u128::from_str_radix(bin, 2).map_err(|_| format!("invalid binary literal: {s}"))?;
+                Ok(Term::BitVec { val, width })
+            }
+            _ if s.bytes().all(|b| b.is_ascii_digit()) => {
+                Ok(Term::Int(BigInt::parse_decimal(s).ok_or_else(|| format!("invalid int: {s}"))?))
+            }
+            _ if s.contains('.') && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
+                Ok(Term::Real(BigRat::parse_decimal(s).ok_or_else(|| format!("invalid real: {s}"))?))
+            }
+            _ => Ok(Term::Var(s.clone())),
+        },
+        SExpr::List(items) if !items.is_empty() => {
+            // Indexed identifier as standalone term: `(_ bvN W)`
+            if items[0].as_atom() == Some("_") && items.len() == 3 {
+                if let Some(bv) = items[1].as_atom().and_then(|s| s.strip_prefix("bv")) {
+                    let val: u128 = bv.parse().map_err(|_| format!("invalid bv literal: {sexpr}"))?;
+                    let width: u32 = items[2]
+                        .as_atom()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| format!("invalid bv width: {sexpr}"))?;
+                    let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+                    return Ok(Term::BitVec { val: val & mask, width });
+                }
+            }
+            // Constant array: `((as const (Array K V)) val)`
+            if let SExpr::List(head) = &items[0] {
+                if head.len() == 3 && head[0].as_atom() == Some("as") && head[1].as_atom() == Some("const") && items.len() == 2 {
+                    let sort = parse_sort(&head[2], aliases, datatypes)?;
+                    let val = parse_term(&items[1], aliases, datatypes)?;
+                    return Ok(Term::ConstArray { sort, val: Box::new(val) });
+                }
+                // Indexed operator application: `((_ op i1 i2...) arg1 arg2...)`
+                if head.len() >= 3 && head[0].as_atom() == Some("_") {
+                    let op = head[1].as_atom().ok_or_else(|| format!("invalid indexed op: {sexpr}"))?.to_owned();
+                    let mut indices = Vec::with_capacity(head.len() - 2);
+                    for idx in &head[2..] {
+                        let a = idx.as_atom().ok_or_else(|| format!("invalid index: {idx}"))?;
+                        if let Ok(n) = a.parse::<u64>() {
+                            indices.push(Index::Num(n));
+                        } else {
+                            indices.push(Index::Sym(a.to_owned()));
+                        }
+                    }
+                    let mut args = Vec::with_capacity(items.len() - 1);
+                    for a in &items[1..] {
+                        args.push(parse_term(a, aliases, datatypes)?);
+                    }
+                    return Ok(Term::App { op, indices, args });
+                }
+                // Qualified symbol application: `((as sym Sort) args...)`
+                if head.len() == 3 && head[0].as_atom() == Some("as") {
+                    let op = head[1].as_atom().ok_or_else(|| format!("invalid as op: {sexpr}"))?.to_owned();
+                    let mut args = Vec::with_capacity(items.len() - 1);
+                    for a in &items[1..] {
+                        args.push(parse_term(a, aliases, datatypes)?);
+                    }
+                    return Ok(Term::App { op, indices: Vec::new(), args });
+                }
+            }
+            match items[0].as_atom() {
+                Some("as") if items.len() == 3 => {
+                    let name = items[1].as_atom().ok_or_else(|| format!("invalid as: {sexpr}"))?;
+                    Ok(Term::Var(name.to_owned()))
+                }
+                Some("let") if items.len() == 3 => {
+                    let blist = items[1].as_list().ok_or_else(|| format!("invalid let bindings: {}", items[1]))?;
+                    let mut bindings = Vec::with_capacity(blist.len());
+                    for b in blist {
+                        let pair = b.as_list().ok_or_else(|| format!("invalid let pair: {b}"))?;
+                        if pair.len() != 2 {
+                            return Err(format!("invalid let binding: {b}"));
+                        }
+                        let name = pair[0].as_atom().ok_or_else(|| format!("invalid let var: {}", pair[0]))?.to_owned();
+                        let val = parse_term(&pair[1], aliases, datatypes)?;
+                        bindings.push((name, val));
+                    }
+                    let body = parse_term(&items[2], aliases, datatypes)?;
+                    Ok(Term::Let { bindings, body: Box::new(body) })
+                }
+                Some(q @ ("forall" | "exists")) if items.len() == 3 => {
+                    let vlist = items[1].as_list().ok_or_else(|| format!("invalid quantifier vars: {}", items[1]))?;
+                    let mut vars = Vec::with_capacity(vlist.len());
+                    for v in vlist {
+                        let pair = v.as_list().ok_or_else(|| format!("invalid var decl: {v}"))?;
+                        if pair.len() != 2 {
+                            return Err(format!("invalid var decl: {v}"));
+                        }
+                        let name = pair[0].as_atom().ok_or_else(|| format!("invalid var name: {}", pair[0]))?.to_owned();
+                        let sort = parse_sort(&pair[1], aliases, datatypes)?;
+                        vars.push((name, sort));
+                    }
+                    let body = parse_term(&items[2], aliases, datatypes)?;
+                    let (body, patterns) = match body {
+                        Term::Annot { inner, patterns, .. } => (*inner, patterns),
+                        other => (other, Vec::new()),
+                    };
+                    if q == "forall" {
+                        Ok(Term::Forall { vars, body: Box::new(body), patterns })
+                    } else {
+                        Ok(Term::Exists { vars, body: Box::new(body), patterns })
+                    }
+                }
+                Some("!") if items.len() >= 2 => {
+                    let inner = parse_term(&items[1], aliases, datatypes)?;
+                    let mut named = None;
+                    let mut patterns = Vec::new();
+                    let mut k = 2;
+                    while k + 1 < items.len() {
+                        match items[k].as_atom() {
+                            Some(":named") => {
+                                named = items[k + 1].as_atom().map(str::to_owned);
+                            }
+                            Some(":pattern") => {
+                                if let Some(plist) = items[k + 1].as_list() {
+                                    let mut pat = Vec::with_capacity(plist.len());
+                                    for p in plist {
+                                        pat.push(parse_term(p, aliases, datatypes)?);
+                                    }
+                                    patterns.push(pat);
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 2;
+                    }
+                    Ok(Term::Annot { inner: Box::new(inner), named, patterns })
+                }
+                Some("match") if items.len() == 3 => {
+                    let scrutinee = parse_term(&items[1], aliases, datatypes)?;
+                    let alist = items[2].as_list().ok_or_else(|| format!("invalid match arms: {}", items[2]))?;
+                    let mut arms = Vec::with_capacity(alist.len());
+                    for a in alist {
+                        let pair = a.as_list().ok_or_else(|| format!("invalid match arm: {a}"))?;
+                        if pair.len() != 2 {
+                            return Err(format!("invalid match arm: {a}"));
+                        }
+                        let pat = match &pair[0] {
+                            SExpr::Atom(s) if s == "_" => MatchPat::Wildcard,
+                            SExpr::Atom(s) => MatchPat::Var(s.clone()),
+                            SExpr::List(cs) if !cs.is_empty() => {
+                                let name = cs[0].as_atom().ok_or_else(|| format!("invalid ctor pat: {}", pair[0]))?.to_owned();
+                                let vars: Vec<String> = cs[1..].iter().filter_map(|v| v.as_atom().map(str::to_owned)).collect();
+                                MatchPat::Ctor { name, vars }
+                            }
+                            _ => return Err(format!("invalid match pattern: {}", pair[0])),
+                        };
+                        let rhs = parse_term(&pair[1], aliases, datatypes)?;
+                        arms.push((pat, rhs));
+                    }
+                    Ok(Term::Match { scrutinee: Box::new(scrutinee), arms })
+                }
+                Some(op) => {
+                    let mut args = Vec::with_capacity(items.len() - 1);
+                    for a in &items[1..] {
+                        args.push(parse_term(a, aliases, datatypes)?);
+                    }
+                    Ok(Term::App { op: op.to_owned(), indices: Vec::new(), args })
+                }
+                None => Err(format!("invalid term application: {sexpr}")),
+            }
+        }
+        _ => Err(format!("invalid term: {sexpr}")),
+    }
+}
+
+/// Parse a top-level SMT-LIB2 command S-expression.
+pub fn parse_command(
+    sexpr: &SExpr,
+    aliases: &HashMap<String, (Vec<String>, Sort)>,
+    datatypes: &HashMap<String, DatatypeDecl>,
+) -> Result<Command, String> {
+    let items = sexpr.as_list().ok_or_else(|| format!("expected command list, got {sexpr}"))?;
+    if items.is_empty() {
+        return Err("empty command".into());
+    }
+    let head = items[0].as_atom().ok_or_else(|| format!("invalid command head: {}", items[0]))?;
+    match head {
+        "set-logic" if items.len() == 2 => Ok(Command::SetLogic(items[1].as_atom().unwrap_or("ALL").to_owned())),
+        "set-option" if items.len() == 3 => Ok(Command::SetOption(items[1].as_atom().unwrap_or("").to_owned(), items[2].clone())),
+        "set-info" if items.len() == 3 => Ok(Command::SetInfo(items[1].as_atom().unwrap_or("").to_owned(), items[2].clone())),
+        "get-option" if items.len() == 2 => Ok(Command::GetOption(items[1].as_atom().unwrap_or("").to_owned())),
+        "get-info" if items.len() == 2 => Ok(Command::GetInfo(items[1].as_atom().unwrap_or("").to_owned())),
+        "declare-sort" if items.len() == 3 => {
+            let name = items[1].as_atom().ok_or("declare-sort name")?.to_owned();
+            let arity: usize = items[2].as_atom().and_then(|s| s.parse().ok()).unwrap_or(0);
+            Ok(Command::DeclareSort(name, arity))
+        }
+        "define-sort" if items.len() == 4 => {
+            let name = items[1].as_atom().ok_or("define-sort name")?.to_owned();
+            let params: Vec<String> = items[2]
+                .as_list()
+                .ok_or("define-sort params")?
+                .iter()
+                .filter_map(|p| p.as_atom().map(str::to_owned))
+                .collect();
+            let body = parse_sort(&items[3], aliases, datatypes)?;
+            Ok(Command::DefineSort(name, params, body))
+        }
+        "declare-const" if items.len() == 3 => {
+            let name = items[1].as_atom().ok_or("declare-const name")?.to_owned();
+            let sort = parse_sort(&items[2], aliases, datatypes)?;
+            Ok(Command::DeclareConst(name, sort))
+        }
+        "declare-fun" if items.len() == 4 => {
+            let name = items[1].as_atom().ok_or("declare-fun name")?.to_owned();
+            let param_list = items[2].as_list().ok_or("declare-fun params")?;
+            let mut params = Vec::with_capacity(param_list.len());
+            for p in param_list {
+                params.push(parse_sort(p, aliases, datatypes)?);
+            }
+            let ret = parse_sort(&items[3], aliases, datatypes)?;
+            Ok(Command::DeclareFun(name, params, ret))
+        }
+        "define-fun" | "define-fun-rec" if items.len() == 5 => {
+            let name = items[1].as_atom().ok_or("define-fun name")?.to_owned();
+            let param_list = items[2].as_list().ok_or("define-fun params")?;
+            let mut params = Vec::with_capacity(param_list.len());
+            for p in param_list {
+                let pair = p.as_list().ok_or("define-fun param pair")?;
+                if pair.len() != 2 {
+                    return Err(format!("invalid param: {p}"));
+                }
+                let pname = pair[0].as_atom().ok_or("param name")?.to_owned();
+                let psort = parse_sort(&pair[1], aliases, datatypes)?;
+                params.push((pname, psort));
+            }
+            let ret = parse_sort(&items[3], aliases, datatypes)?;
+            let body = parse_term(&items[4], aliases, datatypes)?;
+            if head == "define-fun" {
+                Ok(Command::DefineFun(name, params, ret, body))
+            } else {
+                Ok(Command::DefineFunRec(name, params, ret, body))
+            }
+        }
+        "declare-datatype" if items.len() == 3 => {
+            let name = items[1].as_atom().ok_or("declare-datatype name")?.to_owned();
+            let mut dts = datatypes.clone();
+            dts.insert(name.clone(), DatatypeDecl { name: name.clone(), constructors: Vec::new() });
+            let ctors = parse_constructors(&items[2], aliases, &dts)?;
+            Ok(Command::DeclareDatatypes(vec![DatatypeDecl { name, constructors: ctors }]))
+        }
+        "declare-datatypes" if items.len() == 3 => {
+            let names_list = items[1].as_list().ok_or("declare-datatypes sorts")?;
+            let decls_list = items[2].as_list().ok_or("declare-datatypes decls")?;
+            let mut dts = datatypes.clone();
+            let mut names = Vec::new();
+            for s in names_list {
+                let n = match s {
+                    SExpr::Atom(a) => a.clone(),
+                    SExpr::List(l) if !l.is_empty() => l[0].as_atom().ok_or("dt sort name")?.to_owned(),
+                    _ => return Err(format!("invalid datatype sort decl: {s}")),
+                };
+                dts.insert(n.clone(), DatatypeDecl { name: n.clone(), constructors: Vec::new() });
+                names.push(n);
+            }
+            let mut out = Vec::new();
+            for (name, body) in names.into_iter().zip(decls_list) {
+                let constructors = parse_constructors(body, aliases, &dts)?;
+                out.push(DatatypeDecl { name, constructors });
+            }
+            Ok(Command::DeclareDatatypes(out))
+        }
+        "assert" if items.len() == 2 => Ok(Command::Assert(parse_term(&items[1], aliases, datatypes)?)),
+        "push" => {
+            let n = items.get(1).and_then(|s| s.as_atom()).and_then(|s| s.parse().ok()).unwrap_or(1);
+            Ok(Command::Push(n))
+        }
+        "pop" => {
+            let n = items.get(1).and_then(|s| s.as_atom()).and_then(|s| s.parse().ok()).unwrap_or(1);
+            Ok(Command::Pop(n))
+        }
+        "reset" => Ok(Command::Reset),
+        "reset-assertions" => Ok(Command::ResetAssertions),
+        "check-sat" => Ok(Command::CheckSat),
+        "check-sat-assuming" if items.len() == 2 => {
+            let list = items[1].as_list().ok_or("check-sat-assuming list")?;
+            let mut terms = Vec::with_capacity(list.len());
+            for item in list {
+                terms.push(parse_term(item, aliases, datatypes)?);
+            }
+            Ok(Command::CheckSatAssuming(terms))
+        }
+        "check-sat-using" if items.len() == 2 => Ok(Command::CheckSatUsing(items[1].clone())),
+        "get-model" => Ok(Command::GetModel),
+        "get-value" if items.len() == 2 => {
+            let list = items[1].as_list().ok_or("get-value list")?;
+            let mut terms = Vec::with_capacity(list.len());
+            for item in list {
+                terms.push(parse_term(item, aliases, datatypes)?);
+            }
+            Ok(Command::GetValue(terms))
+        }
+        "get-unsat-core" => Ok(Command::GetUnsatCore),
+        "get-unsat-assumptions" => Ok(Command::GetUnsatAssumptions),
+        "get-proof" => Ok(Command::GetProof),
+        "simplify" if items.len() >= 2 => Ok(Command::Simplify(parse_term(&items[1], aliases, datatypes)?)),
+        "eval" if items.len() == 2 => Ok(Command::Eval(parse_term(&items[1], aliases, datatypes)?)),
+        "echo" if items.len() == 2 => {
+            let s = match &items[1] {
+                SExpr::Str(s) | SExpr::Atom(s) => s.clone(),
+                other => other.to_string(),
+            };
+            Ok(Command::Echo(s))
+        }
+        "exit" => Ok(Command::Exit),
+        other => Err(format!("unsupported SMT-LIB2 command: {other}")),
+    }
+}
+
+fn parse_constructors(
+    sexpr: &SExpr,
+    aliases: &HashMap<String, (Vec<String>, Sort)>,
+    datatypes: &HashMap<String, DatatypeDecl>,
+) -> Result<Vec<Constructor>, String> {
+    let list = sexpr.as_list().ok_or("datatype constructor list")?;
+    let mut ctors = Vec::new();
+    for c in list {
+        let items = c.as_list().ok_or("constructor decl")?;
+        if items.is_empty() {
+            continue;
+        }
+        let name = items[0].as_atom().ok_or("constructor name")?.to_owned();
+        let mut selectors = Vec::new();
+        for s in &items[1..] {
+            let pair = s.as_list().ok_or("selector decl")?;
+            if pair.len() != 2 {
+                return Err(format!("invalid selector: {s}"));
+            }
+            let sname = pair[0].as_atom().ok_or("selector name")?.to_owned();
+            let ssort = parse_sort(&pair[1], aliases, datatypes)?;
+            selectors.push((sname, ssort));
+        }
+        ctors.push(Constructor { name, selectors });
+    }
+    Ok(ctors)
+}

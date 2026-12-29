@@ -10,6 +10,8 @@ pub mod second;
 mod talk;
 mod tiring;
 mod whole;
+#[allow(dead_code)]
+pub mod z3_dg;
 
 use before::Before;
 pub use tiring::Tiring;
