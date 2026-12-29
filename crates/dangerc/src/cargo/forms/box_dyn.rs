@@ -375,6 +375,78 @@ pub(super) fn scan_cow_unsized_from_impls(
     }
 }
 
+pub(super) fn scan_cow_unsized_trait_impls(
+    tokens: &Tokens,
+    text: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let mut i = 0;
+    while i + 12 < tokens.len() {
+        if !tokens.is_ident(i, "impl") || !tokens.is_punct(i + 1, b'<') {
+            i += 1;
+            continue;
+        }
+        let Some(gen_close) = find_angle_close(tokens, i + 1, tokens.len()) else {
+            i += 1;
+            continue;
+        };
+        let mut cursor = i + 2;
+        let mut lt_param: Option<&str> = None;
+        if tokens.kind(cursor) == Some(Kind::Lifetime) && tokens.is_punct(cursor + 1, b',') {
+            lt_param = Some(tokens.slice(cursor, cursor));
+            cursor += 2;
+        }
+        if tokens.kind(cursor) != Some(Kind::Ident) || !tokens.is_punct(cursor + 1, b':') {
+            i += 1;
+            continue;
+        }
+        let param = tokens.slice(cursor, cursor);
+        let bounds_text = tokens.text[tokens.list[cursor + 2].start..tokens.list[gen_close].start].trim();
+        let trait_pos = gen_close + 1;
+        if trait_pos + 8 >= tokens.len()
+            || tokens.kind(trait_pos) != Some(Kind::Ident)
+            || !tokens.is_ident(trait_pos + 1, "for")
+            || !tokens.is_ident(trait_pos + 2, "Cow")
+            || !tokens.is_punct(trait_pos + 3, b'<')
+            || tokens.kind(trait_pos + 4) != Some(Kind::Lifetime)
+            || !tokens.is_punct(trait_pos + 5, b',')
+            || !tokens.is_ident(trait_pos + 6, param)
+            || !tokens.is_punct(trait_pos + 7, b'>')
+            || tokens.kind(trait_pos + 8) != Some(Kind::Open(b'{'))
+        {
+            i += 1;
+            continue;
+        }
+        let trait_name = tokens.slice(trait_pos, trait_pos);
+        let cow_lt = tokens.slice(trait_pos + 4, trait_pos + 4);
+        let body_open = trait_pos + 8;
+        let body_close = tokens.partner[body_open];
+        if !bounds_text.contains(trait_name)
+            || !bounds_text.contains("ToOwned")
+            || !bounds_text.contains("?Sized")
+            || text.contains(&format!("{trait_name} for Cow<{cow_lt}, str>"))
+        {
+            i = body_close + 1;
+            continue;
+        }
+        let raw_body = &tokens.text[tokens.list[body_open].end..tokens.list[body_close].start];
+        let impl_generics = lt_param.map(|lt| format!("<{lt}>")).unwrap_or_default();
+        let mut companion = String::new();
+        for unsized_ty in ["str", "[u8]"] {
+            if text.contains(&format!("{trait_name} for {unsized_ty}")) {
+                companion.push_str(&format!(
+                    "\n\nimpl{impl_generics} {trait_name} for Cow<{cow_lt}, {unsized_ty}> {{{raw_body}}}"
+                ));
+            }
+        }
+        if !companion.is_empty() {
+            let insert_at = tokens.list[body_close].end;
+            edits.push((insert_at, insert_at, companion));
+        }
+        i = body_close + 1;
+    }
+}
+
 /// When a crate writes `impl<P> Trait for Pin<P> where P: DerefMut + Unpin, P::Target: Trait`
 /// in a file that also defines `Pin<...Box<dyn Trait...>>`, emit companion impls for
 /// `Pin<Box<dyn Trait + '__dg>>` and `Pin<Box<dyn Trait + Send + '__dg>>` since Rattle

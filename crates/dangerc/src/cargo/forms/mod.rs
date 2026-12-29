@@ -25,8 +25,8 @@ pub(super) use path_mods::inline_local_path_mods;
 use borrow_queries::{scan_borrow_queries, scan_equivalent_queries};
 use box_dyn::{
     scan_box_dyn_forwarding_impls, scan_box_dyn_subtrait_impls, scan_box_self_disjoint_borrows,
-    scan_cow_unsized_from_impls, scan_fmt_arguments_impls, scan_pin_box_dyn_impls,
-    scan_unsized_param_traits,
+    scan_cow_unsized_from_impls, scan_cow_unsized_trait_impls, scan_fmt_arguments_impls,
+    scan_pin_box_dyn_impls, scan_unsized_param_traits,
 };
 use tail_dyn::{
     scan_nonnull_dyn_wrappers, scan_nonnull_slice_new_unchecked, scan_tail_dyn_arc_wrappers,
@@ -54,6 +54,9 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
         && text.contains("Cow<")
         && text.contains("ToOwned")
         && text.contains("From<");
+    let has_cow_unsized_trait = has_sized
+        && text.contains("for Cow<")
+        && text.contains("ToOwned");
     let has_unsized_trait = has_sized && text.contains("trait ");
     let has_fmt_args = text.contains("Arguments<");
     if !(has_range
@@ -67,6 +70,7 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
         || has_box_dyn_trait
         || has_box_unsized_impl
         || has_cow_unsized_from
+        || has_cow_unsized_trait
         || has_unsized_trait
         || has_fmt_args)
     {
@@ -119,6 +123,9 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
     }
     if has_cow_unsized_from {
         scan_cow_unsized_from_impls(&tokens, &text, &mut edits);
+    }
+    if has_cow_unsized_trait {
+        scan_cow_unsized_trait_impls(&tokens, &text, &mut edits);
     }
     if has_unsized_trait {
         scan_unsized_param_traits(&tokens, &text, &mut edits);
