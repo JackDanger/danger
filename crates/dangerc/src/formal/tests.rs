@@ -219,6 +219,7 @@ fn induction_is_opt_in_and_must_prove_the_requested_predicate() {
             false,
             prove.then_some(&checks),
             None,
+            false,
         );
         let found = report.findings.iter().find(|f| f.analysis == "unbounded").unwrap();
         assert_eq!(found.severity, if prove { Severity::Error } else { Severity::Info });
@@ -235,7 +236,7 @@ fn a_claim_that_antt_cannot_read_stays_proved() {
     let judged = |claim: &str| {
         let program = parse_dg(&format!("shared x: u8 = 2; shared y: u8 = 0; proc p {{ store x = 1; }} proc q {{ store y = 3; }} invariant claim: {claim};"));
         let checks = std::sync::Mutex::new(super::antt::Checks::default());
-        let report = super::analyze_program_with_options_sync("pair", Path::new("pair.dg"), &program, MemoryModel::Rc11, false, Some(&checks), None);
+        let report = super::analyze_program_with_options_sync("pair", Path::new("pair.dg"), &program, MemoryModel::Rc11, false, Some(&checks), None, false);
         let gaps: Vec<Severity> = report.findings.iter().filter(|f| f.message.starts_with("AnTT lowering unsupported")).map(|f| f.severity).collect();
         (report.findings.iter().any(|f| f.severity == Severity::Error), gaps)
     };

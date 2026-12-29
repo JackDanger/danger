@@ -94,7 +94,8 @@ pub(super) fn settle(module: &str, path: &Path, program: &Program, selected: &[S
         return copied(copy);
     }
     let found = settle_as(module, path, program, selected, scalar, lowered, spec);
-    if found.0.iter().all(|f| f.subject.is_none() && f.severity != super::Severity::Error) {
+    let all_props = program.properties.iter().all(|p| found.0.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == p.name)));
+    if all_props && found.0.iter().all(|f| f.subject.is_none() && f.severity != super::Severity::Error) {
         return found;
     }
     match races::calm(program, selected).ok().map(copied) {

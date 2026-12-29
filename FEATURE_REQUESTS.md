@@ -269,11 +269,10 @@ Where one does not hold yet, the gap is a request below.
   a third (`tests/soundness.rs`): long loops beside locks run out of work, since each combination of
   places gets its own guesses. Mailboxes, weak reads and sets of any size are declined. Done when `K` may grow
   with a `param`, such as `within 3 * N`.
-- **Prove promises beside weak orderings and mailboxes.** `danger prove` settles `leads_to` and `eventually`
-  for processes that share `seqcst` memory and locks (`formal/control/infer/eventual.rs`), and declines
-  `gzippy_ring.dg`, `mpmc_queue.dg` and `termination.dg`. A read that is too old brings nothing nearer, but
-  no fair run reads so for ever. SharedMergeTree's `part_lifecycle.dg` (`retired`, `debts_drain`,
-  `blobs_freed`) was not at hand to try. Done when one example of each kind is proved.
+- **Prove promises beside mailboxes (and complex weak-ordering rings).** `danger prove` now settles
+  `leads_to` and `eventually` beside weak orderings directly (when progress does not depend on the
+  relaxed value) and via DRF-SC `no_race` (when it does), but still declines mailboxes (`termination.dg`)
+  and does not yet settle `gzippy_ring.dg` or `mpmc_queue.dg`. Done when one example of each kind is proved.
 - **Prove a spec whose action runs a whole protocol step.** A spec over the SharedMergeTree world
   (`[u64; 1320]`, PartLifecycleS6 of `lc/ind/pi.dg`) has an action `world = turn(world, s)`, which
   runs six step functions. With the world symbolic, one step built 5.1M terms in 6-11 s, 4.9M of them

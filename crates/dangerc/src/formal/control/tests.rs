@@ -2475,3 +2475,63 @@ fn refuses_mismatched_return_and_array_types() {
         invariant ok: f(A);";
     assert!(attempt(bad_bool, &[]).is_err());
 }
+
+#[test]
+fn proves_liveness_beside_relaxed_accesses() {
+    if !live_z3() {
+        return;
+    }
+    let independent = "shared flag: bool = false;
+        shared data: u8 = 0;
+        proc writer {
+            store@relaxed data = 42;
+            store flag = true;
+        }
+        proc reader {
+            load flag until |f| f;
+            let _v: u8 = load@relaxed data;
+        }
+        property finishes: eventually reader[0].done();";
+    let found = findings(&model(independent), BUDGET);
+    assert!(
+        found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "finishes" && c.kind == danger_rt::claims::Kind::LeadsTo)),
+        "{found:?}"
+    );
+    let dependent = "shared flag: bool = false;
+        shared data: u8 = 0;
+        shared done: bool = false;
+        proc writer {
+            store@relaxed data = 1;
+            store flag = true;
+        }
+        proc reader {
+            load flag until |f| f;
+            let v: u8 = load@relaxed data;
+            if v == 1 {
+                store done = true;
+            }
+        }
+        property reaches_done: eventually done;";
+    let (found, _) = super::settle("test", std::path::Path::new(""), &model(dependent), &[], Vec::new(), true, false);
+    assert!(
+        found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "reaches_done" && c.kind == danger_rt::claims::Kind::LeadsTo)),
+        "{found:?}"
+    );
+    let racy = "shared data: u8 = 0;
+        shared done: bool = false;
+        proc writer {
+            store@relaxed data = 1;
+        }
+        proc reader {
+            let v: u8 = load@relaxed data;
+            if v == 1 {
+                store done = true;
+            }
+        }
+        property reaches_done: eventually done;";
+    let (found, _) = super::settle("test", std::path::Path::new(""), &model(racy), &[], Vec::new(), true, false);
+    assert!(
+        !found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "reaches_done")),
+        "racy weak liveness must not be proved: {found:?}"
+    );
+}

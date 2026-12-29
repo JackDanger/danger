@@ -243,7 +243,7 @@ impl Search<'_, '_> {
         let mut out = Vec::new();
         for slot in 0..system.state.slots.len() {
             let mut any = Vec::new();
-            for stop in system.stops.iter().filter(|s| s.slot == slot && !s.drawn) {
+            for stop in system.stops.iter().filter(|s| s.slot == slot) {
                 // What a step draws may differ from one moment to the next.
                 if self.terms.constants(&[stop.enabled]).iter().all(|t| mine.contains(t)) {
                     let parts: Vec<T> = stop.here.iter().copied().chain([stop.enabled]).collect();
