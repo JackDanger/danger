@@ -1648,6 +1648,30 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
         }
         out.push_str("        __out\n    }\n\n");
     }
+    // For a trace: the parameters of each successor `action_NAME` makes, in its order (the body pushes one
+    // successor for each parameter tuple whose guard holds, so the guard alone lines them up).
+    for a in &spec.actions {
+        writeln!(out, "    #[allow(unused_mut, unused_variables)]\n    pub fn args_{}(&self) -> Vec<Vec<(String, String)>> {{\n        let mut __out = Vec::new();", a.name).unwrap();
+        for (k, (param, domain)) in a.params.iter().enumerate() {
+            writeln!(
+                out,
+                "        let __domain_{k}: Vec<{}> = {{ {by_ref}({}).into_iter().map(|__x| __x.clone()).collect() }};\n        for {param} in __domain_{k} {{",
+                a.types.get(k).and_then(|t| t.as_ref()).map_or("_".to_string(), |t| render(t)),
+                render(domain)
+            )
+            .unwrap();
+        }
+        for v in &spec.vars {
+            writeln!(out, "        let mut {0} = self.{0}.clone();", v.name).unwrap();
+        }
+        let guard = a.guard.as_ref().map_or("true".to_string(), |g| render(g));
+        let shown: Vec<String> = a.params.iter().map(|(param, _)| format!("(\"{param}\".to_string(), format!(\"{{:?}}\", {param}))")).collect();
+        writeln!(out, "        if {guard} {{ __out.push(vec![{}]); }}", shown.join(", ")).unwrap();
+        for _ in &a.params {
+            out.push_str("        }\n");
+        }
+        out.push_str("        __out\n    }\n\n");
+    }
     let all: String = spec.actions.iter().map(|a| format!("all.extend(self.action_{}()); ", a.name)).collect();
     writeln!(out, "    pub fn successors(&self) -> Vec<Self> {{ let mut all = Vec::new(); {all}all }}\n}}\n").unwrap();
 
@@ -1679,6 +1703,12 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
     )
     .unwrap();
     writeln!(out, "    fn steps(s: &{n}, pid: usize) -> Option<Vec<{n}>> {{ Some(match pid {{ {arms}_ => unreachable!() }}) }}").unwrap();
+    let both: String = spec.actions.iter().enumerate().map(|(k, a)| format!("{k} => (s.action_{0}(), s.args_{0}()), ", a.name)).collect();
+    writeln!(
+        out,
+        "    fn step_args(s: &{n}, pid: usize, next: &{n}) -> Option<Vec<(String, String)>> {{\n        let (succ, args) = match pid {{ {both}_ => unreachable!() }};\n        let k = succ.iter().position(|t| t == next)?;\n        args.into_iter().nth(k)\n    }}"
+    )
+    .unwrap();
     if spec.vars.iter().all(|v| row_type(&render(&v.ty), names)) {
         writeln!(out, "    fn rows() -> Option<danger_rt::check::rows::Rows<{n}>> {{ Some(danger_rt::check::rows::Rows::of()) }}").unwrap();
     }

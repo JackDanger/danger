@@ -351,6 +351,19 @@ impl Model for Interpreted {
         call("leaked", Some(s), Vec::new()).and_then(|v| inner(&v).map(text))
     }
 
+    fn step_args(s: &Value, k: usize, next: &Value) -> Option<Vec<(String, String)>> {
+        let loaded = program();
+        let routine = loaded.program.method(MODEL, "step_args")?;
+        let value = settled(guarded(|| {
+            let mut machine = Machine::new(loaded, None);
+            let args = vec![Value::Ref(machine.keep(s.clone())), Value::usize(k), Value::Ref(machine.keep(next.clone()))];
+            let value = machine.call(routine, args)?;
+            machine.own(value)
+        }));
+        let args = inner(&value)?;
+        Some(args.parts().iter().map(|one| (text(&one.parts()[0]), text(&one.parts()[1]))).collect())
+    }
+
     fn mir_decides() -> bool {
         call("mir_decides", None, Vec::new()).is_some_and(truth)
     }

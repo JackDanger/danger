@@ -427,13 +427,15 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
             let lower = spec.name.to_lowercase();
             let copy = spec.vars.iter().all(|v| crate::spec_proof::copyable(program, &v.ty));
             spec_mod.push_str(&crate::spec_proof::state(spec, &ty, copy).1.replacen(" struct ", " pub(crate) struct ", 1));
-            writeln!(spec_mod, "\npub(crate) fn initial() -> {ty} {{ {ty} {{ {} }} }}", crate::spec_proof::inits(spec)).unwrap();
-            writeln!(out, "use super::danger_spec::{ty};\nfn initial() -> {ty} {{ super::danger_spec::initial() }}").unwrap();
+            // Not `initial`, which would hide a function of the program that the spec's first state calls.
+            writeln!(spec_mod, "\npub(crate) fn danger_initial() -> {ty} {{ {ty} {{ {} }} }}", crate::spec_proof::inits(spec)).unwrap();
+            writeln!(out, "use super::danger_spec::{ty};\nfn initial() -> {ty} {{ super::danger_spec::danger_initial() }}").unwrap();
             let fields: Vec<String> = spec.vars.iter().map(|v| format!("(\"{0}\".to_string(), s.{0}.to_j())", v.name)).collect();
             writeln!(out, "fn view(s: &{ty}) -> Json {{ Json::Obj(vec![{}]) }}", fields.join(", ")).unwrap();
             let arms: String = spec.vars.iter().map(|v| format!("\"{0}\" => s.{0} = J::from_j(v).map_err(|e| format!(\"{0}: {{e}}\"))?, ", v.name)).collect();
             writeln!(out, "fn set(s: &mut {ty}, j: &Json) -> Result<(), String> {{ let Json::Obj(fields) = j else {{ return Err(\"an object of the spec's variables\".into()) }}; for (k, v) in fields {{ match k.as_str() {{ {arms}other => return Err(format!(\"`spec {}` has no variable `{{other}}`\")), }} }} Ok(()) }}", spec.name).unwrap();
-            writeln!(out, "fn step(s: &mut {ty}, name: &str, args: &[Json]) -> Result<Done, String> {{\n    match name {{").unwrap();
+            // Its own names are prefixed, since an action's parameter may be called `s`, `args` or `now`.
+            writeln!(out, "fn step(danger_s: &mut {ty}, danger_name: &str, danger_args: &[Json]) -> Result<Done, String> {{\n    match danger_name {{").unwrap();
             for a in &spec.actions {
                 spec_mod.push_str(&crate::spec_proof::applied(program, spec, a, copy)?.1.replacen("] fn ", "] pub(crate) fn ", 1));
                 spec_mod.push('\n');
@@ -445,7 +447,7 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
                 let params: String = a.params.iter().zip(&types).map(|((p, _), t)| format!(", {p}: {t}")).collect();
                 let guard = a.guard.as_ref().map_or_else(|| "true".to_string(), |g| render(g));
                 writeln!(spec_mod, "#[allow(unused_variables)] pub(crate) fn guard_{lower}_{}({state}: &{ty}{params}) -> bool {{ {lets}{guard} }}", a.name).unwrap();
-                let got: String = a.params.iter().zip(&types).enumerate().map(|(k, ((p, _), t))| format!("let {p}: {t} = arg(args, {k}, \"`{}`\")?; ", a.name)).collect();
+                let got: String = a.params.iter().zip(&types).enumerate().map(|(k, ((p, _), t))| format!("let {p}: {t} = arg(danger_args, {k}, \"`{}`\")?; ", a.name)).collect();
                 let within: String = a
                     .params
                     .iter()
@@ -455,7 +457,7 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
                 let pass: String = names.iter().map(|p| format!(", {p}")).collect();
                 writeln!(
                     out,
-                    "        \"{0}\" => {{ if args.len() != {1} {{ return Err(format!(\"`{0}` takes {1} arguments, the trace gives {{}}\", args.len())); }} {got}{within}let now = s.clone(); if !caught(|| super::danger_spec::guard_{lower}_{0}(&now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))? {{ return Ok(Done::Refused(\"its guard is false in the state before it\".into())); }} *s = caught(move || super::danger_spec::spec_{lower}_{0}(now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Done::Value(Json::Null)) }}",
+                    "        \"{0}\" => {{ if danger_args.len() != {1} {{ return Err(format!(\"`{0}` takes {1} arguments, the trace gives {{}}\", danger_args.len())); }} {got}{within}let danger_now = danger_s.clone(); if !caught(|| super::danger_spec::guard_{lower}_{0}(&danger_now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))? {{ return Ok(Done::Refused(\"its guard is false in the state before it\".into())); }} *danger_s = caught(move || super::danger_spec::spec_{lower}_{0}(danger_now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Done::Value(Json::Null)) }}",
                     a.name,
                     a.params.len()
                 )
@@ -473,13 +475,14 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
 
 pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let (mut file, mut trace, mut spec, mut variants, mut json) = (None, None, None, Vec::new(), false);
+    let (mut file, mut trace, mut spec, mut model, mut variants, mut json) = (None, None, None, None, Vec::new(), false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--trace" => trace = Some(PathBuf::from(it.next().ok_or("--trace takes the recorded trace, one JSON object a line")?)),
             "--spec" => spec = Some(it.next().ok_or("--spec takes the name of a spec")?.clone()),
             "--variant" => variants.push(it.next().ok_or("--variant takes a name")?.clone()),
+            "--model" => model = Some(it.next().ok_or("--model takes the name of a `model` block")?.clone()),
             "--json" | "--brief" => json = true,
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`. See `danger help replay`.")),
             a => {
@@ -489,10 +492,13 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
             }
         }
     }
-    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--variant V].. [--json]";
+    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--model M] [--variant V].. [--json]";
     let (file, trace) = (file.ok_or(usage)?, trace.ok_or(usage)?);
     let source = crate::Source::load(Path::new(&file))?;
-    let program = &source.program;
+    // The params as `danger check` sets them: the `model` block --model names, or the unnamed one.
+    let mut program = source.program.clone();
+    program.apply_model(model.as_deref()).map_err(|e| format!("{file}: {}", e.message))?;
+    let program = &program;
     for v in &variants {
         if !source.variants.contains(v) {
             return Err(format!("{file} has no `variant {v};`"));

@@ -750,6 +750,11 @@ pub trait Model {
     fn steps(_: &Self::State, _: usize) -> Option<Vec<Self::State>> {
         None
     }
+    /// The parameters (name, value) with which process `pid` steps from `s` to `next`, for a
+    /// spec action that has parameters; a trace prints them, and writes them for `danger replay`.
+    fn step_args(_: &Self::State, _: usize, _: &Self::State) -> Option<Vec<(String, String)>> {
+        None
+    }
 }
 
 pub struct Options {
@@ -2882,13 +2887,25 @@ impl<M: Model> Explorer<M> {
         let mut state = M::init();
         let mut previous = M::describe(&state);
         words::trace(count, &previous);
+        let mut jsonl = replay::Writer::open();
         for number in 0..count {
             if loop_from == Some(number) {
                 words::cycle(number + 1, count);
             }
             let (pid, next) = take(&state, number)?;
             let current = M::describe(&next);
-            words::moved(number + 1, &M::process_name(pid), &M::location(&state, pid), &M::location(&next, pid), &previous, &current);
+            let name = M::process_name(pid);
+            let args = M::step_args(&state, pid, &next);
+            let who = match &args {
+                Some(args) if !args.is_empty() => {
+                    format!("{name}({})", args.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "))
+                }
+                _ => name.clone(),
+            };
+            words::moved(number + 1, &who, &M::location(&state, pid), &M::location(&next, pid), &previous, &current);
+            if let Some(w) = jsonl.as_mut() {
+                w.step(&name, args.as_deref().unwrap_or(&[]), (number == 0).then_some(&previous[..]), &current);
+            }
             previous = current;
             state = next;
         }
@@ -3313,3 +3330,50 @@ fn fair_cycle(edges: &Graph, entry: usize, members: &HashSet<usize>, fair: u64) 
     }
     Ok(cycle)
 }
+
+/// `DANGER_TRACE_JSONL=PATH`: each counterexample a spec's search prints is also written as a
+/// `danger replay` trace, one action a line: the first counterexample to PATH, the k-th to PATH.k.
+/// Values are written as the trace prints them (`{:?}`), which is JSON for numbers, bools and
+/// arrays of them.
+mod replay {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct Writer(std::io::BufWriter<std::fs::File>);
+
+    impl Writer {
+        pub(super) fn open() -> Option<Writer> {
+            let path = std::env::var_os("DANGER_TRACE_JSONL")?;
+            let k = WRITTEN.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut path = std::path::PathBuf::from(path);
+            if k > 1 {
+                let mut name = path.file_name().unwrap_or_default().to_os_string();
+                name.push(format!(".{k}"));
+                path.set_file_name(name);
+            }
+            match std::fs::File::create(&path) {
+                Ok(f) => Some(Writer(std::io::BufWriter::new(f))),
+                Err(e) => {
+                    eprintln!("danger: cannot write the replay trace {}: {e}", path.display());
+                    None
+                }
+            }
+        }
+
+        pub(super) fn step(&mut self, action: &str, args: &[(String, String)], before: Option<&[(String, String)]>, after: &[(String, String)]) {
+            let object = |vars: &[(String, String)]| {
+                let fields: Vec<String> = vars.iter().filter(|(k, _)| !k.ends_with(".pc")).map(|(k, v)| format!("{k:?}: {v}")).collect();
+                format!("{{{}}}", fields.join(", "))
+            };
+            let args: Vec<&str> = args.iter().map(|(_, v)| v.as_str()).collect();
+            let before = before.map(|b| format!(", \"before\": {}", object(b))).unwrap_or_default();
+            let line = format!("{{\"action\": {action:?}, \"args\": [{}]{before}, \"after\": {}}}", args.join(", "), object(after));
+            if writeln!(self.0, "{line}").and_then(|_| self.0.flush()).is_err() {
+                eprintln!("danger: cannot write the replay trace");
+            }
+        }
+    }
+}
+

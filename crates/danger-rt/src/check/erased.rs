@@ -113,6 +113,7 @@ trait Table: Sync {
     fn constraints(&self) -> Vec<Invariant<State>>;
     fn antecedents(&self) -> Vec<Invariant<State>>;
     fn leaked(&self, s: &State) -> Option<String>;
+    fn step_args(&self, s: &State, pid: usize, next: &State) -> Option<Vec<(String, String)>>;
     fn interchangeable(&self, s: &State) -> Vec<Range<usize>>;
     fn permute(&self, s: &State, to: &[usize]) -> State;
     fn process_key(&self, s: &State, pid: usize) -> u64;
@@ -229,6 +230,10 @@ impl<M: Model<State: 'static>> Table for Of<M> {
         M::leaked(s.get())
     }
 
+    fn step_args(&self, s: &State, pid: usize, next: &State) -> Option<Vec<(String, String)>> {
+        M::step_args(s.get(), pid, next.get())
+    }
+
     fn interchangeable(&self, s: &State) -> Vec<Range<usize>> {
         M::interchangeable(s.get())
     }
@@ -336,6 +341,10 @@ impl Model for Named {
 
     fn leaked(s: &State) -> Option<String> {
         table().leaked(s)
+    }
+
+    fn step_args(s: &State, pid: usize, next: &State) -> Option<Vec<(String, String)>> {
+        table().step_args(s, pid, next)
     }
 
     fn interchangeable(s: &State) -> Vec<Range<usize>> {

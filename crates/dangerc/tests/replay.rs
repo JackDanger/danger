@@ -68,3 +68,37 @@ fn a_trace_it_cannot_read_is_invalid_not_a_divergence() {
         assert!(text.contains(said), "{line}: {text}");
     }
 }
+
+#[test]
+fn a_counterexample_of_check_names_its_arguments_and_replays_under_its_model() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay-check");
+    std::fs::create_dir_all(&dir).unwrap();
+    let trace = dir.join("picked.jsonl");
+    let _ = std::fs::remove_file(&trace);
+    let picked = fixture("picked.dg");
+    let file = picked.to_str().unwrap();
+    let out = start::danger().args(["check", file, "--spec", "Pick", "--model", "double"]).env("DANGER_TRACE_JSONL", &trace).output().expect("danger runs");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("BROKEN") && text.contains("small"), "{text}");
+    // Each step names the values the action took, not only the action.
+    assert!(text.contains("1. put(s = "), "{text}");
+    let lines = std::fs::read_to_string(&trace).unwrap();
+    let first = lines.lines().next().unwrap_or_default();
+    assert!(first.starts_with(r#"{"action": "put", "args": ["#) && first.contains(r#""before": {"x": 0"#), "{lines}");
+    let replayed = |extra: &[&str]| {
+        let mut args = vec!["replay", file, "--spec", "Pick", "--trace", trace.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let Output { status, stdout, stderr } = start::danger().args(&args).output().expect("danger runs");
+        (status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+    };
+    let (code, text) = replayed(&["--model", "double"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("no divergence"), "{text}");
+    // Under the file's own params the same steps move `x` half as far.
+    let (code, text) = replayed(&[]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("DIVERGED: line 1: action put: after.x"), "{text}");
+    let (code, text) = replayed(&["--model", "nope"]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("no `model nope"), "{text}");
+}
