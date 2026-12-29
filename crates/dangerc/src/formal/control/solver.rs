@@ -174,7 +174,7 @@ const STEP: [(&str, u64); 14] = [
 const BRIEF: usize = 8;
 /// The same for a question that the process has just answered with fewer hypotheses. The plain command
 /// goes on from what it learned then, and any other starts over.
-const AGAIN: [(&str, u64); 6] = [("(check-sat)", 300_000), (FREED, 1_000_000), (SMT, 1_000_000), (EXPANDED, 1_000_000), (INTEGERS, 1_000_000), (BIT_BLAST, 3_000_000)];
+const AGAIN: [(&str, u64); 5] = [("(check-sat)", 300_000), (FREED, 1_000_000), (SMT, 1_000_000), (EXPANDED, 1_000_000), (INTEGERS, 1_000_000)];
 /// The work limit of a rung that may take all the work that the claim has left.
 const REST: u64 = u64::MAX;
 /// The same for whether many guesses hold at once.
@@ -646,10 +646,11 @@ impl Solver {
         if self.off {
             return Ok(None);
         }
+        let most = scale(MOST);
         let mut unread = true;
-        let before = Before::of(&self.script, MOST);
+        let before = Before::of(&self.script, most);
         let (found, work) = before.as_ref().and_then(Before::known).unwrap_or_else(|| {
-            let said = (self.own.check(&self.script, MOST), self.own.work());
+            let said = (self.own.check(&self.script, most), self.own.work());
             unread = false;
             before.iter().for_each(|b| b.learn(said));
             said
@@ -658,13 +659,7 @@ impl Solver {
         meter.charge(work / SCALE)?;
         let verdict = match found {
             Some(true) if self.alone != Alone::None => Verdict::Sat,
-            // Directed search needs Z3's choice of counterexample, but
-            // an internal refutation has no counterexample to choose.
-            // Asking twice also charges both solvers to the search.
-            Some(false) => {
-                second::note(&self.script);
-                Verdict::Unsat
-            }
+            Some(false) if self.alone != Alone::Shown => Verdict::Unsat,
             _ => return Ok(None),
         };
         self.answered = OWN;
