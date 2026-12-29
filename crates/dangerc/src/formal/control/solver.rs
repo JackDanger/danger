@@ -125,11 +125,12 @@ fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
 /// The same for a question put to z3 by itself, for which it simplifies the whole problem first.
 /// The first [`SHORT`] are cheap. [`SPLIT`] comes after the others: it settles few questions that
 /// they do not, and takes the longest by far to give up.
-const ALONE: [(&str, u64); 12] = [
+const ALONE: [(&str, u64); 13] = [
     ("(check-sat)", 100_000),
     (SOLVED, 1_000_000),
     ("(check-sat)", 3_000_000),
     (EXPANDED, 1_000_000),
+    (INTEGERS, 1_000_000),
     (BIT_BLAST, 3_000_000),
     (SPLIT, 1_000_000),
     (EXPANDED, 3_000_000),
@@ -143,7 +144,7 @@ const ALONE: [(&str, u64); 12] = [
 const REST: u64 = u64::MAX;
 /// The same for whether many guesses hold at once.
 const MANY: [(&str, u64); 2] = [(SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
-const SHORT: usize = 6;
+const SHORT: usize = 7;
 /// Puts what equalities say in place first. Of 60 questions that the first rung left open it settled 36,
 /// at half the time of any other, and the plain solver 22 of the rest.
 const SOLVED: &str = "(check-sat-using (then simplify propagate-values solve-eqs smt))";
@@ -378,7 +379,8 @@ impl Solver {
 
     /// Whether an answer was not kept yet, though the next one will be.
     pub fn missed(&self) -> bool {
-        self.talk.missed || self.integers.iter().chain(&self.plain).any(|z3| z3.missed())
+        answers::wanted() == answers::Use::On
+            && (self.talk.missed || self.integers.iter().chain(&self.plain).any(|z3| z3.missed()))
     }
 
     pub fn send(&mut self, text: &str) -> Result<(), Halt> {

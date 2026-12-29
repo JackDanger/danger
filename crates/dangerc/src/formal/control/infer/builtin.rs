@@ -537,8 +537,10 @@ impl Search<'_, '_> {
             return self.holds(state, known, roots);
         }
         let groups = system.world.mail.groups(state);
-        for (group, more) in &self.generic {
-            keys.entry(group.clone()).or_default().extend(more.iter().cloned());
+        if mover.is_none() {
+            for (group, more) in &self.generic {
+                keys.entry(group.clone()).or_default().extend(more.iter().cloned());
+            }
         }
         let step = mover.and_then(|m| system.transitions.iter().find(|t| (t.slot, t.from) == (m.slot, m.from)));
         for choice in step.iter().filter_map(|s| s.arrival.as_ref()).flat_map(|a| &a.choices) {

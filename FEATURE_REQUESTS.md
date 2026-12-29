@@ -207,9 +207,12 @@ Where one does not hold yet, the gap is a request below.
   `owe == 9 * (pend + pin) + intents` is a lemma made z3 give up; with increment-only ghosts
   (`owed += 19`, `repaid += 9`) `mops + owed <= credit + repaid` proves alone. Done when an
   unsigned subtraction guarded by a lemma's lower bound proves like the addition it replaces.
-- **Check a saved proof about messages in seconds.** `danger prove --check` took 25 s for
-  `examples/two_phase_commit.dg` and 52 s for `examples/termination.dg`, where the full search took 84 s
-  and 66 s, on a busy machine. Done when a query encodes only the messages that its step sends or reads.
+- **Check a saved proof about messages in seconds.** Frame-skipping unchanged goals, trimming
+  `cases`/`around`/`balanced` to touched message families, and adding `INTEGERS` to `ALONE` cut
+  uncached `danger prove --check` (`DANGER_PROVE_ANSWERS=off`) from 49.4 to 31.5 CPU-s on
+  `examples/two_phase_commit.dg` and 155.7 to 51.7 CPU-s on `examples/termination.dg` (warm cache:
+  2.8 s and 3.3 s). Most remaining time is `Witnessed` built-in sifting/re-checking over all `pool`
+  families. Done when uncached `--check` finishes in seconds and only encodes touched messages.
 - **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
   number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
   of `mutex` is 4.4 s of it. Done when the first run takes 2 s.

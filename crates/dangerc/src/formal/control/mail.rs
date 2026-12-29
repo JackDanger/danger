@@ -562,11 +562,56 @@ impl Mail {
         out
     }
 
+    /// The families that `known` or `roots` actually speak of.
+    pub fn touched(&self, world: &World, terms: &Terms, state: &State, roots: &[T], known: &Keys) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        for f in 0..self.families.len() {
+            if known.get(&group(f)).is_some_and(|k| !k.is_empty()) {
+                out.insert(f);
+            }
+        }
+        if out.len() == self.families.len() || roots.is_empty() {
+            return out;
+        }
+        let mut free = super::term::Set::default();
+        for &r in roots {
+            free.extend(terms.free(r));
+        }
+        for f in 0..self.families.len() {
+            if out.contains(&f) {
+                continue;
+            }
+            if Seen::ALL.iter().any(|seen| free.contains(&self.map(state, *seen, f))) {
+                out.insert(f);
+                continue;
+            }
+            let tracked = self.tracked.iter().enumerate().filter(|(_, t)| t.family == f).any(|(k, _)| match state.globals.get(&self.name(world, k)) {
+                Some(Val::Map(t) | Val::Int { t, .. } | Val::Bool(t)) => free.contains(t),
+                _ => false,
+            });
+            if tracked {
+                out.insert(f);
+                continue;
+            }
+            let ordered = self.behind.iter().enumerate().filter(|(_, b)| b.later == f || b.earlier == f).any(|(k, _)| match state.globals.get(&self.line(world, k)) {
+                Some(Val::Map(t)) => free.contains(t),
+                _ => false,
+            });
+            if ordered {
+                out.insert(f);
+            }
+        }
+        out
+    }
+
     /// The counts of all messages against those of each process, which every reachable network
     /// satisfies by construction.
-    pub fn balanced(&self, world: &World, terms: &mut Terms, state: &State) -> Vec<T> {
+    pub fn balanced(&self, world: &World, terms: &mut Terms, state: &State, families: &BTreeSet<usize>) -> Vec<T> {
         let mut out = Vec::new();
         for (k, t) in self.tracked.iter().enumerate() {
+            if !families.contains(&t.family) {
+                continue;
+            }
             let f = &self.families[t.family];
             let sets: Vec<usize> = match t.keep.as_slice() {
                 [0] => vec![f.to],

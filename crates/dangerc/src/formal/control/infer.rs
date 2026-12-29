@@ -79,6 +79,77 @@ fn words(row: &Row) -> Option<T> {
     if let Cells::Words { words, .. } = row.cells { Some(words) } else { None }
 }
 
+/// Collects every term inside `v`.
+fn val_terms(v: &Val, out: &mut Vec<T>) {
+    match v {
+        Val::Bool(t) | Val::Int { t, .. } | Val::Map(t) => out.push(*t),
+        Val::Words { len, words, .. } => out.extend([*len, *words]),
+        Val::Set { map, .. } => out.push(*map),
+        Val::Pid { set, index } => out.extend([*set, *index]),
+        Val::Option { some, inner } => {
+            out.push(*some);
+            val_terms(inner, out);
+        }
+        Val::Result { ok, good, bad } => {
+            out.push(*ok);
+            val_terms(good, out);
+            val_terms(bad, out);
+        }
+        Val::Range(a, b, _) => {
+            val_terms(a, out);
+            val_terms(b, out);
+        }
+        Val::Struct(_, fields) => fields.values().for_each(|v| val_terms(v, out)),
+        Val::Array(items) | Val::Tuple(items) => items.iter().for_each(|v| val_terms(v, out)),
+        Val::Enum { tag, cases, .. } => {
+            out.push(*tag);
+            cases.iter().for_each(|v| val_terms(v, out));
+        }
+        Val::Lits(all, _) => out.extend(all.iter().map(|(t, _)| *t)),
+        Val::Ref(all) => out.extend(all.iter().map(|(t, _)| *t)),
+        Val::Unit | Val::Never | Val::Lit(..) | Val::Procs(_) | Val::Proc(_) | Val::Seq(_) | Val::Opaque(_) => {}
+    }
+}
+
+/// The leaf terms of `base` whose state entries differ in `next`.
+fn step_writes(terms: &Terms, base: &State, next: &State) -> Option<Set> {
+    if base.slots.len() != next.slots.len() || base.globals.len() != next.globals.len() {
+        return None;
+    }
+    let mut raw = Vec::new();
+    for (name, v0) in &base.globals {
+        let v1 = next.globals.get(name)?;
+        if v0 != v1 {
+            val_terms(v0, &mut raw);
+        }
+    }
+    for (s0, s1) in base.slots.iter().zip(&next.slots) {
+        if s0.locals.len() != s1.locals.len() {
+            return None;
+        }
+        if s0.pc != s1.pc {
+            raw.push(s0.pc);
+        }
+        if s0.index != s1.index {
+            raw.push(s0.index);
+        }
+        if s0.exists != s1.exists {
+            raw.push(s0.exists);
+        }
+        for (name, v0) in &s0.locals {
+            let v1 = s1.locals.get(name)?;
+            if v0 != v1 {
+                val_terms(v0, &mut raw);
+            }
+        }
+    }
+    let mut out = Set::default();
+    for t in raw {
+        out.extend(terms.free(t));
+    }
+    Some(out)
+}
+
 fn all_instances(terms: &mut Terms, system: &System<'_>, view: &View, fact: &Fact, at: &[T]) -> Option<Vec<T>> {
     let mut out = Vec::new();
     let each: Vec<T> = match fact.cells.first().filter(|a| !a.starts_with(OWN)).map(|a| view.arrays.get(a).map(|row| &row.cells)) {
@@ -940,7 +1011,29 @@ impl Search<'_, '_> {
     /// out the claims.
     fn cases(&mut self, pool: &[Fact], overflow: Overflow, alone: bool) -> Result<Vec<Case>, Halt> {
         let system = self.system;
-        let mut out = Vec::new();
+        let mail = !system.world.mail.families.is_empty();
+        // The leaf terms of `system.state` that each non-step goal reads: a step that writes none
+        // of them preserves the goal identically.
+        let generic = self.generic.clone();
+        let mut goal_reads: Vec<Option<(Set, Vec<Site>)>> = Vec::with_capacity(self.goals.len());
+        for (g, goal) in self.goals.iter().enumerate() {
+            if goal.step || self.covers[g].is_some() {
+                goal_reads.push(None);
+                continue;
+            }
+            match claim(system, &mut self.terms, (&system.state, None), goal, Reading::Claim(Vec::new()), overflow, (&generic, &[])) {
+                Ok(c) if !c.partial && !c.sought && self.terms.as_bool(c.holds).is_none() => {
+                    let mut reads: Set = self.terms.free(c.holds).into_iter().collect();
+                    for s in c.overflows.iter().chain(&c.panics).chain(&c.spared) {
+                        reads.extend(self.terms.free(s.when));
+                    }
+                    goal_reads.push(Some((reads, c.overflows)));
+                }
+                _ => goal_reads.push(None),
+            }
+        }
+        let pool_families: BTreeSet<usize> = pool.iter().filter_map(|p| Some(p.said.as_ref()?.family)).collect();
+        let mut out = Vec::with_capacity(system.transitions.len());
         for step in &system.transitions {
             let built = self.terms.len();
             let mut pre = system.state.clone();
@@ -953,19 +1046,46 @@ impl Search<'_, '_> {
                 }
             }
             let groups = system.world.mail.groups(&system.state);
-            let mut keys = self.generic.clone();
+            let mut keys = Keys::new();
+            for &f in &pool_families {
+                if let Some(g) = self.generic.get(&group(f)) {
+                    keys.insert(group(f), g.clone());
+                }
+            }
             for choice in step.arrival.iter().flat_map(|a| &a.choices) {
                 keys.entry(group(choice.family)).or_default().push(choice.key.clone());
             }
             let kept = self.working_on(&pre, step.slot, &mut keys)?;
             named(&self.terms, &groups, &given, &mut keys);
-            let mail = !system.world.mail.families.is_empty();
             let own = given.len();
             let (before, after) = (watched(&mut self.terms, system, &pre), watched(&mut self.terms, system, &step.next));
             let fresh = self.cells();
             let implied = self.implied((&after, &step.next), fresh[0]);
-            let mut stated = Vec::new();
+            let writes = step_writes(&self.terms, &system.state, &step.next);
+            let mut stated = Vec::with_capacity(self.goals.len());
             for (g, goal) in self.goals.iter().enumerate() {
+                if let (Some(w), Some((r, base_over))) = (&writes, &goal_reads[g]) {
+                    if r.is_disjoint(w) {
+                        if overflow == Overflow::Excluded && !goal.helper && !base_over.is_empty() && quantifiers(system, goal) == 0 {
+                            let over: Vec<T> = base_over.iter().map(|s| s.when).collect();
+                            let over = self.terms.or(&over);
+                            let fine = self.terms.not(over);
+                            given.push(fine);
+                        }
+                        stated.push(Claim {
+                            holds: self.terms.bool(true),
+                            overflows: Vec::new(),
+                            spared: Vec::new(),
+                            panics: Vec::new(),
+                            skolems: Vec::new(),
+                            sought: false,
+                            tried: Vec::new(),
+                            partial: false,
+                            read: Vec::new(),
+                        });
+                        continue;
+                    }
+                }
                 let old = (!goal.helper).then_some(&pre);
                 let mut c = self.stated_by(&step.next, old, goal, Reading::Claim(Vec::new()), overflow, (&keys, &[]))?;
                 if let Some(kept) = self.covers[g].as_ref().and_then(|c| c.kept(&mut self.terms, system, (&before, &pre), (&after, &step.next), fresh[0])) {
@@ -995,7 +1115,9 @@ impl Search<'_, '_> {
             let mut at = self.places(&roots, &held);
             at.extend(&fresh);
             let Assumed { known, members, mut network, spilled: presumable } = if alone {
-                Assumed { known: vec![None; self.goals.len()], members: Vec::new(), network: self.network(&pre, &keys)?, spilled: Vec::new() }
+                let mut net_roots = roots.clone();
+                net_roots.extend(&given);
+                Assumed { known: vec![None; self.goals.len()], members: Vec::new(), network: self.network(&pre, &keys, &net_roots)?, spilled: Vec::new() }
             } else {
                 self.assumed(&pre, &roots, &mut keys, &at, overflow)?
             };
@@ -1146,7 +1268,9 @@ impl Search<'_, '_> {
                 break;
             }
         }
-        let mut network = self.network(pre, keys)?;
+        let mut net_roots: Vec<T> = roots.to_vec();
+        net_roots.extend(known.iter().flatten().copied());
+        let mut network = self.network(pre, keys, &net_roots)?;
         network.extend(witnessed);
         Ok(Assumed { known, members, network, spilled })
     }
@@ -1264,14 +1388,15 @@ impl Search<'_, '_> {
     }
 
     /// What holds of the network of `state` by construction, at the messages in `keys`.
-    fn network(&mut self, state: &State, keys: &Keys) -> Result<Vec<T>, Halt> {
+    fn network(&mut self, state: &State, keys: &Keys, roots: &[T]) -> Result<Vec<T>, Halt> {
         let world = &self.system.world;
         let mail = &world.mail;
         if mail.families.is_empty() {
             return Ok(Vec::new());
         }
+        let families = mail.touched(world, &self.terms, state, roots, keys);
         let mut out = mail.consistent(world, &mut self.terms, state, keys);
-        out.extend(mail.balanced(world, &mut self.terms, state));
+        out.extend(mail.balanced(world, &mut self.terms, state, &families));
         let mut e = Eval::new(world, &mut self.terms, state.clone());
         for k in 0..mail.families.len() {
             for key in keys.get(&group(k)).into_iter().flatten() {
