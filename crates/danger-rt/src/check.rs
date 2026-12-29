@@ -3026,20 +3026,21 @@ impl Graph {
         // Removing vertices cannot join two different components. Search
         // their remainders together in the next pass, freeing the previous
         // traversal and never recursing on the process stack.
-        let mut remaining: Option<HashSet<usize>> = None;
+        let mut remaining: Option<Flags> = None;
+        let mut members = Flags::none(self.len())?;
         let action_of = |edge: Edge| {
             let process = !edge.spurious && strong & 1 << edge.pid != 0;
             edge.strong_action().or(process.then_some((edge.pid, STRONG_PROCESS)))
         };
         loop {
-            let keep = |id| remaining.as_ref().map_or_else(|| inside(id), |set| set.contains(&id));
-            let mut rest = HashSet::new();
+            let keep = |id| remaining.as_ref().map_or_else(|| inside(id), |set| set.get(id));
+            let mut rest = Flags::none(self.len())?;
             let mut components = graph::Components::new(self, &keep);
             while let Some(component) = components.next_cycle()? {
                 if required.is_some_and(|r| !component.iter().any(|&s| r(s))) {
                     continue;
                 }
-                let members: HashSet<usize> = component.iter().copied().collect();
+                component.iter().for_each(|&s| members.include(s));
                 let mut stepped = 0u64;
                 let mut sometimes_disabled = 0u64;
                 let mut taken: HashSet<(u16, u16)> = HashSet::new();
@@ -3054,7 +3055,7 @@ impl Graph {
                         if let Some(action) = action_of(edge) {
                             offered.insert(action);
                         }
-                        if members.contains(&edge.to) {
+                        if members.get(edge.to) {
                             stepped |= 1 << edge.pid;
                             if let Some(action) = action_of(edge) {
                                 taken.insert(action);
@@ -3062,6 +3063,7 @@ impl Graph {
                         }
                     }
                 }
+                component.iter().for_each(|&s| members.exclude(s));
                 if stepped == 0 {
                     continue;
                 }
@@ -3070,6 +3072,7 @@ impl Graph {
                 }
                 let starved: HashSet<(u16, u16)> = offered.difference(&taken).copied().collect();
                 if starved.is_empty() {
+                    let members = component.iter().copied().collect();
                     return Ok(Some((component, members)));
                 }
                 for &s in &component {
@@ -3077,11 +3080,11 @@ impl Graph {
                         .filter_map(action_of)
                         .any(|action| starved.contains(&action));
                     if !offers_starved {
-                        rest.insert(s);
+                        rest.include(s);
                     }
                 }
             }
-            if rest.is_empty() {
+            if !rest.any() {
                 return Ok(None);
             }
             remaining = Some(rest);

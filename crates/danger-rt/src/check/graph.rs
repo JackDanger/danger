@@ -37,6 +37,14 @@ impl Flags {
         self.count += 1;
     }
 
+    /// `count` flags that are all off.
+    pub fn none(count: usize) -> io::Result<Self> {
+        let mut words = Vec::new();
+        words.try_reserve_exact(count.div_ceil(64)).map_err(io::Error::other)?;
+        words.resize(count.div_ceil(64), 0);
+        Ok(Self { words, count })
+    }
+
     fn without(&self, goal: &Self) -> io::Result<Self> {
         debug_assert_eq!(self.count, goal.count);
         let mut words = Vec::new();
@@ -45,9 +53,14 @@ impl Flags {
         Ok(Self { words, count: self.count })
     }
 
-    fn include(&mut self, i: usize) {
+    pub fn include(&mut self, i: usize) {
         debug_assert!(i < self.count);
         self.words[i / 64] |= 1 << (i % 64);
+    }
+
+    pub fn exclude(&mut self, i: usize) {
+        debug_assert!(i < self.count);
+        self.words[i / 64] &= !(1 << (i % 64));
     }
 
     pub fn any(&self) -> bool {
@@ -501,19 +514,26 @@ impl<'a> Components<'a> {
                 self.visit(self.root)?;
             }
             let base = self.region.start;
-            let (v, next) = *self.work.last().unwrap();
+            let (v, mut next) = *self.work.last().unwrap();
             let row = self.graph.row(v)?;
-            if let Some(edge) = row.get(next) {
-                self.work.last_mut().unwrap().1 += 1;
+            let mut deeper = None;
+            while let Some(edge) = row.get(next) {
+                next += 1;
                 let w = edge.to;
                 if edge.spurious || !self.region.contains(&w) || !(self.inside)(w) {
                     continue;
                 }
                 if self.index[w - base] == ROOT {
-                    self.visit(w)?;
-                } else if self.low[w - base] != ROOT {
+                    deeper = Some(w);
+                    break;
+                }
+                if self.low[w - base] != ROOT {
                     self.low[v - base] = self.low[v - base].min(self.index[w - base]);
                 }
+            }
+            if let Some(w) = deeper {
+                self.work.last_mut().unwrap().1 = next;
+                self.visit(w)?;
                 continue;
             }
             self.work.pop();
