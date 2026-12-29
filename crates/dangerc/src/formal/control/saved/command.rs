@@ -10,6 +10,7 @@ use danger_rt::claims::{Claims, Kind, Outcome, Status};
 
 use super::super::{alongside, entire, races, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::clause::general::{general, Reach, Set};
+use super::super::solver::recent;
 use super::settled::Settled;
 use super::{BUILT_IN, beside, clause, package, searched, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
@@ -247,6 +248,7 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
             }
         }
     };
+    recent::end();
     if let Some(said) = settled.as_mut().and_then(|s| s.said.take()) {
         say(json, &said);
         return Ok(ExitCode::from(SETTLED));
@@ -299,6 +301,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
             return Ok(Answer::default());
         }
     }
+    recent::begin(&source.home.work, &request.file);
     let ledger = Ledger::of(&source, request);
     if !request.assume.is_empty() {
         let proved = ledger.read();
