@@ -23,12 +23,53 @@ impl<'s> Node<'s> {
         if let Node::List(l) = self { l } else { &[] }
     }
 
-    fn text(&self) -> String {
+    fn write(&self, out: &mut String) {
         match self {
-            Node::Atom(a) => (*a).to_owned(),
-            Node::List(l) => format!("({})", l.iter().map(Node::text).collect::<Vec<_>>().join(" ")),
+            Node::Atom(a) => out.push_str(a),
+            Node::List(l) => write_list(l, out),
         }
     }
+}
+
+fn write_list(all: &[Node<'_>], out: &mut String) {
+    out.push('(');
+    for (k, n) in all.iter().enumerate() {
+        if k > 0 {
+            out.push(' ');
+        }
+        n.write(out);
+    }
+    out.push(')');
+}
+
+/// The commands of a script, unread, each with its first word. None if a bracket has no other.
+fn commands(script: &str) -> Option<Vec<(&str, &str)>> {
+    let bytes = script.as_bytes();
+    let (mut all, mut depth, mut from, mut k) = (Vec::new(), 0usize, 0, 0);
+    while k < bytes.len() {
+        match bytes[k] {
+            b'(' => {
+                if depth == 0 {
+                    from = k;
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    let inside = script[from + 1..k].trim_ascii_start();
+                    let end = inside.bytes().position(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')')).unwrap_or(inside.len());
+                    all.push((&inside[..end], &script[from..=k]));
+                }
+            }
+            quote @ (b'|' | b'"') => k += 1 + bytes[k + 1..].iter().position(|b| *b == quote)?,
+            // A word outside every command is none of ours.
+            c if depth == 0 && !c.is_ascii_whitespace() => return None,
+            _ => {}
+        }
+        k += 1;
+    }
+    (depth == 0).then_some(all)
 }
 
 fn parse(text: &str) -> Option<Vec<Node<'_>>> {
@@ -207,35 +248,47 @@ pub struct Whole {
 /// `script`, which holds every command since the last reset, over integers. None if it uses a
 /// command with no such reading.
 pub fn read(script: &str) -> Option<Whole> {
-    let mut scopes: Vec<Vec<Node<'_>>> = vec![Vec::new()];
-    for command in parse(script)? {
-        match command.list().first().map_or("", Node::atom) {
-            "push" => scopes.push(Vec::new()),
+    // What a scope that is over held is never read, and that is most of a long session.
+    let mut live: Vec<(&str, &str)> = Vec::new();
+    let mut scopes = Vec::new();
+    for (name, command) in commands(script)? {
+        match name {
+            "push" => scopes.push(live.len()),
             "pop" => {
-                let done = scopes.pop()?;
-                if done.iter().any(|c| c.list()[0].atom() != "assert") {
+                if live.drain(scopes.pop()?..).any(|(name, _)| name != "assert") {
                     return None;
                 }
             }
-            "declare-const" | "define-fun" | "assert" => scopes.last_mut()?.push(command),
-            "set-option" if command.list().get(1).is_some_and(|o| o.atom() != ":rlimit") => scopes.last_mut()?.push(command),
+            "declare-const" | "define-fun" | "assert" => live.push((name, command)),
+            "set-option" if command.split_ascii_whitespace().nth(1) != Some(":rlimit") => live.push((name, command)),
             "set-option" | "check-sat" | "check-sat-using" | "get-info" | "get-value" | "get-unsat-core" | "echo" => {}
             _ => return None,
         }
     }
+    let read: Vec<Node<'_>> = live.iter().map(|(_, command)| parse(command)?.pop()).collect::<Option<_>>()?;
     let mut r = Reader::default();
-    for command in scopes.iter().flatten() {
+    for command in &read {
         r.command(command.list())?;
     }
     r.measure();
-    let flat = if !r.divides { String::new() } else { scopes.iter().flatten().map(|c| c.text() + "\n").collect() };
+    let mut flat = String::new();
+    if r.divides {
+        for command in &read {
+            command.write(&mut flat);
+            flat.push('\n');
+        }
+    }
     (!(r.compared && r.even)).then_some(Whole { script: r.out, words: r.words, divides: r.divides, divisors: r.divisors, flat })
 }
 
 impl<'c, 's> Reader<'c, 's> {
     fn command(&mut self, c: &'c [Node<'s>]) -> Option<()> {
         match (c[0].atom(), c) {
-            ("set-option", _) => writeln!(self.out, "({})", c.iter().map(Node::text).collect::<Vec<_>>().join(" ")).ok(),
+            ("set-option", _) => {
+                write_list(c, &mut self.out);
+                self.out.push('\n');
+                Some(())
+            }
             ("declare-const", [_, name, s]) => {
                 let (name, s) = (name.atom(), sort(s)?);
                 self.declare(name, s);
@@ -586,5 +639,17 @@ mod tests {
         assert!(spread.script.contains("(ite (= m (+ n 1)) (+ ") && spread.script.contains("(= unknown!6 c) (< unknown!6 c)"), "{}", spread.script);
         let ring = read("(declare-const a (_ BitVec 8))\n(declare-const n (_ BitVec 8))\n(assert (= (bvurem a n) (bvurem (bvadd a #x01) n)))\n").unwrap();
         assert!(ring.script.contains("(<= (+ unknown!1 n n) unknown!3)"), "{}", ring.script);
+    }
+
+    #[test]
+    fn a_scope_that_is_over_leaves_nothing_behind() {
+        let head = "(set-option :rlimit 5)\n(declare-const x (_ BitVec 32))\n(declare-const |a (b| (_ BitVec 32))\n";
+        let tail = "(assert (= (bvurem x |a (b|) x))\n(check-sat)\n";
+        let plain = read(&format!("{head}{tail}")).unwrap();
+        let after = read(&format!("{head}(push 1)\n(set-option :rlimit 7)\n(assert (= x x))\n(check-sat)\n(pop 1)\n{tail}")).unwrap();
+        assert_eq!((&after.script, &after.flat), (&plain.script, &plain.flat));
+        assert_eq!(plain.flat.lines().count(), 3, "{}", plain.flat);
+        assert!(read(&format!("{head}(push 1)\n(declare-const y Bool)\n(pop 1)\n{tail}")).is_none(), "a name that is gone");
+        assert!(read(&format!("{head}(pop 1)")).is_none() && read(&format!("{head}(assert true")).is_none() && read("true").is_none());
     }
 }
