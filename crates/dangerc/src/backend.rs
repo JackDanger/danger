@@ -7,7 +7,7 @@ pub(super) use remote::RemoteBuild;
 pub(crate) use host::{BuildHost, Capture, LocalToolchain};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -633,7 +633,8 @@ const BEAT: Duration = Duration::from_secs(30);
 /// still going: a run that says nothing on stdout is easy to read as lost,
 /// and a beat names the bound that would end it with a verdict of its own.
 struct Heartbeat {
-    stop: Arc<AtomicBool>,
+    /// Goes when the run ends, which wakes the thread at once.
+    running: Option<mpsc::Sender<()>>,
     beat: Option<thread::JoinHandle<()>>,
 }
 
@@ -647,41 +648,35 @@ impl Heartbeat {
         say: Box<dyn FnMut(&str) + Send>,
     ) -> Self {
         if !live {
-            return Self { stop: Arc::new(AtomicBool::new(false)), beat: None };
+            return Self { running: None, beat: None };
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let beat = {
-            let stop = Arc::clone(&stop);
-            let what = what.to_owned();
-            thread::spawn(move || {
-                let mut say = say;
-                let started = Instant::now();
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    thread::sleep(cadence);
-                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    say(&format!(
-                        "danger: {what} still running ({}s), and its report arrives only when it ends",
-                        started.elapsed().as_secs()
-                    ));
-                }
-            })
-        };
-        Self { stop, beat: Some(beat) }
+        let (running, ended) = mpsc::channel::<()>();
+        let what = what.to_owned();
+        let beat = thread::spawn(move || {
+            let mut say = say;
+            let started = Instant::now();
+            while ended.recv_timeout(cadence) == Err(mpsc::RecvTimeoutError::Timeout) {
+                say(&format!(
+                    "danger: {what} still running ({}s), and its report arrives only when it ends",
+                    started.elapsed().as_secs()
+                ));
+            }
+        });
+        Self { running: Some(running), beat: Some(beat) }
     }
 }
 
 impl Drop for Heartbeat {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(self.running.take());
         if let Some(beat) = self.beat.take() {
             let _ = beat.join();
         }
     }
 }
 
-fn base64_encode(bytes: &[u8]) -> String {    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4 + bytes.len() / 57 + 2);
     let mut column = 0;
     for chunk in bytes.chunks(3) {
@@ -1134,6 +1129,15 @@ mod tests {
         drop(lines);
         thread::sleep(Duration::from_millis(40));
         assert_eq!(last, *said.lock().unwrap().last().unwrap_or(&last));
+    }
+
+    /// The end of a run does not wait for the next beat.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_ends_before_the_first_beat_ends_at_once() {
+        let begun = Instant::now();
+        drop(Heartbeat::started("mir explorer", Duration::from_secs(600), true, Box::new(|_| {})));
+        assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
     }
 
     /// A captured or JSON run keeps its wait silent.
