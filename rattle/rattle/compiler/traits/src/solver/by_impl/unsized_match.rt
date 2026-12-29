@@ -25,7 +25,105 @@ impl<'a> Solver<'a> {
         if let Some(found) = self.find_unsized_ref_or_box_impl(inference, asked, sole, next) {
             return Some(found);
         }
-        self.find_unsized_ptr_part_impl(inference, asked, sole, next)
+        if let Some(found) = self.find_unsized_ptr_part_impl(inference, asked, sole, next) {
+            return Some(found);
+        }
+        self.find_pin_ref_impl(inference, asked, sole, next)
+    }
+
+    fn find_pin_ref_impl(
+        &self,
+        inference: &mut Inference,
+        asked: &Asked,
+        sole: Option<ItemId>,
+        next: &mut Vec<Goal>,
+    ) -> Option<Finding<'a>> {
+        let pin_ref_id = self.items.lang(LangItem::PinRef)?;
+        let ids = self.impls.for_head(asked.trait_id, Head::Named(pin_ref_id));
+        if ids.is_empty() {
+            return None;
+        }
+        let inner = match inference.head(asked.self_ty) {
+            Head::Reference(types::Access::Pinned) => {
+                let &pointee = inference.children(asked.self_ty).first()?;
+                let lifetimes = SmallVec::from_slice(inference.lifetimes(asked.self_ty));
+                inference.make(
+                    Head::Reference(types::Access::Unique),
+                    lifetimes.as_slice(),
+                    &[pointee],
+                )
+            }
+            _ => return None,
+        };
+        let pin_ref_ty = inference.make(Head::Named(pin_ref_id), &[], &[inner]);
+        let pin_whole = asked.whole.map(|bound| {
+            let head = inference.head(bound);
+            let lts = SmallVec::from_slice(inference.lifetimes(bound));
+            let orig = inference.children(bound);
+            let mut children = SmallVec::new();
+            if !orig.is_empty() {
+                children.push(pin_ref_ty);
+                for &child in &orig[1..] {
+                    children.push(child);
+                }
+            }
+            inference.make(head, lts.as_slice(), children.as_slice())
+        });
+        let pin_asked = Asked {
+            trait_id: asked.trait_id,
+            self_ty: pin_ref_ty,
+            whole: pin_whole,
+            at_once: asked.at_once,
+        };
+        let mut possible: u32 = 0;
+        let mut inferable = None;
+        for &id in ids {
+            if matches!(sole, Some(only) if only != id) {
+                continue;
+            }
+            let Some((item, header)) = candidate(self.items, id, asked.trait_id) else {
+                continue;
+            };
+            let mut matched = SmallVec::new();
+            let (self_fit, others_fit) = crate::matching::match_header(
+                inference,
+                item.table(),
+                header,
+                pin_ref_ty,
+                pin_whole,
+                &mut matched,
+            );
+            match self_fit.max(others_fit) {
+                crate::matching::Fit::Yes => {
+                    return Some(self.use_impl(asked.at_once, inference, item, matched, next));
+                }
+                crate::matching::Fit::IfProjections => {
+                    return Some(Outcome::Ready(self.infer_from_impl(
+                        inference,
+                        item,
+                        &pin_asked,
+                        next,
+                    )));
+                }
+                crate::matching::Fit::No => continue,
+                _ => {
+                    if self_fit == crate::matching::Fit::Yes {
+                        inferable = Some(item);
+                    }
+                    possible = possible.saturating_add(1);
+                }
+            }
+        }
+        match (possible, inferable) {
+            (0, _) => None,
+            (1, Some(item)) => Some(Outcome::Ready(self.infer_from_impl(
+                inference,
+                item,
+                &pin_asked,
+                next,
+            ))),
+            _ => Some(Outcome::Ready(Found::Unsure)),
+        }
     }
 
     fn find_unsized_marker_impl(
