@@ -420,15 +420,24 @@ pub(super) struct Shared {
     tree: RwLock<Tree>,
     /// Whether the tree could not grow. It does not try again.
     full: AtomicBool,
+    /// Whether nothing is added any more.
+    over: AtomicBool,
 }
 
 impl Shared {
     pub fn new(tree: Tree) -> Self {
-        Shared { tree: RwLock::new(tree), full: AtomicBool::new(false) }
+        Shared { tree: RwLock::new(tree), full: AtomicBool::new(false), over: AtomicBool::new(false) }
     }
 
     pub fn read(&self) -> RwLockReadGuard<'_, Tree> {
         self.tree.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Forgets all that only finds or names a tree, once the search is over. The rows are still read back.
+    pub fn finish(&self) {
+        self.over.store(true, Ordering::Relaxed);
+        let mut tree = self.tree.write().unwrap_or_else(|e| e.into_inner());
+        (tree.block_table, tree.node_table, tree.names) = (Table::new(), Table::new(), Names::default());
     }
 
     /// The tree for a thread that reads and adds for a while. It may not call `read` at the same time.
@@ -476,7 +485,7 @@ impl Reading<'_> {
     pub fn add(&mut self, row: &[u64], from: Option<(&Read, (u64, u64))>) -> Option<Added> {
         loop {
             let tree = self.tree.as_ref().expect("the tree is read again once it has grown");
-            if row.len() >= MOST_LEAVES * LEAF {
+            if row.len() >= MOST_LEAVES * LEAF || self.shared.over.load(Ordering::Relaxed) {
                 return None;
             }
             if let Ok((root, prints)) = tree.add(row, from, self.room) {
@@ -793,6 +802,16 @@ mod tests {
         let mut wide = first.clone();
         wide.extend([7; 40]);
         assert_eq!(tree.read().read(tree.add(&wide).unwrap()).unwrap().words(), wide);
+    }
+
+    #[test]
+    fn a_finished_tree_reads_its_rows_and_adds_none() {
+        let tree = shared(10, |_| true);
+        let rows: Vec<_> = (0..500).map(|seed| row(seed, 10 + seed as usize % 9)).collect();
+        let roots: Vec<u32> = rows.iter().map(|r| add(&tree, r).root).collect();
+        tree.finish();
+        assert!(rows.iter().zip(roots).all(|(r, root)| tree.read().read(root).unwrap().words() == r));
+        assert!(tree.add(&rows[0]).is_none());
     }
 
     #[test]

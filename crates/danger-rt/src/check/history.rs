@@ -3,6 +3,7 @@
 //! to older records, so spilled blocks never need to be rewritten.
 //! Matching a hash *always* requires an equality check by the caller.
 
+use super::bits::Near;
 use super::{memory, ROOT};
 use std::cell::Cell;
 use std::fs::{File, OpenOptions};
@@ -150,13 +151,41 @@ struct Slim {
 
 /// How many slim records a chunk holds. Chunks never move, so the log never needs twice its size
 /// to grow.
-const SLIM_CHUNK: usize = 1 << 16;
+const SLIM_CHUNK: usize = 1 << 14;
 const SLIM_PARENT: u64 = (1 << 56) - 1;
+
+/// The records of a full chunk. States are found in the order of the states they are found from, so the
+/// parents are close to each other, and there are few processes and choices.
+struct Packed {
+    parents: Near,
+    pids: Near,
+    choices: Near,
+}
+
+impl Packed {
+    fn of(chunk: &[Slim]) -> io::Result<Self> {
+        Ok(Packed {
+            parents: Near::of(chunk.iter().map(|slim| slim.parent & SLIM_PARENT))?,
+            pids: Near::of(chunk.iter().map(|slim| slim.parent >> 56))?,
+            choices: Near::of(chunk.iter().map(|slim| slim.choice))?,
+        })
+    }
+
+    fn get(&self, i: usize) -> Slim {
+        Slim { parent: self.parents.get(i) | self.pids.get(i) << 56, choice: self.choices.get(i) }
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.parents.bytes() + self.pids.bytes() + self.choices.bytes()
+    }
+}
 
 #[derive(Default)]
 struct Slims {
-    chunks: Vec<Vec<Slim>>,
-    len: usize,
+    /// Every full chunk, and the one that is written.
+    chunks: Vec<Packed>,
+    last: Vec<Slim>,
+    bytes: usize,
 }
 
 impl Slim {
@@ -168,8 +197,13 @@ impl Slim {
 }
 
 impl Slims {
+    fn len(&self) -> usize {
+        self.chunks.len() * SLIM_CHUNK + self.last.len()
+    }
+
     fn get(&self, id: usize) -> Record {
-        self.chunks[id / SLIM_CHUNK][id % SLIM_CHUNK].record()
+        let at = id % SLIM_CHUNK;
+        self.chunks.get(id / SLIM_CHUNK).map_or_else(|| self.last[at], |chunk| chunk.get(at)).record()
     }
 
     fn push(&mut self, parent: usize, pid: usize, choice: usize) -> io::Result<()> {
@@ -177,14 +211,15 @@ impl Slims {
         if parent > SLIM_PARENT || pid > u8::MAX as usize {
             return Err(io::Error::other("state IDs no longer fit a slim record"));
         }
-        if self.len.is_multiple_of(SLIM_CHUNK) {
-            let mut chunk = Vec::new();
-            chunk.try_reserve_exact(SLIM_CHUNK).map_err(io::Error::other)?;
+        self.last.try_reserve(1).map_err(io::Error::other)?;
+        self.last.push(Slim { parent: parent | (pid as u64) << 56, choice: choice as u64 });
+        if self.last.len() == SLIM_CHUNK {
+            let packed = Packed::of(&self.last)?;
             self.chunks.try_reserve(1).map_err(io::Error::other)?;
-            self.chunks.push(chunk);
+            self.bytes += packed.bytes();
+            self.chunks.push(packed);
+            self.last.clear();
         }
-        self.chunks.last_mut().expect("a chunk with room").push(Slim { parent: parent | (pid as u64) << 56, choice: choice as u64 });
-        self.len += 1;
         Ok(())
     }
 }
@@ -264,12 +299,12 @@ impl History {
 
     /// The memory that the records in memory and the bucket heads take.
     pub fn bytes(&self) -> usize {
-        let slim = self.lean.as_ref().map_or(0, |lean| lean.chunks.len() * SLIM_CHUNK * size_of::<Slim>());
+        let slim = self.lean.as_ref().map_or(0, |lean| lean.bytes + lean.last.capacity() * size_of::<Slim>());
         (self.previous.capacity() + self.current.capacity()) * size_of::<Record>() + self.heads.capacity() * size_of::<Bucket>() + slim
     }
 
     /// Keeps only each record's parent, process and choice, for a search that finds a state by its
-    /// tree and not by its fingerprints: 16 bytes a state, with no buckets. `find` is then not to be
+    /// tree and not by its fingerprints: a few bytes a state, with no buckets. `find` is then not to be
     /// asked until `fatten` gives the fingerprints back.
     pub fn lean(&mut self) {
         if self.len() == 0 {
@@ -287,20 +322,24 @@ impl History {
         let mut id = 0;
         // Each chunk goes as soon as it is copied, so the log never takes both forms whole.
         lean.chunks.reverse();
-        while let Some(chunk) = lean.chunks.pop() {
-            for slim in chunk {
-                let record = slim.record();
+        loop {
+            let chunk = lean.chunks.pop();
+            let count = chunk.as_ref().map_or(lean.last.len(), |_| SLIM_CHUNK);
+            for at in 0..count {
+                let record = chunk.as_ref().map_or_else(|| lean.last[at], |chunk| chunk.get(at)).record();
                 let (hash, hash2) = prints(id);
                 self.push(hash, hash2, record.parent, record.pid as usize, record.choice)?;
                 id += 1;
             }
+            if chunk.is_none() {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     pub fn len(&self) -> usize {
         match &self.lean {
-            Some(lean) => lean.len,
+            Some(lean) => lean.len(),
             None => self.spilled + self.previous.len() + self.current.len(),
         }
     }

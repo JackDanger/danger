@@ -4,6 +4,7 @@
 //! The reserved ROOT marker denotes the next discovery number in a row.
 //! This makes a long chain one run per page without constraining its length.
 
+use super::bits::Bits;
 use super::{Edge, History, NO_SENDER, ROOT, history};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -153,59 +154,6 @@ impl Open {
         self.runs.push((state % PAGE, self.edges.len()));
         self.edges.extend_from_slice(edges);
         Ok(())
-    }
-}
-
-/// Numbers of as many bits each as the largest needs.
-#[derive(Default)]
-struct Bits {
-    width: u32,
-    words: Vec<u64>,
-}
-
-impl Bits {
-    fn new(width: u32, count: usize) -> io::Result<Self> {
-        let size = Self::size(width, count).ok_or_else(invalid)?;
-        let mut words = Vec::new();
-        words.try_reserve_exact(size).map_err(io::Error::other)?;
-        words.resize(size, 0);
-        Ok(Bits { width, words })
-    }
-
-    /// The bits that numbers up to `most` need.
-    fn width(most: u64) -> u32 {
-        u64::BITS - most.leading_zeros()
-    }
-
-    /// The words that `count` numbers take.
-    fn size(width: u32, count: usize) -> Option<usize> {
-        Some(count.checked_mul(width as usize)?.div_ceil(64))
-    }
-
-    fn set(&mut self, i: usize, value: u64) {
-        if self.width == 0 {
-            return;
-        }
-        let at = i * self.width as usize;
-        let (word, shift) = (at / 64, (at % 64) as u32);
-        self.words[word] |= value << shift;
-        if shift + self.width > 64 {
-            self.words[word + 1] |= value >> (64 - shift);
-        }
-    }
-
-    #[inline]
-    fn get(&self, i: usize) -> u64 {
-        if self.width == 0 {
-            return 0;
-        }
-        let at = i * self.width as usize;
-        let (word, shift) = (at / 64, (at % 64) as u32);
-        let mut value = self.words[word] >> shift;
-        if shift + self.width > 64 {
-            value |= self.words[word + 1] << (64 - shift);
-        }
-        value & (u64::MAX >> (64 - self.width))
     }
 }
 

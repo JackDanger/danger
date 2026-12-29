@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 mod again;
 pub mod sim;
+mod bits;
 mod bounded;
 #[doc(hidden)]
 pub mod audit;
@@ -2799,6 +2800,11 @@ impl<M: Model> Explorer<M> {
         }
         if let Some(live) = &mut self.liveness {
             live.edges.seal()?;
+            // Every state is found, so the claims about whole runs can have the room of what finds them.
+            if let Some(kept) = &mut self.rows {
+                kept.index = tree::Index::default();
+                kept.tree.finish();
+            }
         }
         let mut verdict = if cut > 0 { Verdict::PassWithin } else { Verdict::Pass };
         let untested = self.untested();
