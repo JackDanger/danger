@@ -55,6 +55,12 @@ fn a_lock_taken_and_released_in_one_step_can_starve_a_weakly_fair_process() {
     expectations_hold("lock_lasso.dg");
 }
 
+#[test]
+fn an_unfair_process_may_stop_before_it_releases_a_lock_or_sends() {
+    expectations_hold("unfair_unlock.dg");
+    expectations_hold("unfair_send.dg");
+}
+
 /// A fixture whose assertions hold in every schedule: the native program must pass as written and
 /// must fail on the variant that breaks it, as the model does.
 fn native_agrees(name: &str, broken: &str) {

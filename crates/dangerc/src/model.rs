@@ -781,10 +781,12 @@ impl Lowerer<'_> {
     /// Releases a lock, as its own later transition under `--fine`, or when liveness is checked and
     /// this step took the lock: folding the release into the step that took it hides the state
     /// where the lock is held, which can make a weakly fair lasso look unfair
-    /// (`proofs/src/Lassos.antt`, `weak_fairness_does_not_carry_over`).
+    /// (`proofs/src/Lassos.antt`, `weak_fairness_does_not_carry_over`). An `unfair` process may
+    /// stop with any lock held.
     fn unlock(&self, held: &Guard) -> String {
         let index = self.lock_number(&held.lock, held.index.as_deref());
         let taken_here = match index.parse::<usize>() {
+            _ if self.proc.unfair => "true".to_string(),
             Ok(0..64) => format!("__step_acquired & (1u64 << {index}) != 0"),
             Ok(_) => "true".to_string(),
             Err(_) => format!("({index} >= 64 || __step_acquired & (1u64 << ({index} % 64)) != 0)"),
@@ -1218,7 +1220,11 @@ impl Lowerer<'_> {
                 gen::target(target, &self.symbols.procs),
                 render(message),
                 if self.remembers.0 { "if __remembers_sent(&__message) { __net.note_sent(__to, __me, &__message); } " } else { "" },
-                if *when == crate::ast::Sending::Apart { "" } else { "if danger_rt::fine() { __L.__pending.push(danger_rt::Pending::Send(__to, __message)); } else " }
+                match when {
+                    crate::ast::Sending::Apart => "",
+                    _ if self.proc.unfair => "if danger_rt::fine() || danger_rt::splits_locks() { __L.__pending.push(danger_rt::Pending::Send(__to, __message)); } else ",
+                    _ => "if danger_rt::fine() { __L.__pending.push(danger_rt::Pending::Send(__to, __message)); } else ",
+                }
             ),
             StmtKind::Start { proc, member } => format!(
                 "{{ let __pid = {}; assert!(!__g.__started[__pid], \"{} was started twice\"); __g.__started[__pid] = true; }}",

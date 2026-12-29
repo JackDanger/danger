@@ -774,7 +774,8 @@ pub fn count_steps() {
 static SPLITS_LOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether an unlock in the step that took its lock is its own transition, as it must be when a
-/// liveness property is checked (`proofs/src/Lassos.antt`).
+/// liveness property is checked (`proofs/src/Lassos.antt`). So is each unlock and send of an
+/// `unfair` process, which may stop before it.
 pub fn splits_locks() -> bool {
     SPLITS_LOCKS.load(std::sync::atomic::Ordering::Relaxed)
 }

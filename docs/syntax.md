@@ -288,6 +288,8 @@ to the next, so these moments are the ones another process could act in:
   receive may take any sender's message or time out.
 - **Stopping after a send:** where a claim speaks of messages and the code after a `send` could panic or
   overflow, that code is a step too, so a message counts as sent even if its sender stops right after.
+- **An `unfair` process** may stop before a send or a release. Where a `property` is checked, each of these is a
+  step of its own there.
 - **The end of a `lock`** ends a step, however the body is left: another process may take the lock at
   once, before the code behind it runs. What the body did after its last interleaving statement
   belongs to the step of the release, so a region without one inside is one step. The code behind

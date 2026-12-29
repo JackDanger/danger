@@ -487,7 +487,8 @@ Except where a proof is named, none of these is proved yet. Each is stated so th
   another that is disabled while it holds the lock, in a run that is fair on statements and unfair
   on steps (`proofs/src/Lassos.antt`, `weak_fairness_does_not_carry_over`). Both checkers split
   such a step when a liveness property is checked. In `check.rs` an unlock in the step that took
-  its lock becomes its own transition, as under `--fine`. The explorer already ends a step where a
+  its lock becomes its own transition, as under `--fine`, and so does each unlock and send of an
+  `unfair` process, which may stop before it. The explorer already ends a step where a
   `std::danger` call starts, so a Danger lock and its unlock never share one; under `--opaque`, once a
   call into an opaque path has done something visible, the step ends where the next such call
   starts, which splits a lock and its release as `check.rs` does. `heap`, `global`, `alloc` and
