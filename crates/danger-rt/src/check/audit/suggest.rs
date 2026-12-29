@@ -3,7 +3,6 @@
 //! whenever some fact holds, two values that agree or stay in order.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
 
 use super::{hash_with, telling, Audited, Cell, Gap, Goal, Original, What, COMPARED, OPAQUE};
 
@@ -107,9 +106,6 @@ impl Rule {
 /// Cells that each hold a value.
 type Facts = Vec<(usize, i64)>;
 
-/// The least and the greatest value of each cell in some rows, if there are any.
-type Ranges = Arc<Option<Vec<(i64, i64)>>>;
-
 /// What the cells hold in the original's states, a column for each cell and each row once. Rows are
 /// looked at in blocks of 64, whose answers are the bits of a word.
 struct Table {
@@ -118,8 +114,6 @@ struct Table {
     count: usize,
     /// The rows by their hash.
     index: HashMap<u64, Vec<u32>>,
-    /// The ranges where some facts hold, if they ever do. Many broken states ask for the same.
-    ranges: Mutex<HashMap<Facts, Ranges>>,
     /// The last cell: every process that must finish has.
     finished: usize,
     few: Vec<bool>,
@@ -324,7 +318,7 @@ fn bits_of_two(a: &[i64], b: &[i64], test: impl Fn(i64, i64) -> bool) -> u64 {
 impl Table {
     fn new(cells: Vec<Cell>, finished: usize, params: Vec<(&'static str, &'static str, i64)>) -> Self {
         let columns = vec![Vec::new(); cells.len()];
-        Table { cells, columns, count: 0, index: HashMap::new(), ranges: Mutex::default(), finished, few: Vec::new(), params }
+        Table { cells, columns, count: 0, index: HashMap::new(), finished, few: Vec::new(), params }
     }
 
     /// Adds a row that the table does not have.
@@ -336,7 +330,6 @@ impl Table {
         same.push(self.count as u32);
         self.columns.iter_mut().zip(row).for_each(|(column, v)| column.push(*v));
         self.count += 1;
-        self.ranges.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn width(&self) -> usize {
@@ -377,20 +370,20 @@ impl Table {
         })
     }
 
-    /// The range of every cell in the rows of `set`, which are those where `when` holds.
-    fn ranges(&self, when: &[(usize, i64)], set: &[u64]) -> Ranges {
-        let known = |all: &HashMap<_, Ranges>| all.get(when).cloned();
-        if let Some(ranges) = known(&self.ranges.lock().unwrap_or_else(|e| e.into_inner())) {
-            return ranges;
-        }
-        let range = |c: usize| {
-            let mut range = (i64::MAX, i64::MIN);
-            for (b, &met) in set.iter().enumerate().filter(|(_, met)| **met != 0) {
-                let block = self.block(c, b);
-                if met == !0 {
-                    range = block.iter().fold(range, |r, &v| (r.0.min(v), r.1.max(v)));
-                    continue;
-                }
+    /// The rows in which all these facts hold.
+    fn rows(&self, when: &[(usize, i64)]) -> Vec<u64> {
+        (0..self.blocks()).map(|b| self.met(when, b)).collect()
+    }
+
+    /// The least and the greatest value of a cell in the rows of `set`, unless `v` lies between them
+    /// or there are none.
+    fn without(&self, v: i64, c: usize, set: &[u64]) -> Option<(i64, i64)> {
+        let mut range = (i64::MAX, i64::MIN);
+        for (b, &met) in set.iter().enumerate().filter(|(_, met)| **met != 0) {
+            let block = self.block(c, b);
+            if met == !0 {
+                range = block.iter().fold(range, |r, &v| (r.0.min(v), r.1.max(v)));
+            } else {
                 let mut left = met;
                 while left != 0 {
                     let v = block[left.trailing_zeros() as usize];
@@ -398,11 +391,11 @@ impl Table {
                     left &= left - 1;
                 }
             }
-            range
-        };
-        let ranges = Arc::new(set.iter().any(|met| *met != 0).then(|| (0..self.width()).map(range).collect()));
-        self.ranges.lock().unwrap_or_else(|e| e.into_inner()).insert(when.to_vec(), Arc::clone(&ranges));
-        ranges
+            if range.0 <= v && v <= range.1 {
+                return None;
+            }
+        }
+        (range.0 <= range.1).then_some(range)
     }
 
     /// The cheapest rules that the original keeps and one of these states breaks.
@@ -444,14 +437,22 @@ impl Table {
             return None;
         }
         when.sort_by_key(|&(c, _)| (named.contains(&c), -self.cost(c), c));
-        let mut at = 0;
-        while at < when.len() {
-            let fact = when.remove(at);
-            if !self.everywhere(&Rule { when: when.clone(), then: None }) {
-                when.insert(at, fact);
-                at += 1;
-            }
+        // The rows where the facts from each on all hold. With those where the ones kept before it hold,
+        // they say whether a fact is needed after one look at its column.
+        let mut later = vec![self.rows(&[])];
+        for fact in when.iter().rev() {
+            let next = &later[later.len() - 1];
+            later.push((0..self.blocks()).map(|b| if next[b] == 0 { 0 } else { next[b] & self.met(&[*fact], b) }).collect());
         }
+        let mut kept = self.rows(&[]);
+        later.pop();
+        when.retain(|fact| {
+            let needed = later.pop().is_some_and(|rest| kept.iter().zip(&rest).any(|(a, b)| a & b != 0));
+            if needed {
+                kept.iter_mut().enumerate().filter(|(_, set)| **set != 0).for_each(|(b, set)| *set &= self.met(&[*fact], b));
+            }
+            needed
+        });
         if when.len() > PINNED_FACTS {
             return None;
         }
@@ -576,8 +577,7 @@ impl Table {
             .collect();
         facts.sort_by_key(|&(c, v)| (if c == self.finished { -1 } else { self.cost(c) + Self::constant(v) }, c));
         facts.truncate(FACTS);
-        let rows_of = |when: &[(usize, i64)]| -> Vec<u64> { (0..self.blocks()).map(|b| self.met(when, b)).collect() };
-        let sets: Vec<Vec<u64>> = facts.iter().map(|fact| rows_of(&[*fact])).collect();
+        let sets: Vec<Vec<u64>> = facts.iter().map(|fact| self.rows(&[*fact])).collect();
         let price = |(c, v): (usize, i64)| self.cost(c) + if numeric(c) { 1 + Self::constant(v) } else { 0 };
         for (i, &fact) in facts.iter().enumerate() {
             if sets[i].iter().all(|w| *w == 0) {
@@ -621,7 +621,7 @@ impl Table {
             .map(|guard| {
                 let when: Facts = guard.iter().map(|&g| facts[g]).collect();
                 let set = match guard[..] {
-                    [] => rows_of(&[]),
+                    [] => self.rows(&[]),
                     [g] => sets[g].clone(),
                     _ => (0..self.blocks()).map(|b| guard.iter().fold(!0, |set, &g| set & sets[g][b])).collect(),
                 };
@@ -640,18 +640,18 @@ impl Table {
         }
         for ((when, set), alive) in guards.into_iter().zip(alive) {
             let paid = when.iter().map(|&f| 1 + price(f)).sum::<i64>();
-            let ranges = self.ranges(&when, &set);
-            let Some(ranges) = &*ranges else { continue };
-            for (&c, (low, high)) in values.iter().map(|c| (c, ranges[*c])).filter(|(&c, _)| !self.cells[c].coded) {
+            if set.iter().all(|met| *met == 0) {
+                continue;
+            }
+            for &c in values.iter().filter(|&&c| !self.cells[c].coded) {
                 let v = target[c];
-                let (atom, constant) = if low == high && v != low {
+                let Some((low, high)) = self.without(v, c, &set) else { continue };
+                let (atom, constant) = if low == high {
                     (Atom::Is(c, low), 1 + Self::constant(low))
                 } else if v > high {
                     (Atom::AtMost(c, high), 4 + Self::constant(high))
-                } else if v < low {
-                    (Atom::AtLeast(c, low), 4 + Self::constant(low))
                 } else {
-                    continue;
+                    (Atom::AtLeast(c, low), 4 + Self::constant(low))
                 };
                 found.push((2 + paid + self.cost(c) + constant, Rule { when: when.clone(), then: Some(atom) }));
             }
