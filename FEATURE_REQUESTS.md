@@ -208,8 +208,6 @@ Where one does not hold yet, the gap is a request below.
 - **Check a saved proof about messages in seconds.** `danger prove --check` took 25 s for
   `examples/two_phase_commit.dg` and 52 s for `examples/termination.dg`, where the full search took 84 s
   and 66 s, on a busy machine. Done when a query encodes only the messages that its step sends or reads.
-- **Name a removed place alike in `check` and `prove`.** `danger check` rejects `x.at("LOCATION")` in a lemma once its
-  reduction removes that place, and `danger prove` accepts it. Done when both accept it.
 - **Confirm `mpmc_queue` with cvc5.** `danger prove examples/mpmc_queue.dg --check --solver cvc5` confirms 325 of
   its 336 questions, and 11 of them, which divide by a param, get no answer in a minute. The other
   examples with a saved proof are confirmed whole.

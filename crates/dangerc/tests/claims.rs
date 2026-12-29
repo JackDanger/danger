@@ -236,6 +236,13 @@ fn a_claim_names_a_position_by_its_statement() {
         let run = p.run(&source(&format!("invariant wrong: !{claim};")), &["check"]);
         assert!(run.code == 4 && run.text.contains("m.dg:5") && run.text.contains(why) && run.text.contains("`store x = 1`"), "{claim}\n{}", run.text);
     }
+    let reduced = "shared x: u8 = 0;\n#[derive(Clone, Copy)] enum M { Ping }\n\
+        proc w { store x = 1; send to q: M::Ping; }\n\
+        proc q mailbox<M> { receive { M::Ping => {} } }\n\
+        lemma after_store: !w.at(\"send to q : M::Ping\") || x == 1;\n\
+        invariant done_one: !w.done() || x == 1;\n";
+    let checked = p.run(reduced, &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.text);
 }
 
 #[test]
