@@ -13,7 +13,7 @@ use crate::sugar::{clause_expr, monitor_gotos, quantify, split_top, toks};
 
 mod storage;
 
-const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod"];
+const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod", "extern"];
 
 pub const ATOMIC_PRIMS: &[&str] = &["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool"];
 
@@ -857,6 +857,13 @@ impl Parser {
             ));
         }
         let mut keyword_at = self.at;
+        // `extern "C" fn f() { .. }`, a function that code outside Danger calls: its keyword is `fn`.
+        if self.tokens[keyword_at].is("extern")
+            && self.tokens.get(keyword_at + 1).is_some_and(|t| t.text.starts_with('"'))
+            && self.tokens.get(keyword_at + 2).is_some_and(|t| t.is("fn") || t.is("unsafe"))
+        {
+            keyword_at += 2;
+        }
         while matches!(self.tokens[keyword_at].text.as_str(), "const" | "unsafe" | "async" | "extern")
             && self.tokens.get(keyword_at + 1).is_some_and(|t| t.is("fn") || t.is("unsafe") || t.is("async"))
         {

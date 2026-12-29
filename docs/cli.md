@@ -313,6 +313,19 @@ The functions are compiled natively with `rustc`, as `danger emit --functions` w
 overflow checks, and with every variant false unless `--variant` names it
 (`crates/dangerc/tests/replay.rs`).
 
+### A runtime that a host links
+
+`danger build FILE.dg --lib [-o librt.a]` writes the native program as a static library, with the
+rustc back end. Its C entry `STEM_danger_start()` (`rt_danger_start` for `rt.dg`) spawns every process,
+waits for those that are not `daemon` and returns 0; the native program's `main` calls the same
+function. The program reaches its host through `#[native] extern "C" { .. }` blocks, and the host
+calls `#[no_mangle] pub extern "C" fn` items of the file. An effect that the host performs is a
+`#[native]` function with a `#[model]` twin of the same signature, and a `param HOSTED: bool = true;`
+that the `model` block sets to `false` picks, at each use, the call to the host or the modeled
+effect on `shared` state: the checker explores the second, the library runs the first.
+`crates/dangerc/tests/fixtures/hosted/` is a replica with a mailbox, a lock per partition and a
+Keeper multi, linked by a C++ host (`tests/hosted.rs`).
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.

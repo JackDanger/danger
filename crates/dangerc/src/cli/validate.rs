@@ -114,9 +114,9 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     if inv.lib
         && !cargo
         && (!matches!(cmd, "check" | "build")
-            || inv.file.extension().is_some_and(|ext| ext == "dg"))
+            || (cmd == "check" && inv.file.extension().is_some_and(|ext| ext == "dg")))
     {
-        return Err("--lib is for Cargo projects and standalone .rs or .rt libraries".into());
+        return Err("--lib is for Cargo projects, standalone .rs or .rt libraries, and `danger build FILE.dg --lib` (a static library)".into());
     }
     if !cargo && (inv.bin.is_some() || inv.module.is_some() || inv.selection != Default::default())
     {

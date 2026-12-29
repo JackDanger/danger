@@ -1,0 +1,81 @@
+// A runtime that a C++ host links: `danger build rt.dg --lib` writes a static library whose C entry
+// `rt_danger_start` runs the processes. HOSTED is true natively, so effects go to the host through
+// `extern "C"`, and false in the model, where they act on the modeled Keeper below.
+param HOSTED: bool = true;
+param EVENTS: u64 = 1_000_000;
+model { HOSTED = false; EVENTS = 3; }
+variant skip_aux;
+
+#[native]
+extern "C" {
+    fn host_next_event() -> u64;                        // blocks until the host posts an event; 0 = shut down
+    fn host_keeper_multi(part: u64, ver: u64) -> u64;   // 0 OK, 1 BADVERSION
+    fn host_reply(ev: u64, code: u64);
+}
+// A decision function the host calls directly.
+#[no_mangle]
+pub extern "C" fn rt_part_of(ev: u64) -> u64 { part_of(ev) as u64 }
+#[native]
+fn next_event(_i: u64) -> u64 { unsafe { host_next_event() } }
+#[model]
+fn next_event(i: u64) -> u64 { if i < EVENTS { 1 + (i % 2) } else { 0 } }
+#[native]
+fn keeper_multi(part: u64, ver: u64) -> u64 { unsafe { host_keeper_multi(part, ver) } }
+#[model]
+fn keeper_multi(_part: u64, _ver: u64) -> u64 { 0 }
+#[native]
+fn reply(ev: u64, code: u64) { unsafe { host_reply(ev, code) } }
+#[model]
+fn reply(_ev: u64, _code: u64) {}
+
+// The decision: which partition an event names (pure, emitted for C++ too).
+pub fn part_of(ev: u64) -> usize { (ev & 1) as usize }
+
+// The modeled Keeper: per-partition version.
+shared zk: Mutex<[u64; 2]> level 1 = [0; 2];
+// The replica's per-partition view, one lock each.
+shared view: [Mutex<u64>; 2] level 2 = [0; 2];
+aux committed: u64 = 0;
+
+proc ingress {
+    let mut i: u64 = 0;
+    loop {
+        let ev: u64 = next_event(i);
+        i += 1;
+        send to replica: ev;
+        if ev == 0 { break; }
+    }
+}
+
+machine replica mailbox<u64> {
+    var done: u64 = 0;
+    var stopped: bool = false;
+    start state Run {
+        on ev if ev == 0 => { stopped = true; goto Stopped; }
+        on ev => {
+            let p: usize = part_of(ev);
+            let mut code: u64 = 0;
+            {
+                lock g = view[p] {
+                    let v: u64 = *g;
+                    if HOSTED {
+                        code = keeper_multi(p as u64, v);
+                    } else {
+                        lock z = zk {
+                            if z[p] == v { z[p] += 1; code = 0; } else { code = 1; }
+                        }
+                    }
+                    if code == 0 { *g = v + 1; if !skip_aux { aux { committed += 1; } } }
+                }
+            }
+            reply(ev, code);
+            done += 1;
+        }
+    }
+    state Stopped {}
+}
+
+invariant views_agree: view[0] + view[1] == committed;
+property drains: ingress[0].done() leads_to replica[0].stopped;
+expect [] => pass;
+expect [skip_aux] => violates views_agree;

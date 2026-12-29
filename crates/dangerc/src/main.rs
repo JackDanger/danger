@@ -644,10 +644,18 @@ impl Source {
         let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
         let slow = self.crate_dir.join("slow");
         let draft = wanted_at_once(invocation, backend) && !slow.exists();
+        // `--lib`: a static library that a host links, with the C entry `{stem}_danger_start`.
+        let staticlib = invocation.lib && invocation.command == "build";
+        if staticlib && backend != Backend::Rustc {
+            return Err(format!("{}: --lib builds a static library with the rustc back end only; drop --backend", self.display));
+        }
         let output = invocation.output.clone().unwrap_or_else(|| {
             let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
             let target_suffix = target.suffix();
             let release = if invocation.release { "-release" } else { "" };
+            if staticlib {
+                return self.home.work.join("danger-build/lib").join(&self.key).join(format!("lib{}{variants}{target_suffix}{release}.a", self.stem));
+            }
             let draft = if draft { "-draft" } else { "" };
             let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
             self.home.work.join("danger-build/bin").join(&self.key).join(format!("{}{variants}-{}{target_suffix}{release}{draft}{suffix}", self.stem, backend.name()))
@@ -668,7 +676,9 @@ impl Source {
             output: &output,
         };
         if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
-        if backend == Backend::Rustc {
+        if staticlib {
+            self.compile_native_with(&build, invocation.verbose, &["--crate-type=staticlib"])?;
+        } else if backend == Backend::Rustc {
             self.compile_native(&build, invocation.verbose)?;
         } else {
             build.compile("2021", &[], invocation.verbose)?;
@@ -687,8 +697,13 @@ impl Source {
 
     /// Builds the native program with rustc, whose errors are told as errors in the `.dg` file.
     fn compile_native(&self, build: &backend::Build, verbose: bool) -> Result<(), String> {
+        self.compile_native_with(build, verbose, &[])
+    }
+
+    /// As [`Source::compile_native`], with `extra` rustc options; a build with any is never remembered.
+    fn compile_native_with(&self, build: &backend::Build, verbose: bool, extra: &[&str]) -> Result<(), String> {
         let started = Instant::now();
-        let stamp = build.stamp(&self.crate_dir);
+        let stamp = if extra.is_empty() { build.stamp(&self.crate_dir) } else { None };
         if stamp.as_ref().is_some_and(|s| s.is_current()) {
             if verbose {
                 eprintln!("danger: nothing changed since the last build");
@@ -698,7 +713,7 @@ impl Source {
         if let Some(stamp) = &stamp {
             stamp.forget();
         }
-        let output = build.rustc_output(build.source, &[])?;
+        let output = build.rustc_output(build.source, extra)?;
         let rendered = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             eprint!("{rendered}");

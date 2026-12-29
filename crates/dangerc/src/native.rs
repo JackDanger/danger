@@ -430,7 +430,12 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         out.push_str("}\n\n");
     }
 
-    out.push_str("fn main() {\n    let started = std::time::Instant::now();\n");
+    // The processes start in `__dg_start`, which `main` calls, and which a host links as the C symbol
+    // `{name}_danger_start` (`danger build FILE.dg --lib` writes a static library): it spawns every
+    // process, waits for the non-daemon ones and returns 0, with the daemons still running.
+    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_danger_start() -> i32 {{ __dg_start() }}\n").unwrap();
+    out.push_str("fn main() { std::process::exit(__dg_start()) }\n\n");
+    out.push_str("fn __dg_start() -> i32 {\n    let started = std::time::Instant::now();\n");
     out.push_str("    let globals: &'static __Globals = Box::leak(Box::new(__Globals::new()));\n");
     if mail {
         writeln!(out, "    let mailboxes: &'static danger_rt::native::{transport}<__Message> = Box::leak(Box::new(danger_rt::native::{transport}::new(pid::total())));").unwrap();
@@ -470,7 +475,7 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         out.push_str("    while let Some(at) = dormant.iter().position(|(pid, _)| gates.is_open(*pid)) {\n        dormant.swap_remove(at).1.join().expect(\"a process panicked\");\n    }\n");
     }
     writeln!(out, "    eprintln!(\"{name}: all non-daemon processes finished in {{:?}}\", started.elapsed());").unwrap();
-    out.push_str("    std::process::exit(0);\n}\n");
+    out.push_str("    0\n}\n");
     out
 }
 
