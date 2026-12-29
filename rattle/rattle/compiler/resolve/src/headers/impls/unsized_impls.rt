@@ -6,12 +6,13 @@ ghost { from RattleLemmas.Results use IfOk };
 use super::associated::with_associated_types;
 use super::origin_of;
 use crate::collect::Declared;
+use crate::names::{Namespace, Target};
 use crate::error::Outcome;
 use crate::headers::sizes::check_unsized_impl;
 use crate::scope::{Scope, access_of};
 use crate::terms::{TraitBound, trait_of};
 use crate::{Definitions, Error};
-use base::ItemId;
+use base::{ItemId, checked};
 use syntax::{ItemKind as Written, Polarity};
 use traits::may_match;
 use types::proved::Inference;
@@ -168,7 +169,7 @@ pub(super) fn whole_unsized_bound<'a>(
             }
         }
         if is_promotable_unsized_impl(
-            scope.definitions(),
+            scope,
             types,
             written,
             plain.trait_id,
@@ -233,15 +234,19 @@ fn is_shared_ref_to_self(ty: syntax::Type<'_>) -> bool {
     )
 }
 
-pub(super) fn is_promotable_written_members(
-    written: syntax::Impl<'_>,
-    trait_item: &Item,
+pub(super) fn is_promotable_written_members<'a>(
+    scope: &mut Scope<'a>,
+    written: syntax::Impl<'a>,
+    trait_id: ItemId,
     allow_mut: bool,
     is_custom_dst: bool,
 ) -> bool {
     if written.polarity() != Polarity::Positive || written.name().is_some() {
         return false;
     }
+    let Some(trait_item) = scope.items().find(trait_id) else {
+        return false;
+    };
     if trait_item.is_in_library() {
         return false;
     }
@@ -251,6 +256,7 @@ pub(super) fn is_promotable_written_members(
     if !tr.final_methods().is_empty() {
         return false;
     }
+    let method_count = tr.methods().len();
     let members = written.members();
     let mut written_fns = 0usize;
     for index in 0..members.len() {
@@ -290,6 +296,9 @@ pub(super) fn is_promotable_written_members(
                         && !(has_shared_recv && is_shared_ref_to_self(result))
                         && !result_only_shared_ref_to_self(result)
                         && !is_custom_dst_slice_ref
+                        && !(has_shared_recv
+                            && !has_elided_ref(result)
+                            && is_safe_written_self_wrapper(scope, result))
                     {
                         return false;
                     }
@@ -306,7 +315,8 @@ pub(super) fn is_promotable_written_members(
                             }
                         } else if !(first_pattern == 1 && is_shared_ref_to_self(param_ty))
                             && (references_unsized_self(param_ty, written.self_type())
-                                || mentions_self_type(param_ty, false))
+                                || (mentions_self_type(param_ty, false)
+                                    && !is_safe_written_self_wrapper(scope, param_ty)))
                         {
                             return false;
                         }
@@ -316,13 +326,13 @@ pub(super) fn is_promotable_written_members(
             _ => return false,
         }
     }
-    written_fns <= tr.methods().len() && !(written_fns == 0 && !tr.methods().is_empty())
+    written_fns <= method_count && !(written_fns == 0 && method_count != 0)
 }
 
-fn is_promotable_unsized_impl(
-    definitions: &Definitions,
+fn is_promotable_unsized_impl<'a>(
+    scope: &mut Scope<'a>,
     types: &Inference,
-    written: syntax::Impl<'_>,
+    written: syntax::Impl<'a>,
     trait_id: ItemId,
     self_id: ItemId,
     self_ty: Ty,
@@ -332,6 +342,7 @@ fn is_promotable_unsized_impl(
     if written.polarity() != Polarity::Positive || written.name().is_some() {
         return false;
     }
+    let definitions = scope.definitions();
     let items = definitions.items();
     let self_lang = items.find(self_id).and_then(|it| it.lang());
     let is_mut = matches!(self_lang, Some(LangItem::MutSlice | LangItem::MutDyn));
@@ -354,12 +365,14 @@ fn is_promotable_unsized_impl(
     if !is_ref_type {
         return false;
     }
+    if !is_promotable_written_members(scope, written, trait_id, is_mut, is_custom_dst) {
+        return false;
+    }
+    let definitions = scope.definitions();
+    let items = definitions.items();
     let Some(trait_item) = items.find(trait_id) else {
         return false;
     };
-    if !is_promotable_written_members(written, trait_item, is_mut, is_custom_dst) {
-        return false;
-    }
     let ItemKind::Trait(tr) = trait_item.kind() else {
         return false;
     };
@@ -381,7 +394,7 @@ fn is_promotable_unsized_impl(
             if written_fns.contains(&m_item.name()) {
                 continue;
             }
-            if !is_promotable_trait_method(m_item, is_mut) {
+            if !is_promotable_trait_method(definitions, m_item, is_mut) {
                 return false;
             }
         }
@@ -433,7 +446,7 @@ fn is_promotable_supertraits(
         }
         for &m_id in super_tr.methods() {
             if let Some(m_item) = items.find(m_id)
-                && !is_promotable_trait_method(m_item, false)
+                && !is_promotable_trait_method(definitions, m_item, false)
             {
                 return false;
             }
@@ -566,17 +579,211 @@ fn table_only_shared_ref_to_self(table: &Table, ty: Ty) -> bool {
     true
 }
 
-fn is_promotable_trait_method(m_item: &Item, allow_mut: bool) -> bool {
+fn is_safe_maybe_sized_wrapper(definitions: &Definitions, table: &Table, ty: Ty) -> bool {
+    if !table.has(ty) {
+        return false;
+    }
+    let Head::Named(id) = table.head_at(ty) else {
+        return false;
+    };
+    let Some(item) = definitions.items().find(id) else {
+        return false;
+    };
+    if item.is_in_library()
+        || definitions.forms.is_origin(id)
+        || !matches!(item.kind(), ItemKind::Type(_))
+    {
+        return false;
+    }
+    let maybe_sized = item.generics().maybe_sized();
+    let params = item.generics().parameters();
+    for (idx, &child) in table.children_at(ty).iter().enumerate() {
+        if matches!(params.get(idx), Some(types::Parameter::Witness(_))) {
+            continue;
+        }
+        if !ty_mentions_param0(table, child) {
+            continue;
+        }
+        if table.has(child) && table.head_at(child) == Head::Parameter(0) {
+            if !maybe_sized.contains(&checked::to_u32(idx)) {
+                return false;
+            }
+        } else if !is_table_shared_ref_to_self(table, child)
+            && !is_safe_maybe_sized_wrapper(definitions, table, child)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn ty_mentions_unsafe_self_param(definitions: &Definitions, table: &Table, ty: Ty) -> bool {
+    if !table.has(ty) || !ty_mentions_param0(table, ty) {
+        return false;
+    }
+    if is_safe_maybe_sized_wrapper(definitions, table, ty) {
+        return false;
+    }
+    if table.head_at(ty) == Head::Parameter(0) {
+        return true;
+    }
+    for &child in table.children_at(ty) {
+        if ty_mentions_unsafe_self_param(definitions, table, child) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_written_self_wrapper<'a>(scope: &mut Scope<'a>, ty: syntax::Type<'a>) -> bool {
+    let syntax::TypeKind::Path(path) = ty.kind() else {
+        return false;
+    };
+    if crate::scope::is_self(ty) || path.qualifier().is_some() {
+        return false;
+    }
+    let segs = path.segments();
+    if segs.len() == 0 {
+        return false;
+    }
+    let Ok((Target::Item(id), idx)) = scope.walk(path, segs.len(), Namespace::Types) else {
+        return false;
+    };
+    if idx + 1 != segs.len() {
+        return false;
+    }
+    let Some(item) = scope.items().find(id) else {
+        return !scope.definitions().is_last_resort();
+    };
+    if item.is_in_library()
+        || scope.definitions().forms.is_origin(id)
+        || !matches!(item.kind(), ItemKind::Type(_))
+    {
+        return false;
+    }
+    let maybe_sized = item.generics().maybe_sized().to_vec();
+    let params = item.generics().parameters();
+    let mut non_witness_indices = Vec::new();
+    for (p_idx, param) in params.iter().enumerate() {
+        if !matches!(param, types::Parameter::Witness(_)) {
+            non_witness_indices.push(checked::to_u32(p_idx));
+        }
+    }
+    let last = segs.element(segs.len() - 1);
+    let syntax::SegmentArguments::Angle(args) = last.arguments() else {
+        return false;
+    };
+    let mut arg_pos = 0usize;
+    let mut saw_self = false;
+    for a_idx in 0..args.len() {
+        match args.element(a_idx) {
+            syntax::GenericArgument::Type(arg_ty) => {
+                if mentions_self_type(arg_ty, false) {
+                    saw_self = true;
+                    if crate::scope::is_self(arg_ty) {
+                        let Some(&p_idx) = non_witness_indices.get(arg_pos) else {
+                            return false;
+                        };
+                        if !maybe_sized.contains(&p_idx) {
+                            return false;
+                        }
+                    } else if !is_shared_ref_to_self(arg_ty)
+                        && !is_safe_written_self_wrapper(scope, arg_ty)
+                    {
+                        return false;
+                    }
+                }
+                arg_pos += 1;
+            }
+            syntax::GenericArgument::Const(_) => {
+                arg_pos += 1;
+            }
+            _ => {}
+        }
+    }
+    saw_self
+}
+
+fn has_elided_ref(root: syntax::Type<'_>) -> bool {
+    let mut stack = vec![root];
+    while let Some(ty) = stack.pop() {
+        match ty.kind() {
+            syntax::TypeKind::Reference {
+                lifetime, target, ..
+            } => {
+                if lifetime.map(|l| l.as_str() == "'_").unwrap_or(true) {
+                    return true;
+                }
+                stack.push(target);
+            }
+            syntax::TypeKind::Path(path) => {
+                if let Some(q) = path.qualifier() {
+                    stack.push(q.ty());
+                }
+                let segments = path.segments();
+                for i in 0..segments.len() {
+                    match segments.element(i).arguments() {
+                        syntax::SegmentArguments::None => {}
+                        syntax::SegmentArguments::Angle(args) => {
+                            for j in 0..args.len() {
+                                match args.element(j) {
+                                    syntax::GenericArgument::Type(inner)
+                                    | syntax::GenericArgument::AssociatedType { ty: inner, .. }
+                                    | syntax::GenericArgument::GenericAssociatedType {
+                                        ty: inner,
+                                        ..
+                                    } => stack.push(inner),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        syntax::SegmentArguments::Fn { inputs, output }
+                        | syntax::SegmentArguments::LevelFn { inputs, output, .. } => {
+                            for j in 0..inputs.len() {
+                                stack.push(inputs.element(j));
+                            }
+                            if let Some(out) = output {
+                                stack.push(out);
+                            }
+                        }
+                    }
+                }
+            }
+            syntax::TypeKind::Tuple(elems) => {
+                for i in 0..elems.len() {
+                    stack.push(elems.element(i));
+                }
+            }
+            syntax::TypeKind::Array { element, .. }
+            | syntax::TypeKind::Slice(element)
+            | syntax::TypeKind::Pointer {
+                target: element, ..
+            } => stack.push(element),
+            syntax::TypeKind::Fn { inputs, output, .. } => {
+                for i in 0..inputs.len() {
+                    stack.push(inputs.element(i));
+                }
+                if let Some(out) = output {
+                    stack.push(out);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_promotable_trait_method(definitions: &Definitions, m_item: &Item, allow_mut: bool) -> bool {
     let ItemKind::Function(sig) = m_item.kind() else {
         return false;
     };
     let table = m_item.own_table();
     match sig.receiver() {
         Some(types::Receiver::Reference(Access::Shared)) => {
-            !method_mentions_self_param(table, sig.ty())
+            !method_mentions_self_param(definitions, table, sig.ty())
         }
         Some(types::Receiver::Reference(Access::Unique)) if allow_mut || sig.has_body() => {
-            !method_mentions_self_param(table, sig.ty())
+            !method_mentions_self_param(definitions, table, sig.ty())
         }
         None => {
             if !table.has(sig.ty()) {
@@ -625,7 +832,7 @@ fn is_table_shared_ref_to_self(table: &Table, ty: Ty) -> bool {
         && matches!(table.children_at(ty), &[child] if table.has(child) && table.head_at(child) == Head::Parameter(0))
 }
 
-fn method_mentions_self_param(table: &Table, fn_ty: Ty) -> bool {
+fn method_mentions_self_param(definitions: &Definitions, table: &Table, fn_ty: Ty) -> bool {
     if !table.has(fn_ty) {
         return true;
     }
@@ -633,11 +840,13 @@ fn method_mentions_self_param(table: &Table, fn_ty: Ty) -> bool {
     if children.is_empty() {
         return false;
     }
-    if ty_mentions_param0(table, children[0]) {
+    if ty_mentions_unsafe_self_param(definitions, table, children[0]) {
         return true;
     }
     for &param in children.get(2..).unwrap_or(&[]) {
-        if !is_table_shared_ref_to_self(table, param) && ty_mentions_param0(table, param) {
+        if !is_table_shared_ref_to_self(table, param)
+            && ty_mentions_unsafe_self_param(definitions, table, param)
+        {
             return true;
         }
     }
