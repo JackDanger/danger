@@ -2443,3 +2443,35 @@ fn decodes_bounded_choice_with_div_and_rem() {
     let report = attempt(source, &[]).unwrap();
     assert!(report.proved, "{:?}", report.findings);
 }
+
+#[test]
+fn refuses_mismatched_return_and_array_types() {
+    if !live_z3() {
+        return;
+    }
+    let bad_ret = "param A: u64 = 1;
+        shared tick: u64 = 0;
+        proc idle { store tick = 1; }
+        fn f(a: u64) -> [u64; 4] { let mut o: [u64; 5] = [0; 5]; o[0] = a; o }
+        invariant first: f(A)[0] == A;";
+    let bad_repeat = "param A: u64 = 1;
+        shared tick: u64 = 0;
+        proc idle { store tick = 1; }
+        fn f(a: u64) -> [u64; 4] { let mut o: [u64; 4] = [0; 5]; o[0] = a; o }
+        invariant first: f(A)[0] == A;";
+    let bad_words = "param A: u64 = 1;
+        shared tick: u64 = 0;
+        proc idle { store tick = 1; }
+        fn f(a: u64) -> [u64; 20] { let mut o: [u64; 21] = [0; 21]; o[0] = a; o }
+        invariant first: f(A)[0] == A;";
+    for source in [bad_ret, bad_repeat, bad_words] {
+        let err = attempt(source, &[]).err().unwrap_or_default();
+        assert!(err.contains("mismatched array length"), "{source}\n{err}");
+    }
+    let bad_bool = "param A: u64 = 1;
+        shared tick: u64 = 0;
+        proc idle { store tick = 1; }
+        fn f(a: u64) -> bool { a }
+        invariant ok: f(A);";
+    assert!(attempt(bad_bool, &[]).is_err());
+}

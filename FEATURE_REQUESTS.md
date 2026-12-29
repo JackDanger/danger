@@ -255,10 +255,6 @@ Where one does not hold yet, the gap is a request below.
 - **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too
   much, go four at a time. The attempts before that still take all claims at once and share one
   budget. Done when claims over disjoint state never share an attempt.
-- **Refuse what rustc refuses.** `danger prove` proves `fn f(a: u64) -> [u64; 4] { let mut o: [u64; 5]
-  = [0; 5]; o[0] = a; o }` with a claim about `f`, where `danger check` stops at rustc's "mismatched
-  types". So `audit --mutate` type-checks each mutant of a literal with rustc, about 0.3 s each. Done
-  when the prover refuses such a program itself.
 - **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
   whole script sent again, though only one function changed. Not measured. Done when mutants share one
   session with `push`/`pop` and the terms of everything the change does not reach.

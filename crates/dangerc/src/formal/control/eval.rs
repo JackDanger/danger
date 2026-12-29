@@ -752,6 +752,15 @@ impl<'w> Eval<'w> {
             (Val::Int { signed, t }, Ty::Int(w, declared)) if signed != *declared || self.terms.width(t) != *w => refuse(line, MISTYPED),
             (Val::Array(parts), Ty::Array(elem, len)) => {
                 let shape = self.array_len(len)?;
+                match &shape {
+                    Err(count) if parts.len() as u64 != *count => {
+                        return refuse(line, format!("mismatched array length (expected {count}, found {})", parts.len()));
+                    }
+                    Ok(t) if self.terms.as_bv(*t).is_some_and(|count| parts.len() as u64 != count) => {
+                        return refuse(line, format!("mismatched array length (expected {}, found {})", self.terms.as_bv(*t).unwrap(), parts.len()));
+                    }
+                    _ => {}
+                }
                 let parts: Vec<Val> = parts.into_iter().map(|p| self.coerce(p, elem, line)).collect::<Result<_>>()?;
                 match shape {
                     Err(count) if count <= 16 => Ok(Val::Array(parts)),
@@ -775,6 +784,22 @@ impl<'w> Eval<'w> {
                     }
                 }
             }
+            (Val::Words { elem: actual, len: actual_len, words }, Ty::Array(elem, len)) => {
+                if actual != **elem {
+                    return refuse(line, MISTYPED);
+                }
+                let shape = self.array_len(len)?;
+                match (&shape, self.terms.as_bv(actual_len)) {
+                    (Err(count), Some(found)) if *count != found => {
+                        return refuse(line, format!("mismatched array length (expected {count}, found {found})"));
+                    }
+                    (Ok(t), Some(found)) if self.terms.as_bv(*t).is_some_and(|count| count != found) => {
+                        return refuse(line, format!("mismatched array length (expected {}, found {found})", self.terms.as_bv(*t).unwrap()));
+                    }
+                    _ => {}
+                }
+                Ok(Val::Words { elem: actual, len: actual_len, words })
+            }
             (Val::Option { some, inner }, Ty::Option(ty)) => {
                 let inner = match *inner {
                     Val::Never => self.fresh(ty, "absent"),
@@ -782,10 +807,30 @@ impl<'w> Eval<'w> {
                 };
                 Ok(Val::Option { some, inner: Box::new(inner) })
             }
-            (Val::Tuple(parts), Ty::Tuple(tys)) if parts.len() == tys.len() => {
+            (Val::Tuple(parts), Ty::Tuple(tys)) => {
+                if parts.len() != tys.len() {
+                    return refuse(line, format!("mismatched tuple length (expected {}, found {})", tys.len(), parts.len()));
+                }
                 Ok(Val::Tuple(parts.into_iter().zip(tys).map(|(p, ty)| self.coerce(p, ty, line)).collect::<Result<_>>()?))
             }
             (Val::Ref(_), Ty::Int(..) | Ty::Bool) => refuse(line, "a mutable reference where its value belongs: write `*` before it"),
+            (Val::Int { .. } | Val::Lit(..) | Val::Lits(..), Ty::Bool) | (Val::Bool(_), Ty::Int(..)) => refuse(line, MISTYPED),
+            (Val::Array(..) | Val::Words { .. }, Ty::Int(..) | Ty::Bool | Ty::Tuple(..) | Ty::Option(..) | Ty::Result(..) | Ty::Struct(..) | Ty::Pid) => {
+                refuse(line, "mismatched types: found an array")
+            }
+            (Val::Tuple(..), Ty::Int(..) | Ty::Bool | Ty::Array(..) | Ty::Option(..) | Ty::Result(..) | Ty::Struct(..) | Ty::Pid) => {
+                refuse(line, "mismatched types: found a tuple")
+            }
+            (Val::Unit, Ty::Int(..) | Ty::Bool | Ty::Array(..) | Ty::Option(..) | Ty::Result(..) | Ty::Struct(..) | Ty::Pid) => {
+                refuse(line, "mismatched types: expected a value, found `()`")
+            }
+            (Val::Unit, Ty::Tuple(tys)) if !tys.is_empty() => refuse(line, "mismatched types: expected a tuple, found `()`"),
+            (Val::Struct(name, _), Ty::Struct(expected)) if name != *expected => {
+                refuse(line, format!("mismatched types: expected `{expected}`, found `{name}`"))
+            }
+            (Val::Enum { name, .. }, Ty::Struct(expected)) if name != *expected => {
+                refuse(line, format!("mismatched types: expected `{expected}`, found `{name}`"))
+            }
             (v, _) => Ok(v),
         }
     }
@@ -1915,8 +1960,15 @@ impl<'w> Eval<'w> {
                 let count = self.int(count, 64, e.line)?;
                 let shape = self.array_len(len)?;
                 if let (Err(n), Some(m)) = (&shape, self.terms.as_bv(count)) {
-                    if *n == m && m <= 16 {
+                    if *n != m {
+                        return refuse(e.line, format!("mismatched array length (expected {n}, found {m})"));
+                    }
+                    if m <= 16 {
                         return Ok(Val::Array(vec![item; m as usize]));
+                    }
+                } else if let (Ok(t), Some(m)) = (&shape, self.terms.as_bv(count)) {
+                    if self.terms.as_bv(*t).is_some_and(|n| n != m) {
+                        return refuse(e.line, format!("mismatched array length (expected {}, found {m})", self.terms.as_bv(*t).unwrap()));
                     }
                 }
                 let item = self.word(item, e.line)?;
