@@ -1,0 +1,664 @@
+ghost { from Rattle.resolve.specs.Scopes use IsReady };
+
+use crate::error::{Outcome, at};
+use crate::names::{Namespace, Target};
+use crate::scope::Scope;
+use base::{ItemId, SmallVec, Span};
+use std::collections::HashSet;
+use syntax::{GenericArgument, Path, Type, TypeKind};
+use types::proved::Inference;
+use types::{Access, Head, ItemKind, LangItem, Lifetime, Ty};
+
+impl<'a> Scope<'a> {
+    pub(crate) fn unsized_ref_of(
+        &mut self,
+        types: &mut Inference,
+        span: Span,
+        target_ty: Ty,
+        lifetime: Lifetime,
+        access: Access,
+    ) -> Outcome<Option<Ty>>
+        requires { IsReady self.old types.old × Has types.old.table target_ty }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        if !self.settings().unsized_syntax
+            || !matches!(access, Access::Shared | Access::Unique)
+        {
+            return Ok(None);
+        }
+        let target_ty = self.unwrap_transparent_unsized(types, target_ty);
+        let slice_marker = crate::unsized_ids::unsized_slice();
+        let str_marker = crate::unsized_ids::unsized_str();
+        match types.head(target_ty) {
+            Head::Named(id) if id == slice_marker => {
+                if let Some(&elem) = types.children(target_ty).first() {
+                    return Ok(Some(self.wide_reference(
+                        types,
+                        span,
+                        lifetime,
+                        access,
+                        Some(elem),
+                    )?));
+                }
+            }
+            Head::Named(id) if id == str_marker => {
+                return Ok(Some(self.wide_reference(
+                    types,
+                    span,
+                    lifetime,
+                    access,
+                    None,
+                )?));
+            }
+            Head::Named(id) => {
+                let is_known_wrapper = id == ItemId::root("core").child("mem").child("ManuallyDrop")
+                    || id
+                        == ItemId::root("core")
+                            .child("mem")
+                            .child("manually_drop")
+                            .child("ManuallyDrop")
+                    || id == ItemId::root("core").child("cell").child("UnsafeCell")
+                    || id == ItemId::root("core").child("cell").child("Cell")
+                    || id
+                        == ItemId::root("core")
+                            .child("cell")
+                            .child("plain_cell")
+                            .child("Cell");
+                let has_unsized_inner = is_known_wrapper
+                    && types.children(target_ty).first().is_some_and(|&ch| {
+                        matches!(
+                            types.head(ch),
+                            Head::Part(_)
+                                | Head::Unknown(_)
+                        ) || matches!(
+                            types.head(ch),
+                            Head::Parameter(idx)
+                                if self.maybe_sized.contains(&idx)
+                                    || (idx == 0 && self.open_trait.is_some())
+                        ) || matches!(
+                            types.head(ch),
+                            Head::Named(cid) if cid == slice_marker || cid == str_marker
+                        )
+                    });
+                if !has_unsized_inner {
+                    return Ok(None);
+                }
+            }
+            Head::Parameter(idx)
+                if !self.maybe_sized.contains(&idx)
+                    && !(idx == 0 && self.open_trait.is_some()) =>
+            {
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let unsized_ref_id = crate::Definitions::unsized_ref_trait_id();
+        let family_name = if access == Access::Shared { "Ref" } else { "Mut" };
+        let Some(family) = self.items().as_family(unsized_ref_id.child(family_name)) else {
+            return Ok(None);
+        };
+        let bound = crate::terms::TraitBound::new(self.items(), types, unsized_ref_id, &[target_ty]);
+        let found = if self.is_body {
+            match self.find_fact(types, bound) {
+                Ok(f) if !matches!(types.head(target_ty), Head::Part(_) | Head::Unknown(_))
+                    || !self.is_sized_ref_witness(types, f.witness) =>
+                {
+                    Ok(f)
+                }
+                _ if matches!(types.head(target_ty), Head::Part(_) | Head::Unknown(_)) => {
+                    self.require_checked(types, bound)
+                }
+                other => other,
+            }
+        } else {
+            self.require_checked(types, bound)
+        };
+        let Ok(fact) = found else {
+            return Ok(None);
+        };
+        if self.is_sized_ref_witness(types, fact.witness) {
+            return Ok(None);
+        }
+        if !self.is_body && !matches!(lifetime, Lifetime::HigherRanked { .. }) {
+            self.push_outlives(target_ty, lifetime);
+        }
+        let mut own = crate::terms::Arguments::new();
+        own.push(fact.witness);
+        own.lifetimes.push(lifetime);
+        Ok(Some(at(span, self.apply(types, fact, family, own))?))
+    }
+
+    pub(crate) fn unsized_ref_part(
+        &mut self,
+        types: &mut Inference,
+        span: Span,
+        target_ty: Ty,
+        part_name: &str,
+    ) -> Outcome<Option<Ty>>
+        requires { IsReady self.old types.old × Has types.old.table target_ty }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(None);
+        }
+        let target_ty = self.unwrap_transparent_unsized(types, target_ty);
+        if let Head::Parameter(idx) = types.head(target_ty)
+            && !self.maybe_sized.contains(&idx)
+        {
+            return Ok(None);
+        }
+        let slice_marker = crate::unsized_ids::unsized_slice();
+        let str_marker = crate::unsized_ids::unsized_str();
+        let ptr_mod = crate::unsized_ids::ptr_mod();
+        match types.head(target_ty) {
+            Head::Named(id) if id == slice_marker => {
+                if let Some(&elem) = types.children(target_ty).first() {
+                    let wide_name = match part_name {
+                        "NonNullPtr" => "NonNullSlice",
+                        "ConstPtr" => "ConstSlicePtr",
+                        "MutPtr" => "MutSlicePtr",
+                        _ => return Ok(None),
+                    };
+                    let wide_id = ptr_mod.child(wide_name);
+                    if self.items().find_known(wide_id).is_some() {
+                        return Ok(Some(types.make(Head::Named(wide_id), &[], &[elem])));
+                    }
+                }
+            }
+            Head::Named(id) if id == str_marker => {
+                let wide_name = match part_name {
+                    "NonNullPtr" => "NonNullStr",
+                    "ConstPtr" => "ConstStrPtr",
+                    "MutPtr" => "MutStrPtr",
+                    _ => return Ok(None),
+                };
+                let wide_id = ptr_mod.child(wide_name);
+                if self.items().find_known(wide_id).is_some() {
+                    return Ok(Some(types.make(Head::Named(wide_id), &[], &[])));
+                }
+            }
+            Head::Named(id) => {
+                let is_known_wrapper = id == ItemId::root("core").child("mem").child("ManuallyDrop")
+                    || id
+                        == ItemId::root("core")
+                            .child("mem")
+                            .child("manually_drop")
+                            .child("ManuallyDrop")
+                    || id == ItemId::root("core").child("cell").child("UnsafeCell")
+                    || id == ItemId::root("core").child("cell").child("Cell")
+                    || id
+                        == ItemId::root("core")
+                            .child("cell")
+                            .child("plain_cell")
+                            .child("Cell");
+                let has_unsized_inner = is_known_wrapper
+                    && types.children(target_ty).first().is_some_and(|&ch| {
+                        matches!(
+                            types.head(ch),
+                            Head::Part(_)
+                                | Head::Unknown(_)
+                        ) || matches!(
+                            types.head(ch),
+                            Head::Parameter(idx)
+                                if self.maybe_sized.contains(&idx)
+                                    || (idx == 0 && self.open_trait.is_some())
+                        ) || matches!(
+                            types.head(ch),
+                            Head::Named(cid) if cid == slice_marker || cid == str_marker
+                        )
+                    });
+                if !has_unsized_inner {
+                    return Ok(None);
+                }
+            }
+            Head::Parameter(idx)
+                if !self.maybe_sized.contains(&idx)
+                    && !(idx == 0 && self.open_trait.is_some()) =>
+            {
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let unsized_ref_id = crate::Definitions::unsized_ref_trait_id();
+        let Some(part_index) = self.definitions.part_named(unsized_ref_id, part_name) else {
+            return Ok(None);
+        };
+        let bound = crate::terms::TraitBound::new(self.items(), types, unsized_ref_id, &[target_ty]);
+        let found = if self.is_body {
+            match self.find_fact(types, bound) {
+                Ok(f) if !matches!(types.head(target_ty), Head::Part(_) | Head::Unknown(_))
+                    || !self.is_sized_ref_witness(types, f.witness) =>
+                {
+                    Ok(f)
+                }
+                _ if matches!(types.head(target_ty), Head::Part(_) | Head::Unknown(_)) => {
+                    self.require_checked(types, bound)
+                }
+                other => other,
+            }
+        } else {
+            self.require_checked(types, bound)
+        };
+        let Ok(fact) = found else {
+            return Ok(None);
+        };
+        if self.is_sized_ref_witness(types, fact.witness) {
+            return Ok(None);
+        }
+        let _ = span;
+        if self.is_body && matches!(types.head(fact.witness), Head::Unknown(_)) {
+            Ok(Some(self.project(types, fact, part_index)))
+        } else {
+            Ok(Some(self.normal_projection(types, fact, part_index)))
+        }
+    }
+
+    pub(crate) fn unsized_box_of(
+        &mut self,
+        types: &mut Inference,
+        span: Span,
+        target_ty: Ty,
+    ) -> Outcome<Option<Ty>>
+        requires { IsReady self.old types.old × Has types.old.table target_ty }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(None);
+        }
+        if let Head::Parameter(idx) = types.head(target_ty)
+            && !self.maybe_sized.contains(&idx)
+        {
+            return Ok(None);
+        }
+        let slice_marker = crate::unsized_ids::unsized_slice();
+        let str_marker = crate::unsized_ids::unsized_str();
+        let box_mod = ItemId::root("alloc").child("boxed");
+        match types.head(target_ty) {
+            Head::Named(id) if id == slice_marker => {
+                if let Some(&elem) = types.children(target_ty).first() {
+                    let wide_id = box_mod.child("BoxSlice");
+                    if self.items().find_known(wide_id).is_some() {
+                        return Ok(Some(types.make(Head::Named(wide_id), &[], &[elem])));
+                    }
+                }
+            }
+            Head::Named(id) if id == str_marker => {
+                let wide_id = box_mod.child("BoxStr");
+                if self.items().find_known(wide_id).is_some() {
+                    return Ok(Some(types.make(Head::Named(wide_id), &[], &[])));
+                }
+            }
+            Head::Named(id) => {
+                let is_known_wrapper = id == ItemId::root("core").child("mem").child("ManuallyDrop")
+                    || id
+                        == ItemId::root("core")
+                            .child("mem")
+                            .child("manually_drop")
+                            .child("ManuallyDrop")
+                    || id == ItemId::root("core").child("cell").child("UnsafeCell")
+                    || id == ItemId::root("core").child("cell").child("Cell")
+                    || id
+                        == ItemId::root("core")
+                            .child("cell")
+                            .child("plain_cell")
+                            .child("Cell");
+                let has_unsized_inner = is_known_wrapper
+                    && types.children(target_ty).first().is_some_and(|&ch| {
+                        matches!(
+                            types.head(ch),
+                            Head::Part(_)
+                                | Head::Unknown(_)
+                        ) || matches!(
+                            types.head(ch),
+                            Head::Parameter(idx)
+                                if self.maybe_sized.contains(&idx)
+                                    || (idx == 0 && self.open_trait.is_some())
+                        ) || matches!(
+                            types.head(ch),
+                            Head::Named(cid) if cid == slice_marker || cid == str_marker
+                        )
+                    });
+                if !has_unsized_inner {
+                    return Ok(None);
+                }
+            }
+            Head::Parameter(idx)
+                if !self.maybe_sized.contains(&idx)
+                    && !(idx == 0 && self.open_trait.is_some()) =>
+            {
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let unsized_box_id = box_mod.child("__UnsizedBox");
+        if self.items().find_known(unsized_box_id).is_none() {
+            return Ok(None);
+        }
+        let Some(part_index) = self.definitions.part_named(unsized_box_id, "Boxed") else {
+            return Ok(None);
+        };
+        let bound = crate::terms::TraitBound::new(self.items(), types, unsized_box_id, &[target_ty]);
+        let found = if self.is_body {
+            self.find_fact(types, bound)
+        } else {
+            self.require_checked(types, bound)
+        };
+        let Ok(fact) = found else {
+            return Ok(None);
+        };
+        let sized_ref = crate::unsized_ids::sized_ref();
+        if let Head::Impl(impl_id) = types.head(fact.witness)
+            && self.items().find_known(impl_id).is_some_and(|it| {
+                matches!(
+                    it.kind(),
+                    types::ItemKind::Impl(im)
+                        if matches!(it.own_table().head_at(im.self_ty()), Head::Parameter(_))
+                            || it.own_table().head_at(im.self_ty()) == Head::Named(sized_ref)
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let _ = span;
+        if self.is_body && matches!(types.head(fact.witness), Head::Unknown(_)) {
+            Ok(Some(self.project(types, fact, part_index)))
+        } else {
+            Ok(Some(self.normal_projection(types, fact, part_index)))
+        }
+    }
+
+    fn is_sized_ref_witness(&self, types: &Inference, w: Ty) -> bool
+        requires { IsReady self.now types.now × Has types.now.table w }
+    {
+        let sized_ref = crate::unsized_ids::sized_ref();
+        let Head::Impl(impl_id) = types.head(w) else {
+            return false;
+        };
+        self.items().find_known(impl_id).is_some_and(|it| {
+            matches!(
+                it.kind(),
+                types::ItemKind::Impl(im)
+                    if matches!(it.own_table().head_at(im.self_ty()), Head::Parameter(_))
+                        || it.own_table().head_at(im.self_ty()) == Head::Named(sized_ref)
+            )
+        })
+    }
+
+    pub(crate) fn unwrap_transparent_unsized(&self, types: &mut Inference, mut ty: Ty) -> Ty
+        requires { IsReady self.now types.old × Has types.old.table ty }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { Has types.new.table result }
+    {
+        let slice_marker = crate::unsized_ids::unsized_slice();
+        let str_marker = crate::unsized_ids::unsized_str();
+        let orig = ty;
+        let mut unwrapped = false;
+        for _ in 0..8 {
+            let Head::Named(id) = types.head(ty) else {
+                break;
+            };
+            if id == slice_marker || id == str_marker {
+                break;
+            }
+            let Some(item) = self.items().find_known(id) else {
+                break;
+            };
+            let types::ItemKind::Type(def) = item.kind() else {
+                break;
+            };
+            if !def.is_transparent() || def.is_enum() || def.variants().len() != 1 {
+                break;
+            }
+            let fields = def.variants()[0].fields();
+            if fields.len() != 1 {
+                break;
+            }
+            let field_ty = fields[0].ty();
+            let table = item.own_table();
+            if !table.has(field_ty) {
+                break;
+            }
+            let args: SmallVec<Ty> = SmallVec::from_slice(types.children(ty));
+            let next = match table.head_at(field_ty) {
+                Head::Parameter(idx) => {
+                    let Some(&arg) = args.as_slice().get(idx as usize) else {
+                        break;
+                    };
+                    arg
+                }
+                Head::Part(part_idx) => {
+                    let Some(&child) = table.children_at(field_ty).first() else {
+                        break;
+                    };
+                    let Head::Parameter(w_idx) = table.head_at(child) else {
+                        break;
+                    };
+                    let Some(&w_arg) = args.as_slice().get(w_idx as usize) else {
+                        break;
+                    };
+                    types.make(Head::Part(part_idx), &[], &[w_arg])
+                }
+                _ => break,
+            };
+            ty = next;
+            unwrapped = true;
+        }
+        if !unwrapped {
+            return orig;
+        }
+        match types.head(ty) {
+            Head::Parameter(idx) if self.maybe_sized.contains(&idx) => ty,
+            Head::Part(_) => ty,
+            Head::Named(id) if id == slice_marker || id == str_marker => ty,
+            _ => orig,
+        }
+    }
+
+    pub(crate) fn unsized_ref_ptr_target_ty(
+        &mut self,
+        types: &mut Inference,
+        target: Type<'a>,
+    ) -> Option<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { HasAny types.new.table result }
+    {
+        if !self.settings().unsized_syntax {
+            return None;
+        }
+        let mut cur = target;
+        loop {
+            if let Some(ty) = self.unsized_ref_target_ty(types, cur) {
+                return Some(ty);
+            }
+            let TypeKind::Path(path) = cur.kind() else {
+                return None;
+            };
+            let segs = path.segments();
+            if segs.len() == 0 {
+                return None;
+            }
+            let last = segs.element(segs.len() - 1);
+            let is_known_wrapper = matches!(
+                last.name().as_str(),
+                "ManuallyDrop" | "UnsafeCell" | "Cell"
+            );
+            let is_transparent_wrapper = !is_known_wrapper
+                && matches!(
+                    self.whole_path(path, crate::names::Namespace::Types),
+                    Ok(crate::names::Target::Item(id))
+                        if self.items().find_known(id).is_some_and(|item| {
+                            matches!(
+                                item.kind(),
+                                types::ItemKind::Type(def)
+                                    if def.is_transparent()
+                                        && !def.is_enum()
+                                        && def.variants().len() == 1
+                                        && def.variants()[0].fields().len() == 1
+                            )
+                        })
+                );
+            if !is_known_wrapper && !is_transparent_wrapper {
+                return None;
+            }
+            let syntax::SegmentArguments::Angle(args) = last.arguments() else {
+                return None;
+            };
+            let mut inner = None;
+            let mut count = 0usize;
+            for i in 0..args.len() {
+                if let syntax::GenericArgument::Type(a) = args.element(i) {
+                    count += 1;
+                    if count == 1 {
+                        inner = Some(a);
+                    }
+                }
+            }
+            if count != 1 {
+                return None;
+            }
+            cur = inner?;
+        }
+    }
+
+    pub(crate) fn unsized_ref_target_ty(
+        &mut self,
+        types: &mut Inference,
+        target: Type<'a>,
+    ) -> Option<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { HasAny types.new.table result }
+    {
+        if !self.settings().unsized_syntax {
+            return None;
+        }
+        let TypeKind::Path(path) = target.kind() else {
+            return None;
+        };
+        if crate::scope::is_self(target) {
+            return self.self_ty;
+        }
+        if path.qualifier().is_none()
+            && path.segments().len() == 1
+            && matches!(path.segments().element(0).arguments(), syntax::SegmentArguments::None)
+        {
+            let name = path.segments().element(0).name().as_str();
+            if self.parameter_named(name).is_some() {
+                return self.local_type(types, name);
+            }
+        }
+        if path.qualifier().is_none()
+            && path.segments().len() == 2
+            && matches!(path.segments().element(0).arguments(), syntax::SegmentArguments::None)
+            && matches!(path.segments().element(1).arguments(), syntax::SegmentArguments::None)
+        {
+            let first_name = path.segments().element(0).name().as_str();
+            let member_name = path.segments().element(1).name().as_str();
+            if let Some(subject_ty) = self.local_type(types, first_name) {
+                let is_of_impl = self.parameter_named(first_name).is_none();
+                if let Ok((fact, index)) =
+                    self.associated_type(types, subject_ty, is_of_impl, member_name)
+                {
+                    return Some(self.normal_projection(types, fact, index));
+                }
+                if let Ok(resolved) = self.ty(types, target)
+                    && matches!(types.head(resolved), Head::Part(_) | Head::Unknown(_))
+                {
+                    return Some(resolved);
+                }
+            }
+        }
+        if let Some(qual) = path.qualifier()
+            && let Some(q_trait) = qual.as_trait()
+            && path.segments().len() == 1
+            && let Ok(Target::Item(q_id)) = self.whole_path(q_trait, Namespace::Types)
+            && self
+                .definitions
+                .part_named(q_id, path.segments().element(0).name().as_str())
+                .is_some()
+            && let Ok(resolved) = self.ty(types, target)
+        {
+            return Some(resolved);
+        }
+        None
+    }
+
+    pub(crate) fn unsized_ref_of_written(
+        &mut self,
+        types: &mut Inference,
+        target: Type<'a>,
+        lifetime: Lifetime,
+        access: Access,
+    ) -> Outcome<Option<Ty>>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        let Some(target_ty) = self.unsized_ref_target_ty(types, target) else {
+            return Ok(None);
+        };
+        self.unsized_ref_of(types, target.span(), target_ty, lifetime, access)
+    }
+
+    pub(crate) fn is_unsized_ref_target(&mut self, types: &mut Inference, target: Type<'a>) -> bool
+        requires { IsReady self.old types.old }
+        ensures { Continues self.old self.new types.old types.new }
+    {
+        let Some(target_ty) = self.unsized_ref_target_ty(types, target) else {
+            return false;
+        };
+        let unsized_ref_id = crate::Definitions::unsized_ref_trait_id();
+        if self.items().find_known(unsized_ref_id).is_none() {
+            return false;
+        }
+        let bound = crate::terms::TraitBound::new(self.items(), types, unsized_ref_id, &[target_ty]);
+        matches!(
+            self.require_checked(types, bound),
+            Ok(fact) if !matches!(types.head(fact.witness), Head::Impl(_))
+        )
+    }
+
+    pub(crate) fn ref_family_of_path(
+        &mut self,
+        types: &mut Inference,
+        lifetime: Lifetime,
+        target: Type<'a>,
+    ) -> Outcome<Option<Ty>>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(None);
+        }
+        let TypeKind::Path(path) = target.kind() else {
+            return Ok(None);
+        };
+        if path.qualifier().is_none()
+            && path.segments().len() == 2
+            && matches!(path.segments().element(0).arguments(), syntax::SegmentArguments::None)
+            && matches!(path.segments().element(1).arguments(), syntax::SegmentArguments::None)
+        {
+            let first_name = path.segments().element(0).name().as_str();
+            let member_name = path.segments().element(1).name().as_str();
+            if let Some(subject_ty) = self.local_type(types, first_name) {
+                let is_of_impl = self.parameter_named(first_name).is_none();
+                if let Ok((fact, _)) = self.associated_type(types, subject_ty, is_of_impl, member_name) {
+                    let ref_name = format!("{member_name}{}", crate::headers::REF_FAMILY);
+                    if let Some(family) = self.items().as_family(fact.trait_id.child(&ref_name)) {
+                        let mut own = crate::terms::Arguments::new();
+                        own.push(fact.witness);
+                        own.lifetimes.push(lifetime);
+                        return Ok(Some(at(target.span(), self.apply(types, fact, family, own))?));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+}

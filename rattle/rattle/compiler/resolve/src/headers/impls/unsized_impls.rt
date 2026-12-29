@@ -1,0 +1,873 @@
+ghost { from Rattle.resolve.specs.Scopes use Declares, IsReady, items_of };
+ghost { from Rattle.resolve.specs.Terms use IsBound };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::associated::with_associated_types;
+use super::origin_of;
+use crate::collect::Declared;
+use crate::error::Outcome;
+use crate::headers::sizes::check_unsized_impl;
+use crate::scope::{Scope, access_of};
+use crate::terms::{TraitBound, trait_of};
+use crate::{Definitions, Error};
+use base::ItemId;
+use syntax::{ItemKind as Written, Polarity};
+use traits::may_match;
+use types::proved::Inference;
+use types::{Access, Head, Item, ItemKind, Items, LangItem, Part, Table, Ty};
+use walk::Preorder;
+
+pub(super) fn whole_unsized_bound<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+    plain: TraitBound,
+) -> Outcome<Option<TraitBound>>
+    requires ready { IsReady scope.old types.old }
+    requires plain { IsBound (items_of scope.old) types.old.table plain }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (λ it. IfSome it (IsBound (items_of scope.old) types.new.table)) }
+{
+    if scope.has_unsized_self
+        && let Some(&self_ty) = types.children(plain.ty).first()
+        && matches!(
+            types.head(self_ty),
+            Head::Named(id) if id == crate::unsized_ids::custom_dst_ref()
+        )
+        && plain.trait_id == ItemId::root("std").child("borrow").child("ToOwned")
+    {
+        let to_owned_custom = crate::unsized_ids::to_owned_custom_dst();
+        if scope.items().find_known(to_owned_custom).is_some() {
+            let rewritten = TraitBound::new(scope.items(), types, to_owned_custom, &[self_ty]);
+            scope.has_unsized_self = false;
+            return Ok(Some(
+                rewritten.like(with_associated_types(scope, types, entry, written, rewritten)?),
+            ));
+        }
+    }
+    if scope.has_unsized_self
+        && let Some(&self_ty) = types.children(plain.ty).first()
+        && matches!(
+            types.head(self_ty),
+            Head::Named(id) if id == crate::unsized_ids::custom_dst_ref()
+        )
+        && scope.items().find(plain.trait_id).and_then(|it| it.lang()) == Some(LangItem::LooseEq)
+    {
+        let eq_custom = crate::unsized_ids::loose_eq_custom_dst();
+        if scope.items().find_known(eq_custom).is_some() {
+            let rewritten = TraitBound::new(scope.items(), types, eq_custom, &[self_ty]);
+            scope.has_unsized_self = false;
+            return Ok(Some(
+                rewritten.like(with_associated_types(scope, types, entry, written, rewritten)?),
+            ));
+        }
+    }
+    if scope.has_unsized_self
+        && let Some(&self_ty) = types.children(plain.ty).first()
+        && let Head::Named(self_id) = types.head(self_ty)
+        && self_id == crate::unsized_ids::custom_dst_ref()
+        && let Some(trait_item) = scope.items().find(plain.trait_id)
+        && !trait_item.is_in_library()
+        && trait_item.name() == "VarULE"
+        && written.polarity() == Polarity::Positive
+        && written.name().is_none()
+    {
+        scope.has_unsized_self = false;
+        return Ok(Some(
+            plain.like(with_associated_types(scope, types, entry, written, plain)?),
+        ));
+    }
+    if scope.has_unsized_self
+        && matches!(
+            types.children(plain.ty).first().map(|&s| types.head(s)),
+            Some(Head::Named(id)) if id == crate::unsized_ids::custom_dst_ref()
+        )
+        && is_fmt_trait(scope.items(), plain.trait_id)
+    {
+        scope.has_unsized_self = false;
+        return Ok(Some(
+            plain.like(with_associated_types(scope, types, entry, written, plain)?),
+        ));
+    }
+    if scope.has_unsized_self
+        && let Some(&self_ty) = types.children(plain.ty).first()
+        && let Head::Named(self_id) = types.head(self_ty)
+        && written.polarity() == Polarity::Positive
+        && written.name().is_none()
+        && ((self_id == crate::unsized_ids::custom_dst_ref()
+            && is_custom_dst_value_trait(scope.items(), plain.trait_id, true))
+            || (matches!(
+                scope.items().find(self_id).and_then(|it| it.lang()),
+                Some(LangItem::RefSlice | LangItem::RefStr)
+            ) && is_custom_dst_value_trait(scope.items(), plain.trait_id, false)))
+    {
+        if !scope.definitions().is_last_resort() {
+            return Err((written.self_type().span(), Error::Unavailable));
+        }
+        if !has_conflicting_ref_impl(
+            scope.definitions(),
+            types,
+            entry.path.id(),
+            plain.trait_id,
+            self_ty,
+            true,
+        ) {
+            return Ok(Some(
+                plain.like(with_associated_types(scope, types, entry, written, plain)?),
+            ));
+        }
+    }
+    if scope.has_unsized_self
+        && let Some(&self_ty) = types.children(plain.ty).first()
+        && let Head::Named(self_id) = types.head(self_ty)
+    {
+        let is_ref_form = scope.definitions().forms.find(
+            scope.definitions().forms.origin_of(self_id),
+            crate::resolver::Shape::Reference,
+        ) == Some(self_id);
+        if scope.items().find(self_id).and_then(|it| it.lang()) == Some(LangItem::BoxDyn)
+            && scope.definitions().is_box_dyn_trait(plain.trait_id)
+            && written.polarity() == Polarity::Positive
+            && written.name().is_none()
+        {
+            return Ok(Some(
+                plain.like(with_associated_types(scope, types, entry, written, plain)?),
+            ));
+        }
+        if (scope.items().find(self_id).and_then(|it| it.lang()) == Some(LangItem::RefDyn)
+            || is_ref_form)
+            && is_fmt_trait(scope.items(), plain.trait_id)
+            && written.polarity() == Polarity::Positive
+            && written.name().is_none()
+        {
+            return Ok(Some(
+                plain.like(with_associated_types(scope, types, entry, written, plain)?),
+            ));
+        }
+        if scope.items().find(self_id).and_then(|it| it.lang()) == Some(LangItem::RefDyn)
+            && is_dyn_value_trait(scope.items(), plain.trait_id)
+            && written.polarity() == Polarity::Positive
+            && written.name().is_none()
+        {
+            if !scope.definitions().is_last_resort() {
+                return Err((written.self_type().span(), Error::Unavailable));
+            }
+            if !has_conflicting_ref_impl(
+                scope.definitions(),
+                types,
+                entry.path.id(),
+                plain.trait_id,
+                self_ty,
+                false,
+            ) {
+                return Ok(Some(
+                    plain.like(with_associated_types(scope, types, entry, written, plain)?),
+                ));
+            }
+        }
+        if is_promotable_unsized_impl(
+            scope.definitions(),
+            types,
+            written,
+            plain.trait_id,
+            self_id,
+            self_ty,
+        ) {
+            if !scope.definitions().is_last_resort() {
+                return Err((written.self_type().span(), Error::Unavailable));
+            }
+            if !has_conflicting_ref_impl(
+                scope.definitions(),
+                types,
+                entry.path.id(),
+                plain.trait_id,
+                self_ty,
+                true,
+            ) {
+                return Ok(Some(
+                    plain.like(with_associated_types(scope, types, entry, written, plain)?),
+                ));
+            }
+        }
+    }
+    if scope.has_unsized_self {
+        check_unsized_impl(scope.definitions(), written, plain.trait_id)?;
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+pub(crate) fn trait_needs_mut_slice(definitions: &Definitions, trait_id: ItemId) -> bool {
+    let items = definitions.items();
+    let Some(trait_item) = items.find(trait_id) else {
+        return definitions.has_mut_receiver_trait(trait_id);
+    };
+    if trait_item.is_in_library() {
+        return false;
+    }
+    if definitions.has_mut_receiver_trait(trait_id) {
+        return true;
+    }
+    let ItemKind::Trait(tr) = trait_item.kind() else {
+        return false;
+    };
+    for &m_id in tr.methods() {
+        if let Some(m_item) = items.find(m_id)
+            && let ItemKind::Function(sig) = m_item.kind()
+            && !sig.has_body()
+            && sig.receiver() == Some(types::Receiver::Reference(Access::Unique))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_shared_ref_to_self(ty: syntax::Type<'_>) -> bool {
+    matches!(
+        ty.kind(),
+        syntax::TypeKind::Reference { access, target, .. }
+            if access_of(access) == Some(Access::Shared) && crate::scope::is_self(target)
+    )
+}
+
+pub(super) fn is_promotable_written_members(
+    written: syntax::Impl<'_>,
+    trait_item: &Item,
+    allow_mut: bool,
+    is_custom_dst: bool,
+) -> bool {
+    if written.polarity() != Polarity::Positive || written.name().is_some() {
+        return false;
+    }
+    if trait_item.is_in_library() {
+        return false;
+    }
+    let ItemKind::Trait(tr) = trait_item.kind() else {
+        return false;
+    };
+    if !tr.final_methods().is_empty() {
+        return false;
+    }
+    let members = written.members();
+    let mut written_fns = 0usize;
+    for index in 0..members.len() {
+        match members.element(index).kind() {
+            Written::TypeAlias { generics, .. } if generics.is_empty() => continue,
+            Written::Const { .. } => continue,
+            Written::Function(func) => {
+                written_fns += 1;
+                let (has_shared_recv, first_pattern) = match func.parameters().get(0) {
+                    Some(syntax::Parameter::Receiver { access, .. }) => {
+                        let ok_access = match access_of(access) {
+                            Some(Access::Shared) => true,
+                            Some(Access::Unique) => allow_mut,
+                            _ => false,
+                        };
+                        if !ok_access {
+                            return false;
+                        }
+                        (access_of(access) == Some(Access::Shared), 1usize)
+                    }
+                    _ => (false, 0usize),
+                };
+                let is_custom_dst_slice_ref = is_custom_dst
+                    && has_shared_recv
+                    && matches!(
+                        func.result().map(|r| r.kind()),
+                        Some(syntax::TypeKind::Reference { access, target, .. })
+                            if access_of(access) == Some(Access::Shared)
+                                && matches!(target.kind(), syntax::TypeKind::Slice(_))
+                    );
+                if let Some(result) = func.result() {
+                    if first_pattern == 0 {
+                        if is_bare_or_ref_self(result) && !result_only_shared_ref_to_self(result) {
+                            return false;
+                        }
+                    } else if mentions_self_type(result, true)
+                        && !(has_shared_recv && is_shared_ref_to_self(result))
+                        && !result_only_shared_ref_to_self(result)
+                        && !is_custom_dst_slice_ref
+                    {
+                        return false;
+                    }
+                }
+                for p_idx in first_pattern..func.parameters().len() {
+                    if let syntax::Parameter::Pattern { ty: Some(param_ty), .. } =
+                        func.parameters().element(p_idx)
+                    {
+                        if first_pattern == 0 {
+                            if is_bare_or_ref_self(param_ty)
+                                || references_unsized_self(param_ty, written.self_type())
+                            {
+                                return false;
+                            }
+                        } else if !(first_pattern == 1 && is_shared_ref_to_self(param_ty))
+                            && (references_unsized_self(param_ty, written.self_type())
+                                || mentions_self_type(param_ty, false))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    written_fns <= tr.methods().len() && !(written_fns == 0 && !tr.methods().is_empty())
+}
+
+fn is_promotable_unsized_impl(
+    definitions: &Definitions,
+    types: &Inference,
+    written: syntax::Impl<'_>,
+    trait_id: ItemId,
+    self_id: ItemId,
+    self_ty: Ty,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
+    if written.polarity() != Polarity::Positive || written.name().is_some() {
+        return false;
+    }
+    let items = definitions.items();
+    let self_lang = items.find(self_id).and_then(|it| it.lang());
+    let is_mut = matches!(self_lang, Some(LangItem::MutSlice | LangItem::MutDyn));
+    let is_custom_dst = self_id == crate::unsized_ids::custom_dst_ref();
+    let is_ref_type = matches!(
+        self_lang,
+        Some(
+            LangItem::RefStr
+                | LangItem::RefSlice
+                | LangItem::MutSlice
+                | LangItem::RefCStr
+                | LangItem::RefDyn
+                | LangItem::MutDyn
+        )
+    ) || is_custom_dst
+        || definitions
+            .forms
+            .find(definitions.forms.origin_of(self_id), crate::resolver::Shape::Reference)
+            == Some(self_id);
+    if !is_ref_type {
+        return false;
+    }
+    let Some(trait_item) = items.find(trait_id) else {
+        return false;
+    };
+    if !is_promotable_written_members(written, trait_item, is_mut, is_custom_dst) {
+        return false;
+    }
+    let ItemKind::Trait(tr) = trait_item.kind() else {
+        return false;
+    };
+    if !is_promotable_supertraits(definitions, types, trait_item, self_ty) {
+        return false;
+    }
+    let members = written.members();
+    let mut written_fns = Vec::new();
+    for index in 0..members.len() {
+        if let Written::Function(func) = members.element(index).kind() {
+            written_fns.push(func.name().as_str());
+        }
+    }
+    if written_fns.len() < tr.methods().len() {
+        for &m_id in tr.methods() {
+            let Some(m_item) = items.find(m_id) else {
+                continue;
+            };
+            if written_fns.contains(&m_item.name()) {
+                continue;
+            }
+            if !is_promotable_trait_method(m_item, is_mut) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_promotable_supertraits(
+    definitions: &Definitions,
+    types: &Inference,
+    root: &Item,
+    self_ty: Ty,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
+    let items = definitions.items();
+    let mut stack = Vec::new();
+    let mut seen = Vec::new();
+    if !push_self_supertraits(items, root, &mut stack) {
+        return false;
+    }
+    while let Some(super_id) = stack.pop() {
+        if seen.contains(&super_id) {
+            continue;
+        }
+        seen.push(super_id);
+        let Some(super_item) = items.find(super_id) else {
+            return false;
+        };
+        if super_item.lang() == Some(LangItem::Drop) {
+            continue;
+        }
+        let ItemKind::Trait(super_tr) = super_item.kind() else {
+            return false;
+        };
+        if super_item.is_in_library() {
+            if super_tr.is_marker()
+                || has_matching_ref_impl(definitions, types, super_id, self_ty)
+            {
+                continue;
+            }
+            return false;
+        }
+        if !super_tr.final_methods().is_empty() {
+            return false;
+        }
+        if has_unpromoted_unsized_impl(definitions, types, super_id, self_ty) {
+            return false;
+        }
+        for &m_id in super_tr.methods() {
+            if let Some(m_item) = items.find(m_id)
+                && !is_promotable_trait_method(m_item, false)
+            {
+                return false;
+            }
+        }
+        if !push_self_supertraits(items, super_item, &mut stack) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_unpromoted_unsized_impl(
+    definitions: &Definitions,
+    types: &Inference,
+    trait_id: ItemId,
+    self_ty: Ty,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
+    let items = definitions.items();
+    for &id in definitions
+        .impls(Some(trait_id), crate::definitions::index::UNSIZED)
+        .as_slice()
+    {
+        if may_match(
+            items.present(id).own_table(),
+            items.present_impl(id).self_ty(),
+            types,
+            self_ty,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_self_supertraits(items: &Items, trait_item: &Item, stack: &mut Vec<ItemId>) -> bool {
+    let ItemKind::Trait(tr) = trait_item.kind() else {
+        return false;
+    };
+    let table = trait_item.own_table();
+    for index in 1..tr.parts().len() {
+        let Some(part) = tr.parts().get(index) else {
+            return false;
+        };
+        if matches!(part, Part::Type(_))
+            || matches!(
+                part,
+                Part::Family(id)
+                    if items.find(*id).is_some_and(|it| {
+                        it.name().contains(crate::headers::RESULT)
+                            || it.name().contains(crate::headers::REF_FAMILY)
+                    })
+            )
+        {
+            continue;
+        }
+        let Part::Witness(bound) = part else {
+            return false;
+        };
+        if !table.has(*bound) {
+            return false;
+        }
+        if !matches!(
+            table.children_at(*bound).first().map(|&s| table.head_at(s)),
+            Some(Head::Parameter(0))
+        ) {
+            continue;
+        }
+        let Some(super_id) = trait_of(table.head_at(*bound)) else {
+            return false;
+        };
+        stack.push(super_id);
+    }
+    true
+}
+
+fn is_bare_or_ref_self(ty: syntax::Type<'_>) -> bool {
+    match ty.kind() {
+        syntax::TypeKind::Reference { target, .. } => crate::scope::is_self(target),
+        _ => crate::scope::is_self(ty),
+    }
+}
+
+fn result_only_shared_ref_to_self(ty: syntax::Type<'_>) -> bool {
+    if is_shared_ref_to_self(ty) {
+        return true;
+    }
+    let syntax::TypeKind::Path(path) = ty.kind() else {
+        return false;
+    };
+    if crate::scope::is_self(ty) {
+        return false;
+    }
+    let segs = path.segments();
+    let mut saw_self = false;
+    for index in 0..segs.len() {
+        let seg = segs.element(index);
+        if let syntax::SegmentArguments::Angle(args) = seg.arguments() {
+            for a_idx in 0..args.len() {
+                if let syntax::GenericArgument::Type(arg_ty) = args.element(a_idx)
+                    && mentions_self_type(arg_ty, true)
+                {
+                    if !result_only_shared_ref_to_self(arg_ty) {
+                        return false;
+                    }
+                    saw_self = true;
+                }
+            }
+        }
+    }
+    saw_self
+}
+
+fn table_only_shared_ref_to_self(table: &Table, ty: Ty) -> bool {
+    if !table.has(ty) {
+        return false;
+    }
+    if is_table_shared_ref_to_self(table, ty) {
+        return true;
+    }
+    if table.head_at(ty) == Head::Parameter(0) {
+        return false;
+    }
+    for &child in table.children_at(ty) {
+        if ty_mentions_param0(table, child) && !table_only_shared_ref_to_self(table, child) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_promotable_trait_method(m_item: &Item, allow_mut: bool) -> bool {
+    let ItemKind::Function(sig) = m_item.kind() else {
+        return false;
+    };
+    let table = m_item.own_table();
+    match sig.receiver() {
+        Some(types::Receiver::Reference(Access::Shared)) => {
+            !method_mentions_self_param(table, sig.ty())
+        }
+        Some(types::Receiver::Reference(Access::Unique)) if allow_mut || sig.has_body() => {
+            !method_mentions_self_param(table, sig.ty())
+        }
+        None => {
+            if !table.has(sig.ty()) {
+                return false;
+            }
+            let children = table.children_at(sig.ty());
+            if !children.is_empty()
+                && children
+                    .get(1..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .all(|&param| !ty_mentions_param0(table, param))
+                && table_only_shared_ref_to_self(table, children[0])
+            {
+                return true;
+            }
+            !method_has_bare_self_param(table, sig.ty())
+        }
+        _ => false,
+    }
+}
+
+fn method_has_bare_self_param(table: &Table, fn_ty: Ty) -> bool {
+    if !table.has(fn_ty) {
+        return true;
+    }
+    for &child in table.children_at(fn_ty) {
+        if !table.has(child) {
+            continue;
+        }
+        if table.head_at(child) == Head::Parameter(0) {
+            return true;
+        }
+        if matches!(table.head_at(child), Head::Reference(_))
+            && matches!(table.children_at(child), &[inner] if table.has(inner) && table.head_at(inner) == Head::Parameter(0))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_table_shared_ref_to_self(table: &Table, ty: Ty) -> bool {
+    table.has(ty)
+        && table.head_at(ty) == Head::Reference(Access::Shared)
+        && matches!(table.children_at(ty), &[child] if table.has(child) && table.head_at(child) == Head::Parameter(0))
+}
+
+fn method_mentions_self_param(table: &Table, fn_ty: Ty) -> bool {
+    if !table.has(fn_ty) {
+        return true;
+    }
+    let children = table.children_at(fn_ty);
+    if children.is_empty() {
+        return false;
+    }
+    if ty_mentions_param0(table, children[0]) {
+        return true;
+    }
+    for &param in children.get(2..).unwrap_or(&[]) {
+        if !is_table_shared_ref_to_self(table, param) && ty_mentions_param0(table, param) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ty_mentions_param0(table: &Table, root: Ty) -> bool {
+    let mut stack = vec![root];
+    while let Some(ty) = stack.pop() {
+        if !table.has(ty) {
+            continue;
+        }
+        if table.head_at(ty) == Head::Parameter(0) {
+            return true;
+        }
+        for &child in table.children_at(ty) {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn has_matching_ref_impl(
+    definitions: &Definitions,
+    types: &Inference,
+    trait_id: ItemId,
+    self_ty: Ty,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
+    let items = definitions.items();
+    let self_head = types.head(self_ty);
+    for &head in &[self_head, Head::Parameter(0)] {
+        for &id in definitions.impls(Some(trait_id), head).as_slice() {
+            if may_match(
+                items.present(id).own_table(),
+                items.present_impl(id).self_ty(),
+                types,
+                self_ty,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn references_unsized_self(param_ty: syntax::Type<'_>, self_ty: syntax::Type<'_>) -> bool {
+    let syntax::TypeKind::Reference { target, .. } = param_ty.kind() else {
+        return false;
+    };
+    same_unsized_head(target, self_ty)
+}
+
+fn same_unsized_head(a: syntax::Type<'_>, b: syntax::Type<'_>) -> bool {
+    match (a.kind(), b.kind()) {
+        (syntax::TypeKind::Slice(ea), syntax::TypeKind::Slice(eb)) => same_unsized_head(ea, eb),
+        (syntax::TypeKind::Path(pa), syntax::TypeKind::Path(pb)) => {
+            let (sa, sb) = (pa.segments(), pb.segments());
+            sa.len() > 0
+                && sa.len() == sb.len()
+                && sa.element(sa.len() - 1).name().as_str()
+                    == sb.element(sb.len() - 1).name().as_str()
+        }
+        _ => false,
+    }
+}
+
+fn mentions_self_type(root: syntax::Type<'_>, reject_elided_ref: bool) -> bool {
+    let mut stack = vec![root];
+    while let Some(ty) = stack.pop() {
+        match ty.kind() {
+            syntax::TypeKind::Reference {
+                lifetime, target, ..
+            } => {
+                if reject_elided_ref && lifetime.map(|l| l.as_str() == "'_").unwrap_or(true) {
+                    return true;
+                }
+                stack.push(target);
+            }
+            syntax::TypeKind::Path(path) => {
+                if path.as_ident().is_some_and(|n| n.as_str() == "Self") {
+                    return true;
+                }
+                if let Some(q) = path.qualifier() {
+                    stack.push(q.ty());
+                }
+                let segments = path.segments();
+                for i in 0..segments.len() {
+                    match segments.element(i).arguments() {
+                        syntax::SegmentArguments::None => {}
+                        syntax::SegmentArguments::Angle(args) => {
+                            for j in 0..args.len() {
+                                match args.element(j) {
+                                    syntax::GenericArgument::Type(inner)
+                                    | syntax::GenericArgument::AssociatedType { ty: inner, .. }
+                                    | syntax::GenericArgument::GenericAssociatedType {
+                                        ty: inner,
+                                        ..
+                                    } => stack.push(inner),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        syntax::SegmentArguments::Fn { inputs, output }
+                        | syntax::SegmentArguments::LevelFn { inputs, output, .. } => {
+                            for j in 0..inputs.len() {
+                                stack.push(inputs.element(j));
+                            }
+                            if let Some(out) = output {
+                                stack.push(out);
+                            }
+                        }
+                    }
+                }
+            }
+            syntax::TypeKind::Tuple(elems) => {
+                for i in 0..elems.len() {
+                    stack.push(elems.element(i));
+                }
+            }
+            syntax::TypeKind::Array { element, .. }
+            | syntax::TypeKind::Slice(element)
+            | syntax::TypeKind::Pointer {
+                target: element, ..
+            } => stack.push(element),
+            syntax::TypeKind::Fn { inputs, output, .. } => {
+                for i in 0..inputs.len() {
+                    stack.push(inputs.element(i));
+                }
+                if let Some(out) = output {
+                    stack.push(out);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn has_conflicting_ref_impl(
+    definitions: &Definitions,
+    types: &Inference,
+    own_id: ItemId,
+    trait_id: ItemId,
+    self_ty: Ty,
+    check_blankets: bool,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
+    let items = definitions.items();
+    let self_head = types.head(self_ty);
+    let check_heads: &[Head] = if check_blankets {
+        &[self_head, Head::Parameter(0)]
+    } else {
+        &[self_head]
+    };
+    for &head in check_heads {
+        for &id in definitions.impls(Some(trait_id), head).as_slice() {
+            if id != own_id
+                && may_match(
+                    items.present(id).own_table(),
+                    items.present_impl(id).self_ty(),
+                    types,
+                    self_ty,
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_fmt_trait(items: &Items, trait_id: ItemId) -> bool {
+    let Some(item) = items.find(trait_id) else {
+        return false;
+    };
+    item.is_in_library()
+        && matches!(
+            item.name(),
+            "Display"
+                | "Debug"
+                | "LowerHex"
+                | "UpperHex"
+                | "Binary"
+                | "Octal"
+                | "LowerExp"
+                | "UpperExp"
+                | "Pointer"
+        )
+}
+
+fn is_custom_dst_value_trait(items: &Items, trait_id: ItemId, self_is_custom_dst: bool) -> bool {
+    let Some(item) = items.find(trait_id) else {
+        return false;
+    };
+    if !item.is_in_library() {
+        return false;
+    }
+    let name = item.name();
+    if matches!(
+        name,
+        "AsCustomDst"
+            | "AsMutCustomDst"
+            | "LoosePartialEqCustomDst"
+            | "LoosePartialOrdCustomDst"
+    ) {
+        return true;
+    }
+    self_is_custom_dst
+        && matches!(
+            name,
+            "AsSlice"
+                | "AsStr"
+                | "LoosePartialEqStr"
+                | "LoosePartialOrdStr"
+                | "LoosePartialEqSlice"
+                | "LoosePartialOrdSlice"
+        )
+}
+
+fn is_dyn_value_trait(items: &Items, trait_id: ItemId) -> bool {
+    let Some(item) = items.find(trait_id) else {
+        return false;
+    };
+    item.is_in_library()
+        && matches!(
+            item.name(),
+            "PartialEq" | "LoosePartialEq" | "Eq" | "LooseEq" | "Hash" | "LooseHash"
+        )
+}
+
