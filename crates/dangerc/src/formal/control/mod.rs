@@ -52,7 +52,9 @@ use crate::lexer::Token;
 /// In the units of [`Meter`], for every attempt together.
 const BUDGET: u64 = 1_000_000_000;
 /// What the first attempt may spend, which settles a small model fast.
-const GUESSING: u64 = 6_000_000;
+const GUESSING: u64 = 16_000_000;
+/// What a proof from the declared lemmas alone may cost, which `danger audit` tries without each.
+const ABLATING: u64 = 24_000_000;
 /// What cutting the facts of a proof to a few may cost.
 const REDUCING: u64 = 200_000_000;
 /// What a search for a fact to suggest may cost, and what trying one may.
@@ -1800,7 +1802,7 @@ pub(crate) fn prove_command(args: &[std::ffi::OsString]) -> Result<std::process:
 pub(crate) fn prove_declared_only(module: &str, program: &Program, selected: &[String]) -> Vec<Finding> {
     let job = Job {
         search: Effort::None,
-        ..Job::new(module, program, selected, solver::scale(GUESSING * 4))
+        ..Job::new(module, program, selected, solver::scale(ABLATING))
     };
     prove(&job).map_or_else(|_| Vec::new(), |r| r.findings)
 }

@@ -247,6 +247,8 @@ over, it searches from the failure: it takes the state before the step that
 breaks the claim, tries the simplest fact that excludes that state and holds
 in every small run, and proves that fact the same way. Facts range over
 processes and array cells. Z3 proves the final set again at full word width.
+Where a process waits until a shared word is a number that it holds, the plain facts also say that no
+two hold the same, and that a word is 0 or 1 unless that turn is still to come.
 Where bits stall it, it reads the words as integers below their modulus, and a
 model of the integers counts only once the words agree to it. Of `a % CAP`, with
 `CAP` free, the integers know that two multiples of `CAP` are equal, `CAP`

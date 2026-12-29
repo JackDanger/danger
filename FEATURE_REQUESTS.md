@@ -240,9 +240,6 @@ Where one does not hold yet, the gap is a request below.
 - **Check a saved proof about messages in seconds.** A check from an empty cache takes 11 CPU-seconds for
   `examples/two_phase_commit.dg` and 25 for `examples/termination.dg`. Half of the questions only find out which
   hypotheses a step needs, which the search knew. Done when uncached `--check` finishes in seconds and only encodes touched messages.
-- **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
-  number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
-  of `mutex` is 4.4 s of it. Done when the first run takes 2 s.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.

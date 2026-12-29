@@ -165,6 +165,7 @@ pub fn guesses(terms: &mut Terms, system: &System<'_>, private: bool) -> Vec<Fac
             }
         }
     }
+    turns(&mut all, terms, &whos, &globals);
     messages::guesses(&mut all, terms, &whos, (&globals, &everywhere));
     for (k, (who, slot)) in whos.iter().enumerate() {
         for (other, beside) in &whos[k..] {
@@ -179,6 +180,54 @@ pub fn guesses(terms: &mut Terms, system: &System<'_>, private: bool) -> Vec<Fac
         }
     }
     all.out
+}
+
+/// Where a process waits until a shared word is a number that it holds, as for its ticket: no two hold the
+/// same, and what the one whose turn it is changes is as it was, or the word is not yet at that number or at
+/// the next that anyone will hold.
+fn turns(all: &mut Guesses<'_>, terms: &Terms, whos: &[(Who, usize)], globals: &Words) {
+    let awaited: Vec<_> = whos.iter().map(|(_, slot)| awaited(all, terms, *slot)).collect();
+    for (k, ((who, slot), mine)) in whos.iter().zip(&awaited).enumerate() {
+        for (word, own) in mine {
+            let same = |w: &Word| globals.iter().find(|(g, _)| g == w).map(|(_, s)| *s);
+            let next = globals.iter().filter(|(w, s)| w != word && Some(*s) == same(word)).map(|(w, _)| w.clone());
+            let late: Vec<Atom> = std::iter::once(Word::Local(0, own.clone())).chain(next).map(|n| Atom::Compare(Order::Ne, word.clone(), n)).collect();
+            let rest: Vec<Atom> = globals.iter().filter(|(w, _)| w != word).flat_map(|(w, s)| match s {
+                Shape::Bool => vec![Atom::Is(w.clone(), true), Atom::Is(w.clone(), false)],
+                Shape::Int(..) => [0, 1].map(|n| Atom::Compare(Order::Eq, w.clone(), Word::Number(n))).to_vec(),
+            }).collect();
+            for at in all.places(*slot) {
+                for (atom, late) in rest.iter().flat_map(|a| late.iter().map(move |l| (a, l))) {
+                    all.add(Fact::new(vec![*who], Vec::new(), vec![Atom::Here(0, at, false), atom.clone(), late.clone()]));
+                }
+            }
+            for ((other, beside), theirs) in whos.iter().zip(&awaited).skip(k) {
+                for (_, held) in theirs.iter().filter(|(w, _)| w == word && (who != other || matches!(who, Who::Any(_)))) {
+                    let apart = Atom::Compare(Order::Ne, Word::Local(0, own.clone()), Word::Local(1, held.clone()));
+                    let there = all.places(*beside);
+                    for p in all.places(*slot) {
+                        for q in &there {
+                            all.put(&[*who, *other], &[p, *q], Some(&apart));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The shared words that a process waits to be equal to one of its locals, and that local.
+fn awaited(all: &Guesses<'_>, terms: &Terms, slot: usize) -> Vec<(Word, String)> {
+    let mut out = BTreeSet::new();
+    for t in all.system.transitions.iter().filter(|t| t.slot == slot).flat_map(|t| &t.when) {
+        let Some(("=", &[a, b])) = terms.applied(*t) else { continue };
+        for (x, y) in [(a, b), (b, a)] {
+            let word = all.view.globals.iter().find(|(n, l)| l.0 == x && !ghostly(n));
+            let held = all.view.slots[slot].locals.iter().find(|(n, l)| l.0 == y && !ghostly(n));
+            out.extend(word.zip(held).map(|((w, _), (h, _))| (Word::Global(w.clone()), h.clone())));
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn literal_values(terms: &Terms, t: T, out: &mut BTreeSet<u64>, seen: &mut BTreeSet<T>) {

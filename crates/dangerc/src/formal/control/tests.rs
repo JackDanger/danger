@@ -1552,6 +1552,21 @@ fn a_ticket_that_each_process_takes_once_proves_every_claim_for_any_number() {
     }
 }
 
+/// The textbook proof of a lock that waits its turn is among the plain guesses: whoever has a number holds
+/// it alone, and nobody is inside, or the turn is not there yet.
+#[test]
+fn a_lock_that_waits_its_turn_is_proved_from_the_plain_guesses() {
+    if !live_z3() {
+        return;
+    }
+    let plainly = |source: &str| prove(&Job { search: super::Effort::Quick, most: super::solver::scale(super::GUESSING), ..Job::new("test", &model(source), &[], BUDGET) }).is_ok_and(|r| r.proved);
+    let taken = TAKEN.replace("store serving = t + 1", "fetch serving += 1");
+    assert!(plainly(TAKEN) && plainly(&taken));
+    assert!(!plainly(&TAKEN.replace("until |v| v == t", "until |v| v <= t")), "it does not wait");
+    let two = "param N: usize = 2; shared turn: usize = 0; shared inside: u8 = 0; proc p[i in 0..N] { let me: usize = i / 2; load turn until |v| v == me; fetch inside += 1; fetch inside -= 1; } invariant mutex: inside <= 1;";
+    assert!(!plainly(two), "two hold one number");
+}
+
 #[test]
 fn counters_of_two_widths_leave_the_builtin_claims_provable() {
     if !live_z3() {
