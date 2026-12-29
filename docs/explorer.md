@@ -188,7 +188,12 @@ parent's with its changed leaves taken out and put back. The number of the state
 word for each node, answers "seen before?" without the discovery log, and a state to expand is read back from its root instead
 of replayed. The log then keeps only each state's parent, process and choice, every full chunk of them packed
 into the bits that it needs (`check/bits.rs`), 1 to 3 bytes a state in all, and the tree keeps its leaves and nodes in 1 MiB chunks and its tables in 64 parts, so nothing
-asks for twice its size at once. If the tree runs out of room, the log gets each state's
+asks for twice its size at once. Nodes are shared only where the words
+below them change together. So once a search has 131,072 states, a thread learns from the first 65,536 which
+order of a row's words makes for the fewest nodes (`check/order.rs`), and if that saves enough, the search goes
+on with a tree in that order, which it first fills with every state so far. Steps that were out with the old
+tree get their roots in the new one. The order only says where in the tree a word lies: states, their numbers,
+counts and traces are the same. If the tree runs out of room, the log gets each state's
 fingerprints back from its tree and the search goes on as below. Threads (`DANGER_CHECK_THREADS`, one per core by default) work
 ahead of the search, on up to 256 states each (`check/flow.rs`). They step them, cut the rows and check the
 invariants, transitions and refinements, and add each step's row to the tree, whose tables they share

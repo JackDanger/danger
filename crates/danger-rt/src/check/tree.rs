@@ -16,7 +16,14 @@
 //! number of the first. So a number says nothing of the order of the search, which names its states by
 //! numbers of their own ([`Index`]). Nothing kept ever changes, and a table names a block or a node only
 //! once its words are there. To make room a thread waits until no other reads.
+//!
+//! The nodes below the root are shared only as far as the words below them take the same values together.
+//! So once a search has many states, it learns from the first of them which words change together
+//! ([`Shared::better_order`]), and goes on with a tree whose leaves have the words in that order.
 
+use super::memory;
+use super::order::{Sample, LEAF_BYTES, NODE_BYTES};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
@@ -332,7 +339,7 @@ fn prints_of(at: usize, block: &[u64], h: u64) -> (u64, u64) {
     (mix(h ^ (at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)), mix(h.rotate_left(17) ^ (at as u64 + 1).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)))
 }
 
-/// The fingerprints of a row, from scratch: what [`Reading::add`] gives in a tree of any width.
+/// The fingerprints of a row.
 pub(super) fn prints(row: &[u64]) -> (u64, u64) {
     let mut all = Vec::with_capacity(row.len() + LEAF);
     all.push(row.len() as u64);
@@ -348,6 +355,8 @@ pub(super) fn prints(row: &[u64]) -> (u64, u64) {
 /// and its row with its length before it and zeros after it.
 pub(crate) struct Read {
     padded: Vec<u64>,
+    /// The same words as the leaves have them, if the tree has an order of its own.
+    ordered: Vec<u64>,
     numbers: Vec<u32>,
 }
 
@@ -356,7 +365,11 @@ impl Read {
         &self.padded[1..1 + self.padded[0] as usize]
     }
 
-    /// The fingerprints of the row, as `prints` gives them.
+    fn leaves(&self) -> &[u64] {
+        if self.ordered.is_empty() { &self.padded } else { &self.ordered }
+    }
+
+    /// The fingerprints of the row, as `prints` gives them, whatever the tree's order.
     pub fn prints(&self) -> (u64, u64) {
         self.padded.chunks(LEAF).enumerate().fold((0, 0), |(a, b), (at, block)| {
             let (x, y) = leaf_prints(at, block);
@@ -413,6 +426,9 @@ pub(super) struct Room {
     blocks: Range<u32>,
     nodes: Range<u32>,
     numbers: Vec<u32>,
+    ordered: Vec<u64>,
+    /// The tree that the numbers are of.
+    age: u32,
 }
 
 /// The tree that threads read and add to.
@@ -422,11 +438,13 @@ pub(super) struct Shared {
     full: AtomicBool,
     /// Whether nothing is added any more.
     over: AtomicBool,
+    /// How many trees the search had before this one.
+    age: u32,
 }
 
 impl Shared {
     pub fn new(tree: Tree) -> Self {
-        Shared { tree: RwLock::new(tree), full: AtomicBool::new(false), over: AtomicBool::new(false) }
+        Shared { tree: RwLock::new(tree), full: AtomicBool::new(false), over: AtomicBool::new(false), age: 0 }
     }
 
     pub fn read(&self) -> RwLockReadGuard<'_, Tree> {
@@ -442,12 +460,73 @@ impl Shared {
 
     /// The tree for a thread that reads and adds for a while. It may not call `read` at the same time.
     pub fn reading<'a>(&'a self, room: &'a mut Room) -> Reading<'a> {
+        if room.age != self.age {
+            *room = Room { age: self.age, ..Room::default() };
+        }
         Reading { tree: Some(self.read()), shared: self, room }
     }
 
     /// Adds a row, and gives its root. None if there is no room.
     pub fn add(&self, row: &[u64]) -> Option<u32> {
         Some(self.reading(&mut Room::default()).add(row, None)?.root)
+    }
+
+    /// An order of the words in which the rows of these roots would share more nodes, if there is one that
+    /// is worth a new tree.
+    pub fn better_order(&self, roots: &[u32]) -> Option<Vec<u32>> {
+        let (mut rows, mut leaves, mut nodes) = (Vec::with_capacity(roots.len()), HashSet::new(), HashSet::new());
+        for some in roots.chunks(1024) {
+            // A few rows at a time, as the tree does not grow while it is read.
+            let tree = self.read();
+            for &root in some {
+                let Read { padded, numbers, .. } = tree.read(root)?;
+                let (of_leaves, above) = numbers.split_at(padded.len() / LEAF);
+                leaves.extend(of_leaves.iter().copied());
+                nodes.extend(above.split_last().into_iter().flat_map(|(_, below)| below).copied());
+                rows.push(padded);
+            }
+        }
+        // Rows that need fewer leaves than others have no nodes below their root now.
+        let before = leaves.len() as f64 * LEAF_BYTES + nodes.len() as f64 * NODE_BYTES;
+        let width = rows.iter().map(Vec::len).max()?;
+        let mut groups: Vec<usize> = levels(width / LEAF).skip(1).map(|(_, width_there, _)| width / width_there).collect();
+        groups.reverse();
+        if groups.is_empty() {
+            return None;
+        }
+        let mut sample = Sample::new(width);
+        for mut row in rows {
+            row.resize(width, 0);
+            sample.add(&row);
+        }
+        sample.order(LEAF, &groups, before)
+    }
+
+    /// A tree with the same rows, each word of a row where `order` says, and the root of each of `roots` in
+    /// it. None if there is no room.
+    pub fn reordered(&self, order: Vec<u32>, roots: &[u32], threads: usize) -> Option<(Self, Vec<u32>)> {
+        let old = self.read();
+        let new = Shared { age: self.age + 1, ..Shared::new(Tree::ordered(order, old.may_take)) };
+        let copied = |roots: &[u32]| {
+            let mut room = Room::default();
+            let mut all = Vec::with_capacity(roots.len());
+            for some in roots.chunks(1024) {
+                let mut tree = new.reading(&mut room);
+                for &root in some {
+                    all.push(tree.add(old.read(root)?.words(), None)?.root);
+                }
+            }
+            Some(all)
+        };
+        let parts: Vec<_> = std::thread::scope(|scope| {
+            let all: Vec<_> = roots.chunks(roots.len().div_ceil(threads).max(1)).map(|part| scope.spawn(|| copied(part))).collect();
+            all.into_iter().map(|one| one.join().ok().flatten()).collect()
+        });
+        let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else {
+            new.read().give_back();
+            return None;
+        };
+        Some((new, parts.concat()))
     }
 
     fn grow(&self) -> bool {
@@ -466,10 +545,9 @@ pub(super) struct Reading<'a> {
     room: &'a mut Room,
 }
 
-/// A row that the tree has: its root, its fingerprints, and its state if the search has named one.
+/// A row that the tree has: its root, and its state if the search has named one.
 pub(super) struct Added {
     pub root: u32,
-    pub prints: (u64, u64),
     pub known: Option<u32>,
 }
 
@@ -478,18 +556,17 @@ impl Reading<'_> {
         self.tree.as_ref().expect("the tree is read again once it has grown")
     }
 
-    /// Adds a row. With `from`, the tree of the state the step left and its fingerprints, only the blocks
-    /// that changed are looked up, and the nodes above them. None if there is no room, or if the row is wider
+    /// Adds a row. With `from`, the tree of the state the step left, only the blocks that changed are looked up, and the nodes above them. None if there is no room, or if the row is wider
     /// than any tree may be.
     #[inline]
-    pub fn add(&mut self, row: &[u64], from: Option<(&Read, (u64, u64))>) -> Option<Added> {
+    pub fn add(&mut self, row: &[u64], from: Option<&Read>) -> Option<Added> {
         loop {
             let tree = self.tree.as_ref().expect("the tree is read again once it has grown");
             if row.len() >= MOST_LEAVES * LEAF || self.shared.over.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Ok((root, prints)) = tree.add(row, from, self.room) {
-                return Some(Added { root, prints, known: tree.names.find(root) });
+            if let Ok(root) = tree.add(row, from, self.room) {
+                return Some(Added { root, known: tree.names.find(root) });
             }
             // The tree grows only once no thread reads it, this one too.
             self.tree = None;
@@ -508,6 +585,9 @@ pub(super) struct Tree {
     nodes: Chunks,
     node_table: Table,
     names: Names,
+    /// Which word of the padded row each place of the leaves has, for as many as there are. Later places have
+    /// their own.
+    order: Vec<u32>,
     may_take: fn(u64) -> bool,
 }
 
@@ -516,7 +596,11 @@ impl Tree {
     /// with the others, and a longer one more. Rows that fit one leaf need no node.
     pub fn new(width: usize, may_take: fn(u64) -> bool) -> Self {
         let least = (width + 1).div_ceil(LEAF).next_power_of_two();
-        Tree { least, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), names: Names::default(), may_take }
+        Tree { least, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), names: Names::default(), order: Vec::new(), may_take }
+    }
+
+    fn ordered(order: Vec<u32>, may_take: fn(u64) -> bool) -> Self {
+        Tree { least: order.len() / LEAF, order, ..Tree::new(0, may_take) }
     }
 
     /// The memory that the names of the roots take.
@@ -527,6 +611,11 @@ impl Tree {
     /// The memory that the leaves, the nodes and their tables take.
     pub fn bytes(&self) -> usize {
         self.blocks.bytes() + self.block_table.bytes() + self.nodes.bytes() + self.node_table.bytes()
+    }
+
+    /// Says that this tree goes, for the budget of the next.
+    pub fn give_back(&self) {
+        memory::tree_gave_back((self.bytes() + self.name_bytes()) as u64);
     }
 
     /// How many leaves the tree of a row of `width` words has: one word says how many follow.
@@ -595,18 +684,25 @@ impl Tree {
     }
 
     /// See [`Reading::add`]. The row fits.
-    fn add(&self, row: &[u64], from: Option<(&Read, (u64, u64))>, room: &mut Room) -> Result<(u32, (u64, u64)), Short> {
-        let Room { blocks, nodes, numbers } = room;
+    fn add(&self, row: &[u64], old: Option<&Read>, room: &mut Room) -> Result<u32, Short> {
+        let Room { blocks, nodes, numbers, ordered, .. } = room;
         numbers.clear();
-        let mut prints = from.map_or((0, 0), |(_, prints)| prints);
-        let old = from.map(|(read, _)| read);
         // The padded row is the length, the row and zeros: a leaf past the first lies in the row
         // itself, up to the one that ends it.
         let mut edge = [0u64; LEAF];
         let leaves = self.leaves(row.len());
+        if !self.order.is_empty() {
+            let word = |at: usize| if at == 0 { row.len() as u64 } else { row.get(at - 1).copied().unwrap_or(0) };
+            ordered.clear();
+            ordered.extend(self.order.iter().map(|&at| word(at as usize)));
+            ordered.extend((self.order.len()..leaves * LEAF).map(word));
+        }
+        let before = old.map(Read::leaves);
         for at in 0..leaves {
             let (first, last) = ((at * LEAF).max(1) - 1, ((at + 1) * LEAF - 1).min(row.len()));
-            let block: &[u64; LEAF] = if at > 0 && last == first + LEAF {
+            let block: &[u64; LEAF] = if !self.order.is_empty() {
+                ordered[at * LEAF..][..LEAF].try_into().expect("a leaf")
+            } else if at > 0 && last == first + LEAF {
                 row[first..last].try_into().expect("a leaf")
             } else {
                 edge.fill(0);
@@ -619,22 +715,11 @@ impl Tree {
                 }
                 &edge
             };
-            if let Some((old, words)) = old.and_then(|old| Some((old, old.padded.get(at * LEAF..(at + 1) * LEAF)?))) {
-                if same_leaf(words, block) {
-                    numbers.push(old.numbers[at]);
-                    continue;
-                }
-                let (x, y) = leaf_prints(at, words);
-                prints = (prints.0.wrapping_sub(x), prints.1.wrapping_sub(y));
-            }
-            let hash = hash_block(block);
-            let (x, y) = prints_of(at, block, hash);
-            prints = (prints.0.wrapping_add(x), prints.1.wrapping_add(y));
-            numbers.push(self.add_block(block, hash, blocks)?);
-        }
-        for (at, words) in old.iter().flat_map(|old| old.padded.chunks(LEAF)).enumerate().skip(leaves) {
-            let (x, y) = leaf_prints(at, words);
-            prints = (prints.0.wrapping_sub(x), prints.1.wrapping_sub(y));
+            let same = old.zip(before).filter(|(_, before)| before.get(at * LEAF..(at + 1) * LEAF).is_some_and(|words| same_leaf(words, block)));
+            numbers.push(match same {
+                Some((old, _)) => old.numbers[at],
+                None => self.add_block(block, hash_block(block), blocks)?,
+            });
         }
         let old = old.filter(|old| old.padded.len() == leaves * LEAF);
         for (below, width, wide) in levels(leaves) {
@@ -652,7 +737,7 @@ impl Tree {
                 numbers.push(number);
             }
         }
-        Ok((*numbers.last().expect("a tree has a root"), prints))
+        Ok(*numbers.last().expect("a tree has a root"))
     }
 
     /// The row whose root this is, with its tree.
@@ -686,8 +771,13 @@ impl Tree {
         for &number in &numbers[..leaves] {
             padded.extend(self.blocks.get::<LEAF>(number as usize * LEAF)?);
         }
+        let mut ordered = Vec::new();
+        if !self.order.is_empty() {
+            ordered = padded.clone();
+            self.order.iter().zip(&ordered).for_each(|(&at, &word)| padded[at as usize] = word);
+        }
         usize::try_from(padded[0]).ok().filter(|&n| n < leaves * LEAF)?;
-        Some(Read { padded, numbers })
+        Some(Read { padded, ordered, numbers })
     }
 }
 
@@ -722,26 +812,25 @@ mod tests {
             let tree = shared(least, |_| true);
             let rows: Vec<Vec<u64>> = (0..600).map(|k| (0..k as u64 % 150).map(|j| if j * 7 % 11 < k as u64 / 150 { j % 3 } else { 0 }).collect()).collect();
             let mut index = Index::default();
-            let mut names: Vec<(Vec<u64>, u32, (u64, u64))> = Vec::new();
+            let mut names: Vec<(Vec<u64>, u32)> = Vec::new();
             for r in &rows {
                 let scratch = add(&tree, r);
-                assert_eq!(scratch.prints, super::prints(r));
                 assert_eq!(tree.read().read(scratch.root).unwrap().words(), r);
                 // From a state of any width, narrower or wider.
-                for (before, root, prints) in names.iter().rev().step_by(37).take(6) {
+                for (before, root) in names.iter().rev().step_by(37).take(6) {
                     let read = tree.read().read(*root).unwrap();
-                    assert_eq!((read.words(), read.prints()), (&before[..], *prints));
-                    let step = tree.reading(&mut Room::default()).add(r, Some((&read, *prints))).unwrap();
-                    assert_eq!((step.root, step.prints, step.known), (scratch.root, scratch.prints, scratch.known));
+                    assert_eq!((read.words(), read.prints()), (&before[..], prints(before)));
+                    let step = tree.reading(&mut Room::default()).add(r, Some(&read)).unwrap();
+                    assert_eq!((step.root, step.known), (scratch.root, scratch.known));
                 }
-                let had = names.iter().position(|(kept, _, _)| kept == r);
+                let had = names.iter().position(|(kept, _)| kept == r);
                 assert_eq!((had, had), (scratch.known.map(|id| id as usize), index.find(scratch.root)));
                 if had.is_none() {
                     assert!(index.add(scratch.root, names.len(), &tree));
-                    names.push((r.clone(), scratch.root, scratch.prints));
+                    names.push((r.clone(), scratch.root));
                 }
             }
-            let mut roots: Vec<u32> = names.iter().map(|(_, root, _)| *root).collect();
+            let mut roots: Vec<u32> = names.iter().map(|(_, root)| *root).collect();
             roots.sort();
             roots.dedup();
             assert_eq!(roots.len(), names.len());
@@ -769,8 +858,8 @@ mod tests {
         let rows: Vec<_> = (0..50).map(|seed| row(seed, 100 - (seed as usize % 3))).collect();
         let mut roots = Vec::new();
         for (id, r) in rows.iter().enumerate() {
-            let Added { root, prints, known } = add(&tree, r);
-            assert_eq!((prints, known, index.find(root)), (super::prints(r), None, None));
+            let Added { root, known } = add(&tree, r);
+            assert_eq!((known, index.find(root)), (None, None));
             assert_eq!(tree.read().read(root).unwrap().words(), r);
             assert!(index.add(root, id, &tree));
             roots.push(root);
@@ -788,16 +877,15 @@ mod tests {
     fn a_step_from_a_kept_state_has_the_root_of_the_same_row_from_scratch() {
         let tree = shared(200, |_| true);
         let first = row(3, 200);
-        let Added { root, prints, .. } = add(&tree, &first);
+        let Added { root, .. } = add(&tree, &first);
         let read = tree.read().read(root).unwrap();
         let mut next = first.clone();
         next[17] = 99;
         next[150] = 0;
         next.push(5);
-        let step = tree.reading(&mut Room::default()).add(&next, Some((&read, prints))).unwrap();
+        let step = tree.reading(&mut Room::default()).add(&next, Some(&read)).unwrap();
         let whole = add(&tree, &next);
-        assert_eq!((step.root, step.prints), (whole.root, whole.prints));
-        assert_eq!(step.prints, super::prints(&next));
+        assert_eq!(step.root, whole.root);
         assert_eq!(tree.read().read(step.root).unwrap().words(), next);
         let mut wide = first.clone();
         wide.extend([7; 40]);
@@ -812,6 +900,47 @@ mod tests {
         tree.finish();
         assert!(rows.iter().zip(roots).all(|(r, root)| tree.read().read(root).unwrap().words() == r));
         assert!(tree.add(&rows[0]).is_none());
+    }
+
+    #[test]
+    fn a_tree_in_a_better_order_has_the_same_rows_with_fewer_nodes() {
+        let tree = shared(28, |_| true);
+        // Two numbers that go their own ways, each in words of both halves. Some rows are shorter, and some
+        // of the later ones wider than all that the order was made for.
+        let row = |a: u64, b: u64| (0..28 + (a + b) % 3).map(|at| if at % 2 == 0 { a * at } else { b + at }).collect::<Vec<u64>>();
+        let rows: Vec<_> = (0..200).flat_map(|a| (0..200).map(move |b| row(a, b))).collect();
+        let roots: Vec<u32> = rows.iter().map(|r| add(&tree, r).root).collect();
+        let order = tree.better_order(&roots).expect("400 nodes and not 80,000");
+        let (new, again) = tree.reordered(order, &roots, 3).unwrap();
+        let nodes = |tree: &Shared| tree.read().node_table.taken.iter().map(|taken| taken.0.load(Ordering::Relaxed)).sum::<usize>();
+        assert!(nodes(&new) - rows.len() < (nodes(&tree) - rows.len()) / 10, "{} {}", nodes(&new), nodes(&tree));
+        for (r, &root) in rows.iter().zip(&again) {
+            let read = new.read().read(root).unwrap();
+            assert_eq!((read.words(), read.prints()), (&r[..], prints(r)));
+            assert_eq!(add(&new, r).root, root);
+        }
+        let wide: Vec<u64> = (0..90).collect();
+        let read = new.read().read(again[7]).unwrap();
+        for next in [&rows[8], &rows[4000], &wide, &vec![], &vec![0; 31], &vec![0; 32]] {
+            let step = new.reading(&mut Room::default()).add(next, Some(&read)).unwrap();
+            assert_eq!(step.root, add(&new, next).root);
+            let back = new.read().read(step.root).unwrap();
+            assert_eq!((back.words(), back.prints()), (&next[..], prints(next)));
+            let from_wide = new.reading(&mut Room::default()).add(&rows[8], Some(&back)).unwrap();
+            assert_eq!(from_wide.root, again[8]);
+        }
+        let mut distinct = again;
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), rows.len());
+    }
+
+    #[test]
+    fn a_few_wide_rows_do_not_make_all_trees_taller() {
+        let tree = shared(12, |_| true);
+        let rows = (0..10_000u64).map(|n| (0..if n % 100 == 0 { 20 } else { 12 }).map(|at| if at < 7 { n % 100 } else { n / 100 }).collect::<Vec<u64>>());
+        let roots: Vec<u32> = rows.map(|r| add(&tree, &r).root).collect();
+        assert!(tree.better_order(&roots).is_none());
     }
 
     #[test]

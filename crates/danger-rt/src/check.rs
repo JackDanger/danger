@@ -17,6 +17,7 @@ pub mod audit;
 mod graph;
 mod history;
 mod memory;
+mod order;
 mod symmetry;
 pub mod within;
 use graph::{Flags, GoalCuts, Graph};
@@ -1437,6 +1438,17 @@ const SHARE: usize = 16;
 const MOST: usize = 64;
 const AHEAD: usize = 256;
 
+/// How many states the search has when it learns an order of a row's words, and from how many of the first.
+const LEARN_AT: usize = if cfg!(test) { 600 } else { 1 << 17 };
+const LEARN_FROM: usize = if cfg!(test) { 500 } else { 1 << 16 };
+
+/// Whether the search has learned an order of a row's words yet. A thread does while the search goes on.
+enum Learning {
+    Waits,
+    Runs(std::thread::JoinHandle<Option<Vec<u32>>>),
+    Over,
+}
+
 /// The bytes that `DANGER_STATE_MEMORY_MB` sets aside for the states kept, when it is set.
 fn tree_budget() -> Option<u64> {
     let mb: u64 = std::env::var("DANGER_STATE_MEMORY_MB").ok()?.trim().parse().ok()?;
@@ -1455,16 +1467,16 @@ fn threads() -> usize {
 /// what another allocated: the threads would wait for each other's allocators.
 struct Share<S> {
     first: usize,
+    /// The tree that these and the roots of the steps are of.
+    tree: Option<Arc<tree::Shared>>,
     roots: Vec<u32>,
-    /// The fingerprints of each. A lean log has none, and they are summed again from the leaves.
-    prints: Vec<(u64, u64)>,
     states: Vec<Expansion<S>>,
     steps: Steps<S>,
 }
 
 impl<S> Default for Share<S> {
     fn default() -> Self {
-        Share { first: 0, roots: Vec::new(), prints: Vec::new(), states: Vec::new(), steps: Steps::default() }
+        Share { first: 0, tree: None, roots: Vec::new(), states: Vec::new(), steps: Steps::default() }
     }
 }
 
@@ -1495,7 +1507,7 @@ impl<S> Steps<S> {
 
 /// What the threads that expand states all read. The search adds to the tree at the same time.
 struct Common<S> {
-    rows: Option<(rows::Rows<S>, Arc<tree::Shared>)>,
+    rows: Option<rows::Rows<S>>,
     symmetry: Symmetry,
     processes: usize,
     raw: bool,
@@ -1522,8 +1534,8 @@ impl<S> Common<S> {
     }
 
     fn expand<M: Model<State = S>>(&self, claims: Option<&Claims<S>>, room: &mut tree::Room, Sent(mut share): Sent<Share<S>>) -> Sent<Share<S>> {
-        let (rows, tree) = self.rows.as_ref().expect("a share is of states with rows");
-        let mut tree = tree.reading(room);
+        let rows = self.rows.as_ref().expect("a share is of states with rows");
+        let mut tree = share.tree.as_ref().expect("a share is of states with roots").reading(room);
         let ask = claims.map(|all| Ask {
             invariants: &all.invariants,
             refinements: &all.refinements,
@@ -1535,15 +1547,15 @@ impl<S> Common<S> {
         let hand = Hand { rows: Some(rows), symmetry: &self.symmetry, processes: self.processes, raw: self.raw, states: self.states };
         share.states.clear();
         share.steps.clear();
-        for (at, &root) in share.roots.iter().enumerate() {
+        for &root in &share.roots {
             let read = tree.tree().read(root).unwrap_or_else(|| replay_diverged());
             let state = Box::new(rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
-            let from = share.prints.get(at).copied().unwrap_or_else(|| read.prints());
-            let rest = expand::<M>(&state, Some((&read, from)), &hand, (ask, Some(&mut tree)), None, &mut share.steps);
+            let rest = expand::<M>(&state, Some(&read), &hand, (ask, Some(&mut tree)), None, &mut share.steps);
             // A wide state goes on from where its thread stopped, so the search needs it.
             let state = (self.here || rest.is_some()).then_some(state);
             share.states.push(Expansion { state, rest, events: share.steps.events.len(), saw: share.steps.saw.len() });
         }
+        drop(tree);
         Sent(share)
     }
 }
@@ -1735,7 +1747,8 @@ pub(crate) struct Ran<S> {
     raw: Option<Box<S>>,
     /// What the invariants say of it, asked by the thread that took the step.
     judged: Option<Judged>,
-    prints: (u64, u64),
+    /// None if the state has a root, as its tree then says them.
+    prints: Option<(u64, u64)>,
     /// The state's root, for a model that writes rows and a row that fits, and its number if the search
     /// had come to it.
     root: Option<u32>,
@@ -1747,7 +1760,7 @@ pub(crate) struct Ran<S> {
 /// Takes every step of every process from `state`, up to `WIDE`, and adds what they did to `steps`.
 /// Gives where they go on. With `claims`, asks them of each step.
 fn expand<M: Model>(
-    state: &M::State, from: Option<(&tree::Read, (u64, u64))>, hand: &Hand<'_, M::State>, (claims, mut tree): (Option<Ask<'_, M::State>>, Option<&mut tree::Reading<'_>>),
+    state: &M::State, from: Option<&tree::Read>, hand: &Hand<'_, M::State>, (claims, mut tree): (Option<Ask<'_, M::State>>, Option<&mut tree::Reading<'_>>),
     start: Option<Rest>, steps: &mut Steps<M::State>,
 ) -> Option<Rest> {
     let Steps { events, saw } = steps;
@@ -1826,19 +1839,19 @@ fn expand<M: Model>(
 /// What a step that ran hands on: its tree as far as the tree has it, its fingerprints, what the
 /// claims say of it, and its state only where the search will need it.
 fn ran<M: Model>(
-    state: &M::State, next: std::borrow::Cow<'_, M::State>, (sender, spurious): (u16, bool), from: Option<(&tree::Read, (u64, u64))>, hand: &Hand<'_, M::State>,
+    state: &M::State, next: std::borrow::Cow<'_, M::State>, (sender, spurious): (u16, bool), from: Option<&tree::Read>, hand: &Hand<'_, M::State>,
     claims: Option<Ask<'_, M::State>>, (words, tree, saw): (&mut Vec<u64>, Option<&mut tree::Reading<'_>>, &mut Vec<usize>),
 ) -> Ran<M::State> {
     let raw = hand.raw.then(|| Box::new(next.clone().into_owned()));
     let next = if hand.symmetry.is_none() { next } else { std::borrow::Cow::Owned(hand.symmetry.canonical::<M>(next.into_owned()).0) };
     let (root, known, prints) = match hand.rows {
-        None => (None, None, fingerprint_pair(&*next)),
+        None => (None, None, Some(fingerprint_pair(&*next))),
         Some(rows) => {
             words.clear();
             rows.encode(&next, words);
             match tree.and_then(|tree| tree.add(words, from)) {
-                Some(tree::Added { root, prints, known }) => (Some(root), known, prints),
-                None => (None, None, tree::prints(words)),
+                Some(tree::Added { root, known }) => (Some(root), known, None),
+                None => (None, None, Some(tree::prints(words))),
             }
         }
     };
@@ -2023,9 +2036,74 @@ impl<M: Model> Explorer<M> {
             }
         }
         // From here on the log finds states by their fingerprints.
+        let prints = root.and_then(|root| self.prints_of(root)).unwrap_or(prints);
         self.fatten(Some(prints))?;
         let state = state.unwrap_or_else(|| self.stepped(step.0, step.1, step.2));
         self.remember(*state, cursor)
+    }
+
+    /// The fingerprints of the state whose tree has this root.
+    fn prints_of(&self, root: u32) -> Option<(u64, u64)> {
+        let kept = self.rows.as_ref()?;
+        Some(kept.tree.read().read(root).unwrap_or_else(|| replay_diverged()).prints())
+    }
+
+    /// Goes on with a tree that shares more nodes, once the search has many states and has learned from the
+    /// first of them which words of a row change together. It gives every state a root in the new tree. States
+    /// keep their numbers, so nothing else of the search changes. True if there is a new tree.
+    fn reorder(&mut self, learning: &mut Learning, threads: usize) -> bool {
+        let Some(kept) = self.rows.as_mut().filter(|kept| kept.roots.len() == self.history.len()) else { return false };
+        let order = match std::mem::replace(learning, Learning::Over) {
+            Learning::Waits if kept.roots.len() < LEARN_AT => {
+                *learning = Learning::Waits;
+                return false;
+            }
+            Learning::Waits => {
+                let (tree, roots) = (Arc::clone(&kept.tree), kept.roots[..LEARN_FROM].to_vec());
+                let learn = move || tree.better_order(&roots);
+                if threads > 1 {
+                    *learning = std::thread::Builder::new().spawn(learn).map_or(Learning::Over, Learning::Runs);
+                    return false;
+                }
+                learn()
+            }
+            Learning::Runs(thread) if !thread.is_finished() => {
+                *learning = Learning::Runs(thread);
+                return false;
+            }
+            Learning::Runs(thread) => thread.join().ok().flatten(),
+            Learning::Over => return false,
+        };
+        let Some((tree, roots)) = order.and_then(|order| kept.tree.reordered(order, &kept.roots, threads)) else { return false };
+        let mut index = tree::Index::default();
+        if !roots.iter().enumerate().all(|(id, &root)| index.add(root, id, &tree)) {
+            return false;
+        }
+        let old = std::mem::replace(&mut kept.tree, Arc::new(tree));
+        old.read().give_back();
+        (kept.roots, kept.index) = (roots, index);
+        true
+    }
+
+    /// Gives the steps of a share that was out while the tree changed their roots in the new one.
+    fn adopt(&self, share: &mut Share<M::State>) {
+        let (Some(old), Some(kept)) = (share.tree.take(), &self.rows) else { return };
+        if Arc::ptr_eq(&old, &kept.tree) {
+            return;
+        }
+        let old = old.read();
+        let mut room = tree::Room::default();
+        let mut new = kept.tree.reading(&mut room);
+        for event in share.steps.events.iter_mut().flatten() {
+            let What::Ran(ran) = &mut event.what else { continue };
+            // A state that the search had come to has the same number as before.
+            let Some(root) = ran.root.filter(|_| ran.known.is_none()) else { continue };
+            let read = old.read(root).unwrap_or_else(|| replay_diverged());
+            match new.add(read.words(), None) {
+                Some(added) => (ran.root, ran.known) = (Some(added.root), added.known),
+                None => (ran.root, ran.prints) = (None, Some(read.prints())),
+            }
+        }
     }
 
     /// Gives a lean discovery log the fingerprints of each state, summed from its tree, once a state
@@ -2041,7 +2119,7 @@ impl<M: Model> Explorer<M> {
 
     fn common(&self) -> Common<M::State> {
         Common {
-            rows: self.rows.as_ref().map(|kept| (kept.rows.clone(), Arc::clone(&kept.tree))),
+            rows: self.rows.as_ref().map(|kept| kept.rows.clone()),
             symmetry: self.symmetry.clone(),
             processes: self.processes,
             raw: !self.symmetry.is_none() && !self.refinements.is_empty(),
@@ -2093,15 +2171,9 @@ impl<M: Model> Explorer<M> {
                 }
             }
         }
-        share.prints.clear();
-        if !self.history.is_lean() {
-            for id in first..first + count {
-                let record = self.history.record(id)?;
-                share.prints.push((record.hash, record.hash2));
-            }
-        }
         let kept = self.rows.as_ref().expect("the rows are still there");
         share.first = first;
+        share.tree = Some(Arc::clone(&kept.tree));
         share.roots.clear();
         share.roots.extend_from_slice(&kept.roots[first..first + count]);
         Ok(true)
@@ -2522,11 +2594,16 @@ impl<M: Model> Explorer<M> {
         // The share whose states are decided now, and those to hand out again.
         let (mut ready, mut spare) = (Share::default(), Vec::new());
         let (mut asked, mut started) = (0, threads == 1);
+        let mut learning = Learning::Waits;
         while cursor < self.history.len() {
             let current = cursor;
             self.widths.expand(current, self.history.len());
             cursor += 1;
             if current == ready.first + ready.states.len() {
+                if self.reorder(&mut learning, threads) {
+                    // The old tree goes with the last share that has it.
+                    spare.iter_mut().for_each(|share: &mut Share<M::State>| share.tree = None);
+                }
                 asked = asked.max(current);
                 while asked - current <= AHEAD * threads / 2 {
                     let mut share: Share<M::State> = spare.pop().unwrap_or_default();
@@ -2541,7 +2618,8 @@ impl<M: Model> Explorer<M> {
                         started = true;
                     }
                 }
-                if let Some(Sent(expanded)) = flow.take(&mut *expand) {
+                if let Some(Sent(mut expanded)) = flow.take(&mut *expand) {
+                    self.adopt(&mut expanded);
                     spare.push(std::mem::replace(&mut ready, expanded));
                 } else {
                     if self.again.wants(current) {
@@ -2604,7 +2682,7 @@ impl<M: Model> Explorer<M> {
                         if let Some(race) = race {
                             self.race.get_or_insert((race, current, pid));
                         }
-                        let Ran { mut next, raw, judged, prints: (fp, fp2), root, known, sender, spurious } = match what {
+                        let Ran { mut next, raw, judged, prints, root, known, sender, spurious } = match what {
                             What::Ran(ran) => ran,
                             What::Stopped(status) => {
                                 if status == Status::BlockedOnLock && waiting_on_lock.last() != Some(&pid) {
@@ -2647,6 +2725,12 @@ impl<M: Model> Explorer<M> {
                         if root.is_none() {
                             self.fatten(None)?;
                         }
+                        // A lean log keeps no fingerprints.
+                        let (fp, fp2) = match (prints, root) {
+                            (Some(prints), _) => prints,
+                            (None, Some(root)) if known.is_none() && !self.history.is_lean() => self.prints_of(root).unwrap_or_default(),
+                            _ => (0, 0),
+                        };
                         let whole = self.rows.as_ref().filter(|kept| kept.roots.len() == self.history.len());
                         let known = if let Some(known) = known {
                             Some(known as usize)

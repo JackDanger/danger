@@ -58,6 +58,11 @@ pub(super) fn tree_may_take(more: u64) -> bool {
     true
 }
 
+/// Counts what a tree that goes had taken as free again.
+pub(super) fn tree_gave_back(bytes: u64) {
+    TREE_TAKEN.store(TREE_TAKEN.load(Ordering::Relaxed).saturating_sub(bytes), Ordering::Relaxed);
+}
+
 /// What is free now, and out of how much.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Free {
