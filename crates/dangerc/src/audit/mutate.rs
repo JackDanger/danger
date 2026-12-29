@@ -18,6 +18,7 @@ use danger_rt::claims::Status;
 
 use crate::ast::{Only, Program};
 use crate::cli::quoted;
+use crate::formal::control::recent;
 use crate::lexer::{self, Kind, Token};
 use crate::{quick, write_if_changed, Source};
 
@@ -531,6 +532,8 @@ fn mutate(request: &Request) -> Result<(String, u8), String> {
     let equivalent = source.text.lines().filter_map(|l| l.strip_prefix("// equivalent: ")).filter_map(|l| l.split_once(' ')).map(|(s, why)| (s.to_owned(), why.to_owned())).collect();
     let mut base = Base { request, source: &source, cone: Cone::of(&tokens), proved: BTreeSet::new(), equivalent };
     let program = base.program(&source)?;
+    // Beside those of `danger prove`, which asks nothing of any mutant.
+    recent::begin(&source.home.work, &request.file.with_extension("mutants"));
     let (findings, answers) = crate::formal::prove_claims(&source.stem, &source.file, &program, &request.variants);
     if let Some(about) = findings.iter().filter_map(|f| f.subject.as_ref()).find(|about| about.run.is_some()) {
         let why = format!("{} breaks `{}` as it is: {}. A mutant shows something only beside claims that hold", source.display, about.id, about.reason);
@@ -555,6 +558,7 @@ fn mutate(request: &Request) -> Result<(String, u8), String> {
             });
         }
     });
+    recent::end();
     let verdicts: Vec<Verdict> = verdicts.into_inner().unwrap().into_iter().map(|v| v.expect("every mutant is judged")).collect();
     let count = |o: Outcome| verdicts.iter().filter(|v| v.outcome == o).count();
     let counted = verdicts.len() - count(Outcome::Invalid) - count(Outcome::Equivalent);

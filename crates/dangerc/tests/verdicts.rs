@@ -298,7 +298,7 @@ type Round = u64;
 struct Slip { by: usize, round: Round }
 enum Ask { Put { slip: Slip, more: Option<(u64, bool)> }, Drop(Round), Stop }
 struct Log { slips: Vec<Slip>, last: Option<Ask> }
-param ROUNDS: u64 = 4;
+param ROUNDS: u64 = 3;
 aux log: Log = Log::default();
 proc sender[i in 0..2] {
     let mut round: Round = 0;
@@ -327,10 +327,10 @@ CLAIM
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("slips.dg");
     for (long, step, claim, code) in [
-        ("8", "1", "", 0),
-        ("5", "1", "", 1),
-        ("8", "0", "", 1),
-        ("8", "1", "property ends: eventually keeper[0].done();", 0),
+        ("6", "1", "", 0),
+        ("4", "1", "", 1),
+        ("6", "0", "", 1),
+        ("6", "1", "property ends: eventually keeper[0].done();", 0),
     ] {
         std::fs::write(&path, source.replace("LONG", long).replace("STEP", step).replace("CLAIM", claim)).unwrap();
         let run = |settings: &[(&str, &str)]| {

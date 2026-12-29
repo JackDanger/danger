@@ -4,6 +4,9 @@
 //! and a proof opens most of them. The next proof of the same model asks nearly the same again,
 //! even after an edit, and so reads one file instead. A question that nothing was kept for is noted
 //! too, since looking for it costs as much. What is lost here is still on the shelves.
+//!
+//! A second copy lies beside the shelves under the model's file name alone, for the first proof in a
+//! new checkout or build directory, which would else read thousands of files that no cache holds yet.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -11,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::answers::{self, Use};
+use crate::home::Home;
 
 /// The most bytes that a file holds.
 const MOST: usize = 2 * 1024 * 1024;
@@ -22,6 +26,8 @@ const NONE: &str = "-";
 
 struct Recent {
     file: PathBuf,
+    /// Where every checkout of the model finds them.
+    shared: Option<PathBuf>,
     /// What the file held, and where in it the answer to each key is.
     before: String,
     places: HashMap<String, Range<usize>>,
@@ -35,8 +41,10 @@ static RECENT: OnceLock<Recent> = OnceLock::new();
 pub fn begin(work: &Path, model: &Path) {
     if answers::wanted() == Use::On {
         let model = model.canonicalize().unwrap_or_else(|_| model.to_owned());
-        let place = answers::key("recent", &model.display().to_string());
-        let _ = RECENT.set(Recent::read(work.join("recent").join(&place[..PLACES])));
+        let place = |name: String| PathBuf::from("recent").join(&answers::key("recent", &name)[..PLACES]);
+        let shared = Home::find().ok().map(|home| home.shared()).filter(|dir| !dir.starts_with(work));
+        let shared = shared.zip(model.file_name()).map(|(dir, name)| dir.join(place(name.display().to_string())));
+        let _ = RECENT.set(Recent::read(work.join(place(model.display().to_string())), shared));
     }
 }
 
@@ -59,8 +67,9 @@ pub(super) fn note(key: &str, lines: Option<&[String]>) {
 }
 
 impl Recent {
-    fn read(file: PathBuf) -> Recent {
-        let before = std::fs::read_to_string(&file).unwrap_or_default();
+    fn read(file: PathBuf, shared: Option<PathBuf>) -> Recent {
+        let of = |file: &PathBuf| std::fs::read_to_string(file).ok();
+        let before = of(&file).or_else(|| of(shared.as_ref()?)).unwrap_or_default();
         let mut places = HashMap::new();
         let mut at = 0;
         for line in before.split_inclusive('\n') {
@@ -70,7 +79,7 @@ impl Recent {
             }
             at += line.len();
         }
-        Recent { file, before, places, used: Mutex::default() }
+        Recent { file, shared, before, places, used: Mutex::default() }
     }
 
     fn find(&self, key: &str) -> Option<Option<Vec<String>>> {
@@ -112,7 +121,9 @@ impl Recent {
             }
             text.extend([key, " ", rest, "\n"]);
         }
-        answers::replace(&self.file, text.as_bytes());
+        for file in std::iter::once(&self.file).chain(&self.shared) {
+            answers::replace(file, text.as_bytes());
+        }
     }
 }
 
@@ -130,14 +141,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("danger-recent-{}", std::process::id()));
         let file = dir.join("aa");
         let lines = |word: &str| vec![word.to_owned(), "#x00ff".to_owned()];
-        let first = Recent::read(file.clone());
+        let first = Recent::read(file.clone(), None);
         assert_eq!(first.find("one"), None);
         first.note("one", Some(&lines("sat")));
         first.note("one", None);
         first.note("two", None);
         first.note("three", Some(&lines("unsat")));
         first.write();
-        let second = Recent::read(file.clone());
+        let elsewhere = Recent::read(dir.join("bb"), Some(file.clone()));
+        assert_eq!(elsewhere.find("one"), Some(Some(lines("sat"))), "another checkout of the model");
+        let second = Recent::read(file.clone(), None);
         assert_eq!(second.find("one"), Some(Some(lines("sat"))));
         assert_eq!(second.find("two"), Some(None));
         second.note("two", Some(&lines("unknown")));
@@ -145,7 +158,7 @@ mod tests {
         second.write();
         let damaged = std::fs::read_to_string(&file).unwrap().replace("unsat", "sat");
         std::fs::write(&file, damaged).unwrap();
-        let third = Recent::read(file.clone());
+        let third = Recent::read(file.clone(), None);
         assert_eq!(third.find("two"), Some(Some(lines("unknown"))));
         assert_eq!(third.find("three"), None);
         std::fs::remove_file(&file).unwrap();

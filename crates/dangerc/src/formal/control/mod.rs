@@ -40,6 +40,7 @@ use self::infer::{Goal, Offers, Overflow, Plan, Say, Source};
 use self::saved::{command, Book, ByClaim, Fact, Seeds, MOST_FACTS};
 use self::solver::{Halt, Meter, SPENT};
 pub use self::solver::once::remember as remember_answers;
+pub(crate) use self::solver::recent;
 use self::steps::Setup;
 use self::term::Terms;
 use super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
