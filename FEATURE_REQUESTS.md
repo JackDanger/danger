@@ -328,3 +328,32 @@ Where one does not hold yet, the gap is a request below.
 - **Cover goals of the prover and the MIR explorer.** `cover` goals are asked by the explorer of
   `danger check`; the MIR explorer and `danger audit` do not ask them, and `danger prove` cannot say
   that a goal is unreachable. Done when each answers for goals as it does for claims.
+- **Say gave up and work limit apart without reading reasons.** `--verdict` tells `gave_up` from
+  `work_limit` by danger's own words in the reasons of open claims, and a proof that spent its work
+  before it found helper facts still exits 3 without it. Done when the prover keeps a typed cause
+  with each open claim and the JSON carries it, and `--verdict` reads only that.
+- **Keep every write of a model off the checker's stdout.** A check sends a model's `println!` and
+  `print!` to stderr, but `std::io::stdout().write_all(..)` in a model function still reaches the
+  stdout that danger reads. Done when the checker writes its answers to a descriptor of its own.
+- **Help when z3 gives up on a large total step (Track C, 2026-12-29).** `prove --spec Total --cases` at the
+  newengine production shape (SL 95, OW 397) reports "z3 gave up on `overflow` across call(2), call(20)", with
+  2.7M terms in one case, and "next: add a lemma that rules out each counterexample's state". But there is no
+  counterexample state to rule out; the obligation is only too large. Repro: newengine/tot/total_k5prod.dg
+  (sha in NEWENGINE.md §2.11f), DANGER_PROVE_WORK=4e9. Workaround (temporary, named): proof_total_split.dg splits
+  the call by (st[0], inp[0]) into separate actions. Done when the prover says "too large, not refuted", names
+  the largest sub-term (the loop or the call), and can split a case on a word's value by itself (`--split st[0]`).
+- **Spill-to-disk without a hard stop (Track C, 2026-12-29).** `check` with DANGER_STATE_DISK_MB stops at the cap
+  ("INCOMPLETE, 27,262,976 states", tdrop_data) and loses the run. Done when a run can be resumed from its spill
+  on a larger box, or the cap pauses rather than ends (see "resumable checking").
+- **A fault adversary with more than one pending late multi (Track C, 2026-12-29).** newengine env.dg keeps one
+  late-multi record (words 147..171); a second lost multi overwrites the first, so FAULTS = 2 models cannot hold
+  two pending late copies (review B4). Hand-rolled per model. Done when a fault library gives a bounded queue of
+  pending effects with canonical order, so models stop re-implementing it.
+- **Stamp the input's and the binary's sha256 in every verdict (Track C, 2026-12-29).** newengine's ck.sh and
+  reprove.sh now compute sha256 of the input and check DANGER_SHA256 themselves (gate_env.sh, temporary). Done when
+  `check` and `prove` print `input sha256` and `danger sha256` in the verdict (and in --verdict JSON) and refuse a
+  `--expect-sha` mismatch.
+- **Fresh-handle types (Track C, 2026-12-29).** The handle-reuse class has been hit three times in newengine (S3
+  keys, cover's result handle bound to a snapshot object, gc_collect's literal tombstone handle 7). Done when a
+  step function can declare a parameter as a fresh handle and the prover checks that it is never compared equal
+  to, or written over, a handle bound in the step's inputs.

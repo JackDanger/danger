@@ -247,7 +247,7 @@ fn read_result(path: &Path, text: &str) -> std::result::Result<Checked, String> 
     if json.get("command").str() != Some("check") {
         return Err(format!("{}: not the JSON of `danger check --json`", path.display()));
     }
-    let code = json.get("exit_code").text().parse().unwrap_or(-1);
+    let code = crate::verdict::number(json.get("exit_code")).map_or(-1, |c| c as i32);
     Ok((json.get("input").str().map(str::to_owned), json.get("model").str().map(str::to_owned), json.get("variants").strings(), json.get("covered").strings().into_iter().collect(), code))
 }
 

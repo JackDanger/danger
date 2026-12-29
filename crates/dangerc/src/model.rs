@@ -134,7 +134,10 @@ pub fn generated(
     // See `quick.rs`: the same search, already compiled in the runtime.
     out.push_str("#![allow(unexpected_cfgs)]\n#[cfg(not(danger_quick))]\nuse danger_rt::check as __check;\n#[cfg(danger_quick)]\nuse danger_rt::check::erased::check as __check;\n");
     out.push_str("use danger_rt::{Invariant as __Invariant, LeadsTo as __LeadsTo, Pid, Refinement as __Refinement, RefinementOf as __RefinementOf, Sender, Status as __Status, Transition as __Transition};\n");
-    out.push_str("macro_rules! log { ($($t:tt)*) => {} }\n\n");
+    out.push_str("macro_rules! log { ($($t:tt)*) => {} }\n");
+    // What the program prints goes to stderr: the checker's stdout holds only its own answers, which
+    // `danger` and scripts read, so no `println!` of a model can write a verdict line.
+    out.push_str("macro_rules! println { ($($t:tt)*) => { ::std::eprintln!($($t)*) } }\nmacro_rules! print { ($($t:tt)*) => { ::std::eprint!($($t)*) } }\n\n");
     out.push_str(&gen::rust_items(program, Only::Model));
     out.push_str(&gen::envelope(program, symbols));
     out.push_str(&gen::pid_module(program));
@@ -310,14 +313,14 @@ pub fn generated(
     for r in &program.refinements {
         let spec = program.specs.iter().find(|s| s.name == r.spec).expect("sema checked the spec");
         if spec.actions.iter().any(|a| a.fair.is_some()) {
-            writeln!(out, "            println!(\"refines {0}: checked for safety only; {0}'s fairness is not checked against the program\");", r.spec).unwrap();
+            writeln!(out, "            ::std::println!(\"refines {0}: checked for safety only; {0}'s fairness is not checked against the program\");", r.spec).unwrap();
         }
     }
     if tracked {
         let weak: Vec<&str> = symbols.weak.iter().filter(|w| !symbols.havoc.contains(*w)).map(String::as_str).collect();
         writeln!(
             out,
-            "            println!(\"weak orderings on {}: a pass needs every race in every explored execution to be between two seqcst accesses (DRF-SC), which makes the program robust\");",
+            "            ::std::println!(\"weak orderings on {}: a pass needs every race in every explored execution to be between two seqcst accesses (DRF-SC), which makes the program robust\");",
             weak.join(", ")
         )
         .unwrap();

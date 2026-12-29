@@ -115,6 +115,9 @@ a saved proof. With --check it means every saved proof.
   --gates          Run each `expect [V] => proved C` or `unproved C` whose model
                    and spec these options select, with exactly these options
                    and the expect's variants: a bug variant must stay unproved
+  --verdict        Print one object with the verdict, and exit with its own code:
+                   0 pass, 1 violated, 2 incomplete, 3 refused, 4 invalid,
+                   5 gave up (z3 answered unknown), 6 spent the work limit
   --json           Print one JSON object
   --brief          The same, cut to what is left to do
 
@@ -280,6 +283,9 @@ Model options
   --gates           Run each `expect` whose model and spec these options select,
                     once, with exactly these options and the expect's variants,
                     and compare its answer with the verdict (also for prove)
+  --verdict         Print one object with the verdict and exit with its own code:
+                    0 pass, 1 violated, 2 incomplete, 3 refused, 4 invalid,
+                    5 gave up, 6 work limit (also for prove and test)
   --allow-slow-storage
                     Go on when reading older states back from disk has
                     taken over a minute and most of the time. The
@@ -478,7 +484,7 @@ rustc, tree and update. Use danger help build for compiler selection.",
         "demo" => "See a lost update in the bundled counter model.\n\nUsage: danger demo [--trace | --source]\n\n  --trace    Show the complete failing schedule\n  --source   Print the exact .dg source without compiling it\n\nThe demo succeeds when the atomic variant passes and the racy one fails.",
         "example" => "Browse bundled Danger models or save one to edit.\n\nUsage: danger example [NAME] [--path | -o FILE]\n\n  danger example                       List models\n  danger example counter               Print the source\n  danger example counter --path        Print the installed source path\n  danger example counter -o count.dg   Create a new file without overwriting\n  danger test count.dg                 Check all its expectations",
         "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--probe] [--json]\n\nChecks the runtime and tools for the current project. Rattle projects\nrequire Rattle. For Cargo, use --backend rattle to require that compiler\nor --backend rustc for Rust. By default this checks\nlocal configuration only. Add --probe to contact the Rattle host and\ncheck the compiler, libraries and optional tools without sending source.",
-        "emit" => "Write the native Rust or Go (--go) program and model checker.\n\nUsage: danger emit FILE.dg [--go] [--model NAME] [--variant NAME] [-o PATH]\n       danger emit FILE.dg --functions [-o PATH]\n       danger emit FILE.dg --records rust|cpp [--namespace NAME] [-o PATH]\n\nPrints the generated crate directory (Rust) or .go file path (--go).\nDANGER_TARGET_DIR selects the cache root.\n\n--functions writes one Rust file with the program's params, variants (as\nCargo features), constants, types and functions, and no runtime, process or\nderive the source does not write, for a crate that calls the decisions the\nprover checked. A function only a model can run (choose, log!) is left out.\nIt prints the file to stdout, or writes it to -o PATH.\n\n--records writes the layout of every `record` in the file, as Rust or as a C++\nheader: constants, pack, unpack, and a getter and a setter for each field.\n\n  danger emit counter.dg\n  danger emit --go handoff.dg\n  danger emit steps.dg --functions -o src/steps.rs\n  danger emit protocol.dg --records cpp -o layout.h",
+        "emit" => "Write the native Rust or Go (--go) program and model checker.\n\nUsage: danger emit FILE.dg [--go] [--model NAME] [--variant NAME] [-o PATH]\n       danger emit FILE.dg --functions [-o PATH]\n       danger emit FILE.dg --records rust|cpp [--namespace NAME] [-o PATH]\n\nPrints the generated crate directory (Rust) or .go file path (--go).\nDANGER_TARGET_DIR selects the cache root.\n\n--functions writes one Rust file with the program's params, variants (as\nCargo features), constants, types and functions, and no runtime, process or\nderive the source does not write, for a crate that calls the decisions the\nprover checked. A function only a model can run (choose, log!) is left out.\nIt prints the file to stdout, or writes it to -o PATH.\n\n--records writes the layout of every `record` in the file, as Rust or as a C++\nheader: constants, pack, unpack, and a getter and a setter for each field.\n\nThe second line of each such file names the danger binary and the input by\nSHA-256, and `danger emit` writes the same to danger-stamp.txt in the crate.\n\n  danger emit counter.dg\n  danger emit --go handoff.dg\n  danger emit steps.dg --functions -o src/steps.rs\n  danger emit protocol.dg --records cpp -o layout.h",
         "completions" => r#"Print a shell completion script. This command leaves your profile unchanged.
 
 Usage: danger completions <bash|zsh|fish|powershell>

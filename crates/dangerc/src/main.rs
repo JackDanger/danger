@@ -27,6 +27,7 @@ mod interpret;
 mod lexer;
 mod lint;
 mod coverage;
+mod verdict;
 mod messages;
 mod model;
 mod moments;
@@ -376,8 +377,12 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let all: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let gated = matches!(all.first().map(String::as_str), Some("check" | "prove")) && all.iter().take_while(|a| *a != "--").any(|a| a == "--gates");
-    let done = if gated {
+    let done = if gated && verdict::asked(&all) {
+        Err("--verdict and --gates do not go together: a gate's answer is already its verdict".into())
+    } else if gated {
         gates::run(all)
+    } else if verdict::asked(&all) {
+        verdict::run(all)
     } else if args.next().is_some_and(|command| command == interpret::COMMAND) {
         let rest: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
         interpret::main(&rest).map(|()| ExitCode::SUCCESS)
@@ -461,6 +466,18 @@ struct Source {
 }
 
 impl Source {
+    /// Which `danger` emitted a file, and from what: the SHA-256 of this binary and of the input,
+    /// and of the input with what its `use` lines take from other files, when it takes any.
+    fn stamp(&self) -> String {
+        let binary = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| cli::toolchain::sha256_file(&exe)).unwrap_or_else(|why| format!("unknown ({why})"));
+        let input = cli::toolchain::sha256_bytes(self.text.as_bytes());
+        let used = lexer::lex(&self.text).ok().and_then(|tokens| {
+            let resolved = imports::resolve(tokens.clone(), &self.file).ok()?;
+            (lexer::render(&resolved) != lexer::render(&tokens)).then(|| format!("; with its `use`d items, sha256 {}", cli::toolchain::sha256_bytes(lexer::render(&resolved).as_bytes())))
+        });
+        format!("{} binary sha256 {binary}; input {} sha256 {input}{}", version(), self.display, used.unwrap_or_default())
+    }
+
     fn load(file: &Path) -> Result<Source, String> {
         let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
         Source::of_text(file, text)
@@ -1247,6 +1264,11 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
             }
             None => gen::functions(&source.program).map_err(|why| format!("{}: {why}", source.display))?,
         };
+        // The build that wrote the file, and what it read, on its second line.
+        let text = match text.split_once('\n') {
+            Some((first, rest)) => format!("{first}\n// {}\n{rest}", source.stamp()),
+            None => text,
+        };
         match &invocation.output {
             Some(path) => {
                 std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
@@ -1257,9 +1279,14 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         return Ok(ExitCode::SUCCESS);
     }
     if invocation.command != "check" {
+        if let Some(why) = gen::impure_param(&source.program) {
+            return Err(format!("{}: {why}", source.display));
+        }
         let lock = home::lock(&source.crate_dir)?;
         source.generate(invocation.model.as_deref(), invocation.backend.unwrap_or(Backend::Rustc)).map_err(explained)?;
         if invocation.command == "emit" {
+            let stamp = source.crate_dir.join("danger-stamp.txt");
+            std::fs::write(&stamp, format!("{}\n", source.stamp())).map_err(|e| format!("cannot write {}: {e}", stamp.display()))?;
             println!("{}", source.crate_dir.display());
             return Ok(ExitCode::SUCCESS);
         }
