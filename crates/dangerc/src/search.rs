@@ -149,10 +149,15 @@ impl<'s> Checker<'s> {
         Checker { source, model: None, variants: variants.to_vec(), quick: OnceCell::from(draft.to_owned()), optimized: OnceCell::new(), maker: Some(maker) }
     }
 
-    /// Explores one case, with at most `limit` states if there is one.
+    /// Explores one case, with at most `limit` states if there is one. A recorded run is replayed
+    /// long before an optimizer would be done.
     pub(crate) fn explore(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<ExploreOutput, String> {
+        if inv.trace.is_some() && self.optimized.get().is_none() {
+            let binary = self.built(Tier::Quick)?;
+            return Ok(local(&binary, self.source, inv, case, show, limit, None)?.expect("nothing limits its time"));
+        }
         let forgotten = self.quick.get().is_some_and(|draft| !draft.is_file());
-        if self.optimized.get().is_none() && !forgotten && inv.trace.is_none() && !self.long(case).exists() {
+        if self.optimized.get().is_none() && !forgotten && !self.long(case).exists() {
             if let Some(output) = self.quickly(inv, case, show, limit)? {
                 return Ok(output);
             }
