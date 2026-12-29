@@ -49,6 +49,14 @@ enum Plain {
     Eq(T, T),
     Less(T, T),
     AtMost(T, T),
+    /// Of two words of so many bits.
+    SignedLess(T, T, u8),
+    SignedAtMost(T, T, u8),
+    Add(T, T, u8),
+    /// The low bits of a word, or all of them and zeros: so many are left.
+    Low(T, u8),
+    /// A word of so many bits, whose sign fills so many.
+    Signed(T, u8, u8),
     /// Anything else, which [`Terms::value`] looks up.
     Other,
 }
@@ -192,6 +200,16 @@ impl Terms {
                 ("=", [a, b]) if word(*a) && word(*b) => Plain::Eq(*a, *b),
                 ("bvult", [a, b]) => Plain::Less(*a, *b),
                 ("bvule", [a, b]) => Plain::AtMost(*a, *b),
+                (op, [a, rest @ ..]) => match (op, rest, self.sort(*a), sort) {
+                    ("bvslt", [b], Sort::Scalar(Scalar::Bv(w)), _) => Plain::SignedLess(*a, *b, w as u8),
+                    ("bvsle", [b], Sort::Scalar(Scalar::Bv(w)), _) => Plain::SignedAtMost(*a, *b, w as u8),
+                    ("bvadd", [b], _, Sort::Scalar(Scalar::Bv(out))) => Plain::Add(*a, *b, out as u8),
+                    (_, [], Sort::Scalar(Scalar::Bv(w)), Sort::Scalar(Scalar::Bv(out))) if op.starts_with("(_ sign_extend") => {
+                        Plain::Signed(*a, w as u8, out as u8)
+                    }
+                    (_, [], Sort::Scalar(_), Sort::Scalar(Scalar::Bv(out))) if op.starts_with("(_") => Plain::Low(*a, out as u8),
+                    _ => Plain::Other,
+                },
                 _ => Plain::Other,
             },
             _ => Plain::Other,
@@ -1261,6 +1279,17 @@ impl Terms {
             Plain::Eq(a, b) => u64::from(self.word(a, known, pick) == self.word(b, known, pick)),
             Plain::Less(a, b) => u64::from(self.word(a, known, pick) < self.word(b, known, pick)),
             Plain::AtMost(a, b) => u64::from(self.word(a, known, pick) <= self.word(b, known, pick)),
+            Plain::SignedLess(a, b, w) => {
+                let (a, b) = (self.word(a, known, pick), self.word(b, known, pick));
+                u64::from(signed(w.into(), a) < signed(w.into(), b))
+            }
+            Plain::SignedAtMost(a, b, w) => {
+                let (a, b) = (self.word(a, known, pick), self.word(b, known, pick));
+                u64::from(signed(w.into(), a) <= signed(w.into(), b))
+            }
+            Plain::Add(a, b, out) => self.word(a, known, pick).wrapping_add(self.word(b, known, pick)) & mask(out.into()),
+            Plain::Low(a, out) => self.word(a, known, pick) & mask(out.into()),
+            Plain::Signed(a, w, out) => signed(w.into(), self.word(a, known, pick)) as u64 & mask(out.into()),
         };
         known.put_word(t, v);
         v
@@ -1331,19 +1360,7 @@ impl Terms {
             Sort::Scalar(Scalar::Bv(out)) => mask(out),
             _ => 1,
         };
-        if op.starts_with("(_ sign_extend") {
-            return Value::Word(signed(w, x) as u64 & out);
-        }
-        if op.starts_with("(_") {
-            return Value::Word(x & out);
-        }
-        let y = vals[1].word();
-        let (p, q) = (signed(w, x), signed(w, y));
-        let v = match op {
-            "bvslt" => u64::from(p < q),
-            "bvsle" => u64::from(p <= q),
-            _ => fold(op, w, x, y).unwrap_or(if op == "bvudiv" { u64::MAX } else { x }),
-        };
+        let v = fold(op, w, x, vals[1].word()).unwrap_or(if op == "bvudiv" { u64::MAX } else { x });
         Value::Word(v & out)
     }
 }
@@ -1384,6 +1401,51 @@ mod tests {
             _ => terms.not(same),
         };
         terms.ite(holds, a, b)
+    }
+
+    /// The operators that have a form of their own in [`Plain`] mean what Rust's do.
+    #[test]
+    fn plain_operators_have_the_values_of_rust() {
+        let mut terms = Terms::default();
+        let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
+        let sort = |w| Sort::Scalar(Scalar::Bv(w));
+        let (x, y) = (terms.fresh("x", sort(8)), terms.fresh("y", sort(8)));
+        let (long, wide) = (terms.fresh("long", sort(64)), terms.fresh("wide", sort(64)));
+        let app = |terms: &mut Terms, op: &str, args: &[T], sort| terms.add(Node::App(op.into(), args.into()), sort);
+        let truth = Sort::Scalar(Scalar::Bool);
+        let all = [
+            app(&mut terms, "bvadd", &[x, y], sort(8)),
+            app(&mut terms, "bvslt", &[x, y], truth),
+            app(&mut terms, "bvsle", &[x, y], truth),
+            app(&mut terms, "(_ sign_extend 8)", &[x], sort(16)),
+            app(&mut terms, "(_ sign_extend 56)", &[x], sort(64)),
+            app(&mut terms, "(_ zero_extend 56)", &[x], sort(64)),
+            app(&mut terms, "(_ extract 7 0)", &[long], sort(8)),
+            app(&mut terms, "bvadd", &[long, wide], sort(64)),
+            app(&mut terms, "bvslt", &[long, wide], truth),
+            app(&mut terms, "bvsle", &[long, wide], truth),
+        ];
+        assert!(all.iter().all(|t| !matches!(terms.plain[*t as usize], Plain::Other)));
+        for round in 0..2000 {
+            let (a, c) = (dice.roll(256) as u8, dice.roll(u64::MAX));
+            let (b, d) = if round % 4 == 0 { (a, c) } else { (dice.roll(256) as u8, dice.roll(u64::MAX)) };
+            let mut memo = Memo::new(terms.len());
+            [(x, u64::from(a)), (y, u64::from(b)), (long, c), (wide, d)].iter().for_each(|(t, v)| memo.put_word(*t, *v));
+            let found = all.map(|t| terms.word(t, &mut memo, &mut |_| unreachable!("every constant is given")));
+            let right = [
+                u64::from(a.wrapping_add(b)),
+                u64::from((a as i8) < b as i8),
+                u64::from(a as i8 <= b as i8),
+                u64::from(i16::from(a as i8) as u16),
+                i64::from(a as i8) as u64,
+                u64::from(a),
+                u64::from(c as u8),
+                c.wrapping_add(d),
+                u64::from((c as i64) < d as i64),
+                u64::from(c as i64 <= d as i64),
+            ];
+            assert_eq!(found, right);
+        }
     }
 
     /// A read at a symbolic place of an array that stores and `ite`s build from a constant is an
