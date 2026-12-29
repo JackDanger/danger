@@ -21,7 +21,7 @@ use types::proved::Inference;
 use types::{Head, Interner, LangItem, Lifetime, Part, Settings, Sort, Ty};
 use walk::Preorder;
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
     pub(crate) fn settings(&self) -> Settings {
         self.settings
     }
@@ -348,6 +348,13 @@ impl Scope<'_> {
         requires { IsReady self.old types.old }
         ensures { Declares self.old self.new types.old types.new }
     {
+        self.assume_param_unsized_ref(types, 0);
+    }
+
+    pub(crate) fn assume_param_unsized_ref(&mut self, types: &mut Inference, param_index: u32)
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
         if !self.settings().unsized_syntax {
             return;
         }
@@ -355,16 +362,548 @@ impl Scope<'_> {
         if self.items().find_known(target).is_none() {
             return;
         }
-        let self_ty = types.leaf(Head::Parameter(0));
+        let param_ty = types.leaf(Head::Parameter(param_index));
         for fact in self.facts() {
-            if types.head(types.child(fact.bound, 0)) == Head::Parameter(0)
+            if types.head(types.child(fact.bound, 0)) == Head::Parameter(param_index)
                 && self.definitions.implies(fact.trait_id, target)
             {
                 return;
             }
         }
-        let bound = TraitBound::new(self.items(), types, target, &[self_ty]);
+        let bound = TraitBound::new(self.items(), types, target, &[param_ty]);
         self.assume(types, bound);
+    }
+
+    pub(crate) fn assume_assoc_unsized_ref(&mut self, types: &mut Inference, name: &str)
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if !self.settings().unsized_syntax {
+            return;
+        }
+        let Some(open) = &self.open_trait else {
+            return;
+        };
+        let Some(part_idx) = self.definitions.part_named(open.id, name) else {
+            return;
+        };
+        let target = crate::Definitions::unsized_ref_trait_id();
+        if self.items().find_known(target).is_none() {
+            return;
+        }
+        let witness = open.witness;
+        let assoc_ty = types.make(Head::Part(part_idx), &[], &[witness]);
+        for fact in self.facts() {
+            if are_same(types, types.child(fact.bound, 0), assoc_ty)
+                && self.definitions.implies(fact.trait_id, target)
+            {
+                return;
+            }
+        }
+        let bound = TraitBound::new(self.items(), types, target, &[assoc_ty]);
+        self.assume(types, bound);
+    }
+
+    pub(crate) fn assume_param_unsized_box(&mut self, types: &mut Inference, param_index: u32)
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if !self.settings().unsized_syntax {
+            return;
+        }
+        let target = base::ItemId::root("alloc").child("boxed").child("__UnsizedBox");
+        if self.items().find_known(target).is_none() {
+            return;
+        }
+        let param_ty = types.leaf(Head::Parameter(param_index));
+        for fact in self.facts() {
+            if types.head(types.child(fact.bound, 0)) == Head::Parameter(param_index)
+                && self.definitions.implies(fact.trait_id, target)
+            {
+                return;
+            }
+        }
+        let bound = TraitBound::new(self.items(), types, target, &[param_ty]);
+        self.assume(types, bound);
+    }
+
+    pub(crate) fn assume_unsized_ref_for_param_bounds(
+        &mut self,
+        types: &mut Inference,
+        name: &str,
+        bounds: syntax::List<'a, syntax::Bound<'a>>,
+    ) -> crate::error::Outcome<()>
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(());
+        }
+        let Some(idx) = self.parameter_named(name) else {
+            return Ok(());
+        };
+        if !self.maybe_sized.contains(&idx) {
+            return Ok(());
+        }
+        for i in 0..bounds.len() {
+            if let syntax::Bound::Trait {
+                is_optional: false,
+                path,
+                ..
+            } = bounds.element(i)
+                && let Ok(tr) = self.trait_named(path)
+                && self.definitions.is_unsized_ref_trait(tr.id())
+            {
+                self.assume_param_unsized_ref(types, idx);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assume_unsized_ref_for_bounds(
+        &mut self,
+        types: &mut Inference,
+        bounds: syntax::List<'a, syntax::Bound<'a>>,
+    ) -> crate::error::Outcome<()>
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if !self.settings().unsized_syntax
+            || (self.maybe_sized.is_empty() && self.open_trait.is_none())
+        {
+            return Ok(());
+        }
+        for i in 0..bounds.len() {
+            if let syntax::Bound::Trait {
+                is_optional: false,
+                path,
+                ..
+            } = bounds.element(i)
+            {
+                self.assume_unsized_ref_for_path(types, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assume_unsized_ref_for_predicates(
+        &mut self,
+        types: &mut Inference,
+        predicates: syntax::List<'a, syntax::Predicate<'a>>,
+    ) -> crate::error::Outcome<()>
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if !self.settings().unsized_syntax
+            || (self.maybe_sized.is_empty() && self.open_trait.is_none())
+        {
+            return Ok(());
+        }
+        for i in 0..predicates.len() {
+            if let syntax::Predicate::Bounded { bounds, .. } = predicates.element(i) {
+                self.assume_unsized_ref_for_bounds(types, bounds)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assume_unsized_ref_for_path(
+        &mut self,
+        types: &mut Inference,
+        path: syntax::Path<'a>,
+    ) -> crate::error::Outcome<()>
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if !self.settings().unsized_syntax
+            || (self.maybe_sized.is_empty() && self.open_trait.is_none())
+        {
+            return Ok(());
+        }
+        let segs = path.segments();
+        if segs.len() == 0 {
+            return Ok(());
+        }
+        let last = segs.element(segs.len() - 1);
+        match last.arguments() {
+            syntax::SegmentArguments::Fn { inputs, output }
+            | syntax::SegmentArguments::LevelFn { inputs, output, .. } => {
+                for i in 0..inputs.len() {
+                    self.assume_unsized_ref_for_type(types, inputs.element(i), false)?;
+                }
+                if let Some(out) = output {
+                    self.assume_unsized_ref_for_type(types, out, false)?;
+                }
+                return Ok(());
+            }
+            syntax::SegmentArguments::Angle(_) => {}
+            syntax::SegmentArguments::None => return Ok(()),
+        }
+        let syntax::SegmentArguments::Angle(args) = last.arguments() else {
+            return Ok(());
+        };
+        let Ok(crate::names::Target::Item(id)) =
+            self.whole_path(path, crate::names::Namespace::Types)
+        else {
+            return Ok(());
+        };
+        if self.open_trait.as_ref().is_some_and(|o| o.id == id) {
+            return Ok(());
+        }
+        let Some(target_item) = self.items().find_known(id) else {
+            return Ok(());
+        };
+        if matches!(target_item.kind(), types::ItemKind::Trait(_))
+            && self.definitions.check_finished(id).is_err()
+        {
+            if self.open_trait.is_some() {
+                return Ok(());
+            }
+            return Err((path.span(), crate::Error::Unavailable));
+        }
+        let target_item = if matches!(target_item.kind(), types::ItemKind::Trait(_)) {
+            self.items()
+                .find_known(self.items().trait_with_bounds(id))
+                .unwrap_or(target_item)
+        } else {
+            target_item
+        };
+        let unsized_ref = crate::Definitions::unsized_ref_trait_id();
+        let unsized_box = base::ItemId::root("alloc").child("boxed").child("__UnsizedBox");
+        let table = target_item.own_table();
+        let mut pos = 1usize;
+        for i in 0..args.len() {
+            if let syntax::GenericArgument::Type(arg) = args.element(i) {
+                let param_idx = if crate::scope::is_self(arg) && self.open_trait.is_some() {
+                    Some(0u32)
+                } else if let syntax::TypeKind::Path(ap) = arg.kind()
+                    && let Some(ident) = ap.as_ident()
+                    && let Some(idx) = self.parameter_named(ident.as_str())
+                    && self.maybe_sized.contains(&idx)
+                {
+                    Some(idx)
+                } else {
+                    None
+                };
+                if let Some(idx) = param_idx {
+                    for param in target_item.generics().parameters() {
+                        if let types::Parameter::Witness(bound) = *param
+                            && table.has(bound)
+                            && table
+                                .children_at(bound)
+                                .first()
+                                .is_some_and(|&s| table.head_at(s) == Head::Parameter(pos as u32))
+                        {
+                            if matches!(table.head_at(bound), Head::Bound { trait_id, .. } if self.definitions.implies(trait_id, unsized_ref)) {
+                                self.assume_param_unsized_ref(types, idx);
+                            }
+                            if matches!(table.head_at(bound), Head::Bound { trait_id, .. } if self.definitions.implies(trait_id, unsized_box)) {
+                                self.assume_param_unsized_ref(types, idx);
+                                self.assume_param_unsized_box(types, idx);
+                            }
+                        }
+                    }
+                    if let types::ItemKind::Trait(tr) = target_item.kind() {
+                        for part in tr.parts() {
+                            if let types::Part::Witness(bound) = *part
+                                && table.has(bound)
+                                && table
+                                    .children_at(bound)
+                                    .first()
+                                    .is_some_and(|&s| table.head_at(s) == Head::Parameter(pos as u32))
+                            {
+                                if matches!(table.head_at(bound), Head::Bound { trait_id, .. } if self.definitions.implies(trait_id, unsized_ref)) {
+                                    self.assume_param_unsized_ref(types, idx);
+                                }
+                                if matches!(table.head_at(bound), Head::Bound { trait_id, .. } if self.definitions.implies(trait_id, unsized_box)) {
+                                    self.assume_param_unsized_ref(types, idx);
+                                    self.assume_param_unsized_box(types, idx);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut pos_needs_unsized_ref = false;
+                    for param in target_item.generics().parameters() {
+                        if let types::Parameter::Witness(bound) = *param
+                            && table.has(bound)
+                            && table
+                                .children_at(bound)
+                                .first()
+                                .is_some_and(|&s| table.head_at(s) == Head::Parameter(pos as u32))
+                            && matches!(table.head_at(bound), Head::Bound { trait_id, .. } if self.definitions.implies(trait_id, unsized_ref))
+                        {
+                            pos_needs_unsized_ref = true;
+                        }
+                    }
+                    if let types::ItemKind::Trait(tr) = target_item.kind() {
+                        for part in tr.parts() {
+                            if let types::Part::Witness(bound) = *part
+                                && table.has(bound)
+                                && table
+                                    .children_at(bound)
+                                    .first()
+                                    .is_some_and(|&s| table.head_at(s) == Head::Parameter(pos as u32))
+                                && matches!(table.head_at(bound), Head::Bound { trait_id, .. } if self.definitions.implies(trait_id, unsized_ref))
+                            {
+                                pos_needs_unsized_ref = true;
+                            }
+                        }
+                    }
+                    if pos_needs_unsized_ref {
+                        self.assume_unsized_ref_for_nested_params(types, arg);
+                    }
+                    self.assume_unsized_ref_for_type(types, arg, false)?;
+                }
+                pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn assume_unsized_ref_for_nested_params(
+        &mut self,
+        types: &mut Inference,
+        written: syntax::Type<'a>,
+    )
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        match written.kind() {
+            syntax::TypeKind::Path(path) => {
+                if let Some(ident) = path.as_ident()
+                    && let Some(idx) = self.parameter_named(ident.as_str())
+                    && self.maybe_sized.contains(&idx)
+                    && self.definitions.has_any_bare_slice_str_impl()
+                {
+                    self.assume_param_unsized_ref(types, idx);
+                    return;
+                }
+                let segs = path.segments();
+                for s in 0..segs.len() {
+                    if let syntax::SegmentArguments::Angle(args) = segs.element(s).arguments() {
+                        for i in 0..args.len() {
+                            if let syntax::GenericArgument::Type(arg) = args.element(i) {
+                                self.assume_unsized_ref_for_nested_params(types, arg);
+                            }
+                        }
+                    }
+                }
+            }
+            syntax::TypeKind::Reference { target, .. }
+            | syntax::TypeKind::Pointer { target, .. } => {
+                self.assume_unsized_ref_for_nested_params(types, target);
+            }
+            syntax::TypeKind::Tuple(elems) => {
+                for i in 0..elems.len() {
+                    self.assume_unsized_ref_for_nested_params(types, elems.element(i));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn assume_unsized_ref_for_type(
+        &mut self,
+        types: &mut Inference,
+        written: syntax::Type<'a>,
+        wait_for_local: bool,
+    ) -> crate::error::Outcome<()>
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if !self.settings().unsized_syntax
+            || (self.maybe_sized.is_empty() && self.open_trait.is_none())
+        {
+            return Ok(());
+        }
+        match written.kind() {
+            syntax::TypeKind::Pointer { target, .. } => {
+                if let syntax::TypeKind::Path(path) = target.kind()
+                    && let Some(ident) = path.as_ident()
+                    && let Some(idx) = self.parameter_named(ident.as_str())
+                    && self.maybe_sized.contains(&idx)
+                    && self.definitions.has_any_bare_slice_str_impl()
+                {
+                    self.assume_param_unsized_ref(types, idx);
+                } else if let syntax::TypeKind::Path(path) = target.kind()
+                    && path.qualifier().is_none()
+                    && path.segments().len() == 2
+                    && path.segments().element(0).name().as_str() == "Self"
+                    && let Some(open) = &self.open_trait
+                    && let Some(part_idx) = self
+                        .definitions
+                        .part_named(open.id, path.segments().element(1).name().as_str())
+                    && self.definitions.part_is_unsized_ref(open.id, part_idx)
+                {
+                    let target_trait = crate::Definitions::unsized_ref_trait_id();
+                    if self.items().find_known(target_trait).is_some() {
+                        let witness = open.witness;
+                        let assoc_ty = types.make(Head::Part(part_idx), &[], &[witness]);
+                        let already = self.facts().iter().any(|f| {
+                            are_same(types, types.child(f.bound, 0), assoc_ty)
+                                && self.definitions.implies(f.trait_id, target_trait)
+                        });
+                        if !already {
+                            let bound =
+                                TraitBound::new(self.items(), types, target_trait, &[assoc_ty]);
+                            self.assume(types, bound);
+                        }
+                    }
+                } else {
+                    self.assume_unsized_ref_for_type(types, target, wait_for_local)?;
+                }
+            }
+            syntax::TypeKind::Reference { target, .. } => {
+                self.assume_unsized_ref_for_type(types, target, wait_for_local)?;
+            }
+            syntax::TypeKind::Tuple(elems) => {
+                for i in 0..elems.len() {
+                    self.assume_unsized_ref_for_type(types, elems.element(i), wait_for_local)?;
+                }
+            }
+            syntax::TypeKind::Slice(inner) | syntax::TypeKind::Array { element: inner, .. } => {
+                self.assume_unsized_ref_for_type(types, inner, wait_for_local)?;
+            }
+            syntax::TypeKind::Path(path) => {
+                if let Some(qual) = path.qualifier() {
+                    self.assume_unsized_ref_for_type(types, qual.ty(), wait_for_local)?;
+                    if let Some(q_trait) = qual.as_trait() {
+                        self.assume_unsized_ref_for_path(types, q_trait)?;
+                    }
+                }
+                let segs = path.segments();
+                if segs.len() == 0 {
+                    return Ok(());
+                }
+                let last = segs.element(segs.len() - 1);
+                let syntax::SegmentArguments::Angle(args) = last.arguments() else {
+                    return Ok(());
+                };
+                let mut type_args = Vec::new();
+                for i in 0..args.len() {
+                    if let syntax::GenericArgument::Type(arg) = args.element(i) {
+                        type_args.push(arg);
+                    }
+                }
+                if type_args.is_empty() {
+                    return Ok(());
+                }
+                let target_id = match self.whole_path(path, crate::names::Namespace::Types) {
+                    Ok(crate::names::Target::Item(id)) => Some(id),
+                    _ => None,
+                };
+                if let Some(id) = target_id {
+                    if self.items().find_known(id).is_none() && wait_for_local {
+                        for &arg in &type_args {
+                            if let syntax::TypeKind::Path(ap) = arg.kind()
+                                && let Some(ident) = ap.as_ident()
+                                && let Some(idx) = self.parameter_named(ident.as_str())
+                                && self.maybe_sized.contains(&idx)
+                            {
+                                return Err((written.span(), crate::Error::Unavailable));
+                            }
+                        }
+                    }
+                    let is_non_null = self.items().lang(LangItem::NonNull) == Some(id)
+                        && self.definitions.has_any_bare_slice_str_impl();
+                    let box_id = base::ItemId::root("alloc").child("boxed").child("Box");
+                    let is_box = self.alias_form_origin(id).unwrap_or(id) == box_id
+                        && self.definitions.has_any_bare_slice_str_impl();
+                    let is_phantom = self.items().lang(LangItem::PhantomData) == Some(id)
+                        && self.definitions.has_any_bare_slice_str_impl();
+                    let unsized_ref = crate::Definitions::unsized_ref_trait_id();
+                    let unsized_box = base::ItemId::root("alloc").child("boxed").child("__UnsizedBox");
+                    for (pos, &arg) in type_args.iter().enumerate() {
+                        let direct_param = if crate::scope::is_self(arg) && self.open_trait.is_some()
+                        {
+                            Some(0u32)
+                        } else if let syntax::TypeKind::Path(ap) = arg.kind()
+                            && let Some(ident) = ap.as_ident()
+                            && let Some(idx) = self.parameter_named(ident.as_str())
+                            && self.maybe_sized.contains(&idx)
+                        {
+                            Some(idx)
+                        } else {
+                            None
+                        };
+                        if let Some(idx) = direct_param {
+                            if is_non_null && pos == 0 {
+                                self.assume_param_unsized_ref(types, idx);
+                            } else if is_box
+                                && pos == 0
+                                && self.facts().iter().any(|f| {
+                                    types.head(types.child(f.bound, 0)) == Head::Parameter(idx)
+                                        && self.definitions.implies(f.trait_id, unsized_ref)
+                                })
+                            {
+                                self.assume_param_unsized_box(types, idx);
+                            } else if wait_for_local
+                                && is_phantom
+                                && pos == 0
+                                && !self.facts().iter().any(|f| {
+                                    types.head(types.child(f.bound, 0)) == Head::Parameter(idx)
+                                        && self.items().lang(LangItem::Drop) != Some(f.trait_id)
+                                        && !self.definitions.implies(f.trait_id, unsized_ref)
+                                })
+                            {
+                                self.assume_param_unsized_ref(types, idx);
+                            } else if let Some(target_item) = self.items().find_known(id) {
+                                let table = target_item.own_table();
+                                for param in target_item.generics().parameters() {
+                                    if let types::Parameter::Witness(bound) = *param
+                                        && table.has(bound)
+                                        && table
+                                            .children_at(bound)
+                                            .first()
+                                            .is_some_and(|&s| table.head_at(s) == Head::Parameter(pos as u32))
+                                    {
+                                        if matches!(table.head_at(bound), Head::Bound { trait_id, .. } if self.definitions.implies(trait_id, unsized_ref)) {
+                                            self.assume_param_unsized_ref(types, idx);
+                                        }
+                                        if matches!(table.head_at(bound), Head::Bound { trait_id, .. } if self.definitions.implies(trait_id, unsized_box)) {
+                                            self.assume_param_unsized_ref(types, idx);
+                                            self.assume_param_unsized_box(types, idx);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if self.items().lang(LangItem::PhantomData) == Some(id) {
+                        } else if self.definitions.has_any_bare_slice_str_impl()
+                            && self.open_trait.is_none()
+                            && !self.definitions.forms.is_origin(id)
+                            && !self.items().find(id).is_some_and(|it| {
+                                it.is_in_library() || matches!(it.kind(), types::ItemKind::Alias(_))
+                            })
+                            && let syntax::TypeKind::Reference { target, .. } = arg.kind()
+                            && let syntax::TypeKind::Path(ap) = target.kind()
+                            && let Some(ident) = ap.as_ident()
+                            && let Some(idx) = self.parameter_named(ident.as_str())
+                            && self.maybe_sized.contains(&idx)
+                            && !self.facts().iter().any(|f| {
+                                types.head(types.child(f.bound, 0)) == Head::Parameter(idx)
+                                    && self.items().lang(LangItem::Drop) != Some(f.trait_id)
+                                    && self.items().find(f.trait_id).is_some_and(|it| {
+                                        it.is_in_library()
+                                            && !self.definitions.implies(f.trait_id, unsized_ref)
+                                    })
+                            })
+                        {
+                            self.assume_param_unsized_ref(types, idx);
+                        } else {
+                            self.assume_unsized_ref_for_type(types, arg, wait_for_local)?;
+                        }
+                    }
+                } else {
+                    for &arg in &type_args {
+                        self.assume_unsized_ref_for_type(types, arg, wait_for_local)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// In the Rust dialect, `T: 'static` implies `T: Any` (which needs a `Spelled` witness).

@@ -275,6 +275,12 @@ fn check_overlap(
         return Ok(());
     }
 
+    if trait_id == ItemId::root("core").child("slice").child("__UnsizedRef")
+        || trait_id == ItemId::root("alloc").child("boxed").child("__UnsizedBox")
+    {
+        return Ok(());
+    }
+
     // A blanket impl is in its trait's module, so every other impl of the trait sees it.
     let mut room = Vec::new();
     let near = impls.for_header(trait_id, item.table(), header, &mut room);
@@ -284,6 +290,7 @@ fn check_overlap(
             && !makes_redundant(items, trait_id, rival, item)
             && !is_drop_guard_overlap(items, trait_id, rival, item)
             && !is_unsized_ref_disjoint(items, (item, header), (rival, rival_header))
+            && !is_unsized_marker_vs_sized_blanket((item, header), (rival, rival_header))
             && !is_dyn_auto_trait_duplicate(rival, item)
             && solver.may_both_hold(inference, trait_id, (item, header), (rival, rival_header))
         {
@@ -293,50 +300,98 @@ fn check_overlap(
     check_not_fallback(solver, inference, item, trait_id, header)
 }
 
-fn is_unsized_ref_projection(items: &Items, table: &types::Table, ty: Ty) -> Option<bool> {
+fn unsized_ref_projection_kind(items: &Items, table: &types::Table, ty: Ty) -> Option<u8> {
     if !table.has(ty) {
         return None;
     }
-    let Head::Part(types::FAMILY_TYPE) = table.head_at(ty) else {
-        return None;
-    };
-    let &witness = table.children_at(ty).first()?;
-    if !table.has(witness) {
-        return None;
-    }
-    let Head::Apply(index) = table.head_at(witness) else {
-        return None;
-    };
     let unsized_ref = ItemId::root("core").child("slice").child("__UnsizedRef");
     let tr = items.find_known(unsized_ref)?;
     let ItemKind::Trait(tr_def) = tr.kind() else {
         return None;
     };
-    let &types::Part::Family(fam_id) = tr_def.parts().get(index as usize)? else {
+    let Head::Part(part_idx) = table.head_at(ty) else {
         return None;
     };
-    if fam_id == unsized_ref.child("Ref") {
-        Some(false)
-    } else if fam_id == unsized_ref.child("Mut") {
-        Some(true)
-    } else {
-        None
+    if part_idx == types::FAMILY_TYPE {
+        let &witness = table.children_at(ty).first()?;
+        if !table.has(witness) {
+            return None;
+        }
+        let Head::Apply(index) = table.head_at(witness) else {
+            return None;
+        };
+        let &types::Part::Family(fam_id) = tr_def.parts().get(index as usize)? else {
+            return None;
+        };
+        if fam_id == unsized_ref.child("Ref") {
+            return Some(0);
+        }
+        if fam_id == unsized_ref.child("Mut") {
+            return Some(1);
+        }
+        return None;
     }
+    if let Some(types::Part::Type(name)) = tr_def.parts().get(part_idx as usize) {
+        match name.as_str() {
+            "NonNullPtr" => return Some(2),
+            "ConstPtr" => return Some(3),
+            "MutPtr" => return Some(4),
+            _ => {}
+        }
+    }
+    let unsized_box = ItemId::root("alloc").child("boxed").child("__UnsizedBox");
+    if let Some(ub_tr) = items
+        .find_known(items.trait_with_bounds(unsized_box))
+        .or_else(|| items.find_known(unsized_box))
+        && let ItemKind::Trait(ub_def) = ub_tr.kind()
+        && let Some(types::Part::Type(name)) = ub_def.parts().get(part_idx as usize)
+        && name.as_str() == "Boxed"
+        && let Some(&witness) = table.children_at(ty).first()
+        && table.has(witness)
+    {
+        return Some(5);
+    }
+    None
 }
 
-fn is_named_non_unsized_ref(items: &Items, table: &types::Table, ty: Ty, is_mut: bool) -> bool {
+fn is_disjoint_from_unsized_ref(items: &Items, table: &types::Table, ty: Ty, kind: u8) -> bool {
     if !table.has(ty) {
         return false;
     }
-    let Head::Named(id) = table.head_at(ty) else {
-        return false;
-    };
-    let lang = items.find(id).and_then(|it| it.lang());
-    if is_mut {
-        !matches!(lang, Some(LangItem::MutSlice))
-            && id != ItemId::root("core").child("str").child("MutStr")
-    } else {
-        !matches!(lang, Some(LangItem::RefSlice | LangItem::RefStr))
+    if let Some(other_kind) = unsized_ref_projection_kind(items, table, ty) {
+        return other_kind != kind;
+    }
+    match table.head_at(ty) {
+        Head::Parameter(_) | Head::Part(_) | Head::Unknown(_) => false,
+        Head::Reference(types::Access::Shared) => kind != 0,
+        Head::Reference(types::Access::Unique) => kind != 1,
+        Head::Pointer { is_mutable: false } => kind != 3,
+        Head::Pointer { is_mutable: true } => kind != 4,
+        Head::Named(id) => {
+            let lang = items.find(id).and_then(|it| it.lang());
+            let ptr_mod = ItemId::root("core").child("ptr");
+            match kind {
+                0 => !matches!(lang, Some(LangItem::RefSlice | LangItem::RefStr)),
+                1 => {
+                    !matches!(lang, Some(LangItem::MutSlice))
+                        && id != ItemId::root("core").child("str").child("MutStr")
+                }
+                2 => {
+                    !matches!(lang, Some(LangItem::NonNull))
+                        && id != ptr_mod.child("NonNullSlice")
+                        && id != ptr_mod.child("NonNullStr")
+                }
+                3 | 4 => true,
+                5 => {
+                    let box_mod = ItemId::root("alloc").child("boxed");
+                    id != box_mod.child("Box")
+                        && id != box_mod.child("BoxSlice")
+                        && id != box_mod.child("BoxStr")
+                }
+                _ => false,
+            }
+        }
+        _ => true,
     }
 }
 
@@ -352,13 +407,13 @@ fn is_unsized_ref_disjoint(
     let (ca, cb) = (ta.children_at(first.1), tb.children_at(second.1));
     let n = ca.len().min(cb.len());
     for i in 0..n {
-        if let Some(is_mut) = is_unsized_ref_projection(items, ta, ca[i])
-            && is_named_non_unsized_ref(items, tb, cb[i], is_mut)
+        if let Some(kind) = unsized_ref_projection_kind(items, ta, ca[i])
+            && is_disjoint_from_unsized_ref(items, tb, cb[i], kind)
         {
             return true;
         }
-        if let Some(is_mut) = is_unsized_ref_projection(items, tb, cb[i])
-            && is_named_non_unsized_ref(items, ta, ca[i], is_mut)
+        if let Some(kind) = unsized_ref_projection_kind(items, tb, cb[i])
+            && is_disjoint_from_unsized_ref(items, ta, ca[i], kind)
         {
             return true;
         }
@@ -367,13 +422,13 @@ fn is_unsized_ref_disjoint(
         if ta.has(ca[0]) && ta.has(ca[1]) && ta.head_at(ca[0]) == ta.head_at(ca[1])
             && matches!(ta.head_at(ca[0]), Head::Parameter(_))
         {
-            if let Some(is_mut) = is_unsized_ref_projection(items, tb, cb[1])
-                && is_named_non_unsized_ref(items, tb, cb[0], is_mut)
+            if let Some(kind) = unsized_ref_projection_kind(items, tb, cb[1])
+                && is_disjoint_from_unsized_ref(items, tb, cb[0], kind)
             {
                 return true;
             }
-            if let Some(is_mut) = is_unsized_ref_projection(items, tb, cb[0])
-                && is_named_non_unsized_ref(items, tb, cb[1], is_mut)
+            if let Some(kind) = unsized_ref_projection_kind(items, tb, cb[0])
+                && is_disjoint_from_unsized_ref(items, tb, cb[1], kind)
             {
                 return true;
             }
@@ -381,13 +436,13 @@ fn is_unsized_ref_disjoint(
         if tb.has(cb[0]) && tb.has(cb[1]) && tb.head_at(cb[0]) == tb.head_at(cb[1])
             && matches!(tb.head_at(cb[0]), Head::Parameter(_))
         {
-            if let Some(is_mut) = is_unsized_ref_projection(items, ta, ca[1])
-                && is_named_non_unsized_ref(items, ta, ca[0], is_mut)
+            if let Some(kind) = unsized_ref_projection_kind(items, ta, ca[1])
+                && is_disjoint_from_unsized_ref(items, ta, ca[0], kind)
             {
                 return true;
             }
-            if let Some(is_mut) = is_unsized_ref_projection(items, ta, ca[0])
-                && is_named_non_unsized_ref(items, ta, ca[1], is_mut)
+            if let Some(kind) = unsized_ref_projection_kind(items, ta, ca[0])
+                && is_disjoint_from_unsized_ref(items, ta, ca[1], kind)
             {
                 return true;
             }
@@ -400,6 +455,51 @@ fn is_unsized_ref_disjoint(
 /// local empty `trait MustNotImplDrop {}` with `impl<T: Drop> MustNotImplDrop for T {}` and
 /// `impl MustNotImplDrop for Projected {}`. Because every type implements `Drop` in Rattle, allow
 /// this overlap iff the concrete type has no written `Drop` impl.
+fn is_unsized_marker_vs_sized_blanket(first: (&Item, Ty), second: (&Item, Ty)) -> bool {
+    let slice_marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+    let str_marker = ItemId::root("core").child("slice").child("__UnsizedStr");
+    let unsized_ref = ItemId::root("core").child("slice").child("__UnsizedRef");
+    let is_marker = |item: &Item, h: Ty| {
+        let t = item.table();
+        t.has(h)
+            && t.children_at(h).first().is_some_and(|&s| {
+                t.has(s)
+                    && matches!(
+                        t.head_at(s),
+                        Head::Named(id) if id == slice_marker || id == str_marker
+                    )
+            })
+    };
+    let is_sized_param = |item: &Item, h: Ty| {
+        let t = item.table();
+        t.has(h)
+            && t.children_at(h).first().is_some_and(|&s| {
+                if !t.has(s) {
+                    return false;
+                }
+                let Head::Parameter(idx) = t.head_at(s) else {
+                    return false;
+                };
+                !item.generics().parameters().iter().any(|p| {
+                    matches!(
+                        p,
+                        types::Parameter::Witness(b)
+                            if t.has(*b)
+                                && t.children_at(*b)
+                                    .first()
+                                    .is_some_and(|&bs| t.head_at(bs) == Head::Parameter(idx))
+                                && matches!(
+                                    t.head_at(*b),
+                                    Head::Bound { trait_id, .. } if trait_id == unsized_ref
+                                )
+                    )
+                })
+            })
+    };
+    (is_marker(first.0, first.1) && is_sized_param(second.0, second.1))
+        || (is_marker(second.0, second.1) && is_sized_param(first.0, first.1))
+}
+
 fn is_drop_guard_overlap(items: &Items, trait_id: ItemId, rival: &Item, item: &Item) -> bool
     requires { IsTrait items.now trait_id }
 {

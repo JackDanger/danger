@@ -485,10 +485,14 @@ impl Rewriter<'_> {
             }
             super::files::reads_another();
             if self.emitted_macro_stubs.insert(ident.clone()) {
-                if let Some(package) = self.direct_bang_proc_macro(crate_name, &original) {
+                if let Some((package, kind)) = self.direct_proc_macro(crate_name, &original) {
                     let key = super::host::digest(&[package]);
+                    let target = match kind {
+                        MacroKind::Derive => format!("derive:{original}"),
+                        _ => original.clone(),
+                    };
                     out.push_str(&format!(
-                        "#[macro_export] #[doc(hidden)] macro_rules! {ident} {{ ($($__t:tt)*) => {{ builtin # proc_macro {key:?} {original:?} }}; }}\n"
+                        "#[macro_export] #[doc(hidden)] macro_rules! {ident} {{ ($($__t:tt)*) => {{ builtin # proc_macro {key:?} {target:?} }}; }}\n"
                     ));
                 } else {
                     out.push_str(&format!("#[macro_export] #[doc(hidden)] macro_rules! {ident} {{ () => {{}}; }}\n"));
@@ -498,18 +502,16 @@ impl Rewriter<'_> {
         out
     }
 
-    fn direct_bang_proc_macro(&self, crate_name: &str, macro_name: &str) -> Option<&str> {
+    fn direct_proc_macro(&self, crate_name: &str, macro_name: &str) -> Option<(&str, MacroKind)> {
         for (distance, package) in self.scope.reach.get(crate_name)? {
             if *distance != 0 {
                 continue;
             }
             if let Some(mc) = self.macros.get(package) {
-                if mc
-                    .definitions
-                    .iter()
-                    .any(|def| def.kind == MacroKind::Bang && def.name == macro_name)
-                {
-                    return Some(package.as_str());
+                for def in &mc.definitions {
+                    if matches!(def.kind, MacroKind::Bang | MacroKind::Derive) && def.name == macro_name {
+                        return Some((package.as_str(), def.kind));
+                    }
                 }
             }
         }

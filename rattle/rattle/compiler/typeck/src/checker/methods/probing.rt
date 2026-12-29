@@ -548,6 +548,9 @@ impl<'src> Checker<'src> {
         let Owner::Impl(id) = method.signature.owner() else {
             return true;
         };
+        if self.disjoint_inherent_unsized_ref(id, ty) {
+            return false;
+        }
         if inherited_count(method.item) == 0
             || method.item.is_in_library()
             || (in_scope.is_empty() && self.candidate(LangItem::Deref, ty).is_none())
@@ -555,6 +558,113 @@ impl<'src> Checker<'src> {
             return true;
         }
         !self.cx.fails_impl(id, ty)
+    }
+
+    fn disjoint_inherent_unsized_ref(&self, impl_id: ItemId, receiver: Ty) -> bool
+        requires { HasTy self.now.cx receiver }
+    {
+        let Some(impl_item) = self.cx.items().find_known(impl_id) else {
+            return false;
+        };
+        let types::ItemKind::Impl(header) = impl_item.kind() else {
+            return false;
+        };
+        let table = impl_item.own_table();
+        let impl_self = header.self_ty();
+        let ur_id = ItemId::root("core").child("slice").child("__UnsizedRef");
+        let Some(ur_item) = self.cx.items().find_known(ur_id) else {
+            return false;
+        };
+        let types::ItemKind::Trait(ur_tr) = ur_item.kind() else {
+            return false;
+        };
+        let mut walk = walk::Preorder::new((impl_self, receiver));
+        while let Some((pat, act)) = walk.next() {
+            if !table.has(pat) {
+                continue;
+            }
+            let act = self.cx.resolve(act);
+            let pat_kind = if table.head_at(pat) == Head::Part(types::FAMILY_TYPE)
+                && let Some(&apply) = table.children_at(pat).first()
+                && let Head::Apply(fam_idx) = table.head_at(apply)
+                && let Some(&types::Part::Family(fam_id)) = ur_tr.parts().get(fam_idx as usize)
+            {
+                if fam_id == ur_id.child("Ref") {
+                    Some(false)
+                } else if fam_id == ur_id.child("Mut") {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let act_kind = if self.cx.head(act) == Head::Part(types::FAMILY_TYPE)
+                && let Some(&apply) = self.cx.children(act).first()
+                && let Head::Apply(fam_idx) = self.cx.head(apply)
+                && let Some(&types::Part::Family(fam_id)) = ur_tr.parts().get(fam_idx as usize)
+            {
+                if fam_id == ur_id.child("Ref") {
+                    Some(false)
+                } else if fam_id == ur_id.child("Mut") {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(p_mut) = pat_kind {
+                let fits = match self.cx.head(act) {
+                    Head::Unknown(_) => true,
+                    Head::Part(_) => act_kind.map_or(true, |a_mut| a_mut == p_mut),
+                    Head::Reference(Access::Shared) => !p_mut,
+                    Head::Reference(Access::Unique) => p_mut,
+                    Head::Named(id) => {
+                        if !p_mut {
+                            self.cx.lang(LangItem::RefSlice) == Some(id)
+                                || self.cx.lang(LangItem::RefStr) == Some(id)
+                        } else {
+                            self.cx.lang(LangItem::MutSlice) == Some(id)
+                                || id == ItemId::root("core").child("str").child("MutStr")
+                        }
+                    }
+                    _ => false,
+                };
+                if !fits {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(a_mut) = act_kind {
+                let fits = match table.head_at(pat) {
+                    Head::Parameter(_) => true,
+                    Head::Reference(Access::Shared) => !a_mut,
+                    Head::Reference(Access::Unique) => a_mut,
+                    Head::Named(id) => {
+                        if !a_mut {
+                            self.cx.lang(LangItem::RefSlice) == Some(id)
+                                || self.cx.lang(LangItem::RefStr) == Some(id)
+                        } else {
+                            self.cx.lang(LangItem::MutSlice) == Some(id)
+                                || id == ItemId::root("core").child("str").child("MutStr")
+                        }
+                    }
+                    _ => false,
+                };
+                if !fits {
+                    return true;
+                }
+                continue;
+            }
+            if table.head_at(pat) == self.cx.head(act) {
+                let (pc, ac) = (table.children_at(pat), self.cx.children(act));
+                if pc.len() == ac.len() {
+                    walk.enter_pairs(pc, ac);
+                }
+            }
+        }
+        false
     }
 
     fn doubt_inherent(&mut self, method: Method, ty: Ty)

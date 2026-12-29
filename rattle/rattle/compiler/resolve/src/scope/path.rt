@@ -381,13 +381,37 @@ impl<'a> Scope<'a> {
         if !self.settings().unsized_syntax {
             return Ok(None);
         }
-        if matches!(path.subject.kind(), TypeKind::Path(p) if p.as_ident().is_some_and(|id| id.as_str() == "str"))
-            && let Some(ref_str) = self.items().known_lang(LangItem::RefStr)
-        {
-            let ty = types.make(Head::Named(ref_str), &[Lifetime::Static], &[]);
-            return Ok(Some(self.after_qualified_type(types, path, Reading::AsType, ty)?));
+        let is_unsized_ref = self
+            .whole_path(path.as_trait, Namespace::Types)
+            .ok()
+            .and_then(|t| match t {
+                Target::Item(id) => Some(id),
+                _ => None,
+            })
+            .is_some_and(|id| self.definitions.is_unsized_ref_trait(id));
+        if matches!(path.subject.kind(), TypeKind::Path(p) if p.as_ident().is_some_and(|id| id.as_str() == "str")) {
+            if is_unsized_ref {
+                let marker = base::ItemId::root("core").child("slice").child("__UnsizedStr");
+                if self.items().find_known(marker).is_some() {
+                    let u8_ty = types.leaf(Head::Scalar(types::Scalar::Int(types::IntTy::U8)));
+                    let ty = types.make(Head::Named(marker), &[], &[u8_ty]);
+                    return Ok(Some(self.after_qualified_type(types, path, Reading::AsType, ty)?));
+                }
+            }
+            if let Some(ref_str) = self.items().known_lang(LangItem::RefStr) {
+                let ty = types.make(Head::Named(ref_str), &[Lifetime::Static], &[]);
+                return Ok(Some(self.after_qualified_type(types, path, Reading::AsType, ty)?));
+            }
         }
         if let TypeKind::Slice(elem_written) = path.subject.kind() {
+            if is_unsized_ref {
+                let marker = base::ItemId::root("core").child("slice").child("__UnsizedSlice");
+                if self.items().find_known(marker).is_some() {
+                    let elem = self.ty(types, elem_written)?;
+                    let ty = types.make(Head::Named(marker), &[], &[elem]);
+                    return Ok(Some(self.after_qualified_type(types, path, Reading::AsType, ty)?));
+                }
+            }
             let is_mut = self
                 .whole_path(path.as_trait, Namespace::Types)
                 .ok()
@@ -584,6 +608,10 @@ impl<'a> Scope<'a> {
             return done(box_ty);
         }
 
+        if let Some(ptr_ty) = self.try_unsized_non_null_or_box(types, written, segment)? {
+            return done(ptr_ty);
+        }
+
         let (item, shape) = self.in_form(written, segment)?;
         let owner = match item.kind() {
             ItemKind::Type(_) => Owner::Type(item),
@@ -746,6 +774,56 @@ impl<'a> Scope<'a> {
             &mut arguments,
         )?;
         Ok(Some(expanded))
+    }
+
+    fn try_unsized_non_null_or_box(
+        &mut self,
+        types: &mut Inference,
+        written: &'a Item,
+        segment: Segment<'a>,
+    ) -> Outcome<Option<Ty>>
+        requires ready { IsReady self.old types.old }
+        requires item { IsOneOf (items_of self.old) written.now }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(None);
+        }
+        let is_non_null = written.lang() == Some(LangItem::NonNull);
+        let box_id = base::ItemId::root("alloc").child("boxed").child("Box");
+        let origin_id = self.alias_form_origin(written.id()).unwrap_or(written.id());
+        let is_box = origin_id == box_id;
+        if !is_non_null && !is_box {
+            return Ok(None);
+        }
+        let syntax::SegmentArguments::Angle(args) = segment.arguments() else {
+            return Ok(None);
+        };
+        let mut type_arg = None;
+        let mut type_count = 0usize;
+        for index in 0..args.len() {
+            if let syntax::GenericArgument::Type(arg) = args.element(index) {
+                type_count += 1;
+                if type_count == 1 {
+                    type_arg = Some(arg);
+                }
+            }
+        }
+        if type_count != 1 {
+            return Ok(None);
+        }
+        let Some(arg) = type_arg else {
+            return Ok(None);
+        };
+        let Some(target_ty) = self.unsized_ref_ptr_target_ty(types, arg) else {
+            return Ok(None);
+        };
+        if is_non_null {
+            self.unsized_ref_part(types, segment.name().span(), target_ty, "NonNullPtr")
+        } else {
+            self.unsized_box_of(types, segment.name().span(), target_ty)
+        }
     }
 
     fn try_box_custom_dst(

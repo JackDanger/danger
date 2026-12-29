@@ -468,7 +468,42 @@ pub(super) fn declare_generics<'a>(
     ensures { Declares scope.old scope.new types.old types.new }
 {
     let bounds = declare_parameters(scope, types, entry, written)?;
+    if scope.settings().unsized_syntax && !scope.definitions().is_library() {
+        for g_idx in 0..written.generics().len() {
+            if let syntax::GenericKind::Type { bounds: g_bounds, .. } =
+                written.generics().element(g_idx).kind()
+            {
+                scope.assume_unsized_ref_for_bounds(types, g_bounds)?;
+            }
+        }
+        scope.assume_unsized_ref_for_predicates(types, written.predicates())?;
+        for index in 0..written.parameters().len() {
+            if let syntax::Parameter::Pattern { pattern, ty: Some(param_ty) } =
+                written.parameters().element(index)
+                && !matches!(
+                    pattern.kind(),
+                    syntax::PatternKind::Path(p) if matches!(p.as_ident(), Some(n) if n.as_str() == "self")
+                )
+                && !matches!(
+                    pattern.kind(),
+                    syntax::PatternKind::Binding { name, .. } if name.as_str() == "self"
+                )
+            {
+                scope.assume_unsized_ref_for_type(types, param_ty, false)?;
+            }
+        }
+        if let Some(result) = written.result() {
+            scope.assume_unsized_ref_for_type(types, result, false)?;
+        }
+    }
     let later = scope.assume_most(types, bounds)?;
+    if scope.settings().unsized_syntax
+        && !scope.definitions().is_library()
+        && let Some(result) = written.result()
+        && type_mentions_box(result)
+    {
+        scope.assume_unsized_ref_for_type(types, result, false)?;
+    }
     scope.assume_after_drops(types, written.name().span(), later)?;
     if may_add_bounds(scope, entry) {
         if scope.own_count() > 0 {
@@ -875,4 +910,41 @@ fn binds_only_a_level(written: syntax::Function<'_>) -> bool {
         }
     }
     true
+}
+
+fn type_mentions_box(ty: syntax::Type<'_>) -> bool {
+    match ty.kind() {
+        syntax::TypeKind::Path(path) => {
+            let segs = path.segments();
+            if segs.len() == 0 {
+                return false;
+            }
+            let last = segs.element(segs.len() - 1);
+            if last.name().as_str() == "Box" {
+                return true;
+            }
+            if let syntax::SegmentArguments::Angle(args) = last.arguments() {
+                for i in 0..args.len() {
+                    if let syntax::GenericArgument::Type(arg) = args.element(i)
+                        && type_mentions_box(arg)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        syntax::TypeKind::Tuple(elems) => {
+            for i in 0..elems.len() {
+                if type_mentions_box(elems.element(i)) {
+                    return true;
+                }
+            }
+            false
+        }
+        syntax::TypeKind::Reference { target, .. } | syntax::TypeKind::Pointer { target, .. } => {
+            type_mentions_box(target)
+        }
+        _ => false,
+    }
 }

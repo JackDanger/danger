@@ -60,15 +60,78 @@ impl<'src> Checker<'src> {
         let mut all_given = SmallVec::new();
         let allow_unsized = self.cx.settings().unsized_syntax;
         for position in 0..own.len() {
-            let (const_type, ty, _param_index) = own.as_slice()[position];
+            let (const_type, ty, param_index) = own.as_slice()[position];
             let argument = written.get(prefix.saturating_add(position));
-            self.take_argument(span, argument, const_type, ty, allow_unsized, &mut all_given)?;
+            let wants_unsized_ref = allow_unsized
+                && self.method_param_is_unsized_ref(method, param_index);
+            self.take_argument(
+                span,
+                argument,
+                const_type,
+                ty,
+                allow_unsized,
+                wants_unsized_ref,
+                &mut all_given,
+            )?;
         }
         self.cx
             .method_as_written(method, types, all_given.as_slice())
     }
 
-    /// Gives it to the parameter whose argument is `ty`, and adds it to `taken`.
+    fn method_param_is_unsized_ref(&self, method: &Item, param_index: u32) -> bool {
+        let unsized_ref = base::ItemId::root("core").child("slice").child("__UnsizedRef");
+        let table = method.own_table();
+        let params = method.generics().parameters();
+        for param in params {
+            if let Parameter::Witness(bound) = *param
+                && table.has(bound)
+                && let types::Head::Bound { trait_id, .. } = table.head_at(bound)
+                && table
+                    .children_at(bound)
+                    .first()
+                    .is_some_and(|&s| table.head_at(s) == types::Head::Parameter(param_index))
+                && self.trait_implies(trait_id, unsized_ref)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn trait_implies(&self, trait_id: base::ItemId, target: base::ItemId) -> bool {
+        if trait_id == target {
+            return true;
+        }
+        let mut stack = vec![trait_id];
+        let mut seen = Vec::new();
+        while let Some(cur) = stack.pop() {
+            if seen.contains(&cur) {
+                continue;
+            }
+            seen.push(cur);
+            if let Some(item) = self.cx.items().find_known(cur)
+                && let types::ItemKind::Trait(tr) = item.kind()
+            {
+                let t = item.own_table();
+                for part in tr.parts() {
+                    if let types::Part::Witness(b) = *part
+                        && t.has(b)
+                        && let types::Head::Bound { trait_id: sup, .. } = t.head_at(b)
+                        && t.children_at(b)
+                            .first()
+                            .is_some_and(|&s| t.head_at(s) == types::Head::Parameter(0))
+                    {
+                        if sup == target {
+                            return true;
+                        }
+                        stack.push(sup);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn take_argument(
         &mut self,
         span: Span,
@@ -76,12 +139,13 @@ impl<'src> Checker<'src> {
         const_type: Option<Scalar>,
         ty: Ty,
         allow_unsized: bool,
+        wants_unsized_ref: bool,
         taken: &mut SmallVec<Ty>,
     ) -> Option<()>
         requires { HasTy self.old.cx ty × HasTys self.old.cx taken.old }
         ensures { Grows self.old.cx self.new.cx × HasTys self.new.cx taken.new }
     {
-        let given = match (const_type, written) {
+        let mut given = match (const_type, written) {
             (Some(scalar), Some(argument)) => self.resolve_const_argument(argument, scalar),
             (_, Some(syntax::GenericArgument::Type(argument))) if allow_unsized => {
                 self.resolve_type_or_unsized(argument)
@@ -92,6 +156,31 @@ impl<'src> Checker<'src> {
                 return None;
             }
         };
+        if wants_unsized_ref {
+            let resolved = self.cx.resolve(given);
+            if let types::Head::Named(id) = self.cx.head(resolved) {
+                if self.cx.lang(types::LangItem::RefSlice) == Some(id)
+                    && let Some(&elem) = self.cx.children(resolved).first()
+                {
+                    let marker = base::ItemId::root("core")
+                        .child("slice")
+                        .child("__UnsizedSlice");
+                    if self.cx.items().find_known(marker).is_some() {
+                        given = self.cx.make(types::Head::Named(marker), &[], &[elem]);
+                    }
+                } else if self.cx.lang(types::LangItem::RefStr) == Some(id) {
+                    let marker = base::ItemId::root("core")
+                        .child("slice")
+                        .child("__UnsizedStr");
+                    if self.cx.items().find_known(marker).is_some() {
+                        let u8_ty = self
+                            .cx
+                            .make(types::Head::Scalar(types::Scalar::Int(types::IntTy::U8)), &[], &[]);
+                        given = self.cx.make(types::Head::Named(marker), &[], &[u8_ty]);
+                    }
+                }
+            }
+        }
         self.cx.unify(ty, given);
         taken.push(given);
         Some(())

@@ -278,6 +278,49 @@ fn assume_parts<'a>(
     ensures { Declares scope.old scope.new types.old types.new }
 {
     let bounds = scope.without_relaxed_types(types, pending);
+    if scope.settings().unsized_syntax && !scope.definitions().is_library() {
+        for g_idx in 0..written.generics().len() {
+            if let syntax::GenericKind::Type { bounds: g_bounds, .. } =
+                written.generics().element(g_idx).kind()
+            {
+                scope.assume_unsized_ref_for_bounds(types, g_bounds)?;
+            }
+        }
+        scope.assume_unsized_ref_for_bounds(types, written.supertraits())?;
+        scope.assume_unsized_ref_for_predicates(types, written.predicates())?;
+        for m_idx in 0..written.members().len() {
+            if let Written::TypeAlias {
+                name: assoc_name,
+                bounds: assoc_bounds,
+                ..
+            } = written.members().element(m_idx).kind()
+            {
+                scope.assume_unsized_ref_for_bounds(types, assoc_bounds)?;
+                let has_maybe_sized = (0..assoc_bounds.len()).any(|bi| {
+                    matches!(
+                        assoc_bounds.element(bi),
+                        Bound::Trait { is_optional: true, .. }
+                    )
+                });
+                let has_non_unsized_bound = (0..assoc_bounds.len()).any(|bi| {
+                    if let Bound::Trait { is_optional: false, path, .. } = assoc_bounds.element(bi)
+                        && let Ok(tr) = scope.trait_named(path)
+                    {
+                        !scope.definitions().is_unsized_ref_trait(tr.id())
+                            && !scope.definitions().has_bare_slice_str_impl(tr.name())
+                    } else {
+                        false
+                    }
+                });
+                if has_maybe_sized
+                    && !has_non_unsized_bound
+                    && scope.definitions().has_any_bare_slice_str_impl()
+                {
+                    scope.assume_assoc_unsized_ref(types, assoc_name.as_str());
+                }
+            }
+        }
+    }
     let later = scope.assume_most(types, bounds)?;
     scope.assume_after_drops(types, written.name().span(), later)?;
     at(written.name().span(), scope.assume_drops(types))?;
@@ -285,12 +328,60 @@ fn assume_parts<'a>(
     if trait_uses_self_type_id(written) {
         scope.assume_self_spelled(types);
     }
-    if trait_is_unsized_ref(written)
+    if (trait_is_unsized_ref(written)
         && scope
             .definitions()
-            .has_only_slice_str_impls(written.name().as_str())
+            .has_only_slice_str_impls(written.name().as_str()))
+        || (scope.settings().unsized_syntax
+            && !scope.definitions().is_library()
+            && scope
+                .definitions()
+                .has_bare_slice_str_impl(written.name().as_str())
+            && trait_uses_unsized_ptr_or_mut_ref(
+                written,
+                supertraits_are_unsized_ref(scope, written),
+            ))
     {
         scope.assume_self_unsized_ref(types);
+    }
+    if scope.settings().unsized_syntax
+        && !scope.definitions().is_library()
+        && scope
+            .definitions()
+            .has_bare_slice_str_impl(written.name().as_str())
+        && trait_uses_box_self(written)
+    {
+        scope.assume_param_unsized_box(types, 0);
+    }
+    if scope.settings().unsized_syntax && !scope.definitions().is_library() {
+        for index in 0..written.members().len() {
+            match written.members().element(index).kind() {
+                Written::Function(function) => {
+                    for p_idx in 0..function.parameters().len() {
+                        if let syntax::Parameter::Pattern { pattern, ty: Some(param_ty) } =
+                            function.parameters().element(p_idx)
+                            && !matches!(
+                                pattern.kind(),
+                                syntax::PatternKind::Path(p) if matches!(p.as_ident(), Some(n) if n.as_str() == "self")
+                            )
+                            && !matches!(
+                                pattern.kind(),
+                                syntax::PatternKind::Binding { name, .. } if name.as_str() == "self"
+                            )
+                        {
+                            scope.assume_unsized_ref_for_type(types, param_ty, false)?;
+                        }
+                    }
+                    if let Some(result) = function.result() {
+                        scope.assume_unsized_ref_for_type(types, result, false)?;
+                    }
+                }
+                Written::Const { ty, .. } => {
+                    scope.assume_unsized_ref_for_type(types, ty, false)?;
+                }
+                _ => {}
+            }
+        }
     }
     at(written.name().span(), scope.assume_drops_in_parts(types))?;
     if has_code(written) {
@@ -322,6 +413,197 @@ fn trait_uses_self_type_id(written: syntax::Trait<'_>) -> bool {
         }
     }
     false
+}
+
+fn has_only_sized_methods(written: syntax::Trait<'_>) -> bool {
+    for index in 0..written.members().len() {
+        let Written::Function(function) = written.members().element(index).kind() else {
+            return false;
+        };
+        let mut self_is_sized = false;
+        for pi in 0..function.predicates().len() {
+            if let syntax::Predicate::Bounded {
+                subject: syntax::GenericArgument::Type(subj_ty),
+                bounds,
+                ..
+            } = function.predicates().element(pi)
+                && crate::scope::is_self(subj_ty)
+            {
+                for bi in 0..bounds.len() {
+                    if let Bound::Trait {
+                        is_optional: false,
+                        path,
+                        ..
+                    } = bounds.element(bi)
+                        && path.segments().len() > 0
+                        && path
+                            .segments()
+                            .element(path.segments().len() - 1)
+                            .name()
+                            .as_str()
+                            == "Sized"
+                    {
+                        self_is_sized = true;
+                    }
+                }
+            }
+        }
+        if !self_is_sized {
+            return false;
+        }
+    }
+    true
+}
+
+fn supertraits_are_unsized_ref<'a>(scope: &mut Scope<'a>, written: syntax::Trait<'a>) -> bool {
+    for index in 0..written.supertraits().len() {
+        if let Bound::Trait { path, .. } = written.supertraits().element(index) {
+            let Ok(supertrait) = scope.trait_named(path) else {
+                return false;
+            };
+            if !scope.definitions().is_unsized_ref_trait(supertrait.id()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn trait_uses_unsized_ptr_or_mut_ref(
+    written: syntax::Trait<'_>,
+    all_supers_unsized: bool,
+) -> bool {
+    let mut has_shared_receiver = false;
+    let mut has_mut_receiver = false;
+    for index in 0..written.members().len() {
+        let Written::Function(function) = written.members().element(index).kind() else {
+            continue;
+        };
+        if let Some(result) = function.result()
+            && !matches!(
+                result.kind(),
+                syntax::TypeKind::Reference { target, .. } if crate::scope::is_self(target)
+            )
+            && type_uses_unsized_ptr_or_mut_self(result)
+        {
+            return true;
+        }
+        for p_idx in 0..function.parameters().len() {
+            match function.parameters().element(p_idx) {
+                syntax::Parameter::Receiver { access, .. } => {
+                    if access.is_mutable() {
+                        has_mut_receiver = true;
+                    } else {
+                        has_shared_receiver = true;
+                    }
+                }
+                syntax::Parameter::Pattern { pattern, ty: Some(param_ty) }
+                    if !matches!(
+                        pattern.kind(),
+                        syntax::PatternKind::Path(p) if matches!(p.as_ident(), Some(n) if n.as_str() == "self")
+                    ) && !matches!(
+                        pattern.kind(),
+                        syntax::PatternKind::Binding { name, .. } if name.as_str() == "self"
+                    ) && type_uses_unsized_ptr_or_mut_self(param_ty) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    has_shared_receiver && has_mut_receiver && all_supers_unsized
+}
+
+fn type_uses_unsized_ptr_or_mut_self(ty: syntax::Type<'_>) -> bool {
+    match ty.kind() {
+        syntax::TypeKind::Pointer { target, .. } => crate::scope::is_self(target),
+        syntax::TypeKind::Reference { access, target, .. } => {
+            (access.is_mutable() && crate::scope::is_self(target))
+                || type_uses_unsized_ptr_or_mut_self(target)
+        }
+        syntax::TypeKind::Tuple(elems) => {
+            for i in 0..elems.len() {
+                if type_uses_unsized_ptr_or_mut_self(elems.element(i)) {
+                    return true;
+                }
+            }
+            false
+        }
+        syntax::TypeKind::Path(path) => {
+            let segs = path.segments();
+            if segs.len() == 0 {
+                return false;
+            }
+            let last = segs.element(segs.len() - 1);
+            let name = last.name().as_str();
+            if let syntax::SegmentArguments::Angle(args) = last.arguments() {
+                for i in 0..args.len() {
+                    if let syntax::GenericArgument::Type(arg) = args.element(i) {
+                        if matches!(name, "NonNull" | "Box" | "Maybe" | "Ptr" | "PtrInner")
+                            && crate::scope::is_self(arg)
+                        {
+                            return true;
+                        }
+                        if type_uses_unsized_ptr_or_mut_self(arg) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn trait_uses_box_self(written: syntax::Trait<'_>) -> bool {
+    for index in 0..written.members().len() {
+        let Written::Function(function) = written.members().element(index).kind() else {
+            continue;
+        };
+        if let Some(result) = function.result()
+            && type_uses_box_self(result)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn type_uses_box_self(ty: syntax::Type<'_>) -> bool {
+    match ty.kind() {
+        syntax::TypeKind::Path(path) => {
+            let segs = path.segments();
+            if segs.len() == 0 {
+                return false;
+            }
+            let last = segs.element(segs.len() - 1);
+            let name = last.name().as_str();
+            if let syntax::SegmentArguments::Angle(args) = last.arguments() {
+                for i in 0..args.len() {
+                    if let syntax::GenericArgument::Type(arg) = args.element(i) {
+                        if name == "Box" && crate::scope::is_self(arg) {
+                            return true;
+                        }
+                        if type_uses_box_self(arg) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        syntax::TypeKind::Tuple(elems) => {
+            for i in 0..elems.len() {
+                if type_uses_box_self(elems.element(i)) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn trait_is_unsized_ref(written: syntax::Trait<'_>) -> bool {

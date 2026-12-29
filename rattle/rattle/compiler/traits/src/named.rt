@@ -170,14 +170,87 @@ impl<'a> Solver<'a> {
         ensures goals { AddsGoals inference.new.table next.old next.new }
         ensures has { IfSome result (HasFound inference.new.table) }
     {
+        let witness = inference.resolve(witness);
         let wanted = trait_in(inference.head(bound))?;
         let (Head::Impl(id), children) = inference.node(witness) else {
-            let assumed = self.assumed_by(inference, witness, next)?;
-            return if assumed.trait_id() == wanted {
-                Some(assumed.apply(inference, bound))
-            } else {
-                None
-            };
+            if let Some(assumed) = self.assumed_by(inference, witness, next) {
+                if assumed.trait_id() != wanted {
+                    return None;
+                }
+                if wanted == ItemId::root("core").child("slice").child("__UnsizedRef")
+                    && let Some(&b_self) = inference.children(bound).first()
+                {
+                    let mut unwrapped = inference.resolve(b_self);
+                    let mut did_unwrap = false;
+                    for _ in 0..8 {
+                        unwrapped = inference.resolve(unwrapped);
+                        let Head::Named(w_id) = inference.head(unwrapped) else {
+                            break;
+                        };
+                        let Some(w_item) = self.items().find(w_id) else {
+                            break;
+                        };
+                        let types::ItemKind::Type(def) = w_item.kind() else {
+                            break;
+                        };
+                        if !def.is_transparent()
+                            || def.is_enum()
+                            || def.variants().len() != 1
+                            || def.variants()[0].fields().len() != 1
+                        {
+                            break;
+                        }
+                        let field_ty = def.variants()[0].fields()[0].ty();
+                        let w_table = w_item.own_table();
+                        if !w_table.has(field_ty) {
+                            break;
+                        }
+                        let next_ty = match w_table.head_at(field_ty) {
+                            Head::Parameter(idx) => {
+                                let Some(&ch) = inference.children(unwrapped).get(idx as usize)
+                                else {
+                                    break;
+                                };
+                                ch
+                            }
+                            Head::Part(part_idx) => {
+                                let Some(&ch) = w_table.children_at(field_ty).first() else {
+                                    break;
+                                };
+                                let Head::Parameter(w_idx) = w_table.head_at(ch) else {
+                                    break;
+                                };
+                                let Some(&w_arg) =
+                                    inference.children(unwrapped).get(w_idx as usize)
+                                else {
+                                    break;
+                                };
+                                inference.make(Head::Part(part_idx), &[], &[w_arg])
+                            }
+                            _ => break,
+                        };
+                        unwrapped = inference.resolve(next_ty);
+                        did_unwrap = true;
+                    }
+                    if did_unwrap {
+                        let inner_bound = inference.make(
+                            Head::Bound {
+                                trait_id: wanted,
+                                binds: 0,
+                                has_self: true,
+                            },
+                            &[],
+                            &[unwrapped],
+                        );
+                        let inner_applied = assumed.apply(inference, inner_bound);
+                        if !matches!(inner_applied, Found::Nothing) {
+                            return Some(inner_applied);
+                        }
+                    }
+                }
+                return Some(assumed.apply(inference, bound));
+            }
+            return None;
         };
 
         let arguments = SmallVec::from_slice(children);
@@ -190,12 +263,62 @@ impl<'a> Solver<'a> {
             inference.note_named_impl();
         }
 
+        let sized_ref = ItemId::root("core").child("slice").child("__SizedRef");
+        let is_sized_ref_trait = trait_id == ItemId::root("core").child("slice").child("__UnsizedRef")
+            || trait_id == ItemId::root("alloc").child("boxed").child("__UnsizedBox");
         for index in 0..argument_count(inference, bound) {
             let written = *item.table().children_at(header).get(index)?;
-            let expected = inference.instantiate(item.table(), written, arguments.as_slice(), next);
+            let mut expected =
+                inference.instantiate(item.table(), written, arguments.as_slice(), next);
+            if index == 0
+                && is_sized_ref_trait
+                && inference.head(expected) == Head::Named(sized_ref)
+                && let Some(&inner) = inference.children(expected).first()
+            {
+                expected = inner;
+            }
             let actual = *inference.children(bound).get(index)?;
             if !inference.unify(expected, actual) {
-                return None;
+                let mut ok = false;
+                if index == 0 && is_sized_ref_trait {
+                    let mut unwrapped = actual;
+                    for _ in 0..8 {
+                        unwrapped = inference.resolve(unwrapped);
+                        let Head::Named(w_id) = inference.head(unwrapped) else {
+                            break;
+                        };
+                        let Some(w_item) = self.items().find(w_id) else {
+                            break;
+                        };
+                        let types::ItemKind::Type(def) = w_item.kind() else {
+                            break;
+                        };
+                        if !def.is_transparent()
+                            || def.is_enum()
+                            || def.variants().len() != 1
+                            || def.variants()[0].fields().len() != 1
+                        {
+                            break;
+                        }
+                        let field_ty = def.variants()[0].fields()[0].ty();
+                        if !w_item.own_table().has(field_ty)
+                            || w_item.own_table().head_at(field_ty) != Head::Parameter(0)
+                        {
+                            break;
+                        }
+                        let Some(&child) = inference.children(unwrapped).first() else {
+                            break;
+                        };
+                        unwrapped = child;
+                        if inference.unify(expected, unwrapped) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    return None;
+                }
             }
         }
         if !self.recalls_bounds(inference, witness) {

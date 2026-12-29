@@ -74,6 +74,76 @@ impl<'src> Checker<'src> {
     }
 
     /// A top-down hint for a method's receiver when the method preserves a type argument (e.g. `Result::map_err`).
+    fn try_unsized_non_null_method(
+        &mut self,
+        site: Site<'src>,
+        method: syntax::Segment<'src>,
+        place: Expr,
+        ty: Ty,
+        name: &str,
+    ) -> Option<Expr>
+        requires { HasSite self.old.cx site × HasExpr self.old.cx place × HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if site.arguments.len() > 0 {
+            return None;
+        }
+        let (helper_name, subject_ty, witness) =
+            if let Some((s, w)) = self.unsized_ref_part_subject(ty, "NonNullPtr") {
+                let h = match name {
+                    "as_ptr" => "non_null_as_ptr",
+                    "as_ref" => "non_null_as_ref",
+                    "as_mut" => "non_null_as_mut",
+                    "cast" => "non_null_cast",
+                    _ => return None,
+                };
+                (h, s, w)
+            } else if name == "cast"
+                && let Some((s, w)) = self.unsized_ref_part_subject(ty, "MutPtr")
+            {
+                ("mut_ptr_cast", s, w)
+            } else if name == "cast"
+                && let Some((s, w)) = self.unsized_ref_part_subject(ty, "ConstPtr")
+            {
+                ("const_ptr_cast", s, w)
+            } else {
+                return None;
+            };
+        let unsized_ref = ItemId::root("core").child("slice").child("__UnsizedRef");
+        let method_id = unsized_ref.child(helper_name);
+        let method_item = self.cx.items().find_known(method_id)?;
+        let span = site.span;
+        let mut args = SmallVec::new();
+        args.push(subject_ty);
+        args.push(witness);
+        if name == "cast" {
+            let target = match method.arguments() {
+                syntax::SegmentArguments::Angle(written) => {
+                    let mut found = None;
+                    for i in 0..written.len() {
+                        if let syntax::GenericArgument::Type(t) = written.element(i) {
+                            found = Some(self.resolve_type(t));
+                            break;
+                        }
+                    }
+                    found.unwrap_or_else(|| self.fresh())
+                }
+                _ => self.fresh(),
+            };
+            args.push(target);
+        }
+        let (_, parts) = self.instantiate_function(span, method_id, args.as_slice());
+        self.require_bounds(span, method_item, args.as_slice());
+        let result_ty = parts.as_slice()[0];
+        if let Some(wanted) = site.expected {
+            self.cx.unify(result_ty, wanted);
+        }
+        let callee = crate::Callee::Item(method_id, self.cx.add_types(args.as_slice()));
+        let operands = self.cx.add_exprs(&[place]);
+        let call_expr = self.cx.add(ExprKind::Call(callee, operands), result_ty, span);
+        Some(self.called(span, call_expr))
+    }
+
     fn receiver_hint(&mut self, expected: Option<Ty>, name: &str) -> Option<Ty>
         requires { HasAnyTy self.old.cx expected }
         ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
@@ -123,6 +193,30 @@ impl<'src> Checker<'src> {
                 break;
             }
 
+            if let Some(called) = self.try_unsized_non_null_method(site, method, place, ty, name) {
+                return done(called);
+            }
+            if name == "fmt"
+                && let Some((subj, witness)) = self.unsized_ref_part_subject(ty, "NonNullPtr")
+            {
+                let unsized_ref = ItemId::root("core").child("slice").child("__UnsizedRef");
+                let method_id = unsized_ref.child("non_null_cast");
+                if let Some(method_item) = self.cx.items().find_known(method_id) {
+                    let u8_ty = self.cx.make(
+                        Head::Scalar(types::Scalar::Int(types::IntTy::U8)),
+                        &[],
+                        &[],
+                    );
+                    let args = [subj, witness, u8_ty];
+                    let (_, parts) = self.instantiate_function(name_span, method_id, &args);
+                    self.require_bounds(name_span, method_item, &args);
+                    let cast_ty = parts.as_slice()[0];
+                    let callee = Callee::Item(method_id, self.cx.add_types(&args));
+                    let operands = self.cx.add_exprs(&[place]);
+                    place = self.cx.add(ExprKind::Call(callee, operands), cast_ty, name_span);
+                    ty = cast_ty;
+                }
+            }
             if is_crowded {
                 in_scope = self.methods_for(ty, is_unsized, name);
             }

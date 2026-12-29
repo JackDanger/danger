@@ -251,7 +251,9 @@ fn pub_use_bang_proc_macro_emits_builtin_proc_macro_stub() {
         "missing aliased bang proc-macro stub:\n{rewritten}"
     );
     assert!(
-        rewritten.contains("macro_rules! MyDerive { () => {}; }"),
-        "derive stub should stay empty:\n{rewritten}"
+        rewritten.contains(&format!(
+            "macro_rules! MyDerive {{ ($($__t:tt)*) => {{ builtin # proc_macro {key:?} \"derive:MyDerive\" }}; }}"
+        )),
+        "missing derive proc-macro stub:\n{rewritten}"
     );
 }

@@ -328,6 +328,10 @@ impl Definitions {
         self.bare_slice_str_impl_traits.contains(name) && !self.sized_impl_traits.contains(name)
     }
 
+    pub(crate) fn has_bare_slice_str_impl(&self, name: &str) -> bool {
+        self.bare_slice_str_impl_traits.contains(name)
+    }
+
     pub(crate) fn has_slice_ref_impl_trait(&self, name: &str) -> bool {
         self.slice_ref_impl_traits.contains(name)
     }
@@ -367,6 +371,10 @@ impl Definitions {
         ItemId::root("core").child("slice").child("__UnsizedRef")
     }
 
+    pub(crate) fn has_any_bare_slice_str_impl(&self) -> bool {
+        !self.bare_slice_str_impl_traits.is_empty()
+    }
+
     pub(crate) fn is_unsized_ref_trait(&self, trait_id: ItemId) -> bool {
         let target = Self::unsized_ref_trait_id();
         if trait_id == target {
@@ -378,8 +386,29 @@ impl Definitions {
         let Some(item) = self.items.find_known(trait_id) else {
             return false;
         };
-        if !matches!(item.kind(), ItemKind::Trait(_)) {
+        let ItemKind::Trait(tr) = item.kind() else {
             return false;
+        };
+        if !item.is_in_library()
+            && tr.parts().iter().skip(1).all(|p| matches!(p, types::Part::Witness(_)))
+            && ((tr.is_unsafe()
+                && tr.methods().len() <= 1
+                && tr.methods().iter().all(|&m_id| {
+                    self.items.find(m_id).is_none_or(|m| {
+                        matches!(m.kind(), ItemKind::Function(sig) if sig.receiver().is_none())
+                    })
+                }))
+                || (self.has_any_bare_slice_str_impl()
+                    && tr.methods().is_empty()
+                    && !self.has_bare_slice_str_impl(item.name()))
+                || (self.has_only_slice_str_impls(item.name())
+                    && tr.methods().iter().all(|&m_id| {
+                        self.items.find(m_id).is_some_and(|m| {
+                            matches!(m.kind(), ItemKind::Function(sig) if sig.receiver().is_none())
+                        })
+                    })))
+        {
+            return true;
         }
         let mut walk = crate::definitions::supertraits::Supertraits::new(self, trait_id);
         while let Some(id) = walk.next() {
@@ -733,6 +762,12 @@ impl Definitions {
                 && self.is_local(other.child(name))
                 && self.member(other, name).is_some()
                 && self.has_checked_versions(other) == self.has_checked_versions(owner)
+                && !self.disjoint_unsized_ref(
+                    item,
+                    ty,
+                    self.items.present(other),
+                    self.items.present_impl(other).self_ty(),
+                )
                 && may_overlap(
                     item,
                     ty,
@@ -741,6 +776,91 @@ impl Definitions {
                 )
             {
                 return true;
+            }
+        }
+        false
+    }
+
+    fn unsized_ref_family_kind(&self, table: &types::Table, ty: types::Ty) -> Option<bool> {
+        if !table.has(ty) || table.head_at(ty) != Head::Part(types::FAMILY_TYPE) {
+            return None;
+        }
+        let &apply = table.children_at(ty).first()?;
+        let Head::Apply(fam_idx) = table.head_at(apply) else {
+            return None;
+        };
+        let ur_id = Self::unsized_ref_trait_id();
+        let ur_item = self.items.find_known(ur_id)?;
+        let ItemKind::Trait(ur_tr) = ur_item.kind() else {
+            return None;
+        };
+        let &types::Part::Family(fam_id) = ur_tr.parts().get(fam_idx as usize)? else {
+            return None;
+        };
+        if fam_id == ur_id.child("Ref") {
+            Some(false)
+        } else if fam_id == ur_id.child("Mut") {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    fn matches_unsized_ref_kind(&self, is_mut: bool, table: &types::Table, ty: types::Ty) -> bool {
+        if !table.has(ty) {
+            return true;
+        }
+        match table.head_at(ty) {
+            Head::Parameter(_) => true,
+            Head::Part(_) => match self.unsized_ref_family_kind(table, ty) {
+                Some(other_mut) => other_mut == is_mut,
+                None => true,
+            },
+            Head::Reference(types::Access::Shared) => !is_mut,
+            Head::Reference(types::Access::Unique) => is_mut,
+            Head::Named(id) => {
+                if !is_mut {
+                    self.items.lang(LangItem::RefSlice) == Some(id)
+                        || self.items.lang(LangItem::RefStr) == Some(id)
+                } else {
+                    self.items.lang(LangItem::MutSlice) == Some(id)
+                        || id == ItemId::root("core").child("str").child("MutStr")
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn disjoint_unsized_ref(
+        &self,
+        left: &Item,
+        a: types::Ty,
+        right: &Item,
+        b: types::Ty,
+    ) -> bool {
+        let (lt, rt) = (left.own_table(), right.own_table());
+        let mut walk = walk::Preorder::new((a, b));
+        while let Some((la, rb)) = walk.next() {
+            if !lt.has(la) || !rt.has(rb) {
+                continue;
+            }
+            if let Some(is_mut) = self.unsized_ref_family_kind(lt, la) {
+                if !self.matches_unsized_ref_kind(is_mut, rt, rb) {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(is_mut) = self.unsized_ref_family_kind(rt, rb) {
+                if !self.matches_unsized_ref_kind(is_mut, lt, la) {
+                    return true;
+                }
+                continue;
+            }
+            if lt.head_at(la) == rt.head_at(rb) {
+                let (lc, rc) = (lt.children_at(la), rt.children_at(rb));
+                if lc.len() == rc.len() {
+                    walk.enter_pairs(lc, rc);
+                }
             }
         }
         false

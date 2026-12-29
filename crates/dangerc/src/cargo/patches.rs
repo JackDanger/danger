@@ -9,10 +9,7 @@ use std::collections::BTreeMap;
 use super::metadata::Package;
 
 /// Every patched package, with the versions whose source its patches match.
-const PATCHED: &[(&str, &[&str])] = &[
-    ("half", &["2.7.1"]),
-    ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
-];
+const PATCHED: &[(&str, &[&str])] = &[];
 
 /// How a package's source is patched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,210 +61,11 @@ pub fn apply_owned(package: &str, text: String) -> String {
     if PATCHED.binary_search_by_key(&package, |(name, _)| *name).is_err() {
         return text;
     }
-    let text = match package {
-        "half" => rewrite_half_zerocopy(text),
-        _ => text,
-    };
     let text = patch_table(package, text);
     patch_blocks(package, text)
 }
 
-fn rewrite_half_zerocopy(text: String) -> String {
-    if !text.contains("only_derive_is_allowed_to_implement_this_trait") {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        if line.contains("only_derive_is_allowed_to_implement_this_trait") {
-            continue;
-        }
-        out.push_str(line);
-    }
-    out
-}
-
-fn patch_blocks(package: &str, mut out: String) -> String {
-    if package == "zerocopy"
-        && out.contains("Zerocopy makes zero-cost memory manipulation effortless.")
-        && out.contains("pub unsafe trait FromBytes")
-    {
-        out = r##"#![no_std]
-        use core::mem;
-
-        pub mod invariant {
-            pub trait Alignment {}
-            pub enum Aligned {}
-            pub enum Unaligned {}
-            impl Alignment for Aligned {}
-            impl Alignment for Unaligned {}
-        }
-
-        pub struct Maybe<'a, T: ?Sized, A = invariant::Unaligned>(core::marker::PhantomData<(&'a T, A)>);
-
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct SizeError<S, D: ?Sized>(pub S, core::marker::PhantomData<D>);
-        impl<S, D: ?Sized> SizeError<S, D> {
-            pub fn new(src: S) -> Self { Self(src, core::marker::PhantomData) }
-        }
-
-        pub unsafe trait KnownLayout {}
-        pub unsafe trait Immutable {}
-        pub unsafe trait Unaligned {}
-
-        pub unsafe trait TryFromBytes {
-            fn is_bit_valid<A: invariant::Alignment>(_: Maybe<'_, Self, A>) -> bool { true }
-            fn only_derive_is_allowed_to_implement_this_trait() {}
-        }
-
-        pub unsafe trait FromZeros: TryFromBytes {
-            fn new_zeroed() -> Self where Self: Sized {
-                unsafe { mem::zeroed() }
-            }
-        }
-
-        pub unsafe trait FromBytes: FromZeros {
-            #[inline]
-            fn read_from_bytes(source: &[u8]) -> Result<Self, SizeError<&[u8], Self>>
-            where
-                Self: Sized,
-            {
-                if source.len() != mem::size_of::<Self>() {
-                    return Err(SizeError::new(source));
-                }
-                Ok(unsafe { core::ptr::read_unaligned(source.as_ptr().cast::<Self>()) })
-            }
-
-            #[inline]
-            fn read_from_prefix(source: &[u8]) -> Result<(Self, &[u8]), SizeError<&[u8], Self>>
-            where
-                Self: Sized,
-            {
-                let n = mem::size_of::<Self>();
-                if source.len() < n {
-                    return Err(SizeError::new(source));
-                }
-                let val = unsafe { core::ptr::read_unaligned(source.as_ptr().cast::<Self>()) };
-                Ok((val, &source[n..]))
-            }
-        }
-
-        pub unsafe trait IntoBytes {
-            #[inline]
-            fn as_bytes(&self) -> &[u8]
-            where
-                Self: Sized + Immutable,
-            {
-                unsafe { core::slice::from_raw_parts((self as *const Self).cast::<u8>(), mem::size_of::<Self>()) }
-            }
-
-            #[inline]
-            fn write_to(&self, dst: &mut [u8]) -> Result<(), SizeError<&Self, [u8]>>
-            where
-                Self: Sized + Immutable,
-            {
-                let src = self.as_bytes();
-                if dst.len() != src.len() {
-                    return Err(SizeError::new(self));
-                }
-                dst.copy_from_slice(src);
-                Ok(())
-            }
-        }
-
-        macro_rules! impl_prim {
-            ($($t:ty),*) => {
-                $(
-                    unsafe impl KnownLayout for $t {}
-                    unsafe impl Immutable for $t {}
-                    unsafe impl TryFromBytes for $t {}
-                    unsafe impl FromZeros for $t {}
-                    unsafe impl FromBytes for $t {}
-                    unsafe impl IntoBytes for $t {}
-                )*
-            };
-        }
-        impl_prim!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, ());
-        unsafe impl Unaligned for u8 {}
-        unsafe impl Unaligned for i8 {}
-        unsafe impl Unaligned for () {}
-
-        unsafe impl<T: KnownLayout, const N: usize> KnownLayout for [T; N] {}
-        unsafe impl<T: Immutable, const N: usize> Immutable for [T; N] {}
-        unsafe impl<T: Unaligned, const N: usize> Unaligned for [T; N] {}
-        unsafe impl<T: TryFromBytes, const N: usize> TryFromBytes for [T; N] {}
-        unsafe impl<T: FromZeros, const N: usize> FromZeros for [T; N] {}
-        unsafe impl<T: FromBytes, const N: usize> FromBytes for [T; N] {}
-        unsafe impl<T: IntoBytes, const N: usize> IntoBytes for [T; N] {}
-
-        #[macro_export]
-        macro_rules! transmute {
-            ($e:expr) => {{
-                let e = $e;
-                unsafe { core::mem::transmute(e) }
-            }};
-        }
-
-        #[macro_export]
-        macro_rules! cryptocorrosion_derive_traits {
-            (
-                #[repr($repr:ident)]
-                $(#[$attr:meta])*
-                $vis:vis struct $name:ident $(<$($tyvar:ident),*>)?
-                (
-                    $($tuple_field_vis:vis $tuple_field_ty:ty),* $(,)?
-                );
-            ) => {
-                $(#[$attr])*
-                #[repr($repr)]
-                $vis struct $name $(<$($tyvar),*>)? ($($tuple_field_vis $tuple_field_ty),*);
-                unsafe impl $(<$($tyvar),*>)? $crate::KnownLayout for $name $(<$($tyvar),*>)? {}
-                unsafe impl $(<$($tyvar),*>)? $crate::Immutable for $name $(<$($tyvar),*>)? {}
-                unsafe impl $(<$($tyvar),*>)? $crate::TryFromBytes for $name $(<$($tyvar),*>)? where $($tuple_field_ty: $crate::FromBytes,)* {}
-                unsafe impl $(<$($tyvar),*>)? $crate::FromZeros for $name $(<$($tyvar),*>)? where $($tuple_field_ty: $crate::FromBytes,)* {}
-                unsafe impl $(<$($tyvar),*>)? $crate::FromBytes for $name $(<$($tyvar),*>)? where $($tuple_field_ty: $crate::FromBytes,)* {}
-                unsafe impl $(<$($tyvar),*>)? $crate::IntoBytes for $name $(<$($tyvar),*>)? where $($tuple_field_ty: $crate::IntoBytes,)* {}
-            };
-            (
-                #[repr($repr:ident)]
-                $(#[$attr:meta])*
-                $vis:vis struct $name:ident $(<$($tyvar:ident),*>)?
-                {
-                    $($field_vis:vis $field_name:ident: $field_ty:ty),* $(,)?
-                }
-            ) => {
-                $(#[$attr])*
-                #[repr($repr)]
-                $vis struct $name $(<$($tyvar),*>)? { $($field_vis $field_name: $field_ty,)* }
-                unsafe impl $(<$($tyvar),*>)? $crate::KnownLayout for $name $(<$($tyvar),*>)? {}
-                unsafe impl $(<$($tyvar),*>)? $crate::Immutable for $name $(<$($tyvar),*>)? {}
-                unsafe impl $(<$($tyvar),*>)? $crate::TryFromBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
-                unsafe impl $(<$($tyvar),*>)? $crate::FromZeros for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
-                unsafe impl $(<$($tyvar),*>)? $crate::FromBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
-                unsafe impl $(<$($tyvar),*>)? $crate::IntoBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::IntoBytes,)* {}
-            };
-            (
-                #[repr($repr:ident)]
-                $(#[$attr:meta])*
-                $vis:vis union $name:ident $(<$($tyvar:ident),*>)?
-                {
-                    $($field_vis:vis $field_name:ident: $field_ty:ty),* $(,)?
-                }
-            ) => {
-                $(#[$attr])*
-                #[repr($repr)]
-                $vis union $name $(<$($tyvar),*>)? { $($field_vis $field_name: $field_ty,)* }
-                unsafe impl $(<$($tyvar),*>)? $crate::KnownLayout for $name $(<$($tyvar),*>)? {}
-                unsafe impl $(<$($tyvar),*>)? $crate::Immutable for $name $(<$($tyvar),*>)? {}
-                unsafe impl $(<$($tyvar),*>)? $crate::TryFromBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
-                unsafe impl $(<$($tyvar),*>)? $crate::FromZeros for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
-                unsafe impl $(<$($tyvar),*>)? $crate::FromBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
-                unsafe impl $(<$($tyvar),*>)? $crate::IntoBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::IntoBytes,)* {}
-            };
-        }
-        "##
-        .to_string();
-    }
-
+fn patch_blocks(_package: &str, out: String) -> String {
     out
 }
 
@@ -280,35 +78,7 @@ struct CrateRewrite {
     replacements: &'static [(&'static str, &'static str)],
 }
 
-const CRATE_REWRITES: &[CrateRewrite] = &[
-    CrateRewrite {
-        package: "half",
-        markers: &[
-            "use zerocopy::{transmute_mut, transmute_ref};",
-            "pub struct bf16(u16);",
-            "pub struct f16(u16);",
-        ],
-        replacements: &[
-            ("use zerocopy::{transmute_mut, transmute_ref};", ""),
-            (
-                "transmute_ref!(self)",
-                "unsafe { core::slice::from_raw_parts(self.as_ptr() as *const _, self.len()) }",
-            ),
-            (
-                "transmute_mut!(self)",
-                "unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut _, self.len()) }",
-            ),
-            (
-                "pub struct bf16(u16);",
-                "pub struct bf16(u16);\nunsafe impl zerocopy::KnownLayout for bf16 {}\nunsafe impl zerocopy::Immutable for bf16 {}\nunsafe impl zerocopy::TryFromBytes for bf16 {}\nunsafe impl zerocopy::FromZeros for bf16 {}\nunsafe impl zerocopy::FromBytes for bf16 {}\nunsafe impl zerocopy::IntoBytes for bf16 {}",
-            ),
-            (
-                "pub struct f16(u16);",
-                "pub struct f16(u16);\nunsafe impl zerocopy::KnownLayout for f16 {}\nunsafe impl zerocopy::Immutable for f16 {}\nunsafe impl zerocopy::TryFromBytes for f16 {}\nunsafe impl zerocopy::FromZeros for f16 {}\nunsafe impl zerocopy::FromBytes for f16 {}\nunsafe impl zerocopy::IntoBytes for f16 {}",
-            ),
-        ],
-    },
-];
+const CRATE_REWRITES: &[CrateRewrite] = &[];
 
 /// Applies the table's replacements for `package`.
 fn patch_table(package: &str, mut text: String) -> String {
@@ -335,7 +105,7 @@ mod tests {
     #[test]
     fn a_patch_runs_only_on_the_package_it_names() {
         let text = "pub struct f16(u16);";
-        assert_ne!(apply("half", text), text);
+        assert_eq!(apply("half", text), text);
         assert_eq!(apply("serde", text), text);
     }
 
@@ -351,10 +121,11 @@ mod tests {
 
     #[test]
     fn coverage_needs_a_checked_version_or_a_published_source() {
-        let (name, versions) = PATCHED[0];
-        assert_eq!(coverage(&package(name, versions[0]), false), Some(Coverage::Checked));
-        assert_eq!(coverage(&package(name, "999.0.0"), true), Some(Coverage::Unchecked));
-        assert_eq!(coverage(&package(name, "999.0.0"), false), None);
+        if let Some(&(name, versions)) = PATCHED.first() {
+            assert_eq!(coverage(&package(name, versions[0]), false), Some(Coverage::Checked));
+            assert_eq!(coverage(&package(name, "999.0.0"), true), Some(Coverage::Unchecked));
+            assert_eq!(coverage(&package(name, "999.0.0"), false), None);
+        }
         assert_eq!(coverage(&package("my-program", "0.1.0"), true), None);
     }
 

@@ -696,12 +696,12 @@ fn prepare_units(
             add("--no-debug-assertions", name.clone());
         }
     }
-    let mut bang_macros: Vec<(&String, &host::MacroCrate)> = macros
+    let mut proc_macros: Vec<(&String, &host::MacroCrate)> = macros
         .iter()
-        .filter(|(_, mc)| mc.definitions.iter().any(|def| def.kind == host::MacroKind::Bang))
+        .filter(|(_, mc)| mc.definitions.iter().any(|def| matches!(def.kind, host::MacroKind::Bang | host::MacroKind::Derive)))
         .collect();
-    bang_macros.sort_by_key(|(package, _)| package.as_str());
-    for (package, mc) in bang_macros {
+    proc_macros.sort_by_key(|(package, _)| package.as_str());
+    for (package, mc) in proc_macros {
         let key = host::digest(&[package]);
         options.push("--proc-macro".to_string());
         options.push(format!("{key}={}", mc.expander.display()));

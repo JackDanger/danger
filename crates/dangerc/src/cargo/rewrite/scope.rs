@@ -136,6 +136,20 @@ impl Scope {
         found
     }
 
+    fn direct_candidates(&self, kind: MacroKind, name: &str) -> Vec<(usize, Found)> {
+        let mut found = Vec::new();
+        for (distance, package) in self.reach.values().flatten() {
+            if *distance == 0 {
+                for definition in self.definitions.get(package).into_iter().flatten() {
+                    if definition.kind == kind && definition.name == name {
+                        found.push((1, Found { package: package.clone(), definition: definition.clone() }));
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// The procedural macro a path names, if it names one. A name that two macros at the same
     /// distance could have is an error.
     pub fn resolve(&self, kind: MacroKind, segments: &[&str], imports: &Imports) -> Result<Option<Found>, String> {
@@ -167,7 +181,11 @@ impl Scope {
             }
             for full in imports.names.get(name).into_iter().flatten() {
                 if let (Some(first), Some(last)) = (full.first(), full.last()) {
-                    found.extend(self.candidates(first, kind, last));
+                    if matches!(first.as_str(), "crate" | "super" | "self") && kind != MacroKind::Bang {
+                        found.extend(self.direct_candidates(kind, last));
+                    } else {
+                        found.extend(self.candidates(first, kind, last));
+                    }
                 }
             }
             if found.is_empty() {
@@ -176,7 +194,11 @@ impl Scope {
                 }
                 for glob in &imports.globs {
                     if let Some(first) = glob.first() {
-                        found.extend(self.candidates(first, kind, name));
+                        if matches!(first.as_str(), "crate" | "super" | "self") && kind != MacroKind::Bang {
+                            found.extend(self.direct_candidates(kind, name));
+                        } else {
+                            found.extend(self.candidates(first, kind, name));
+                        }
                     }
                 }
                 for lender in &self.macro_use {

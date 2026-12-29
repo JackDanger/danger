@@ -71,6 +71,28 @@ impl Checker<'_> {
         if let Some(copied) = self.coerce_option_wide_ref(plain, to) {
             return copied;
         }
+        if self.cx.settings().unsized_syntax {
+            let mut inverted = self.try_invert_unsized_ref_target(from, to);
+            if self.try_invert_unsized_ref_target(to, from) {
+                inverted = true;
+            }
+            if inverted {
+                let _ = self.head(from);
+                let _ = self.head(to);
+            }
+            if let Some(converted) = self.coerce_unsized_ref_to_ptr(plain, to) {
+                return converted;
+            }
+            if let Some(converted) = self.coerce_unsized_mut_ptr_to_const_ptr(plain, to) {
+                return converted;
+            }
+            if let Some(converted) = self.coerce_unsized_mut_to_ref(plain, to) {
+                return converted;
+            }
+            if let Some(converted) = self.coerce_deref_to_unsized_ref(plain, to) {
+                return converted;
+            }
+        }
         if self.cx.unify(from, to) {
             expr
         } else if self.cx.settings().unsized_syntax
@@ -111,14 +133,8 @@ impl Checker<'_> {
             && (self.cx.differ_only_by_witness(to, from)
                 || self.cx.differ_only_by_held_impl(to, from))
         {
-            let transmute_id = ItemId::root("core")
-                .child("mem")
-                .child("bytes")
-                .child("transmute");
-            if self.cx.items().find_known(transmute_id).is_some() {
-                let callee = Callee::Item(transmute_id, self.cx.add_types(&[from, to]));
-                let operands = self.cx.add_exprs(&[expr]);
-                return self.cx.add(ExprKind::Call(callee, operands), to, span);
+            if let Some(casted) = self.call_core_ptr(span, "__wide_cast", &[from, to], expr, to) {
+                return casted;
             }
             self.reject(
                 span,
@@ -1235,6 +1251,458 @@ impl Checker<'_> {
             witnesses.push(self.require(span, bound));
         }
         self.cx.add_types(witnesses.as_slice())
+    }
+
+    fn coerce_deref_to_unsized_ref(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        let (access, inner) = self.cx.as_reference(from)?;
+        let (_, is_mut, _) = self.unsized_ref_family_witness(to)?;
+        if is_mut && access != Access::Unique {
+            return None;
+        }
+        let deref_trait = self.cx.lang(if is_mut {
+            LangItem::DerefUnsizedMut
+        } else {
+            LangItem::DerefUnsized
+        })?;
+        if !self.cx.has_candidate(deref_trait, inner) {
+            return None;
+        }
+        let (callee, sig) = self.trait_method(span, deref_trait, &[inner])?;
+        if sig.len() < 2 || !self.cx.may_unify(sig.as_slice()[0], to) {
+            return None;
+        }
+        let _ = self.cx.unify(sig.as_slice()[0], to);
+        let recv = if !is_mut && access == Access::Unique {
+            let place = self.pointee(expr, inner);
+            let shared_ty = self.cx.reference(Access::Shared, inner);
+            self.cx.add(ExprKind::Borrow(Access::Shared, place), shared_ty, span)
+        } else {
+            expr
+        };
+        let operands = self.cx.add_exprs(&[recv]);
+        Some(self.cx.add(ExprKind::Call(callee, operands), sig.as_slice()[0], span))
+    }
+
+    fn coerce_unsized_ref_to_ptr(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        let (from_subj, is_mut, witness) = self.unsized_ref_family_witness(from)?;
+        let target_part = if is_mut { "MutPtr" } else { "ConstPtr" };
+        let (to_subj, _) = self.unsized_ref_part_subject(to, target_part)?;
+        if !self.cx.may_unify(from_subj, to_subj) {
+            return None;
+        }
+        let unsized_ref = ItemId::root("core").child("slice").child("__UnsizedRef");
+        let method_id = unsized_ref.child(if is_mut {
+            "mut_as_mut_ptr"
+        } else {
+            "ref_as_const_ptr"
+        });
+        let method_item = self.cx.items().find_known(method_id)?;
+        let args = [from_subj, witness];
+        let (_, parts) = self.instantiate_function(span, method_id, &args);
+        self.require_bounds(span, method_item, &args);
+        let ret = parts.as_slice()[0];
+        let _ = self.cx.unify(ret, to);
+        let arg_expr = if is_mut {
+            let shared_ref_ty = self.cx.reference(Access::Shared, from);
+            self.cx.add(ExprKind::Borrow(Access::Shared, expr), shared_ref_ty, span)
+        } else {
+            expr
+        };
+        let callee = Callee::Item(method_id, self.cx.add_types(&args));
+        let operands = self.cx.add_exprs(&[arg_expr]);
+        Some(self.cx.add(ExprKind::Call(callee, operands), ret, span))
+    }
+
+    fn coerce_unsized_mut_ptr_to_const_ptr(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        let (from_subj, witness) = self.unsized_ref_part_subject(from, "MutPtr")?;
+        let (to_subj, _) = self.unsized_ref_part_subject(to, "ConstPtr")?;
+        if !self.cx.may_unify(from_subj, to_subj) {
+            return None;
+        }
+        let unsized_ref = ItemId::root("core").child("slice").child("__UnsizedRef");
+        let method_id = unsized_ref.child("mut_ptr_cast_const");
+        let method_item = self.cx.items().find_known(method_id)?;
+        let args = [from_subj, witness];
+        let (_, parts) = self.instantiate_function(span, method_id, &args);
+        self.require_bounds(span, method_item, &args);
+        let ret = parts.as_slice()[0];
+        let _ = self.cx.unify(ret, to);
+        let callee = Callee::Item(method_id, self.cx.add_types(&args));
+        let operands = self.cx.add_exprs(&[expr]);
+        Some(self.cx.add(ExprKind::Call(callee, operands), ret, span))
+    }
+
+    fn coerce_unsized_mut_to_ref(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        let (from_subj, true, witness) = self.unsized_ref_family_witness(from)? else {
+            return None;
+        };
+        let (to_subj, false, _) = self.unsized_ref_family_witness(to)? else {
+            return None;
+        };
+        if !self.cx.may_unify(from_subj, to_subj) {
+            return None;
+        }
+        let unsized_ref = ItemId::root("core").child("slice").child("__UnsizedRef");
+        let method_id = unsized_ref.child("mut_as_ref");
+        let method_item = self.cx.items().find_known(method_id)?;
+        let args = [from_subj, witness];
+        let (_, parts) = self.instantiate_function(span, method_id, &args);
+        self.require_bounds(span, method_item, &args);
+        let ret = parts.as_slice()[0];
+        let _ = self.cx.unify(ret, to);
+        let shared_ref_ty = self.cx.reference(Access::Shared, from);
+        let arg_expr = self.cx.add(ExprKind::Borrow(Access::Shared, expr), shared_ref_ty, span);
+        let callee = Callee::Item(method_id, self.cx.add_types(&args));
+        let operands = self.cx.add_exprs(&[arg_expr]);
+        Some(self.cx.add(ExprKind::Call(callee, operands), ret, span))
+    }
+
+    pub(super) fn try_invert_unsized_ref_target(&mut self, from: Ty, to: Ty) -> bool
+        requires { HasTy self.old.cx from × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let ur_id = ItemId::root("core").child("slice").child("__UnsizedRef");
+        let ub_id = ItemId::root("alloc").child("boxed").child("__UnsizedBox");
+        let Some(ur_item) = self.cx.items().find_known(ur_id) else {
+            return false;
+        };
+        let types::ItemKind::Trait(ur_tr) = ur_item.kind() else {
+            return false;
+        };
+        let slice_marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+        let str_marker = ItemId::root("core").child("slice").child("__UnsizedStr");
+        let ptr_mod = ItemId::root("core").child("ptr");
+        let box_mod = ItemId::root("alloc").child("boxed");
+        let mut changed = false;
+        let mut pairs = SmallVec::new();
+        pairs.push((from, to));
+        while let Some((f, t)) = pairs.pop() {
+            let f = self.cx.resolve(f);
+            let t = self.cx.resolve(t);
+            let t_head = self.cx.head(t);
+            let proj_info = if let Head::Part(part_idx) = t_head {
+                self.cx.children(t).first().copied().map(|w| (part_idx, w))
+            } else if matches!(t_head, Head::Unknown(_)) {
+                let mut found_part = None;
+                for &(_, goal) in self.cx.pending() {
+                    if let types::Goal::Part { witness, index, ty } = goal
+                        && self.cx.resolve(ty) == t
+                    {
+                        found_part = Some((index, witness));
+                        break;
+                    }
+                }
+                if found_part.is_none() {
+                    for &goal in self.cx.added() {
+                        if let types::Goal::Part { witness, index, ty } = goal
+                            && self.cx.resolve(ty) == t
+                        {
+                            found_part = Some((index, witness));
+                            break;
+                        }
+                    }
+                }
+                found_part
+            } else {
+                None
+            };
+            if let Some((part_idx, child_w)) = proj_info {
+                let child_w = self.cx.resolve(child_w);
+                let (part_name, w_ty) = if part_idx == types::FAMILY_TYPE
+                    && let Head::Apply(fam_idx) = self.cx.head(child_w)
+                    && let Some(&w) = self.cx.children(child_w).first()
+                    && let Some(&types::Part::Family(fam_id)) = ur_tr.parts().get(fam_idx as usize)
+                {
+                    if fam_id == ur_id.child("Ref") {
+                        (Some("Ref"), Some(w))
+                    } else if fam_id == ur_id.child("Mut") {
+                        (Some("Mut"), Some(w))
+                    } else {
+                        (None, None)
+                    }
+                } else if let Some(types::Part::Type(n)) = ur_tr.parts().get(part_idx as usize)
+                    && matches!(n.as_str(), "NonNullPtr" | "ConstPtr" | "MutPtr")
+                {
+                    (Some(n.as_str()), Some(child_w))
+                } else if let Some(ub_item) = self.cx.items().find_known(ub_id)
+                    && let types::ItemKind::Trait(ub_tr) = ub_item.kind()
+                    && let Some(types::Part::Type(n)) = ub_tr.parts().get(part_idx as usize)
+                    && n.as_str() == "Boxed"
+                {
+                    (Some("Boxed"), Some(child_w))
+                } else {
+                    (None, None)
+                };
+                if let (Some(pname), Some(witness)) = (part_name, w_ty) {
+                    let mut root_w = self.cx.resolve(witness);
+                    let mut steps = 0usize;
+                    while steps < 16 {
+                        steps += 1;
+                        if let Head::Part(_) = self.cx.head(root_w)
+                            && let Some(&inner) = self.cx.children(root_w).first()
+                        {
+                            root_w = self.cx.resolve(inner);
+                            continue;
+                        }
+                        if matches!(self.cx.head(root_w), Head::Unknown(_)) {
+                            let mut next_w = None;
+                            for &(_, goal) in self.cx.pending() {
+                                if let types::Goal::Part { witness: pw, ty: pt, .. } = goal
+                                    && self.cx.resolve(pt) == root_w
+                                {
+                                    next_w = Some(self.cx.resolve(pw));
+                                    break;
+                                }
+                            }
+                            if next_w.is_none() {
+                                for &goal in self.cx.added() {
+                                    if let types::Goal::Part { witness: pw, ty: pt, .. } = goal
+                                        && self.cx.resolve(pt) == root_w
+                                    {
+                                        next_w = Some(self.cx.resolve(pw));
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(nw) = next_w {
+                                root_w = nw;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let mut subj_opt = None;
+                    for &(_, goal) in self.cx.pending() {
+                        if let types::Goal::Holds {
+                            witness: gw,
+                            bound,
+                        } = goal
+                            && self.cx.resolve(gw) == root_w
+                            && matches!(self.cx.head(bound), Head::Bound { .. })
+                            && let Some(&s) = self.cx.children(bound).first()
+                        {
+                            subj_opt = Some(self.cx.resolve(s));
+                            break;
+                        }
+                    }
+                    if subj_opt.is_none() {
+                        for &goal in self.cx.added() {
+                            if let types::Goal::Holds {
+                                witness: gw,
+                                bound,
+                            } = goal
+                                && self.cx.resolve(gw) == root_w
+                                && matches!(self.cx.head(bound), Head::Bound { .. })
+                                && let Some(&s) = self.cx.children(bound).first()
+                            {
+                                subj_opt = Some(self.cx.resolve(s));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(subj) = subj_opt
+                        && matches!(self.cx.head(subj), Head::Unknown(_))
+                    {
+                        let u8_ty = self.cx.make(
+                            Head::Scalar(types::Scalar::Int(types::IntTy::U8)),
+                            &[],
+                            &[],
+                        );
+                        let inverted = match pname {
+                            "Ref" => {
+                                if let Some((s, _)) = self.unsized_ref_family_subject(f) {
+                                    Some(s)
+                                } else {
+                                    match self.cx.head(f) {
+                                        Head::Named(id)
+                                            if self.cx.lang(LangItem::RefSlice) == Some(id) =>
+                                        {
+                                            self.cx.children(f).first().copied().map(|elem| {
+                                                self.cx.make(Head::Named(slice_marker), &[], &[elem])
+                                            })
+                                        }
+                                        Head::Named(id)
+                                            if self.cx.lang(LangItem::RefStr) == Some(id) =>
+                                        {
+                                            Some(self.cx.make(
+                                                Head::Named(str_marker),
+                                                &[],
+                                                &[u8_ty],
+                                            ))
+                                        }
+                                        Head::Reference(Access::Shared) => {
+                                            self.cx.children(f).first().copied()
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            }
+                            "Mut" => {
+                                if let Some((s, true)) = self.unsized_ref_family_subject(f) {
+                                    Some(s)
+                                } else {
+                                    match self.cx.head(f) {
+                                        Head::Named(id)
+                                            if self.cx.lang(LangItem::MutSlice) == Some(id) =>
+                                        {
+                                            self.cx.children(f).first().copied().map(|elem| {
+                                                self.cx.make(Head::Named(slice_marker), &[], &[elem])
+                                            })
+                                        }
+                                        Head::Named(id)
+                                            if id == ItemId::root("core")
+                                                .child("str")
+                                                .child("MutStr") =>
+                                        {
+                                            Some(self.cx.make(
+                                                Head::Named(str_marker),
+                                                &[],
+                                                &[u8_ty],
+                                            ))
+                                        }
+                                        Head::Reference(Access::Unique) => {
+                                            self.cx.children(f).first().copied()
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            }
+                            "NonNullPtr" => {
+                                if let Some((s, _)) =
+                                    self.unsized_ref_part_subject(f, "NonNullPtr")
+                                {
+                                    Some(s)
+                                } else {
+                                    match self.cx.head(f) {
+                                        Head::Named(id) if id == ptr_mod.child("NonNullSlice") => {
+                                            self.cx.children(f).first().copied().map(|elem| {
+                                                self.cx.make(Head::Named(slice_marker), &[], &[elem])
+                                            })
+                                        }
+                                        Head::Named(id) if id == ptr_mod.child("NonNullStr") => {
+                                            Some(self.cx.make(
+                                                Head::Named(str_marker),
+                                                &[],
+                                                &[u8_ty],
+                                            ))
+                                        }
+                                        Head::Named(id)
+                                            if self.cx.lang(LangItem::NonNull) == Some(id) =>
+                                        {
+                                            self.cx.children(f).first().copied()
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            }
+                            "ConstPtr" => {
+                                if let Some((s, _)) = self.unsized_ref_part_subject(f, "ConstPtr") {
+                                    Some(s)
+                                } else {
+                                    match self.cx.head(f) {
+                                        Head::Named(id) if id == ptr_mod.child("ConstSlicePtr") => {
+                                            self.cx.children(f).first().copied().map(|elem| {
+                                                self.cx.make(Head::Named(slice_marker), &[], &[elem])
+                                            })
+                                        }
+                                        Head::Named(id) if id == ptr_mod.child("ConstStrPtr") => {
+                                            Some(self.cx.make(
+                                                Head::Named(str_marker),
+                                                &[],
+                                                &[u8_ty],
+                                            ))
+                                        }
+                                        Head::Pointer { is_mutable: false } => {
+                                            self.cx.children(f).first().copied()
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            }
+                            "MutPtr" => {
+                                if let Some((s, _)) = self.unsized_ref_part_subject(f, "MutPtr") {
+                                    Some(s)
+                                } else {
+                                    match self.cx.head(f) {
+                                        Head::Named(id) if id == ptr_mod.child("MutSlicePtr") => {
+                                            self.cx.children(f).first().copied().map(|elem| {
+                                                self.cx.make(Head::Named(slice_marker), &[], &[elem])
+                                            })
+                                        }
+                                        Head::Named(id) if id == ptr_mod.child("MutStrPtr") => {
+                                            Some(self.cx.make(
+                                                Head::Named(str_marker),
+                                                &[],
+                                                &[u8_ty],
+                                            ))
+                                        }
+                                        Head::Pointer { is_mutable: true } => {
+                                            self.cx.children(f).first().copied()
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            }
+                            "Boxed" => {
+                                if let Some((s, _)) = self.unsized_box_part_subject(f) {
+                                    Some(s)
+                                } else {
+                                    match self.cx.head(f) {
+                                        Head::Named(id) if id == box_mod.child("BoxSlice") => {
+                                            self.cx.children(f).first().copied().map(|elem| {
+                                                self.cx.make(Head::Named(slice_marker), &[], &[elem])
+                                            })
+                                        }
+                                        Head::Named(id) if id == box_mod.child("BoxStr") => {
+                                            Some(self.cx.make(
+                                                Head::Named(str_marker),
+                                                &[],
+                                                &[u8_ty],
+                                            ))
+                                        }
+                                        Head::Named(id) if id == box_mod.child("Box") => {
+                                            self.cx.children(f).first().copied()
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(target) = inverted && self.cx.unify(subj, target) {
+                            changed = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if self.cx.head(f) == t_head {
+                let fc = SmallVec::from_slice(self.cx.children(f));
+                let tc = SmallVec::from_slice(self.cx.children(t));
+                if fc.len() == tc.len() {
+                    for i in 0..fc.len() {
+                        pairs.push((fc.as_slice()[i], tc.as_slice()[i]));
+                    }
+                }
+            }
+        }
+        changed
     }
 }
 

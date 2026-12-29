@@ -504,9 +504,108 @@ impl<'a> Scope<'a> {
             }
             if applied.terms.shape.is_none()
                 && !self.definitions().forms.is_origin(item.id())
+                && let TypeKind::Path(w_path) = written.kind()
+                && let param_idx = checked::to_u32(applied.arguments.terms.len())
+                && param_is_unsized_ref(self.definitions(), item, param_idx)
+                && let Ok(crate::names::Target::Item(w_id)) =
+                    self.whole_path(w_path, crate::names::Namespace::Types)
+                && let Some(w_item) = self.items().find_known(w_id)
+                && let ItemKind::Type(w_def) = w_item.kind()
+                && w_def.is_transparent()
+                && !w_def.is_enum()
+                && w_def.variants().len() == 1
+                && w_def.variants()[0].fields().len() == 1
+                && w_item.own_table().has(w_def.variants()[0].fields()[0].ty())
+                && w_item.own_table().head_at(w_def.variants()[0].fields()[0].ty())
+                    == Head::Parameter(0)
+                && let syntax::SegmentArguments::Angle(w_args) =
+                    super::last_segment(w_path).arguments()
+                && w_args.len() == 1
+                && let syntax::GenericArgument::Type(inner_written) = w_args.element(0)
+                && self.is_text_or_slice(inner_written)
+            {
+                let inner_ty = if let TypeKind::Slice(inner) = inner_written.kind() {
+                    let elem = self.ty(types, inner)?;
+                    let marker = super::forms::slice_marker_id();
+                    if self.items().find_known(marker).is_some() {
+                        types.make(Head::Named(marker), &[], &[elem])
+                    } else {
+                        self.wide_reference(
+                            types,
+                            inner_written.span(),
+                            Lifetime::Static,
+                            types::Access::Shared,
+                            Some(elem),
+                        )?
+                    }
+                } else {
+                    let marker = super::forms::str_marker_id();
+                    let u8_ty = types.leaf(Head::Scalar(types::Scalar::Int(types::IntTy::U8)));
+                    if self.items().find_known(marker).is_some() {
+                        types.make(Head::Named(marker), &[], &[u8_ty])
+                    } else {
+                        self.wide_reference(
+                            types,
+                            inner_written.span(),
+                            Lifetime::Static,
+                            types::Access::Shared,
+                            None,
+                        )?
+                    }
+                };
+                let wrapped = types.make(Head::Named(w_id), &[], &[inner_ty]);
+                self.push_found(types, applied, written, Reading::AsType, wrapped)?;
+                continue;
+            }
+            if applied.terms.shape.is_none()
+                && !self.definitions().forms.is_origin(item.id())
                 && self.is_text_or_slice(written)
             {
-                let ty = if let TypeKind::Slice(inner) = written.kind() {
+                let param_idx = checked::to_u32(applied.arguments.terms.len());
+                let is_transparent_field = matches!(
+                    item.kind(),
+                    ItemKind::Type(def)
+                        if def.is_transparent()
+                            && !def.is_enum()
+                            && def.variants().len() == 1
+                            && def.variants()[0].fields().len() == 1
+                            && item.own_table().has(def.variants()[0].fields()[0].ty())
+                            && item.own_table().head_at(def.variants()[0].fields()[0].ty())
+                                == Head::Parameter(param_idx)
+                );
+                let ty = if param_is_unsized_ref(self.definitions(), item, param_idx)
+                    || is_transparent_field
+                {
+                    if let TypeKind::Slice(inner) = written.kind() {
+                        let elem = self.ty(types, inner)?;
+                        let marker = super::forms::slice_marker_id();
+                        if self.items().find_known(marker).is_some() {
+                            types.make(Head::Named(marker), &[], &[elem])
+                        } else {
+                            self.wide_reference(
+                                types,
+                                written.span(),
+                                Lifetime::Static,
+                                types::Access::Shared,
+                                Some(elem),
+                            )?
+                        }
+                    } else {
+                        let marker = super::forms::str_marker_id();
+                        if self.items().find_known(marker).is_some() {
+                            let u8_ty = types.leaf(Head::Scalar(types::Scalar::Int(types::IntTy::U8)));
+                            types.make(Head::Named(marker), &[], &[u8_ty])
+                        } else {
+                            self.wide_reference(
+                                types,
+                                written.span(),
+                                Lifetime::Static,
+                                types::Access::Shared,
+                                None,
+                            )?
+                        }
+                    }
+                } else if let TypeKind::Slice(inner) = written.kind() {
                     let elem = self.ty(types, inner)?;
                     let lt = if applied.terms.are_inferred {
                         Lifetime::Inferred
@@ -964,4 +1063,44 @@ pub(crate) fn next_term<'s>(
         }
     }
     None
+}
+
+fn param_is_unsized_ref(definitions: &crate::Definitions, item: &Item, param_idx: u32) -> bool {
+    let unsized_ref = crate::Definitions::unsized_ref_trait_id();
+    let item = if matches!(item.kind(), ItemKind::Trait(_)) {
+        definitions
+            .items()
+            .find_known(definitions.items().trait_with_bounds(item.id()))
+            .unwrap_or(item)
+    } else {
+        item
+    };
+    let table = item.own_table();
+    for param in item.generics().parameters() {
+        if let types::Parameter::Witness(bound) = *param
+            && table.has(bound)
+            && matches!(table.head_at(bound), Head::Bound { trait_id, .. } if definitions.implies(trait_id, unsized_ref))
+            && table
+                .children_at(bound)
+                .first()
+                .is_some_and(|&s| table.head_at(s) == Head::Parameter(param_idx))
+        {
+            return true;
+        }
+    }
+    if let ItemKind::Trait(tr) = item.kind() {
+        for part in tr.parts() {
+            if let types::Part::Witness(bound) = *part
+                && table.has(bound)
+                && matches!(table.head_at(bound), Head::Bound { trait_id, .. } if definitions.implies(trait_id, unsized_ref))
+                && table
+                    .children_at(bound)
+                    .first()
+                    .is_some_and(|&s| table.head_at(s) == Head::Parameter(param_idx))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
