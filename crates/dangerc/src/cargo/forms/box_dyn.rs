@@ -222,7 +222,7 @@ pub(super) fn scan_box_dyn_forwarding_impls(
                 dyn_args.push('>');
             }
             let companion = format!(
-                "\n\n{cfg_prefix}{unsafe_kw}impl<{gen_params}> {trait_name} for Box<dyn {trait_name}{dyn_args} + '__dg> {{{rewritten_body}}}"
+                "\n\n{cfg_prefix}{unsafe_kw}impl<{gen_params}> {trait_name} for Box<dyn {trait_name}{dyn_args} + '__dg> {{{rewritten_body}}}\n\n{cfg_prefix}{unsafe_kw}impl<{gen_params}> {trait_name} for Box<dyn {trait_name}{dyn_args} + core::marker::Send + '__dg> {{{rewritten_body}}}\n\n{cfg_prefix}{unsafe_kw}impl<{gen_params}> {trait_name} for Box<dyn {trait_name}{dyn_args} + core::marker::Send + core::marker::Sync + '__dg> {{{rewritten_body}}}"
             );
             let insert_at = tokens.list[body_close].end;
             edits.push((insert_at, insert_at, companion));
