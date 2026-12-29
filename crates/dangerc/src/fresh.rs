@@ -173,8 +173,8 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Pool>)> {
         }
         let mut depth = 0;
         let mut close = None;
-        for k in i + 2..kept.len() {
-            match kept[k].text.as_str() {
+        for (k, token) in kept.iter().enumerate().skip(i + 2) {
+            match token.text.as_str() {
                 "(" | "[" | "{" => depth += 1,
                 ")" | "]" | "}" => {
                     depth -= 1;
