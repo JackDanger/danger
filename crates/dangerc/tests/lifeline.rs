@@ -20,9 +20,9 @@ shared a: u64 = 0;
 shared b: u64 = 0;
 shared c: u64 = 0;
 
-proc p1 { for i in 0..STEPS { let x = load a; let mut y = x + i; for j in 0..300_000 { y = (y * 31 + j) % 1_000_003; } store a = y; } }
-proc p2 { for i in 0..STEPS { let x = load b; let mut y = x + i; for j in 0..300_000 { y = (y * 37 + j) % 1_000_003; } store b = y; } }
-proc p3 { for i in 0..STEPS { let x = load c; let mut y = x + i; for j in 0..300_000 { y = (y * 41 + j) % 1_000_003; } store c = y; } }
+proc p1 { for i in 0..STEPS { let x = load a; std::thread::sleep(std::time::Duration::from_millis(3)); store a = (x * 31 + i) % 1_000_003; } }
+proc p2 { for i in 0..STEPS { let x = load b; std::thread::sleep(std::time::Duration::from_millis(3)); store b = (x * 31 + i) % 1_000_003; } }
+proc p3 { for i in 0..STEPS { let x = load c; std::thread::sleep(std::time::Duration::from_millis(3)); store c = (x * 31 + i) % 1_000_003; } }
 
 expect [] => pass;
 "#;
@@ -141,19 +141,24 @@ impl Drop for Reap {
 
 #[test]
 fn a_checker_ends_with_the_danger_that_started_it() {
-    let project = Project::new("one");
-    for (command, sig) in [("check", "TERM"), ("check", "INT"), ("check", "KILL"), ("test", "KILL")] {
-        let mut client = project.start(command);
-        let _client = Reap(client.id());
-        let checker = checker_of(&project, command, &mut client);
-        let _reap = Reap(checker);
-        signal(client.id(), sig);
-        let _ = client.wait();
-        assert!(ends_within(checker, Duration::from_secs(1)), "`danger {command}` got SIG{sig}, and its checker {checker} runs on");
-    }
+    std::thread::scope(|scope| {
+        for (command, sig) in [("check", "TERM"), ("check", "INT"), ("check", "KILL"), ("test", "KILL")] {
+            scope.spawn(move || {
+                // Two checks of one file take turns.
+                let project = Project::new(&format!("{command}-{sig}"));
+                let mut client = project.start(command);
+                let _client = Reap(client.id());
+                let checker = checker_of(&project, command, &mut client);
+                let _reap = Reap(checker);
+                signal(client.id(), sig);
+                let _ = client.wait();
+                assert!(ends_within(checker, Duration::from_secs(1)), "`danger {command}` got SIG{sig}, and its checker {checker} runs on");
+            });
+        }
+    });
 
-    // Each danger has its own lifeline: ending one leaves the other's checker running. The other
-    // checks a copy, as two checks of one file take turns.
+    // Each danger has its own lifeline: ending one leaves the other's checker running.
+    let project = Project::new("one");
     let other = Project::new("other");
     let mut first = project.start("check");
     let mut second = other.start("check");
