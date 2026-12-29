@@ -631,13 +631,11 @@ impl Table {
         let mut alive: Vec<Vec<Atom>> = vec![Vec::new(); guards.len()];
         for &pair in &pairs {
             let mut kept: Vec<usize> = (0..guards.len()).collect();
-            for b in 0..self.blocks() {
+            let _ = (0..self.blocks()).all(|b| {
                 let fails = self.fails(pair, b);
                 kept.retain(|&g| guards[g].1[b] & fails == 0);
-                if kept.is_empty() {
-                    break;
-                }
-            }
+                !kept.is_empty()
+            });
             kept.into_iter().for_each(|g| alive[g].push(pair));
         }
         for ((when, set), alive) in guards.into_iter().zip(alive) {
