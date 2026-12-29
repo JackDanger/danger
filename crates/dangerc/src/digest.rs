@@ -43,9 +43,11 @@ pub(crate) struct Request {
     pub run: Vec<String>,
 }
 
+pub(crate) type Slices = (Option<String>, String, Vec<(crate::slice::Slice, String)>);
+
 /// The slice of each claim in `wanted` (each claim and `@run` when `None`) of `text`, read as the
 /// file `path`, with its digest; and the spec the run judges and the binary's SHA-256.
-pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<&[String]>) -> Result<(Option<String>, String, Vec<(crate::slice::Slice, String)>), String> {
+pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<&[String]>) -> Result<Slices, String> {
     let f = path.display().to_string();
     let Request { spec, model, variants, prove, run } = request;
     let (spec, model, prove) = (spec.clone(), model.clone(), *prove);
@@ -145,7 +147,7 @@ fn claims(args: &[String]) -> Result<ExitCode, String> {
             } else {
                 String::new()
             };
-            rows.push(format!("{{\"claim\":{},\"kind\":{},\"digest\":{},\"units\":{}{parts}}}", q(name), q(&slice.kind), q(&digest), slice.units.len()));
+            rows.push(format!("{{\"claim\":{},\"kind\":{},\"digest\":{},\"units\":{}{parts}}}", q(name), q(&slice.kind), q(digest), slice.units.len()));
         } else {
             println!("{digest}  {name}");
             if units {

@@ -113,8 +113,7 @@ pub fn split(tokens: &[Token], in_spec: bool) -> Vec<Piece> {
                 k = past_group(tokens, k);
             }
         }
-        loop {
-            let Some(t) = tokens.get(k) else { break };
+        while let Some(t) = tokens.get(k) {
             let next_fn = tokens.get(k + 1).is_some_and(|n| n.is("fn") || n.is("unsafe") || n.is("async") || n.is("extern"));
             if t.is("unsafe") || t.is("async") || t.is("default") || (t.is("const") && next_fn) {
                 k += 1;
