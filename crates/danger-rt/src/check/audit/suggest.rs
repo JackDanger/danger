@@ -3,6 +3,7 @@
 //! whenever some fact holds, two values that agree or stay in order.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use super::{hash_with, telling, Audited, Cell, Gap, Goal, Original, What, COMPARED, OPAQUE};
 
@@ -103,10 +104,22 @@ impl Rule {
     }
 }
 
+/// Cells that each hold a value.
+type Facts = Vec<(usize, i64)>;
+
+/// The least and the greatest value of each cell in some rows, if there are any.
+type Ranges = Arc<Option<Vec<(i64, i64)>>>;
+
+/// What the cells hold in the original's states, a column for each cell and each row once. Rows are
+/// looked at in blocks of 64, whose answers are the bits of a word.
 struct Table {
     cells: Vec<Cell>,
-    rows: Vec<i64>,
+    columns: Vec<Vec<i64>>,
     count: usize,
+    /// The rows by their hash.
+    index: HashMap<u64, Vec<u32>>,
+    /// The ranges where some facts hold, if they ever do. Many broken states ask for the same.
+    ranges: Mutex<HashMap<Facts, Ranges>>,
     /// The last cell: every process that must finish has.
     finished: usize,
     few: Vec<bool>,
@@ -156,21 +169,15 @@ where
     let finished = cells.len();
     cells.push(Cell { nameable: true, expr: finished_expr::<M>(original.processes), ty: "bool", of: String::new(), coded: false, member: None, element: None, what: What::Done });
     let stride = (original.states.len() * cells.len()).div_ceil(TABLE).max(1);
-    let mut rows = Vec::new();
-    for s in original.states.iter().step_by(stride) {
-        row_of::<M>(s, &mut buffer, all, &kept, &mut rows);
-    }
     let width = cells.len();
-    let few = (0..width)
-        .map(|c| {
-            let mut values = HashSet::new();
-            rows.chunks(width).all(|row| {
-                values.insert(row[c]);
-                values.len() <= 8
-            })
-        })
-        .collect();
-    let mut table = Table { count: rows.len() / width, cells, rows, finished, few, params: M::params() };
+    let mut table = Table::new(cells, finished, M::params());
+    let mut row = Vec::new();
+    for s in original.states.iter().step_by(stride) {
+        row.clear();
+        row_of::<M>(s, &mut buffer, all, &kept, &mut row);
+        table.push(&row);
+    }
+    table.few = table.columns.iter().map(|column| at_most_eight(column)).collect();
 
     let broken: Vec<(u32, Vec<i64>)> = gaps
         .iter()
@@ -200,21 +207,19 @@ where
             break rules;
         }
         let mut open: Vec<&Rule> = rules.iter().flatten().map(|(_, rule)| rule).collect();
-        let mut row = Vec::new();
-        let before = table.rows.len();
+        let before = table.count;
         for s in &original.states {
             row.clear();
             row_of::<M>(s, &mut buffer, all, &kept, &mut row);
             let held = open.len();
             open.retain(|rule| rule.holds(&row));
             if open.len() < held {
-                table.rows.extend(&row);
+                table.push(&row);
             }
         }
-        if table.rows.len() == before {
+        if table.count == before {
             break rules;
         }
-        table.count = table.rows.len() / width;
     };
     let catches = |rule: &Rule, rows: &[i64]| rows.chunks(width).any(|row| !rule.holds(row));
     let mut covered: HashSet<u32> = HashSet::new();
@@ -297,17 +302,107 @@ fn progress<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::Stat
         .collect()
 }
 
+fn at_most_eight(column: &[i64]) -> bool {
+    let mut values: Vec<i64> = Vec::new();
+    column.iter().all(|v| {
+        if !values.contains(v) {
+            values.push(*v);
+        }
+        values.len() <= 8
+    })
+}
+
+/// The rows of one block in which `test` holds.
+fn bits(block: &[i64], test: impl Fn(i64) -> bool) -> u64 {
+    block.iter().enumerate().fold(0, |set, (k, &v)| set | u64::from(test(v)) << k)
+}
+
+fn bits_of_two(a: &[i64], b: &[i64], test: impl Fn(i64, i64) -> bool) -> u64 {
+    a.iter().zip(b).enumerate().fold(0, |set, (k, (&a, &b))| set | u64::from(test(a, b)) << k)
+}
+
 impl Table {
+    fn new(cells: Vec<Cell>, finished: usize, params: Vec<(&'static str, &'static str, i64)>) -> Self {
+        let columns = vec![Vec::new(); cells.len()];
+        Table { cells, columns, count: 0, index: HashMap::new(), ranges: Mutex::default(), finished, few: Vec::new(), params }
+    }
+
+    /// Adds a row that the table does not have.
+    fn push(&mut self, row: &[i64]) {
+        let same = self.index.entry(super::hash_of(&row)).or_default();
+        if same.iter().any(|&k| self.columns.iter().zip(row).all(|(column, v)| column[k as usize] == *v)) {
+            return;
+        }
+        same.push(self.count as u32);
+        self.columns.iter_mut().zip(row).for_each(|(column, v)| column.push(*v));
+        self.count += 1;
+        self.ranges.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     fn width(&self) -> usize {
         self.cells.len()
     }
 
-    fn row(&self, k: usize) -> &[i64] {
-        &self.rows[k * self.width()..(k + 1) * self.width()]
+    fn blocks(&self) -> usize {
+        self.count.div_ceil(64)
+    }
+
+    fn block(&self, c: usize, b: usize) -> &[i64] {
+        &self.columns[c][b * 64..self.count.min(b * 64 + 64)]
+    }
+
+    /// The rows of block `b` in which all these facts hold.
+    fn met(&self, when: &[(usize, i64)], b: usize) -> u64 {
+        let all = !0 >> (64 - (self.count - b * 64).min(64));
+        when.iter().fold(all, |set, &(c, v)| if set == 0 { 0 } else { set & bits(self.block(c, b), |x| x == v) })
+    }
+
+    /// The rows of block `b` in which the atom fails.
+    fn fails(&self, atom: Atom, b: usize) -> u64 {
+        let one = |c: usize| self.block(c, b);
+        match atom {
+            Atom::Is(c, v) => bits(one(c), |x| x != v),
+            Atom::AtMost(c, v) => bits(one(c), |x| x > v),
+            Atom::AtLeast(c, v) => bits(one(c), |x| x < v),
+            Atom::Same(c, d) => bits_of_two(one(c), one(d), |x, y| x != y),
+            Atom::Below(c, d) => bits_of_two(one(c), one(d), |x, y| x > y),
+            Atom::Apart(c, d) => bits_of_two(one(c), one(d), |x, y| x == y),
+        }
     }
 
     fn everywhere(&self, rule: &Rule) -> bool {
-        self.rows.chunks(self.width()).all(|row| rule.holds(row))
+        (0..self.blocks()).all(|b| {
+            let met = self.met(&rule.when, b);
+            met == 0 || rule.then.is_some_and(|atom| met & self.fails(atom, b) == 0)
+        })
+    }
+
+    /// The range of every cell in the rows of `set`, which are those where `when` holds.
+    fn ranges(&self, when: &[(usize, i64)], set: &[u64]) -> Ranges {
+        let known = |all: &HashMap<_, Ranges>| all.get(when).cloned();
+        if let Some(ranges) = known(&self.ranges.lock().unwrap_or_else(|e| e.into_inner())) {
+            return ranges;
+        }
+        let range = |c: usize| {
+            let mut range = (i64::MAX, i64::MIN);
+            for (b, &met) in set.iter().enumerate().filter(|(_, met)| **met != 0) {
+                let block = self.block(c, b);
+                if met == !0 {
+                    range = block.iter().fold(range, |r, &v| (r.0.min(v), r.1.max(v)));
+                    continue;
+                }
+                let mut left = met;
+                while left != 0 {
+                    let v = block[left.trailing_zeros() as usize];
+                    range = (range.0.min(v), range.1.max(v));
+                    left &= left - 1;
+                }
+            }
+            range
+        };
+        let ranges = Arc::new(set.iter().any(|met| *met != 0).then(|| (0..self.width()).map(range).collect()));
+        self.ranges.lock().unwrap_or_else(|e| e.into_inner()).insert(when.to_vec(), Arc::clone(&ranges));
+        ranges
     }
 
     /// The cheapest rules that the original keeps and one of these states breaks.
@@ -364,9 +459,10 @@ impl Table {
         let Some(last) = when.iter().rposition(numeric) else { return Some(Rule { when, then: None }) };
         let (c, v) = when.remove(last);
         let mut only: Option<i64> = None;
-        for k in 0..self.count {
-            let row = self.row(k);
-            if when.iter().all(|&(c, v)| row[c] == v) && *only.get_or_insert(row[c]) != row[c] {
+        for b in 0..self.blocks() {
+            let met = self.met(&when, b);
+            let block = self.block(c, b);
+            if (0..block.len()).any(|k| met & (1 << k) != 0 && *only.get_or_insert(block[k]) != block[k]) {
                 when.push((c, v));
                 return Some(Rule { when, then: None });
             }
@@ -480,17 +576,8 @@ impl Table {
             .collect();
         facts.sort_by_key(|&(c, v)| (if c == self.finished { -1 } else { self.cost(c) + Self::constant(v) }, c));
         facts.truncate(FACTS);
-        let words = self.count.div_ceil(64);
-        let sets: Vec<Vec<u64>> = facts
-            .iter()
-            .map(|&(c, v)| {
-                let mut set = vec![0u64; words];
-                for k in (0..self.count).filter(|&k| self.row(k)[c] == v) {
-                    set[k / 64] |= 1 << (k % 64);
-                }
-                set
-            })
-            .collect();
+        let rows_of = |when: &[(usize, i64)]| -> Vec<u64> { (0..self.blocks()).map(|b| self.met(when, b)).collect() };
+        let sets: Vec<Vec<u64>> = facts.iter().map(|fact| rows_of(&[*fact])).collect();
         let price = |(c, v): (usize, i64)| self.cost(c) + if numeric(c) { 1 + Self::constant(v) } else { 0 };
         for (i, &fact) in facts.iter().enumerate() {
             if sets[i].iter().all(|w| *w == 0) {
@@ -530,27 +617,34 @@ impl Table {
         let two = (0..facts.len()).flat_map(|a| (a + 1..facts.len()).map(move |b| [a, b]));
         let two = two.filter(|[a, b]| stands(*a).zip(stands(*b)).is_some_and(|(a, b)| a != b)).take(GUARDS);
         let guards = std::iter::once(Vec::new()).chain((0..singles).map(|g| vec![g])).chain(two.map(|pair| pair.to_vec()));
-        for guard in guards {
-            let when: Vec<(usize, i64)> = guard.iter().map(|&g| facts[g]).collect();
+        let guards: Vec<(Facts, Vec<u64>)> = guards
+            .map(|guard| {
+                let when: Facts = guard.iter().map(|&g| facts[g]).collect();
+                let set = match guard[..] {
+                    [] => rows_of(&[]),
+                    [g] => sets[g].clone(),
+                    _ => (0..self.blocks()).map(|b| guard.iter().fold(!0, |set, &g| set & sets[g][b])).collect(),
+                };
+                (when, set)
+            })
+            .collect();
+        let mut alive: Vec<Vec<Atom>> = vec![Vec::new(); guards.len()];
+        for &pair in &pairs {
+            let mut kept: Vec<usize> = (0..guards.len()).collect();
+            for b in 0..self.blocks() {
+                let fails = self.fails(pair, b);
+                kept.retain(|&g| guards[g].1[b] & fails == 0);
+                if kept.is_empty() {
+                    break;
+                }
+            }
+            kept.into_iter().for_each(|g| alive[g].push(pair));
+        }
+        for ((when, set), alive) in guards.into_iter().zip(alive) {
             let paid = when.iter().map(|&f| 1 + price(f)).sum::<i64>();
-            let mut range: Vec<(i64, i64)> = vec![(i64::MAX, i64::MIN); values.len()];
-            let mut alive = pairs.clone();
-            let mut any = false;
-            for k in 0..self.count {
-                if guard.iter().any(|&g| sets[g][k / 64] & (1 << (k % 64)) == 0) {
-                    continue;
-                }
-                any = true;
-                let row = self.row(k);
-                for (r, &c) in range.iter_mut().zip(&values) {
-                    *r = (r.0.min(row[c]), r.1.max(row[c]));
-                }
-                alive.retain(|a| a.holds(row));
-            }
-            if !any {
-                continue;
-            }
-            for (&(low, high), &c) in range.iter().zip(&values).filter(|(_, &c)| !self.cells[c].coded) {
+            let ranges = self.ranges(&when, &set);
+            let Some(ranges) = &*ranges else { continue };
+            for (&c, (low, high)) in values.iter().map(|c| (c, ranges[*c])).filter(|(&c, _)| !self.cells[c].coded) {
                 let v = target[c];
                 let (atom, constant) = if low == high && v != low {
                     (Atom::Is(c, low), 1 + Self::constant(low))
