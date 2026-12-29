@@ -280,6 +280,142 @@ fn lia_ite_lifting_and_dag_define_fun() {
 }
 
 #[test]
+fn qf_auflia_int_arrays_and_div_mod_abs() {
+    let script = r#"
+(declare-const a (Array Int Int))
+(declare-const i Int)
+(declare-const j Int)
+(assert (= (select (store (store a i 10) j 20) i) 15))
+(check-sat)
+(reset)
+(declare-const x Int)
+(assert (= (div x 5) 3))
+(assert (= (mod x 5) 2))
+(assert (distinct x 17))
+(check-sat)
+(reset)
+(declare-const z Int)
+(assert (= (abs z) 7))
+(assert (< z 0))
+(check-sat)
+(get-value (z))
+(reset)
+(declare-const c (Array Int Int))
+(assert (= (select ((as const (Array Int Int)) 42) 99) 42))
+(check-sat)
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "unsat", "read-over-write cannot yield 15:\n{out}");
+    assert_eq!(lines[1], "unsat", "x div 5 = 3 and x mod 5 = 2 implies x = 17:\n{out}");
+    assert_eq!(lines[2], "sat", "abs(z) = 7 and z < 0:\n{out}");
+    assert_eq!(lines[3], "((z (- 7)))", "z must be -7:\n{out}");
+    assert_eq!(lines[4], "sat", "const array select:\n{out}");
+}
+
+#[test]
+fn symbolic_strings_qf_slia() {
+    let script = r#"
+(declare-const a String)
+(declare-const b String)
+(assert (= (str.len (str.++ a b)) 5))
+(assert (> (str.len a) 5))
+(check-sat)
+(reset)
+(declare-const p String)
+(declare-const s String)
+(assert (str.prefixof p s))
+(assert (> (str.len p) (str.len s)))
+(check-sat)
+(reset)
+(declare-const u String)
+(assert (= (str.len u) 0))
+(assert (distinct u ""))
+(check-sat)
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "unsat", "len(a++b)=5 and len(a)>5:\n{out}");
+    assert_eq!(lines[1], "unsat", "prefixof(p,s) and len(p)>len(s):\n{out}");
+    assert_eq!(lines[2], "unsat", "len(u)=0 and u != empty:\n{out}");
+}
+
+#[test]
+fn z3_opt_maximize_minimize_and_get_objectives() {
+    let script = r#"
+(declare-const x Int)
+(declare-const y Int)
+(assert (>= x 0))
+(assert (>= y 0))
+(assert (<= (+ x y) 10))
+(assert (<= x 6))
+(maximize (+ (* 2 x) (* 3 y)))
+(check-sat)
+(get-objectives)
+(reset)
+(declare-const w (_ BitVec 8))
+(assert (bvuge w #x0a))
+(assert (bvule w #x20))
+(minimize w)
+(check-sat)
+(get-objectives)
+"#;
+    let out = run_z3_dg(script);
+    assert!(out.contains("sat"), "{out}");
+    assert!(out.contains("(+ (* 2 x) (* 3 y)) 30"), "expected exact Int optimum 30:\n{out}");
+    assert!(out.contains("(w #x0a)"), "expected exact BV optimum #x0a:\n{out}");
+}
+
+#[test]
+fn sound_mbqi_quantifier_counterexample_loop() {
+    let script = r#"
+(declare-const c Int)
+(assert (forall ((x Int)) (or (< x 0) (>= (+ x c) 5))))
+(assert (< c 5))
+(check-sat)
+(reset)
+(declare-const c Int)
+(assert (forall ((x Int)) (or (< x 0) (>= (+ x c) 5))))
+(assert (>= c 5))
+(check-sat)
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "unsat", "MBQI must discover counterexample x=0:\n{out}");
+    assert_eq!(lines[1], "sat", "MBQI must verify c>=5 satisfies forall x>=0: x+c>=5:\n{out}");
+}
+
+#[test]
+fn incremental_push_pop_bv_cache_and_scoped_define_fun() {
+    let script = r#"
+(declare-const x (_ BitVec 8))
+(assert (bvuge x #x10))
+(assert (bvule x #x20))
+(push 1)
+(define-fun target () (_ BitVec 8) #x15)
+(assert (= x target))
+(check-sat)
+(get-value (x))
+(pop 1)
+(push 1)
+(define-fun target () (_ BitVec 8) #x25)
+(assert (= x target))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= x #x1f))
+(check-sat)
+(pop 1)
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "sat", "{out}");
+    assert_eq!(lines[1], "((x #x15))", "{out}");
+    assert_eq!(lines[2], "unsat", "scoped define-fun target=#x25 out of range:\n{out}");
+    assert_eq!(lines[3], "sat", "reused BV cache after pop:\n{out}");
+}
+
+#[test]
 fn builtin_z3_dg_proves_real_examples_without_external_z3() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     for example in ["examples/peterson.dg", "examples/two_phase_commit.dg"] {

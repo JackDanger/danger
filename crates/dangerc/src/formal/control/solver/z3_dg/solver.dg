@@ -37,11 +37,12 @@ spec ScopeStack {
 }
 expect [] spec ScopeStack => pass;
 
+use super::adt_str::lower_symbolic_strings;
 use super::big::{BigInt, BigRat};
 use super::bv::BvSolver;
 use super::euf::{EufSolver, NodeId};
 use super::lia::LiaSolver;
-use super::quant::{collect_ground_terms, eliminate_quantifiers, skolemize_term};
+use super::quant::{collect_ground_terms, collect_unexpanded_foralls, eliminate_quantifiers, skolemize_term};
 use super::sat::{Lit, Sat};
 use super::smt2::{
     format_bv, parse_command, parse_sexprs, Command, DatatypeDecl, SExpr, Sort, Term,
@@ -107,6 +108,17 @@ struct ScopeFrame {
     sorts_len: usize,
     assertions_len: usize,
     named_len: usize,
+    objectives_len: usize,
+    fun_defs: HashMap<String, FunDef>,
+    fun_sigs: HashMap<String, (Vec<Sort>, Sort)>,
+    datatypes: HashMap<String, DatatypeDecl>,
+    sort_aliases: HashMap<String, (Vec<String>, Sort)>,
+}
+
+struct BvCache {
+    bv: BvSolver,
+    base_asserts: Vec<Term>,
+    sorts: HashMap<String, Sort>,
 }
 
 /// Complete Z3-compatible SMT-LIB2 Session implemented in pure Danger (`.dg`).
@@ -124,10 +136,13 @@ pub struct Session {
     fun_defs: HashMap<String, FunDef>,
     assertions: Vec<Term>,
     named_assertions: Vec<(String, Term)>,
+    objectives: Vec<(bool, Term)>,
     scopes: Vec<ScopeFrame>,
+    bv_cache: Option<BvCache>,
     last_verdict: Option<Verdict>,
     last_reason_unknown: String,
     last_model: HashMap<String, ModelVal>,
+    last_objectives: Vec<(Term, String)>,
     last_core: Vec<String>,
     last_unsat_assumptions: Vec<Term>,
     last_proof: String,
@@ -156,10 +171,13 @@ impl Session {
             fun_defs: HashMap::new(),
             assertions: Vec::new(),
             named_assertions: Vec::new(),
+            objectives: Vec::new(),
             scopes: Vec::new(),
+            bv_cache: None,
             last_verdict: None,
             last_reason_unknown: String::new(),
             last_model: HashMap::new(),
+            last_objectives: Vec::new(),
             last_core: Vec::new(),
             last_unsat_assumptions: Vec::new(),
             last_proof: String::new(),
@@ -289,6 +307,11 @@ impl Session {
                         sorts_len: self.const_order.len(),
                         assertions_len: self.assertions.len(),
                         named_len: self.named_assertions.len(),
+                        objectives_len: self.objectives.len(),
+                        fun_defs: self.fun_defs.clone(),
+                        fun_sigs: self.fun_sigs.clone(),
+                        datatypes: self.datatypes.clone(),
+                        sort_aliases: self.sort_aliases.clone(),
                     });
                 }
                 Ok(None)
@@ -303,6 +326,16 @@ impl Session {
                         }
                         self.assertions.truncate(frame.assertions_len);
                         self.named_assertions.truncate(frame.named_len);
+                        self.objectives.truncate(frame.objectives_len);
+                        self.fun_defs = frame.fun_defs;
+                        self.fun_sigs = frame.fun_sigs;
+                        self.datatypes = frame.datatypes;
+                        self.sort_aliases = frame.sort_aliases;
+                    }
+                }
+                if let Some(cache) = &self.bv_cache {
+                    if self.assertions.len() < cache.base_asserts.len() {
+                        self.bv_cache = None;
                     }
                 }
                 Ok(None)
@@ -314,23 +347,26 @@ impl Session {
             Command::ResetAssertions => {
                 self.assertions.clear();
                 self.named_assertions.clear();
+                self.objectives.clear();
                 self.scopes.clear();
+                self.bv_cache = None;
                 self.last_verdict = None;
                 self.last_model.clear();
+                self.last_objectives.clear();
                 self.last_core.clear();
                 Ok(None)
             }
             Command::CheckSat => {
-                let v = self.solve_current(&[], None);
+                let v = self.solve_with_objectives(&[], None);
                 Ok(Some(v.as_str().to_owned()))
             }
             Command::CheckSatAssuming(assumptions) => {
-                let v = self.solve_current(&assumptions, None);
+                let v = self.solve_with_objectives(&assumptions, None);
                 Ok(Some(v.as_str().to_owned()))
             }
             Command::CheckSatUsing(tactic_sexpr) => {
                 let tactic = parse_tactic(&tactic_sexpr);
-                let v = self.solve_current(&[], Some(&tactic));
+                let v = self.solve_with_objectives(&[], Some(&tactic));
                 Ok(Some(v.as_str().to_owned()))
             }
             Command::GetModel => Ok(Some(self.format_model())),
@@ -345,6 +381,15 @@ impl Session {
             } else {
                 self.last_proof.clone()
             })),
+            Command::Maximize(t) => {
+                self.objectives.push((true, t));
+                Ok(None)
+            }
+            Command::Minimize(t) => {
+                self.objectives.push((false, t));
+                Ok(None)
+            }
+            Command::GetObjectives => Ok(Some(self.format_objectives())),
             Command::Simplify(t) => {
                 let inlined = self.inline_defs(&t, 0, true);
                 let simp = simplify_term(&inlined, &self.datatypes);
@@ -454,6 +499,151 @@ impl Session {
         def_asserts
     }
 
+    /// Runs `solve_current`, and if `(maximize ...)` / `(minimize ...)` objectives are active
+    /// and the formula is satisfiable, refines the model to the exact optimum via binary search.
+    fn solve_with_objectives(&mut self, assumptions: &[Term], tactic: Option<&super::tactics::Tactic>) -> Verdict {
+        self.last_objectives.clear();
+        let v = self.solve_current(assumptions, tactic);
+        if v != Verdict::Sat || self.objectives.is_empty() {
+            return v;
+        }
+        let objectives = self.objectives.clone();
+        for (is_max, obj_term) in objectives {
+            let best_val = self.optimize_single(is_max, &obj_term, assumptions, tactic);
+            self.last_objectives.push((obj_term, best_val));
+        }
+        self.last_verdict = Some(Verdict::Sat);
+        Verdict::Sat
+    }
+
+    fn optimize_single(
+        &mut self,
+        is_max: bool,
+        obj_term: &Term,
+        assumptions: &[Term],
+        tactic: Option<&super::tactics::Tactic>,
+    ) -> String {
+        let eval_term = self.eval_term_in_model(obj_term);
+        match eval_term {
+            Term::Int(init_v) => {
+                let mut best = init_v;
+                let mut best_model = self.last_model.clone();
+                let mut step = BigInt::one();
+                let cap = BigInt::from_i64(1i64 << 30);
+                let mut bound_hi: Option<BigInt> = None;
+                // Phase 1: exponential probe to bracket the optimum.
+                for _ in 0..32 {
+                    let probe = if is_max { &best + &step } else { &best - &step };
+                    let cmp = if is_max {
+                        Term::app(">=", vec![obj_term.clone(), Term::Int(probe.clone())])
+                    } else {
+                        Term::app("<=", vec![obj_term.clone(), Term::Int(probe.clone())])
+                    };
+                    let mut next_assumps = assumptions.to_vec();
+                    next_assumps.push(cmp);
+                    if self.solve_current(&next_assumps, tactic) == Verdict::Sat {
+                        if let Term::Int(nv) = self.eval_term_in_model(obj_term) {
+                            best = nv;
+                        } else {
+                            best = probe;
+                        }
+                        best_model = self.last_model.clone();
+                        if step >= cap {
+                            self.last_model = best_model;
+                            return if is_max { "oo".to_owned() } else { "(- oo)".to_owned() };
+                        }
+                        step = &step + &step;
+                    } else {
+                        bound_hi = Some(probe);
+                        break;
+                    }
+                }
+                // Phase 2: binary search between `best` and `bound_hi` for the exact integer optimum.
+                if let Some(mut hi) = bound_hi {
+                    let two = BigInt::from_i64(2);
+                    for _ in 0..64 {
+                        let diff = if is_max { &hi - &best } else { &best - &hi };
+                        if diff <= BigInt::one() {
+                            break;
+                        }
+                        let half = diff.div_rem(&two).0;
+                        let mid = if is_max { &best + &half } else { &best - &half };
+                        let cmp = if is_max {
+                            Term::app(">=", vec![obj_term.clone(), Term::Int(mid.clone())])
+                        } else {
+                            Term::app("<=", vec![obj_term.clone(), Term::Int(mid.clone())])
+                        };
+                        let mut next_assumps = assumptions.to_vec();
+                        next_assumps.push(cmp);
+                        if self.solve_current(&next_assumps, tactic) == Verdict::Sat {
+                            best = if let Term::Int(nv) = self.eval_term_in_model(obj_term) { nv } else { mid };
+                            best_model = self.last_model.clone();
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                }
+                self.last_model = best_model;
+                Term::Int(best).format_smt2()
+            }
+            Term::BitVec { val: init_v, width } => {
+                let mut best = init_v;
+                let mut best_model = self.last_model.clone();
+                let max_u = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+                let (mut lo, mut hi) = if is_max { (best, max_u) } else { (0u128, best) };
+                for _ in 0..64 {
+                    if lo >= hi {
+                        break;
+                    }
+                    let mid = if is_max {
+                        lo + (hi - lo).div_ceil(2)
+                    } else {
+                        lo + (hi - lo) / 2
+                    };
+                    let cmp = if is_max {
+                        Term::app("bvuge", vec![obj_term.clone(), Term::BitVec { val: mid, width }])
+                    } else {
+                        Term::app("bvule", vec![obj_term.clone(), Term::BitVec { val: mid, width }])
+                    };
+                    let mut next_assumps = assumptions.to_vec();
+                    next_assumps.push(cmp);
+                    if self.solve_current(&next_assumps, tactic) == Verdict::Sat {
+                        if let Term::BitVec { val: nv, .. } = self.eval_term_in_model(obj_term) {
+                            best = nv;
+                        } else {
+                            best = mid;
+                        }
+                        best_model = self.last_model.clone();
+                        if is_max {
+                            lo = best;
+                        } else {
+                            hi = best;
+                        }
+                    } else if is_max {
+                        hi = mid.saturating_sub(1);
+                    } else {
+                        lo = mid.saturating_add(1);
+                    }
+                }
+                self.last_model = best_model;
+                format_bv(best, width)
+            }
+            other => other.format_smt2(),
+        }
+    }
+
+    fn format_objectives(&self) -> String {
+        if self.last_objectives.is_empty() {
+            return "(objectives\n)".to_owned();
+        }
+        let mut out = String::from("(objectives\n");
+        for (term, val) in &self.last_objectives {
+            out.push_str(&format!(" ({} {val})\n", term.format_smt2()));
+        }
+        out.push(')');
+        out
+    }
+
     fn solve_current(&mut self, assumptions: &[Term], _tactic: Option<&super::tactics::Tactic>) -> Verdict {
         self.last_model.clear();
         self.last_core.clear();
@@ -477,10 +667,11 @@ impl Session {
         let dag_defs = self.collect_reachable_zero_defs(&roots, &mut sorts);
         raw_asserts.extend(dag_defs);
 
-        // Eliminate quantifiers in two passes:
+        // Eliminate quantifiers in two passes, tracking any non-finite-domain `Forall`s for MBQI:
         // 1) NNF + Skolemize all Exists so fresh Skolem constants are registered in `sorts`.
         // 2) Collect ground terms (variables & Skolem constants first), then instantiate Foralls.
         let mut raw_assumps = raw_assumps;
+        let mut unexpanded_foralls: Vec<(Vec<(String, Sort)>, Term)> = Vec::new();
         let has_quant = raw_asserts.iter().chain(&raw_assumps).any(contains_quantifier);
         if has_quant {
             let mut sk = 0usize;
@@ -492,6 +683,9 @@ impl Session {
                 .iter()
                 .map(|a| skolemize_term(a, &mut sorts, &mut sk))
                 .collect();
+            for a in &raw_asserts {
+                collect_unexpanded_foralls(a, &mut unexpanded_foralls);
+            }
             let all_terms: Vec<Term> = raw_asserts.iter().chain(&raw_assumps).cloned().collect();
             let ground = collect_ground_terms(&all_terms, &sorts);
             raw_asserts = raw_asserts
@@ -504,37 +698,141 @@ impl Session {
                 .collect();
         }
 
-        // Quick constant checks.
-        if raw_asserts.iter().chain(&raw_assumps).any(|t| matches!(t, Term::Bool(false))) {
-            self.last_verdict = Some(Verdict::Unsat);
-            self.last_proof = "(proof (unsat))".to_owned();
-            return Verdict::Unsat;
-        }
-        let non_trivial: Vec<Term> = raw_asserts
-            .iter()
-            .filter(|t| !matches!(t, Term::Bool(true)))
-            .cloned()
-            .collect();
-        if non_trivial.is_empty() && raw_assumps.iter().all(|t| matches!(t, Term::Bool(true))) {
-            self.populate_default_model(&sorts);
-            self.last_verdict = Some(Verdict::Sat);
-            return Verdict::Sat;
-        }
-
         let work_limit = if self.rlimit > 0 { self.rlimit.saturating_mul(20) } else { 5_000_000 };
 
-        // Route 1: Pure Bool / BitVec / BV-Array -> fast bit-blasting engine (bv.dg + sat.dg + RUP proof!).
-        if self.is_bv_compatible(&non_trivial, &raw_assumps, &sorts) {
-            if let Some(v) = self.solve_bv(&non_trivial, &raw_assumps, &sorts, work_limit) {
+        // MBQI loop: if no unexpanded Foralls exist, runs exactly once.
+        let max_mbqi_rounds = if unexpanded_foralls.is_empty() { 1 } else { 8 };
+        for round in 0..max_mbqi_rounds {
+            if raw_asserts.iter().chain(&raw_assumps).any(|t| matches!(t, Term::Bool(false))) {
+                self.last_verdict = Some(Verdict::Unsat);
+                self.last_proof = "(proof (unsat))".to_owned();
+                return Verdict::Unsat;
+            }
+            let non_trivial: Vec<Term> = raw_asserts
+                .iter()
+                .filter(|t| !matches!(t, Term::Bool(true)))
+                .cloned()
+                .collect();
+            let v = if non_trivial.is_empty() && raw_assumps.iter().all(|t| matches!(t, Term::Bool(true))) {
+                self.populate_default_model(&sorts);
+                Verdict::Sat
+            } else if self.is_bv_compatible(&non_trivial, &raw_assumps, &sorts) {
+                match self.solve_bv(&non_trivial, &raw_assumps, &sorts, work_limit) {
+                    Some(bv_v) => bv_v,
+                    None => self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit),
+                }
+            } else {
+                self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit)
+            };
+
+            if v != Verdict::Sat || unexpanded_foralls.is_empty() {
                 self.last_verdict = Some(v);
                 return v;
             }
+
+            // MBQI verification: check if any unexpanded `Forall` has a counterexample under `last_model`.
+            let mut new_lemmas: Vec<Term> = Vec::new();
+            let mut undecided = false;
+            for (qvars, qbody) in &unexpanded_foralls {
+                match self.mbqi_counterexample(qvars, qbody) {
+                    Ok(None) => {} // Model satisfies this universal quantifier!
+                    Ok(Some(cex_env)) => {
+                        let inst = simplify_term(&qbody.expand_lets(&cex_env), &self.datatypes);
+                        new_lemmas.push(inst);
+                    }
+                    Err(()) => {
+                        undecided = true;
+                    }
+                }
+            }
+            if new_lemmas.is_empty() {
+                let final_v = if undecided {
+                    self.last_reason_unknown = "quantifier model verification undecided".to_owned();
+                    Verdict::Unknown
+                } else {
+                    Verdict::Sat
+                };
+                self.last_verdict = Some(final_v);
+                return final_v;
+            }
+            if round + 1 == max_mbqi_rounds {
+                self.last_reason_unknown = "mbqi round limit".to_owned();
+                self.last_verdict = Some(Verdict::Unknown);
+                return Verdict::Unknown;
+            }
+            raw_asserts.extend(new_lemmas);
         }
 
-        // Route 2: General CDCL(T) combining SAT + EUF + LIA/LRA + ADT/Strings.
-        let v = self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit);
-        self.last_verdict = Some(v);
-        v
+        self.last_reason_unknown = "mbqi round limit".to_owned();
+        self.last_verdict = Some(Verdict::Unknown);
+        Verdict::Unknown
+    }
+
+    /// Checks whether `forall qvars . qbody` has a counterexample under `self.last_model`.
+    /// Returns `Ok(None)` if proven satisfied, `Ok(Some(env))` with a counterexample assignment,
+    /// or `Err(())` if the counterexample check was inconclusive.
+    fn mbqi_counterexample(
+        &self,
+        qvars: &[(String, Sort)],
+        qbody: &Term,
+    ) -> Result<Option<HashMap<String, Term>>, ()> {
+        let mut model_env: HashMap<String, Term> = HashMap::new();
+        for (name, val) in &self.last_model {
+            let t = match val {
+                ModelVal::Bool(b) => Term::Bool(*b),
+                ModelVal::Int(n) => Term::Int(n.clone()),
+                ModelVal::Real(r) => Term::Real(r.clone()),
+                ModelVal::BitVec { val, width } => Term::BitVec { val: *val, width: *width },
+                ModelVal::Str(s) => Term::Str(s.clone()),
+                ModelVal::Uninterp(id) => Term::Var(format!("@uc_{id}")),
+            };
+            model_env.insert(name.clone(), t);
+        }
+        // Keep bound variables free!
+        for (v, _) in qvars {
+            model_env.remove(v);
+        }
+        let specialized = simplify_term(&qbody.expand_lets(&model_env), &self.datatypes);
+        let neg = simplify_term(&Term::not(specialized), &self.datatypes);
+        if matches!(neg, Term::Bool(false)) {
+            return Ok(None);
+        }
+        let mut child = Session::new();
+        child.rlimit = 100_000;
+        child.datatypes = self.datatypes.clone();
+        child.fun_defs = self.fun_defs.clone();
+        child.fun_sigs = self.fun_sigs.clone();
+        for (v, s) in qvars {
+            child.const_order.push(v.clone());
+            child.const_sorts.insert(v.clone(), s.clone());
+        }
+        child.assertions.push(neg);
+        match child.solve_current(&[], None) {
+            Verdict::Unsat => Ok(None),
+            Verdict::Sat => {
+                let mut cex = HashMap::new();
+                for (v, s) in qvars {
+                    let val = match child.last_model.get(v) {
+                        Some(ModelVal::Bool(b)) => Term::Bool(*b),
+                        Some(ModelVal::Int(n)) => Term::Int(n.clone()),
+                        Some(ModelVal::Real(r)) => Term::Real(r.clone()),
+                        Some(ModelVal::BitVec { val, width }) => Term::BitVec { val: *val, width: *width },
+                        Some(ModelVal::Str(st)) => Term::Str(st.clone()),
+                        _ => match s {
+                            Sort::Bool => Term::Bool(false),
+                            Sort::Int => Term::Int(BigInt::zero()),
+                            Sort::Real => Term::Real(BigRat::zero()),
+                            Sort::BitVec(w) => Term::BitVec { val: 0, width: *w },
+                            Sort::String => Term::Str(String::new()),
+                            _ => return Err(()),
+                        },
+                    };
+                    cex.insert(v.clone(), val);
+                }
+                Ok(Some(cex))
+            }
+            Verdict::Unknown => Err(()),
+        }
     }
 
     fn is_bv_compatible(&self, asserts: &[Term], assumps: &[Term], sorts: &HashMap<String, Sort>) -> bool {
@@ -550,6 +848,112 @@ impl Session {
     }
 
     fn solve_bv(&mut self, asserts: &[Term], assumps: &[Term], sorts: &HashMap<String, Sort>, limit: u64) -> Option<Verdict> {
+        // Incremental assumption-scoped BV-SAT reuse across `(push)`/`(pop)` frames:
+        // When no named assertions are active and we are inside a scope frame, cache the base
+        // prefix's bit-blasted `BvSolver` + learned SAT clauses and guard delta assertions with a
+        // fresh activation literal `act` that is permanently disabled (`[act ^ 1]`) after solving.
+        if self.named_assertions.is_empty() && !self.scopes.is_empty() {
+            let base_n = self.scopes[0].assertions_len.min(asserts.len());
+            let can_reuse = self.bv_cache.as_ref().is_some_and(|c| {
+                c.base_asserts.len() == base_n
+                    && asserts.len() >= base_n
+                    && c.base_asserts.iter().zip(asserts.iter()).all(|(a, b)| a == b)
+                    && c.sorts.iter().all(|(k, v)| sorts.get(k) == Some(v))
+            });
+            if !can_reuse && base_n > 0 {
+                let mut base_bv = BvSolver::new();
+                for (name, sort) in sorts {
+                    base_bv.declare(name, sort);
+                }
+                let mut ok = true;
+                for a in &asserts[..base_n] {
+                    if base_bv.assert_term(a, sorts).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    self.bv_cache = Some(BvCache {
+                        bv: base_bv,
+                        base_asserts: asserts[..base_n].to_vec(),
+                        sorts: sorts.clone(),
+                    });
+                }
+            }
+            if let Some(mut cache) = self.bv_cache.take() {
+                for (name, sort) in sorts {
+                    if !cache.sorts.contains_key(name) {
+                        cache.bv.declare(name, sort);
+                        cache.sorts.insert(name.clone(), sort.clone());
+                    }
+                }
+                let act = cache.bv.sat.var();
+                let mut assumed_lits = vec![act];
+                let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
+                let mut ok = true;
+                for a in &asserts[cache.base_asserts.len()..] {
+                    match cache.bv.encode_bool(a, sorts) {
+                        Ok(l) => cache.bv.sat.add(&[act ^ 1, l]),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    for a in assumps {
+                        match cache.bv.encode_bool(a, sorts) {
+                            Ok(l) => {
+                                assumed_lits.push(l);
+                                lit_to_assump.insert(l, a.clone());
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    let prev_work = cache.bv.sat.work;
+                    let res = cache.bv.solve(&assumed_lits, limit);
+                    self.work_total += cache.bv.sat.work.saturating_sub(prev_work) + 1;
+                    // Permanently deactivate this push-frame's activation literal so it cannot leak.
+                    cache.bv.sat.add(&[act ^ 1]);
+                    self.bv_cache = Some(cache);
+                    return match res {
+                        None => {
+                            self.last_reason_unknown = "resource limit".to_owned();
+                            Some(Verdict::Unknown)
+                        }
+                        Some(Ok(model)) => {
+                            for (name, (sort, val)) in model {
+                                match sort {
+                                    Sort::Bool => {
+                                        self.last_model.insert(name, ModelVal::Bool(val != 0));
+                                    }
+                                    Sort::BitVec(width) => {
+                                        self.last_model.insert(name, ModelVal::BitVec { val, width });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Some(Verdict::Sat)
+                        }
+                        Some(Err(core)) => {
+                            for l in &core {
+                                if let Some(a) = lit_to_assump.get(l) {
+                                    self.last_unsat_assumptions.push(a.clone());
+                                }
+                            }
+                            self.last_proof = "(proof (unsat))".to_owned();
+                            Some(Verdict::Unsat)
+                        }
+                    };
+                }
+            }
+        }
+
         let mut bv = BvSolver::new();
         if assumps.is_empty() && self.named_assertions.is_empty() {
             bv.learn_bounds(asserts, sorts);
@@ -631,19 +1035,46 @@ impl Session {
         }
     }
 
-    /// General CDCL(T) loop over SAT + EUF + LIA/LRA + ADT/Strings.
+    /// General CDCL(T) loop over SAT + EUF + LIA/LRA + AUFLIA + ADT/Strings.
     fn solve_cdcl_t(&mut self, asserts: &[Term], assumps: &[Term], sorts: &mut HashMap<String, Sort>, limit: u64) -> Verdict {
+        // Phase A: Lower general-sort arrays (McCarthy Read-Over-Write, constant arrays, array ITE),
+        // LIA div/mod/abs/to_real/to_int/is_int, and symbolic string length/prefix/contains axioms.
+        let mut theory_counter = 0usize;
+        let mut theory_axioms: Vec<Term> = Vec::new();
+        let mut str_len_vars: HashMap<Term, String> = HashMap::new();
+        let pre_asserts: Vec<Term> = asserts
+            .iter()
+            .map(|a| {
+                let a1 = lower_arrays_and_lia(a, sorts, &mut theory_counter, &mut theory_axioms);
+                lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms)
+            })
+            .collect();
+        let pre_assumps: Vec<Term> = assumps
+            .iter()
+            .map(|a| {
+                let a1 = lower_arrays_and_lia(a, sorts, &mut theory_counter, &mut theory_axioms);
+                lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms)
+            })
+            .collect();
+
+        // Phase B: Lift non-Bool `ite` expressions (including those produced by array ROW & `abs`)
+        // into fresh variables with defining implications.
         let mut ite_counter = 0usize;
         let mut ite_memo: HashMap<Term, String> = HashMap::new();
         let mut ite_axioms: Vec<Term> = Vec::new();
-        let lifted_asserts: Vec<Term> = asserts
+        let lifted_asserts: Vec<Term> = pre_asserts
             .iter()
             .map(|a| lift_non_bool_ites(a, sorts, &mut ite_counter, &mut ite_memo, &mut ite_axioms))
             .collect();
-        let lifted_assumps: Vec<Term> = assumps
+        let lifted_assumps: Vec<Term> = pre_assumps
             .iter()
             .map(|a| lift_non_bool_ites(a, sorts, &mut ite_counter, &mut ite_memo, &mut ite_axioms))
             .collect();
+        let lifted_theory: Vec<Term> = theory_axioms
+            .iter()
+            .map(|a| lift_non_bool_ites(a, sorts, &mut ite_counter, &mut ite_memo, &mut ite_axioms))
+            .collect();
+        ite_axioms.extend(lifted_theory);
 
         let mut sat = Sat::new();
         let yes = sat.var();
@@ -873,10 +1304,17 @@ impl Session {
         format!("({})", parts.join(" "))
     }
 
-    fn eval_in_model(&self, term: &Term) -> String {
+    fn eval_term_in_model(&self, term: &Term) -> Term {
         if let Term::Var(name) = term {
             if let Some(val) = self.last_model.get(name) {
-                return val.format_smt2();
+                return match val {
+                    ModelVal::Bool(b) => Term::Bool(*b),
+                    ModelVal::Int(n) => Term::Int(n.clone()),
+                    ModelVal::Real(r) => Term::Real(r.clone()),
+                    ModelVal::BitVec { val, width } => Term::BitVec { val: *val, width: *width },
+                    ModelVal::Str(s) => Term::Str(s.clone()),
+                    ModelVal::Uninterp(id) => Term::Var(format!("@uc_{id}")),
+                };
             }
         }
         let mut env = HashMap::new();
@@ -892,7 +1330,11 @@ impl Session {
             env.insert(name.clone(), t);
         }
         let inlined = self.inline_defs(term, 0, true).expand_lets(&env);
-        simplify_term(&inlined, &self.datatypes).format_smt2()
+        simplify_term(&inlined, &self.datatypes)
+    }
+
+    fn eval_in_model(&self, term: &Term) -> String {
+        self.eval_term_in_model(term).format_smt2()
     }
 }
 
@@ -1102,6 +1544,101 @@ fn infer_ite_sort(t: &Term, sorts: &HashMap<String, Sort>) -> Sort {
             _ => Sort::Int,
         },
         _ => Sort::Int,
+    }
+}
+
+fn lower_arrays_and_lia(
+    term: &Term,
+    sorts: &mut HashMap<String, Sort>,
+    counter: &mut usize,
+    axioms: &mut Vec<Term>,
+) -> Term {
+    match term {
+        Term::Annot { inner, named, patterns } => Term::Annot {
+            inner: Box::new(lower_arrays_and_lia(inner, sorts, counter, axioms)),
+            named: named.clone(),
+            patterns: patterns.clone(),
+        },
+        Term::ConstArray { sort, val } => Term::ConstArray {
+            sort: sort.clone(),
+            val: Box::new(lower_arrays_and_lia(val, sorts, counter, axioms)),
+        },
+        Term::App { op, indices, args } => {
+            let largs: Vec<Term> = args
+                .iter()
+                .map(|a| lower_arrays_and_lia(a, sorts, counter, axioms))
+                .collect();
+            match op.as_str() {
+                "select" if largs.len() == 2 => lower_select(&largs[0], &largs[1]),
+                "abs" if largs.len() == 1 => {
+                    let x = largs[0].clone();
+                    Term::ite(
+                        Term::app(">=", vec![x.clone(), Term::Int(BigInt::zero())]),
+                        x.clone(),
+                        Term::app("-", vec![Term::Int(BigInt::zero()), x]),
+                    )
+                }
+                "div" | "mod" if largs.len() == 2 => {
+                    if let Term::Int(k) = &largs[1] {
+                        if !k.is_zero() {
+                            *counter += 1;
+                            let qname = format!("__div_q_{}", *counter);
+                            let rname = format!("__div_r_{}", *counter);
+                            sorts.insert(qname.clone(), Sort::Int);
+                            sorts.insert(rname.clone(), Sort::Int);
+                            let q = Term::Var(qname);
+                            let r = Term::Var(rname);
+                            axioms.push(Term::eq(
+                                largs[0].clone(),
+                                Term::app("+", vec![Term::app("*", vec![Term::Int(k.clone()), q.clone()]), r.clone()]),
+                            ));
+                            axioms.push(Term::app("<=", vec![Term::Int(BigInt::zero()), r.clone()]));
+                            axioms.push(Term::app("<", vec![r.clone(), Term::Int(k.abs())]));
+                            return if op == "div" { q } else { r };
+                        }
+                    }
+                    Term::app(op.clone(), largs)
+                }
+                "to_real" if largs.len() == 1 => largs[0].clone(),
+                "to_int" if largs.len() == 1 => {
+                    *counter += 1;
+                    let kname = format!("__to_int_{}", *counter);
+                    sorts.insert(kname.clone(), Sort::Int);
+                    let k = Term::Var(kname);
+                    axioms.push(Term::app("<=", vec![k.clone(), largs[0].clone()]));
+                    axioms.push(Term::app(
+                        "<",
+                        vec![largs[0].clone(), Term::app("+", vec![k.clone(), Term::Int(BigInt::one())])],
+                    ));
+                    k
+                }
+                "is_int" if largs.len() == 1 => {
+                    *counter += 1;
+                    let kname = format!("__is_int_{}", *counter);
+                    sorts.insert(kname.clone(), Sort::Int);
+                    let k = Term::Var(kname);
+                    Term::eq(largs[0].clone(), k)
+                }
+                _ => Term::App { op: op.clone(), indices: indices.clone(), args: largs },
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn lower_select(arr: &Term, idx: &Term) -> Term {
+    match arr {
+        Term::ConstArray { val, .. } => (**val).clone(),
+        Term::App { op, args, .. } if op == "store" && args.len() == 3 => {
+            let else_read = lower_select(&args[0], idx);
+            Term::ite(Term::eq(args[1].clone(), idx.clone()), args[2].clone(), else_read)
+        }
+        Term::App { op, args, .. } if op == "ite" && args.len() == 3 => {
+            let t_read = lower_select(&args[1], idx);
+            let e_read = lower_select(&args[2], idx);
+            Term::ite(args[0].clone(), t_read, e_read)
+        }
+        _ => Term::app("select", vec![arr.clone(), idx.clone()]),
     }
 }
 

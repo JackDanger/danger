@@ -383,3 +383,104 @@ fn match_re_from(chars: &[char], pos: usize, re: &Term) -> Option<Vec<usize>> {
         _ => None,
     }
 }
+
+/// Lowers symbolic string operations (`str.len`, `str.++`, `str.prefixof`, `str.suffixof`,
+/// `str.contains`) into LIA + EUF axioms so `QF_SLIA` queries are decided symbolically.
+pub fn lower_symbolic_strings(
+    term: &Term,
+    sorts: &mut HashMap<String, super::smt2::Sort>,
+    len_vars: &mut HashMap<Term, String>,
+    axioms: &mut Vec<Term>,
+) -> Term {
+    match term {
+        Term::Annot { inner, named, patterns } => Term::Annot {
+            inner: Box::new(lower_symbolic_strings(inner, sorts, len_vars, axioms)),
+            named: named.clone(),
+            patterns: patterns.clone(),
+        },
+        Term::App { op, indices, args } => {
+            let largs: Vec<Term> = args
+                .iter()
+                .map(|a| lower_symbolic_strings(a, sorts, len_vars, axioms))
+                .collect();
+            match op.as_str() {
+                "str.len" if largs.len() == 1 => {
+                    str_len_var(&largs[0], sorts, len_vars, axioms)
+                }
+                "str.prefixof" | "str.suffixof" if largs.len() == 2 => {
+                    let lp = str_len_var(&largs[0], sorts, len_vars, axioms);
+                    let ls = str_len_var(&largs[1], sorts, len_vars, axioms);
+                    let pred = Term::app(op.clone(), largs);
+                    axioms.push(Term::app("=>", vec![pred.clone(), Term::app("<=", vec![lp, ls])]));
+                    pred
+                }
+                "str.contains" if largs.len() == 2 => {
+                    let ls = str_len_var(&largs[0], sorts, len_vars, axioms);
+                    let lsub = str_len_var(&largs[1], sorts, len_vars, axioms);
+                    let pred = Term::app("str.contains", largs);
+                    axioms.push(Term::app("=>", vec![pred.clone(), Term::app("<=", vec![lsub, ls])]));
+                    pred
+                }
+                "=" if largs.len() == 2 => {
+                    // If either side is a known String term, propagate length equality.
+                    if is_str_term(&largs[0], sorts) || is_str_term(&largs[1], sorts) {
+                        let l0 = str_len_var(&largs[0], sorts, len_vars, axioms);
+                        let l1 = str_len_var(&largs[1], sorts, len_vars, axioms);
+                        let eq = Term::eq(largs[0].clone(), largs[1].clone());
+                        axioms.push(Term::app("=>", vec![eq.clone(), Term::eq(l0, l1)]));
+                        return eq;
+                    }
+                    Term::app("=", largs)
+                }
+                _ => Term::App { op: op.clone(), indices: indices.clone(), args: largs },
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn is_str_term(t: &Term, sorts: &HashMap<String, super::smt2::Sort>) -> bool {
+    match t {
+        Term::Str(_) => true,
+        Term::Var(v) => matches!(sorts.get(v), Some(super::smt2::Sort::String)),
+        Term::App { op, .. } => matches!(op.as_str(), "str.++" | "str.at" | "str.substr" | "str.replace" | "str.from_int"),
+        _ => false,
+    }
+}
+
+fn str_len_var(
+    s: &Term,
+    sorts: &mut HashMap<String, super::smt2::Sort>,
+    len_vars: &mut HashMap<Term, String>,
+    axioms: &mut Vec<Term>,
+) -> Term {
+    if let Term::Str(lit) = s {
+        return Term::Int(BigInt::from_u64(lit.chars().count() as u64));
+    }
+    if let Term::App { op, args, .. } = s {
+        if op == "str.++" {
+            let parts: Vec<Term> = args.iter().map(|a| str_len_var(a, sorts, len_vars, axioms)).collect();
+            return if parts.is_empty() {
+                Term::Int(BigInt::zero())
+            } else if parts.len() == 1 {
+                parts.into_iter().next().unwrap()
+            } else {
+                Term::app("+", parts)
+            };
+        }
+    }
+    if let Some(existing) = len_vars.get(s) {
+        return Term::Var(existing.clone());
+    }
+    let idx = len_vars.len() + 1;
+    let name = format!("__strlen_{idx}");
+    sorts.insert(name.clone(), super::smt2::Sort::Int);
+    len_vars.insert(s.clone(), name.clone());
+    let v = Term::Var(name);
+    axioms.push(Term::app(">=", vec![v.clone(), Term::Int(BigInt::zero())]));
+    axioms.push(Term::app(
+        "=>",
+        vec![Term::eq(v.clone(), Term::Int(BigInt::zero())), Term::eq(s.clone(), Term::Str(String::new()))],
+    ));
+    v
+}
