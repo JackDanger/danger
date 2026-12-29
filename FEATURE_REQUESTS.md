@@ -469,3 +469,11 @@ Where one does not hold yet, the gap is a request below.
   `#[requires] => #[ensures]` in Z3. Done when it also synthesizes boundary cheats (`u*::MAX`, `i*::MIN`,
   `min`/`max` of two parameters, and `Some(0)`/`Ok(0)` for `Option`/`Result` return types) and struct-default
   cheats.
+
+### Spec parameter domains too wide to list
+
+- **Refuse before the search, and stop suggesting `check`.** `danger check` refuses a spec action whose
+  parameter ranges over more than `danger_rt::check::MOST_DOMAIN_VALUES` (2^20) values, but only when a step
+  first lists the domain, at run time. Done when `danger check` names such a domain (a constant one, after
+  `param`s and `const`s) before it builds the checker, and the `danger check` that `danger prove` suggests for
+  a CTI (`formal/control/saved/command.rs`, `check_line`) is left out for such a spec.

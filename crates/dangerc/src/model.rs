@@ -1699,8 +1699,11 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
         for (k, (param, domain)) in a.params.iter().enumerate() {
             writeln!(
                 out,
-                "        let __domain_{k}: Vec<{}> = {{ {by_ref}({}).into_iter().map(|__x| __x.clone()).collect() }};\n        for {param} in __domain_{k} {{",
+                "        let __domain_{k}: Vec<{}> = {{ {by_ref}danger_rt::check::spec_domain(({}).into_iter().map(|__x| __x.clone()), {:?}, {:?}, {:?}) }};\n        for {param} in __domain_{k} {{",
                 a.types.get(k).and_then(|t| t.as_ref()).map_or("_".to_string(), |t| render(t)),
+                render(domain),
+                a.name,
+                param,
                 render(domain)
             )
             .unwrap();
@@ -1740,8 +1743,11 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
         for (k, (param, domain)) in a.params.iter().enumerate() {
             writeln!(
                 out,
-                "        let __domain_{k}: Vec<{}> = {{ {by_ref}({}).into_iter().map(|__x| __x.clone()).collect() }};\n        for {param} in __domain_{k} {{",
+                "        let __domain_{k}: Vec<{}> = {{ {by_ref}danger_rt::check::spec_domain(({}).into_iter().map(|__x| __x.clone()), {:?}, {:?}, {:?}) }};\n        for {param} in __domain_{k} {{",
                 a.types.get(k).and_then(|t| t.as_ref()).map_or("_".to_string(), |t| render(t)),
+                render(domain),
+                a.name,
+                param,
                 render(domain)
             )
             .unwrap();

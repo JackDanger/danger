@@ -168,6 +168,23 @@ fn nothing_is_settled_past_a_step_that_panics() {
 }
 
 #[test]
+fn a_parameter_domain_too_wide_to_list_is_refused_and_breaks_no_claim() {
+    let p = Project::new("wide_domain");
+    let source = "spec Wide {\n    var x: u64 = 0;\n    action set(v in 0..18446744073709551615u64) { x = v; }\n    invariant same: x == x;\n}\n";
+    let run = p.run(source, &["check", "--spec", "Wide", "--no-liveness"]);
+    assert_eq!(run.code, 4, "{}", run.text);
+    assert!(
+        run.text.contains("action `set` ranges parameter `v` over `0 .. 18446744073709551615u64`, 18446744073709551615 values"),
+        "{}",
+        run.text
+    );
+    assert!(run.text.contains("cannot enumerate this domain") && run.text.contains("`danger prove`"), "{}", run.text);
+    assert!(!run.text.contains("BROKEN") && !run.text.contains("capacity overflow"), "{}", run.text);
+    let narrow = p.run(&source.replace("18446744073709551615u64", "4u64"), &["check", "--spec", "Wide", "--no-liveness"]);
+    assert_eq!(narrow.code, 0, "{}", narrow.text);
+}
+
+#[test]
 fn an_overflow_of_either_kind_breaks_the_overflow_claim() {
     let p = Project::new("overflow");
     for body in ["fetch x += 100;", "let t: u8 = load x; store x = t + 100;"] {

@@ -819,6 +819,40 @@ pub fn count_steps() {
     FINE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The most values one parameter of a spec action may range over: the explicit checker lists the
+/// whole domain in every state it steps from, so a wider one is refused rather than allocated.
+pub const MOST_DOMAIN_VALUES: usize = 1 << 20;
+
+/// The values of parameter `param` of spec action `action`, written `written`, or a refusal that
+/// names them when there are more than [`MOST_DOMAIN_VALUES`]: a domain such as `0..u64::MAX`
+/// is one `danger prove` takes symbolically but no explicit search can list.
+pub fn spec_domain<T>(values: impl Iterator<Item = T>, action: &str, param: &str, written: &str) -> Vec<T> {
+    let (low, high) = values.size_hint();
+    let size = match high {
+        Some(high) if high == low => high.to_string(),
+        _ if low == usize::MAX => format!("more than {low}"),
+        _ => format!("at least {low}"),
+    };
+    if low > MOST_DOMAIN_VALUES {
+        refuse_domain(action, param, written, &size);
+    }
+    let listed: Vec<T> = values.take(MOST_DOMAIN_VALUES + 1).collect();
+    if listed.len() > MOST_DOMAIN_VALUES {
+        refuse_domain(action, param, written, &format!("more than {MOST_DOMAIN_VALUES}"));
+    }
+    listed
+}
+
+fn refuse_domain(action: &str, param: &str, written: &str, size: &str) -> ! {
+    let message = format!(
+        "error: action `{action}` ranges parameter `{param}` over `{written}`, {size} values; the explicit checker \
+         lists at most {MOST_DOMAIN_VALUES} values per parameter, so it cannot enumerate this domain. \
+         Prove the spec with `danger prove`, or narrow the domain for `danger check`."
+    );
+    say!("\n{message}");
+    std::process::exit(3)
+}
+
 static SPLITS_LOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether an unlock in the step that took its lock is its own transition, as it must be when a
