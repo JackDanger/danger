@@ -260,8 +260,12 @@ Where one does not hold yet, the gap is a request below.
   it is z3. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
   each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds
   for `gzippy_ring.dg`, 0.1 for `mpmc_queue.dg` and 3 for `termination.dg` and `two_phase_commit.dg`: each
-  attempt builds the model and reads every claim at every step again, though z3 is not asked. Tried
-  without gain: ending a step at the first guess it refutes. Asking z3 for a core
+  attempt builds the model and reads every claim at every step again, though z3 is not asked. With
+  panic and deadlock proved too, that takes 17 for `two_phase_commit.dg`, over half of it under
+  `Eval::messages`. An unchanged `prove` is answered in milliseconds. Tried
+  without gain: ending a step at the first guess it refutes; keeping the room of the watch lists of
+  `solver/own/sat.rs` between questions (1 to 3%); and sparing z3 the kept questions that it answers again
+  before a new one (under 1% of the wait). Asking z3 for a core
   first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
   facts between claims, and each recheck from scratch then takes a twentieth longer. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
