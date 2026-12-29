@@ -623,22 +623,39 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     if let Some(copy) = races::saved(known.as_ref()).then(|| races::in_order(program, &request.variants)).flatten() {
         return decide_as(request, module, &copy);
     }
+    let mut why = None;
+    if !request.check && (known.is_none() || request.fresh) && races::read(program, &request.variants) {
+        match decide_ordered(request, module, program)? {
+            Ok(ordered) => return Ok(ordered),
+            Err(gap) => why = Some(gap),
+        }
+    }
     let plain = decide_as(request, module, program)?;
     if request.check || plain.code == SETTLED || plain.code == BROKEN || plain.saved == Some("current") {
         return Ok(plain);
     }
-    let why = match races::calm(program, &request.variants) {
-        Ok(copy) => {
-            let ordered = decide_as(request, module, &copy)?;
-            if ordered.code == SETTLED || ordered.saved == Some("current") || races::ruled_out(&copy, &ordered.findings) {
-                return Ok(ordered);
-            }
-            ordered.findings.iter().find(|f| f.severity == Severity::Error).map(|f| f.message.clone())
-        }
-        Err(why) => why,
+    let why = match why {
+        Some(why) => why,
+        None => match decide_ordered(request, module, program)? {
+            Ok(ordered) => return Ok(ordered),
+            Err(why) => why,
+        },
     };
     let notes = why.map(|why| format!("reads weaker than `seqcst` keep their values only where no two accesses race, and that is not proved: {why}"));
     Ok(Answer { notes: plain.notes.iter().cloned().chain(notes).collect(), ..plain })
+}
+
+/// Decides about the copy, or says why its proof would not hold of the program, if that is known.
+fn decide_ordered(request: &Request, module: &str, program: &Program) -> Result<Result<Answer, Option<String>>, String> {
+    let copy = match races::calm(program, &request.variants) {
+        Ok(copy) => copy,
+        Err(why) => return Ok(Err(why)),
+    };
+    let ordered = decide_as(request, module, &copy)?;
+    if ordered.code == SETTLED || ordered.saved == Some("current") || races::ruled_out(&copy, &ordered.findings) {
+        return Ok(Ok(ordered));
+    }
+    Ok(Err(ordered.findings.iter().find(|f| f.severity == Severity::Error).map(|f| f.message.clone())))
 }
 
 fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {

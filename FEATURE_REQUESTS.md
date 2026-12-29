@@ -272,9 +272,9 @@ Where one does not hold yet, the gap is a request below.
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 132 CPU-seconds for
-  `termination.dg`, 69 for `two_phase_commit.dg` and 81 for `mpmc_queue.dg`, and `prove --check` 25, 11 and 15.
-  Nearly all of it is z3. To measure this, give each run a new `DANGER_SHARED_DIR` and a new folder for the
-  program, since answers are kept by its path too. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
+  `termination.dg`, 69 for `two_phase_commit.dg` and 20 for `mpmc_queue.dg`, and `prove --check` 25, 11 and 15.
+  Nearly all of it is z3. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
+  folder for the program. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
   each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds
   for `gzippy_ring.dg`, 0.1 for `mpmc_queue.dg` and 3 for `termination.dg` and `two_phase_commit.dg`: each
   attempt builds the model and reads every claim at every step again, though z3 is not asked. With

@@ -140,15 +140,24 @@ fn index(program: &Program, system: &steps::System<'_>, set: usize, who: &str, t
     Some(render(&out))
 }
 
+/// Whether a claim of `program` reads a word that some access reaches with a weaker ordering. The program as
+/// it stands has no proof of that claim, so its copy goes first.
+pub(super) fn read(program: &Program, selected: &[String]) -> bool {
+    let Ok((symbols, _)) = crate::sema::analyze(&steps::selected(program, selected)) else { return false };
+    let claims = program.invariants.iter().chain(&program.lemmas).chain(&program.transitions);
+    claims.flat_map(|c| &c.expr).any(|t| t.is_ident() && symbols.weak.contains(&t.text))
+}
+
 /// Whether a saved proof of `program` is one of its copy.
 pub(super) fn saved(seeds: Option<&Seeds>) -> bool {
     seeds.is_some_and(|s| s.claims.contains_key(CLAIM))
 }
 
-/// The copy that [`in_order`] makes, or why it is not worth a proof: a short run shows a race.
+/// The copy that [`in_order`] makes, or why it is not worth a proof: a short run shows a race. Whether
+/// nothing races is left to the proof of the copy, which has all its claims to go by.
 pub(super) fn calm(program: &Program, selected: &[String]) -> Result<Program, Option<String>> {
     let copy = in_order(program, selected).ok_or(None)?;
-    let (_, findings) = alone(&copy, selected).unwrap_or_default();
+    let (_, findings) = alone(&copy, selected, Effort::Quick).unwrap_or_default();
     match findings.into_iter().find(|f| f.subject.as_ref().is_some_and(|about| about.run.is_some())) {
         Some(raced) => Err(Some(raced.message)),
         None => Ok(copy),
@@ -156,12 +165,12 @@ pub(super) fn calm(program: &Program, selected: &[String]) -> Result<Program, Op
 }
 
 /// Whether the claim of `copy` is proved with only the lemmas beside it, and what is found of it.
-pub(super) fn alone(copy: &Program, selected: &[String]) -> Option<(bool, Vec<Finding>)> {
+pub(super) fn alone(copy: &Program, selected: &[String], search: Effort) -> Option<(bool, Vec<Finding>)> {
     let mut alone = copy.clone();
     alone.invariants.retain(|c| ours(&c.name));
     alone.transitions.clear();
     alone.properties.clear();
-    let job = Job { search: Effort::Full, ..Job::new("", &alone, selected, scale(ALONE)) };
+    let job = Job { search, ..Job::new("", &alone, selected, scale(ALONE)) };
     let report = super::search(&mut super::Attempts::new(&job).ok()?).ok()?;
     Some((report.proved, report.findings))
 }

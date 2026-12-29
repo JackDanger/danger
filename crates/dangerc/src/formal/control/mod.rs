@@ -97,12 +97,24 @@ pub(super) fn settle(module: &str, path: &Path, program: &Program, selected: &[S
     if let Some(copy) = saved.then(|| races::in_order(program, selected)).flatten() {
         return copied(copy);
     }
+    let mut copy = None;
+    if races::read(program, selected) {
+        let better = races::calm(program, selected).ok().map(copied);
+        let whole = |f: &[Finding]| {
+            let names = races::proved(f).into_iter().map(|(_, name)| name).collect::<BTreeSet<_>>();
+            program.invariants.iter().chain(&program.transitions).map(|c| c.name.as_str()).chain(program.properties.iter().map(|p| p.name.as_str())).all(|name| names.contains(name))
+        };
+        match better {
+            Some(better) if whole(&better.0) => return better,
+            better => copy = Some(better),
+        }
+    }
     let found = settle_as(module, path, program, selected, scalar, lowered, spec);
     let all_props = program.properties.iter().all(|p| found.0.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == p.name)));
     if all_props && found.0.iter().all(|f| f.subject.is_none() && f.severity != super::Severity::Error) {
         return found;
     }
-    match races::calm(program, selected).ok().map(copied) {
+    match copy.unwrap_or_else(|| races::calm(program, selected).ok().map(copied)) {
         Some(better) if races::proved(&better.0).len() > races::proved(&found.0).len() => better,
         _ => found,
     }
@@ -1850,7 +1862,7 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn calm(program: &Program) -> Option<Vec<Certificate>> {
     let copy = races::in_order(program, &[])?;
-    let (_, findings) = races::alone(&copy, &[])?;
+    let (_, findings) = races::alone(&copy, &[], Effort::Full)?;
     let calm = races::ruled_out(&copy, &findings);
     Some(findings.into_iter().filter_map(|f| f.certificate).filter(|_| calm).collect())
 }

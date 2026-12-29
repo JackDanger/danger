@@ -676,6 +676,23 @@ fn nothing_is_searched_for_what_the_prover_cannot_read() {
     assert!(!trace.contains("attempt at the built-in claims, overflow"), "{text}{trace}");
 }
 
+/// The program as it stands has no proof of a claim that reads a `relaxed` word, so none is looked for
+/// where its words have one order.
+#[test]
+fn a_claim_that_reads_a_relaxed_word_is_proved_in_one_order_first() {
+    let source = "param N: usize = 2;\nshared turn: usize = 0;\nshared data: u64 = 0;\nproc p[i in 0..N] { loop {\n    load turn until |t| t == i;\n    \
+                  let seen = load@relaxed data;\n    store@relaxed data = seen ^ 1;\n    store turn = (i + 1) % N;\n} }\ninvariant small: data <= 1;\n";
+    let dir = Dir::new("ordered_first", source);
+    for command in ["prove", "check"] {
+        let args: &[&str] = if command == "check" { &["check", "m.dg", "--prove"] } else { &["prove", "m.dg"] };
+        let out = start::prover().current_dir(&dir.0).args(args).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+        let (text, trace) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains("small") && text.contains("proved") && trace.contains("attempt"), "{text}{trace}");
+        assert!(!trace.contains("an ordering weaker than seqcst"), "{text}{trace}");
+        let _ = fs::remove_file(dir.0.join("m.proof"));
+    }
+}
+
 const ECHO: &str = "param N: usize = 2;
 enum Ask { Double { n: u8 } }
 enum Told { Twice { n: u16 } }
