@@ -1042,7 +1042,7 @@ fn a_send_before_a_loop_that_must_run_hides_nothing() {
 }
 
 #[test]
-fn a_lemma_makes_no_state_unless_a_claim_speaks_of_steps() {
+fn a_lemma_makes_no_state_unless_a_claim_may_tell_one_step_from_two() {
     let p = Project::new("lemmas");
     let source = "enum Msg { Work, Stop }\nshared left: u8 = 3;\naux seen: u8 = 0;\nproc boss {\n    for k in 0usize..2 { send to hand[k]: Msg::Work; send to hand[k]: Msg::Stop; }\n    store left = 0;\n}\nproc hand[k in 0..2] mailbox<Msg> {\n    let mut end = false;\n    while !end { receive { Msg::Work => { aux { seen += 1; } } Msg::Stop => { end = true; } } }\n}\ninvariant few: seen <= 2;\nMORE\n";
     let states = |more: &str| {
@@ -1051,11 +1051,17 @@ fn a_lemma_makes_no_state_unless_a_claim_speaks_of_steps() {
         run.text.split(r#""states":"#).nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap()
     };
     let lemma = "lemma waits: waiting(Msg::Work to hand) as u8 + seen <= 2;";
-    let steps = "transition grows: old.seen <= seen;";
+    let spec = "spec Count { var n: u8 = 0; var over: bool = false; action up() { n += 1; } action stop() when !over { over = true; } }";
+    let refines = |over: &str| format!("{lemma}\n{spec}\nrefines Count {{ n: seen, over: {over} }}");
+    let steps = format!("{lemma}\ntransition grows: old.seen <= seen;");
     let plain = states("");
     assert_eq!(states(lemma), plain);
-    assert_eq!(states(&lemma.replace("lemma", "invariant")), states(&format!("{lemma}\n{steps}")));
-    assert!(states(&format!("{lemma}\n{steps}")) > plain);
+    assert_eq!(states(&refines("false")), plain);
+    // A local that only a lemma reads is forgotten with its block.
+    assert_eq!(states("lemma few_sent: boss.k <= 2;"), plain);
+    let every = states(&lemma.replace("lemma", "invariant"));
+    assert!(every > plain);
+    assert_eq!((states(&steps), states(&refines("hand[0].done()"))), (every, every));
     if start::live_z3() {
         // The proof covers more states than the search saw, and never fewer.
         let run = p.run(&source.replace("MORE", lemma), &["check", "--json", "--prove"]);

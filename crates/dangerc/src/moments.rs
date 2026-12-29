@@ -13,7 +13,10 @@
 //! `place` decides this on the program that the explorer, the audit, a replayed trace and the prover all run.
 //! A lemma about messages makes steps that only the prover needs, since a search judges no lemma. A search
 //! goes without them, so its states are some of those the prover speaks of, and what is proved holds in
-//! them. A `transition` and a refinement speak of steps, so with one of these both take the same.
+//! them. That is so of a refinement as well: what joins a step changes nothing that it reads, so it sees one
+//! change in it at most, and it allows a step that changes nothing. But each step changes where a process
+//! is, so if it reads a process, both take the same steps. So they do with a `transition`, which a step that
+//! changes nothing may break.
 use std::collections::BTreeSet;
 
 use crate::ast::{Program, Rhs, Sending, Stmt, StmtKind};
@@ -73,7 +76,7 @@ pub enum Lemmas {
 /// Makes a step of each `send` and `start` that must be one.
 pub fn place(program: &mut Program, lemmas: Lemmas) {
     program.placed = true;
-    let unread = lemmas == Lemmas::Unread && program.transitions.is_empty() && program.refinements.is_empty();
+    let unread = lemmas == Lemmas::Unread && program.transitions.is_empty() && !refinement_reads_a_process(program);
     let aside = if unread { std::mem::take(&mut program.lemmas) } else { Vec::new() };
     let mut names = BTreeSet::new();
     let mut read = |tokens: &[Token]| names.extend(tokens.windows(2).filter(|w| w[0].is(".")).map(|w| w[1].text.clone()));
@@ -115,6 +118,12 @@ pub fn place(program: &mut Program, lemmas: Lemmas) {
         }
     }
     program.lemmas.extend(aside);
+}
+
+/// Whether a refinement names a process, and so may tell where it is.
+fn refinement_reads_a_process(program: &Program) -> bool {
+    let mut read = program.refinements.iter().flat_map(|r| &r.fields).flat_map(|(_, e)| e);
+    read.any(|t| program.procs.iter().any(|p| t.is(&p.name)))
 }
 
 /// Makes the steps those of `--fine` for the prover: what joined a step happens when the step is over.
