@@ -1017,7 +1017,7 @@ impl Search<'_, '_> {
         let generic = self.generic.clone();
         let mut goal_reads: Vec<Option<(Set, Vec<Site>)>> = Vec::with_capacity(self.goals.len());
         for (g, goal) in self.goals.iter().enumerate() {
-            if goal.step || self.covers[g].is_some() {
+            if !mail || goal.step || self.covers[g].is_some() {
                 goal_reads.push(None);
                 continue;
             }
