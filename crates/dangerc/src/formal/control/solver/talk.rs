@@ -167,6 +167,9 @@ fn stopped(guard: Instant, why: &str) -> Halt {
     if Instant::now() > guard { Halt::Clock } else { Halt::Failed(format!("z3 stopped: {why}")) }
 }
 
+/// Names answers that have one line for each value. Danger once kept the words of z3 for them.
+const VALUES: &str = "a line for each value";
+
 impl Talk {
     pub fn new() -> Result<Self, Halt> {
         let options = vec!["-in".to_owned(), "-smt2".into(), format!("-T:{}", hang_guard().as_secs()), "-memory:1500".into()];
@@ -300,6 +303,7 @@ impl Talk {
 
     /// Ends a question for the values of `count` terms, and reads them.
     pub fn values(&mut self, guard: Instant, count: usize) -> Result<Vec<String>, Halt> {
+        self.key = answers::key(&self.key, VALUES);
         self.put(guard, Answer::Values)?;
         if !self.known.is_empty() {
             return Ok(std::mem::take(&mut self.known).into());
