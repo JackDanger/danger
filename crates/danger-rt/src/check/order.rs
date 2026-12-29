@@ -3,10 +3,9 @@
 //! different values the words of a node take together, the fewer nodes there are. Any order gives the
 //! same states: it only says where in the tree a word lies.
 
-use std::time::{Duration, Instant};
-
-/// How long the search for an order may take. It keeps the best it has then.
-const MOST_TIME: Duration = Duration::from_millis(300);
+/// How often the search for an order may count the values of some words, which takes under 0.1 ms each
+/// time. It keeps the best order it has then. It is no time, as a busy machine would give another order.
+const MOST_COUNTS: usize = 1 << 13;
 
 /// What a node and a leaf take, with their places in the tables.
 pub(super) const NODE_BYTES: f64 = 28.0;
@@ -27,10 +26,13 @@ fn mix(x: u64) -> u64 {
 /// Estimates how many different numbers there are, from how many bits of a table their hashes leave unset.
 struct Counter {
     bits: Vec<u64>,
+    /// How many more counts there may be.
+    left: usize,
 }
 
 impl Counter {
     fn count(&mut self, numbers: impl Iterator<Item = u64>) -> f64 {
+        self.left = self.left.saturating_sub(1);
         self.bits.fill(0);
         for number in numbers {
             let bit = (number.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - BITS.ilog2())) as usize;
@@ -85,14 +87,13 @@ impl Sample {
     /// words. `groups` are the sizes of what each node below the root holds, the largest first, and `before`
     /// the bytes that the leaves and the nodes below the roots of these rows take now.
     pub fn order(&self, leaf: usize, groups: &[usize], before: f64) -> Option<Vec<u32>> {
-        let till = Instant::now() + MOST_TIME;
-        let mut counter = Counter { bits: vec![0; BITS / 64] };
+        let mut counter = Counter { bits: vec![0; BITS / 64], left: MOST_COUNTS };
         let mut order: Vec<u32> = (0..self.words.len() as u32).collect();
         let mut whole = order.len();
         for &size in groups {
             for part in order.chunks_mut(whole) {
-                self.gather(part, size, till, &mut counter);
-                self.climb(part, size, till, &mut counter);
+                self.gather(part, size, &mut counter);
+                self.climb(part, size, &mut counter);
             }
             whole = size;
         }
@@ -105,20 +106,24 @@ impl Sample {
     /// Puts words into groups of `size`, by joining again and again the two sets of words that take the
     /// fewest values more together than apart. `climb` alone does not find words that say the same: a
     /// group has as many values until the last of them leaves it.
-    fn gather(&self, order: &mut [u32], size: usize, till: Instant, counter: &mut Counter) {
+    fn gather(&self, order: &mut [u32], size: usize, counter: &mut Counter) {
         let is_still = |at: u32| self.words[at as usize].iter().all(|word| *word == self.words[at as usize][0]);
         let (still, moving): (Vec<u32>, Vec<u32>) = order.iter().partition(|&&at| is_still(at));
         let mut sets: Vec<Set> = moving.into_iter().map(|at| {
             let sums = self.words[at as usize].clone();
             Set { count: counter.count(sums.iter().copied()), words: vec![at], sums }
         }).collect();
+        // Each two are counted once, and what each join makes with all others.
+        if sets.len() * sets.len() * 3 / 2 > counter.left / 2 {
+            return;
+        }
         let mut together = |a: &Set, b: &Set| {
             let fits = a.words.len() + b.words.len() <= size;
             if fits { counter.count(a.sums.iter().zip(&b.sums).map(|(x, y)| x.wrapping_add(*y))) } else { f64::INFINITY }
         };
         // What each two would take, with the later one first.
         let mut counts: Vec<Vec<f64>> = (0..sets.len()).map(|b| (0..b).map(|a| together(&sets[a], &sets[b])).collect()).collect();
-        while Instant::now() < till {
+        loop {
             let more = |a: usize, b: usize| counts[b][a] - sets[a].count - sets[b].count;
             let pairs = (0..sets.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
             let Some((a, b)) = pairs.min_by(|&(a, b), &(c, d)| more(a, b).total_cmp(&more(c, d))).filter(|&(a, b)| counts[b][a].is_finite()) else { break };
@@ -151,7 +156,7 @@ impl Sample {
 
     /// Swaps words between the groups of `size` of these for as long as a swap makes for fewer different
     /// values in all.
-    fn climb(&self, order: &mut [u32], size: usize, till: Instant, counter: &mut Counter) {
+    fn climb(&self, order: &mut [u32], size: usize, counter: &mut Counter) {
         let mut sums: Vec<Vec<u64>> = order.chunks(size).map(|group| self.sums(group)).collect();
         let mut counts: Vec<f64> = sums.iter().map(|sums| counter.count(sums.iter().copied())).collect();
         let still: Vec<bool> = self.words.iter().map(|all| all.iter().all(|word| *word == all[0])).collect();
@@ -160,7 +165,7 @@ impl Sample {
         let is_tried = |order: &[u32], at: usize| !is_still(order[at]) || !order[at / size * size..at].iter().any(|&word| is_still(word));
         let pairs = order.len() * order.len();
         let (mut pair, mut since) = (0, 0);
-        while since < pairs && Instant::now() < till {
+        while since < pairs && counter.left > 0 {
             let (i, j) = (pair / order.len(), pair % order.len());
             (pair, since) = ((pair + 1) % pairs, since + 1);
             let (a, b) = (i / size, j / size);
