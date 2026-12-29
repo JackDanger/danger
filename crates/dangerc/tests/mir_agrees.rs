@@ -294,3 +294,29 @@ fn the_mir_explorer_finds_just_the_outcomes_that_the_axioms_allow() {
     let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{} disagree\n{}", wrong.len(), wrong.join("\n"));
 }
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn a_panic_that_reaches_the_root_of_a_process_fails_unless_the_process_may_panic() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_roots");
+    std::fs::create_dir_all(&folder).unwrap();
+    let late = "proc q { let v = load x; assert!(v != 1); }";
+    let programs = [
+        (format!("proc p {{ loop {{ store x = 1; store x = 2; }} }}\n{late}"), Some("panic")),
+        (format!("proc p daemon {{ loop {{ store x = 1; store x = 2; }} }}\n{late}"), Some("panic")),
+        (format!("proc p {{ store x = 1; }}\n{late}"), Some("panic")),
+        (format!("proc p {{ store x = 1; }}\n#[may_panic]\n{late}"), None),
+        ("#[may_panic]\nproc p { store x = 1; store x = 2; }\nproc q { let v = load x; aux { g = v; } }\ninvariant c: g != 1;".to_owned(), Some("c")),
+        ("#[may_panic]\nproc p { store x = 1; store x = 2; }\nproc q { let v = load x; aux { g = v; } }\ninvariant c: g != 3;".to_owned(), None),
+    ];
+    for (n, (program, broken)) in programs.iter().enumerate() {
+        let file = folder.join(format!("a{n}.dg"));
+        let source = format!("#![panic(unwind)]\nshared x: u8 = 0;\naux g: u8 = 0;\n{program}\n");
+        std::fs::write(&file, &source).unwrap();
+        for mode in [&[][..], &["--fine"]] {
+            let (_, text) = checked(&file, &folder.join("cache"), "mir", mode);
+            let found = text.lines().find_map(|l| l.trim().strip_prefix("BROKEN")?.split_whitespace().next());
+            assert!(found == *broken && (found.is_some() || text.contains("No failure was found") || text.contains("RESULT: PASS")), "{mode:?}\n{source}{text}");
+        }
+    }
+}

@@ -19,7 +19,7 @@ use std::path::Path;
 
 /// The line in which the explorer says how it runs a model. Its number changes with every change to
 /// the steps of a model, to what its claims see or to what its operations may do.
-const VERSION: &str = "- this explorer runs models by version 4 of Danger's rules";
+const VERSION: &str = "- this explorer runs models by version 5 of Danger's rules";
 
 /// Why a pass is withheld, how that comes about, and what to do instead.
 pub(crate) struct Withheld {
