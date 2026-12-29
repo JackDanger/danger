@@ -620,9 +620,15 @@ fn beyond(
 /// An attempt at the built-in claims, which takes for granted what is known of the declared ones.
 fn assuming(all: &mut Attempts<'_, '_>, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<super::Tried, Halt> {
     let (claims, facts) = all.known(pinned, overflow);
+    // The search that wrote the file found no proof of these that outlives an overflow.
+    let until = |g: &super::Goal<'_>| seeds.is_some_and(|s| s.until(g.name));
+    if all.job.reduce.is_none() && overflow == Overflow::Wraps {
+        all.refuted = claims.iter().enumerate().filter(|(_, g)| !g.given && until(g)).map(|(k, _)| (k, infer::Failure::untried())).collect();
+    }
     let stated = std::mem::replace(&mut all.goals, claims);
     all.sure = facts;
     let tried = all.once(pinned, plan, overflow, seeds, meter);
+    all.refuted.clear();
     all.goals = stated;
     all.sure.clear();
     tried
@@ -650,8 +656,8 @@ fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, 
 }
 
 /// What to say of the built-in claims once the declared ones are decided, and each proof of a
-/// declared one that came with them.
-pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Vec<Finding> {
+/// declared one that came with them. Also the lemmas whose every proof ends at an overflow.
+pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> (Vec<Finding>, BTreeSet<String>) {
     let Job { module, program, selected, .. } = *all.job;
     all.refuted.clear();
     let (found, halt) = match beside(all, seeds) {
@@ -662,6 +668,10 @@ pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Vec<F
         Err(halt) => (Answers::default(), halt),
     };
     let mut findings = every(module, program, selected, &found, &halt);
+    let ends = |a: &Answer| a.proof.as_ref().map_or(true, |covers| covers.given.contains(&Id::Overflow));
+    let only = !found.0.is_empty() && !all.outright.is_empty() && all.outright.iter().all(|o| o.until);
+    let until = |(g, goal): &(usize, &super::Goal<'_>)| only && goal.lemma && found.0.get(&About::Goal(*g)).is_none_or(|all| all.iter().all(ends));
+    let until = all.goals.iter().enumerate().filter(until).map(|(_, goal)| goal.name.to_owned()).collect();
     for (about, answers) in &found.0 {
         let About::Goal(g) = about else { continue };
         let goal = &all.goals[*g];
@@ -672,7 +682,7 @@ pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Vec<F
         }
     }
     findings.extend(all.decided.iter().filter(|d| d.proved && !d.goal.lemma).map(|d| d.finding.clone()));
-    findings
+    (findings, until)
 }
 
 fn kind(id: Id) -> claims::Kind {

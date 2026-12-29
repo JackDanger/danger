@@ -569,8 +569,10 @@ fn the_proofs_beside_the_examples_are_current() {
                         if let Some(ref spec_name) = spec {
                             cmd.arg("--spec").arg(spec_name);
                         }
-                        let out = cmd.arg("--check").output().unwrap();
-                        if !out.status.success() {
+                        let out = cmd.arg("--check").env("DANGER_PROVE_TRACE", "1").output().unwrap();
+                        // A file says `open` of an answer that no search finds, so no check looks for it.
+                        let searches = String::from_utf8_lossy(&out.stderr).lines().any(|l| l.contains("attempt at an answer") && l.contains("spent its work limit"));
+                        if !out.status.success() || searches {
                             let spec_flag = spec.as_deref().map_or(String::new(), |s| format!(" --spec {s}"));
                             bad.push(format!("run `danger prove {}{spec_flag}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout)));
                         }
@@ -581,6 +583,21 @@ fn the_proofs_beside_the_examples_are_current() {
         jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
     });
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `few` holds of wrapping counters too, and `ahead` only until one wraps, so a check tries no more of it.
+#[test]
+fn a_file_says_which_lemmas_end_at_an_overflow() {
+    let source = "shared low: u64 = 0;\nshared high: u64 = 1;\nshared turn: u8 = 0;\n\
+                  proc p { loop { fetch high += 1; fetch low += 1; store turn = 1; store turn = 0; } }\n\
+                  lemma ahead: low < high;\nlemma few: turn <= 1;\ninvariant apart: low != high || turn > 7;\n";
+    let dir = Dir::new("until", source);
+    dir.prove(&["--fresh"], 2);
+    let proof = dir.proof().unwrap();
+    let block = |lemma: &str| proof.split(&format!("proof {lemma} {{")).nth(1).and_then(|rest| rest.split('}').next());
+    assert!(block("ahead").is_some_and(|b| b.contains("given overflow;")), "{proof}");
+    assert!(block("few").is_none_or(|b| !b.contains("given")), "{proof}");
+    dir.prove(&["--check"], 0);
 }
 
 /// Induction needs to know what `a` held at each place of `p`, and a search of all states does not.

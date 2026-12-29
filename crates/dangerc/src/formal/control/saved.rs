@@ -359,6 +359,11 @@ impl Seeds {
         out
     }
 
+    /// Whether the file says that its proof of `claim` ends at the first overflow.
+    pub fn until(&self, claim: &str) -> bool {
+        self.claims.get(claim).is_some_and(|given| given.contains("overflow"))
+    }
+
     pub fn by_search(&self) -> bool {
         self.solvers.iter().eq([SEARCH])
     }

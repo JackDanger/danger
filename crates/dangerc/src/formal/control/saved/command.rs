@@ -1021,8 +1021,9 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
     for goal in stated(program) {
         let mine = facts.get(goal.name).cloned().unwrap_or_default();
         let lemma = program.lemmas.iter().any(|l| l.name == goal.name);
-        if !lemma || !mine.is_empty() {
-            let given = on.get(goal.name).into_iter().flatten().cloned().collect();
+        let until = report.until.contains(goal.name);
+        if !lemma || !mine.is_empty() || until {
+            let given = on.get(goal.name).into_iter().flatten().cloned().chain(until.then(|| "overflow".to_owned())).collect();
             blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.holds.get(goal.name).unwrap_or(&report.held).clone(), given, facts: mine, open: None, solver: Some(super::solver()) });
         }
     }

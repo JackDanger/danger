@@ -337,8 +337,10 @@ Where one does not hold yet, the gap is a request below.
   (`owed += 19`, `repaid += 9`) `mops + owed <= credit + repaid` proves alone. Done when an
   unsigned subtraction guarded by a lemma's lower bound proves like the addition it replaces.
 - **Check a saved proof about messages in seconds.** A check from an empty cache takes 11 CPU-seconds for
-  `examples/two_phase_commit.dg` and 25 for `examples/termination.dg`. Half of the questions only find out which
-  hypotheses a step needs, which the search knew. Done when uncached `--check` finishes in seconds and only encodes touched messages.
+  `examples/two_phase_commit.dg`, 22 for `examples/termination.dg` and 119 for `examples/paxos.dg`. Most of the
+  questions only find out which hypotheses a step needs, which the search knew. A list of them for every
+  question took 11 to 7 for the first and saved a twentieth for the second, at over 100 KB of file.
+  Done when uncached `--check` finishes in seconds and only encodes touched messages.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.
@@ -361,7 +363,7 @@ Where one does not hold yet, the gap is a request below.
 - **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 132 CPU-seconds for
-  `termination.dg`, 69 for `two_phase_commit.dg` and 20 for `mpmc_queue.dg`, and `prove --check` 25, 11 and 15.
+  `termination.dg`, 69 for `two_phase_commit.dg` and 20 for `mpmc_queue.dg`, and `prove --check` 22, 11 and 10.
   Nearly all of it is z3. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
   folder for the program. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
   each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds

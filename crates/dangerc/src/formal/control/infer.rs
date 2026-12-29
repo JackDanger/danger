@@ -246,6 +246,13 @@ pub struct Failure {
     pub stuck: Option<Stuck>,
 }
 
+impl Failure {
+    /// Of a claim that is not tried, and so cannot be assumed.
+    pub fn untried() -> Failure {
+        Failure { round: 0, real: false, reached: false, reason: "not tried".into(), example: None, values: Vec::new(), movers: Vec::new(), stuck: None }
+    }
+}
+
 pub struct Outcome {
     pub failures: BTreeMap<usize, Failure>,
     pub helpers: Vec<Fact>,

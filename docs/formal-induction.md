@@ -931,7 +931,9 @@ check does not search again once all that it cannot prove from the file is marke
 
 `proof [torn] exclusion { .. }` is a proof of the variant `torn`. `hold CAP;`
 says that the proof keeps `CAP` at the model's value. `given overflow;` says
-that the proof stops at the first overflow. `solver "z3 5.5.0";` names the solver that checked the
+that the proof stops at the first overflow, and `--check` tries no more of that claim or lemma.
+Run `danger prove lock.dg --fresh` to write the file again after an upgrade of `danger`: a newer prover often
+finds facts that are quicker to check. `solver "z3 5.5.0";` names the solver that checked the
 proofs below it, and `--check` warns when it runs another one.
 
 ### Search every state instead

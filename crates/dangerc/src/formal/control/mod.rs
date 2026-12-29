@@ -172,7 +172,7 @@ fn settle_as(
             (scalar, false)
         };
         let found = all.helpers.clone();
-        let (more, (told, _)) = both(|| beside::settle(&mut all, job.seeds), || response::settle(&job, &findings, &found));
+        let ((more, _), (told, _)) = both(|| beside::settle(&mut all, job.seeds), || response::settle(&job, &findings, &found));
         join(program, &mut findings, more);
         findings.extend(told);
         let problems = book.iter().flat_map(|b| &b.problems);
@@ -392,6 +392,8 @@ struct Report {
     held: Vec<String>,
     /// What each claim holds of these, where claims were proved apart.
     holds: BTreeMap<String, Vec<String>>,
+    /// The lemmas that hold only up to an overflow.
+    until: BTreeSet<String>,
     /// The claims that every program makes needed facts beyond those given, or not all of those.
     more: bool,
     /// The built-in claims that a file says are open.
@@ -853,7 +855,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
         self.refuted.clone_from(&tried.refuted);
         self.helpers.clone_from(&tried.helpers);
         self.note(pinned, &tried);
-        if tried.missed == 0 && tried.overflows {
+        let told = self.job.reduce.is_none() && self.goals.iter().any(|g| seeds.is_some_and(|s| s.until(g.name)));
+        if tried.missed == 0 && tried.overflows && !told {
             let found = Source::Given(tried.helpers.clone());
             let mut sources = vec![(found, meter.spent())];
             if matches!(plan.source, Source::Search) && (self.job.reduce.is_some() || self.job.program.procs.iter().any(|p| p.mailbox.is_some())) {
@@ -1457,12 +1460,13 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
             all.helpers.clear();
         }
         let seeds = kept.as_ref().or(job.seeds);
-        let (more, (told, tired)) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found));
+        let ((more, until), (told, tired)) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found));
         join(job.program, &mut report.findings, more);
         let deeper = std::mem::take(&mut all.deeper);
         report.open = std::mem::take(&mut all.unproved);
         report.open.extend(tired.into_iter().map(|name| (name, Vec::new())));
         report.refused = std::mem::take(&mut all.refused);
+        report.until = until;
         report.more = !deeper.is_empty() || all.lost;
         if let Some(facts) = report.facts.as_mut() {
             facts.extend(deeper);
@@ -1476,7 +1480,7 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
 /// What is proved of the claims that every program makes, and of each bound on steps, when another
 /// engine proves the declared ones.
 fn alongside(job: &Job<'_>) -> Vec<Finding> {
-    let mut findings = Attempts::new(job).map_or_else(|_| Vec::new(), |mut all| beside::settle(&mut all, None));
+    let mut findings = Attempts::new(job).map_or_else(|_| Vec::new(), |mut all| beside::settle(&mut all, None).0);
     findings.extend(response::settle(job, &findings, &[]).0);
     races::within(job.program, &mut findings);
     findings
@@ -1488,7 +1492,7 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         return in_order(all);
     }
     let job = all.job;
-    let bare = || Report { findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: Vec::new(), offer: None, next: None };
+    let bare = || Report { until: BTreeSet::new(), findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: Vec::new(), offer: None, next: None };
     let mut report = if all.goals.is_empty() && job.seeds.is_none_or(|s| s.facts.is_empty()) {
         bare()
     } else {
@@ -1576,7 +1580,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 }
             }
             if proved || job.search == Effort::None {
-                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, unsaved: None, held, holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None };
+                let mut report = Report { until: BTreeSet::new(), findings: tried.findings, proved, broken: tried.broken, facts: None, unsaved: None, held, holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None };
                 if proved && job.reduce.is_some() {
                     match all.kept(&tried.facts, &report.held)? {
                         Ok((facts, _)) => report.facts = Some(facts),
@@ -1738,7 +1742,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     }
     let Some((mut tried, pinned)) = best else {
         return match fallback {
-            Some(tried) => Ok(Report { findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held: Vec::new(), holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None }),
+            Some(tried) => Ok(Report { until: BTreeSet::new(), findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held: Vec::new(), holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None }),
             None => Err(Halt::Failed(refusals.join("; "))),
         };
     };
@@ -1754,6 +1758,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         }
     }
     let mut report = Report {
+        until: BTreeSet::new(),
         more: false, open: BTreeMap::new(), refused: Vec::new(),
         next: (tried.missed > 0).then_some(line),
         offer,
@@ -2000,7 +2005,7 @@ pub(super) fn findings(program: &Program, budget: u64) -> Vec<Finding> {
     let job = Job::new("test", program, &[], budget);
     let mut all = Attempts::new(&job).unwrap();
     let mut out = search(&mut all).map_or_else(|_| Vec::new(), |r| r.findings);
-    join(program, &mut out, beside::settle(&mut all, None));
+    join(program, &mut out, beside::settle(&mut all, None).0);
     let (told, _) = response::settle(&job, &out, &all.helpers);
     out.extend(told);
     out
