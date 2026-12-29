@@ -260,9 +260,11 @@ Where one does not hold yet, the gap is a request below.
   and one that runs out of work names the lemmas that its last counterexample contradicts.
 - **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
-- **Prove protocols for any number of nodes.** With mailboxes the size of every process set stays at
-  the model's value. Done when a claim about a majority holds for every size, from a proved fact
-  that two majorities share a member.
+- **Prove protocols for any number of nodes.** Where processes share memory, that two majorities share
+  a member is proved for every size. With mailboxes the attempt that leaves the size of a set free
+  spends all its work, so the size stays at the model's value: each question carries thousands of
+  facts that two reads of a message count agree, one for each pair of the messages that it names.
+  Done when a claim about a majority of votes that arrive as messages holds for every size.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 132 CPU-seconds for
   `termination.dg`, 69 for `two_phase_commit.dg` and 20 for `mpmc_queue.dg`, and `prove --check` 25, 11 and 15.
   Nearly all of it is z3. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
