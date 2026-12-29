@@ -392,38 +392,18 @@ impl Rewriter<'_> {
     ) -> Option<String> {
         let mut kept: Vec<&str> = Vec::new();
         let mut removed = false;
-        let mut cursor = open + 1;
-        while cursor < close {
-            let item_start = cursor;
-            let mut depth = 0usize;
-            while cursor < close {
-                match tokens.kind(cursor) {
-                    Some(Kind::Open(_)) => depth += 1,
-                    Some(Kind::Close(_)) => depth = depth.saturating_sub(1),
-                    Some(Kind::Punct(b',')) if depth == 0 => break,
-                    _ => {}
+        for (item_start, item_end) in split_use_group(tokens, open, close) {
+            let single_ident = item_start + 1 == item_end && tokens.kind(item_start) == Some(Kind::Ident);
+            if single_ident {
+                let ident = tokens.spelling(item_start).trim_start_matches("r#");
+                if !matches!(ident, "paste" | "pastey") && self.is_direct_proc_macro(ident) {
+                    removed = true;
+                    continue;
                 }
-                cursor += 1;
             }
-            if item_start < cursor {
-                let single_ident = item_start + 1 == cursor && tokens.kind(item_start) == Some(Kind::Ident);
-                if single_ident {
-                    let ident = tokens.spelling(item_start).trim_start_matches("r#");
-                    if !matches!(ident, "paste" | "pastey") && self.is_direct_proc_macro(ident) {
-                        removed = true;
-                        if cursor < close {
-                            cursor += 1;
-                        }
-                        continue;
-                    }
-                }
-                let slice_start = tokens.list[item_start].start;
-                let slice_end = tokens.list[cursor - 1].end;
-                kept.push(&tokens.text[slice_start..slice_end]);
-            }
-            if cursor < close {
-                cursor += 1;
-            }
+            let slice_start = tokens.list[item_start].start;
+            let slice_end = tokens.list[item_end - 1].end;
+            kept.push(&tokens.text[slice_start..slice_end]);
         }
         if !removed {
             return None;
@@ -442,37 +422,16 @@ impl Rewriter<'_> {
         let mut names: Vec<(String, String)> = Vec::new();
         let next = after_root + 2;
         if tokens.is_punct(next, b'*') {
-            if let Some(entries) = self.scope.reach.get(crate_name) {
-                for (distance, package) in entries {
-                    if *distance == 0 {
-                        if let Some(mc) = self.macros.get(package) {
-                            for def in &mc.definitions {
-                                names.push((def.name.clone(), def.name.clone()));
-                            }
-                        }
-                    }
+            for (_, mc) in self.direct_macro_crates(crate_name) {
+                for def in &mc.definitions {
+                    names.push((def.name.clone(), def.name.clone()));
                 }
             }
         } else if tokens.kind(next) == Some(Kind::Open(b'{')) {
             let close = tokens.partner[next];
-            let mut cursor = next + 1;
-            while cursor < close {
-                let start = cursor;
-                let mut depth = 0usize;
-                while cursor < close {
-                    match tokens.kind(cursor) {
-                        Some(Kind::Open(_)) => depth += 1,
-                        Some(Kind::Close(_)) => depth = depth.saturating_sub(1),
-                        Some(Kind::Punct(b',')) if depth == 0 => break,
-                        _ => {}
-                    }
-                    cursor += 1;
-                }
-                if let Some(pair) = exported_use_pair(tokens, start, cursor) {
+            for (start, end) in split_use_group(tokens, next, close) {
+                if let Some(pair) = exported_use_pair(tokens, start, end) {
                     names.push(pair);
-                }
-                if cursor < close {
-                    cursor += 1;
                 }
             }
         } else if let Some(pair) = exported_use_pair(tokens, next, last) {
@@ -489,7 +448,7 @@ impl Rewriter<'_> {
                     let key = super::host::digest(&[package]);
                     let target = match kind {
                         MacroKind::Derive => format!("derive:{original}"),
-                        _ => original.clone(),
+                        MacroKind::Bang | MacroKind::Attribute => original.clone(),
                     };
                     out.push_str(&format!(
                         "#[macro_export] #[doc(hidden)] macro_rules! {ident} {{ ($($__t:tt)*) => {{ builtin # proc_macro {key:?} {target:?} }}; }}\n"
@@ -502,16 +461,24 @@ impl Rewriter<'_> {
         out
     }
 
+    fn direct_macro_crates<'a>(
+        &'a self,
+        crate_name: &str,
+    ) -> impl Iterator<Item = (&'a str, &'a super::host::MacroCrate)> {
+        self.scope
+            .reach
+            .get(crate_name)
+            .into_iter()
+            .flatten()
+            .filter(|(distance, _)| *distance == 0)
+            .filter_map(|(_, package)| self.macros.get(package).map(|mc| (package.as_str(), mc)))
+    }
+
     fn direct_proc_macro(&self, crate_name: &str, macro_name: &str) -> Option<(&str, MacroKind)> {
-        for (distance, package) in self.scope.reach.get(crate_name)? {
-            if *distance != 0 {
-                continue;
-            }
-            if let Some(mc) = self.macros.get(package) {
-                for def in &mc.definitions {
-                    if matches!(def.kind, MacroKind::Bang | MacroKind::Derive) && def.name == macro_name {
-                        return Some((package.as_str(), def.kind));
-                    }
+        for (package, mc) in self.direct_macro_crates(crate_name) {
+            for def in &mc.definitions {
+                if matches!(def.kind, MacroKind::Bang | MacroKind::Derive) && def.name == macro_name {
+                    return Some((package, def.kind));
                 }
             }
         }
@@ -537,17 +504,7 @@ impl Rewriter<'_> {
         self.expansions += 1;
         Ok(expander
             .expand(kind, &found.definition.name, self.expansions, attribute, item)?
-            .map(|mut text| {
-                if text.contains('\u{1e95}') {
-                    text = text.replace('\u{1e95}', "__zc_");
-                }
-                if text.contains(":: zerocopy :: ident_id !") {
-                    text = text
-                        .replace(":: zerocopy :: ident_id ! ( 0 )", "0")
-                        .replace(":: zerocopy :: ident_id !", "zerocopy :: ident_id !");
-                }
-                text
-            }))
+            .map(normalize_proc_macro_output))
     }
 
     fn attributed(&mut self, tokens: &Tokens, index: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {
@@ -896,6 +853,43 @@ impl Rewriter<'_> {
         let text = if stmt { text } else { format!("({text})") };
         Ok(Step::Replace { first, last, text })
     }
+}
+
+fn split_use_group(tokens: &Tokens, open: usize, close: usize) -> Vec<(usize, usize)> {
+    let mut items = Vec::new();
+    let mut cursor = open + 1;
+    while cursor < close {
+        let start = cursor;
+        let mut depth = 0usize;
+        while cursor < close {
+            match tokens.kind(cursor) {
+                Some(Kind::Open(_)) => depth += 1,
+                Some(Kind::Close(_)) => depth = depth.saturating_sub(1),
+                Some(Kind::Punct(b',')) if depth == 0 => break,
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if start < cursor {
+            items.push((start, cursor));
+        }
+        if cursor < close {
+            cursor += 1;
+        }
+    }
+    items
+}
+
+fn normalize_proc_macro_output(mut text: String) -> String {
+    if text.contains('\u{1e95}') {
+        text = text.replace('\u{1e95}', "__zc_");
+    }
+    if text.contains(":: zerocopy :: ident_id !") {
+        text = text
+            .replace(":: zerocopy :: ident_id ! ( 0 )", "0")
+            .replace(":: zerocopy :: ident_id !", "zerocopy :: ident_id !");
+    }
+    text
 }
 
 /// Rewrites two forms the front end refuses, wherever a program writes them. `extern { .. }`

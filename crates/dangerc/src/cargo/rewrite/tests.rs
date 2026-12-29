@@ -257,3 +257,32 @@ fn pub_use_bang_proc_macro_emits_builtin_proc_macro_stub() {
         "missing derive proc-macro stub:\n{rewritten}"
     );
 }
+
+#[test]
+fn resolves_direct_derive_and_attribute_through_local_reexports() {
+    let mut scope = Scope::default();
+    scope.reach.insert("my_derive".to_string(), vec![(0, "my_derive-1".to_string())]);
+    scope.definitions.insert(
+        "my_derive-1".to_string(),
+        vec![
+            MacroDef {
+                kind: MacroKind::Derive,
+                name: "FromBytes".to_string(),
+                function: "from_bytes".to_string(),
+                helpers: Vec::new(),
+            },
+            MacroDef {
+                kind: MacroKind::Bang,
+                name: "transmute".to_string(),
+                function: "transmute".to_string(),
+                helpers: Vec::new(),
+            },
+        ],
+    );
+    let named = imports("use crate::FromBytes;\nuse crate::transmute;");
+    assert_eq!(scope.resolve(MacroKind::Derive, &["FromBytes"], &named).unwrap().unwrap().package, "my_derive-1");
+    assert_eq!(scope.resolve(MacroKind::Bang, &["transmute"], &named).unwrap(), None);
+    let glob = imports("use super::*;");
+    assert_eq!(scope.resolve(MacroKind::Derive, &["FromBytes"], &glob).unwrap().unwrap().package, "my_derive-1");
+    assert_eq!(scope.resolve(MacroKind::Bang, &["transmute"], &glob).unwrap(), None);
+}

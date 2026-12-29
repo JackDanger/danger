@@ -124,30 +124,41 @@ fn use_tree(tokens: &Tokens, mut index: usize, prefix: Vec<String>, imports: &mu
 }
 
 impl Scope {
-    fn candidates(&self, extern_name: &str, kind: MacroKind, name: &str) -> Vec<(usize, Found)> {
-        let mut found = Vec::new();
-        for (distance, package) in self.reach.get(extern_name).into_iter().flatten() {
-            for definition in self.definitions.get(package).into_iter().flatten() {
-                if definition.kind == kind && definition.name == name {
-                    found.push((*distance, Found { package: package.clone(), definition: definition.clone() }));
-                }
+    fn push_package_candidates(
+        &self,
+        package: &str,
+        distance: usize,
+        kind: MacroKind,
+        name: &str,
+        found: &mut Vec<(usize, Found)>,
+    ) {
+        for definition in self.definitions.get(package).into_iter().flatten() {
+            if definition.kind == kind && definition.name == name {
+                found.push((distance, Found { package: package.to_string(), definition: definition.clone() }));
             }
         }
-        found
     }
 
-    fn direct_candidates(&self, kind: MacroKind, name: &str) -> Vec<(usize, Found)> {
-        let mut found = Vec::new();
+    fn extend_candidates(&self, extern_name: &str, kind: MacroKind, name: &str, found: &mut Vec<(usize, Found)>) {
+        for (distance, package) in self.reach.get(extern_name).into_iter().flatten() {
+            self.push_package_candidates(package, *distance, kind, name, found);
+        }
+    }
+
+    fn extend_direct_candidates(&self, kind: MacroKind, name: &str, found: &mut Vec<(usize, Found)>) {
         for (distance, package) in self.reach.values().flatten() {
             if *distance == 0 {
-                for definition in self.definitions.get(package).into_iter().flatten() {
-                    if definition.kind == kind && definition.name == name {
-                        found.push((1, Found { package: package.clone(), definition: definition.clone() }));
-                    }
-                }
+                self.push_package_candidates(package, 1, kind, name, found);
             }
         }
-        found
+    }
+
+    fn extend_import_candidates(&self, root: &str, kind: MacroKind, name: &str, found: &mut Vec<(usize, Found)>) {
+        if matches!(root, "crate" | "super" | "self") && kind != MacroKind::Bang {
+            self.extend_direct_candidates(kind, name, found);
+        } else {
+            self.extend_candidates(root, kind, name, found);
+        }
     }
 
     /// The procedural macro a path names, if it names one. A name that two macros at the same
@@ -160,18 +171,18 @@ impl Scope {
             if matches!(first, "crate" | "self" | "super" | "Self") {
                 return Ok(None);
             }
-            found.extend(self.candidates(first, kind, name));
+            self.extend_candidates(first, kind, name, &mut found);
             if found.is_empty() {
                 for full in imports.names.get(first).into_iter().flatten() {
                     if let Some(root) = full.first() {
-                        found.extend(self.candidates(root, kind, name));
+                        self.extend_candidates(root, kind, name, &mut found);
                     }
                 }
             }
             if found.is_empty() {
                 for glob in &imports.globs {
                     if let Some(root) = glob.first() {
-                        found.extend(self.candidates(root, kind, name));
+                        self.extend_candidates(root, kind, name, &mut found);
                     }
                 }
             }
@@ -181,11 +192,7 @@ impl Scope {
             }
             for full in imports.names.get(name).into_iter().flatten() {
                 if let (Some(first), Some(last)) = (full.first(), full.last()) {
-                    if matches!(first.as_str(), "crate" | "super" | "self") && kind != MacroKind::Bang {
-                        found.extend(self.direct_candidates(kind, last));
-                    } else {
-                        found.extend(self.candidates(first, kind, last));
-                    }
+                    self.extend_import_candidates(first, kind, last, &mut found);
                 }
             }
             if found.is_empty() {
@@ -194,15 +201,11 @@ impl Scope {
                 }
                 for glob in &imports.globs {
                     if let Some(first) = glob.first() {
-                        if matches!(first.as_str(), "crate" | "super" | "self") && kind != MacroKind::Bang {
-                            found.extend(self.direct_candidates(kind, name));
-                        } else {
-                            found.extend(self.candidates(first, kind, name));
-                        }
+                        self.extend_import_candidates(first, kind, name, &mut found);
                     }
                 }
                 for lender in &self.macro_use {
-                    found.extend(self.candidates(lender, kind, name));
+                    self.extend_candidates(lender, kind, name, &mut found);
                 }
             }
         }

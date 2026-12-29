@@ -57,40 +57,7 @@ pub fn apply(package: &str, text: &str) -> String {
 }
 
 /// `text`, one file of `package`, with that package's patches applied in place where possible.
-pub fn apply_owned(package: &str, text: String) -> String {
-    if PATCHED.binary_search_by_key(&package, |(name, _)| *name).is_err() {
-        return text;
-    }
-    let text = patch_table(package, text);
-    patch_blocks(package, text)
-}
-
-fn patch_blocks(_package: &str, out: String) -> String {
-    out
-}
-
-struct CrateRewrite {
-    /// The package these replacements are written for.
-    package: &'static str,
-    /// Only run `replacements` when `text` contains at least one of these markers.
-    markers: &'static [&'static str],
-    /// Exact `(from, to)` substitutions applied in order.
-    replacements: &'static [(&'static str, &'static str)],
-}
-
-const CRATE_REWRITES: &[CrateRewrite] = &[];
-
-/// Applies the table's replacements for `package`.
-fn patch_table(package: &str, mut text: String) -> String {
-    for group in CRATE_REWRITES.iter().filter(|group| group.package == package) {
-        if group.markers.iter().any(|marker| text.contains(marker)) {
-            for (from, to) in group.replacements {
-                if text.contains(from) {
-                    text = text.replace(from, to);
-                }
-            }
-        }
-    }
+pub fn apply_owned(_package: &str, text: String) -> String {
     text
 }
 
