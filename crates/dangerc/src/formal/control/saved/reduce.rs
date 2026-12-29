@@ -174,7 +174,14 @@ fn without(
             need.owner.is_none_or(|o| !gone.contains(&o)) && !changed.get(n).unwrap_or(&need.used).is_disjoint(&gone)
         });
         let Some((n, need)) = shaken else { return Ok(Some(changed)) };
-        match (support(search, z3, meter, need, &left, &Cost { needed: &left, text })?, need.owner) {
+        let own = Meter::new(DROPPING.min(meter.left()), meter.guard());
+        let shown = support(search, z3, &own, need, &left, &Cost { needed: &left, text });
+        meter.charge(own.spent())?;
+        let shown = match shown {
+            Err(Halt::Work) => None,
+            shown => shown?,
+        };
+        match (shown, need.owner) {
             (Some(used), _) => drop(changed.insert(n, used)),
             (None, Some(fact)) if text.contains_key(&fact) || matches!(fact, Item::Count(..)) => {
                 gone.insert(fact);
@@ -385,6 +392,9 @@ fn abreast<J: Sync, O: Send>(search: &Search<'_, '_>, jobs: &[J], each: impl Fn(
     Ok(out)
 }
 
+/// What it may cost to show one step without a fact. Steps that hold take little, and a fact too many in a file
+/// costs less than a long search for whether it can go.
+const DROPPING: u64 = 2_000_000;
 /// How many steps are asked about at a time.
 const ABREAST: usize = 8;
 

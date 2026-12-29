@@ -1562,7 +1562,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 // Greedily unpin range-only params first, then structural params, when `seeds.held` did not fix them.
                 let mut order: Vec<String> = held.iter().filter(|p| !structural.contains(p.as_str())).cloned().collect();
                 order.extend(held.iter().filter(|p| structural.contains(p.as_str())).cloned());
-                let recheck_plan = Plan { source: Source::Given(Vec::new()), reduce: job.reduce, say: Say::Steps };
+                let recheck_plan = Plan { source: Source::Given(Vec::new()), reduce: job.reduce, say: Say::First };
                 for drop_param in order {
                     let candidate: Vec<String> = held.iter().filter(|p| *p != &drop_param).cloned().collect();
                     if candidate.is_empty() {
@@ -1605,6 +1605,8 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     let seeds = split.as_ref().or(job.seeds);
     let no_pins: &[String] = &[];
     let plan = |source| Plan { source, reduce: job.reduce, say: Say::Steps };
+    // Only a proof of every claim counts where one with sizes held is there already.
+    let whole = |source| Plan { say: Say::First, ..plan(source) };
     let program = job.program;
     let mailboxes = program.procs.iter().any(|p| p.mailbox.is_some());
     let mut attempts = vec![(no_pins, plan(Source::Plain))];
@@ -1672,7 +1674,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 let saved_helpers = all.helpers.clone();
                 all.left = job.budget;
                 let share = if mailboxes && pinned.iter().any(|p| bounds_proc(p)) { UNHELD.min(job.budget / 2) } else { job.budget / 2 };
-                match all.attempt(no_pins, &plan(Source::Given(wide)), seeds, share) {
+                match all.attempt(no_pins, &whole(Source::Given(wide)), seeds, share) {
                     Ok(wider) if wider.missed == 0 => {
                         *tried = wider;
                         pinned.clear();
@@ -1708,7 +1710,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                     for (source, share) in tries {
                         let saved_helpers = all.helpers.clone();
                         all.left = job.budget;
-                        match all.attempt(&candidate, &plan(source), seeds, share) {
+                        match all.attempt(&candidate, &whole(source), seeds, share) {
                             Ok(wider) if wider.missed == 0 => {
                                 *tried = wider;
                                 *pinned = candidate;

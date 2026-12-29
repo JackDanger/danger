@@ -585,6 +585,22 @@ fn the_proofs_beside_the_examples_are_current() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Once the claims are proved at one size, the attempt at every size ends with the first that needs that size.
+#[test]
+fn an_attempt_at_every_size_ends_at_the_first_claim_that_needs_one() {
+    let candidate = |name: &str| format!("proc {name} mailbox<Rep> {{ let mut votes: usize = 0; while votes <= N / 2 {{ receive {{ Rep::Yes => {{ votes += 1; }} }} }} }}\n");
+    let tally = |name: &str| format!("lemma {name}s: {name}.votes == (0..N).filter(|i| received(Rep::Yes from voter[*i] to {name})).count();\n");
+    let voter = "proc voter[i in 0..N] { if choose(0..2) == 0 { send to one: Rep::Yes; } else { send to two: Rep::Yes; } }\n";
+    let head = "param N: usize = 64;\nmodel { N = 3; }\n#[derive(Clone, Copy)]\nenum Rep { Yes }\n";
+    let program = [head, voter, &candidate("one"), &candidate("two"), &tally("one"), &tally("two"), "invariant few: one.votes <= 3;\ninvariant fewer: two.votes <= 4;\n"].concat();
+    let dir = Dir::new("every-size", &program);
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let trace = String::from_utf8_lossy(&out.stderr);
+    let open: Vec<&str> = trace.lines().filter_map(|l| l.split_once("attempt with given facts, overflow Excluded: ")?.1.split(" claims").next()).collect();
+    assert_eq!(open, ["1 of 4"], "{trace}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("invariant `fewer`: proved for runs of every length, only with N = 3"));
+}
+
 /// The trail names what the costly questions need, so a check need not find it again.
 #[test]
 fn a_trail_saves_a_check_a_quarter_of_its_work() {
