@@ -12,8 +12,11 @@
 //! - `literal-bound`: a loop range, or a comparison with a literal, whose bound or count is the model
 //!   value of a shape parameter (or one less): `for r in 0..3` where the program says `NR` is 3 and
 //!   64 in production. A constant that is no shape parameter but has a shape's model value counts too.
+//!   Each order comparison is a bound, the literal on either side: `x < 3`, `x >= 3`, `x > 2` and
+//!   `3 > x` all read 3. An equality is none: `ph == 2` is a code far more often than a size.
 //! - `literal-cap`: a counter of a loop over a shape parameter, capped by or reduced to a literal that
-//!   is below the parameter's production bound: `k < 4` and `k & 3` in a loop over `NX`.
+//!   is below the parameter's production bound: `k < 4`, `k >= 4`, `4 > k`, `k == 4` and `k & 3` in a
+//!   loop over `NX`.
 //! - `sentinel`: a variable that starts at `u64::MAX` (or `!0`) and is lowered only under a
 //!   condition, then bounds a comparison: where every read it waits for fails, the bound admits
 //!   everything, as a failed listing taken for "no floor".
@@ -309,6 +312,55 @@ pub fn shapes(program: &Program, tokens: &[Token], prod: Option<&[Token]>) -> Re
     Ok(out)
 }
 
+/// The comparison at `k`, `a OP b` with one side a lone literal (or a constant, as `is_value` says)
+/// and the other a plain operand: the literal's index and the operator read with the operand first,
+/// so `3 > x` is `x < 3`. `x < 3 + k`, `2 * k < 3` and a generic `Vec<u8>` are none.
+fn compared(body: &[Token], k: usize, is_value: impl Fn(&Token) -> bool) -> Option<(usize, &'static str)> {
+    const ARITH: [&str; 13] = ["+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", ".", "::", "as"];
+    let op = match body[k].text.as_str() {
+        "<" => ["<", ">"],
+        "<=" => ["<=", ">="],
+        ">" => [">", "<"],
+        ">=" => [">=", "<="],
+        "==" => ["==", "=="],
+        "!=" => ["!=", "!="],
+        _ => return None,
+    };
+    let left = body.get(k.checked_sub(1)?)?;
+    let right = body.get(k + 1)?;
+    if is_value(right) {
+        // `x < 3 as u64` compares with 3; `x < 3 as u64 + k` does not.
+        let mut next = k + 2;
+        if body.get(next).is_some_and(|n| n.is("as")) {
+            next += 2;
+        }
+        if body.get(next).is_some_and(|n| ARITH.contains(&n.text.as_str()) || n.is("(")) {
+            return None;
+        }
+        let operand = (left.is_ident() && !left.is("as")) || left.is(")") || left.is("]");
+        return operand.then_some((k + 1, op[0]));
+    }
+    if is_value(left) {
+        // `(3 > x)` compares with 3; `k + 3 > x` does not.
+        if k.checked_sub(2).is_some_and(|p| ARITH.contains(&body[p].text.as_str())) {
+            return None;
+        }
+        let operand = right.is_ident() || right.is("(");
+        return operand.then_some((k - 1, op[1]));
+    }
+    None
+}
+
+/// Where a count read `x OP v` stops: `x < v`, `x >= v` and `x == v` at v, `x <= v` and `x > v` at
+/// one past it.
+fn stops_at(op: &str, v: u64) -> Option<u64> {
+    match op {
+        "<" | ">=" | "==" | "!=" => Some(v),
+        "<=" | ">" => v.checked_add(1),
+        _ => None,
+    }
+}
+
 fn literal(t: &Token) -> Option<u64> {
     (t.kind == Kind::Literal).then(|| int_value(&t.text)).flatten()
 }
@@ -463,29 +515,15 @@ impl Linter<'_> {
                 let end = end.clone();
                 self.bound_at(&end, &what, value, count);
             }
-            if matches!(t.text.as_str(), "<" | "<=" | ">" | ">=") && t.kind == Kind::Punct {
-                let const_val = |tok: &Token| literal(tok).or_else(|| self.plain.get(&tok.text).copied().filter(|_| tok.is_ident()));
-                let left = k.checked_sub(1).map(|j| &body[j]);
-                let right = body.get(k + 1);
-                let (lit, other, lit_right, next) = match (left, right) {
-                    (Some(l), Some(r)) if const_val(r).is_some() => (r, l, true, body.get(k + 2)),
-                    (Some(l), Some(r)) if const_val(l).is_some() => (l, r, false, k.checked_sub(2).map(|j| &body[j])),
-                    _ => continue,
-                };
-                // `x < 5` alone, not `x < 5 + k` or a generic `Vec<u8>`.
-                if next.is_some_and(|n| matches!(n.text.as_str(), "+" | "-" | "*" | "/" | "<<" | "as" | "." | "(" | "::")) {
-                    continue;
-                }
-                if !(other.is_ident() || other.is(")") || other.is("]")) || other.is("as") {
-                    continue;
-                }
-                let Some(raw) = const_val(lit) else { continue };
-                let bump = if lit_right { t.is("<=") || t.is(">") } else { t.is(">=") || t.is("<") };
-                let Some(value) = raw.checked_add(u64::from(bump)) else { continue };
-                let what = if lit.is_ident() { format!("the bound `{}` ({value}), a constant that is no shape parameter,", lit.text) } else { format!("the bound {}", lit.text) };
-                let lit = lit.clone();
-                self.bound_at(&lit, &what, value, None);
+            if !matches!(t.text.as_str(), "<" | "<=" | ">" | ">=") || t.kind != Kind::Punct {
+                continue;
             }
+            let const_val = |tok: &Token| literal(tok).or_else(|| self.plain.get(&tok.text).copied().filter(|_| tok.is_ident()));
+            let Some((lit, op)) = compared(body, k, |tok| const_val(tok).is_some()) else { continue };
+            let Some(value) = const_val(&body[lit]).and_then(|raw| stops_at(op, raw)) else { continue };
+            let lit = body[lit].clone();
+            let what = if lit.is_ident() { format!("the bound `{}` ({value}), a constant that is no shape parameter,", lit.text) } else { format!("the bound {}", lit.text) };
+            self.bound_at(&lit, &what, value, None);
         }
     }
 
@@ -513,22 +551,32 @@ impl Linter<'_> {
                     counters.insert(c.text.clone());
                 }
             }
-            for (j, c) in inner.iter().enumerate() {
+            for (j, t) in inner.iter().enumerate() {
+                // `k < 4`, `4 > k`, `k >= 4`, `k == 4`: a counter compared with a literal, either side.
+                let compares = t.kind == Kind::Punct && matches!(t.text.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=");
+                let wraps = t.kind == Kind::Punct && (t.is("&") || t.is("%"));
+                if !compares && !wraps {
+                    continue;
+                }
+                let (lit, c, at, how) = if compares {
+                    let Some((lit, op)) = compared(inner, j, |tok| literal(tok).is_some()) else { continue };
+                    let c = if lit > j { j - 1 } else { j + 1 };
+                    let Some(at) = literal(&inner[lit]).and_then(|v| stops_at(op, v)) else { continue };
+                    (lit, c, at, "is capped at")
+                } else {
+                    let (Some(c), Some(lit)) = (j.checked_sub(1), inner.get(j + 1)) else { continue };
+                    let Some(value) = literal(lit) else { continue };
+                    let at = if t.is("%") { Some(value) } else { value.checked_add(1).filter(|v| v.is_power_of_two()) };
+                    let Some(at) = at else { continue };
+                    (j + 1, c, at, "wraps at")
+                };
+                let (c, lit) = (&inner[c], &inner[lit]);
                 if !c.is_ident() || !counters.contains(&c.text) {
                     continue;
                 }
-                let (Some(op), Some(lit)) = (inner.get(j + 1), inner.get(j + 2)) else { continue };
-                let Some(value) = literal(lit) else { continue };
-                let how = match op.text.as_str() {
-                    "<" => Some(("is capped at", value)),
-                    "<=" => value.checked_add(1).map(|v| ("is capped at", v)),
-                    "&" => value.checked_add(1).filter(|v| v.is_power_of_two()).map(|v| ("wraps at", v)),
-                    "%" => Some(("wraps at", value)),
-                    _ => None,
-                };
-                let Some((how, at)) = how else { continue };
-                // `n & 255` and `n < 256` hold every production size.
-                if at >= 2 && at < shape.prod && !(c.text == var.text && op.is("<")) {
+                // `n & 255` and `n < 256` hold every production size. The loop's own variable is
+                // bounded by the loop: compared, it picks some of its steps, which caps nothing.
+                if at >= 2 && at < shape.prod && !(c.text == var.text && compares) {
                     self.report(
                         lit.line,
                         "literal-cap",

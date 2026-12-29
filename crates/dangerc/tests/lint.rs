@@ -137,3 +137,66 @@ fn not_shape_is_refused_on_a_shape_and_on_anything_but_a_const() {
     let (code, text) = run(&["lint", file.to_str().unwrap()]);
     assert!(code > 1 && text.contains("`#[not_shape]` marks a `const`"), "{text}");
 }
+
+/// `(line, rule)` of every finding in a text answer.
+fn lines_found(text: &str) -> Vec<(u32, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (_, rest) = l.split_once(".dg:")?;
+            let (line, rest) = rest.split_once(": ")?;
+            Some((line.parse().ok()?, rest.split(' ').next()?.to_owned()))
+        })
+        .collect()
+}
+
+/// Every comparison form, with the literal on either side, reads as the same bound.
+const FORMS: [&str; 10] = ["x < 3", "x <= 2", "x > 2", "x >= 3", "3 > x", "2 < x", "3 <= x", "2 >= x", "(3 > x)", "x < 3 as u64"];
+
+#[test]
+fn every_comparison_form_and_order_is_a_bound() {
+    let mut source = String::from("shape NR: u64 = 3 prod 64;\n");
+    for (i, form) in FORMS.iter().enumerate() {
+        source.push_str(&format!("fn f{i}(x: u64) -> bool {{ {form} }}\n"));
+    }
+    // The same forms at a size that is no shape's, and arithmetic on the literal, are no bound.
+    for (i, form) in ["x < 9", "x >= 9", "9 > x", "x < 3 + x", "x + 3 > x", "x == 3", "x != 3"].iter().enumerate() {
+        source.push_str(&format!("fn g{i}(x: u64) -> bool {{ {form} }}\n"));
+    }
+    let (code, text) = run(&["lint", written("forms.dg", &source).to_str().unwrap()]);
+    assert_eq!(code, 1, "{text}");
+    let want: Vec<(u32, String)> = (0..FORMS.len() as u32).map(|i| (i + 2, "literal-bound".to_owned())).collect();
+    assert_eq!(lines_found(&text), want, "{text}");
+}
+
+#[test]
+fn every_comparison_form_is_suppressed_by_a_mark() {
+    let mut source = String::from("shape NR: u64 = 3 prod 64;\n#[not_shape] const C: u64 = 3;\n#[not_shape] const D: u64 = 2;\n");
+    for (i, form) in FORMS.iter().enumerate() {
+        source.push_str(&format!("fn f{i}(x: u64) -> bool {{ {form} }} // not_shape\n"));
+        let by_const = form.replace('3', "C").replace('2', "D");
+        source.push_str(&format!("fn g{i}(x: u64) -> bool {{ {by_const} }}\n"));
+    }
+    let (code, text) = run(&["lint", written("forms_marked.dg", &source).to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    let n = FORMS.len();
+    assert!(text.contains(&format!("0 findings; {} suppressed as not_shape ({n} by `#[not_shape]` constants, {n} by `// not_shape` lines)", 2 * n)), "{text}");
+    assert!(!text.contains("warning"), "{text}");
+}
+
+#[test]
+fn a_counter_is_capped_by_every_comparison_form() {
+    let mut source = String::from("shape NX: u64 = 8 prod 64;\n");
+    let caps = ["k < 4", "k <= 3", "k >= 4", "k > 3", "4 > k", "3 < k", "k == 4", "k != 4"];
+    for (i, cap) in caps.iter().enumerate() {
+        source.push_str(&format!("fn f{i}() -> u64 {{ let mut k: u64 = 0; for i in 0..NX {{ if {cap} {{ k += 1; }} }} k }}\n"));
+    }
+    // The loop's own variable picks some of its steps; a cap at production's size holds them all.
+    source.push_str("fn g0() -> u64 { let mut k: u64 = 0; for i in 0..NX { if i >= 4 { k += 1; } } k }\n");
+    source.push_str("fn g1() -> u64 { let mut k: u64 = 0; for i in 0..NX { if 64 > k { k += 1; } } k }\n");
+    source.push_str("fn g2() -> u64 { let mut k: u64 = 0; for i in 0..NX { if k >= 4 { k += 1; } } k } // not_shape\n");
+    let (code, text) = run(&["lint", written("caps.dg", &source).to_str().unwrap()]);
+    assert_eq!(code, 1, "{text}");
+    let want: Vec<(u32, String)> = (0..caps.len() as u32).map(|i| (i + 2, "literal-cap".to_owned())).collect();
+    assert_eq!(lines_found(&text), want, "{text}");
+    assert!(text.contains("1 suppressed as not_shape"), "{text}");
+}

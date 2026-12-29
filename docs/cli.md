@@ -121,8 +121,8 @@ worked out at both sizes). In every function that a model does not run, it repor
 
 | Rule | Finds |
 |---|---|
-| `literal-bound` | a range's end, the count of a range, or a comparison that is a literal, or a constant that is no shape, equal to a shape's size or that size minus one |
-| `literal-cap` | a counter or the index of a loop over a shape that grows, capped (`< 5`, `<= 4`) or wrapped (`& 3`, `% 4`) below the production size |
+| `literal-bound` | a range's end, the count of a range, or a comparison (`<`, `<=`, `>`, `>=`, the literal on either side) with a literal, or a constant that is no shape, equal to a shape's size or that size minus one |
+| `literal-cap` | a counter or the index of a loop over a shape that grows, capped (`< 5`, `<= 4`, `>= 5`, `5 > k`, `== 5`) or wrapped (`& 3`, `% 4`) below the production size |
 | `sentinel` | a bound that starts at `u64::MAX` or `!0`, is lowered only under a condition and then bounds a comparison: where no read succeeds, it admits everything |
 
 It exits 1 on any finding, 0 on none, and `--json` prints `shapes` and `findings`. Sizes of 64 and
