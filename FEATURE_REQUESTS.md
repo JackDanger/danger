@@ -337,11 +337,6 @@ Where one does not hold yet, the gap is a request below.
   plain variables. The places are the author's to list: one left out (a snapshot) hides the bug. Done
   when a pool can be a type, `Handle<Key>`, that the checker finds in every variable and message of
   the state on its own, and a `shared` atomic can be a place, read without a `load`.
-- **Say that an ABI header is stale.** `danger emit --abi cpp|rust` writes the codes, constants,
-  shape, names and records of a program in one stamped file, but a gate that wants to know whether
-  a checked-in header still matches must emit it again and compare the files itself. Done when
-  `danger emit --abi cpp --check FILE` exits 1 and names the first line that differs, ignoring the
-  binary's digest on the stamp line when only the danger build changed.
 - **ABI enums from constant families.** A program whose ids are plain constants (`PROC_INSERT`,
   `K_READ`, ..) gets them as constants in the ABI header, not as an `enum class` with a `_name`:
   only a `codes` family is one. Done when the author can say which prefixes are families without

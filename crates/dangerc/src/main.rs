@@ -120,6 +120,8 @@ struct Invocation {
     abi: bool,
     /// `--prod FILE` of `emit --abi`: the production values of the shape's constants.
     prod: Option<PathBuf>,
+    /// `--check FILE` of `emit --functions|--records|--abi`: compare FILE with a fresh emit, write nothing.
+    check: Option<PathBuf>,
 }
 
 impl Invocation {
@@ -224,6 +226,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         namespace: None,
         abi: false,
         prod: None,
+        check: None,
     };
     let mut only: Vec<String> = Vec::new();
     let mut functions = false;
@@ -254,6 +257,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
                 }
                 invocation.abi = true;
             }
+            "--check" => invocation.check = Some(PathBuf::from(args.next().ok_or("--check takes the file to compare with a fresh emit")?)),
             "--prod" => invocation.prod = Some(PathBuf::from(args.next().ok_or("--prod takes a file of the production values of the shape's constants")?)),
             "--namespace" => invocation.namespace = Some(args.next().ok_or("--namespace takes a C++ namespace")?),
             "--trace" => {
@@ -336,6 +340,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
     }
     if invocation.namespace.is_some() && invocation.records.as_deref() != Some("cpp") {
         return Err("--namespace goes with `--records cpp` or `--abi cpp`".into());
+    }
+    if invocation.check.is_some() && (invocation.command != "emit" || !(functions || invocation.records.is_some()) || invocation.output.is_some()) {
+        return Err("--check FILE goes with `danger emit FILE.dg --functions`, `--records` or `--abi`, without -o".into());
     }
     if invocation.prod.is_some() && !invocation.abi {
         return Err("--prod goes with `danger emit FILE.dg --abi rust|cpp` (and with `danger lint`)".into());
@@ -425,6 +432,11 @@ fn main() -> ExitCode {
 }
 
 /// A compile error as `FILE:LINE: MESSAGE`, followed by the line it names.
+/// A stamp line without a date, if it carries one: the rest of the line must agree.
+fn stampless(line: &str) -> String {
+    line.split("; ").filter(|part| !part.starts_with("date ")).collect::<Vec<_>>().join("; ")
+}
+
 fn located(display: &str, text: &str, error: diag::Error) -> String {
     let mut message = format!("{display}:{}: {}", error.line, error.message);
     let line = (error.line as usize).checked_sub(1).and_then(|n| text.lines().nth(n)).filter(|l| !l.trim().is_empty());
@@ -1312,6 +1324,25 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
             Some((first, rest)) => format!("{first}\n// {}\n{rest}", source.stamp()),
             None => text,
         };
+        if let Some(path) = &invocation.check {
+            let had = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let same = |a: &str, b: &str| a == b || (a.starts_with("// Danger ") && stampless(a) == stampless(b));
+            let (theirs, ours): (Vec<&str>, Vec<&str>) = (had.lines().collect(), text.lines().collect());
+            let first = (0..theirs.len().max(ours.len())).find(|&i| !same(theirs.get(i).copied().unwrap_or(""), ours.get(i).copied().unwrap_or("")));
+            return Ok(match first {
+                None if had.ends_with('\n') == text.ends_with('\n') => {
+                    println!("{} is current", path.display());
+                    ExitCode::SUCCESS
+                }
+                at => {
+                    let line = at.unwrap_or(theirs.len());
+                    println!("{} is stale: line {} differs from a fresh emit", path.display(), line + 1);
+                    println!("  file:  {}", theirs.get(line).copied().unwrap_or("(end of file)"));
+                    println!("  fresh: {}", ours.get(line).copied().unwrap_or("(end of file)"));
+                    ExitCode::from(1)
+                }
+            });
+        }
         match &invocation.output {
             Some(path) => {
                 std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;

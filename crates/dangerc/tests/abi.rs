@@ -98,3 +98,29 @@ fn prod_without_abi_is_refused() {
     let (code, _, err) = run(&["emit", file.to_str().unwrap(), "--records", "cpp", "--abi", "cpp"]);
     assert_eq!(code, 4, "{err}");
 }
+
+#[test]
+fn check_says_whether_a_file_is_still_what_a_fresh_emit_writes() {
+    let file = fixture("steps.dg");
+    let path = file.to_str().unwrap();
+    let header = scratch("check").join("steps_abi.h");
+    std::fs::write(&header, emit("cpp", &[])).unwrap();
+    let h = header.to_str().unwrap();
+    let (code, out, err) = run(&["emit", path, "--abi", "cpp", "--check", h]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("is current"), "{out}");
+    let edited = std::fs::read_to_string(&header).unwrap().replace("UINT64_C(1048576)", "UINT64_C(1048577)");
+    std::fs::write(&header, edited).unwrap();
+    let (code, out, err) = run(&["emit", path, "--abi", "cpp", "--check", h]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("is stale: line") && out.contains("UINT64_C(1048577)"), "{out}");
+    // The other language is another file, and a file cut short is stale too.
+    let (code, out, _) = run(&["emit", path, "--abi", "rust", "--check", h]);
+    assert_eq!(code, 1, "{out}");
+    let rust = emit("rust", &[]);
+    std::fs::write(&header, &rust[..rust.len() - 40]).unwrap();
+    let (code, out, _) = run(&["emit", path, "--abi", "rust", "--check", h]);
+    assert_eq!(code, 1, "{out}");
+    let (code, _, err) = run(&["emit", path, "--check", h]);
+    assert_eq!(code, 4, "{err}");
+}

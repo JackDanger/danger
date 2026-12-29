@@ -1714,6 +1714,7 @@ fn make_model_invocation(
         namespace: None,
         abi: false,
         prod: None,
+        check: None,
     }
 }
 
