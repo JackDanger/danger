@@ -518,12 +518,20 @@ fn the_proofs_beside_the_examples_are_current() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut all: Vec<PathBuf> = fs::read_dir(examples).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "proof")).collect();
     assert!(!all.is_empty());
-    // Deterministic largest-first order so slow proofs start immediately and shards stay balanced.
-    all.sort_by(|a, b| {
-        let sa = a.metadata().map_or(0, |m| m.len());
-        let sb = b.metadata().map_or(0, |m| m.len());
-        sb.cmp(&sa).then_with(|| a.file_name().cmp(&b.file_name()))
-    });
+    // Deterministic largest-first order (model + proof bytes) so slow proofs start immediately and shards stay balanced.
+    let weight = |p: &PathBuf| -> u64 {
+        let ps = p.metadata().map_or(0, |m| m.len());
+        let direct = p.with_extension("dg");
+        let dg = if direct.is_file() {
+            direct
+        } else {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let base = stem.split_once('.').map_or(stem, |(b, _)| b);
+            p.with_file_name(format!("{base}.dg"))
+        };
+        ps + dg.metadata().map_or(0, |m| m.len())
+    };
+    all.sort_by(|a, b| weight(b).cmp(&weight(a)).then_with(|| a.file_name().cmp(&b.file_name())));
     if let Ok(shard) = std::env::var("DANGER_SAVED_EXAMPLES_SHARD") {
         if let Some((idx, total)) = shard.split_once('/').and_then(|(i, t)| Some((i.parse::<usize>().ok()?, t.parse::<usize>().ok()?))) {
             assert!(total > 0 && idx < total, "invalid DANGER_SAVED_EXAMPLES_SHARD={shard}");

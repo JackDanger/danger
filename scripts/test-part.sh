@@ -4,6 +4,7 @@
 set -euo pipefail
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 long=(claims soundness audit)
+mir=(mir)
 saved=(saved)
 # Each test has a target directory of its own, and may share what is named by its content.
 export DANGER_SHARED_DIR=${DANGER_SHARED_DIR:-$root/target/shared}
@@ -29,6 +30,7 @@ case ${1:-} in
     soundness-b) cargo_test -p dangerc --bins -- formal::soundness "${soundness_half[@]/#/--skip=}" ;;
     units) cargo_test -p dangerc --bins -- --skip formal::control --skip formal::soundness ;;
     long) cargo_test -p dangerc "${long[@]/#/--test=}" ;;
+    mir) cargo_test -p dangerc "${mir[@]/#/--test=}" ;;
     saved) cargo_test -p dangerc "${saved[@]/#/--test=}" ;;
     saved-unit) cargo_test -p dangerc "${saved[@]/#/--test=}" -- --skip=the_proofs_beside_the_examples_are_current ;;
     saved-examples) cargo_test -p dangerc "${saved[@]/#/--test=}" -- the_proofs_beside_the_examples_are_current ;;
@@ -38,12 +40,12 @@ case ${1:-} in
         tests=()
         for file in "$root"/crates/dangerc/tests/*.rs; do
             name=$(basename "$file" .rs)
-            [[ " ${long[*]} ${saved[*]} " == *" $name "* ]] || tests+=("--test=$name")
+            [[ " ${long[*]} ${mir[*]} ${saved[*]} " == *" $name "* ]] || tests+=("--test=$name")
         done
         code=0
         cargo_test -p dangerc --no-fail-fast "${tests[@]}" || code=$?
         cargo_test --workspace --exclude dangerc || code=$?
         exit "$code"
         ;;
-    *) echo "usage: scripts/test-part.sh prover|prover-a|prover-b|soundness|soundness-a|soundness-b|units|long|saved|saved-unit|saved-examples|saved-examples-a|saved-examples-b|rest" >&2; exit 2 ;;
+    *) echo "usage: scripts/test-part.sh prover|prover-a|prover-b|soundness|soundness-a|soundness-b|units|long|mir|saved|saved-unit|saved-examples|saved-examples-a|saved-examples-b|rest" >&2; exit 2 ;;
 esac

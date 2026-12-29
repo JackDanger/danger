@@ -6,7 +6,7 @@ set -euo pipefail
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 again=${1:-}
 [[ -z $again || $again == --again ]] || { echo "usage: scripts/test.sh [--again]" >&2; exit 2; }
-parts=(prover soundness units long saved rest)
+parts=(prover soundness units long mir saved rest)
 passed=${CARGO_TARGET_DIR:-$root/target}/passed-parts
 out=$(mktemp -d)
 trap 'rm -f -- "$out"/*; rmdir -- "$out"' EXIT
@@ -51,6 +51,7 @@ inputs() {
         case $part in
             prover | soundness | units) of=$(grep -vE '  crates/dangerc/tests/[a-z_]+\.rs$' <<<"$all") ;;
             long) of=$(grep -vE '  crates/dangerc/tests/[a-z_]+\.rs$' <<<"$all"; grep -E '/tests/(claims|soundness|audit)\.rs$' <<<"$all") ;;
+            mir) of=$(grep -vE '  crates/dangerc/tests/[a-z_]+\.rs$' <<<"$all"; grep -E '/tests/mir\.rs$' <<<"$all") ;;
             saved) of=$(grep -vE '  crates/dangerc/tests/[a-z_]+\.rs$' <<<"$all"; grep -E '/tests/saved\.rs$' <<<"$all") ;;
         esac
         case $part in units | rest) of+=$rattle ;; esac
