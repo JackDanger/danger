@@ -1058,6 +1058,9 @@ pub trait Known {
     fn get(&self, t: T) -> Option<Value>;
     fn word(&self, t: T) -> Option<u64>;
     fn put(&mut self, t: T, v: Value);
+    fn put_word(&mut self, t: T, word: u64) {
+        self.put(t, Value::Word(word));
+    }
 }
 
 impl Known for Env {
@@ -1132,13 +1135,18 @@ impl Known for Memo {
     }
 
     fn put(&mut self, t: T, v: Value) {
+        if let Value::Word(word) = v {
+            return self.put_word(t, word);
+        }
         self.done += 1;
-        self.values[t as usize] = if let Value::Word(word) = v {
-            (word, self.round)
-        } else {
-            self.large.push(v);
-            (self.large.len() as u64 - 1, self.round + 1)
-        };
+        self.large.push(v);
+        self.values[t as usize] = (self.large.len() as u64 - 1, self.round + 1);
+        self.set.push(t);
+    }
+
+    fn put_word(&mut self, t: T, word: u64) {
+        self.done += 1;
+        self.values[t as usize] = (word, self.round);
         self.set.push(t);
     }
 }
@@ -1254,7 +1262,7 @@ impl Terms {
             Plain::Less(a, b) => u64::from(self.word(a, known, pick) < self.word(b, known, pick)),
             Plain::AtMost(a, b) => u64::from(self.word(a, known, pick) <= self.word(b, known, pick)),
         };
-        known.put(t, Value::Word(v));
+        known.put_word(t, v);
         v
     }
 

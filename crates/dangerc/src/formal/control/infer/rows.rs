@@ -1,8 +1,5 @@
 //! Distinct rows of words of one length, end to end in one allocation.
 
-use std::hash::BuildHasher as _;
-
-use super::super::term::Numbered;
 use super::directed::Sight;
 
 const NONE: u32 = u32::MAX;
@@ -40,7 +37,11 @@ impl Rows {
     /// Where `row` is, or where it would go.
     fn place(&self, row: &[u64]) -> usize {
         let last = self.places.len() - 1;
-        let mut at = (Numbered::default().hash_one(row).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & last;
+        let mut hash = 0u64;
+        for word in row {
+            hash = (hash.rotate_left(23) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        let mut at = (hash >> 32) as usize & last;
         while self.places[at] != NONE && self.row(self.places[at] as usize) != row {
             at = (at + 1) & last;
         }

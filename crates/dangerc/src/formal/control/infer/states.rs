@@ -17,6 +17,8 @@ pub(super) struct States {
     others: Vec<Value>,
     numbers: HashMap<Value, u64, Numbered>,
     whole: Vec<bool>,
+    /// Where the next row is put together.
+    next: Vec<u64>,
 }
 
 /// One of the states.
@@ -49,7 +51,17 @@ impl State<'_> {
     /// Makes this state all that `memo` knows.
     pub fn show(&self, memo: &mut Memo) {
         memo.clear();
-        self.known().for_each(|(t, v)| memo.put(t, v));
+        let (words, known) = self.row.split_at(self.all.terms.len());
+        for (k, (t, word)) in self.all.terms.iter().zip(words).enumerate() {
+            if known[k / 64] >> (k % 64) & 1 == 0 {
+                continue;
+            }
+            if self.all.whole[k] {
+                memo.put(*t, self.all.others[*word as usize].clone());
+            } else {
+                memo.put_word(*t, *word);
+            }
+        }
     }
 }
 
@@ -76,24 +88,30 @@ impl States {
     }
 
     /// The number of the state with these values, and whether it is new.
-    pub fn insert(&mut self, given: impl Iterator<Item = Option<Value>>) -> (usize, bool) {
+    pub fn insert<'v>(&mut self, given: impl Iterator<Item = Option<&'v Value>>) -> (usize, bool) {
         let count = self.terms.len();
-        let mut row = vec![0; count + count.div_ceil(64)];
+        let mut row = std::mem::take(&mut self.next);
+        row.clear();
+        row.resize(count + count.div_ceil(64), 0);
         for (at, v) in self.order.iter().zip(given) {
             let Some(v) = v else { continue };
             row[count + at / 64] |= 1 << (at % 64);
             row[*at] = match v {
-                Value::Word(w) => w,
+                Value::Word(w) => *w,
                 other => {
                     self.whole[*at] = true;
-                    *self.numbers.entry(other).or_insert_with_key(|v| {
-                        self.others.push(v.clone());
-                        self.others.len() as u64 - 1
+                    self.numbers.get(other).copied().unwrap_or_else(|| {
+                        let number = self.others.len() as u64;
+                        self.others.push(other.clone());
+                        self.numbers.insert(other.clone(), number);
+                        number
                     })
                 }
             };
         }
-        self.rows.find(&row)
+        let found = self.rows.find(&row);
+        self.next = row;
+        found
     }
 
     /// Takes every state from here on for new, whatever was there before.
@@ -114,7 +132,7 @@ mod tests {
         let mut all = States::of(&[7, 3, 5, 3, 9]);
         let word = |n: u64| Some(Value::Word(n));
         let array = |n: u64| Some(Value::Words(Arc::new(BTreeMap::from([(n % 3, n)])), 0));
-        let mut add = |n: u64| all.insert([word(n), word(1), None, word(n / 2), array(n % 10)].into_iter());
+        let mut add = |n: u64| all.insert([word(n), word(1), None, word(n / 2), array(n % 10)].iter().map(Option::as_ref));
         for n in 0..5000 {
             assert_eq!(add(n), (n as usize, true));
         }
@@ -125,8 +143,8 @@ mod tests {
         assert_eq!(all.others.len(), 10);
         all.forget();
         let again = [word(25), None, None, word(12), array(5)];
-        assert_eq!(all.insert(again.clone().into_iter()), (5000, true));
-        assert_eq!(all.insert(again.into_iter()), (5000, false));
+        assert_eq!(all.insert(again.iter().map(Option::as_ref)), (5000, true));
+        assert_eq!(all.insert(again.iter().map(Option::as_ref)), (5000, false));
         assert_eq!(all.iter().filter(|s| s.get(7) == word(25)).count(), 2);
     }
 }

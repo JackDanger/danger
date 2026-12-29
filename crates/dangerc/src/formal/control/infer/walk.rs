@@ -162,8 +162,8 @@ impl Search<'_, '_> {
                 dice.shuffle(&mut order);
                 let mut moved: Vec<usize> = Vec::new();
                 for _ in 0..LENGTH {
-                    let known = vars.iter().zip(&state).filter(|(var, _)| var.is_some()).map(|(_, v)| v.clone());
-                    let (k, fresh) = self.reached.insert(fixed.iter().map(|(_, v)| Some(v.clone())).chain(known));
+                    let known = vars.iter().zip(&state).filter(|(var, _)| var.is_some()).map(|(_, v)| v.as_ref());
+                    let (k, fresh) = self.reached.insert(fixed.iter().map(|(_, v)| Some(v)).chain(known));
                     let here = self.reached.get(k);
                     here.show(&mut memo);
                     if fresh {
