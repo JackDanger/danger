@@ -1,0 +1,666 @@
+ghost { from Rattle.traits.specs.Solving use Continues, IsReady };
+ghost { from Rattle.types.specs.Known use IsIn };
+ghost { from Rattle.types.specs.Ranges use AddsGoals, HasAll };
+ghost { from Rattle.types.specs.Table use Has };
+
+use super::super::pending::{Finding, Outcome};
+use super::super::{Asked, Found, Solver};
+use crate::impls::candidate;
+use crate::unsized_ids;
+use base::{ItemId, SmallVec};
+use types::proved::Inference;
+use types::{Goal, Head, Item, ItemKind, LangItem, Parameter, Ty};
+
+impl<'a> Solver<'a> {
+    pub(super) fn find_unsized_fallback(
+        &self,
+        inference: &mut Inference,
+        asked: &Asked,
+        sole: Option<ItemId>,
+        next: &mut Vec<Goal>,
+    ) -> Option<Finding<'a>> {
+        if let Some(found) = self.find_unsized_marker_impl(inference, asked, sole, next) {
+            return Some(found);
+        }
+        if let Some(found) = self.find_unsized_ref_or_box_impl(inference, asked, sole, next) {
+            return Some(found);
+        }
+        self.find_unsized_ptr_part_impl(inference, asked, sole, next)
+    }
+
+    fn find_unsized_marker_impl(
+        &self,
+        inference: &mut Inference,
+        asked: &Asked,
+        sole: Option<ItemId>,
+        next: &mut Vec<Goal>,
+    ) -> Option<Finding<'a>> {
+        let trait_id = asked.trait_id;
+        let tr_item = self.items.find(trait_id)?;
+        let ItemKind::Trait(tr_def) = tr_item.kind() else {
+            return None;
+        };
+        if !tr_def
+            .parts()
+            .iter()
+            .skip(1)
+            .all(|p| matches!(p, types::Part::Witness(_)))
+            || !tr_def.methods().is_empty()
+        {
+            return None;
+        }
+        let Head::Named(self_id) = inference.head(asked.self_ty) else {
+            return None;
+        };
+        let self_lang = self.items.find(self_id).and_then(|it| it.lang());
+        if matches!(self_lang, Some(LangItem::RefSlice | LangItem::MutSlice))
+            && let Some(&elem) = inference.children(asked.self_ty).first()
+        {
+            let ids = self
+                .impls
+                .for_head(trait_id, Head::Named(unsized_ids::unsized_slice()));
+            if let Some(&id) = ids.first()
+                && !matches!(sole, Some(only) if only != id)
+                && let Some((item, _)) = candidate(self.items, id, trait_id)
+            {
+                let matched = SmallVec::from_slice(&[(0u32, elem)]);
+                return Some(self.use_impl(asked.at_once, inference, item, matched, next));
+            }
+        }
+        if matches!(self_lang, Some(LangItem::RefStr)) || self_id == unsized_ids::mut_str() {
+            let ids = self
+                .impls
+                .for_head(trait_id, Head::Named(unsized_ids::unsized_str()));
+            if let Some(&id) = ids.first()
+                && !matches!(sole, Some(only) if only != id)
+                && let Some((item, _)) = candidate(self.items, id, trait_id)
+            {
+                let matched = SmallVec::new();
+                return Some(self.use_impl(asked.at_once, inference, item, matched, next));
+            }
+        }
+        None
+    }
+
+    fn unwrap_transparent_for_unsized(&self, inference: &mut Inference, ty: Ty) -> Ty {
+        let mut inner_ty = ty;
+        for _ in 0..8 {
+            inner_ty = inference.resolve(inner_ty);
+            let Head::Named(w_id) = inference.head(inner_ty) else {
+                break;
+            };
+            if unsized_ids::is_unsized_marker(w_id) {
+                break;
+            }
+            let Some(w_item) = self.items.find(w_id) else {
+                break;
+            };
+            let ItemKind::Type(def) = w_item.kind() else {
+                break;
+            };
+            if !def.is_transparent()
+                || def.is_enum()
+                || def.variants().len() != 1
+                || def.variants()[0].fields().len() != 1
+            {
+                break;
+            }
+            let field_ty = def.variants()[0].fields()[0].ty();
+            let w_table = w_item.own_table();
+            if !w_table.has(field_ty) {
+                break;
+            }
+            let next_ty = match w_table.head_at(field_ty) {
+                Head::Parameter(idx) => {
+                    let Some(&child) = inference.children(inner_ty).get(idx as usize) else {
+                        break;
+                    };
+                    child
+                }
+                Head::Part(part_idx) => {
+                    let Some(&ch) = w_table.children_at(field_ty).first() else {
+                        break;
+                    };
+                    let Head::Parameter(w_idx) = w_table.head_at(ch) else {
+                        break;
+                    };
+                    let Some(&w_arg) = inference.children(inner_ty).get(w_idx as usize) else {
+                        break;
+                    };
+                    inference.make(Head::Part(part_idx), &[], &[w_arg])
+                }
+                _ => break,
+            };
+            inner_ty = inference.resolve(next_ty);
+        }
+        inner_ty
+    }
+
+    fn find_unsized_ref_or_box_impl(
+        &self,
+        inference: &mut Inference,
+        asked: &Asked,
+        sole: Option<ItemId>,
+        next: &mut Vec<Goal>,
+    ) -> Option<Finding<'a>> {
+        let trait_id = asked.trait_id;
+        if !unsized_ids::is_unsized_trait(trait_id)
+            || matches!(inference.head(asked.self_ty), Head::Unknown(_))
+        {
+            return None;
+        }
+        let slice_marker = unsized_ids::unsized_slice();
+        let str_marker = unsized_ids::unsized_str();
+        let sized_ref = unsized_ids::sized_ref();
+        let inner_ty = if trait_id == unsized_ids::unsized_ref() {
+            self.unwrap_transparent_for_unsized(inference, asked.self_ty)
+        } else {
+            asked.self_ty
+        };
+        if inner_ty != asked.self_ty {
+            if matches!(inference.head(inner_ty), Head::Unknown(_)) {
+                return Some(Outcome::Ready(Found::Unsure));
+            }
+            if matches!(inference.head(inner_ty), Head::Part(_)) {
+                let decls = self.declared_of(inference, inner_ty, trait_id);
+                if let Some(found_decl) = decls
+                    .as_slice()
+                    .iter()
+                    .find(|it| it.trait_id() == trait_id)
+                {
+                    return Some(Outcome::Ready(Found::Witness(found_decl.witness())));
+                }
+            }
+            let inner_bound = inference.make(
+                Head::Bound {
+                    trait_id,
+                    binds: 0,
+                    has_self: true,
+                },
+                &[],
+                &[inner_ty],
+            );
+            let inner_asked = Asked {
+                at_once: asked.at_once,
+                trait_id,
+                self_ty: inner_ty,
+                whole: Some(inner_bound),
+            };
+            let inner_finding = self.find(inference, &inner_asked, next);
+            let is_sized_fallback = matches!(
+                inner_finding,
+                Outcome::Ready(Found::Witness(w))
+                    if matches!(
+                        inference.head(w),
+                        Head::Impl(impl_id)
+                            if self.items.find(impl_id).is_some_and(|it| matches!(
+                                it.kind(),
+                                ItemKind::Impl(im)
+                                    if it.own_table().head_at(im.self_ty())
+                                        == Head::Named(sized_ref)
+                            ))
+                    )
+            );
+            if !matches!(inner_finding, Outcome::Ready(Found::Nothing)) && !is_sized_fallback {
+                return Some(inner_finding);
+            }
+        }
+        if inference.head(inner_ty) == Head::Named(slice_marker)
+            && let Some(&elem) = inference.children(inner_ty).first()
+        {
+            let ids = self.impls.for_head(trait_id, Head::Named(slice_marker));
+            if let Some(&id) = ids.first()
+                && !matches!(sole, Some(only) if only != id)
+                && let Some((item, _)) = candidate(self.items, id, trait_id)
+            {
+                let matched = SmallVec::from_slice(&[(0u32, elem)]);
+                return Some(self.use_impl(asked.at_once, inference, item, matched, next));
+            }
+        }
+        if inference.head(inner_ty) == Head::Named(str_marker) {
+            let ids = self.impls.for_head(trait_id, Head::Named(str_marker));
+            if let Some(&id) = ids.first()
+                && !matches!(sole, Some(only) if only != id)
+                && let Some((item, _)) = candidate(self.items, id, trait_id)
+            {
+                let matched = SmallVec::new();
+                return Some(self.use_impl(asked.at_once, inference, item, matched, next));
+            }
+        }
+        let ids = self.impls.for_head(trait_id, Head::Named(sized_ref));
+        if let Some(&id) = ids.first()
+            && !matches!(sole, Some(only) if only != id)
+            && let Some((item, _)) = candidate(self.items, id, trait_id)
+        {
+            let matched = SmallVec::from_slice(&[(0u32, asked.self_ty)]);
+            return Some(self.use_impl(asked.at_once, inference, item, matched, next));
+        }
+        None
+    }
+
+    fn find_unsized_ptr_part_impl(
+        &self,
+        inference: &mut Inference,
+        asked: &Asked,
+        sole: Option<ItemId>,
+        next: &mut Vec<Goal>,
+    ) -> Option<Finding<'a>> {
+        let Head::Part(part_idx) = inference.head(asked.self_ty) else {
+            return None;
+        };
+        let &[a_witness] = inference.children(asked.self_ty) else {
+            return None;
+        };
+        let ur_item = self.items.find(unsized_ids::unsized_ref())?;
+        let ItemKind::Trait(ur_tr) = ur_item.kind() else {
+            return None;
+        };
+        let types::Part::Type(pname) = ur_tr.parts().get(part_idx as usize)? else {
+            return None;
+        };
+        if !matches!(pname.as_str(), "ConstPtr" | "MutPtr") {
+            return None;
+        }
+        let is_mutable = pname.as_str() == "MutPtr";
+        let ptr_head = Head::Pointer { is_mutable };
+        let mut root = a_witness;
+        while let Head::Part(_) = inference.head(root) {
+            if let &[inner] = inference.children(root) {
+                root = inner;
+            } else {
+                break;
+            }
+        }
+        let mut subj_opt = None;
+        for it in self.assumed() {
+            if crate::bounds::are_equal(inference, it.witness(), a_witness)
+                || crate::bounds::are_equal(inference, it.witness(), root)
+            {
+                subj_opt = inference.children(it.bound()).first().copied();
+                break;
+            }
+        }
+        let subj = subj_opt?;
+        let ids = self.impls.for_head(asked.trait_id, ptr_head);
+        if ids.len() == 1
+            && let Some(&id) = ids.first()
+            && !matches!(sole, Some(only) if only != id)
+            && let Some((item, _)) = candidate(self.items, id, asked.trait_id)
+        {
+            let matched = SmallVec::from_slice(&[(0u32, subj)]);
+            return Some(self.use_impl(asked.at_once, inference, item, matched, next));
+        }
+        None
+    }
+
+    pub(crate) fn unsized_projection_header_compatible(
+        &self,
+        inference: &Inference,
+        item: &Item,
+        header: Ty,
+        actual: Ty,
+    ) -> bool
+        requires ready { IsReady self.now inference.now }
+        requires item { IsIn self.now.items.now item.now }
+        requires has { Has inference.now.table actual }
+    {
+        let table = item.table();
+        let Some(&written) = table.children_at(header).first() else {
+            return true;
+        };
+        let Head::Part(part_idx) = table.head_at(written) else {
+            return true;
+        };
+        let &[child_ty] = table.children_at(written) else {
+            return true;
+        };
+        let unsized_ref = unsized_ids::unsized_ref();
+        let actual = inference.resolve(actual);
+        if matches!(inference.head(actual), Head::Unknown(_)) {
+            return true;
+        }
+        if part_idx == types::FAMILY_TYPE
+            && let Head::Apply(fam_idx) = table.head_at(child_ty)
+            && let Some(&w_ty_start) = table.children_at(child_ty).first()
+        {
+            let mut w_ty = w_ty_start;
+            while let Head::Part(_) = table.head_at(w_ty) {
+                let Some(&inner_w) = table.children_at(w_ty).first() else {
+                    break;
+                };
+                w_ty = inner_w;
+            }
+            if let Head::Parameter(w_param) = table.head_at(w_ty)
+                && let Some(&Parameter::Witness(declared_bound)) =
+                    item.generics().parameters().get(w_param as usize)
+                && let Head::Bound { trait_id, .. } = table.head_at(declared_bound)
+                && (trait_id == unsized_ref || w_ty != w_ty_start)
+                && let Some(trait_item) = self.items.find(unsized_ref)
+                && let ItemKind::Trait(tr) = trait_item.kind()
+                && let Some(&types::Part::Family(fam_id)) = tr.parts().get(fam_idx as usize)
+            {
+                if inference.head(actual) == Head::Part(types::FAMILY_TYPE) {
+                    return matches!(
+                        inference.children(actual),
+                        &[a_apply] if inference.head(a_apply) == Head::Apply(fam_idx)
+                    );
+                }
+                if fam_id == unsized_ids::unsized_ref_family_ref() {
+                    return matches!(
+                        inference.head(actual),
+                        Head::Reference(types::Access::Shared)
+                    ) || matches!(
+                        inference.head(actual),
+                        Head::Named(id)
+                            if self.items.lang(LangItem::RefSlice) == Some(id)
+                                || self.items.lang(LangItem::RefStr) == Some(id)
+                    );
+                }
+                if fam_id == unsized_ids::unsized_ref_family_mut() {
+                    return matches!(
+                        inference.head(actual),
+                        Head::Reference(types::Access::Unique)
+                    ) || matches!(
+                        inference.head(actual),
+                        Head::Named(id)
+                            if self.items.lang(LangItem::MutSlice) == Some(id)
+                                || id == unsized_ids::mut_str()
+                    );
+                }
+                return true;
+            }
+        }
+        if let Head::Parameter(w_param) = table.head_at(child_ty)
+            && let Some(&Parameter::Witness(declared_bound)) =
+                item.generics().parameters().get(w_param as usize)
+            && let Head::Bound { trait_id, .. } = table.head_at(declared_bound)
+            && unsized_ids::is_unsized_trait(trait_id)
+            && let Some(trait_item) = self.items.find(trait_id)
+            && let ItemKind::Trait(tr) = trait_item.kind()
+            && let Some(types::Part::Type(name)) = tr.parts().get(part_idx as usize)
+        {
+            if let Head::Part(a_idx) = inference.head(actual) {
+                return a_idx == part_idx;
+            }
+            return match name.as_str() {
+                "NonNullPtr" => matches!(
+                    inference.head(actual),
+                    Head::Named(id)
+                        if self.items.lang(LangItem::NonNull) == Some(id)
+                            || unsized_ids::is_non_null_wide(id)
+                ),
+                "ConstPtr" => {
+                    matches!(inference.head(actual), Head::Pointer { is_mutable: false })
+                        || matches!(
+                            inference.head(actual),
+                            Head::Named(id) if unsized_ids::is_const_wide_ptr(id)
+                        )
+                }
+                "MutPtr" => {
+                    matches!(inference.head(actual), Head::Pointer { is_mutable: true })
+                        || matches!(
+                            inference.head(actual),
+                            Head::Named(id) if unsized_ids::is_mut_wide_ptr(id)
+                        )
+                }
+                "Boxed" => matches!(
+                    inference.head(actual),
+                    Head::Named(id) if unsized_ids::is_box_family(id)
+                ),
+                _ => true,
+            };
+        }
+        true
+    }
+
+    pub(super) fn try_unify_unsized_projection(
+        &self,
+        inference: &mut Inference,
+        item: &Item,
+        written: Ty,
+        actual: Ty,
+        arguments: &[Ty],
+        next: &mut Vec<Goal>,
+    ) -> Option<bool>
+        requires ready { IsReady self.now inference.old }
+        requires item { IsIn self.now.items.now item.now }
+        requires has { Has inference.old.table actual }
+        requires args { HasAll inference.old.table arguments.now }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table next.old next.new }
+    {
+        let table = item.table();
+        let Head::Part(part_idx) = table.head_at(written) else {
+            return None;
+        };
+        let &[child_ty] = table.children_at(written) else {
+            return None;
+        };
+        let unsized_ref = unsized_ids::unsized_ref();
+        let (fam_opt, w_param, subj_pattern, part_name) = if part_idx == types::FAMILY_TYPE
+            && let Head::Apply(fam_idx) = table.head_at(child_ty)
+            && let Some(&w_ty_start) = table.children_at(child_ty).first()
+        {
+            let mut w_ty = w_ty_start;
+            while let Head::Part(_) = table.head_at(w_ty) {
+                let Some(&inner_w) = table.children_at(w_ty).first() else {
+                    return None;
+                };
+                w_ty = inner_w;
+            }
+            let Head::Parameter(w_param) = table.head_at(w_ty) else {
+                return None;
+            };
+            let &Parameter::Witness(declared_bound) =
+                item.generics().parameters().get(w_param as usize)?
+            else {
+                return None;
+            };
+            let Head::Bound { trait_id, .. } = table.head_at(declared_bound) else {
+                return None;
+            };
+            if trait_id != unsized_ref && w_ty == w_ty_start {
+                return None;
+            }
+            let &subj_pattern = table.children_at(declared_bound).first()?;
+            let trait_item = self.items.find(unsized_ref)?;
+            let ItemKind::Trait(tr) = trait_item.kind() else {
+                return None;
+            };
+            let &types::Part::Family(fam_id) = tr.parts().get(fam_idx as usize)? else {
+                return None;
+            };
+            let name = if fam_id == unsized_ids::unsized_ref_family_ref() {
+                "Ref"
+            } else if fam_id == unsized_ids::unsized_ref_family_mut() {
+                "Mut"
+            } else {
+                return None;
+            };
+            let direct_w = if w_ty == w_ty_start {
+                Some(w_param)
+            } else {
+                None
+            };
+            (Some(fam_idx), direct_w, subj_pattern, name)
+        } else {
+            let mut w_ty = child_ty;
+            while let Head::Part(_) = table.head_at(w_ty) {
+                let Some(&inner_w) = table.children_at(w_ty).first() else {
+                    return None;
+                };
+                w_ty = inner_w;
+            }
+            let Head::Parameter(w_param) = table.head_at(w_ty) else {
+                return None;
+            };
+            let &Parameter::Witness(declared_bound) =
+                item.generics().parameters().get(w_param as usize)?
+            else {
+                return None;
+            };
+            let Head::Bound { trait_id, .. } = table.head_at(declared_bound) else {
+                return None;
+            };
+            let target_trait = if unsized_ids::is_unsized_trait(trait_id) {
+                trait_id
+            } else if w_ty != child_ty {
+                unsized_ref
+            } else {
+                return None;
+            };
+            let &subj_pattern = table.children_at(declared_bound).first()?;
+            let trait_item = self.items.find(target_trait)?;
+            let ItemKind::Trait(tr) = trait_item.kind() else {
+                return None;
+            };
+            let types::Part::Type(name) = tr.parts().get(part_idx as usize)? else {
+                return None;
+            };
+            if !matches!(name.as_str(), "NonNullPtr" | "ConstPtr" | "MutPtr" | "Boxed") {
+                return None;
+            }
+            let direct_w = if w_ty == child_ty {
+                Some(w_param)
+            } else {
+                None
+            };
+            (None, direct_w, subj_pattern, name.as_str())
+        };
+        let actual = inference.resolve(actual);
+        let actual_witness = if let Some(fam_idx) = fam_opt {
+            if inference.head(actual) == Head::Part(types::FAMILY_TYPE)
+                && let &[a_apply] = inference.children(actual)
+                && inference.head(a_apply) == Head::Apply(fam_idx)
+                && let Some(&a_witness) = inference.children(a_apply).first()
+            {
+                Some(a_witness)
+            } else {
+                None
+            }
+        } else if inference.head(actual) == Head::Part(part_idx)
+            && let &[a_witness] = inference.children(actual)
+        {
+            Some(a_witness)
+        } else {
+            None
+        };
+        if let Some(a_witness) = actual_witness {
+            let mut root = a_witness;
+            while let Head::Part(_) = inference.head(root) {
+                if let &[inner] = inference.children(root) {
+                    root = inner;
+                } else {
+                    break;
+                }
+            }
+            for it in self.assumed() {
+                if crate::bounds::are_equal(inference, it.witness(), a_witness)
+                    || crate::bounds::are_equal(inference, it.witness(), root)
+                {
+                    let subject = inference.child(it.bound(), 0);
+                    let expected_subj = inference.instantiate(table, subj_pattern, arguments, next);
+                    if !inference.unify(expected_subj, subject) {
+                        return Some(false);
+                    }
+                    if let Some(wp) = w_param
+                        && let Some(&w_arg) = arguments.get(wp as usize)
+                        && !inference.unify(w_arg, a_witness)
+                    {
+                        return Some(false);
+                    }
+                    return Some(true);
+                }
+            }
+        }
+        if let Some(target) = self.invert_unsized_projection(inference, part_name, actual) {
+            let expected_subj = inference.instantiate(table, subj_pattern, arguments, next);
+            return Some(inference.unify(expected_subj, target));
+        }
+        None
+    }
+
+    fn invert_unsized_projection(
+        &self,
+        inference: &mut Inference,
+        part_name: &str,
+        actual: Ty,
+    ) -> Option<Ty> {
+        let slice_marker = unsized_ids::unsized_slice();
+        let str_marker = unsized_ids::unsized_str();
+        let u8_ty = inference.leaf(Head::Scalar(types::Scalar::Int(types::IntTy::U8)));
+        match part_name {
+            "Ref" => match inference.head(actual) {
+                Head::Named(id) if self.items.lang(LangItem::RefSlice) == Some(id) => {
+                    let elem = *inference.children(actual).first()?;
+                    Some(inference.make(Head::Named(slice_marker), &[], &[elem]))
+                }
+                Head::Named(id) if self.items.lang(LangItem::RefStr) == Some(id) => {
+                    Some(inference.make(Head::Named(str_marker), &[], &[u8_ty]))
+                }
+                Head::Reference(types::Access::Shared) => inference.children(actual).first().copied(),
+                _ => None,
+            },
+            "Mut" => match inference.head(actual) {
+                Head::Named(id) if self.items.lang(LangItem::MutSlice) == Some(id) => {
+                    let elem = *inference.children(actual).first()?;
+                    Some(inference.make(Head::Named(slice_marker), &[], &[elem]))
+                }
+                Head::Named(id) if id == unsized_ids::mut_str() => {
+                    Some(inference.make(Head::Named(str_marker), &[], &[u8_ty]))
+                }
+                Head::Reference(types::Access::Unique) => inference.children(actual).first().copied(),
+                _ => None,
+            },
+            "NonNullPtr" => match inference.head(actual) {
+                Head::Named(id) if id == unsized_ids::non_null_slice() => {
+                    let elem = *inference.children(actual).first()?;
+                    Some(inference.make(Head::Named(slice_marker), &[], &[elem]))
+                }
+                Head::Named(id) if id == unsized_ids::non_null_str() => {
+                    Some(inference.make(Head::Named(str_marker), &[], &[u8_ty]))
+                }
+                Head::Named(id) if self.items.lang(LangItem::NonNull) == Some(id) => {
+                    inference.children(actual).first().copied()
+                }
+                _ => None,
+            },
+            "ConstPtr" => match inference.head(actual) {
+                Head::Named(id) if id == unsized_ids::const_slice_ptr() => {
+                    let elem = *inference.children(actual).first()?;
+                    Some(inference.make(Head::Named(slice_marker), &[], &[elem]))
+                }
+                Head::Named(id) if id == unsized_ids::const_str_ptr() => {
+                    Some(inference.make(Head::Named(str_marker), &[], &[u8_ty]))
+                }
+                Head::Pointer { is_mutable: false } => inference.children(actual).first().copied(),
+                _ => None,
+            },
+            "MutPtr" => match inference.head(actual) {
+                Head::Named(id) if id == unsized_ids::mut_slice_ptr() => {
+                    let elem = *inference.children(actual).first()?;
+                    Some(inference.make(Head::Named(slice_marker), &[], &[elem]))
+                }
+                Head::Named(id) if id == unsized_ids::mut_str_ptr() => {
+                    Some(inference.make(Head::Named(str_marker), &[], &[u8_ty]))
+                }
+                Head::Pointer { is_mutable: true } => inference.children(actual).first().copied(),
+                _ => None,
+            },
+            "Boxed" => match inference.head(actual) {
+                Head::Named(id) if id == unsized_ids::box_slice() => {
+                    let elem = *inference.children(actual).first()?;
+                    Some(inference.make(Head::Named(slice_marker), &[], &[elem]))
+                }
+                Head::Named(id) if id == unsized_ids::box_str() => {
+                    Some(inference.make(Head::Named(str_marker), &[], &[u8_ty]))
+                }
+                Head::Named(id) if id == unsized_ids::box_ty() => {
+                    inference.children(actual).first().copied()
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}

@@ -1,0 +1,230 @@
+use crate::proved::Solver;
+use crate::unsized_ids;
+use base::{ItemId, SmallVec};
+use types::proved::Inference;
+use types::{Goal, Head, Item, ItemKind, Items, LangItem, Ty, UnknownKind};
+
+fn unsized_ref_projection_kind(items: &Items, table: &types::Table, ty: Ty) -> Option<u8> {
+    if !table.has(ty) {
+        return None;
+    }
+    let unsized_ref = unsized_ids::unsized_ref();
+    let tr = items.find_known(unsized_ref)?;
+    let ItemKind::Trait(tr_def) = tr.kind() else {
+        return None;
+    };
+    let Head::Part(part_idx) = table.head_at(ty) else {
+        return None;
+    };
+    if part_idx == types::FAMILY_TYPE {
+        let &witness = table.children_at(ty).first()?;
+        if !table.has(witness) {
+            return None;
+        }
+        let Head::Apply(index) = table.head_at(witness) else {
+            return None;
+        };
+        let &types::Part::Family(fam_id) = tr_def.parts().get(index as usize)? else {
+            return None;
+        };
+        if fam_id == unsized_ids::unsized_ref_family_ref() {
+            return Some(0);
+        }
+        if fam_id == unsized_ids::unsized_ref_family_mut() {
+            return Some(1);
+        }
+        return None;
+    }
+    if let Some(types::Part::Type(name)) = tr_def.parts().get(part_idx as usize) {
+        match name.as_str() {
+            "NonNullPtr" => return Some(2),
+            "ConstPtr" => return Some(3),
+            "MutPtr" => return Some(4),
+            _ => {}
+        }
+    }
+    let unsized_box = unsized_ids::unsized_box();
+    if let Some(ub_tr) = items
+        .find_known(items.trait_with_bounds(unsized_box))
+        .or_else(|| items.find_known(unsized_box))
+        && let ItemKind::Trait(ub_def) = ub_tr.kind()
+        && let Some(types::Part::Type(name)) = ub_def.parts().get(part_idx as usize)
+        && name.as_str() == "Boxed"
+        && let Some(&witness) = table.children_at(ty).first()
+        && table.has(witness)
+    {
+        return Some(5);
+    }
+    None
+}
+
+fn is_disjoint_from_unsized_ref(items: &Items, table: &types::Table, ty: Ty, kind: u8) -> bool {
+    if !table.has(ty) {
+        return false;
+    }
+    if let Some(other_kind) = unsized_ref_projection_kind(items, table, ty) {
+        return other_kind != kind;
+    }
+    match table.head_at(ty) {
+        Head::Parameter(_) | Head::Part(_) | Head::Unknown(_) => false,
+        Head::Reference(types::Access::Shared) => kind != 0,
+        Head::Reference(types::Access::Unique) => kind != 1,
+        Head::Pointer { is_mutable: false } => kind != 3,
+        Head::Pointer { is_mutable: true } => kind != 4,
+        Head::Named(id) => {
+            let lang = items.find(id).and_then(|it| it.lang());
+            match kind {
+                0 => !matches!(lang, Some(LangItem::RefSlice | LangItem::RefStr)),
+                1 => !matches!(lang, Some(LangItem::MutSlice)) && id != unsized_ids::mut_str(),
+                2 => !matches!(lang, Some(LangItem::NonNull)) && !unsized_ids::is_non_null_wide(id),
+                3 | 4 => true,
+                5 => !unsized_ids::is_box_family(id),
+                _ => false,
+            }
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn is_unsized_ref_disjoint(
+    items: &Items,
+    first: (&Item, Ty),
+    second: (&Item, Ty),
+) -> bool {
+    let (ta, tb) = (first.0.table(), second.0.table());
+    if !ta.has(first.1) || !tb.has(second.1) {
+        return false;
+    }
+    let (ca, cb) = (ta.children_at(first.1), tb.children_at(second.1));
+    let n = ca.len().min(cb.len());
+    for i in 0..n {
+        if let Some(kind) = unsized_ref_projection_kind(items, ta, ca[i])
+            && is_disjoint_from_unsized_ref(items, tb, cb[i], kind)
+        {
+            return true;
+        }
+        if let Some(kind) = unsized_ref_projection_kind(items, tb, cb[i])
+            && is_disjoint_from_unsized_ref(items, ta, ca[i], kind)
+        {
+            return true;
+        }
+    }
+    if ca.len() >= 2 && cb.len() >= 2 {
+        if ta.has(ca[0])
+            && ta.has(ca[1])
+            && ta.head_at(ca[0]) == ta.head_at(ca[1])
+            && matches!(ta.head_at(ca[0]), Head::Parameter(_))
+        {
+            if let Some(kind) = unsized_ref_projection_kind(items, tb, cb[1])
+                && is_disjoint_from_unsized_ref(items, tb, cb[0], kind)
+            {
+                return true;
+            }
+            if let Some(kind) = unsized_ref_projection_kind(items, tb, cb[0])
+                && is_disjoint_from_unsized_ref(items, tb, cb[1], kind)
+            {
+                return true;
+            }
+        }
+        if tb.has(cb[0])
+            && tb.has(cb[1])
+            && tb.head_at(cb[0]) == tb.head_at(cb[1])
+            && matches!(tb.head_at(cb[0]), Head::Parameter(_))
+        {
+            if let Some(kind) = unsized_ref_projection_kind(items, ta, ca[1])
+                && is_disjoint_from_unsized_ref(items, ta, ca[0], kind)
+            {
+                return true;
+            }
+            if let Some(kind) = unsized_ref_projection_kind(items, ta, ca[0])
+                && is_disjoint_from_unsized_ref(items, ta, ca[1], kind)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn is_unsized_marker_vs_sized_blanket(first: (&Item, Ty), second: (&Item, Ty)) -> bool {
+    let unsized_ref = unsized_ids::unsized_ref();
+    let is_marker = |item: &Item, h: Ty| {
+        let t = item.table();
+        t.has(h)
+            && t.children_at(h).first().is_some_and(|&s| {
+                t.has(s)
+                    && matches!(t.head_at(s), Head::Named(id) if unsized_ids::is_unsized_marker(id))
+            })
+    };
+    let is_sized_param = |item: &Item, h: Ty| {
+        let t = item.table();
+        t.has(h)
+            && t.children_at(h).first().is_some_and(|&s| {
+                if !t.has(s) {
+                    return false;
+                }
+                let Head::Parameter(idx) = t.head_at(s) else {
+                    return false;
+                };
+                !item.generics().parameters().iter().any(|p| {
+                    matches!(
+                        p,
+                        types::Parameter::Witness(b)
+                            if t.has(*b)
+                                && t.children_at(*b)
+                                    .first()
+                                    .is_some_and(|&bs| t.head_at(bs) == Head::Parameter(idx))
+                                && matches!(
+                                    t.head_at(*b),
+                                    Head::Bound { trait_id, .. } if trait_id == unsized_ref
+                                )
+                    )
+                })
+            })
+    };
+    (is_marker(first.0, first.1) && is_sized_param(second.0, second.1))
+        || (is_marker(second.0, second.1) && is_sized_param(first.0, first.1))
+}
+
+pub(super) fn custom_dst_field_witness(
+    solver: &Solver<'_>,
+    inference: &mut Inference,
+    trait_id: ItemId,
+    ty: Ty,
+) -> Option<Ty> {
+    let items = solver.items();
+    if inference.head(ty) != Head::Named(unsized_ids::custom_dst_ref()) {
+        return None;
+    }
+    if matches!(
+        items.known(trait_id).lang(),
+        Some(LangItem::Eq | LangItem::LooseEq)
+    ) {
+        let eq_custom = unsized_ids::loose_eq_custom_dst();
+        if items.find_known(eq_custom).is_some()
+            && let Some(witness) = solver.witness(inference, eq_custom, ty)
+        {
+            return Some(witness);
+        }
+    }
+    if matches!(
+        items.known(trait_id).lang(),
+        Some(LangItem::PartialEq | LangItem::LoosePartialEq)
+    ) {
+        let peq_custom = unsized_ids::loose_partial_eq_custom_dst();
+        let children = SmallVec::from_slice(inference.children(ty));
+        if items.find_known(peq_custom).is_some() && children.len() == 2 {
+            let bound = inference.bound(
+                items,
+                peq_custom,
+                &[ty, children.as_slice()[0], children.as_slice()[1]],
+            );
+            let (witness, mut goals) = (inference.fresh(UnknownKind::Any), Vec::new());
+            goals.push(Goal::Holds { bound, witness });
+            if solver.solve_fully(inference, goals) {
+                return Some(witness);
+            }
+        }
+    }
+    None
+}
