@@ -2959,3 +2959,35 @@ fn emit_functions_writes_the_functions_alone() {
     assert!(out.status.success() && !text.contains("fn pick"), "a function that only a model can run is left out: {text}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_claim_digest_keeps_through_edits_its_slice_does_not_reach() {
+    let p = Project::new("claim-digest");
+    let program = "shared x: u8 = 0;\nfn low(v: u8) -> bool { v <= LOW }\nconst LOW: u8 = 2;\nfn high(v: u8) -> bool { v < 9 }\n\
+                   proc a[i in 0..2] { fetch x += 1; }\ninvariant two: low(x);\ninvariant nine: high(x);\n";
+    let digests = |text: &str| {
+        p.file("pair.dg", text);
+        let out = stdout(p.run(&["digest", "pair.dg", "--claims", "--json", "--", "--max-states", "100"]));
+        assert!(out.contains("\"command\":\"digest\"") && out.contains("\"claim\":\"@run\""), "{out}");
+        let get = |claim: &str| {
+            let at = out.find(&format!("\"claim\":\"{claim}\"")).unwrap();
+            let from = at + out[at..].find("\"digest\":\"").unwrap() + 10;
+            out[from..from + 64].to_string()
+        };
+        (get("two"), get("nine"))
+    };
+    let (two, nine) = digests(program);
+    // `nine` reaches only high(); a comment changes nothing.
+    assert_eq!(digests(&program.replace("v <= LOW", "v <= /* the bound */ LOW")), (two.clone(), nine.clone()));
+    let edited = digests(&program.replace("v < 9", "v < 8"));
+    assert_eq!(edited.0, two);
+    assert_ne!(edited.1, nine);
+    // `two` reaches LOW through low(); a process edit moves both.
+    let edited = digests(&program.replace("LOW: u8 = 2", "LOW: u8 = 3"));
+    assert_ne!(edited.0, two);
+    assert_eq!(edited.1, nine);
+    let edited = digests(&program.replace("fetch x += 1;", "fetch x += 1; fetch x += 0;"));
+    assert!(edited.0 != two && edited.1 != nine);
+    let bad = p.run(&["digest", "pair.dg", "--claim", "nope"]);
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("no claim `nope`"));
+}

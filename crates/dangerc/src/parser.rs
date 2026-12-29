@@ -49,13 +49,26 @@ struct Clause {
     line: u32,
 }
 
-pub fn parse(tokens: Vec<Token>) -> Result<Program> {
+/// The tokens that [`parse`] reads its items from: `fresh`, `codes`, `names`, `record`, `shape` and
+/// `coverage` made into plain items. `danger digest --claim` slices these.
+pub fn expanded(tokens: Vec<Token>) -> Result<Vec<Token>> {
+    Ok(expand(tokens)?.0)
+}
+
+type Expanded = (Vec<Token>, Vec<crate::codes::Codes>, Vec<crate::names::Names>, Vec<crate::records::Record>, Vec<(String, Tokens)>, Vec<crate::coverage::Matrix>);
+
+fn expand(tokens: Vec<Token>) -> Result<Expanded> {
     let (tokens, _) = crate::fresh::expand(tokens)?;
     let (tokens, codes) = crate::codes::expand(tokens)?;
     let (tokens, names) = crate::names::expand(tokens)?;
     let (tokens, records) = crate::records::expand(tokens, &codes)?;
     let (tokens, shapes) = crate::lint::expand(tokens)?;
     let (tokens, coverages) = crate::coverage::expand(tokens)?;
+    Ok((tokens, codes, names, records, shapes, coverages))
+}
+
+pub fn parse(tokens: Vec<Token>) -> Result<Program> {
+    let (tokens, codes, names, records, shapes, coverages) = expand(tokens)?;
     let shared = crate::statics::as_shared(&tokens).and_then(|tokens| written(tokens).ok());
     let mut program = match shared.filter(crate::statics::stands) {
         Some(program) => program,

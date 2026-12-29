@@ -410,3 +410,18 @@ Where one does not hold yet, the gap is a request below.
   findings are in the model's own environment (env.dg, model.dg), whose world layout is fixed at the model shape by
   design. Done when `shape` declarations can scope the lint to the shipped functions (for example `--only
   protocol.dg`, or an attribute on the env functions), so that the shipped part is not lost in the harness's noise.
+
+## Per-claim slice digest: finer than a name (newengine Track C, 2026-12-29)
+- **Shipped.** `danger digest FILE --claim C | --claims [--spec S] [--model M] [--variant V..] [--prove] [-- OPTS]`
+  (docs/cli.md, Digests). The slice is the closure by name of the claim, the spec's init and actions, the model's
+  constraints and bound params, and the variants.
+- **More powerful.** A spec whose actions dispatch on a state word (newengine's `step_of(proc, ..)`) reaches every
+  step function from every action, so a protocol edit re-runs every model-check result. Two refinements would cut
+  that, both needing a sound value analysis rather than names:
+  - fold the bound params (`SCEN == 12`) and the variants, and drop the branches they rule out;
+  - bound the values a dispatch word can take from the literals the reachable code stores in it (`begin(w, s, 21, ..)`),
+    and keep only the arms of `step_of` they select.
+  - Or a slice by what ran: `danger check --record-calls` writes the functions the search called; a result
+    stays valid while the static slice is unchanged outside functions the search never called (no explored state
+    reached them, and nothing it ran changed). On newengine (2026-12-29) every model's 77 claims reach the same
+    422 items, so today only env/invariant-helper edits carry.

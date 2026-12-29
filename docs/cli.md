@@ -269,6 +269,26 @@ or an operator does. Key gate results by the semantic digest and a comment-only 
 file keeps them. The stamp that `emit --functions` and `--records` write ends with it. `--json`
 prints `files`, each with `file`, `semantic` and `bytes`.
 
+`danger digest FILE.dg --claim NAME [--spec S] [--model M] [--variant V].. [--prove] [-- OPTIONS]`
+prints the digest of one claim's slice: what a check (with `--prove`, a proof) of that claim can read.
+That is the claim; the state, the init and every action of the spec (of a process claim, every
+process, `shared` and `aux`); the `model` block's constraints and the params' values once it is
+applied; each variant the slice names, as on or off; every function, constant, type, `impl`,
+`codes` or `names` constant and `record` function that these name, transitively; the `accept` of the
+claim; the files that `#[path]` modules read; the OPTIONS after `--` (the run's `--max-states`,
+`--explorer` and the rest, as written); and the SHA-256 of the `danger` binary. With `--prove`, every
+invariant and lemma of the spec is in the slice, since the prover proves them together. An edit to a
+definition that nothing in the slice names, to another claim, to another `model` block or to a
+comment leaves the digest; an edit to anything in it moves it. `--claims` prints the digest of every
+claim of the spec, and of `@run`, whose slice has every claim in it (the key of a whole run). The
+digest of a claim keys what is true of that claim, and exactly the run of `danger check --only NAME`:
+in a run of several claims, one that breaks stops the search sooner, so another claim's verdict may
+read undecided where a carried one does not. `--units` adds what is in each slice, with a digest of
+each part (`slice` in `--json`), to see why a digest moved. A gate records each result with its
+digest and carries a result whose digest did not move. The slice is by name, and so errs on the side
+of too much: a local that shadows a function reaches the function, and a top-level item that is not
+a definition, a claim or a `model` (a process, `fair`, `refines`, `use`, `mod`) is in every slice.
+
 ### One verdict per run
 
 `--verdict` on `danger check`, `prove` or `test` prints one object, `{"verdict":..,"exit_code":..,
