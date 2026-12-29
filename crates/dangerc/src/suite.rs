@@ -1,11 +1,13 @@
 //! Build a test plan with one exact expected verdict per case and explorer.
-use crate::backend::Explore;
+use crate::backend::{Explore, ExploreOutput};
 use crate::cli::report::{Case, Report};
 use crate::search::{self, Checker, Show};
 use crate::{cargo, relaxed, Explorer, Invocation, Source, Verdict};
 use danger_rt::claims::Claim;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
 use std::time::Instant;
 
 fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool) -> Vec<Case> {
@@ -239,31 +241,89 @@ fn file_cases(
         };
         return report.batch(module, &cases, || judged(program.run_cases(&cases)?, inv, source, &cases));
     }
+    // Atomicity is a runtime option. Coarse and fine tests of the same generated model and features
+    // use one executable.
     let mut weak = false;
-    let mut previous: Option<&Case> = None;
-    let mut checker = Checker::new(source, None, &[]);
-    for case in &cases {
-        let started = Instant::now();
-        let progress = report.checking(case);
-        let output = {
-            // Atomicity is a runtime option. Coarse and fine tests of
-            // the same generated model and features use one executable.
-            if previous.is_none_or(|last| last.model != case.model) {
-                weak |= source.lower(case.model.as_deref(), false)?.weak;
-            }
-            if previous
-                .is_none_or(|last| last.model != case.model || last.variants != case.variants)
-            {
-                checker = Checker::new(source, case.model.as_deref(), &case.variants);
-            }
-            previous = Some(case);
-            local_check(&checker, inv, case, progress.0)?
-        };
-        drop(progress);
-        report.record(module, case, output, started.elapsed());
+    let mut checkers: Vec<Checker<'_>> = Vec::new();
+    let mut uses = Vec::new();
+    for (k, case) in cases.iter().enumerate() {
+        let last = k.checked_sub(1).map(|k| &cases[k]);
+        if last.is_none_or(|last| last.model != case.model || last.variants != case.variants) {
+            checkers.push(Checker::new(source, case.model.as_deref(), &case.variants));
+        }
+        uses.push(checkers.len() - 1);
     }
+    let (watched, shown) = (report.watched(), AtomicUsize::new(0));
+    let run = |k: usize| {
+        let started = Instant::now();
+        let progress = watched && shown.load(Ordering::Relaxed) == k;
+        (local_check(&checkers[uses[k]], inv, &cases[k], progress), started.elapsed())
+    };
+    // Those that run now read it, and one that needs all the memory writes it.
+    let (apart, beside) = (RwLock::new(()), width(&cases) > 1);
+    let among = |k: usize| {
+        let _beside = apart.read().unwrap_or_else(|e| e.into_inner());
+        run(k)
+    };
+    side_by_side(cases.len(), width(&cases), among, |k, wait| {
+        let case = &cases[k];
+        shown.store(k, Ordering::Relaxed);
+        let progress = report.checking(case);
+        if k == 0 || cases[k - 1].model != case.model {
+            weak |= source.lower(case.model.as_deref(), false)?.weak;
+        }
+        let (mut output, mut took) = wait();
+        if beside && output.as_ref().is_ok_and(short_of_memory) {
+            let _alone = apart.write().unwrap_or_else(|e| e.into_inner());
+            (output, took) = run(k);
+        }
+        drop(progress);
+        report.record(module, case, output?, took);
+        Ok(())
+    })?;
     weak_note(weak, inv);
     Ok(())
+}
+
+/// How many cases run at the same time. One search leaves cores idle, as one thread of it decides
+/// what the others found. A prover takes all of them.
+fn width(cases: &[Case]) -> usize {
+    let one = std::env::var("DANGER_CHECK_THREADS").is_ok_and(|n| n.trim() == "1");
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if one || cores < 4 || cases.iter().any(|case| case.expected.proves()) { 1 } else { 2 }
+}
+
+/// Whether a search came to no verdict because it had too little memory, which it may have had for
+/// the search beside it.
+fn short_of_memory(output: &ExploreOutput) -> bool {
+    crate::cli::report::interrupted(output.exit_code).is_some() || output.stdout.contains("DANGER_STATE_MEMORY_MB") || output.stderr.contains("DANGER_STATE_MEMORY_MB")
+}
+
+/// Runs `run(k)` for each `k` below `count`, `width` of them at a time, and hands each to `take` in
+/// order, with what waits for its answer. No more are started once `take` fails.
+fn side_by_side<T: Send>(
+    count: usize, width: usize, run: impl Fn(usize) -> T + Sync,
+    mut take: impl FnMut(usize, &dyn Fn() -> T) -> Result<(), String>,
+) -> Result<(), String> {
+    if width < 2 || count < 2 {
+        return (0..count).try_for_each(|k| take(k, &|| run(k)));
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (answers, asked): (Vec<_>, Vec<_>) = (0..count).map(|_| std::sync::mpsc::channel()).unzip();
+        for _ in 0..width.min(count) {
+            let (next, run, answers) = (&next, &run, answers.clone());
+            scope.spawn(move || {
+                while let Some((k, answer)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|k| Some((k, answers.get(k)?))) {
+                    let _ = answer.send(run(k));
+                }
+            });
+        }
+        drop(answers);
+        let taken = asked.iter().enumerate().try_for_each(|(k, answer)| take(k, &|| answer.recv().expect("a case that was started ends")));
+        next.store(count, Ordering::Relaxed);
+        taken
+    })
 }
 
 fn judged(
@@ -295,7 +355,7 @@ pub(crate) fn local_check(
     inv: &Invocation,
     case: &Case,
     progress: bool,
-) -> Result<crate::backend::ExploreOutput, String> {
+) -> Result<ExploreOutput, String> {
     let show = if progress { Show::Progress } else { Show::Nothing };
     if !case.expected.proves() {
         return checker.explore(inv, case, show, None);
@@ -318,5 +378,46 @@ fn proofs(source: &Source, inv: &Invocation, case: &Case) -> Result<Vec<Claim>, 
     match analysis.failure(inv.strict, None) {
         Some(fault) => Err(format!("a static analysis finds fault with {}: {fault}", source.display)),
         None => Ok(analysis.answers(None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_come_in_order_and_no_case_starts_after_a_failure() {
+        for width in [1, 2, 3] {
+            let slow_first = |k: usize| {
+                std::thread::sleep(std::time::Duration::from_millis(if k == 0 { 30 } else { 1 }));
+                k * 10
+            };
+            let mut seen = Vec::new();
+            side_by_side(5, width, slow_first, |k, wait| {
+                seen.push((k, wait()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, [(0, 0), (1, 10), (2, 20), (3, 30), (4, 40)], "{width} at a time");
+
+            let started = AtomicUsize::new(0);
+            let count = |k: usize| {
+                started.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                k
+            };
+            let failed = side_by_side(100, width, count, |k, wait| if wait() == 1 { Err(format!("case {k}")) } else { Ok(()) });
+            assert_eq!(failed, Err("case 1".into()));
+            assert!(started.into_inner() < 50, "{width} at a time");
+        }
+    }
+
+    #[test]
+    fn a_search_that_ran_out_of_memory_is_told_from_one_with_a_verdict() {
+        let output = |exit_code: i32, stdout: &str| ExploreOutput { exit_code, stdout: stdout.into(), stderr: String::new(), report: None };
+        assert!(short_of_memory(&output(137, "")), "killed");
+        assert!(short_of_memory(&output(2, "give the search more memory with DANGER_STATE_MEMORY_MB, or pass")));
+        assert!(!short_of_memory(&output(1, "INVARIANT VIOLATED")));
+        assert!(!short_of_memory(&output(2, "stopped at --max-states 100")));
     }
 }

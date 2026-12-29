@@ -1033,9 +1033,13 @@ impl<'a> Report<'a> {
         Ok(())
     }
 
+    /// Whether somebody watches the status line.
+    pub fn watched(&self) -> bool {
+        self.color && std::io::stderr().is_terminal() && !self.inv.json && !self.inv.verbose
+    }
+
     pub fn checking(&self, case: &Case) -> Progress {
-        let active =
-            self.color && std::io::stderr().is_terminal() && !self.inv.json && !self.inv.verbose;
+        let active = self.watched();
         if active {
             eprint!("  Checking {}  {}", case.describe(), case.mode);
         }

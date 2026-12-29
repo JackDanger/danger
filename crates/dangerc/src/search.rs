@@ -1,11 +1,10 @@
 //! Runs an explorer and turns what it found into an answer for every claim.
 
-use std::cell::OnceCell;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use danger_rt::claims::{Answers, Claim, Kind, Scope, Status, ANSWERS};
@@ -127,28 +126,28 @@ pub(crate) struct Checker<'s> {
     pub(crate) source: &'s Source,
     model: Option<String>,
     variants: Vec<String>,
-    quick: OnceCell<PathBuf>,
-    optimized: OnceCell<PathBuf>,
+    quick: OnceLock<PathBuf>,
+    optimized: OnceLock<PathBuf>,
     /// Builds the optimized checker of a model that this source did not generate last.
     maker: Option<Maker<'s>>,
 }
 
-type Maker<'s> = Box<dyn Fn() -> Result<PathBuf, String> + 's>;
+type Maker<'s> = Box<dyn Fn() -> Result<PathBuf, String> + Sync + 's>;
 
 impl<'s> Checker<'s> {
     /// The checker of `source` with the values of one `model` block.
     pub(crate) fn new(source: &'s Source, model: Option<&str>, variants: &[String]) -> Self {
-        Checker { source, model: model.map(str::to_owned), variants: variants.to_vec(), quick: OnceCell::new(), optimized: OnceCell::new(), maker: None }
+        Checker { source, model: model.map(str::to_owned), variants: variants.to_vec(), quick: OnceLock::new(), optimized: OnceLock::new(), maker: None }
     }
 
     /// One that is already built.
     pub(crate) fn ready(source: &'s Source, binary: &Path) -> Self {
-        Checker { source, model: None, variants: Vec::new(), quick: OnceCell::new(), optimized: OnceCell::from(binary.to_owned()), maker: Some(Box::new(|| Err("the checker is gone. Check again.".into()))) }
+        Checker { source, model: None, variants: Vec::new(), quick: OnceLock::new(), optimized: OnceLock::from(binary.to_owned()), maker: Some(Box::new(|| Err("the checker is gone. Check again.".into()))) }
     }
 
     /// One whose unoptimized checker is already built. `maker` builds the optimized one.
     pub(crate) fn drafted(source: &'s Source, variants: &[String], draft: &Path, maker: Maker<'s>) -> Self {
-        Checker { source, model: None, variants: variants.to_vec(), quick: OnceCell::from(draft.to_owned()), optimized: OnceCell::new(), maker: Some(maker) }
+        Checker { source, model: None, variants: variants.to_vec(), quick: OnceLock::from(draft.to_owned()), optimized: OnceLock::new(), maker: Some(maker) }
     }
 
     /// Explores one case, with at most `limit` states if there is one. A recorded run is replayed
@@ -180,15 +179,22 @@ impl<'s> Checker<'s> {
     /// its file away during a long search, and then it is built again under the same name.
     fn built(&self, tier: Tier) -> Result<PathBuf, String> {
         let cell = if tier == Tier::Quick { &self.quick } else { &self.optimized };
-        if let Some(binary) = cell.get().filter(|binary| binary.is_file()) {
-            return Ok(binary.clone());
+        let ready = || cell.get().filter(|binary| binary.is_file()).cloned();
+        if let Some(binary) = ready() {
+            return Ok(binary);
         }
-        let made = match &self.maker {
-            Some(make) if tier == Tier::Optimized => make()?,
-            _ => self.source.checker(self.model.as_deref(), &self.variants, tier)?,
-        };
-        let _ = cell.set(made.clone());
-        Ok(made)
+        crate::quick::in_turn(|| {
+            // The case beside this one may have built it by now.
+            if let Some(binary) = ready() {
+                return Ok(binary);
+            }
+            let made = match &self.maker {
+                Some(make) if tier == Tier::Optimized => make()?,
+                _ => self.source.checker(self.model.as_deref(), &self.variants, tier)?,
+            };
+            let _ = cell.set(made.clone());
+            Ok(made)
+        })
     }
 
     /// What an unoptimized checker finds, if it comes to an end before the optimized one is built.

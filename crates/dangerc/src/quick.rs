@@ -40,6 +40,21 @@ pub(crate) fn until<T>(stop: &Arc<AtomicBool>, build: impl FnOnce() -> T) -> T {
     built
 }
 
+/// Builds one checker at a time in this process. One that nobody waits for any more is not built.
+pub(crate) fn in_turn<T>(build: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let stop = STOP.with_borrow(Clone::clone);
+    let _turn = loop {
+        match TURN.try_lock() {
+            Ok(turn) => break turn,
+            Err(std::sync::TryLockError::Poisoned(turn)) => break turn.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)) => return Err("nobody waits for it".into()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    };
+    build()
+}
+
 /// What the compiler says, unless this build is to stop.
 pub(crate) fn output(command: &mut Command) -> std::io::Result<Output> {
     let Some(stop) = STOP.with_borrow(Clone::clone) else { return command.output() };
