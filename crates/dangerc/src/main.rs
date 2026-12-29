@@ -23,6 +23,7 @@ mod hidden;
 mod imports;
 mod home;
 mod helpers;
+mod hosted;
 mod inline;
 mod interleave;
 mod interpret;
@@ -518,6 +519,8 @@ struct Source {
     home: Home,
     show_timings: bool,
     facts: facts::Facts,
+    /// `danger build FILE.dg --lib`: the native program is a library that a host links.
+    lib: bool,
 }
 
 impl Source {
@@ -552,7 +555,7 @@ impl Source {
         let home = Home::find()?;
         let key = home::source_key(file);
         let crate_dir = home.work.join("danger").join(format!("{stem}-{key}"));
-        Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true, facts: facts::Facts::default() })
+        Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true, facts: facts::Facts::default(), lib: false })
     }
 
     /// Run the same validation for a standalone file and a batch of package models.
@@ -568,7 +571,7 @@ impl Source {
         let native_program = program.for_build(ast::Only::Native);
         let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
         let native_rs = native.then(|| {
-            let generate = || native::standalone(&native_program, &native_symbols, &self.facts, &self.stem);
+            let generate = || native::standalone(&native_program, &native_symbols, &self.facts, &self.stem, self.lib);
             if marked { lexer::with_line_marks(generate) } else { generate() }
         });
         let mut model_program = program.for_search();
@@ -1594,7 +1597,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
                     let stem: String = source.stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
                     format!("{stem}_abi")
                 });
-                abi::cpp(&source.program, prod.as_deref(), &source.display, &namespace).map_err(at)?
+                abi::cpp(&source.program, prod.as_deref(), &source.display, &namespace, &source.stem).map_err(at)?
             }
             Some("rust") => records::rust_file(records, &source.program.codes, &source.display),
             Some(_) => {
@@ -1644,6 +1647,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
             return Err(format!("{}: {why}", source.display));
         }
         let lock = home::lock(&source.crate_dir)?;
+        source.lib = invocation.lib && invocation.command == "build";
         source.generate(invocation.model.as_deref(), invocation.backend.unwrap_or(Backend::Rustc)).map_err(explained)?;
         if invocation.command == "emit" {
             let stamp = source.crate_dir.join("danger-stamp.txt");

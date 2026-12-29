@@ -18,7 +18,7 @@ fn compile_with(source: &str, facts: fn(&crate::ast::Program) -> crate::facts::F
     let constraints = model_program.apply_model(None).map_err(|e| e.to_string())?;
     let (symbols, infos) = sema::analyze(&model_program).map_err(|e| e.to_string())?;
     let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, "test").map_err(|e| e.to_string())?;
-    Ok((native::standalone(&native_program, &native_symbols, &facts(&native_program), "test"), model_rs))
+    Ok((native::standalone(&native_program, &native_symbols, &facts(&native_program), "test", false), model_rs))
 }
 
 fn compiles(source: &str) -> (String, String) {
@@ -1801,4 +1801,13 @@ fn a_hoisted_local_is_rejected_after_its_block_ends() {
     // Still allowed when an outer `x` is in scope, or when used inside its own block.
     compiles("shared a: u8 = 0;\nproc p { let x: u8 = 1; { let x: u8 = load a; } store a = x; }\ninvariant ok: a <= 1;\n");
     compiles("shared a: u8 = 0;\nproc p { { let x: u8 = load a; store a = x; } }\ninvariant ok: a == 0;\n");
+}
+
+#[test]
+fn a_byte_literal_is_one_token_and_prints_back_whole() {
+    let tokens = crate::lexer::lex("pub fn f(x: u8) -> bool { x == b'_' || x == b'\\n' || x == b'\\'' }").unwrap();
+    for text in [crate::lexer::render(&tokens), crate::lexer::pretty(&tokens)] {
+        assert!(text.contains("b'_'") && text.contains("b'\\n'") && text.contains("b'\\''"), "{text}");
+        assert!(!text.contains("b '"), "a byte literal split in two: {text}");
+    }
 }

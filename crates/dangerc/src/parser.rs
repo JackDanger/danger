@@ -11,6 +11,11 @@ use crate::ops::{is_just_last_temp, starts_op, Hoister, Host};
 use crate::rename::{leaves, rename, unshadow, unused_name};
 use crate::sugar::{clause_expr, monitor_gotos, quantify, split_top, toks};
 
+mod effects;
+pub use effects::host_only;
+pub mod effects_abi {
+    pub use super::effects::{abi, parts, Abi};
+}
 mod storage;
 
 const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod", "extern"];
@@ -86,11 +91,13 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
 
 fn written(tokens: Vec<Token>) -> Result<Program> {
     reject_reserved_and_v2(&tokens)?;
+    // After the test for reserved names, which the items that effects need take.
+    let (tokens, effects) = effects::expand(tokens)?;
     let tokens = flatten(tokens)?;
     let functions = Rc::new(Functions::of(&tokens));
     let names = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();
     let mut p = Parser { tokens, functions, names, ..Parser::default() };
-    let mut program = Program { unwinds: p.panic_setting()?, ..Program::default() };
+    let mut program = Program { unwinds: p.panic_setting()?, effects, ..Program::default() };
     while !p.done() {
         let attrs = p.attributes()?;
         let line = p.line();

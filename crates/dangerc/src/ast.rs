@@ -28,6 +28,8 @@ pub struct Program {
     pub properties: Vec<Property>,
     pub fairness: Vec<FairItem>,
     pub specs: Vec<Spec>,
+    /// `effect NAME(..) -> R by SPEC.ACTION;`, already written as items and statements (src/parser/effects.rs).
+    pub effects: Vec<Effect>,
     pub refinements: Vec<Refines>,
     pub monitors: Vec<Monitor>,
     pub models: Vec<ModelConfig>,
@@ -430,6 +432,25 @@ pub struct Action {
 pub enum Fairness {
     Weak,
     Strong,
+}
+
+/// `effect NAME(a: T, ..) [-> R] by SPEC.ACTION [returns VAR];`: what the host does, bound to an
+/// action of a spec (src/parser/effects.rs).
+#[derive(Debug, Clone)]
+pub struct Effect {
+    pub name: String,
+    pub params: Vec<(String, Tokens)>,
+    pub ret: Option<Tokens>,
+    pub spec: String,
+    pub action: String,
+    pub returns: Option<String>,
+    /// The action's parameters that take the arguments, with their domains.
+    pub action_params: Vec<(String, Tokens)>,
+    /// The action's other parameters, which choose: name, domain and type.
+    pub choices: Vec<(String, Tokens, Option<Tokens>)>,
+    /// Whether each argument has a domain to be in (one without was given an empty domain).
+    pub checked: Vec<bool>,
+    pub line: u32,
 }
 
 /// `spec NAME { .. }`: an abstract transition system, TLA+-style.

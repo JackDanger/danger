@@ -247,15 +247,19 @@ Where one does not hold yet, the gap is a request below.
   beside an unoptimized one that takes longer than 2 s, and starts over once it is there. The build
   costs 7 to 18 s of processor time. Done when an audit starts over only if it ends sooner for it.
 
-- **Check the host side of a linked runtime.** `danger build FILE.dg --lib` links a program's processes
-  into a C++ host, whose effects are `#[native]` calls with `#[model]` twins chosen by a `HOSTED`
-  param (`tests/hosted.rs`). The checker explores the modeled effect, so nothing ties the twin to what
-  the host does. Done when an effect can be declared once, as `effect keeper_multi(p: u64) -> u64 by
-  spec Keeper.multi;`, so that the model runs the spec's action, the native build calls the host, and
-  `danger replay` holds a recorded host trace against that action. Also: a `--lib` entry that returns
-  at once and a `STEM_danger_join()`, so a host thread need not block in the start, a way for host
-  code to `send` to a process without an ingress process that blocks in an `extern` call, and `--lib`
-  with the llvm back end, whose output is the MIR the MIR explorer checks.
+- **`--lib` with the llvm back end.** `danger build --lib` links with the rustc back end only. Done when
+  `--backend llvm --lib` writes the archive from the MIR the MIR explorer checks, and a content hash
+  ties the checked MIR to the linked one.
+- **Crashes in the model of a linked runtime.** `STEM_shutdown` and a panicking process end the
+  program, but the checker explores no run that crashes and starts again. Done when `restarts N;` lets
+  the checker reset processes, shared state and the network at any step, up to N times, while spec
+  state that effects bind (the host's) persists.
+- **Effects of richer types.** An effect's arguments and result are integers, bools, arrays and tuples
+  (the C ABI the host links). Done when a `String`, struct or `Result` crosses it, in the same wire form
+  as `STEM_post`.
+- **A reply to the host.** `STEM_post` sends to a process; nothing returns. Done when a
+  `STEM_call(pid, msg, len, &reply)` blocks until the process replies, and returns -3 at once and
+  wakes every blocked caller on a cancel.
 - **Seal `--lib` archives on every platform, and see every export.** `danger build --lib` makes every
   symbol but the Danger C ABI local (`crates/dangerc/src/staticlib.rs`, `tests/lib_symbols.rs`), for
   ELF only: on macOS and Windows it refuses. Done when Mach-O seals with `ld -r

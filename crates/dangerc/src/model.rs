@@ -1750,7 +1750,8 @@ fn spec_code(spec: &Spec, refinements: &[Refines], fixed: &std::collections::BTr
     let inits: Vec<String> = spec.vars.iter().map(|v| format!("{}: {}", v.name, render(&v.init))).collect();
     let rebuild: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
     writeln!(out, "impl {n} {{\n    pub fn init() -> Self {{ {n} {{ {} }} }}\n", inits.join(", ")).unwrap();
-    let by_ref: String = spec.vars.iter().map(|v| format!("let {0} = &self.{0}; ", v.name)).collect();
+    // A domain reads the state: a word by value (`n..=n`), anything else by reference.
+    let by_ref: String = spec.vars.iter().map(|v| if gen::is_copy_prim(&render(&v.ty)) { format!("let {0} = self.{0}; ", v.name) } else { format!("let {0} = &self.{0}; ", v.name) }).collect();
     for a in &spec.actions {
         let bound = refinements.iter().filter(|r| r.spec == spec.name).flat_map(|r| &r.linearizable)
             .any(|p| p.action == a.name && p.argument.is_some());

@@ -77,10 +77,12 @@ struct literal is not allowed.
 
 ```
 item        := shared | aux_item | param | variant | proc | machine | invariant | transition
-             | property | fair | spec | refines | monitor | model | expect | accept | record | codes | names | fresh | shape | cover | coverage | rattle_item
+             | property | fair | spec | effect | refines | monitor | model | expect | accept | record | codes | names | fresh | shape | cover | coverage | rattle_item
 
 shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
 aux_item    := "aux" IDENT ":" type "=" expr ";"
+effect      := "effect" IDENT "(" [IDENT ":" type ("," IDENT ":" type)*] ")" ["->" type]
+               "by" IDENT "." IDENT ["returns" IDENT] ";"
 param       := "param" IDENT ":" type "=" expr ";"
 variant     := "variant" IDENT ";"
 record      := ["pub"] "record" IDENT "packs" ("u8" | "u16" | "u32" | "u64") "{" [rfield {"," rfield} [","]] "}"

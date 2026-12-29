@@ -19,8 +19,10 @@ const RUNTIME_PID: &str = include_str!("../../danger-rt/src/pid.rs");
 
 /// The native program as one file that needs no crate but `std`: `danger-rt`'s native runtime is
 /// spliced in as the module `danger_rt`, so rustc and the Rattle fork compile the same text.
-pub fn standalone(program: &Program, symbols: &Symbols, facts: &Facts, name: &str) -> String {
-    let mut out = generate(program, symbols, facts, name);
+/// `lib`: the program as a static library that a host links (`danger build FILE.dg --lib`), with the
+/// entries of [`crate::hosted`] and a cancel point at each operation.
+pub fn standalone(program: &Program, symbols: &Symbols, facts: &Facts, name: &str, lib: bool) -> String {
+    let mut out = generate(program, symbols, facts, name, lib);
     write!(
         out,
         "\npub mod danger_rt {{\npub mod native {{\n{RUNTIME_NATIVE}}}\n\npub mod pid {{\n{RUNTIME_PID}}}\n\npub use pid::{{NoMailbox, Pid, Sender}};\n}}\n"
@@ -249,7 +251,7 @@ impl<T: Copy + PartialEq> __Plain<T> {
     out
 }
 
-pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str) -> String {
+pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str, lib: bool) -> String {
     let mut out = String::from(gen::LINT_ALLOWS);
     out.push_str("use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n");
     out.push_str("fn __dg_choose<T: TryFrom<u128> + TryInto<u128> + Copy>(range: std::ops::Range<T>) -> T { danger_rt::native::choose_range(range) }\n\n");
@@ -349,13 +351,15 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
     out.push_str("        }\n    }\n}\n\n");
 
     // Omit unused runtime services from both startup and the thread captures.
-    let private = program.procs.iter().all(|p| sends_only_to_self(p, &p.body));
+    // A library's host posts to any mailbox, so each one is read where a post lands.
+    let private = !lib && program.procs.iter().all(|p| sends_only_to_self(p, &p.body));
     let batched: BTreeSet<_> = program.procs.iter()
         .filter(|p| delivery(p, private) == Delivery::Batched)
         .map(|p| p.name.clone())
         .collect();
     let mail = program.procs.iter().any(|p| p.mailbox.is_some() && delivery(p, private) != Delivery::Direct);
     let producers: BTreeMap<_, _> = program.procs.iter()
+        .filter(|_| !lib)
         .filter_map(|p| bulk_producer(p, program, &batched).map(|code| (&p.name, code))).collect();
     // With a single sender, a finite, pure sequence can be represented by its
     // first element and a cursor. An indexed producer could run more than once.
@@ -369,7 +373,7 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
     if let Some(burst) = range {
         burst.reader(&mut out);
     }
-    let transport = if producers.is_empty() && !batched.is_empty() && program.procs.iter()
+    let transport = if !lib && producers.is_empty() && !batched.is_empty() && program.procs.iter()
         .filter(|p| p.mailbox.is_some()).all(|p| batched.contains(&p.name))
     {
         "Streams"
@@ -419,7 +423,7 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
             out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
         }
         let mut emitter = Emitter {
-            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, channel, folds: &folds, facts, fresh: 0,
+            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, channel, folds: &folds, facts, fresh: 0, lib,
         };
         if let Some(burst) = producers.get(&proc.name) {
             emitter.line(&burst.publish(range.is_some()));
@@ -430,6 +434,10 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         out.push_str("}\n\n");
     }
 
+    if lib {
+        out.push_str(&crate::hosted::entries(program, name, crate::hosted::Runtime { mail, gated, transport, args: &args, waits: &waits }));
+        return out;
+    }
     // The processes start in `__dg_start`, which `main` calls, and which a host links as the C symbol
     // `{name}_danger_start` (`danger build FILE.dg --lib` writes a static library): it spawns every
     // process, waits for the non-daemon ones and returns 0, with the daemons still running.
@@ -509,6 +517,8 @@ struct Emitter<'a> {
     folds: &'a crate::fold::Budget,
     facts: &'a Facts,
     fresh: usize,
+    /// A library's process stops at each operation once its host cancels it.
+    lib: bool,
 }
 
 impl Emitter<'_> {
@@ -784,6 +794,9 @@ impl Emitter<'_> {
     }
 
     fn stmt(&mut self, s: &Stmt) {
+        if self.lib && matches!(&s.kind, StmtKind::Let { aux: false, rhs: Rhs::Op(_), .. } | StmtKind::Assign { .. } | StmtKind::OpStmt(_) | StmtKind::Lock { .. } | StmtKind::Send { .. } | StmtKind::Start { .. }) {
+            self.line("danger_rt::native::life::point();");
+        }
         match &s.kind {
             StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) | StmtKind::Pause => {}
             StmtKind::Let { name, ty, mutable, rhs, .. } => {
@@ -814,7 +827,8 @@ impl Emitter<'_> {
                         "let mut {held} = danger_rt::native::lock(&{root}, &__g.{lock}__released{at}, |{guard}: &{inner}| {condition});"
                     ));
                 } else {
-                    self.line(&format!("let mut {held} = {root}.lock().unwrap();"));
+                    let unwrap = if self.lib { "unwrap_or_else(|_| danger_rt::native::life::poisoned())" } else { "unwrap()" };
+                    self.line(&format!("let mut {held} = {root}.lock().{unwrap};"));
                 }
                 self.line(&format!("let {guard} = &mut *{held};"));
                 self.stmts(body);

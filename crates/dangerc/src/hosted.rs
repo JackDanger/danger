@@ -1,0 +1,586 @@
+//! A program as a static library that a host links (`danger build FILE.dg --lib`): its C entries
+//! and the bytes in which the host posts a message to a process.
+//!
+//! ```text
+//! int32_t  STEM_start(void);                 spawns every process and returns: 0, or -3 if it runs
+//! int32_t  STEM_join(void);                  waits for the processes that are not daemons
+//! int32_t  STEM_shutdown(int32_t mode);      0 drains, 1 cancels; returns once every thread ended
+//! int32_t  STEM_post(uint32_t pid, const uint8_t *msg, size_t len);
+//! uint32_t STEM_pid_PROC(uint32_t index);    the pid of PROC[index], or UINT32_MAX
+//! int32_t  STEM_cancelled(void);             1 once a shutdown cancels, for the host's effects
+//! int32_t  STEM_danger_start(void);          start, then join: what `main` does
+//! ```
+//!
+//! A message is posted in the wire form [`Shape`] gives it: little-endian integers of the type's own
+//! width (`usize` and `isize` as 8 bytes), a `bool` as one byte, 0 or 1, an array's items in order, a
+//! tuple's or struct's fields in order, an enum as its variant's index (u32, in declaration order)
+//! and then that variant's fields, `Option` as a byte 0 or 1 and then the value, a `Vec` or `String`
+//! as its length (u32) and then its items or UTF-8 bytes, and a `Pid` as a u32. `danger emit FILE.dg
+//! --abi cpp` writes a C++ function per message that encodes it and posts it.
+
+use std::fmt::Write;
+
+use crate::ast::{Only, Program, Proc};
+use crate::gen;
+use crate::lexer::{render, Token};
+use crate::sugar::split_top;
+
+/// How a value travels from the host.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    /// An integer: its Rust name, its width in bytes and whether it is signed.
+    Int(String, usize, bool),
+    Bool,
+    /// An array of the shape, as long as the expression says.
+    Array(Box<Shape>, String),
+    Tuple(Vec<Shape>),
+    Option(Box<Shape>),
+    Vec(Box<Shape>),
+    Str,
+    Pid,
+    /// A struct or enum of the program, by name.
+    Named(String),
+}
+
+/// A struct or enum of the program that a message may carry.
+#[derive(Debug, Clone)]
+pub enum Item {
+    /// Named fields, or a tuple struct's (named `0`, `1`, ..).
+    Struct { name: String, fields: Vec<(String, Shape)>, tuple: bool },
+    /// Each variant, with its fields, and whether they are named.
+    Enum { name: String, variants: Vec<(String, Vec<(String, Shape)>, bool)> },
+}
+
+impl Item {
+    pub fn name(&self) -> &str {
+        match self {
+            Item::Struct { name, .. } | Item::Enum { name, .. } => name,
+        }
+    }
+}
+
+fn int(name: &str) -> Option<Shape> {
+    let (width, signed) = match name {
+        "u8" => (1, false),
+        "u16" => (2, false),
+        "u32" => (4, false),
+        "u64" | "usize" => (8, false),
+        "i8" => (1, true),
+        "i16" => (2, true),
+        "i32" => (4, true),
+        "i64" | "isize" => (8, true),
+        _ => return None,
+    };
+    Some(Shape::Int(name.to_string(), width, signed))
+}
+
+/// The shape of the type `tokens` names, when it has one: `items` are the program's structs and enums.
+pub fn shape(tokens: &[Token], items: &[Item]) -> Option<Shape> {
+    let text: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
+    match text.as_slice() {
+        [one] => int(one).or_else(|| match *one {
+            "bool" => Some(Shape::Bool),
+            "String" => Some(Shape::Str),
+            name => items.iter().any(|i| i.name() == name).then(|| Shape::Named(name.to_string())),
+        }),
+        ["(", ")"] => Some(Shape::Tuple(Vec::new())),
+        ["Pid", "<", .., ">"] | ["danger_rt", "::", "Pid", "<", .., ">"] => Some(Shape::Pid),
+        ["Option", "<", .., ">"] => Some(Shape::Option(Box::new(shape(&tokens[2..tokens.len() - 1], items)?))),
+        ["Vec", "<", .., ">"] => Some(Shape::Vec(Box::new(shape(&tokens[2..tokens.len() - 1], items)?))),
+        ["[", .., "]"] => {
+            let inner = &tokens[1..tokens.len() - 1];
+            let parts = split_top(inner, ";");
+            let [item, len] = parts.as_slice() else { return None };
+            Some(Shape::Array(Box::new(shape(item, items)?), render(len)))
+        }
+        ["(", .., ")"] => {
+            let parts = split_top(&tokens[1..tokens.len() - 1], ",");
+            let parts: Vec<_> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+            Some(Shape::Tuple(parts.iter().map(|p| shape(p, items)).collect::<Option<Vec<_>>>()?))
+        }
+        _ => None,
+    }
+}
+
+/// The program's structs and enums whose fields all have a shape, without generics.
+pub fn items(program: &Program) -> Vec<Item> {
+    // Names first, so that a field may name an item declared after it; then drop any item a field of
+    // which has no shape, until none goes.
+    let mut parsed: Vec<(String, Vec<Token>)> = Vec::new();
+    for item in &program.rust_items {
+        if item.only == Some(Only::Model) || !(item.keyword == "struct" || item.keyword == "enum") {
+            continue;
+        }
+        if let Some(name) = &item.name {
+            parsed.push((name.clone(), item.body.clone()));
+        }
+    }
+    let mut names: Vec<String> = parsed.iter().map(|(n, _)| n.clone()).collect();
+    loop {
+        let known: Vec<Item> = names.iter().map(|n| Item::Struct { name: n.clone(), fields: Vec::new(), tuple: false }).collect();
+        let built: Vec<Item> = parsed.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, body)| item(body, &known)).collect();
+        if built.len() == names.len() {
+            return built;
+        }
+        names = built.iter().map(|i| i.name().to_string()).collect();
+    }
+}
+
+/// Fields `a: T, ..` or `T, ..`, with their shapes.
+fn fields(tokens: &[Token], named: bool, items: &[Item]) -> Option<Vec<(String, Shape)>> {
+    let mut out = Vec::new();
+    for (k, part) in split_top(tokens, ",").into_iter().enumerate() {
+        let mut part: &[Token] = &part;
+        while part.first().is_some_and(|t| t.is("#")) {
+            let close = part.iter().position(|t| t.is("]"))?;
+            part = &part[close + 1..];
+        }
+        if part.first().is_some_and(|t| t.is("pub")) {
+            part = &part[1..];
+        }
+        if part.is_empty() {
+            continue;
+        }
+        if named {
+            let colon = part.iter().position(|t| t.is(":"))?;
+            out.push((render(&part[..colon]), shape(&part[colon + 1..], items)?));
+        } else {
+            out.push((k.to_string(), shape(part, items)?));
+        }
+    }
+    Some(out)
+}
+
+fn item(body: &[Token], items: &[Item]) -> Option<Item> {
+    let mut at = 0;
+    while body.get(at).is_some_and(|t| t.is("pub") || t.is("(") || t.is("crate") || t.is(")")) {
+        at += 1;
+    }
+    let keyword = body.get(at)?.text.clone();
+    let name = body.get(at + 1)?.text.clone();
+    let open = body.get(at + 2)?;
+    if open.is("<") {
+        return None;
+    }
+    let inner = |close: &str| -> Option<&[Token]> {
+        let end = body.iter().rposition(|t| t.is(close))?;
+        Some(&body[at + 3..end])
+    };
+    match (keyword.as_str(), open.text.as_str()) {
+        ("struct", "{") => Some(Item::Struct { name, fields: fields(inner("}")?, true, items)?, tuple: false }),
+        ("struct", "(") => Some(Item::Struct { name, fields: fields(inner(")")?, false, items)?, tuple: true }),
+        ("struct", ";") => Some(Item::Struct { name, fields: Vec::new(), tuple: false }),
+        ("enum", "{") => {
+            let mut variants = Vec::new();
+            for part in split_top(inner("}")?, ",") {
+                let mut part: &[Token] = &part;
+                while part.first().is_some_and(|t| t.is("#")) {
+                    let close = part.iter().position(|t| t.is("]"))?;
+                    part = &part[close + 1..];
+                }
+                match part {
+                    [] => {}
+                    [v] => variants.push((v.text.clone(), Vec::new(), false)),
+                    [v, open, rest @ .., close] if open.is("(") && close.is(")") => variants.push((v.text.clone(), fields(rest, false, items)?, false)),
+                    [v, open, rest @ .., close] if open.is("{") && close.is("}") => variants.push((v.text.clone(), fields(rest, true, items)?, true)),
+                    _ => return None,
+                }
+            }
+            Some(Item::Enum { name, variants })
+        }
+        _ => None,
+    }
+}
+
+/// Rust: how a value of the shape is read from `__b`, as an expression of type `Option<T>`.
+fn decode(shape: &Shape) -> String {
+    match shape {
+        Shape::Int(name, width, _) => format!("__dg_take(__b, {width}).map(|__x| {name}::from_le_bytes(__x.try_into().unwrap()))"),
+        Shape::Bool => "__dg_take(__b, 1).and_then(|__x| match __x[0] { 0 => Some(false), 1 => Some(true), _ => None })".into(),
+        Shape::Array(item, len) => format!(
+            "(|| {{ let mut __v = Vec::with_capacity(({len}) as usize); for _ in 0..({len}) as usize {{ __v.push({}?); }} __v.try_into().ok() }})()",
+            decode(item)
+        ),
+        Shape::Tuple(parts) => {
+            let lets: String = parts.iter().enumerate().map(|(k, p)| format!("let __t{k} = {}?; ", decode(p))).collect();
+            let names: Vec<String> = (0..parts.len()).map(|k| format!("__t{k}")).collect();
+            let tuple = if parts.len() == 1 { format!("({},)", names[0]) } else { format!("({})", names.join(", ")) };
+            format!("(|| {{ {lets}Some({tuple}) }})()")
+        }
+        Shape::Option(inner) => format!(
+            "__dg_take(__b, 1).and_then(|__x| match __x[0] {{ 0 => Some(None), 1 => {}.map(Some), _ => None }})",
+            decode(inner)
+        ),
+        Shape::Vec(inner) => format!(
+            "(|| {{ let __n = u32::from_le_bytes(__dg_take(__b, 4)?.try_into().unwrap()) as usize; if __n > __b.len() {{ return None; }} let mut __v = Vec::with_capacity(__n); for _ in 0..__n {{ __v.push({}?); }} Some(__v) }})()",
+            decode(inner)
+        ),
+        Shape::Str => "(|| { let __n = u32::from_le_bytes(__dg_take(__b, 4)?.try_into().unwrap()) as usize; String::from_utf8(__dg_take(__b, __n)?.to_vec()).ok() })()".into(),
+        Shape::Pid => "__dg_take(__b, 4).and_then(|__x| { let __p = u32::from_le_bytes(__x.try_into().unwrap()) as usize; (__p <= pid::total()).then(|| danger_rt::Pid::new(__p)) })".into(),
+        Shape::Named(name) => format!("<{name} as __DgWire>::read(__b)"),
+    }
+}
+
+/// Rust: the `__DgWire` reader of each item, and `__dg_take`.
+pub fn readers(items: &[Item]) -> String {
+    let mut out = String::from(
+        "#[allow(dead_code)]\nfn __dg_take<'a>(__b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> { if __b.len() < n { return None; } let (__h, __t) = __b.split_at(n); *__b = __t; Some(__h) }\n\
+         pub trait __DgWire: Sized { fn read(__b: &mut &[u8]) -> Option<Self>; }\n",
+    );
+    for item in items {
+        match item {
+            Item::Struct { name, fields, tuple } => {
+                let lets: String = fields.iter().enumerate().map(|(k, (_, s))| format!("let __f{k} = {}?; ", decode(s))).collect();
+                let built = if fields.is_empty() {
+                    name.clone()
+                } else if *tuple {
+                    format!("{name}({})", (0..fields.len()).map(|k| format!("__f{k}")).collect::<Vec<_>>().join(", "))
+                } else {
+                    format!("{name} {{ {} }}", fields.iter().enumerate().map(|(k, (f, _))| format!("{f}: __f{k}")).collect::<Vec<_>>().join(", "))
+                };
+                writeln!(out, "impl __DgWire for {name} {{ fn read(__b: &mut &[u8]) -> Option<Self> {{ {lets}Some({built}) }} }}").unwrap();
+            }
+            Item::Enum { name, variants } => {
+                let mut arms = String::new();
+                for (k, (v, fields, named)) in variants.iter().enumerate() {
+                    let lets: String = fields.iter().enumerate().map(|(j, (_, s))| format!("let __f{j} = {}?; ", decode(s))).collect();
+                    let built = if fields.is_empty() {
+                        format!("{name}::{v}")
+                    } else if *named {
+                        format!("{name}::{v} {{ {} }}", fields.iter().enumerate().map(|(j, (f, _))| format!("{f}: __f{j}")).collect::<Vec<_>>().join(", "))
+                    } else {
+                        format!("{name}::{v}({})", (0..fields.len()).map(|j| format!("__f{j}")).collect::<Vec<_>>().join(", "))
+                    };
+                    write!(arms, "{k} => {{ {lets}Some({built}) }} ").unwrap();
+                }
+                writeln!(
+                    out,
+                    "impl __DgWire for {name} {{ fn read(__b: &mut &[u8]) -> Option<Self> {{ let __tag = u32::from_le_bytes(__dg_take(__b, 4)?.try_into().unwrap()); match __tag {{ {arms}_ => None }} }} }}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    out
+}
+
+/// What of the native runtime the library's start makes.
+pub struct Runtime<'a> {
+    pub mail: bool,
+    pub gated: bool,
+    pub transport: &'a str,
+    /// The arguments after `globals` of each process's function: `, mailboxes`, `, gates`.
+    pub args: &'a str,
+    /// The locks a `lock .. until` waits for, whose condition variables a cancel wakes.
+    pub waits: &'a std::collections::BTreeSet<String>,
+}
+
+/// The processes that have a mailbox the host can post to, with the shape of their message.
+pub fn postable<'a>(program: &'a Program, items: &[Item]) -> Vec<(&'a Proc, Option<Shape>)> {
+    program.procs.iter().filter_map(|p| p.mailbox.as_ref().map(|m| (p, shape(&m.message, items)))).collect()
+}
+
+/// The library's C entries: its life (start, join, shutdown), the post and each process's pid.
+pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
+    let items = items(program);
+    let mut out = String::new();
+    out.push_str(&readers(&items));
+    // The host is one pid past the processes: a message it posts comes from there, and its mailbox,
+    // which nobody reads, takes what a process sends back to the sender of a post.
+    let transport = rt.transport;
+    out.push_str("\nmod __dg_lib {\nuse super::*;\nuse danger_rt::native::life;\nuse std::sync::atomic::{AtomicBool, Ordering::SeqCst};\nuse std::thread::JoinHandle;\n\n");
+    out.push_str("#[derive(Default)]\npub struct Run { pub waited: Vec<JoinHandle<()>>, pub others: Vec<JoinHandle<()>> }\n");
+    out.push_str("pub static RUN: std::sync::Mutex<Option<Run>> = std::sync::Mutex::new(None);\npub static PANICKED: AtomicBool = AtomicBool::new(false);\n");
+    if rt.mail {
+        writeln!(out, "pub static MAILBOXES: std::sync::RwLock<Option<&'static danger_rt::native::{transport}<__Message>>> = std::sync::RwLock::new(None);").unwrap();
+    }
+    out.push_str(
+        "/// Spawns a process: it is alive until its function returns, and a cancel ends it quietly.\n\
+         pub fn spawn(name: String, run: impl FnOnce() + Send + 'static) -> JoinHandle<()> {\n\
+         \x20   life::ALIVE.fetch_add(1, SeqCst);\n\
+         \x20   std::thread::Builder::new().name(name).spawn(move || {\n\
+         \x20       let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));\n\
+         \x20       if let Err(why) = ended { if !why.is::<life::Cancelled>() { PANICKED.store(true, SeqCst); } }\n\
+         \x20       life::ALIVE.fetch_sub(1, SeqCst);\n\
+         \x20       life::EPOCH.fetch_add(1, SeqCst);\n\
+         \x20   }).unwrap()\n}\n\n",
+    );
+    // A cancelled process unwinds with `life::Cancelled`, which no panic message announces.
+    out.push_str(
+        "pub fn quiet_cancels() {\n    static ONCE: std::sync::Once = std::sync::Once::new();\n    ONCE.call_once(|| {\n        let report = std::panic::take_hook();\n        std::panic::set_hook(Box::new(move |info| if !info.payload().is::<life::Cancelled>() { report(info) }));\n    });\n}\n\n",
+    );
+    out.push_str("pub fn start() -> i32 {\n    let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());\n    if run.is_some() { return -3; }\n    quiet_cancels();\n    life::reset();\n    PANICKED.store(false, SeqCst);\n");
+    out.push_str("    let globals: &'static __Globals = Box::leak(Box::new(__Globals::new()));\n");
+    if rt.mail {
+        writeln!(out, "    let mailboxes: &'static danger_rt::native::{transport}<__Message> = Box::leak(Box::new(danger_rt::native::{transport}::new(pid::total() + 1)));").unwrap();
+        out.push_str("    *MAILBOXES.write().unwrap_or_else(|e| e.into_inner()) = Some(mailboxes);\n    life::on_cancel(Box::new(move || mailboxes.wake_all()));\n");
+    }
+    if rt.gated {
+        out.push_str("    let gates: &'static danger_rt::native::Gates = Box::leak(Box::new(danger_rt::native::Gates::new(pid::total())));\n    life::on_cancel(Box::new(move || gates.wake_all()));\n");
+    }
+    for lock in rt.waits {
+        let shared = program.shared.iter().find(|s| &s.name == lock);
+        let indexed = shared.is_some_and(|s| matches!(&s.kind, crate::ast::SharedKind::Mutex { len: Some(_), .. }));
+        let root = if shared.is_some_and(|s| s.align.is_some()) { format!("globals.{lock}.0") } else { format!("globals.{lock}") };
+        if indexed {
+            writeln!(out, "    life::on_cancel(Box::new(move || for (__m, __c) in {root}.iter().zip(globals.{lock}__released.iter()) {{ drop(__m.lock()); __c.notify_all(); }}));").unwrap();
+        } else {
+            writeln!(out, "    life::on_cancel(Box::new(move || {{ drop({root}.lock()); globals.{lock}__released.notify_all(); }}));").unwrap();
+        }
+    }
+    out.push_str("    let mut started = Run::default();\n");
+    for proc in &program.procs {
+        let n = &proc.name;
+        let start = gen::index_start(proc);
+        let call = if proc.index.is_some() {
+            format!("proc_{n}(globals{}, pid::base_{n}() + k, {start} + k)", rt.args)
+        } else {
+            format!("proc_{n}(globals{}, pid::base_{n}())", rt.args)
+        };
+        let list = if proc.daemon || proc.dormant { "others" } else { "waited" };
+        writeln!(out, "    for k in 0..pid::count_{n}() {{ started.{list}.push(spawn(format!(\"{n}[{{k}}]\"), move || {call})); }}").unwrap();
+    }
+    out.push_str("    life::OPEN.store(true, SeqCst);\n    *run = Some(started);\n    0\n}\n\n");
+    out.push_str(
+        "pub fn join() -> i32 {\n\
+         \x20   let waited = match RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { Some(run) => std::mem::take(&mut run.waited), None => return -3 };\n\
+         \x20   for handle in waited { let _ = handle.join(); }\n\
+         \x20   if PANICKED.load(SeqCst) { -4 } else { 0 }\n}\n\n",
+    );
+    out.push_str(
+        "pub fn shutdown(mode: i32) -> i32 {\n\
+         \x20   if mode != 0 && mode != 1 { return -1; }\n\
+         \x20   let Some(run) = RUN.lock().unwrap_or_else(|e| e.into_inner()).take() else { return -3 };\n\
+         \x20   life::OPEN.store(false, SeqCst);\n\
+         \x20   while life::POSTING.load(SeqCst) != 0 { std::thread::yield_now(); }\n\
+         \x20   if mode == 0 { while !life::quiescent(std::time::Duration::from_millis(10)) {} }\n\
+         \x20   life::cancel();\n\
+         \x20   for handle in run.waited.into_iter().chain(run.others) { let _ = handle.join(); }\n\
+         \x20   // A concurrent join holds the handles it waits for: wait for those threads to end too.\n\
+         \x20   while life::ALIVE.load(SeqCst) != 0 { std::thread::sleep(std::time::Duration::from_millis(1)); }\n",
+    );
+    if rt.mail {
+        out.push_str("    *MAILBOXES.write().unwrap_or_else(|e| e.into_inner()) = None;\n");
+    }
+    out.push_str("    if PANICKED.load(SeqCst) { -4 } else { 0 }\n}\n\n");
+    // The post: decoded for the process it is addressed to.
+    out.push_str("pub fn post(to: usize, mut bytes: &[u8]) -> i32 {\n");
+    if rt.mail {
+        out.push_str("    let __b = &mut bytes;\n    let message: Option<__Message> = ");
+        let mut chain = String::new();
+        for (proc, shape) in postable(program, &items) {
+            let n = &proc.name;
+            let read = match &shape {
+                Some(shape) => format!("{{ let __m = {}; if __b.is_empty() {{ __m }} else {{ None }} }}", decode(shape)),
+                None => "None".into(),
+            };
+            write!(chain, "if to >= pid::base_{n}() && to < pid::base_{n}() + pid::count_{n}() {{ let __m: Option<{}> = {read}; match __m {{ Some(m) => Some(__Envelope::wrap(m)), None => return -2 }} }} else ", gen::message_type(proc)).unwrap();
+        }
+        chain.push_str("{ return -1 };\n");
+        out.push_str(&chain);
+        out.push_str("    let Some(message) = message else { return -2 };\n    let Some(mailboxes) = *MAILBOXES.read().unwrap_or_else(|e| e.into_inner()) else { return -3 };\n    mailboxes.send(to, pid::total(), message);\n    0\n}\n");
+    } else {
+        out.push_str("    let _ = (to, &mut bytes);\n    -1\n}\n");
+    }
+    out.push_str("}\n\n");
+    // The C entries.
+    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_start() -> i32 {{ __dg_lib::start() }}").unwrap();
+    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_join() -> i32 {{ __dg_lib::join() }}").unwrap();
+    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_shutdown(mode: i32) -> i32 {{ __dg_lib::shutdown(mode) }}").unwrap();
+    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_cancelled() -> i32 {{ danger_rt::native::life::CANCEL.load(std::sync::atomic::Ordering::SeqCst) as i32 }}").unwrap();
+    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_danger_start() -> i32 {{ match __dg_lib::start() {{ 0 => __dg_lib::join(), failed => failed }} }}").unwrap();
+    writeln!(
+        out,
+        "/// # Safety\n/// `msg` points at `len` bytes, or `len` is 0.\n#[no_mangle]\npub unsafe extern \"C\" fn {name}_post(pid: u32, msg: *const u8, len: usize) -> i32 {{\n\
+         \x20   use std::sync::atomic::Ordering::SeqCst;\n\
+         \x20   use danger_rt::native::life;\n\
+         \x20   life::POSTING.fetch_add(1, SeqCst);\n\
+         \x20   let posted = if !life::OPEN.load(SeqCst) {{ -3 }} else {{\n\
+         \x20       let bytes: &[u8] = if len == 0 || msg.is_null() {{ &[] }} else {{ unsafe {{ std::slice::from_raw_parts(msg, len) }} }};\n\
+         \x20       __dg_lib::post(pid as usize, bytes)\n\
+         \x20   }};\n\
+         \x20   life::POSTING.fetch_sub(1, SeqCst);\n\
+         \x20   posted\n}}"
+    )
+    .unwrap();
+    for proc in &program.procs {
+        let n = &proc.name;
+        let start = gen::index_start(proc);
+        writeln!(
+            out,
+            "#[no_mangle]\npub extern \"C\" fn {name}_pid_{n}(index: u32) -> u32 {{ let k = (index as usize).wrapping_sub({start}); if k < pid::count_{n}() {{ (pid::base_{n}() + k) as u32 }} else {{ u32::MAX }} }}"
+        )
+        .unwrap();
+    }
+    out
+}
+
+/// C++: the type of a parameter that carries the shape, when a wrapper can take it.
+fn cpp_type(shape: &Shape) -> Option<String> {
+    Some(match shape {
+        Shape::Int(name, width, signed) => match name.as_str() {
+            "usize" => "std::uint64_t".into(),
+            "isize" => "std::int64_t".into(),
+            _ => format!("std::{}int{}_t", if *signed { "" } else { "u" }, width * 8),
+        },
+        Shape::Bool => "bool".into(),
+        Shape::Pid => "std::uint32_t".into(),
+        Shape::Str => "std::string_view".into(),
+        Shape::Array(item, len) => format!("const std::array<{}, {len}> &", cpp_type(item)?),
+        Shape::Option(item) => format!("const std::optional<{}> &", cpp_value(item)?),
+        Shape::Vec(item) => format!("const std::vector<{}> &", cpp_value(item)?),
+        Shape::Tuple(_) | Shape::Named(_) => return None,
+    })
+}
+
+/// C++: the value type of an element, for a container.
+fn cpp_value(shape: &Shape) -> Option<String> {
+    match shape {
+        Shape::Array(item, len) => Some(format!("std::array<{}, {len}>", cpp_value(item)?)),
+        Shape::Option(_) | Shape::Vec(_) | Shape::Str | Shape::Tuple(_) | Shape::Named(_) => None,
+        other => cpp_type(other),
+    }
+}
+
+/// C++ statements that append `value`, of the shape, to the vector `b`.
+fn cpp_put(shape: &Shape, value: &str, depth: usize) -> String {
+    match shape {
+        Shape::Int(..) | Shape::Pid => format!("danger_wire::put<{}>(b, {value});", cpp_type(shape).unwrap()),
+        Shape::Bool => format!("b.push_back({value} ? 1 : 0);"),
+        Shape::Str => format!("danger_wire::put<std::uint32_t>(b, static_cast<std::uint32_t>({value}.size())); b.insert(b.end(), {value}.begin(), {value}.end());"),
+        Shape::Array(item, _) => format!("for (const auto & x{depth} : {value}) {{ {} }}", cpp_put(item, &format!("x{depth}"), depth + 1)),
+        Shape::Vec(item) => format!(
+            "danger_wire::put<std::uint32_t>(b, static_cast<std::uint32_t>({value}.size())); for (const auto & x{depth} : {value}) {{ {} }}",
+            cpp_put(item, &format!("x{depth}"), depth + 1)
+        ),
+        Shape::Option(item) => format!("b.push_back({value} ? 1 : 0); if ({value}) {{ {} }}", cpp_put(item, &format!("(*{value})"), depth + 1)),
+        Shape::Tuple(_) | Shape::Named(_) => unreachable!("a wrapper takes no tuple or item field"),
+    }
+}
+
+/// C++ for `danger emit --abi cpp`: the library's C entries (`decls`, outside any namespace), and, in
+/// the header's namespace, the tag of each message enum and a function per message that encodes and
+/// posts it, `STEM_post_PROC_VARIANT(index, fields..)` (`STEM_post_PROC` for a message that is no
+/// enum), which returns what `STEM_post` does.
+pub fn cpp(program: &Program, stem: &str) -> (String, String) {
+    if program.procs.is_empty() && program.effects.is_empty() {
+        return (String::new(), String::new());
+    }
+    let items = items(program);
+    let mut decls = String::from("// The entries of `danger build FILE.dg --lib`: see docs/cli.md, \"A runtime that a host links\".\nextern \"C\" {\n");
+    for (ret, f, args) in [
+        ("std::int32_t", "start", "void"),
+        ("std::int32_t", "join", "void"),
+        ("std::int32_t", "shutdown", "std::int32_t mode"),
+        ("std::int32_t", "cancelled", "void"),
+        ("std::int32_t", "danger_start", "void"),
+        ("std::int32_t", "post", "std::uint32_t pid, const std::uint8_t *msg, std::size_t len"),
+    ] {
+        writeln!(decls, "{ret} {stem}_{f}({args});").unwrap();
+    }
+    for proc in &program.procs {
+        writeln!(decls, "std::uint32_t {stem}_pid_{}(std::uint32_t index);", proc.name).unwrap();
+    }
+    decls.push_str(&effect_prototypes(program));
+    decls.push_str("}\n\n");
+    let mut body = String::from(
+        "\n// Messages that the host posts to a process of the library, in its wire form (src/hosted.rs).\n\
+         namespace danger_wire {\n\
+         static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, \"the wire form is little-endian\");\n\
+         template <class T> inline void put(std::vector<std::uint8_t> & b, T v) { unsigned char raw[sizeof(T)]; std::memcpy(raw, &v, sizeof(T)); b.insert(b.end(), raw, raw + sizeof(T)); }\n\
+         } // namespace danger_wire\n\
+         constexpr std::int32_t POST_OK = 0, POST_NO_MAILBOX = -1, POST_MALFORMED = -2, POST_NOT_RUNNING = -3;\n\
+         constexpr std::int32_t SHUTDOWN_DRAIN = 0, SHUTDOWN_CANCEL = 1;\n",
+    );
+    let mut tagged = std::collections::BTreeSet::new();
+    for (proc, shape) in postable(program, &items) {
+        let p = &proc.name;
+        let post = |name: &str, fields: &[(String, Shape)], tag: Option<usize>| -> String {
+            let mut params = vec!["std::uint32_t index".to_string()];
+            let mut puts = String::new();
+            if let Some(tag) = tag {
+                puts.push_str(&format!("danger_wire::put<std::uint32_t>(b, {tag}u); "));
+            }
+            for (k, (f, s)) in fields.iter().enumerate() {
+                let arg = if f.chars().all(|c| c.is_ascii_digit()) { format!("f{k}") } else { f.clone() };
+                let Some(ty) = cpp_type(s) else {
+                    return format!("// {name}: a field of type {s:?} has no C++ parameter: encode it and call {stem}_post\n");
+                };
+                params.push(format!("{ty} {arg}"));
+                puts.push_str(&cpp_put(s, &arg, 0));
+                puts.push(' ');
+            }
+            format!(
+                "inline std::int32_t {name}({}) {{ std::vector<std::uint8_t> b; {puts}return {stem}_post({stem}_pid_{p}(index), b.data(), b.size()); }}\n",
+                params.join(", ")
+            )
+        };
+        match &shape {
+            None => writeln!(body, "// {p}: its message `{}` has no wire form, so the host cannot post to it", render(&proc.mailbox.as_ref().unwrap().message)).unwrap(),
+            Some(Shape::Named(n)) => match items.iter().find(|i| i.name() == n) {
+                Some(Item::Enum { name, variants }) => {
+                    if tagged.insert(name.clone()) {
+                        let members: String = variants.iter().enumerate().map(|(k, (v, _, _))| format!("{v} = {k}, ")).collect();
+                        writeln!(body, "enum class {name}Tag : std::uint32_t {{ {members}}};").unwrap();
+                    }
+                    for (k, (v, fields, _)) in variants.iter().enumerate() {
+                        body.push_str(&post(&format!("{stem}_post_{p}_{v}"), fields, Some(k)));
+                    }
+                }
+                Some(Item::Struct { fields, .. }) => body.push_str(&post(&format!("{stem}_post_{p}"), fields, None)),
+                None => unreachable!("a named shape is an item"),
+            },
+            Some(Shape::Tuple(parts)) => {
+                let fields: Vec<(String, Shape)> = parts.iter().enumerate().map(|(k, s)| (k.to_string(), s.clone())).collect();
+                body.push_str(&post(&format!("{stem}_post_{p}"), &fields, None));
+            }
+            Some(other) => body.push_str(&post(&format!("{stem}_post_{p}"), &[("value".into(), other.clone())], None)),
+        }
+    }
+    (decls, body)
+}
+
+/// C: the type of a scalar of an effect.
+fn c_scalar(rust: &str) -> String {
+    match rust {
+        "bool" => "bool".into(),
+        "usize" => "std::size_t".into(),
+        "isize" => "std::ptrdiff_t".into(),
+        other => format!("std::{}int{}_t", if other.starts_with('i') { "" } else { "u" }, &other[1..]),
+    }
+}
+
+/// C: the function each effect calls, which the host defines. A scalar passes by value and an array
+/// as a pointer to its items; a scalar result is returned, and an array's or a tuple's parts are
+/// written through pointers after the arguments.
+pub fn effect_prototypes(program: &Program) -> String {
+    use crate::parser::effects_abi::{abi, parts, Abi};
+    let mut out = String::new();
+    for e in &program.effects {
+        let mut params = Vec::new();
+        for (p, ty) in &e.params {
+            match abi(ty) {
+                Some(Abi::Scalar(t)) => params.push(format!("{} {p}", c_scalar(&t))),
+                Some(Abi::Array(t, len)) => params.push(format!("const {} *{p} /* [{}] */", c_scalar(&t), render(&len))),
+                None => unreachable!("an effect's parameters have a C form"),
+            }
+        }
+        let mut ret = "void".to_string();
+        if let Some(r) = &e.ret {
+            match abi(r) {
+                Some(Abi::Scalar(t)) => ret = c_scalar(&t),
+                _ => {
+                    for (k, part) in parts(r).iter().enumerate() {
+                        match abi(part) {
+                            Some(Abi::Scalar(t)) => params.push(format!("{} *out{k}", c_scalar(&t))),
+                            Some(Abi::Array(t, len)) => params.push(format!("{} *out{k} /* [{}] */", c_scalar(&t), render(&len))),
+                            None => unreachable!("an effect's result has a C form"),
+                        }
+                    }
+                }
+            }
+        }
+        writeln!(out, "// effect {} by {}.{}: the host defines it.\n{ret} {}({});", e.name, e.spec, e.action, e.name, if params.is_empty() { "void".to_string() } else { params.join(", ") }).unwrap();
+    }
+    out
+}

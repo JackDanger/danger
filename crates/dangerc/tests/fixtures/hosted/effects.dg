@@ -1,0 +1,54 @@
+// Effects bound to a spec: what the host may answer is `spec Keeper`, the checker runs its actions,
+// and the library calls `keeper_multi` and `keeper_get`, which the host defines (effects.cpp).
+param EVENTS: u64 = 1000;
+model { EVENTS = 3; }
+variant ignore_lost;            // a lost answer (2) is taken as a success
+
+spec Keeper {
+    var ver: [u64; 2] = [0; 2];
+    var commits: u64 = 0;
+    var last: u64 = 0;
+    // 0: applied; 1: bad version; 2: the connection was lost, after the change or before it.
+    action multi(p: u64 in 0..2u64, v: u64, code: u64 in 0..3u64, applied in 0..2u64)
+        when (code == 0 && applied == 1 && ver[p as usize] == v)
+          || (code == 1 && applied == 0 && ver[p as usize] != v)
+          || (code == 2 && (applied == 0 || ver[p as usize] == v))
+    {
+        if applied == 1 { ver[p as usize] += 1; commits += 1; }
+        last = code;
+    }
+    // The version the host reads, and the number of commits it saw: domains that read the state, so
+    // that a trace of any length replays.
+    action get(p: u64 in 0..2u64, out: u64 in ver[p as usize]..=ver[p as usize], seen: u64 in commits..=commits) {}
+}
+
+effect keeper_multi(part: u64, ver: u64) -> u64 by Keeper.multi returns last;
+effect keeper_get(part: u64) -> (u64, u64) by Keeper.get;
+
+shared view: [Mutex<u64>; 2] level 2 = [0; 2];
+aux committed: u64 = 0;
+
+// A replica: it reads the version of a partition, writes the next one, and counts what it committed.
+proc replica[i in 0..2] {
+    let mut n: u64 = 0;
+    while n < EVENTS {
+        let p: usize = ((n + i as u64) % 2) as usize;
+        lock g = view[p] {
+            let (v, _seen) = keeper_get(p as u64);
+            let code: u64 = keeper_multi(p as u64, v);
+            if code == 0 || (ignore_lost && code == 2) { *g = v + 1; if !ignore_lost { aux { committed += 1; } } }
+            if code == 2 && !ignore_lost {
+                // A lost answer: read again to learn whether it was applied.
+                let (now, _s) = keeper_get(p as u64);
+                if now > v { *g = now; aux { committed += 1; } }
+            }
+        }
+        n += 1;
+    }
+}
+
+// Every commit the host made is one the replicas know of.
+invariant knows_its_commits: !(replica[0].done() && replica[1].done()) || Keeper.commits == committed;
+invariant views_follow: view[0] <= Keeper.ver[0] && view[1] <= Keeper.ver[1];
+expect [] => pass;
+expect [ignore_lost] => violates views_follow;

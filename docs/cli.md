@@ -400,18 +400,73 @@ The functions are compiled natively with `rustc`, as `danger emit --functions` w
 overflow checks, and with every variant false unless `--variant` names it
 (`crates/dangerc/tests/replay.rs`).
 
+Several `--trace` files, or a directory of `trace.S.P.jsonl` files, are merged into one order with
+`--order KEY,..`: lines are sorted by those keys, and a line without them keeps the keys of the line
+before it in its file. A line with a `"trace"` key is a header and is skipped; a torn last line is
+ignored; after a line `{"dropped": N}` the steps are unchecked until the next line with a `before`.
+The last line of the output is `VERDICT PASS checked=N unchecked=M`, or `VERDICT FAIL first=AT
+step=K` where `AT` is `line N`, or `FILE:N` with several files. The JSON report has `traces` and
+`verdict`.
+
 ### A runtime that a host links
 
 `danger build FILE.dg --lib [-o librt.a]` writes the native program as a static library, with the
-rustc back end. Its C entry `STEM_danger_start()` (`rt_danger_start` for `rt.dg`) spawns every process,
-waits for those that are not `daemon` and returns 0; the native program's `main` calls the same
-function. The program reaches its host through `#[native] extern "C" { .. }` blocks, and the host
-calls `#[no_mangle] pub extern "C" fn` items of the file. An effect that the host performs is a
-`#[native]` function with a `#[model]` twin of the same signature, and a `param HOSTED: bool = true;`
-that the `model` block sets to `false` picks, at each use, the call to the host or the modeled
-effect on `shared` state: the checker explores the second, the library runs the first.
-`crates/dangerc/tests/fixtures/hosted/` is a replica with a mailbox, a lock per partition and a
-Keeper multi, linked by a C++ host (`tests/hosted.rs`).
+rustc back end. It prints nothing while it runs. Its C entries, for `rt.dg` with stem `rt`:
+
+| Entry | Does | Returns |
+|---|---|---|
+| `int rt_start(void)` | spawns every process and returns at once | 0, or -3 if already running |
+| `int rt_join(void)` | waits until every process that is not `daemon` ends, or until a shutdown ends them all | 0, -4 if a process panicked, -3 if not started |
+| `int rt_shutdown(int mode)` | `0` drain: refuses new posts, waits until every post is taken in and every process waits with nothing to do, then cancels. `1` cancel: cancels at once | 0, -1 for a bad mode, -3 if not running |
+| `int rt_cancelled(void)` | | 1 once a shutdown has cancelled |
+| `int rt_post(uint32_t pid, const uint8_t *msg, size_t len)` | puts a message in a process's mailbox, as from the host | 0, -1 no such mailbox, -2 malformed message, -3 not running |
+| `uint32_t rt_pid_PROC(uint32_t index)` | the pid of `PROC[index]` | the pid, or `UINT32_MAX` |
+| `int rt_danger_start(void)` | `rt_start` then `rt_join`, which the native program's `main` also calls | as `rt_join` |
+
+A cancel stops each process at its next step, or in the wait it is in (a `receive`, a lock, a
+`wait`): a process that holds a lock releases it as it unwinds, and the cancel shows to the host
+only as `rt_cancelled()`. After `rt_join` returns, `rt_start` starts the program again from its first
+state. A message is posted in the wire form: integers little-endian at their width (`usize` and
+`isize` as 8 bytes), a `bool` as one byte, an enum as a `u32` variant index and then its fields, a
+struct or tuple as its fields in order, an `Option` as a `u8` tag and then the value, a `Vec` or
+`String` as a `u32` length and then the items, and a `Pid` as a `u32`. The host sends as the pid
+after the last process.
+
+`danger emit FILE.dg --abi cpp` writes these entries as an `extern "C"` block, with typed wrappers
+that write the wire form: `rt_post_PROC_VARIANT(index, fields..)` for an enum mailbox,
+`rt_post_PROC(index, msg..)` otherwise, and an `enum class MsgTag`. It also writes the C prototype of
+each `effect` that the host implements (an array argument as `const T *`, an array or tuple result as
+out-parameters).
+
+The program reaches its host through effects (below), or through `#[native] extern "C" { .. }`
+blocks with a `#[model]` twin, and the host calls `#[no_mangle] pub extern "C" fn` items of the file.
+`crates/dangerc/tests/fixtures/hosted/` holds the C++ hosts that `tests/hosted.rs` links: `life.cpp`
+posts from four threads, drains, cancels and starts again.
+
+### Effects bound to a spec action
+
+```
+effect keeper_multi(p: u64, v: u64) -> u64 by Keeper.multi returns last;
+```
+
+declares a call that the host performs, and the spec action that says what it may do. The effect's
+parameters are the action's first parameters, by name and type. The action's remaining parameters
+are the host's choices: the checker tries each value of their domains that passes the guard, so
+every answer the spec allows. `returns VAR` names the spec variable whose value after the step is
+the result; without it, the result is the last choice (or the tuple of the last ones, for a tuple
+result). A parameter of a bound action may have no domain (`v: u64`); such an action is taken only
+through its effects.
+
+In the model, a call to the effect is one step under the spec's lock: it fails when no answer is
+allowed. In the native build and the `--lib` build it calls the host's `extern "C"` function of the
+same name. With `DANGER_EFFECT_TRACE=FILE` the native program writes each call, in the order the
+calls happen, as `{"effect": "keeper_multi", "args": [0, 7], "result": 3, "pid": 1, "t": ..}`. A
+call is written `let x = eff(..);`, `place = eff(..);` or `eff(..);`
+(`fixtures/hosted/effects.dg`).
+
+`danger replay FILE.dg --trace T.jsonl` takes each `effect` line as a step of its action, from every
+spec state that the steps before allow: the line passes when some answer that the action allows gives
+its `result`, and the replay fails at the first that none does.
 
 #### What the library exports, and how a host links it
 

@@ -235,42 +235,110 @@ fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 
 fn invalid(n: usize, why: String) -> ! { println!("INVALID: line {n}: {why}"); std::process::exit(4) }
 
+/// `trace.S.P.jsonl`: the start and the part of a file that a writer rotates, to put files in order.
+fn rotated(path: &str) -> Option<(u64, u64)> {
+    let name = path.rsplit('/').next()?;
+    let mut parts = name.strip_prefix("trace.")?.strip_suffix(".jsonl")?.split('.');
+    let start = parts.next()?.parse().ok()?;
+    let part = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some((start, part))
+}
+
+fn number(j: &Json) -> Option<i128> {
+    match j {
+        Json::Num(n) => n.parse().ok(),
+        Json::Str(s) if s.starts_with("0x") => i128::from_str_radix(&s[2..], 16).ok(),
+        _ => None,
+    }
+}
+
+fn verdict_fail(at: &str, step: usize) -> ! { println!("VERDICT FAIL first={at} step={step}"); std::process::exit(1) }
+
 pub fn main() {
+    // A spec's state may be large: replay on a stack of its own that has room for it.
+    let ran = std::thread::Builder::new().stack_size(1 << 30).spawn(replay).unwrap().join();
+    if ran.is_err() { println!("INVALID: the replayer failed"); std::process::exit(4) }
+}
+
+fn replay() {
     std::panic::set_hook(Box::new(|_| {}));
-    let args: Vec<String> = std::env::args().collect();
-    let text = std::fs::read_to_string(&args[1]).unwrap_or_else(|e| { println!("INVALID: cannot read {}: {e}", args[1]); std::process::exit(4) });
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut files: Vec<String> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--order" { order = it.next().map(|o| o.split(',').map(str::to_string).collect()).unwrap_or_default(); } else { files.push(a.clone()); }
+    }
+    if files.iter().all(|f| rotated(f).is_some()) { files.sort_by_key(|f| rotated(f).unwrap()); }
+    let several = files.len() > 1;
+    // Each record with where it is, and the keys it is ordered by: a line without a key keeps the key
+    // of the line before it in its file, so that a file's own order stands.
+    let mut records: Vec<(String, usize, Json, Vec<i128>)> = Vec::new();
+    let mut dropped = false;
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| { println!("INVALID: cannot read {file}: {e}"); std::process::exit(4) });
+        let lines: Vec<&str> = text.lines().collect();
+        let torn_end = !text.is_empty() && !text.ends_with('\n');
+        let mut keys = vec![0i128; order.len()];
+        for (k, line) in lines.iter().enumerate() {
+            let n = k + 1;
+            let at = if several { format!("{file}:{n}") } else { format!("line {n}") };
+            if line.trim().is_empty() { continue; }
+            let j = match parse(line) {
+                Ok(j) => j,
+                Err(_) if torn_end && k + 1 == lines.len() => continue,
+                Err(e) => { println!("INVALID: {at}: {e}"); std::process::exit(4) }
+            };
+            if j.get("trace").is_some() {
+                if j.get("dropped") == Some(&Json::Bool(true)) { dropped = true; }
+                continue;
+            }
+            for (key, value) in order.iter().zip(keys.iter_mut()) {
+                match j.get(key) {
+                    Some(v) => *value = number(v).unwrap_or_else(|| { println!("INVALID: {at}: `{key}` is no number"); std::process::exit(4) }),
+                    None => {}
+                }
+            }
+            records.push((at, n, j, keys.clone()));
+        }
+    }
+    if !order.is_empty() { records.sort_by(|a, b| a.3.cmp(&b.3)); }
     let mut state = initial();
+    let mut effects = Effects::new(dropped);
     let mut steps = 0usize;
-    for (k, line) in text.lines().enumerate() {
-        let n = k + 1;
-        if line.trim().is_empty() { continue; }
-        let j = parse(line).unwrap_or_else(|e| invalid(n, e));
-        let args = match j.get("args") { Some(Json::Arr(a)) => a.clone(), None => Vec::new(), Some(_) => invalid(n, "`args` is an array".into()) };
+    for (at, n, j, _) in &records {
+        let n = *n;
+        let invalid = |why: String| -> ! { println!("INVALID: {at}: {why}"); std::process::exit(4) };
+        let args = match j.get("args") { Some(Json::Arr(a)) => a.clone(), None => Vec::new(), Some(_) => invalid("`args` is an array".into()) };
         let (what, done, expected) = if let Some(Json::Str(name)) = j.get("call") {
             (format!("call {name}"), call(name, &args), j.get("result"))
         } else if let Some(Json::Str(name)) = j.get("action") {
             if let Some(before) = j.get("before") {
-                set(&mut state, before).unwrap_or_else(|e| invalid(n, format!("before: {e}")));
+                set(&mut state, before).unwrap_or_else(|e| invalid(format!("before: {e}")));
             }
             let done = step(&mut state, name, &args).map(|d| match d { Done::Value(_) => Done::Value(view(&state)), refused => refused });
             (format!("action {name}"), done, j.get("after"))
+        } else if let Some(Json::Str(name)) = j.get("effect") {
+            (format!("effect {name}"), effects.step(name, &args, j.get("result"), j.get("before"), j.get("after")), None)
         } else {
-            invalid(n, "each line has a string `call` or `action`".into())
+            invalid("each line has a string `call`, `action` or `effect`".into())
         };
         steps += 1;
+        let _ = n;
         match done {
-            Err(why) if why.starts_with("PANIC ") => { println!("DIVERGED: line {n}: {what}: the model panics: {}", &why[6..]); std::process::exit(1) }
-            Err(why) => invalid(n, why),
-            Ok(Done::Refused(why)) => { println!("DIVERGED: line {n}: {what}: {why}"); std::process::exit(1) }
+            Err(why) if why.starts_with("PANIC ") => { println!("DIVERGED: {at}: {what}: the model panics: {}", &why[6..]); verdict_fail(at, steps) }
+            Err(why) => invalid(why),
+            Ok(Done::Refused(why)) => { println!("DIVERGED: {at}: {what}: {why}"); verdict_fail(at, steps) }
             Ok(Done::Value(got)) => {
                 if let Some(d) = expected.and_then(|e| differ(if j.get("call").is_some() { "result" } else { "after" }, e, &got)) {
-                    println!("DIVERGED: line {n}: {what}: {d}");
-                    std::process::exit(1)
+                    println!("DIVERGED: {at}: {what}: {d}");
+                    verdict_fail(at, steps)
                 }
             }
         }
     }
     println!("REPLAYED: {steps} steps, no divergence");
+    println!("VERDICT PASS checked={} unchecked={}", steps - effects.unchecked, effects.unchecked);
 }
 "##;
 
@@ -402,7 +470,7 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
     out.push_str("\nfn call(name: &str, args: &[Json]) -> Result<Done, String> {\n    match name {\n");
     let mut callable = Vec::new();
     for item in &program.rust_items {
-        if item.keyword != "fn" || item.inlined || item.only == Some(Only::Model) {
+        if item.keyword != "fn" || item.inlined || item.only == Some(Only::Model) || item.name.as_deref().is_some_and(|n| n.starts_with("__dg")) {
             continue;
         }
         let Some((name, params, ret)) = signature(&item.body) else { continue };
@@ -453,11 +521,13 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
                     .iter()
                     .map(|(p, domain)| format!("if !({}).contains(&{p}) {{ return Ok(Done::Refused(format!(\"`{p}` = {{}} is outside its domain `{}`\", {p}))); }} ", render(domain), render(domain).replace('{', "{{").replace('}', "}}")))
                     .collect();
+                // A domain may read the spec's variables (`want in f(v)..f(v) + 1`).
+                let domain_lets: String = spec.vars.iter().map(|v| format!("#[allow(unused_variables)] let {0}: {1} = danger_s.{0}.clone(); ", v.name, render(&v.ty))).collect();
                 let names: Vec<&str> = a.params.iter().map(|(p, _)| p.as_str()).collect();
                 let pass: String = names.iter().map(|p| format!(", {p}")).collect();
                 writeln!(
                     out,
-                    "        \"{0}\" => {{ if danger_args.len() != {1} {{ return Err(format!(\"`{0}` takes {1} arguments, the trace gives {{}}\", danger_args.len())); }} {got}{within}let danger_now = danger_s.clone(); if !caught(|| super::danger_spec::guard_{lower}_{0}(&danger_now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))? {{ return Ok(Done::Refused(\"its guard is false in the state before it\".into())); }} *danger_s = caught(move || super::danger_spec::spec_{lower}_{0}(danger_now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Done::Value(Json::Null)) }}",
+                    "        \"{0}\" => {{ if danger_args.len() != {1} {{ return Err(format!(\"`{0}` takes {1} arguments, the trace gives {{}}\", danger_args.len())); }} {got}{{ {domain_lets}{within}}} let danger_now = danger_s.clone(); if !caught(|| super::danger_spec::guard_{lower}_{0}(&danger_now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))? {{ return Ok(Done::Refused(\"its guard is false in the state before it\".into())); }} *danger_s = caught(move || super::danger_spec::spec_{lower}_{0}(danger_now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Done::Value(Json::Null)) }}",
                     a.name,
                     a.params.len()
                 )
@@ -467,19 +537,95 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
             writeln!(out, "        other => Err(format!(\"`spec {}` has no action `{{other}}` (it has: {})\")),\n    }}\n}}", spec.name, names.join(", ")).unwrap();
         }
     }
+    out.push_str(&effects(program)?);
     out.push_str("}\n");
     spec_mod.push_str("}\n");
     out.push_str(&spec_mod);
     Ok(out)
 }
 
+/// The replayer's `Effects`: for each spec that effects are bound to, the states that agree with the
+/// trace so far (a choice that `returns` hides may leave several), or none known after a trace whose
+/// first parts were dropped; and the step of an `effect` line.
+fn effects(program: &Program) -> Result<String, String> {
+    let mut out = String::new();
+    let specs: Vec<&Spec> = program.specs.iter().filter(|s| program.effects.iter().any(|e| e.spec == s.name)).collect();
+    out.push_str("struct Effects { unchecked: usize, ");
+    for spec in &specs {
+        write!(out, "{0}: Option<Vec<super::__dg_spec_{0}>>, ", spec.name).unwrap();
+    }
+    out.push_str("}\nimpl Effects {\n    fn new(dropped: bool) -> Self { Effects { unchecked: 0, ");
+    for spec in &specs {
+        write!(out, "{0}: if dropped {{ None }} else {{ Some(vec![super::__dg_spec_{0}_init()]) }}, ", spec.name).unwrap();
+    }
+    out.push_str("} }\n");
+    out.push_str("    #[allow(unused_variables, unused_mut)]\n    fn step(&mut self, name: &str, args: &[Json], result: Option<&Json>, before: Option<&Json>, after: Option<&Json>) -> Result<Done, String> {\n        match name {\n");
+    for spec in &specs {
+        let s = &spec.name;
+        // The state's variables as JSON, when each has a type a trace can give.
+        let readable = spec.vars.iter().all(|v| j_type(&v.ty));
+        let (view, set) = if readable {
+            let fields: Vec<String> = spec.vars.iter().map(|v| format!("(\"{0}\".to_string(), danger_st.{0}.to_j())", v.name)).collect();
+            let arms: String = spec.vars.iter().map(|v| format!("\"{0}\" => danger_st.{0} = J::from_j(v).map_err(|e| format!(\"{0}: {{e}}\"))?, ", v.name)).collect();
+            (
+                format!("Json::Obj(vec![{}])", fields.join(", ")),
+                format!("{{ let Json::Obj(fields) = danger_j else {{ return Err(\"an object of the spec's variables\".into()) }}; for (k, v) in fields {{ match k.as_str() {{ {arms}other => return Err(format!(\"`spec {s}` has no variable `{{other}}`\")), }} }} }}"),
+            )
+        } else {
+            ("Json::Null".to_string(), format!("return Err(\"a variable of `spec {s}` has a type that a trace cannot give\".into());"))
+        };
+        for e in program.effects.iter().filter(|e| &e.spec == s) {
+            let n = &e.name;
+            let got: String = e.params.iter().enumerate().map(|(k, (_, ty))| format!("let a{k}: {} = arg(args, {k}, \"`{n}`\")?; ", render(ty))).collect();
+            let pass: String = (0..e.params.len()).map(|k| format!(", a{k}")).collect();
+            let ret = e.ret.as_ref().map_or("()".to_string(), |r| render(r));
+            writeln!(
+                out,
+                "            \"{n}\" => {{\n\
+                 \x20               if args.len() != {np} {{ return Err(format!(\"`{n}` takes {np} arguments, the trace gives {{}}\", args.len())); }}\n\
+                 \x20               {got}\n\
+                 \x20               let mut known = match self.{s}.take() {{ Some(states) => states, None => match before {{ Some(_) => vec![super::__dg_spec_{s}_init()], None => {{ self.unchecked += 1; return Ok(Done::Value(Json::Null)); }} }} }};\n\
+                 \x20               if let Some(danger_j) = before {{ for danger_st in known.iter_mut() {{ {set} }} }}\n\
+                 \x20               let mut next: Vec<super::__dg_spec_{s}> = Vec::new();\n\
+                 \x20               let mut allowed: Vec<String> = Vec::new();\n\
+                 \x20               for st in &known {{\n\
+                 \x20                   let count = caught(|| super::__dg_eff_{n}_count(st{pass})).map_err(|p| format!(\"PANIC {{p}}\"))?;\n\
+                 \x20                   for k in 0..count {{\n\
+                 \x20                       let mut danger_st = st.clone();\n\
+                 \x20                       let r: {ret} = caught(|| super::__dg_eff_{n}_take(&mut danger_st{pass}, k)).map_err(|p| format!(\"PANIC {{p}}\"))?;\n\
+                 \x20                       let rj = r.to_j();\n\
+                 \x20                       let same = result.map_or(true, |e| differ(\"result\", e, &rj).is_none());\n\
+                 \x20                       let after_ok = after.map_or(true, |e| differ(\"after\", e, &{view}).is_none());\n\
+                 \x20                       if same && after_ok {{ if !next.contains(&danger_st) {{ next.push(danger_st); }} }} else if allowed.len() < 6 {{ let shown = rj.show(); if !allowed.contains(&shown) {{ allowed.push(shown); }} }}\n\
+                 \x20                   }}\n\
+                 \x20               }}\n\
+                 \x20               if next.is_empty() {{\n\
+                 \x20                   self.{s} = Some(known);\n\
+                 \x20                   let trace = result.map_or(\"no result\".to_string(), |r| r.show());\n\
+                 \x20                   return Ok(Done::Refused(if allowed.is_empty() {{ format!(\"`{s}.{a}` allows no answer to these arguments, and the trace says {{trace}}\") }} else {{ format!(\"the trace's result {{trace}} is no answer `{s}.{a}` allows (it allows {{}})\", allowed.join(\", \")) }}));\n\
+                 \x20               }}\n\
+                 \x20               self.{s} = Some(next);\n\
+                 \x20               Ok(Done::Value(Json::Null))\n\
+                 \x20           }}",
+                np = e.params.len(),
+                a = e.action,
+            )
+            .unwrap();
+        }
+    }
+    let names: Vec<&str> = program.effects.iter().map(|e| e.name.as_str()).collect();
+    writeln!(out, "            other => Err(format!(\"the program has no effect `{{other}}` (it has: {})\")),\n        }}\n    }}\n}}", names.join(", ")).unwrap();
+    Ok(out)
+}
+
 pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let (mut file, mut trace, mut spec, mut model, mut variants, mut json) = (None, None, None, None, Vec::new(), false);
+    let (mut file, mut traces, mut spec, mut model, mut variants, mut json, mut order) = (None, Vec::<PathBuf>::new(), None, None, Vec::new(), false, None);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--trace" => trace = Some(PathBuf::from(it.next().ok_or("--trace takes the recorded trace, one JSON object a line")?)),
+            "--trace" => traces.push(PathBuf::from(it.next().ok_or("--trace takes the recorded trace, one JSON object a line")?)),
+            "--order" => order = Some(it.next().ok_or("--order takes the keys that order the lines of several traces, as `zxid,t`")?.clone()),
             "--spec" => spec = Some(it.next().ok_or("--spec takes the name of a spec")?.clone()),
             "--variant" => variants.push(it.next().ok_or("--variant takes a name")?.clone()),
             "--model" => model = Some(it.next().ok_or("--model takes the name of a `model` block")?.clone()),
@@ -492,8 +638,12 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
             }
         }
     }
-    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--model M] [--variant V].. [--json]";
-    let (file, trace) = (file.ok_or(usage)?, trace.ok_or(usage)?);
+    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--trace MORE.jsonl].. [--order KEY,..] [--spec S] [--model M] [--variant V].. [--json]";
+    let file = file.ok_or(usage)?;
+    if traces.is_empty() {
+        return Err(usage.into());
+    }
+    let trace = traces[0].clone();
     let source = crate::Source::load(Path::new(&file))?;
     // The params as `danger check` sets them: the `model` block --model names, or the unnamed one.
     let mut program = source.program.clone();
@@ -531,7 +681,12 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
         let _ = std::fs::remove_file(&main);
         std::fs::rename(&building, &bin).map_err(|e| format!("cannot move {} to {}: {e}", building.display(), bin.display()))?;
     }
-    let ran = std::process::Command::new(&bin).arg(&trace).output().map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
+    let mut command = std::process::Command::new(&bin);
+    command.args(&traces);
+    if let Some(order) = &order {
+        command.args(["--order", order]);
+    }
+    let ran = command.output().map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
     let mut said = String::from_utf8_lossy(&ran.stdout).trim().to_string();
     if said.is_empty() && !ran.status.success() {
         said = String::from_utf8_lossy(&ran.stderr).trim().to_string();
@@ -540,18 +695,24 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let code = if [0, 1, 4].contains(&code) { code } else { 4 };
     if json {
         let q = crate::cli::quoted;
+        let (said, verdict) = match said.split_once("\nVERDICT ") {
+            Some((first, verdict)) => (first.to_string(), Some(format!("VERDICT {verdict}"))),
+            None => (said.clone(), None),
+        };
         let (outcome, detail) = match said.split_once(": ") {
             Some((head, rest)) => (head.to_lowercase(), rest.to_string()),
             None => ("error".into(), said.clone()),
         };
         let line = detail.strip_prefix("line ").and_then(|r| r.split(':').next()).and_then(|n| n.parse::<u64>().ok());
         println!(
-            "{{\"version\":1,\"command\":\"replay\",\"input\":{},\"trace\":{},\"outcome\":{},\"exit_code\":{code},\"line\":{},\"detail\":{}}}",
+            "{{\"version\":1,\"command\":\"replay\",\"input\":{},\"trace\":{},\"traces\":[{}],\"outcome\":{},\"exit_code\":{code},\"line\":{},\"detail\":{},\"verdict\":{}}}",
             q(&file),
             q(&trace.display().to_string()),
+            traces.iter().map(|t| q(&t.display().to_string())).collect::<Vec<_>>().join(","),
             q(&outcome),
             line.map_or("null".into(), |l| l.to_string()),
-            q(&detail)
+            q(&detail),
+            verdict.as_deref().map_or("null".into(), q)
         );
     } else {
         println!("{said}");

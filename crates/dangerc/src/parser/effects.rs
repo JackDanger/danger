@@ -1,0 +1,637 @@
+//! `effect NAME(a: T, ..) [-> R] by SPEC.ACTION [returns VAR];`: an effect that the host performs,
+//! bound to an action of a spec that says what the host may do.
+//!
+//! The checker runs the action: a call is one step under the lock of the spec's state, the `shared`
+//! item `SPEC` (level 0, so a call may stand under any leveled lock), and claims read its variables as
+//! `SPEC.var`. The action's first parameters take the arguments. The others are choices: the checker
+//! tries each tuple of values in their domains for which the guard holds, and fails the check when
+//! there is none. The result is the choices (one, or a tuple), or with `returns VAR` the spec's
+//! variable VAR after the action. A native build calls the C function `NAME`, which the host
+//! defines, and records each call when `DANGER_EFFECT_TRACE` names a file; `danger replay` holds
+//! such a trace against the action (src/trace_replay.rs).
+//!
+//! All of it is written here as items and statements of the language, before the rest of the
+//! parser reads the file, so every explorer, the prover and the native build see the same program.
+
+use std::collections::BTreeSet;
+use std::fmt::Write;
+
+use super::Parser;
+use crate::ast::{Effect, Spec, Tokens};
+use crate::diag::{Error, Result};
+use crate::lexer::{render, Token};
+use crate::sugar::{split_top, toks};
+
+/// Where the bracket that `tokens[open]` opens closes.
+fn close_of(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, t) in tokens.iter().enumerate().skip(open) {
+        match t.text.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The depth of brackets at each token, before it.
+fn depths(tokens: &[Token]) -> Vec<i32> {
+    let mut depth = 0i32;
+    tokens
+        .iter()
+        .map(|t| {
+            let here = depth;
+            match t.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                _ => {}
+            }
+            here
+        })
+        .collect()
+}
+
+/// How a value crosses to the host in C: a scalar by value, an array by a pointer to its items.
+#[derive(Clone, Debug)]
+pub enum Abi {
+    Scalar(String),
+    Array(String, Tokens),
+}
+
+fn scalar(name: &str) -> bool {
+    matches!(name, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" | "bool")
+}
+
+pub fn abi(ty: &[Token]) -> Option<Abi> {
+    match ty {
+        [t] if scalar(&t.text) => Some(Abi::Scalar(t.text.clone())),
+        [open, inner @ .., close] if open.is("[") && close.is("]") => {
+            let parts = split_top(inner, ";");
+            match parts.as_slice() {
+                [item, len] if item.len() == 1 && scalar(&item[0].text) && !len.is_empty() => Some(Abi::Array(item[0].text.clone(), len.clone())),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The parts of a result type: a tuple's, or the type itself.
+pub fn parts(ty: &[Token]) -> Vec<Tokens> {
+    match ty {
+        [open, inner @ .., close] if open.is("(") && close.is(")") => split_top(inner, ",").into_iter().filter(|p| !p.is_empty()).collect(),
+        _ => vec![ty.to_vec()],
+    }
+}
+
+/// A value of the type that nothing reads before it is set.
+fn blank(ty: &[Token]) -> String {
+    match ty {
+        [t] if t.is("bool") => "false".into(),
+        [t] if scalar(&t.text) => "0".into(),
+        [open, close] if open.is("(") && close.is(")") => "()".into(),
+        [open, inner @ .., close] if open.is("[") && close.is("]") => match split_top(inner, ";").as_slice() {
+            [item, len] => format!("[{}; {}]", blank(item), render(len)),
+            _ => "Default::default()".into(),
+        },
+        [open, inner @ .., close] if open.is("(") && close.is(")") => {
+            let items: Vec<String> = split_top(inner, ",").iter().filter(|p| !p.is_empty()).map(|p| blank(p)).collect();
+            format!("({},)", items.join(", "))
+        }
+        _ => "Default::default()".into(),
+    }
+}
+
+/// `effect NAME(a: T, ..) [-> R] by SPEC.ACTION [returns VAR];` from `tokens[at]` (the word), with
+/// where it ends (its `;`).
+fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
+    let line = tokens[at].line;
+    let bad = |why: &str| Error::at(line, format!("{why}: an effect is `effect NAME(a: T, ..) -> R by SPEC.ACTION;`, with `returns VAR` to give the spec's VAR after the action"));
+    let name = tokens.get(at + 1).filter(|t| t.is_ident()).ok_or_else(|| bad("a name after `effect`"))?.text.clone();
+    let open = at + 2;
+    let close = close_of(tokens, open).ok_or_else(|| bad("its parameters"))?;
+    let mut params = Vec::new();
+    for part in split_top(&tokens[open + 1..close], ",") {
+        if part.is_empty() {
+            continue;
+        }
+        let [p, colon, ty @ ..] = part.as_slice() else { return Err(bad("each parameter is `NAME: TYPE`")) };
+        if !p.is_ident() || !colon.is(":") || ty.is_empty() {
+            return Err(bad("each parameter is `NAME: TYPE`"));
+        }
+        if abi(ty).is_none() {
+            return Err(Error::at(line, format!("effect `{name}`: `{}: {}`: an effect's parameter is an integer, a bool or an array of them, which C passes as a pointer", p.text, render(ty))));
+        }
+        params.push((p.text.clone(), ty.to_vec()));
+    }
+    let mut k = close + 1;
+    let ret = if tokens.get(k).is_some_and(|t| t.is("->")) {
+        k += 1;
+        let start = k;
+        while k < tokens.len() && !tokens[k].is("by") && !tokens[k].is(";") {
+            k += 1;
+        }
+        let ret = tokens[start..k].to_vec();
+        if ret.is_empty() || parts(&ret).iter().any(|p| abi(p).is_none()) {
+            return Err(Error::at(line, format!("effect `{name}`: its result `{}` is an integer, a bool, an array of them, or a tuple of those", render(&ret))));
+        }
+        Some(ret)
+    } else {
+        None
+    };
+    if !tokens.get(k).is_some_and(|t| t.is("by")) {
+        return Err(bad("`by SPEC.ACTION` after the parameters and the result"));
+    }
+    let (Some(spec), Some(dot), Some(action)) = (tokens.get(k + 1), tokens.get(k + 2), tokens.get(k + 3)) else { return Err(bad("`by SPEC.ACTION`")) };
+    if !spec.is_ident() || !dot.is(".") || !action.is_ident() {
+        return Err(bad("`by SPEC.ACTION`"));
+    }
+    k += 4;
+    let returns = if tokens.get(k).is_some_and(|t| t.is("returns")) {
+        let var = tokens.get(k + 1).filter(|t| t.is_ident()).ok_or_else(|| bad("a spec variable after `returns`"))?;
+        k += 2;
+        Some(var.text.clone())
+    } else {
+        None
+    };
+    if !tokens.get(k).is_some_and(|t| t.is(";")) {
+        return Err(bad("`;` at the end"));
+    }
+    let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), line };
+    Ok((effect, k))
+}
+
+/// Writes the effects of `tokens` as the language: the items each needs and each call as statements.
+/// Returns the tokens unchanged when there is no effect.
+pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Effect>)> {
+    let depth = depths(&tokens);
+    let found: Vec<usize> = (0..tokens.len())
+        .filter(|&i| depth[i] == 0 && tokens[i].is("effect") && tokens.get(i + 1).is_some_and(Token::is_ident) && tokens.get(i + 2).is_some_and(|t| t.is("(")))
+        .collect();
+    if found.is_empty() {
+        return Ok((tokens, Vec::new()));
+    }
+    let mut effects = Vec::new();
+    let mut cut = Vec::new();
+    for &at in &found {
+        let (effect, end) = declaration(&tokens, at)?;
+        if effects.iter().any(|e: &Effect| e.name == effect.name) {
+            return Err(Error::at(effect.line, format!("effect `{}` is declared twice", effect.name)));
+        }
+        cut.push((at, end));
+        effects.push(effect);
+    }
+    let first_line = tokens[found[0]].line;
+    // The rest, without the declarations, and with each bound action's parameters that have no
+    // domain given an empty one: such an action is taken only through its effects.
+    let mut rest: Vec<Token> = Vec::new();
+    let mut k = 0;
+    for &(at, end) in &cut {
+        rest.extend_from_slice(&tokens[k..at]);
+        k = end + 1;
+    }
+    rest.extend_from_slice(&tokens[k..]);
+    let bound: BTreeSet<(String, String)> = effects.iter().map(|e| (e.spec.clone(), e.action.clone())).collect();
+    let (rest, specs) = bind_actions(rest, &bound)?;
+    for effect in &mut effects {
+        let spec = specs.iter().find(|s| s.name == effect.spec).ok_or_else(|| Error::at(effect.line, format!("effect `{}`: no `spec {}` in this file", effect.name, effect.spec)))?;
+        settle(effect, spec)?;
+    }
+    let mut items = String::from("#[native] const __DG_HOSTED: bool = true;\n#[model] const __DG_HOSTED: bool = false;\n");
+    items.push_str(RECORDER);
+    let used: BTreeSet<&str> = effects.iter().map(|e| e.spec.as_str()).collect();
+    for spec in specs.iter().filter(|s| used.contains(s.name.as_str())) {
+        state(&mut items, spec);
+    }
+    for effect in &effects {
+        let spec = specs.iter().find(|s| s.name == effect.spec).unwrap();
+        helpers(&mut items, effect, spec);
+        host(&mut items, effect);
+    }
+    let calls = calls(&rest, &effects)?;
+    let mut out = toks(&items, first_line);
+    out.extend(calls);
+    Ok((out, effects))
+}
+
+/// The tokens with each domain-less parameter of a bound action given the empty domain of its
+/// type, and the specs the tokens declare.
+fn bind_actions(mut tokens: Vec<Token>, bound: &BTreeSet<(String, String)>) -> Result<(Vec<Token>, Vec<Spec>)> {
+    let mut specs = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let depth = depths(&tokens);
+        let is_spec = depth[at] == 0 && tokens[at].is("spec") && tokens.get(at + 1).is_some_and(Token::is_ident) && tokens.get(at + 2).is_some_and(|t| t.is("{"));
+        if !is_spec {
+            at += 1;
+            continue;
+        }
+        let name = tokens[at + 1].text.clone();
+        let end = close_of(&tokens, at + 2).ok_or_else(|| Error::at(tokens[at].line, format!("spec `{name}` has no closing brace")))?;
+        let mut item: Vec<Token> = tokens[at..=end].to_vec();
+        let mut i = 0;
+        while i < item.len() {
+            let here = item.get(i + 1).map(|t| t.text.clone()).unwrap_or_default();
+            if item[i].is("action") && bound.contains(&(name.clone(), here.clone())) && item.get(i + 2).is_some_and(|t| t.is("(")) {
+                let open = i + 2;
+                let close = close_of(&item, open).unwrap_or(item.len() - 1);
+                let mut params = Vec::new();
+                for part in split_top(&item[open + 1..close], ",") {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let has_domain = depths(&part).iter().zip(&part).any(|(d, t)| *d == 0 && t.is("in"));
+                    if has_domain {
+                        params.push(part);
+                        continue;
+                    }
+                    let [p, colon, ty @ ..] = part.as_slice() else {
+                        return Err(Error::at(item[i].line, format!("action `{here}` of spec `{name}`: a parameter without a domain gives its type, `NAME: TYPE`")));
+                    };
+                    if !colon.is(":") || ty.is_empty() {
+                        return Err(Error::at(p.line, format!("action `{here}` of spec `{name}`: a parameter without a domain gives its type, `NAME: TYPE`")));
+                    }
+                    let mut written = part.clone();
+                    written.extend(toks(&format!(" in ([] as [{}; 0])", render(ty)), p.line));
+                    params.push(written);
+                }
+                let mut inside = Vec::new();
+                for (k, p) in params.into_iter().enumerate() {
+                    if k > 0 {
+                        inside.extend(toks(",", item[open].line));
+                    }
+                    inside.extend(p);
+                }
+                item.splice(open + 1..close, inside);
+            }
+            i += 1;
+        }
+        let mut parser = Parser { tokens: item[1..].to_vec(), ..Parser::default() };
+        specs.push(parser.spec(tokens[at].line)?);
+        let len = item.len();
+        tokens.splice(at..=end, item);
+        at += len;
+    }
+    Ok((tokens, specs))
+}
+
+/// Matches an effect to its action: which parameters are the arguments, which the choices, and
+/// what the result is.
+fn settle(effect: &mut Effect, spec: &Spec) -> Result<()> {
+    let line = effect.line;
+    let name = effect.name.clone();
+    let action = spec.actions.iter().find(|a| a.name == effect.action).ok_or_else(|| Error::at(line, format!("effect `{name}`: spec `{}` has no action `{}`", spec.name, effect.action)))?;
+    let n = effect.params.len();
+    if action.params.len() < n {
+        return Err(Error::at(line, format!("effect `{name}` takes {n} arguments, and `{}.{}` only {} parameters", spec.name, action.name, action.params.len())));
+    }
+    for (k, ((p, ty), (ap, domain))) in effect.params.iter().zip(&action.params).enumerate() {
+        if let Some(Some(aty)) = action.types.get(k) {
+            if render(aty).replace(' ', "") != render(ty).replace(' ', "") {
+                return Err(Error::at(line, format!("effect `{name}`: `{p}: {}` is `{ap}: {}` in `{}.{}`", render(ty), render(aty), spec.name, action.name)));
+            }
+        }
+        let empty = render(domain).replace(' ', "").starts_with("([]as[");
+        effect.checked.push(!empty);
+    }
+    effect.action_params = action.params[..n].to_vec();
+    let mut choices = Vec::new();
+    for (k, (p, domain)) in action.params.iter().enumerate().skip(n) {
+        choices.push((p.clone(), domain.clone(), action.types.get(k).cloned().flatten()));
+    }
+    match (&effect.returns, &effect.ret) {
+        (Some(var), ret) => {
+            let Some(v) = spec.vars.iter().find(|v| &v.name == var) else {
+                return Err(Error::at(line, format!("effect `{name}` returns `{var}`, which is no variable of spec `{}`", spec.name)));
+            };
+            match ret {
+                Some(ret) if render(ret).replace(' ', "") != render(&v.ty).replace(' ', "") => {
+                    return Err(Error::at(line, format!("effect `{name}`: its result `{}` is the type of `{}.{var}`, `{}`", render(ret), spec.name, render(&v.ty))))
+                }
+                Some(_) => {}
+                None => return Err(Error::at(line, format!("effect `{name}` returns `{var}`: write its type, `-> {}`", render(&v.ty)))),
+            }
+        }
+        (None, Some(ret)) => {
+            let want = parts(ret);
+            if want.len() != choices.len() {
+                return Err(Error::at(line, format!(
+                    "effect `{name}`: its result `{}` has {} parts, and `{}.{}` has {} parameters after the {n} arguments, which are the result (with `returns VAR` they only choose, and the result is VAR)",
+                    render(ret), want.len(), spec.name, action.name, choices.len()
+                )));
+            }
+            for (c, ty) in choices.iter_mut().zip(&want) {
+                match &c.2 {
+                    Some(t) if render(t).replace(' ', "") != render(ty).replace(' ', "") => {
+                        return Err(Error::at(line, format!("effect `{name}`: the result's `{}` is `{}: {}` in the action", render(ty), c.0, render(t))))
+                    }
+                    _ => c.2 = Some(ty.clone()),
+                }
+            }
+        }
+        (None, None) => {}
+    }
+    effect.choices = choices;
+    Ok(())
+}
+
+/// The struct that holds a spec's variables, its first value and the `shared` item of it.
+fn state(out: &mut String, spec: &Spec) {
+    let n = &spec.name;
+    writeln!(out, "#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct __dg_spec_{n} {{").unwrap();
+    for v in &spec.vars {
+        writeln!(out, "    pub {}: {},", v.name, render(&v.ty)).unwrap();
+    }
+    out.push_str("}\n");
+    let lets: String = spec.vars.iter().map(|v| format!("let {}: {} = {}; ", v.name, render(&v.ty), render(&v.init))).collect();
+    let fields: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
+    writeln!(out, "pub fn __dg_spec_{n}_init() -> __dg_spec_{n} {{ {lets}__dg_spec_{n} {{ {} }} }}", fields.join(", ")).unwrap();
+    writeln!(out, "shared {n}: Mutex<__dg_spec_{n}> level 0 = __dg_spec_{n}_init();").unwrap();
+}
+
+/// The loops over the choices, with `inner` innermost.
+fn choice_loops(effect: &Effect, inner: &str, label: &str) -> String {
+    let mut code = String::new();
+    for (k, (p, domain, ty)) in effect.choices.iter().enumerate() {
+        let lbl = if k == 0 && !label.is_empty() { format!("{label}: ") } else { String::new() };
+        let typed = ty.as_ref().map(|t| format!("let {p}: {} = {p}; ", render(t))).unwrap_or_default();
+        write!(code, "{lbl}for {p} in ({}).into_iter() {{ {typed}", render(domain)).unwrap();
+    }
+    code.push_str(inner);
+    for _ in &effect.choices {
+        code.push_str(" }");
+    }
+    code
+}
+
+/// `__dg_eff_NAME_count`, how many answers the action allows, and `__dg_eff_NAME_take`, which takes
+/// the k-th of them and gives the effect's result.
+fn helpers(out: &mut String, effect: &Effect, spec: &Spec) {
+    let (name, s) = (&effect.name, &spec.name);
+    let action = spec.actions.iter().find(|a| a.name == effect.action).unwrap();
+    let params: String = effect.action_params.iter().zip(&effect.params).map(|((p, _), (_, ty))| format!(", {p}: {}", render(ty))).collect();
+    let reads: String = spec.vars.iter().map(|v| format!("let {0}: {1} = __dg_s.{0}.clone(); ", v.name, render(&v.ty))).collect();
+    let writes: String = spec.vars.iter().map(|v| format!("let mut {0}: {1} = __dg_s.{0}.clone(); ", v.name, render(&v.ty))).collect();
+    let back: String = spec.vars.iter().map(|v| format!("__dg_s.{0} = {0}; ", v.name)).collect();
+    let guard = action.guard.as_ref().map_or("true".to_string(), |g| render(g));
+    let mut within = String::new();
+    for ((p, domain), checked) in effect.action_params.iter().zip(&effect.checked) {
+        if *checked {
+            write!(
+                within,
+                "assert!(({}).into_iter().any(|__x| __x == {p}), \"effect {name}: its argument `{p}` = {{:?}} is outside the domain of `{s}.{}`\", {p}); ",
+                render(domain),
+                action.name
+            )
+            .unwrap();
+        }
+    }
+    let ret = effect.ret.as_ref().map_or("()".to_string(), |r| render(r));
+    let picked: Vec<&str> = effect.choices.iter().map(|c| c.0.as_str()).collect();
+    let tuple = format!("({})", picked.iter().map(|p| format!("{p},")).collect::<String>());
+    let result = match (&effect.returns, picked.as_slice()) {
+        (Some(var), _) => format!("__dg_s.{var}.clone()"),
+        (None, _) if effect.ret.is_none() => "()".to_string(),
+        (None, [one]) => one.to_string(),
+        (None, _) => format!("({})", picked.join(", ")),
+    };
+    writeln!(
+        out,
+        "#[allow(unused_variables, unused_mut, unused_parens, non_snake_case)]\npub fn __dg_eff_{name}_count(__dg_s: &__dg_spec_{s}{params}) -> usize {{ {reads}{within}let mut __dg_n: usize = 0; {} __dg_n }}",
+        choice_loops(effect, &format!("if {guard} {{ __dg_n += 1; }}"), "")
+    )
+    .unwrap();
+    let search = choice_loops(effect, &format!("if {guard} {{ if __dg_n == __dg_k {{ __dg_found = Some({tuple}); break 'dg_search; }} __dg_n += 1; }}"), "'dg_search");
+    // A labelled block, so that a `break` finds its label with no choices to loop over too.
+    let search = if effect.choices.is_empty() { format!("'dg_search: {{ {search} }}") } else { search };
+    writeln!(
+        out,
+        "#[allow(unused_variables, unused_mut, unused_parens, unused_labels, non_snake_case, clippy::all)]\npub fn __dg_eff_{name}_take(__dg_s: &mut __dg_spec_{s}{params}, __dg_k: usize) -> {ret} {{ let {tuple} = {{ {reads}let mut __dg_n: usize = 0; let mut __dg_found = None; {search} __dg_found.expect(\"effect {name}: its answer is gone\") }}; {writes}{{ {} }} {back}{result} }}",
+        render(&action.body)
+    )
+    .unwrap();
+}
+
+/// What the native build calls: the host's C function, its trace, and a model twin that is never
+/// run (the model takes the action instead).
+fn host(out: &mut String, effect: &Effect) {
+    let name = &effect.name;
+    let mut c_params = Vec::new();
+    let mut passed = Vec::new();
+    for (p, ty) in &effect.params {
+        match abi(ty).unwrap() {
+            Abi::Scalar(t) => {
+                c_params.push(format!("{p}: {t}"));
+                passed.push(p.clone());
+            }
+            Abi::Array(t, _) => {
+                c_params.push(format!("{p}: *const {t}"));
+                passed.push(format!("{p}.as_ptr()"));
+            }
+        }
+    }
+    let ret = effect.ret.clone();
+    let (c_ret, prepare, finish) = match ret.as_deref() {
+        None => (String::new(), String::new(), String::new()),
+        Some(ret) => match (abi(ret), parts(ret)) {
+            (Some(Abi::Scalar(t)), _) => (format!(" -> {t}"), String::new(), String::new()),
+            (_, parts) => {
+                let mut prepare = String::new();
+                let mut outs = Vec::new();
+                for (k, part) in parts.iter().enumerate() {
+                    write!(prepare, "let mut __dg_o{k}: {} = {}; ", render(part), blank(part)).unwrap();
+                    match abi(part).unwrap() {
+                        Abi::Scalar(t) => {
+                            c_params.push(format!("__dg_out{k}: *mut {t}"));
+                            passed.push(format!("&mut __dg_o{k}"));
+                        }
+                        Abi::Array(t, _) => {
+                            c_params.push(format!("__dg_out{k}: *mut {t}"));
+                            passed.push(format!("__dg_o{k}.as_mut_ptr()"));
+                        }
+                    }
+                    outs.push(format!("__dg_o{k}"));
+                }
+                let finish = if outs.len() == 1 && abi(ret).is_some() { outs[0].clone() } else { format!("({})", outs.join(", ")) };
+                (String::new(), prepare, finish)
+            }
+        },
+    };
+    let rust_ret = ret.as_ref().map_or("()".to_string(), |r| render(r));
+    let params: String = effect.params.iter().map(|(p, ty)| format!("{p}: {}", render(ty))).collect::<Vec<_>>().join(", ");
+    writeln!(out, "#[native]\nextern \"C\" {{\n    #[link_name = \"{name}\"]\n    fn __dg_host_{name}({}){c_ret};\n}}", c_params.join(", ")).unwrap();
+    let call = format!("unsafe {{ __dg_host_{name}({}) }}", passed.join(", "));
+    let value = if finish.is_empty() { call } else { format!("{{ {prepare}{call}; {finish} }}") };
+    let args: Vec<String> = effect.params.iter().map(|(p, _)| format!("__DgJson::j(&{p})")).collect();
+    writeln!(
+        out,
+        "#[native]\n#[allow(unused_mut, clippy::all)]\nfn __dg_eff_{name}({params}) -> {rust_ret} {{ danger_rt::native::life::point(); if !__dg_tracing() {{ return {value}; }} __dg_traced(\"{name}\", &[{}], || {value}) }}",
+        args.join(", ")
+    )
+    .unwrap();
+    writeln!(out, "#[model]\n#[allow(unused_variables)]\nfn __dg_eff_{name}({params}) -> {rust_ret} {{ unreachable!(\"effect {name} is the host's\") }}").unwrap();
+}
+
+/// The native build's trace of effects: one JSON line a call, in `danger replay`'s words.
+const RECORDER: &str = r#"pub trait __DgJson { fn j(&self) -> String; }
+impl __DgJson for u8 { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for u16 { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for u32 { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for u64 { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for usize { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for i8 { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for i16 { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for i32 { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for i64 { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for isize { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for bool { fn j(&self) -> String { self.to_string() } }
+impl __DgJson for () { fn j(&self) -> String { "null".to_string() } }
+impl<T: __DgJson, const N: usize> __DgJson for [T; N] { fn j(&self) -> String { format!("[{}]", self.iter().map(__DgJson::j).collect::<Vec<_>>().join(",")) } }
+impl<A: __DgJson, B: __DgJson> __DgJson for (A, B) { fn j(&self) -> String { format!("[{},{}]", self.0.j(), self.1.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson> __DgJson for (A, B, C) { fn j(&self) -> String { format!("[{},{},{}]", self.0.j(), self.1.j(), self.2.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson> __DgJson for (A, B, C, D) { fn j(&self) -> String { format!("[{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson> __DgJson for (A, B, C, D, E) { fn j(&self) -> String { format!("[{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j()) } }
+impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson> __DgJson for (A, B, C, D, E, F) { fn j(&self) -> String { format!("[{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j()) } }
+#[native]
+fn __dg_trace_file() -> &'static Option<std::sync::Mutex<std::fs::File>> {
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| std::env::var_os("DANGER_EFFECT_TRACE").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::sync::Mutex::new))
+}
+#[native]
+#[inline]
+fn __dg_tracing() -> bool { __dg_trace_file().is_some() }
+/// Calls the host and writes the call's line while no other effect runs, so that the trace's order
+/// is an order in which the calls happened one at a time.
+#[native]
+fn __dg_traced<T: __DgJson>(name: &str, args: &[String], call: impl FnOnce() -> T) -> T {
+    use std::io::Write;
+    let Some(file) = __dg_trace_file() else { return call() };
+    let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+    let r = call();
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let pid = std::thread::current().name().unwrap_or("host").to_string();
+    let line = format!("{{\"effect\":\"{name}\",\"args\":[{}],\"result\":{},\"pid\":\"{pid}\",\"t\":{t}}}\n", args.join(","), r.j());
+    let _ = file.write_all(line.as_bytes());
+    r
+}
+"#;
+
+/// Each call of an effect as statements: in the native build a call of the host, in the model the
+/// action, one step under the spec's lock.
+fn calls(tokens: &[Token], effects: &[Effect]) -> Result<Vec<Token>> {
+    let depth = depths(tokens);
+    // Spec items are left as they are: an action does not call an effect.
+    let mut in_spec = vec![false; tokens.len()];
+    let mut i = 0;
+    while i < tokens.len() {
+        if depth[i] == 0 && tokens[i].is("spec") && tokens.get(i + 2).is_some_and(|t| t.is("{")) {
+            let end = close_of(tokens, i + 2).unwrap_or(tokens.len() - 1);
+            in_spec[i..=end].iter_mut().for_each(|x| *x = true);
+            i = end;
+        }
+        i += 1;
+    }
+    let mut out: Vec<Token> = Vec::new();
+    let mut fresh = 0usize;
+    let mut i = 0;
+    let mut emitted = 0; // tokens[..emitted] are in `out`, or written again
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let effect = effects.iter().find(|e| t.is(&e.name));
+        let called = effect.is_some()
+            && !in_spec[i]
+            && tokens.get(i + 1).is_some_and(|n| n.is("("))
+            && !(i > 0 && matches!(tokens[i - 1].text.as_str(), "." | "::" | "fn"));
+        if !called {
+            i += 1;
+            continue;
+        }
+        let effect = effect.unwrap();
+        let line = t.line;
+        let refuse = || Error::at(line, format!("effect `{0}` is called as a statement of its own: `let x = {0}(..);`, `x = {0}(..);` or `{0}(..);`", effect.name));
+        let close = close_of(tokens, i + 1).ok_or_else(refuse)?;
+        if !tokens.get(close + 1).is_some_and(|t| t.is(";")) {
+            return Err(refuse());
+        }
+        // The statement starts after the last `;` or `}` at its depth, or the `{` that holds it.
+        let mut start = i;
+        while start > 0 {
+            let prev = &tokens[start - 1];
+            if depth[start - 1] == depth[i] && (prev.is(";") || prev.is("}")) || depth[start - 1] < depth[i] && prev.is("{") {
+                break;
+            }
+            if depth[start - 1] < depth[i] {
+                return Err(refuse());
+            }
+            start -= 1;
+        }
+        if start < emitted {
+            return Err(refuse());
+        }
+        let head = &tokens[start..i];
+        let tail = match head {
+            [] => String::new(),
+            // A `let` without a type takes the result's, as a pattern that a later step reads must.
+            [l, .., eq] if l.is("let") && eq.is("=") => match (&effect.ret, head.iter().any(|t| t.is(":"))) {
+                (Some(ret), false) => format!("{}: {} = __dg_r{fresh};", render(&head[..head.len() - 1]), render(ret)),
+                _ => format!("{} = __dg_r{fresh};", render(&head[..head.len() - 1])),
+            },
+            [.., eq] if eq.is("=") && !head.iter().any(|t| t.is("let")) => format!("{} = __dg_r{fresh};", render(&head[..head.len() - 1])),
+            _ => return Err(refuse()),
+        };
+        if !tail.is_empty() && effect.ret.is_none() {
+            return Err(Error::at(line, format!("effect `{}` gives no result to bind", effect.name)));
+        }
+        let args = split_top(&tokens[i + 2..close], ",").into_iter().filter(|a| !a.is_empty()).collect::<Vec<_>>();
+        if args.len() != effect.params.len() {
+            return Err(Error::at(line, format!("effect `{}` takes {} arguments, and this call gives {}", effect.name, effect.params.len(), args.len())));
+        }
+        let mut code = String::new();
+        let mut names = Vec::new();
+        for (k, (arg, (_, ty))) in args.iter().zip(&effect.params).enumerate() {
+            writeln!(code, "let __dg_a{fresh}_{k}: {} = {};", render(ty), render(arg)).unwrap();
+            names.push(format!("__dg_a{fresh}_{k}"));
+        }
+        let list = names.join(", ");
+        let with = if names.is_empty() { String::new() } else { format!(", {list}") };
+        let (s, n) = (&effect.spec, &effect.name);
+        let assign = |value: &str| if effect.ret.is_some() { format!("__dg_r{fresh} = {value};") } else { format!("{value};") };
+        if let Some(ret) = &effect.ret {
+            writeln!(code, "let mut __dg_r{fresh}: {} = {};", render(ret), blank(ret)).unwrap();
+        }
+        writeln!(
+            code,
+            "if __DG_HOSTED {{ {} }} else {{ lock __dg_s{fresh} = {s} {{ let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here\"); let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {} }} }}",
+            assign(&format!("__dg_eff_{n}({list})")),
+            effect.action,
+            assign(&format!("__dg_eff_{n}_take(&mut *__dg_s{fresh}{with}, __dg_k{fresh})"))
+        )
+        .unwrap();
+        code.push_str(&tail);
+        out.extend_from_slice(&tokens[emitted..start]);
+        out.extend(toks(&code, line));
+        emitted = close + 2;
+        i = close + 2;
+        fresh += 1;
+    }
+    out.extend_from_slice(&tokens[emitted..]);
+    Ok(out)
+}
+
+/// Whether an item is what an effect needs in a native build only: the host's C function, the call
+/// of it, and the trace's writer. `danger emit --functions` and `danger replay` leave them out.
+pub fn host_only(item: &crate::ast::RustItem) -> bool {
+    let named = |n: &str| item.name.as_deref() == Some(n);
+    let wrapper = item.name.as_deref().is_some_and(|n| n.starts_with("__dg_eff_") && !n.ends_with("_count") && !n.ends_with("_take"));
+    wrapper
+        || named("__dg_trace_file")
+        || named("__dg_tracing")
+        || named("__dg_traced")
+        || (item.keyword == "extern" && item.body.iter().any(|t| t.text.starts_with("__dg_host_")))
+}

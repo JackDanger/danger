@@ -107,7 +107,7 @@ pub fn functions(program: &Program) -> Result<String, String> {
     }
     out.push('\n');
     for item in &program.rust_items {
-        if item.inlined || item.only == Some(Only::Model) {
+        if item.inlined || item.only == Some(Only::Model) || crate::parser::host_only(item) {
             continue;
         }
         let name = item.name.as_deref().unwrap_or("an item");

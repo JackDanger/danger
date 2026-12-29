@@ -429,6 +429,7 @@ fn beside(source: &Source, program: Program, what: &str) -> Source {
         home: source.home.clone(),
         show_timings: false,
         facts: crate::facts::Facts::default(),
+        lib: false,
     }
 }
 

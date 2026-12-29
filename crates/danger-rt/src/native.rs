@@ -7,6 +7,9 @@ use std::time::Duration;
 /// sender.
 pub struct Mailboxes<M> {
     boxes: Vec<(Mutex<Queue<M>>, Condvar)>,
+    /// Whether each receiver waits, set and cleared under its queue's lock: a send to a waiting
+    /// receiver counts it as no longer waiting at once, ahead of its wakeup (see [`life::quiescent`]).
+    waiting: Vec<std::sync::atomic::AtomicBool>,
 }
 
 /// Each waiting message with its sender.
@@ -66,12 +69,15 @@ impl<M> Mailboxes<M> {
     }
 
     pub fn new(processes: usize) -> Self {
-        Mailboxes { boxes: (0..processes).map(|_| (Mutex::new(VecDeque::new()), Condvar::new())).collect() }
+        Mailboxes { boxes: (0..processes).map(|_| (Mutex::new(VecDeque::new()), Condvar::new())).collect(), waiting: (0..processes).map(|_| std::sync::atomic::AtomicBool::new(false)).collect() }
     }
 
     pub fn send(&self, to: usize, from: usize, message: M) {
         let (queue, ready) = &self.boxes[to];
-        queue.lock().unwrap().push_back((from, message));
+        let mut queue = queue.lock().unwrap();
+        queue.push_back((from, message));
+        self.woken(to);
+        drop(queue);
         ready.notify_all();
     }
 
@@ -85,6 +91,7 @@ impl<M> Mailboxes<M> {
             let mut shared = queue.lock().unwrap();
             let notify = cfg!(all(target_os = "macos", target_arch = "aarch64")) || shared.is_empty();
             shared.push_back((from, message));
+            self.woken(to);
             notify
         };
         if wake {
@@ -104,6 +111,7 @@ impl<M> Mailboxes<M> {
             }
             if batch.is_empty() { break; }
             let mut shared = queue.lock().unwrap();
+            self.woken(to);
             if shared.is_empty() {
                 std::mem::swap(&mut *shared, &mut batch);
                 drop(shared);
@@ -130,7 +138,11 @@ impl<M> Mailboxes<M> {
                 }
                 return head;
             }
-            shared = ready.wait(shared).unwrap();
+            if life::CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(shared);
+                life::cancelled();
+            }
+            shared = self.wait(me, || ready.wait(shared).unwrap());
         }
     }
 
@@ -144,17 +156,142 @@ impl<M> Mailboxes<M> {
             if let Some(at) = queue.iter().position(|(_, m)| wanted(m)) {
                 return queue.remove(at);
             }
+            if life::CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(queue);
+                life::cancelled();
+            }
             match deadline {
-                None => queue = ready.wait(queue).unwrap(),
+                None => queue = self.wait(me, || ready.wait(queue).unwrap()),
                 Some(deadline) => {
                     let now = std::time::Instant::now();
                     if now >= deadline {
                         return None;
                     }
-                    queue = ready.wait_timeout(queue, deadline - now).unwrap().0;
+                    queue = self.wait(me, || ready.wait_timeout(queue, deadline - now).unwrap().0);
                 }
             }
         }
+    }
+
+    /// A message for `to` is queued, under its queue's lock: if it waited, it does no longer.
+    #[inline(always)]
+    fn woken(&self, to: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.waiting[to].load(std::sync::atomic::Ordering::Relaxed) && self.waiting[to].swap(false, SeqCst) {
+            life::IDLE.fetch_sub(1, SeqCst);
+            life::EPOCH.fetch_add(1, SeqCst);
+        }
+    }
+
+    /// `me` waits for a message, called with its queue's lock held, which `wait` releases.
+    fn wait<T>(&self, me: usize, wait: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.waiting[me].store(true, SeqCst);
+        life::IDLE.fetch_add(1, SeqCst);
+        life::EPOCH.fetch_add(1, SeqCst);
+        let woke = wait();
+        if self.waiting[me].swap(false, SeqCst) {
+            life::IDLE.fetch_sub(1, SeqCst);
+        }
+        life::EPOCH.fetch_add(1, SeqCst);
+        woke
+    }
+
+    /// Wakes every receiver, under each queue's lock so that none misses it: for a cancel.
+    pub fn wake_all(&self) {
+        for (queue, ready) in &self.boxes {
+            drop(queue.lock());
+            ready.notify_all();
+        }
+    }
+}
+
+/// The life of a runtime that a host links (`danger build FILE.dg --lib`): whether a shutdown cancels
+/// the processes, whether the host may still post, and how many processes are alive and how many of
+/// them wait. A native program that is not a library never cancels, and only reads these.
+pub mod life {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
+    use std::sync::Mutex;
+
+    /// Set by a cancelling shutdown: each process stops at its next operation or wait.
+    pub static CANCEL: AtomicBool = AtomicBool::new(false);
+    /// Whether the host may post: from a start to a shutdown.
+    pub static OPEN: AtomicBool = AtomicBool::new(false);
+    /// Posts that have passed the `OPEN` test and not yet been queued.
+    pub static POSTING: AtomicUsize = AtomicUsize::new(0);
+    /// Processes that run, and those of them that wait (in a `receive`, a `lock .. until`, a `load
+    /// .. until` or at a `dormant` gate).
+    pub static ALIVE: AtomicUsize = AtomicUsize::new(0);
+    pub static IDLE: AtomicUsize = AtomicUsize::new(0);
+    /// Moves each time a process starts or stops waiting, so that a drain sees a quiet moment whole.
+    pub static EPOCH: AtomicU64 = AtomicU64::new(0);
+    static WAKERS: Mutex<Vec<Box<dyn Fn() + Send + Sync>>> = Mutex::new(Vec::new());
+
+    /// What a cancelled process unwinds with: its thread ends, and its locks are released.
+    pub struct Cancelled;
+
+    /// A step boundary of a library's process: it stops here once a shutdown cancels.
+    #[inline(always)]
+    pub fn point() {
+        if CANCEL.load(Relaxed) {
+            cancelled()
+        }
+    }
+
+    #[cold]
+    pub fn cancelled() -> ! {
+        std::panic::resume_unwind(Box::new(Cancelled))
+    }
+
+    /// A lock whose holder unwound: a cancel, or a panic of the holder.
+    #[cold]
+    pub fn poisoned() -> ! {
+        if CANCEL.load(SeqCst) {
+            cancelled()
+        }
+        panic!("a lock's holder panicked while it held it")
+    }
+
+    /// Runs a wait, counted as one.
+    #[inline]
+    pub fn idle<T>(wait: impl FnOnce() -> T) -> T {
+        IDLE.fetch_add(1, SeqCst);
+        EPOCH.fetch_add(1, SeqCst);
+        let woke = wait();
+        IDLE.fetch_sub(1, SeqCst);
+        EPOCH.fetch_add(1, SeqCst);
+        woke
+    }
+
+    /// Something that wakes the waits of one runtime, called by [`cancel`].
+    pub fn on_cancel(wake: Box<dyn Fn() + Send + Sync>) {
+        WAKERS.lock().unwrap_or_else(|e| e.into_inner()).push(wake);
+    }
+
+    pub fn cancel() {
+        CANCEL.store(true, SeqCst);
+        for wake in WAKERS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            wake();
+        }
+    }
+
+    /// Before a start: nothing cancelled, and nothing to wake.
+    pub fn reset() {
+        CANCEL.store(false, SeqCst);
+        WAKERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        IDLE.store(0, SeqCst);
+    }
+
+    /// Whether no process can move without the host: every one that is alive waits, and did for
+    /// all of `settle`. A message sent to a waiting receiver counts it as moving at once; a lock
+    /// released to a `lock .. until` waiter does when it wakes, which `settle` gives it time for.
+    pub fn quiescent(settle: std::time::Duration) -> bool {
+        let then = EPOCH.load(SeqCst);
+        if IDLE.load(SeqCst) != ALIVE.load(SeqCst) || POSTING.load(SeqCst) != 0 {
+            return false;
+        }
+        std::thread::sleep(settle);
+        IDLE.load(SeqCst) == ALIVE.load(SeqCst) && EPOCH.load(SeqCst) == then
     }
 }
 
@@ -198,6 +335,7 @@ fn offset_below(random: u64, span: u128) -> u128 {
 }
 
 pub fn spin_wait(attempt: &mut u32) {
+    life::point();
     *attempt += 1;
     if *attempt < 64 {
         std::hint::spin_loop();
@@ -215,9 +353,13 @@ pub struct Locked<'a, T> {
 
 /// `lock g = m [until COND]`: waits until the lock is free and `COND` holds of its data.
 pub fn lock<'a, T>(mutex: &'a Mutex<T>, released: &'a Condvar, until: impl Fn(&T) -> bool) -> Locked<'a, T> {
-    let mut guard = mutex.lock().unwrap();
+    let mut guard = mutex.lock().unwrap_or_else(|_| life::poisoned());
     while !until(&guard) {
-        guard = released.wait(guard).unwrap();
+        if life::CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(guard);
+            life::cancelled();
+        }
+        guard = life::idle(|| released.wait(guard)).unwrap_or_else(|_| life::poisoned());
     }
     Locked { guard: Some(guard), released }
 }
@@ -264,8 +406,18 @@ impl Gates {
     pub fn wait(&self, pid: usize) {
         let mut opened = self.opened.lock().unwrap();
         while !opened[pid] {
-            opened = self.changed.wait(opened).unwrap();
+            if life::CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(opened);
+                life::cancelled();
+            }
+            opened = life::idle(|| self.changed.wait(opened).unwrap());
         }
+    }
+
+    /// Wakes every process at its gate, under the lock: for a cancel.
+    pub fn wake_all(&self) {
+        drop(self.opened.lock());
+        self.changed.notify_all();
     }
 
     pub fn is_open(&self, pid: usize) -> bool {
