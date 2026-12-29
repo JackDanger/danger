@@ -414,6 +414,8 @@ pub struct Eval<'w> {
     /// Whether an `exists` over a range had to be looked for, and in how many the evaluation is.
     /// For a [`Reading::Seen`], the members at which an `exists` was read, and whether each one does.
     pub tried: Vec<(String, u64, T)>,
+    /// For the same, whether one was read at the processes that have slots, of a set that may have more.
+    pub unshown: bool,
     pub sought: bool,
     pub(super) seeking: usize,
     /// A claim was judged at the known messages or elements only, though others may exist.
@@ -583,6 +585,7 @@ impl<'w> Eval<'w> {
             again: VecDeque::new(),
             sought: false,
             tried: Vec::new(),
+            unshown: false,
             seeking: 0,
             partial: false,
             incoming: None,
@@ -3845,6 +3848,11 @@ impl<'w> Eval<'w> {
             }
             self.path.truncate(path);
             self.sure.truncate(sure);
+            if symbolic && matches!(self.reading, Reading::Seen) && self.positive.is_some_and(|positive| all != positive) {
+                self.unshown = true;
+                let every = self.every_shown(set);
+                parts.push(if all { every } else { self.terms.not(every) });
+            }
             self.hazy += usize::from(symbolic);
             self.depth = before + inner + usize::from(symbolic);
             if self.depth > 2 && !matches!(self.reading, Reading::Assume(_)) {
@@ -3947,6 +3955,20 @@ impl<'w> Eval<'w> {
         }
         self.seeking -= usize::from(!skolem);
         Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
+    }
+
+    /// Whether each process of `set` has a slot.
+    fn every_shown(&mut self, set: usize) -> T {
+        let (lo, hi) = (self.world.procs[set].lo, self.world.procs[set].hi);
+        let (zero, one) = (self.terms.bv(64, 0), self.terms.bv(64, 1));
+        let mut count = zero;
+        for exists in self.state.slots.iter().filter(|s| s.set == set).map(|s| s.exists).collect::<Vec<_>>() {
+            let more = self.terms.ite(exists, one, zero);
+            count = self.terms.bin("bvadd", count, more);
+        }
+        let size = self.terms.bin("bvsub", hi, lo);
+        let (none, all) = (self.terms.cmp("bvule", hi, lo), self.terms.eq(count, size));
+        self.terms.or(&[none, all])
     }
 
     /// The members of a range that may be what a claim asks for: its ends, and those that a comparison

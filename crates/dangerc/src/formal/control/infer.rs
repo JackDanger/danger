@@ -367,6 +367,10 @@ pub struct Claim {
     pub sought: bool,
     /// For a [`Reading::Seen`], the members at which its `exists` was read, and whether each one does.
     pub tried: Vec<Member>,
+    /// The same of processes, of which there may be more than have slots.
+    unshown: bool,
+    /// For the same, whether it leaves open how a search ends that may end either way.
+    unsettled: bool,
     pub partial: bool,
     pub panics: Vec<Site>,
     /// The messages at which it was read, of each group that it asks for.
@@ -394,12 +398,14 @@ pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>
     e.lenient = !assumed && !goal.helper && overflow == Overflow::Excluded && quantifiers(system, goal) > 0;
     let v = e.predicate(goal.expr, goal.line)?;
     let mut holds = e.truth(v, goal.line)?;
+    let mut unsettled = false;
     if !e.facts.is_empty() {
         let given = std::mem::take(&mut e.facts);
         let given = e.terms.and(&given);
         holds = if assumed { e.terms.and(&[given, holds]) } else { e.terms.implies(given, holds) };
         e.sought = true;
-        e.partial |= matches!(e.reading, Reading::Seen);
+        unsettled = matches!(e.reading, Reading::Seen);
+        e.partial |= unsettled;
     }
     let (mut overflows, mut panics): (Vec<Site>, Vec<Site>) =
         std::mem::take(&mut e.sites).into_iter().partition(|s| s.kind == Kind::Overflow);
@@ -416,8 +422,8 @@ pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>
         }
     }
     let (skolems, sought, partial, read) = (std::mem::take(&mut e.skolems), e.sought, e.partial, std::mem::take(&mut e.known).read());
-    let tried = std::mem::take(&mut e.tried);
-    Ok(Claim { holds: e.terms.and(&all), overflows, spared, panics, skolems, sought, tried, partial, read })
+    let (tried, unshown) = (std::mem::take(&mut e.tried), e.unshown);
+    Ok(Claim { holds: e.terms.and(&all), overflows, spared, panics, skolems, sought, tried, unshown, unsettled, partial, read })
 }
 
 fn quantifiers(system: &System<'_>, goal: &Goal<'_>) -> usize {
@@ -595,6 +601,9 @@ pub struct Plan {
     pub reduce: Option<u64>,
     pub say: Say,
 }
+
+/// Why a claim is open that some process beyond those that the proof looks at may make true.
+const UNFOUND: &str = "the proof does not find the member that it asks for";
 
 /// What an attempt says of the goals that fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1115,6 +1124,8 @@ impl Search<'_, '_> {
                             skolems: Vec::new(),
                             sought: false,
                             tried: Vec::new(),
+                            unshown: false,
+                            unsettled: false,
                             partial: false,
                             read: Vec::new(),
                         });
@@ -1405,7 +1416,7 @@ impl Search<'_, '_> {
     fn stated_by(&mut self, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading, overflow: Overflow, at: At<'_>) -> Result<Claim, Halt> {
         match claim(self.system, &mut self.terms, (state, old), goal, reading, overflow, at) {
             Ok(c) => Ok(c),
-            Err(_) if goal.helper => Ok(Claim { read: Vec::new(), holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), panics: Vec::new(), skolems: Vec::new(), sought: false, tried: Vec::new(), partial: false }),
+            Err(_) if goal.helper => Ok(Claim { read: Vec::new(), holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), panics: Vec::new(), skolems: Vec::new(), sought: false, tried: Vec::new(), unshown: false, unsettled: false, partial: false }),
             Err(refusal) => Err(refusal.into()),
         }
     }
@@ -1839,6 +1850,8 @@ impl Search<'_, '_> {
                     continue;
                 }
                 let mut real = step.is_none() && !self.system.start_drawn;
+                // It fails only if nothing but what the proof looks at counts.
+                let mut unfound = false;
                 let verdict = if case.lens(g).is_some() {
                     (ready, told) = (false, false);
                     let lost = out.keys().copied().collect();
@@ -1886,6 +1899,7 @@ impl Search<'_, '_> {
                     real &= verdict == Verdict::Sat;
                     if let Some((exactly, _)) = real.then(|| self.exactly(g, t, step)).flatten() {
                         real = self.refute(&mut z3, &[exactly], &mut declared)? == Verdict::Sat;
+                        unfound = !real;
                         z3.send("(pop)\n")?;
                     }
                     if real && !ends.is_empty() {
@@ -1903,6 +1917,7 @@ impl Search<'_, '_> {
                     }
                     Verdict::Sat => {
                         let reason = match step {
+                            None if unfound => UNFOUND.to_owned(),
                             None if !real => "it does not hold in an initial state, though a panic or overflow there may keep any run from reaching it".to_owned(),
                             None => "it does not hold in every initial state".to_owned(),
                             Some(_) if goal.step => format!("a step breaks it{}", self.during(step)),
@@ -1948,6 +1963,7 @@ impl Search<'_, '_> {
                     with.push(self.terms.not(exactly));
                     found = stuck::explain(&mut z3, &mut self.terms, system, names, self.meter, &with, (&case.given, &asked), claim, step)?;
                 }
+                let unshown = found.is_none() && exactly.as_ref().is_some_and(|e| e.1.is_empty());
                 let tried = exactly.filter(|_| found.is_none()).map_or(Vec::new(), |e| e.1);
                 if found.is_none() {
                     asked.extend(tried.iter().map(|t| t.2));
@@ -1958,6 +1974,9 @@ impl Search<'_, '_> {
                         let member = tried.iter().find(|t| t.0 == *var && values.get(&t.2) == Some(&1));
                         let member = member.map_or_else(String::new, |(_, n, _)| format!(". In the state below `{var}` = {n} would do"));
                         failure.reason = format!("the proof does not find the `{var}` that it asks for{}{member}", self.during(step));
+                    }
+                    if unshown {
+                        failure.reason = format!("{UNFOUND}{}", self.during(step));
                     }
                     stuck.whole.extend(self.post(&letters, &values));
                     stuck
@@ -1982,7 +2001,9 @@ impl Search<'_, '_> {
         }
         let (state, before) = step.map_or((&system.init, None), |s| (&s.next, goal.step.then_some(&system.state)));
         let says = self::claim(system, &mut self.terms, (state, before), goal, Reading::Seen, Overflow::Wraps, (&Keys::new(), &[])).ok()?;
-        (!says.tried.is_empty()).then(|| (self.terms.or(&[claim, says.holds]), says.tried))
+        // Nothing shows such a claim to be false.
+        let holds = if says.unsettled { self.terms.bool(true) } else { says.holds };
+        (says.unshown || says.unsettled || !says.tried.is_empty()).then(|| (self.terms.or(&[claim, holds]), says.tried))
     }
 
     fn during(&self, step: Option<&Transition>) -> String {

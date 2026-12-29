@@ -55,6 +55,30 @@ fn refused(source: &str, line: u32, what: &str) {
     }
 }
 
+/// A claim may hold because of a process that the proof does not look at, so that none of the others
+/// makes it true is no run that breaks it. Where they are all, it is.
+#[test]
+fn a_claim_that_an_unseen_process_may_make_true_is_not_called_broken() {
+    if !live_z3() {
+        return;
+    }
+    let about = |claim: &str| {
+        let source = format!("param N: usize = 2;
+            model {{ constraint N > 0 && N < 9; }}
+            shared b: bool = false;
+            proc p[w in 0..N] {{ let mut h: u8 = 0; store b = true; h = 1; }}
+            invariant c: {claim};");
+        let report = attempt(&source, &[]).unwrap();
+        (report.proved, report.broken, format!("{:?}", report.findings))
+    };
+    for held in ["!(forall j in 0..N { p[j].h > 5 })", "(if (exists j in 0..N { p[j].h > 5 }) { 1 } else { 100 }) == 100", "N < 4 || (exists j in 0..N { j == 3 })"] {
+        let (_, broken, said) = about(held);
+        assert!(!broken && !said.contains("a real run") && !said.contains("a run reaches"), "{held}: {said}");
+    }
+    let (proved, broken, said) = about("exists j in 0..N { p[j].h > 0 }");
+    assert!(!proved && broken, "{said}");
+}
+
 /// A process steps only from places that the selected variants reach, and what stands in others keeps
 /// its number.
 #[test]
