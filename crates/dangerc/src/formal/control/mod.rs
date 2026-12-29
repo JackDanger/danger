@@ -386,19 +386,46 @@ impl Tried {
     }
 }
 
-fn every_token<'p>(program: &'p Program, visit: &mut dyn FnMut(&'p [Token])) {
+fn every_token(program: &Program, visit: &mut dyn FnMut(&[Token])) {
     for item in &program.rust_items {
         visit(&item.body);
+        if let Some(src) = &item.module_source {
+            if let Ok(tokens) = crate::lexer::lex(src) {
+                visit(&tokens);
+            }
+        }
     }
     for s in &program.shared {
         visit(&s.init);
-        if let SharedKind::AtomicArray { len, .. } | SharedKind::Mutex { inner: len, .. } = &s.kind {
-            visit(len);
+        match &s.kind {
+            SharedKind::AtomicArray { len, .. } => visit(len),
+            SharedKind::Mutex { inner, len } => {
+                visit(inner);
+                if let Some(len) = len {
+                    visit(len);
+                }
+            }
+            SharedKind::Atomic { .. } => {}
         }
     }
     for a in &program.auxes {
         visit(&a.init);
         visit(&a.ty);
+    }
+    for m in &program.monitors {
+        for v in &m.vars {
+            visit(&v.ty);
+            visit(&v.init);
+        }
+        for state in &m.states {
+            for h in &state.handlers {
+                visit(&h.pattern);
+                if let Some(guard) = &h.guard {
+                    visit(guard);
+                }
+                visit(&h.body);
+            }
+        }
     }
     for inv in program.invariants.iter().chain(&program.lemmas).chain(&program.transitions) {
         visit(&inv.expr);
@@ -417,9 +444,40 @@ fn sources(program: &Program) -> Vec<Token> {
 #[derive(Clone)]
 struct Pins {
     params: Vec<String>,
+    /// Params that make the arithmetic nonlinear or an array's length unknown.
+    structural: BTreeSet<String>,
     /// Some of them make the arithmetic nonlinear or an array's length unknown, so an attempt that
     /// leaves them free rarely ends.
     needed: bool,
+}
+
+/// Collects tokens appearing as array lengths (`[T; LEN]`) inside `tokens`.
+fn bracket_lengths(tokens: &[Token], out: &mut Vec<Token>) {
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is("[") {
+            let mut depth = 0i32;
+            let mut semi = None;
+            let mut j = i;
+            while j < tokens.len() {
+                if tokens[j].is("[") {
+                    depth += 1;
+                } else if tokens[j].is("]") {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(s) = semi {
+                            out.extend_from_slice(&tokens[s + 1..j]);
+                        }
+                        break;
+                    }
+                } else if depth == 1 && tokens[j].is(";") {
+                    semi = Some(j);
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Params that make the arithmetic nonlinear, an array's length unknown or a claim's range open.
@@ -440,21 +498,42 @@ fn structural(program: &Program, tokens: &[Token]) -> Pins {
     }
     let mut lengths: Vec<Token> = Vec::new();
     for s in &program.shared {
-        if let SharedKind::AtomicArray { len, .. } | SharedKind::Mutex { inner: len, .. } = &s.kind {
-            lengths.extend_from_slice(len);
+        match &s.kind {
+            SharedKind::AtomicArray { len, .. } => lengths.extend_from_slice(len),
+            SharedKind::Mutex { inner, len } => {
+                lengths.extend_from_slice(inner);
+                if let Some(len) = len {
+                    lengths.extend_from_slice(len);
+                }
+            }
+            SharedKind::Atomic { .. } => {}
         }
     }
     for a in &program.auxes {
         lengths.extend_from_slice(&a.ty);
+    }
+    for m in &program.monitors {
+        for v in &m.vars {
+            lengths.extend_from_slice(&v.ty);
+        }
+    }
+    for item in &program.rust_items {
+        bracket_lengths(&item.body, &mut lengths);
+        if let Some(src) = &item.module_source {
+            if let Ok(mod_tokens) = crate::lexer::lex(src) {
+                bracket_lengths(&mod_tokens, &mut lengths);
+            }
+        }
     }
     if program.procs.iter().any(|p| p.mailbox.is_some()) {
         let bounds = program.procs.iter().filter_map(|p| p.index.as_ref()).flat_map(|(_, lo, hi)| lo.iter().chain(hi));
         lengths.extend(bounds.cloned());
     }
     out.extend(lengths.iter().filter(|t| named(t)).map(|t| t.text.clone()));
+    let structural = out.clone();
     let needed = !out.is_empty();
     out.extend(ranges);
-    Pins { params: out.into_iter().collect(), needed }
+    Pins { params: out.into_iter().collect(), structural, needed }
 }
 
 /// The goals that the program itself states: its lemmas, invariants and transitions.
@@ -580,7 +659,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let Job { program, selected, .. } = *self.job;
         let mut terms = Terms::default();
         let (witnesses, most) = match plan.source {
-            Source::Witnessed(_, most, _) => (true, most),
+            Source::Witnessed(_, most, _) | Source::Checked(_, most) => (true, most),
             Source::Sifted | Source::Eventual { .. } => (true, None),
             _ => (false, None),
         };
@@ -1198,16 +1277,28 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
     let mut all = Attempts::new(job)?;
     let mut report = search(&mut all)?;
     if report.proved {
-        let kept = report.facts.as_ref().map(|facts| {
-            let mut seeds = Seeds::default();
-            facts.values().for_each(|f| seeds.add(f));
-            seeds
-        });
+        let has_facts = report.facts.is_some();
+        let kept = match report.facts.as_ref() {
+            Some(facts) => {
+                let mut seeds = Seeds {
+                    held: report.held.iter().cloned().collect(),
+                    beside: job.seeds.map(|s| s.beside.clone()).unwrap_or_default(),
+                    ..Seeds::default()
+                };
+                facts.values().for_each(|f| seeds.add(f));
+                Some(seeds)
+            }
+            None if !report.held.is_empty() => {
+                let mut seeds = job.seeds.cloned().unwrap_or_default();
+                seeds.held = report.held.iter().cloned().collect();
+                Some(seeds)
+            }
+            None => None,
+        };
         let found = all.helpers.clone();
-        if kept.is_some() {
+        if has_facts {
             all.helpers.clear();
         }
-        let kept = kept.map(|kept| Seeds { beside: job.seeds.map(|s| s.beside.clone()).unwrap_or_default(), ..kept });
         join(job.program, &mut report.findings, beside::settle(&mut all, kept.as_ref().or(job.seeds)));
         let deeper = std::mem::take(&mut all.deeper);
         report.refused = std::mem::take(&mut all.refused);
@@ -1286,14 +1377,36 @@ fn in_order(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
 /// Proves the claims that take an induction.
 fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     let job = all.job;
-    let Pins { params: pins, needed } = all.pins.clone();
+    let Pins { params: pins, needed, structural } = all.pins.clone();
     let mut saved = Vec::new();
     let mut fallback = None;
     let split = job.seeds.filter(|_| job.search != Effort::None).and_then(|s| all.adapted(s));
     if let Some(seeds) = job.seeds {
         for seeds in [Some(seeds), split.as_ref()].into_iter().flatten() {
-            let Some((tried, held)) = all.recheck(seeds, &pins, job.reduce)? else { continue };
+            let Some((mut tried, mut held)) = all.recheck(seeds, &pins, job.reduce)? else { continue };
             let proved = tried.missed == 0;
+            if proved && seeds.held.is_empty() && held.len() > 1 {
+                // Greedily unpin range-only params first, then structural params, when `seeds.held` did not fix them.
+                let mut order: Vec<String> = held.iter().filter(|p| !structural.contains(p.as_str())).cloned().collect();
+                order.extend(held.iter().filter(|p| structural.contains(p.as_str())).cloned());
+                let recheck_plan = Plan { source: Source::Given(Vec::new()), reduce: job.reduce, say: Say::Steps };
+                for drop_param in order {
+                    let candidate: Vec<String> = held.iter().filter(|p| *p != &drop_param).cloned().collect();
+                    if candidate.is_empty() {
+                        continue;
+                    }
+                    let saved_helpers = all.helpers.clone();
+                    all.left = job.budget / 2;
+                    match all.attempt(&candidate, &recheck_plan, Some(seeds), job.budget / 4) {
+                        Ok(wider) if wider.missed == 0 => {
+                            tried = wider;
+                            held = candidate;
+                        }
+                        Err(Halt::Clock) => return Err(Halt::Clock),
+                        _ => all.helpers = saved_helpers,
+                    }
+                }
+            }
             if proved || job.search == Effort::None {
                 let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, unsaved: None, held, more: false, refused: Vec::new(), fates: tried.fates, offer: None, next: None };
                 if proved && job.reduce.is_some() {
@@ -1360,14 +1473,71 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             best = Some((started, if holds { &pins } else { no_pins }));
         }
     }
-    if let Some((tried, pinned)) = &best {
-        if tried.missed == 0 && !pinned.is_empty() && !tried.facts.chosen.is_empty() {
-            let wide = sizes::every(&tried.facts.chosen, &tried.facts.held);
-            all.left = job.budget;
-            match all.attempt(no_pins, &plan(Source::Given(wide)), seeds, job.budget / 2) {
-                Ok(tried) if tried.missed == 0 => best = Some((tried, no_pins)),
-                Err(Halt::Clock) => return Err(Halt::Clock),
-                _ => {}
+    let mut best: Option<(Tried, Vec<String>)> = best.map(|(tried, pinned)| (tried, pinned.to_vec()));
+    let bounds_proc = |param: &str| {
+        program
+            .procs
+            .iter()
+            .any(|p| p.index.as_ref().is_some_and(|(_, lo, hi)| lo.iter().chain(hi).any(|t| t.text == param)))
+    };
+    if let Some((ref mut tried, ref mut pinned)) = best {
+        if tried.missed == 0 && !pinned.is_empty() {
+            let base_facts = if !tried.facts.chosen.is_empty() { &tried.facts.chosen } else { &tried.helpers };
+            if !base_facts.is_empty() {
+                let mut wide = sizes::every(base_facts, &tried.facts.held);
+                if pinned.iter().any(|p| bounds_proc(p)) {
+                    wide.retain(|f| f.who.iter().all(|w| !matches!(w, facts::Who::Slot(_))));
+                }
+                let saved_helpers = all.helpers.clone();
+                all.left = job.budget;
+                match all.attempt(no_pins, &plan(Source::Given(wide)), seeds, job.budget / 2) {
+                    Ok(wider) if wider.missed == 0 => {
+                        *tried = wider;
+                        pinned.clear();
+                    }
+                    Err(Halt::Clock) => return Err(Halt::Clock),
+                    _ => all.helpers = saved_helpers,
+                }
+            }
+            // If all-at-once unpinning failed and multiple params remain pinned, greedily unpin one at a time,
+            // trying ranges-only params (e.g. WORKERS) before structural params (e.g. WINDOW).
+            if pinned.len() > 1 {
+                let mut order: Vec<String> = pinned.iter().filter(|p| !structural.contains(p.as_str())).cloned().collect();
+                order.extend(pinned.iter().filter(|p| structural.contains(p.as_str())).cloned());
+                let mut changed = false;
+                for drop_param in order {
+                    let candidate: Vec<String> = pinned.iter().filter(|p| *p != &drop_param).cloned().collect();
+                    if candidate.is_empty() && !changed {
+                        continue;
+                    }
+                    let dropped_held: Vec<(String, u64)> = tried.facts.held.iter().filter(|(name, _)| name == &drop_param).cloned().collect();
+                    let base_facts = if !tried.facts.chosen.is_empty() { &tried.facts.chosen } else { &tried.helpers };
+                    let mut wide = sizes::every(base_facts, &dropped_held);
+                    if bounds_proc(&drop_param) {
+                        wide.retain(|f| f.who.iter().all(|w| !matches!(w, facts::Who::Slot(_))));
+                    }
+                    let mut tries: Vec<(Source, u64)> = vec![(Source::Given(wide), job.budget / 3)];
+                    if !candidate.is_empty() && !structural.contains(drop_param.as_str()) {
+                        tries.push((Source::Plain, GUESSING.min(job.budget / 4)));
+                        if job.search == Effort::Full && !mailboxes {
+                            tries.push((Source::Search, job.budget / 3));
+                        }
+                    }
+                    for (source, share) in tries {
+                        let saved_helpers = all.helpers.clone();
+                        all.left = job.budget;
+                        match all.attempt(&candidate, &plan(source), seeds, share) {
+                            Ok(wider) if wider.missed == 0 => {
+                                *tried = wider;
+                                *pinned = candidate;
+                                changed = true;
+                                break;
+                            }
+                            Err(Halt::Clock) => return Err(Halt::Clock),
+                            _ => all.helpers = saved_helpers,
+                        }
+                    }
+                }
             }
         }
     }
@@ -1415,11 +1585,11 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         broken: tried.broken,
         facts: None,
         unsaved: None,
-        held: pinned.to_vec(),
+        held: pinned.clone(),
         fates: tried.fates,
     };
     if report.proved && job.reduce.is_some() {
-        match all.kept(&tried.facts, pinned)? {
+        match all.kept(&tried.facts, &pinned)? {
             Ok((facts, findings)) => (report.findings, report.facts) = (findings, Some(facts)),
             Err(why) => report.unsaved = Some(why),
         }

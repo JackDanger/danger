@@ -69,6 +69,14 @@ struct Cutter<'a> {
 /// of claims come after those of the program, whose numbers do not depend on what is claimed.
 pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[String], claims: bool) -> Broken {
     let mut broken = program.clone();
+    let mut next_origin = 0u32;
+    for proc in &mut broken.procs {
+        let _ = walk_mut(&mut proc.body, &mut |s| {
+            tag_origin(&mut s.source, next_origin);
+            next_origin += 1;
+            Ok(())
+        });
+    }
     let mut cutter = Cutter {
         symbols,
         on,
@@ -274,8 +282,30 @@ fn shown(place: &Place) -> String {
     format!("{}{}", place.name, at_index(place)).replace(" ", "")
 }
 
+/// Separates a statement's source text from the origin tag attached by [`all`].
+pub(crate) fn split_origin(source: &str) -> (&str, Option<u32>) {
+    match source.rsplit_once('\u{1e}') {
+        Some((text, id)) => match id.parse::<u32>() {
+            Ok(id) => (text, Some(id)),
+            Err(_) => (source, None),
+        },
+        None => (source, None),
+    }
+}
+
+fn strip_origin(source: &str) -> &str {
+    split_origin(source).0
+}
+
+fn tag_origin(source: &mut String, id: u32) {
+    let clean = strip_origin(source).len();
+    source.truncate(clean);
+    source.push('\u{1e}');
+    source.push_str(&id.to_string());
+}
+
 fn source_of(s: &Stmt) -> String {
-    let text = s.source.trim().trim_end_matches(';').trim_end().replace(" : ", ": ").replace(" @ ", "@");
+    let text = strip_origin(&s.source).trim().trim_end_matches(';').trim_end().replace(" : ", ": ").replace(" @ ", "@");
     match text.split_once("until | ") {
         Some((op, until)) => format!("{op}until |{}", until.replacen(" | ", "| ", 1)),
         None => text,
@@ -502,7 +532,7 @@ impl Cutter<'_> {
                 let then = if cut.first == i { cut.instead.clone() } else { Vec::new() };
                 kept = statement(
                     s.line,
-                    &s.source,
+                    strip_origin(&s.source),
                     StmtKind::If { cond: Self::ask(cut.number, s.line), then, otherwise: Some(vec![kept]) },
                 );
             }

@@ -254,6 +254,8 @@ impl Captured {
 pub struct Filter {
     pattern: Pattern,
     body: Expr,
+    /// Whether the filter reads global/aux state in addition to the process's own slot.
+    pub uses_globals: bool,
 }
 
 impl Filter {
@@ -383,7 +385,7 @@ pub fn placed(world: &World, terms: &mut Terms, [state, other]: [&State; 2], ini
                     continue;
                 }
                 let Some(slot) = state.slots.iter().position(|s| s.set == set) else { continue };
-                let filter = Filter { pattern: pattern.clone(), body: body.clone() };
+                let mut filter = Filter { pattern: pattern.clone(), body: body.clone(), uses_globals: false };
                 let mut inside = |at: u64| {
                     let mut state = state.clone();
                     state.slots[slot].pc = terms.bv(16, at);
@@ -395,10 +397,12 @@ pub fn placed(world: &World, terms: &mut Terms, [state, other]: [&State; 2], ini
                     Ok(every) if every.iter().all(Option::is_some) => {
                         Ok(By::Place(locations[set].iter().zip(every).filter(|(_, is)| *is == Some(true)).map(|(at, _)| *at).collect()))
                     }
-                    Ok(_) if few => continue,
-                    Ok(_) => alone(world, terms, &filter, [state, other], init, slot).and_then(|()| match filter.text(tokens) {
-                        Some(text) => Ok(By::State(filter, text)),
-                        None => refuse(body.line, UNKEPT),
+                    Ok(_) => alone(world, terms, &filter, [state, other], init, slot).and_then(|uses_globals| {
+                        filter.uses_globals = uses_globals;
+                        match filter.text(tokens) {
+                            Some(text) => Ok(By::State(filter, text)),
+                            None => refuse(body.line, UNKEPT),
+                        }
                     }),
                     Err(why) => Err(why),
                 };
@@ -412,21 +416,28 @@ pub fn placed(world: &World, terms: &mut Terms, [state, other]: [&State; 2], ini
     (out, refused)
 }
 
-/// Whether nothing but the process in `slot` decides `filter`, and at the start not even which one it is.
-fn alone(world: &World, terms: &mut Terms, filter: &Filter, [state, other]: [&State; 2], init: &State, slot: usize) -> Result<()> {
+/// Whether nothing but the process in `slot` (and optionally globals/auxes) decides `filter`, and
+/// at the start not even which one it is. Returns whether `filter` depends on globals.
+fn alone(world: &World, terms: &mut Terms, filter: &Filter, [state, other]: [&State; 2], init: &State, slot: usize) -> Result<bool> {
     let mut apart = other.clone();
     apart.slots[slot] = state.slots[slot].clone();
     let one = filter.passes(world, terms, state, slot)?;
-    if one != filter.passes(world, terms, &apart, slot)? {
-        return refuse(filter.body.line, UNKEPT);
-    }
+    let uses_globals = if one == filter.passes(world, terms, &apart, slot)? {
+        false
+    } else {
+        apart.globals = state.globals.clone();
+        if one != filter.passes(world, terms, &apart, slot)? {
+            return refuse(filter.body.line, UNKEPT);
+        }
+        true
+    };
     let set = state.slots[slot].set;
     let slots: Vec<usize> = (0..init.slots.len()).filter(|k| init.slots[*k].set == set).collect();
     let starts: Result<BTreeSet<T>> = slots.iter().map(|k| filter.passes(world, terms, init, *k)).collect();
     if starts?.len() > 1 {
         return refuse(filter.body.line, "a count over a set of any size that starts with only some of the processes");
     }
-    Ok(())
+    Ok(uses_globals)
 }
 
 impl<'w> Eval<'w> {

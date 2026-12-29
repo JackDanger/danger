@@ -66,7 +66,14 @@ fn owner<'p>(program: &'p Program, tokens: &[Token], k: usize) -> Option<&'p str
 fn claims(program: &mut Program) -> impl Iterator<Item = &mut Tokens> {
     let formulas = program.properties.iter_mut().flat_map(|p| p.formula.parts_mut());
     let fields = program.refinements.iter_mut().flat_map(|r| r.fields.iter_mut().map(|(_, e)| e));
-    program.invariants.iter_mut().chain(&mut program.covers).map(|c| &mut c.expr).chain(formulas).chain(fields)
+    program
+        .invariants
+        .iter_mut()
+        .chain(&mut program.transitions)
+        .chain(&mut program.covers)
+        .map(|c| &mut c.expr)
+        .chain(formulas)
+        .chain(fields)
 }
 
 /// A claim that names a point: of which process if it says so, and where.

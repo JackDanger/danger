@@ -40,6 +40,7 @@ use super::saved::stuck::{self, Stuck};
 use super::saved::written::{self, Names};
 use super::saved;
 use super::solver::{Alone, number, Ask, Halt, Meter, Solver, Verdict};
+use super::steps::witness::Flip;
 use super::steps::{System, Transition};
 use super::syntax::{expression, Expr, ExprKind, Result as Parsed};
 use super::term::{Env, Known, Map, Memo, Scalar, Set, Sort, Terms, Value, T};
@@ -278,6 +279,10 @@ pub struct Case {
     pub at: Vec<T>,
     /// Where evaluating a step obligation, given by its number, may overflow or panic.
     risky: Vec<(usize, Site)>,
+    /// Non-mover flip obligations for filters that read globals on this step.
+    flips: Vec<Flip>,
+    /// Discharged upper bounds (`gained_n == 0` / `<= 1`, `lost_n == 0` / `<= 1`) under surviving hypotheses.
+    flip_bounds: Vec<T>,
 }
 
 impl Case {
@@ -302,6 +307,8 @@ impl Case {
             presumed: Vec::new(),
             at,
             risky: Vec::new(),
+            flips: Vec::new(),
+            flip_bounds: Vec::new(),
         }
     }
 }
@@ -553,6 +560,9 @@ pub enum Source {
     /// claims that every program makes, for at most this many processes in each set.
     /// Last come the plain guesses that a [`Source::Sifted`] attempt over the same model proved, if one did.
     Witnessed(Vec<Fact>, Option<u64>, Option<Vec<Fact>>),
+    /// Fast check of the built-in claims using only the given facts and proved invariants/lemmas,
+    /// without generating `plain::guesses`.
+    Checked(Vec<Fact>, Option<u64>),
     /// The plain guesses about a program with mailboxes that hold with no claim's help, and nothing
     /// more. With arithmetic that wraps they hold in every run, so also in those up to an overflow
     /// and in those of few processes.
@@ -570,6 +580,7 @@ impl Source {
             Source::Timed(_) => "with a deadline",
             Source::Sifted => "at the guesses alone",
             Source::Witnessed(..) => "at the built-in claims",
+            Source::Checked(..) => "at the built-in claims with given facts",
             Source::Eventual { .. } => "at an answer",
             Source::Measured { .. } => "with facts read off runs",
             Source::Search => "worked back from the claims",
@@ -648,9 +659,11 @@ pub fn offers(
     let proving: Vec<bool> = (0..goals.len()).map(|g| !refuted.contains_key(&g) && failed.get(&g).is_none_or(|f| !f.real && f.round >= round)).collect();
     let mut steps = search.cases(given, Overflow::Excluded, false)?;
     let start = search.start(given, Overflow::Excluded)?;
+    search.discharge_flips(&mut steps, &vec![true; given.len()], &proving)?;
     for case in &mut steps {
         let known: Vec<T> = case.before.iter().chain(&case.after).flatten().flatten().copied().collect();
         case.given.extend(known);
+        case.given.extend(&case.flip_bounds);
     }
     let mut found = Vec::new();
     for short in [true, false] {
@@ -758,7 +771,7 @@ impl Search<'_, '_> {
                 self.unrefuted(&mut pool)?;
                 pool
             }
-            Source::Given(facts) => facts.clone(),
+            Source::Given(facts) | Source::Checked(facts, _) => facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect(),
             Source::Timed(facts) => {
                 let mut pool = plain::guesses(&mut self.terms, system, true);
                 pool.extend(builtin::exclusion(system));
@@ -862,14 +875,17 @@ impl Search<'_, '_> {
         phase.ends("building the steps");
         let mut round = 0;
         if alone {
-            self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
+            self.settle(&start, &mut cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
         }
         loop {
             if !alone {
-                self.settle(&start, &cases, &mut alive, &covers, &proving, firm)?;
+                self.settle(&start, &mut cases, &mut alive, &covers, &proving, firm)?;
             }
             phase.ends("settling the guesses");
             let alive = standing(&alive, &covers);
+            if alone {
+                self.discharge_flips(&mut cases, &alive, &proving)?;
+            }
             if round == 0 && !system.world.mail.families.is_empty() {
                 self.focus(&mut cases, &pool, &alive, &proving, overflow)?;
             }
@@ -903,7 +919,7 @@ impl Search<'_, '_> {
                 failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None });
             }
         }
-        let builtins = if matches!(plan.source, Source::Witnessed(..)) { self.builtins(&start, &cases, &pool, &alive, &proving, overflow)? } else { Vec::new() };
+        let builtins = if matches!(plan.source, Source::Witnessed(..) | Source::Checked(..)) { self.builtins(&start, &cases, &pool, &alive, &proving, overflow)? } else { Vec::new() };
         let open = if builtins.is_empty() {
             self.open(&start, &cases, &alive, &proving)?
         } else {
@@ -912,6 +928,9 @@ impl Search<'_, '_> {
         phase.ends("overflow and panic");
         let complete = failures.keys().all(|g| self.goals[*g].helper);
         let facts = if let (Some(most), true) = (plan.reduce, complete) {
+            for case in &mut cases {
+                case.given.extend(&case.flip_bounds);
+            }
             let names = std::mem::take(&mut self.names);
             let meter = Meter::new(most, self.meter.guard());
             let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open, meter: &meter };
@@ -937,10 +956,10 @@ impl Search<'_, '_> {
 
     /// Keeps the guesses that hold with no claim's help, as the first `firm` are known to.
     fn sift(&mut self, pool: &mut Vec<Fact>, overflow: Overflow, firm: usize) -> Result<(), Halt> {
-        let (cases, start) = (self.cases(pool, overflow, true)?, self.start(pool, overflow)?);
+        let (mut cases, start) = (self.cases(pool, overflow, true)?, self.start(pool, overflow)?);
         let covers = messages::covers(pool);
         let mut alive = vec![true; pool.len()];
-        self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
+        self.settle(&start, &mut cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
         let mut alive = alive.into_iter();
         pool.retain(|_| alive.next() == Some(true));
         Ok(())
@@ -992,8 +1011,12 @@ impl Search<'_, '_> {
     }
 
     fn directed(&mut self, overflow: Overflow, failures: &BTreeMap<usize, Failure>, demands: Vec<Demand>) -> Result<Vec<Fact>, Halt> {
-        let (start, steps) = (self.start(&[], overflow)?, self.cases(&[], overflow, false)?);
-        let proving = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
+        let (start, mut steps) = (self.start(&[], overflow)?, self.cases(&[], overflow, false)?);
+        let proving: Vec<bool> = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
+        self.discharge_flips(&mut steps, &[], &proving)?;
+        for case in &mut steps {
+            case.given.extend(&case.flip_bounds);
+        }
         self.terms.short = true;
         let found = directed::Directed::new(self, start, steps, proving, demands).and_then(directed::Directed::facts);
         self.terms.short = false;
@@ -1048,6 +1071,10 @@ impl Search<'_, '_> {
             pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
             let mut given = step.when.clone();
             given.extend(&system.shape);
+            let flips = system.witnesses.flips(step.slot, step.from);
+            for flip in &flips {
+                given.extend(&flip.bounds);
+            }
             for site in &step.sites {
                 if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
                     given.push(self.terms.not(site.when));
@@ -1177,6 +1204,8 @@ impl Search<'_, '_> {
                 presumed,
                 at,
                 risky,
+                flips,
+                flip_bounds: Vec::new(),
             });
             self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
         }
@@ -1358,6 +1387,7 @@ impl Search<'_, '_> {
         };
         let spoken: BTreeSet<usize> = lens.said.iter().map(|(k, _)| *k).collect();
         let mut out = case.given.clone();
+        out.extend(&case.flip_bounds);
         out.extend(&lens.network);
         for k in (0..alive.len()).filter(|k| alive[*k] && !spoken.contains(k)) {
             out.extend(case.before[k].iter().chain(&case.after[k]).flatten());
@@ -1480,6 +1510,8 @@ impl Search<'_, '_> {
             presumed: Vec::new(),
             at: fresh,
             risky: Vec::new(),
+            flips: Vec::new(),
+            flip_bounds: Vec::new(),
         })
     }
 
@@ -1498,7 +1530,7 @@ impl Search<'_, '_> {
         Ok(z3)
     }
 
-    fn hypotheses(&self, case: &Case, given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
+    fn hypotheses_base(&self, case: &Case, given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
         let mut out = given;
         out.extend(&case.network);
         for (k, before) in case.before.iter().enumerate() {
@@ -1515,6 +1547,61 @@ impl Search<'_, '_> {
         out.dedup();
         out.retain(|t| self.terms.as_bool(*t) != Some(true));
         out
+    }
+
+    fn hypotheses(&self, case: &Case, mut given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
+        given.extend(&case.flip_bounds);
+        self.hypotheses_base(case, given, alive, proving)
+    }
+
+    /// Discharges non-mover flip bounds (`gained_n == 0` / `<= 1`, `lost_n == 0` / `<= 1`) under the
+    /// currently surviving hypotheses `(alive, proving)` for each step that has `flips`.
+    /// Returns the indices of cases whose `flip_bounds` changed.
+    fn discharge_flips(&mut self, cases: &mut [Case], alive: &[bool], proving: &[bool]) -> Result<BTreeSet<usize>, Halt> {
+        if cases.iter().all(|c| c.flips.is_empty()) {
+            return Ok(BTreeSet::new());
+        }
+        let mut changed = BTreeSet::new();
+        let mut z3 = self.solver()?;
+        let zero = self.terms.bv(64, 0);
+        let one = self.terms.bv(64, 1);
+        for (idx, case) in cases.iter_mut().enumerate() {
+            if case.flips.is_empty() {
+                continue;
+            }
+            let own = if proving.contains(&true) { case.given.len() } else { case.own };
+            let hypotheses = self.hypotheses_base(case, case.given[..own].to_vec(), alive, proving);
+            z3.reset()?;
+            let mut declared = Set::default();
+            self.assume(&mut z3, &hypotheses, &mut declared)?;
+            let mut bounds = Vec::new();
+            for flip in &case.flips {
+                for (count_var, preds) in [(flip.gained_n, &flip.gained), (flip.lost_n, &flip.lost)] {
+                    let Some(&p0) = preds.first() else { continue };
+                    let none = self.terms.not(p0);
+                    let verdict = self.refute(&mut z3, &[none], &mut declared)?;
+                    z3.send("(pop)\n")?;
+                    if verdict == Verdict::Unsat {
+                        bounds.push(self.terms.eq(count_var, zero));
+                        continue;
+                    }
+                    let Some(&p1) = preds.get(1) else { continue };
+                    let both = self.terms.and(&[p0, p1]);
+                    let at_most_one = self.terms.not(both);
+                    let verdict = self.refute(&mut z3, &[at_most_one], &mut declared)?;
+                    z3.send("(pop)\n")?;
+                    if verdict == Verdict::Unsat {
+                        bounds.push(self.terms.cmp("bvule", count_var, one));
+                    }
+                }
+            }
+            if case.flip_bounds != bounds {
+                case.flip_bounds = bounds;
+                changed.insert(idx);
+            }
+        }
+        self.solvers.lock().unwrap().push(z3);
+        Ok(changed)
     }
 
     /// What the facts that stand say of the state after, and with `all` the goals that count too.
@@ -1637,7 +1724,7 @@ impl Search<'_, '_> {
     /// Drops guesses until those left hold at the start and across every step. Nothing needs to
     /// prove a guess while one of those that `covers` lists for it stands, nor any of the first `firm`,
     /// which hold with no other's help.
-    fn settle(&mut self, start: &Case, cases: &[Case], alive: &mut [bool], covers: &[Vec<usize>], proving: &[bool], firm: usize) -> Result<(), Halt> {
+    fn settle(&mut self, start: &Case, cases: &mut [Case], alive: &mut [bool], covers: &[Vec<usize>], proving: &[bool], firm: usize) -> Result<(), Halt> {
         for case in cases.iter().chain([start]) {
             for (k, after) in case.after.iter().enumerate() {
                 alive[k] &= after.is_some();
@@ -1646,22 +1733,25 @@ impl Search<'_, '_> {
         for (k, before) in cases.iter().flat_map(|c| c.before.iter().enumerate()) {
             alive[k] &= before.is_some();
         }
-        let mut all: Vec<&Case> = [start].into_iter().chain(cases).collect();
         let mut active = standing(alive, covers);
+        self.discharge_flips(cases, &active, proving)?;
+        let mut check: Vec<Option<usize>> = std::iter::once(None).chain((0..cases.len()).map(Some)).collect();
         // Once nothing more falls, z3 has to agree about every step.
         let mut guided = true;
         loop {
             let next = AtomicUsize::new(0);
             let shared: &[bool] = &active;
             let this: &Self = self;
+            let cases_ref: &[Case] = &*cases;
             let found: Vec<Result<BTreeSet<usize>, Halt>> = std::thread::scope(|scope| {
-                let (all, next) = (&all, &next);
-                let workers: Vec<_> = (0..WORKERS.min(all.len()))
+                let (check, next) = (&check, &next);
+                let workers: Vec<_> = (0..WORKERS.min(check.len()))
                     .map(|_| {
                         scope.spawn(|| {
                             let mut z3 = if guided { this.guide(Alone::Any) } else { this.solver() }?;
                             let mut lost = BTreeSet::new();
-                            while let Some(case) = all.get(next.fetch_add(1, Relaxed)) {
+                            while let Some(slot) = check.get(next.fetch_add(1, Relaxed)) {
+                                let case = slot.map_or(start, |i| &cases_ref[i]);
                                 let mut wanted = this.wanted(case, shared);
                                 wanted.retain(|(k, _)| *k >= firm);
                                 if !wanted.is_empty() {
@@ -1685,18 +1775,24 @@ impl Search<'_, '_> {
                 return Ok(());
             }
             if lost.is_empty() {
-                all = [start].into_iter().chain(cases).collect();
+                check = std::iter::once(None).chain((0..cases.len()).map(Some)).collect();
                 continue;
             }
             for &k in &lost {
                 alive[k] = false;
             }
             let before = std::mem::replace(&mut active, standing(alive, covers));
+            let shrunk = self.discharge_flips(cases, &active, proving)?;
             if active.iter().zip(&before).any(|(now, before)| *now && !before) {
-                all = [start].into_iter().chain(cases).collect();
+                check = std::iter::once(None).chain((0..cases.len()).map(Some)).collect();
                 continue;
             }
-            all = cases.iter().filter(|case| lost.iter().any(|k| self.matters(case, *k))).collect();
+            check = cases
+                .iter()
+                .enumerate()
+                .filter(|(idx, case)| shrunk.contains(idx) || lost.iter().any(|k| self.matters(case, *k)))
+                .map(|(idx, _)| Some(idx))
+                .collect();
         }
     }
 

@@ -1513,8 +1513,9 @@ fn a_claim_may_count_the_processes_at_a_position() {
     assert!(!proves(&beside("(0..N).filter(|a| p[*a].at(past)).count() == 0"), &[]), "the filter hides `a`");
     let locals = |filter: &str| settled(&source("3", stays, &format!("(0..N).filter(|i| {filter}).count() as u64 <= x")), "claim");
     assert_eq!(locals("p[*i].t == 1"), "whole");
-    let told = locals("p[*i].t > x");
-    assert!(told.contains("only the model's N"), "a kept count knows each process and no more: {told}");
+    assert_eq!(locals("p[*i].t > x"), "whole");
+    let told = locals("p[0].t == 1 && p[*i].t == 1");
+    assert!(told.contains("only the model's N"), "a kept count cannot ask about another process: {told}");
 }
 
 #[test]

@@ -30,6 +30,8 @@ struct Block {
     label: Option<String>,
     /// Whether only a broken program of an audit runs it.
     broken: bool,
+    /// Original statement identity before `audit::breaks` injects broken clones.
+    origin: Option<u32>,
     retry: Option<Retry>,
     guards: Vec<Guard>,
     code: Vec<String>,
@@ -388,9 +390,29 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
             }
         }
     }
-    let stops: Vec<(usize, String)> = lowerer.blocks.iter().enumerate().filter(|(_, b)| b.boundary).map(|(id, b)| (id, crate::positions::name(&b.describe, b.locks).to_owned())).collect();
+    let stops: Vec<(usize, String)> = lowerer
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.boundary && !b.broken)
+        .map(|(id, b)| (id, crate::positions::name(&b.describe, b.locks).to_owned()))
+        .collect();
     let (ids, stops): (Vec<usize>, Vec<String>) = stops.into_iter().unzip();
-    methods.extend(points.methods(&stops).into_iter().map(|(name, at)| (name, at.into_iter().map(|k| ids[k]).collect())));
+    methods.extend(points.methods(&stops).into_iter().map(|(name, at)| {
+        let mut matched: Vec<usize> = at.into_iter().map(|k| ids[k]).collect();
+        let origins: BTreeSet<u32> = matched.iter().filter_map(|&id| lowerer.blocks[id].origin).collect();
+        if !origins.is_empty() {
+            matched.extend(
+                lowerer
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.boundary && b.broken && b.origin.is_some_and(|o| origins.contains(&o)))
+                    .map(|(id, _)| id),
+            );
+        }
+        (name, matched)
+    }));
     for (method, ids) in &methods {
         let pcs = if ids.is_empty() { "false".to_owned() } else { ids.iter().map(|i| format!("self.pc == {i}")).collect::<Vec<_>>().join(" || ") };
         writeln!(out, "    pub fn {method}(&self) -> bool {{ {pcs} }}").unwrap();
@@ -570,6 +592,7 @@ impl Lowerer<'_> {
             label: None,
             locks: false,
             broken: self.broken > 0,
+            origin: None,
             retry: self.retry.clone(),
             guards: self.guards.clone(),
             code: Vec::new(),
@@ -589,8 +612,10 @@ impl Lowerer<'_> {
     }
 
     fn boundary(&mut self, cur: usize, s: &Stmt, head: String) -> usize {
-        let b = self.new_block(s.line, s.source.clone(), true);
+        let (describe, origin) = crate::audit::breaks::split_origin(&s.source);
+        let b = self.new_block(s.line, describe.to_owned(), true);
         self.blocks[b].head = head;
+        self.blocks[b].origin = origin;
         self.goto(cur, b);
         b
     }
@@ -1906,5 +1931,77 @@ mod instance_range_tests {
         // cannot form a range keep their text.
         let toks = lex("ITEMS").unwrap();
         assert_eq!(instance_range(&toks), "ITEMS");
+    }
+
+    #[test]
+    fn audit_breaks_do_not_shift_at_occurrence_indices() {
+        let source = "\
+shared cancelled: bool = false;
+shared ready: bool = false;
+proc Proc[i in 0..1] {
+    loop {
+        if load ready { break; }
+        if load cancelled { break; }
+    }
+    if load cancelled {
+        store ready = true;
+    }
+}
+invariant first_load: Proc[0].at(\"load cancelled\", 1) || !Proc[0].at(\"load cancelled\", 1);
+invariant second_load: Proc[0].at(\"load cancelled\", 2) || !Proc[0].at(\"load cancelled\", 2);
+";
+        let program = crate::parser::parse(lex(source).unwrap()).unwrap().for_build(crate::ast::Only::Model);
+        let (symbols, mut infos) = crate::sema::analyze(&program).unwrap();
+        let broken = crate::audit::breaks::all(&program, &symbols, &mut infos, &[], true);
+        let code = super::generated(&broken.program, &symbols, &infos, &[], "test", Some("")).unwrap();
+        assert!(!code.contains('\u{1e}'), "origin tag must not leak into generated code");
+
+        // Extract PCs of `location_Proc` for all `load cancelled` blocks.
+        // Without the fix, the wait-loop `nowait` break clones the 1st `load cancelled` ahead of the originals,
+        // shifting `at("load cancelled", 2)` onto the original 1st load.
+        let mut cancel_pcs = Vec::new();
+        for line in code.lines() {
+            let trimmed = line.trim();
+            if let Some((pc, desc)) = trimmed.split_once(" => \"") {
+                if let Ok(pc) = pc.parse::<usize>() {
+                    if desc.trim_end_matches([',', '"', ';', ' ']).ends_with(": load cancelled") {
+                        cancel_pcs.push(pc);
+                    }
+                }
+            }
+        }
+        assert!(cancel_pcs.len() >= 3, "expected wait-loop clone + 2 original `load cancelled` blocks: {cancel_pcs:?}");
+
+        // Points sorts Asked lexicographically: ("load cancelled", Some(1)) -> __at_0, ("load cancelled", Some(2)) -> __at_1.
+        let at0 = code.lines().find(|l| l.contains("pub fn __at_0(&self) -> bool")).expect("missing __at_0");
+        let at1 = code.lines().find(|l| l.contains("pub fn __at_1(&self) -> bool")).expect("missing __at_1");
+
+        // The last `load cancelled` block in codegen order is the 2nd original load (after the loop);
+        // the earlier ones are the 1st load and its verbatim broken wait-loop clone.
+        let second_pc = *cancel_pcs.last().unwrap();
+        let first_pcs = &cancel_pcs[..cancel_pcs.len() - 1];
+
+        // __at_0 (`at("load cancelled", 1)`) must match the 1st load + its verbatim broken clone, NOT the 2nd load.
+        for pc in first_pcs {
+            assert!(at0.contains(&format!("self.pc == {pc}")), "__at_0 should include 1st load pc {pc}: {at0}");
+        }
+        assert!(!at0.contains(&format!("self.pc == {second_pc}")), "__at_0 must not include 2nd load pc {second_pc}: {at0}");
+
+        // __at_1 (`at("load cancelled", 2)`) must match ONLY the 2nd load, NOT the cloned 1st load.
+        assert!(at1.contains(&format!("self.pc == {second_pc}")), "__at_1 should include 2nd load pc {second_pc}: {at1}");
+        for pc in first_pcs {
+            assert!(!at1.contains(&format!("self.pc == {pc}")), "__at_1 must not include 1st load pc {pc}: {at1}");
+        }
+
+        // Also verify `positions::Points::take` rewrites `.at(...)` inside `transitions`.
+        let mut with_transition = program.clone();
+        with_transition.transitions.push(crate::ast::Invariant {
+            name: "step_at".to_owned(),
+            expr: lex("Proc[0].at(\"load cancelled\", 2)").unwrap(),
+            when: Vec::new(),
+        });
+        let _ = crate::positions::Points::take(&mut with_transition);
+        let rendered = crate::lexer::render(&with_transition.transitions[0].expr);
+        assert!(rendered.contains("__at_"), "transition `.at(...)` must be rewritten: {rendered}");
     }
 }

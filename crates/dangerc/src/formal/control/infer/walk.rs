@@ -103,7 +103,8 @@ impl Search<'_, '_> {
         let vars = leaves(&now, &now, &system.state);
         let every = || system.transitions.iter().chain(&system.mirrored);
         let states: Vec<&State> = std::iter::once(&system.init).chain(every().map(|s| &s.next)).collect();
-        let unknown = unknown(&self.terms, &system.state, &states);
+        let mut unknown = unknown(&self.terms, &system.state, &states);
+        unknown.extend(system.witnesses.global_count_vars(&system.state));
         claims.retain(|(_, t, _)| !reads(&self.terms, *t, &unknown));
         let known = |after: Vec<Option<T>>| -> Vec<Option<T>> {
             after.into_iter().zip(&vars).map(|(t, var)| t.filter(|_| var.is_none_or(|var| !unknown.contains(&var)))).collect()

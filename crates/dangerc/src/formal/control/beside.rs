@@ -55,10 +55,6 @@ pub(super) struct Covers {
 }
 
 impl Covers {
-    fn whole(&self) -> bool {
-        self.held.is_empty() && self.assumed.is_empty() && self.bounds.is_empty() && self.given.is_empty()
-    }
-
     fn within(&self, other: &Covers) -> bool {
         let less = |a: &[String], b: &[String]| a.iter().all(|x| b.contains(x));
         less(&other.held, &self.held)
@@ -119,9 +115,19 @@ impl Answers {
     /// Whether another attempt could add nothing worth its work. With `limited` counters no proof
     /// covers every number of processes.
     fn finished(&self, limited: bool) -> bool {
+        self.covered(&[], limited)
+    }
+
+    /// Whether every built-in claim already has a proof covering at least `pinned` (or a real
+    /// counterexample).
+    fn covered(&self, pinned: &[String], limited: bool) -> bool {
         EVERY.iter().all(|id| {
             self.of(*id).iter().any(|a| match &a.proof {
-                Ok(covers) => covers.whole() || (limited && covers.given.is_empty() && covers.held.is_empty()),
+                Ok(covers) => {
+                    covers.held.iter().all(|p| pinned.contains(p))
+                        && covers.given.is_empty()
+                        && (limited || (covers.assumed.is_empty() && covers.bounds.is_empty()))
+                }
                 Err(gap) => gap.real,
             })
         })
@@ -178,10 +184,44 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     let mut found = Answers::default();
     let Job { program, selected, budget, .. } = *all.job;
     all.left = budget / SHARE;
-    let build = |witnesses: bool, terms: &mut Terms| steps::build(&Setup { program, selected, unlimited: false, pinned: &[], offsets: &all.offsets, witnesses, promise: None, asked: &[], most: None, facts: Vec::new(), ordered: all.ordered }, terms);
+    let pins = all.pins.params.clone();
+    let held: Vec<String> = seeds
+        .into_iter()
+        .flat_map(|s| &s.held)
+        .filter(|h| program.params.iter().any(|p| p.name == **h))
+        .cloned()
+        .collect();
+    macro_rules! build {
+        ($pinned:expr, $witnesses:expr, $terms:expr) => {
+            steps::build(
+                &Setup {
+                    program,
+                    selected,
+                    unlimited: false,
+                    pinned: $pinned,
+                    offsets: &all.offsets,
+                    witnesses: $witnesses,
+                    promise: None,
+                    asked: &[],
+                    most: None,
+                    facts: Vec::new(),
+                    ordered: all.ordered,
+                },
+                $terms,
+            )
+        };
+    }
     let meter = Meter::new(all.left / 4, all.guard);
+    let probe_pin = if !held.is_empty() { held.as_slice() } else { &[] };
     let mut terms = Terms::default();
-    let system = build(false, &mut terms)?;
+    let system = match build!(probe_pin, false, &mut terms) {
+        Ok(system) => system,
+        Err(_) if !pins.is_empty() && probe_pin != pins.as_slice() => {
+            terms = Terms::default();
+            build!(&pins, false, &mut terms)?
+        }
+        Err(refusal) => return Err(refusal.into()),
+    };
     if !system.world.sets.derived.is_empty() {
         return Err(Halt::Failed("the prover reads a set that is computed from the state only in part, which can hide a panic, an overflow or a deadlock".into()));
     }
@@ -197,20 +237,30 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     }
     let narrow = {
         let mut terms = Terms::default();
-        let system = build(true, &mut terms)?;
+        let system = match build!(probe_pin, true, &mut terms) {
+            Ok(system) => system,
+            Err(_) if !pins.is_empty() && probe_pin != pins.as_slice() => {
+                terms = Terms::default();
+                build!(&pins, true, &mut terms)?
+            }
+            Err(refusal) => return Err(refusal.into()),
+        };
         system.witnesses.narrow(&system.world, &terms, &system.state)
     };
     all.left -= meter.spent();
     let most = narrow.map(|w| if found.overflows() { 1 << w } else { (1 << w) - 1 });
-    let pins = all.pins.params.clone();
     let none: &[String] = &[];
-    let mut plan = vec![(none, Overflow::Wraps), (none, Overflow::Excluded)];
-    if narrow.is_some() {
-        plan.reverse();
+    let mut contexts: Vec<&[String]> = Vec::new();
+    if !held.is_empty() {
+        contexts.push(&held);
+    } else {
+        contexts.push(none);
     }
-    if !pins.is_empty() {
-        plan.extend([(pins.as_slice(), Overflow::Wraps), (&pins, Overflow::Excluded)]);
+    if !pins.is_empty() && !contexts.contains(&pins.as_slice()) {
+        contexts.push(&pins);
     }
+    let overflows = if narrow.is_some() { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
+    let plan: Vec<(&[String], Overflow)> = contexts.iter().flat_map(|c| overflows.into_iter().map(move |o| (*c, o))).collect();
     // Where the attempt up to an overflow comes first, it is often the only one.
     let shared = narrow.is_none() && program.procs.iter().any(|p| p.mailbox.is_some());
     let mut spent = false;
@@ -220,8 +270,41 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     let given = seeds.filter(|s| all.job.reduce.is_none() && !s.beside.is_empty()).map(|s| s.with(&s.beside));
     let seeds = given.as_ref().or(seeds);
     let mut lost: BTreeSet<String> = given.iter().flat_map(|s| s.beside.values()).flatten().map(|f| f.text.clone()).collect();
+    // Fast pass: try proving built-in claims directly from proved invariants/lemmas + saved `.proof`
+    // facts before burning budget on `plain::guesses` in `Source::Witnessed`.
+    let has_known = !all.goals.is_empty() || !all.helpers.is_empty() || seeds.is_some_and(|s| !s.facts.is_empty());
+    if has_known {
+        for (turn, &(pinned, overflow)) in plan.iter().enumerate() {
+            if found.covered(pinned, narrow.is_some() && turn > 1)
+                || (overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned))))
+            {
+                continue;
+            }
+            let meter = Meter::new(all.left / 4, all.guard);
+            let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps));
+            let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Steps }, overflow, seeds, &meter);
+            all.left -= meter.spent();
+            match tried {
+                Ok(tried) => {
+                    for (fact, _) in tried.fates.iter().filter(|(_, fate)| matches!(fate, Fate::Proved { .. })) {
+                        lost.remove(&fact.text);
+                    }
+                    found.add(tried.answers);
+                    if tried.limited {
+                        found.add(unlimited(all, pinned, overflow, most, seeds, false)?);
+                    }
+                }
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                Err(Halt::Work) => last = Err(Halt::Work),
+                Err(halt) => last = Err(halt),
+            }
+        }
+    }
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate() {
-        if found.finished(narrow.is_some() && turn > 1) || (overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned)))) {
+        if found.covered(pinned, narrow.is_some() && turn > 1)
+            || found.finished(narrow.is_some() && turn > 1)
+            || (overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned))))
+        {
             continue;
         }
         if shared && sifted.as_ref().is_none_or(|(of, _)| *of != pinned) {
@@ -254,11 +337,11 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
                 }
                 found.add(tried.answers);
                 if tried.limited {
-                    found.add(unlimited(all, pinned, overflow, most, seeds)?);
+                    found.add(unlimited(all, pinned, overflow, most, seeds, true)?);
                 }
             }
             Err(Halt::Clock) => return Err(Halt::Clock),
-            Err(Halt::Work) => {}
+            Err(Halt::Work) => last = Err(Halt::Work),
             Err(halt) => last = Err(halt),
         }
     }
@@ -273,7 +356,17 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
 /// it may fail. They are proved as the source writes them, so a file can keep them.
 fn deeper(all: &mut Attempts<'_, '_>, found: &mut Answers, most: Option<u64>, seeds: Option<&Seeds>) -> Result<(), Halt> {
     let pins = all.pins.params.clone();
-    for pinned in if pins.is_empty() { vec![Vec::new()] } else { vec![Vec::new(), pins] } {
+    let held: Vec<String> = seeds
+        .into_iter()
+        .flat_map(|s| &s.held)
+        .filter(|h| all.job.program.params.iter().any(|p| p.name == **h))
+        .cloned()
+        .collect();
+    let mut contexts = if !held.is_empty() { vec![held] } else { vec![Vec::new()] };
+    if !pins.is_empty() && !contexts.contains(&pins) {
+        contexts.push(pins);
+    }
+    for pinned in contexts {
         let ids = found.wanting();
         if ids.is_empty() {
             return Ok(());
@@ -354,9 +447,15 @@ fn beyond(all: &mut Attempts<'_, '_>, pinned: &[String], facts: &[Fact], overflo
 }
 
 /// The claims that need none of the model's constraints on its params.
-fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, most: Option<u64>, seeds: Option<&Seeds>) -> Result<Vec<Answer>, Halt> {
+fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, most: Option<u64>, seeds: Option<&Seeds>, witnessed: bool) -> Result<Vec<Answer>, Halt> {
     let meter = Meter::new(all.left / 4, all.guard);
-    let plan = Plan { source: Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), None), reduce: None, say: Say::Names };
+    let most = most.filter(|_| overflow == Overflow::Wraps);
+    let source = if witnessed {
+        Source::Witnessed(all.helpers.clone(), most, None)
+    } else {
+        Source::Checked(all.helpers.clone(), most)
+    };
+    let plan = Plan { source, reduce: None, say: Say::Names };
     all.unlimited = true;
     let tried = all.once(pinned, &plan, overflow, seeds, &meter);
     all.unlimited = false;

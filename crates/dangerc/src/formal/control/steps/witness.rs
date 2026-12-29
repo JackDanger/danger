@@ -6,6 +6,7 @@
 //! two counters bounds their distance. None of it can change what the program does.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Mutex;
 
 use super::super::eval::{Eval, State, Val, World};
 use super::super::sets::Filter;
@@ -74,6 +75,19 @@ impl Pointer {
     }
 }
 
+/// Non-mover membership flips for a passing filter that reads globals on one transition.
+#[derive(Clone, Debug)]
+pub struct Flip {
+    pub gained_n: T,
+    pub lost_n: T,
+    /// Unconditional arithmetic bounds on `gained_n` and `lost_n` (fit within `size(set)` and match shown non-movers).
+    pub bounds: Vec<T>,
+    /// `s.exists && !passes(old, s) && passes(next_nm, s)` for up to 2 arbitrary distinct non-mover slots.
+    pub gained: Vec<T>,
+    /// `s.exists && passes(old, s) && !passes(next_nm, s)` for up to 2 arbitrary distinct non-mover slots.
+    pub lost: Vec<T>,
+}
+
 #[derive(Default)]
 pub struct Witnesses {
     /// The numbers that the program mentions, smallest first.
@@ -85,8 +99,10 @@ pub struct Witnesses {
     pub lines: Vec<(String, String)>,
     /// The local in which each set keeps a value it took from a word.
     pub takes: Vec<(usize, String, String)>,
-    /// Counts of the processes of a set that pass a filter on their locals.
+    /// Counts of the processes of a set that pass a filter on their locals (and optionally globals).
     pub passing: Vec<(usize, Filter)>,
+    /// Per-transition flip obligations `(slot, from) -> Vec<Flip>` for filters that read globals.
+    flips: Mutex<BTreeMap<(usize, usize), Vec<Flip>>>,
     /// The words that steps only raise by one.
     raised: Vec<String>,
     sets: usize,
@@ -345,6 +361,24 @@ impl Witnesses {
         passing_name(self.passing.len() - 1)
     }
 
+    /// Flip obligations recorded for the transition of `slot` from `from`.
+    pub fn flips(&self, slot: usize, from: usize) -> Vec<Flip> {
+        self.flips.lock().unwrap().get(&(slot, from)).cloned().unwrap_or_default()
+    }
+
+    /// State variables for kept counts whose filter reads globals (recounted with symbolic flip bounds).
+    pub fn global_count_vars(&self, state: &State) -> Vec<T> {
+        self.passing
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, f))| f.uses_globals)
+            .filter_map(|(k, _)| match state.globals.get(&passing_name(k)) {
+                Some(Val::Int { t, .. }) => Some(*t),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Gives the first state its witnesses: nobody has done anything yet.
     pub fn begin(&self, world: &World, terms: &mut Terms, init: &mut State) {
         let (none, zero) = (terms.bool(false), terms.bv(64, 0));
@@ -438,25 +472,127 @@ impl Witnesses {
         self.recount(world, terms, old, next, slot, from);
     }
 
-    /// Counts the process in `slot` anew after its step from `from`, whose state decides alone whether
-    /// it passes. Where that is not certain, nothing is known of the count.
+    /// Counts the process in `slot` anew after its step from `from`, and for filters that also read
+    /// globals tracks any non-mover flips on every transition. Where that is not certain, nothing is
+    /// known of the count.
     fn recount(&self, world: &World, terms: &mut Terms, old: &State, next: &mut State, slot: usize, from: usize) {
-        let set = old.slots[slot].set;
-        for (k, (_, filter)) in self.passing.iter().enumerate().filter(|(_, (s, _))| *s == set) {
+        let mover_set = old.slots[slot].set;
+        let mut before = old.clone();
+        before.slots[slot].pc = terms.bv(16, from as u64);
+        let mut next_nm = old.clone();
+        next_nm.globals = next.globals.clone();
+        let pinned_me = world.me.as_ref().map(|(t, _)| *t);
+        let mut step_flips = Vec::new();
+        for (k, (target_set, filter)) in self.passing.iter().enumerate() {
+            if !filter.uses_globals {
+                if *target_set != mover_set {
+                    continue;
+                }
+                let name = passing_name(k);
+                let Val::Int { t, .. } = old.globals[&name] else { continue };
+                let passes = [&before, &*next].map(|state| filter.passes(world, terms, state, slot));
+                let t = if let [Ok(before), Ok(after)] = passes {
+                    let (one, zero) = (terms.bv(64, 1), terms.bv(64, 0));
+                    let (more, less) = (terms.ite(after, one, zero), terms.ite(before, one, zero));
+                    let t = terms.bin("bvadd", t, more);
+                    terms.bin("bvsub", t, less)
+                } else {
+                    terms.fresh("a count", Sort::Scalar(Scalar::Bv(64)))
+                };
+                next.globals.insert(name, Val::Int { signed: false, t });
+                continue;
+            }
             let name = passing_name(k);
-            let Val::Int { t, .. } = old.globals[&name] else { continue };
-            let mut before = old.clone();
-            before.slots[slot].pc = terms.bv(16, from as u64);
-            let passes = [&before, &*next].map(|state| filter.passes(world, terms, state, slot));
-            let t = if let [Ok(before), Ok(after)] = passes {
-                let (one, zero) = (terms.bv(64, 1), terms.bv(64, 0));
-                let (more, less) = (terms.ite(after, one, zero), terms.ite(before, one, zero));
-                let t = terms.bin("bvadd", t, more);
-                terms.bin("bvsub", t, less)
+            let Val::Int { t: count, .. } = old.globals[&name] else { continue };
+            let (one, zero) = (terms.bv(64, 1), terms.bv(64, 0));
+            let mover_delta = if mover_set == *target_set {
+                match (filter.passes(world, terms, &before, slot), filter.passes(world, terms, next, slot)) {
+                    (Ok(m_before), Ok(m_after)) => Some((terms.ite(m_after, one, zero), terms.ite(m_before, one, zero))),
+                    _ => None,
+                }
             } else {
-                terms.fresh("a count", Sort::Scalar(Scalar::Bv(64)))
+                Some((zero, zero))
             };
+            let Some((mover_more, mover_less)) = mover_delta else {
+                let t = terms.fresh("a count", Sort::Scalar(Scalar::Bv(64)));
+                next.globals.insert(name, Val::Int { signed: false, t });
+                continue;
+            };
+            let non_movers: Vec<usize> = (0..old.slots.len()).filter(|&s| s != slot && old.slots[s].set == *target_set).collect();
+            let nm_passes: Option<Vec<(usize, T, T)>> = non_movers
+                .iter()
+                .map(|&s| {
+                    let p_old = filter.passes(world, terms, &before, s).ok()?;
+                    let p_new = filter.passes(world, terms, &next_nm, s).ok()?;
+                    Some((s, p_old, p_new))
+                })
+                .collect();
+            let Some(nm_passes) = nm_passes else {
+                let t = terms.fresh("a count", Sort::Scalar(Scalar::Bv(64)));
+                next.globals.insert(name, Val::Int { signed: false, t });
+                continue;
+            };
+            if nm_passes.is_empty() || nm_passes.iter().all(|(_, p_old, p_new)| p_old == p_new) {
+                // Case A: non-mover predicate is identically unchanged, so no non-mover can flip.
+                let t = if mover_set == *target_set {
+                    let t = terms.bin("bvadd", count, mover_more);
+                    terms.bin("bvsub", t, mover_less)
+                } else {
+                    count
+                };
+                next.globals.insert(name, Val::Int { signed: false, t });
+                continue;
+            }
+            // Case B: non-mover predicate changed; introduce exact non-mover gain/loss counts.
+            let gained_n = terms.fresh("gained", Sort::Scalar(Scalar::Bv(64)));
+            let lost_n = terms.fresh("lost", Sort::Scalar(Scalar::Bv(64)));
+            let base = if mover_set == *target_set { terms.bin("bvsub", count, mover_less) } else { count };
+            let total = size(world, terms, *target_set);
+            let nm_total = if mover_set == *target_set { terms.bin("bvsub", total, one) } else { total };
+            let nm_absent = terms.bin("bvsub", nm_total, base);
+            let mut bounds = vec![terms.cmp("bvule", lost_n, base), terms.cmp("bvule", gained_n, nm_absent)];
+            let (mut shown_gained, mut shown_not_gained) = (zero, zero);
+            let (mut shown_lost, mut shown_not_lost) = (zero, zero);
+            let (mut gained_preds, mut lost_preds) = (Vec::new(), Vec::new());
+            for &(s, p_old, p_new) in &nm_passes {
+                let exists = old.slots[s].exists;
+                let not_old = terms.not(p_old);
+                let not_new = terms.not(p_new);
+                let g = terms.and(&[exists, not_old, p_new]);
+                let not_g = terms.not(g);
+                let ng = terms.and(&[exists, not_g]);
+                let l = terms.and(&[exists, p_old, not_new]);
+                let not_l = terms.not(l);
+                let nl = terms.and(&[exists, not_l]);
+                let g_bit = terms.ite(g, one, zero);
+                let ng_bit = terms.ite(ng, one, zero);
+                let l_bit = terms.ite(l, one, zero);
+                let nl_bit = terms.ite(nl, one, zero);
+                shown_gained = terms.bin("bvadd", shown_gained, g_bit);
+                shown_not_gained = terms.bin("bvadd", shown_not_gained, ng_bit);
+                shown_lost = terms.bin("bvadd", shown_lost, l_bit);
+                shown_not_lost = terms.bin("bvadd", shown_not_lost, nl_bit);
+                if pinned_me != Some(old.slots[s].index) && gained_preds.len() < 2 {
+                    gained_preds.push(g);
+                    lost_preds.push(l);
+                }
+            }
+            let max_gained = terms.bin("bvsub", nm_total, shown_not_gained);
+            let max_lost = terms.bin("bvsub", nm_total, shown_not_lost);
+            bounds.extend([
+                terms.cmp("bvule", shown_gained, gained_n),
+                terms.cmp("bvule", gained_n, max_gained),
+                terms.cmp("bvule", shown_lost, lost_n),
+                terms.cmp("bvule", lost_n, max_lost),
+            ]);
+            let t = terms.bin("bvsub", base, lost_n);
+            let t = terms.bin("bvadd", t, gained_n);
+            let t = if mover_set == *target_set { terms.bin("bvadd", t, mover_more) } else { t };
             next.globals.insert(name, Val::Int { signed: false, t });
+            step_flips.push(Flip { gained_n, lost_n, bounds, gained: gained_preds, lost: lost_preds });
+        }
+        if !step_flips.is_empty() {
+            self.flips.lock().unwrap().insert((slot, from), step_flips);
         }
     }
 
