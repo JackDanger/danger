@@ -171,9 +171,10 @@ Where one does not hold yet, the gap is a request below.
   newengine drop went from about 20,000 states a second to under 1,000. Done when the tree spills to disk
   as the log does, and the threads go on reading it.
 - **Expand states on every thread without the tree.** The threads only share states that the tree keeps
-  (`Explorer::expand_from`), so a model whose state has no fixed word form (`M::rows()` is `None`),
-  `DANGER_STATE_ROWS=0`, or a tree that is full, searches in one thread at 100% of a core. Done when a
-  `Send` state read back by the search thread is expanded by the pool too, with the same state numbers.
+  (`Explorer::expand_from`), so a model whose state has no fixed word form (`M::rows()` is `None`: a
+  `String`, a `BTreeMap`, a generic type or one of a `mod`), `DANGER_STATE_ROWS=0`, or a tree that is
+  full, searches in one thread at 100% of a core. Done when a `Send` state read back by the search thread
+  is expanded by the pool too, with the same state numbers.
 - **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
 - **Take `--model` after the other options.** Reported: `--model` after `--no-liveness` or `--max-states`

@@ -10,6 +10,8 @@ use crate::positions::Points;
 use crate::rename::{arm_parts, binders};
 use crate::sema::{free_identifiers, Hoisted, ProcInfo, Symbols};
 
+mod types;
+
 const DONE: &str = "u32::MAX";
 
 enum Term {
@@ -141,6 +143,8 @@ pub fn generated(
     // `danger` and scripts read, so no `println!` of a model can write a verdict line.
     out.push_str("macro_rules! println { ($($t:tt)*) => { ::std::eprintln!($($t)*) } }\nmacro_rules! print { ($($t:tt)*) => { ::std::eprint!($($t)*) } }\n\n");
     out.push_str(&gen::rust_items(program, Only::Model));
+    let (names, words) = types::of(program);
+    out.push_str(&words);
     out.push_str(&gen::envelope(program, symbols));
     out.push_str(&gen::pid_module(program));
     out.push_str(&location_module(program));
@@ -263,7 +267,7 @@ pub fn generated(
         out.push_str(&monitor_code(monitor));
     }
     for spec in &program.specs {
-        out.push_str(&spec_code(spec, program.refinements.iter().any(|r| r.spec == spec.name), &crate::vacuity::fixed_names(program))?);
+        out.push_str(&spec_code(spec, program.refinements.iter().any(|r| r.spec == spec.name), &crate::vacuity::fixed_names(program), &names)?);
     }
 
     let claimed = crate::scopes::claimed(program, constraints);
@@ -288,7 +292,7 @@ pub fn generated(
     out.push_str(&gen::view_struct(program, symbols));
     out.push_str(&helpers);
     let symmetry = if audit.is_some() { String::new() } else { crate::symmetry::code(program, symbols, infos, constraints, &steps) };
-    let rows = rows_code(&out, &symbols.message_types);
+    let rows = rows_code(&out, &symbols.message_types, &names);
     let mut the_model = model_impl(program, symbols, infos, constraints, &symmetry, &remembered);
     if let Some(rows) = rows {
         out.push_str(&rows);
@@ -1603,14 +1607,14 @@ fn monitor_code(m: &Monitor) -> String {
 /// A spec: its state struct, one successor function per action (each parameter ranges over its
 /// domain, evaluated in the state before the step), and a model with one process per action, so
 /// `danger check --spec NAME` explores it as TLC would and `fair` actions get their fairness.
-fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<String>) -> Result<String> {
+fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<String>, names: &types::Names) -> Result<String> {
     let n = &spec.name;
     let mut out = format!("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct {n} {{\n");
     for v in &spec.vars {
         writeln!(out, "    pub {}: {},", v.name, render(&v.ty)).unwrap();
     }
     out.push_str("}\n\n");
-    if spec.vars.iter().all(|v| row_type(&render(&v.ty))) {
+    if spec.vars.iter().all(|v| row_type(&render(&v.ty), names)) {
         let puts: String = spec.vars.iter().map(|v| format!("self.{}.put(out); ", v.name)).collect();
         let takes: String = spec.vars.iter().map(|v| format!("{}: danger_rt::check::rows::Words::take(input)?, ", v.name)).collect();
         writeln!(
@@ -1675,7 +1679,7 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
     )
     .unwrap();
     writeln!(out, "    fn steps(s: &{n}, pid: usize) -> Option<Vec<{n}>> {{ Some(match pid {{ {arms}_ => unreachable!() }}) }}").unwrap();
-    if spec.vars.iter().all(|v| row_type(&render(&v.ty))) {
+    if spec.vars.iter().all(|v| row_type(&render(&v.ty), names)) {
         writeln!(out, "    fn rows() -> Option<danger_rt::check::rows::Rows<{n}>> {{ Some(danger_rt::check::rows::Rows::of()) }}").unwrap();
     }
     writeln!(out, "    fn location(_: &{n}, _: usize) -> String {{ String::new() }}").unwrap();
@@ -1775,8 +1779,9 @@ fn strip_comments(line: &str) -> String {
 }
 
 /// Whether `ty` is made only of numbers, flags, chars, arrays, tuples, `Vec`, `Option`, `Box` and
-/// `BTreeSet` of them, a `Pending` and the message enum, which is what `Words` writes.
-fn row_type(ty: &str) -> bool {
+/// `BTreeSet` of them, a `Pending`, the message enum and the declared types `names`, which is what
+/// `Words` writes.
+fn row_type(ty: &str, names: &types::Names) -> bool {
     let text = strip_comments(ty);
     let mut tokens = Vec::new();
     let mut word = String::new();
@@ -1796,10 +1801,10 @@ fn row_type(ty: &str) -> bool {
         tokens.push(word);
     }
     let mut at = 0;
-    row_type_at(&tokens, &mut at, 0) && at == tokens.len()
+    row_type_at(&tokens, &mut at, 0, names) && at == tokens.len()
 }
 
-fn row_type_at(tokens: &[String], at: &mut usize, depth: usize) -> bool {
+fn row_type_at(tokens: &[String], at: &mut usize, depth: usize, names: &types::Names) -> bool {
     const NAMES: [&str; 20] = [
         "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool", "char", "Vec", "Option", "Box", "BTreeSet", "Pending", "__Message",
     ];
@@ -1814,7 +1819,7 @@ fn row_type_at(tokens: &[String], at: &mut usize, depth: usize) -> bool {
     }
     match next(at) {
         Some("[") => {
-            if !row_type_at(tokens, at, depth + 1) || next(at) != Some(";") {
+            if !row_type_at(tokens, at, depth + 1, names) || next(at) != Some(";") {
                 return false;
             }
             let mut open = 1;
@@ -1833,7 +1838,7 @@ fn row_type_at(tokens: &[String], at: &mut usize, depth: usize) -> bool {
                 *at += 1;
                 return true;
             }
-            if !row_type_at(tokens, at, depth + 1) {
+            if !row_type_at(tokens, at, depth + 1, names) {
                 return false;
             }
             match next(at) {
@@ -1850,6 +1855,9 @@ fn row_type_at(tokens: &[String], at: &mut usize, depth: usize) -> bool {
                 let Some(more) = next(at) else { return false };
                 name = more;
             }
+            if names.contains(name) {
+                return true;
+            }
             if !NAMES.contains(&name) {
                 return false;
             }
@@ -1858,7 +1866,7 @@ fn row_type_at(tokens: &[String], at: &mut usize, depth: usize) -> bool {
             }
             *at += 1;
             loop {
-                if !row_type_at(tokens, at, depth + 1) {
+                if !row_type_at(tokens, at, depth + 1, names) {
                     return false;
                 }
                 match next(at) {
@@ -1873,13 +1881,13 @@ fn row_type_at(tokens: &[String], at: &mut usize, depth: usize) -> bool {
 }
 
 /// The `Words` of every generated state type, when all of their fields are of a `row_type`.
-fn rows_code(code: &str, message_types: &[String]) -> Option<String> {
-    if !message_types.iter().all(|t| row_type(t)) {
+fn rows_code(code: &str, message_types: &[String], names: &types::Names) -> Option<String> {
+    if !message_types.iter().all(|t| row_type(t, names)) {
         return None;
     }
     let state = struct_fields(code, "__State")?;
     let globals = struct_fields(code, "__Globals")?;
-    let all_rows = |fields: &[(String, String)]| fields.iter().all(|(_, ty)| row_type(ty));
+    let all_rows = |fields: &[(String, String)]| fields.iter().all(|(_, ty)| row_type(ty, names));
     if !all_rows(&globals) {
         return None;
     }

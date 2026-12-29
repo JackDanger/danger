@@ -6,8 +6,11 @@
 //! compared with the one it kept by the roots of their trees, and a state to expand is read back from
 //! its tree, where it would otherwise be stepped again from the initial state.
 //!
+//! Most words are small, so a row is kept with its words written as bytes ([`pack`]): a step that
+//! makes a queue longer moves all that follows it, and a short row has little to move.
+//!
 //! Equality stays exact: two states are the same exactly when their rows are, since [`Words`] writes
-//! every field, and `take(put(s)) == s`.
+//! every field, `take(put(s)) == s`, and [`unpack`] gives back the words.
 
 use std::collections::BTreeSet;
 
@@ -304,6 +307,99 @@ pub struct Rows<S> {
     decode: fn(&[u64]) -> Option<S>,
 }
 
+thread_local! {
+    /// Room to pack a row in, kept from one to the next.
+    static PACKED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The bytes that stand for no word below them: the end of a row, two common words, and the widths
+/// of a word that follows.
+const END: u8 = 255;
+const ALL_ONES: u8 = 254;
+const ALL_ONES_32: u8 = 253;
+const EIGHT: u8 = 252;
+const FOUR: u8 = 251;
+const TWO: u8 = 250;
+
+/// Bytes gathered into words, the first in the low bits.
+struct Bytes<'a> {
+    out: &'a mut Vec<u64>,
+    word: u64,
+    bits: u32,
+}
+
+impl Bytes<'_> {
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        self.word |= u64::from(byte) << self.bits;
+        self.bits += 8;
+        if self.bits == 64 {
+            self.out.push(self.word);
+            (self.word, self.bits) = (0, 0);
+        }
+    }
+
+    #[inline(never)]
+    fn wide(&mut self, word: u64) {
+        let (code, n) = match word {
+            u64::MAX => (ALL_ONES, 0),
+            0xffff_ffff => (ALL_ONES_32, 0),
+            0..=0xffff => (TWO, 2),
+            0x1_0000..=0xffff_ffff => (FOUR, 4),
+            _ => (EIGHT, 8),
+        };
+        self.push(code);
+        word.to_le_bytes()[..n].iter().for_each(|&byte| self.push(byte));
+    }
+}
+
+/// Writes `words` after what `out` holds, a byte for each small one. Each row of words has one form.
+fn pack(words: &[u64], out: &mut Vec<u64>) {
+    let mut bytes = Bytes { out, word: 0, bits: 0 };
+    for &word in words {
+        if word < u64::from(TWO) {
+            bytes.push(word as u8);
+        } else {
+            bytes.wide(word);
+        }
+    }
+    bytes.push(END);
+    if bytes.bits > 0 {
+        bytes.out.push(bytes.word);
+    }
+}
+
+/// The words that [`pack`] wrote as `row`.
+fn unpack(row: &[u64]) -> Option<Vec<u64>> {
+    let mut words = Vec::with_capacity(row.len() * 8);
+    let mut bytes = row.iter().flat_map(|word| word.to_le_bytes());
+    loop {
+        let n = match bytes.next()? {
+            END => return Some(words),
+            ALL_ONES => {
+                words.push(u64::MAX);
+                continue;
+            }
+            ALL_ONES_32 => {
+                words.push(0xffff_ffff);
+                continue;
+            }
+            EIGHT => 8,
+            FOUR => 4,
+            TWO => 2,
+            small => {
+                words.push(u64::from(small));
+                continue;
+            }
+        };
+        let mut word = [0; 8];
+        for byte in &mut word[..n] {
+            *byte = bytes.next()?;
+        }
+        words.push(u64::from_le_bytes(word));
+    }
+}
+
 impl<S: Words + Send + 'static> Rows<S> {
     pub fn of() -> Self {
         Rows { encode: |state, out| state.put(out), decode: decode::<S> }
@@ -311,14 +407,19 @@ impl<S: Words + Send + 'static> Rows<S> {
 }
 
 impl<S> Rows<S> {
-    #[inline]
+    /// Writes the row of `state` over what `out` holds.
     pub fn encode(&self, state: &S, out: &mut Vec<u64>) {
-        (self.encode)(state, out)
+        out.clear();
+        (self.encode)(state, out);
+        PACKED.with_borrow_mut(|packed| {
+            packed.clear();
+            pack(out, packed);
+            std::mem::swap(out, packed);
+        });
     }
 
-    #[inline]
-    pub fn decode(&self, words: &[u64]) -> Option<S> {
-        (self.decode)(words)
+    pub fn decode(&self, row: &[u64]) -> Option<S> {
+        (self.decode)(&unpack(row)?)
     }
 }
 
@@ -331,6 +432,29 @@ pub fn decode<S: Words>(words: &[u64]) -> Option<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packed_row_gives_back_its_words() {
+        let edges = [0, 1, 249, 250, 251, 254, 255, 256, 0xffff, 0x1_0000, 0xffff_fffe, 0xffff_ffff, 0x1_0000_0000, u64::MAX - 1, u64::MAX];
+        let mut rows = std::collections::BTreeSet::new();
+        for n in 0..=edges.len() {
+            for skip in 0..=edges.len() - n {
+                let words = &edges[skip..skip + n];
+                let mut row = Vec::new();
+                pack(words, &mut row);
+                assert_eq!(unpack(&row).as_deref(), Some(words));
+                rows.insert(row);
+            }
+        }
+        for zeros in 1..20 {
+            let mut row = Vec::new();
+            pack(&vec![0; zeros], &mut row);
+            assert_eq!(unpack(&row), Some(vec![0; zeros]));
+            rows.insert(row);
+        }
+        assert_eq!(rows.len(), edges.len() * (edges.len() + 1) / 2 + 1 + 18, "each row of its own");
+        assert_eq!(unpack(&[0]), None, "no end");
+    }
 
     #[test]
     fn words_read_back_what_they_wrote() {

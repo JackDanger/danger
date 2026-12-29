@@ -287,3 +287,67 @@ fn a_state_budget_and_any_number_of_threads_find_the_same_states() {
         assert_eq!(run(settings), alone, "{settings:?}");
     }
 }
+
+/// A state made of the program's own types is kept in the tree too, which grows wider with the
+/// state's queues. The search says the same as without the tree, of claims that hold and that break,
+/// however many threads take the steps and ask the claims of them.
+#[test]
+fn a_state_of_declared_types_that_grows_is_searched_the_same_by_any_threads() {
+    let source = r#"
+type Round = u64;
+struct Slip { by: usize, round: Round }
+enum Ask { Put { slip: Slip, more: Option<(u64, bool)> }, Drop(Round), Stop }
+struct Log { slips: Vec<Slip>, last: Option<Ask> }
+param ROUNDS: u64 = 4;
+aux log: Log = Log::default();
+proc sender[i in 0..2] {
+    let mut round: Round = 0;
+    while round < ROUNDS {
+        round += 1;
+        if choose(0..2) == 0 { send to keeper[0]: Ask::Put { slip: Slip { by: i, round }, more: Some((round * 1000, true)) }; }
+        else { send to keeper[0]: Ask::Drop(round); }
+    }
+    send to keeper[0]: Ask::Stop;
+}
+proc keeper[k in 0..1] mailbox<Ask> {
+    let mut stopped: usize = 0;
+    while stopped < 2 {
+        receive {
+            Ask::Put { slip, more } => { aux { log.slips.push(slip.clone()); log.last = Some(Ask::Put { slip, more }); } }
+            Ask::Drop(round) => { aux { log.last = Some(Ask::Drop(round)); } }
+            Ask::Stop => { stopped += 1; }
+        }
+    }
+}
+invariant short: log.slips.len() <= LONG;
+transition grows: old.log.slips.len() + STEP >= log.slips.len();
+CLAIM
+"#;
+    let dir = std::env::temp_dir().join(format!("danger-own-types-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("slips.dg");
+    for (long, step, claim, code) in [
+        ("8", "1", "", 0),
+        ("5", "1", "", 1),
+        ("8", "0", "", 1),
+        ("8", "1", "property ends: eventually keeper[0].done();", 0),
+    ] {
+        std::fs::write(&path, source.replace("LONG", long).replace("STEP", step).replace("CLAIM", claim)).unwrap();
+        let run = |settings: &[(&str, &str)]| {
+            let output = start::prover().args(["check", path.to_str().unwrap()]).envs(settings.iter().copied()).output().expect("danger runs");
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let text: Vec<_> = text.lines().filter(|l| !l.starts_with("RESULT")).map(str::to_owned).collect();
+            (output.status.code(), text.join("\n"))
+        };
+        let plain = run(&[("DANGER_CHECK_THREADS", "1"), ("DANGER_STATE_ROWS", "0")]);
+        assert_eq!(plain.0, Some(code), "{}", plain.1);
+        for settings in [
+            &[("DANGER_CHECK_THREADS", "1")][..],
+            &[("DANGER_CHECK_THREADS", "4")],
+            &[("DANGER_CHECK_THREADS", "4"), ("DANGER_STATE_MEMORY_MB", "64")],
+        ] {
+            assert_eq!(run(settings), plain, "{settings:?}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

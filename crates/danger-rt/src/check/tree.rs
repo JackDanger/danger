@@ -13,7 +13,7 @@
 //! threads.
 
 /// The words of a leaf.
-pub(super) const LEAF: usize = 16;
+pub(super) const LEAF: usize = 4;
 
 /// No number: missing from the tree so far.
 const NONE: u32 = u32::MAX;
@@ -62,7 +62,7 @@ impl Chunks {
     }
 }
 
-/// How many parts a table is cut into, by the top bits of the hash. Each part grows on its own, so
+/// How many parts a table is cut into, by the low bits of the hash. Each part grows on its own, so
 /// a table never asks for twice its size at once.
 const SHARDS: usize = 64;
 
@@ -78,7 +78,7 @@ impl Table {
 
     #[inline]
     fn shard(hash: u64) -> usize {
-        (hash >> 58) as usize
+        hash as usize % SHARDS
     }
 
     #[inline]
@@ -87,8 +87,8 @@ impl Table {
     }
 
     /// Adds a number that `find` did not find, if there is room.
-    fn add(&mut self, hash: u64, number: u32, hash_of: impl Fn(u32) -> u64, may_take: fn(u64) -> bool) -> bool {
-        self.shards[Self::shard(hash)].add(hash, number, hash_of, may_take)
+    fn add(&mut self, hash: u64, number: u32, may_take: fn(u64) -> bool) -> bool {
+        self.shards[Self::shard(hash)].add(hash, number, may_take)
     }
 
     fn bytes(&self) -> usize {
@@ -96,8 +96,9 @@ impl Table {
     }
 }
 
-/// A part of a table. A slot holds the number plus one in its low half and the hash's high half
-/// above it; zero is empty.
+/// A part of a table. A slot holds the number plus one in its low half and the hash's high half, its
+/// tag, above it; zero is empty. The tag also says where in the part a number goes, so a part grows
+/// from its slots alone, in one pass that reads no block or node, and need not double to do it.
 struct Shard {
     slots: Vec<u64>,
     len: usize,
@@ -108,11 +109,21 @@ impl Shard {
         Shard { slots: vec![0; 64], len: 0 }
     }
 
+    /// The slot at which a tag's search starts.
+    #[inline]
+    fn start(&self, tag: u64) -> usize {
+        ((tag * self.slots.len() as u64) >> 32) as usize
+    }
+
+    #[inline]
+    fn after(&self, at: usize) -> usize {
+        if at + 1 == self.slots.len() { 0 } else { at + 1 }
+    }
+
     #[inline]
     fn find(&self, hash: u64, same: impl Fn(u32) -> bool) -> Option<u32> {
-        let mask = self.slots.len() - 1;
         let tag = hash >> 32;
-        let mut at = hash as usize & mask;
+        let mut at = self.start(tag);
         loop {
             let slot = self.slots[at];
             if slot == 0 {
@@ -122,47 +133,45 @@ impl Shard {
             if slot >> 32 == tag && same(number) {
                 return Some(number);
             }
-            at = (at + 1) & mask;
+            at = self.after(at);
         }
     }
 
     /// Adds a number that `find` did not find, if there is room.
-    fn add(&mut self, hash: u64, number: u32, hash_of: impl Fn(u32) -> u64, may_take: fn(u64) -> bool) -> bool {
-        if (self.len + 1) * 8 > self.slots.len() * 5 && !self.grow(hash_of, may_take) {
+    fn add(&mut self, hash: u64, number: u32, may_take: fn(u64) -> bool) -> bool {
+        if (self.len + 1) * 4 > self.slots.len() * 3 && !self.grow(may_take) {
             return false;
         }
-        self.put(hash, number);
+        self.put((hash >> 32) << 32 | (number as u64 + 1));
         self.len += 1;
         true
     }
 
     #[inline]
-    fn put(&mut self, hash: u64, number: u32) {
-        let mask = self.slots.len() - 1;
-        let mut at = hash as usize & mask;
+    fn put(&mut self, slot: u64) {
+        let mut at = self.start(slot >> 32);
         while self.slots[at] != 0 {
-            at = (at + 1) & mask;
+            at = self.after(at);
         }
-        self.slots[at] = (hash >> 32) << 32 | (number as u64 + 1);
+        self.slots[at] = slot;
     }
 
-    fn grow(&mut self, hash_of: impl Fn(u32) -> u64, may_take: fn(u64) -> bool) -> bool {
-        let size = self.slots.len() * 2;
+    /// Doubles a small part, and makes a large one a quarter larger.
+    fn grow(&mut self, may_take: fn(u64) -> bool) -> bool {
+        let had = self.slots.len();
+        let size = if had < 4096 { had * 2 } else { had + had / 4 };
         let mut slots = Vec::new();
-        if !may_take(size as u64 * 8) || slots.try_reserve_exact(size).is_err() {
+        if size > u32::MAX as usize || !may_take((size - had) as u64 * 8) || slots.try_reserve_exact(size).is_err() {
             return false;
         }
         slots.resize(size, 0);
         let old = std::mem::replace(&mut self.slots, slots);
-        for slot in old.into_iter().filter(|&slot| slot != 0) {
-            let number = (slot as u32).wrapping_sub(1);
-            self.put(hash_of(number), number);
-        }
+        old.into_iter().filter(|&slot| slot != 0).for_each(|slot| self.put(slot));
         true
     }
 }
 
-/// Whether two leaves hold the same words: in line, as a call to `bcmp` for 128 bytes costs more.
+/// Whether two leaves hold the same words: in line, as a call to `bcmp` costs more.
 #[inline]
 fn same_leaf(a: &[u64], b: &[u64]) -> bool {
     let (a, b): (&[u64; LEAF], &[u64; LEAF]) = (a.try_into().expect("a leaf"), b.try_into().expect("a leaf"));
@@ -193,20 +202,28 @@ fn hash_pair(left: u32, right: u32) -> u64 {
 }
 
 /// What one leaf adds to a state's fingerprints. The fingerprints of a state are the sums over its
-/// leaves, so a step's are its state's with the changed leaves taken out and put in again.
+/// leaves, so a step's are its state's with the changed leaves taken out and put in again. A leaf of
+/// zeros adds nothing, so they do not depend on how wide the tree is.
 #[inline]
 pub(super) fn leaf_prints(at: usize, block: &[u64]) -> (u64, u64) {
-    let h = hash_block(block);
+    prints_of(at, block, hash_block(block))
+}
+
+/// What a leaf whose `hash_block` is `h` adds.
+#[inline]
+fn prints_of(at: usize, block: &[u64], h: u64) -> (u64, u64) {
+    if block.iter().fold(0, |any, word| any | word) == 0 {
+        return (0, 0);
+    }
     (mix(h ^ (at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)), mix(h.rotate_left(17) ^ (at as u64 + 1).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)))
 }
 
-/// The fingerprints of a row, from scratch, for a tree of `leaves` leaves: what [`Tree::shape`] gives,
-/// and for a row too wide for the tree the same sums over as many leaves as it takes.
-pub(super) fn prints(row: &[u64], leaves: usize) -> (u64, u64) {
-    let mut all = Vec::with_capacity(leaves * LEAF);
+/// The fingerprints of a row, from scratch: what [`Tree::shape`] gives in a tree of any width.
+pub(super) fn prints(row: &[u64]) -> (u64, u64) {
+    let mut all = Vec::with_capacity(row.len() + LEAF);
     all.push(row.len() as u64);
     all.extend_from_slice(row);
-    all.resize((leaves * LEAF).max(all.len().div_ceil(LEAF) * LEAF), 0);
+    all.resize(all.len().div_ceil(LEAF) * LEAF, 0);
     all.chunks(LEAF).enumerate().fold((0, 0), |(a, b), (at, block)| {
         let (x, y) = leaf_prints(at, block);
         (a.wrapping_add(x), b.wrapping_add(y))
@@ -270,9 +287,9 @@ impl Index {
     }
 
     /// Adds `id`, the next state, whose root is `root`, if there is room.
-    pub fn add(&mut self, root: u32, id: usize, roots: &[u32], may_take: fn(u64) -> bool) -> bool {
+    pub fn add(&mut self, root: u32, id: usize, may_take: fn(u64) -> bool) -> bool {
         let Some(number) = u32::try_from(id).ok().filter(|&n| n != NONE) else { return false };
-        self.table.add(mix(root as u64), number, |n| mix(roots[n as usize] as u64), may_take)
+        self.table.add(mix(root as u64), number, may_take)
     }
 }
 
@@ -314,8 +331,8 @@ impl Tree {
     }
 
     #[inline]
-    fn find_block(&self, block: &[u64]) -> Option<u32> {
-        self.block_table.find(hash_block(block), |n| self.block(n) == block)
+    fn find_block(&self, block: &[u64], hash: u64) -> Option<u32> {
+        self.block_table.find(hash, |n| self.block(n) == block)
     }
 
     #[inline]
@@ -325,7 +342,7 @@ impl Tree {
     }
 
     fn add_block(&mut self, block: &[u64]) -> Option<u32> {
-        if let Some(found) = self.find_block(block) {
+        if let Some(found) = self.find_block(block, hash_block(block)) {
             return Some(found);
         }
         let number = u32::try_from(self.blocks.len() / LEAF).ok().filter(|&n| n != NONE)?;
@@ -333,9 +350,7 @@ impl Tree {
         if !self.blocks.push(block, self.may_take) {
             return None;
         }
-        let (blocks, table) = (&self.blocks, &mut self.block_table);
-        let hash_of = |n: u32| hash_block(blocks.get(n as usize * LEAF, LEAF).expect("a kept block"));
-        if !table.add(hash_block(block), number, hash_of, self.may_take) {
+        if !self.block_table.add(hash_block(block), number, self.may_take) {
             return None;
         }
         Some(number)
@@ -349,12 +364,7 @@ impl Tree {
         if !self.nodes.push(&[(left as u64) << 32 | right as u64], self.may_take) {
             return None;
         }
-        let (nodes, table) = (&self.nodes, &mut self.node_table);
-        let hash_of = |n: u32| {
-            let pair = nodes.get(n as usize, 1).expect("a kept node")[0];
-            hash_pair((pair >> 32) as u32, pair as u32)
-        };
-        if !table.add(hash_pair(left, right), number, hash_of, self.may_take) {
+        if !self.node_table.add(hash_pair(left, right), number, self.may_take) {
             return None;
         }
         Some(number)
@@ -364,8 +374,56 @@ impl Tree {
         self.may_take
     }
 
-    pub fn leaves(&self) -> usize {
-        self.leaves
+    /// Makes the tree wide enough for a row of `width` words, and gives the new root of each state
+    /// in `roots`: a pair of its old one and a tree of zeros, once for each doubling, with their
+    /// index. None, with the tree as wide as before, when there is no room.
+    pub fn widen(&mut self, width: usize, roots: &[u32]) -> Option<(Vec<u32>, Index)> {
+        let mut all = Vec::new();
+        all.try_reserve_exact(roots.len()).ok()?;
+        all.extend_from_slice(roots);
+        let mut leaves = self.leaves;
+        while leaves * LEAF - 1 < width {
+            let zeros = self.zeros(leaves)?;
+            for root in &mut all {
+                *root = self.add_node(*root, zeros)?;
+            }
+            leaves *= 2;
+        }
+        let mut index = Index::new();
+        for (id, &root) in all.iter().enumerate() {
+            index.add(root, id, self.may_take).then_some(())?;
+        }
+        self.leaves = leaves;
+        Some((all, index))
+    }
+
+    /// The root of a tree of `leaves` leaves of zeros.
+    fn zeros(&mut self, leaves: usize) -> Option<u32> {
+        let mut number = self.add_block(&[0; LEAF])?;
+        for _ in 0..leaves.ilog2() {
+            number = self.add_node(number, number)?;
+        }
+        Some(number)
+    }
+
+    /// A shape that was made before the tree grew wider, as it is now.
+    fn widened(&mut self, shape: Shape) -> Option<Shape> {
+        let mut had = shape.numbers.len().div_ceil(2);
+        let Shape { blocks, mut numbers } = shape;
+        while had < self.leaves {
+            let (mut wider, mut below, mut width) = (Vec::with_capacity(4 * had - 1), 0, had);
+            while width > 0 {
+                wider.extend_from_slice(&numbers[below..below + width]);
+                let zeros = self.zeros(had / width)?;
+                wider.extend(std::iter::repeat_n(zeros, width));
+                below += width;
+                width /= 2;
+            }
+            wider.push(NONE);
+            numbers = wider;
+            had *= 2;
+        }
+        Some(Shape { blocks, numbers })
     }
 
     /// What the tree has of `row`'s, and its fingerprints. With `from`, the tree of the state the
@@ -406,9 +464,10 @@ impl Tree {
                 let (x, y) = leaf_prints(at, words);
                 prints = (prints.0.wrapping_sub(x), prints.1.wrapping_sub(y));
             }
-            let (x, y) = leaf_prints(at, block);
+            let hash = hash_block(block);
+            let (x, y) = prints_of(at, block, hash);
             prints = (prints.0.wrapping_add(x), prints.1.wrapping_add(y));
-            match self.find_block(block) {
+            match self.find_block(block, hash) {
                 Some(number) => numbers.push(number),
                 None => {
                     numbers.push(NONE);
@@ -438,6 +497,9 @@ impl Tree {
 
     /// Adds what `shape` lacks, and gives its root. None once there is no room.
     pub fn finish(&mut self, mut shape: Shape) -> Option<u32> {
+        if shape.numbers.len() < 2 * self.leaves - 1 {
+            shape = self.widened(shape)?;
+        }
         if let Some(root) = shape.root() {
             return Some(root);
         }
@@ -495,13 +557,39 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_that_grows_wider_keeps_its_rows_and_the_shapes_made_before() {
+        let mut tree = Tree::new(20, |_| true);
+        let rows: Vec<_> = (0..40).map(|seed| row(seed, 20 + seed as usize % 12)).collect();
+        let (kept, late) = rows.split_at(20);
+        let roots: Vec<u32> = kept.iter().map(|r| { let shape = tree.shape(r, None).unwrap().0; tree.finish(shape).unwrap() }).collect();
+        // One of a row that is kept, which has all its numbers, and one of a row that is new.
+        let before: Vec<_> = kept.iter().chain(late).map(|r| tree.shape(r, None).unwrap()).collect();
+        let wide = row(3, 200);
+        assert!(tree.shape(&wide, None).is_none());
+        let (roots, index) = tree.widen(wide.len(), &roots).unwrap();
+        assert!((0..roots.len()).all(|id| index.find(roots[id], &roots) == Some(id)));
+        let (shape, prints) = tree.shape(&wide, None).unwrap();
+        assert_eq!(prints, super::prints(&wide));
+        let wide_root = tree.finish(shape).unwrap();
+        assert_eq!(tree.read(wide_root).unwrap().words(), wide);
+        for (at, (r, (shape, prints))) in rows.iter().zip(before).enumerate() {
+            let root = tree.finish(shape).unwrap();
+            let (now, same) = tree.shape(r, None).unwrap();
+            assert_eq!((now.root(), same), (Some(root), prints), "{at}");
+            assert!(roots.get(at).is_none_or(|&kept| kept == root), "{at}");
+            assert_eq!(tree.read(root).unwrap().words(), r);
+            assert_eq!(tree.read(root).unwrap().prints(), prints);
+        }
+    }
+
+    #[test]
     fn equal_rows_have_equal_roots_and_read_back() {
         let mut tree = Tree::new(100, |_| true);
         let mut roots = Vec::new();
         for seed in 0..50 {
             let r = row(seed, 100 - (seed as usize % 3));
             let (shape, prints) = tree.shape(&r, None).unwrap();
-            assert_eq!(prints, super::prints(&r, tree.leaves()));
+            assert_eq!(prints, super::prints(&r));
             let root = tree.finish(shape).unwrap();
             assert_eq!(tree.read(root).unwrap().words(), r);
             roots.push(root);
@@ -531,7 +619,7 @@ mod tests {
         let (incremental, at) = tree.shape(&next, Some((&read, prints))).unwrap();
         let (whole, from_scratch) = tree.shape(&next, None).unwrap();
         assert_eq!(at, from_scratch);
-        assert_eq!(at, super::prints(&next, tree.leaves()));
+        assert_eq!(at, super::prints(&next));
         let a = tree.finish(incremental).unwrap();
         let b = tree.finish(whole).unwrap();
         assert_eq!(a, b);

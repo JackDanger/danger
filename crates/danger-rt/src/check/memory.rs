@@ -21,8 +21,8 @@ pub(super) fn budget_tree(bytes: u64) {
 }
 
 /// Whether the tree may take `more` bytes: they fit in what `budget_tree` gave it, and the machine
-/// has room for them as `has_room_for` says. What a table gives back when it grows is not counted
-/// back, so the tree takes less than its budget, never more. Only the search's own thread grows it.
+/// has room for them as `has_room_for` says. A part of a table that grows asks for what it adds, as
+/// the slots it had are given back. Only the search's own thread grows the tree.
 pub(super) fn tree_may_take(more: u64) -> bool {
     let taken = TREE_TAKEN.load(Ordering::Relaxed);
     if taken.saturating_add(more) > TREE_BUDGET.load(Ordering::Relaxed) || !has_room_for(more) {
