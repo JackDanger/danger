@@ -198,10 +198,6 @@ Where one does not hold yet, the gap is a request below.
   helper facts spent its work limit", after 775 s and 1.2 GB, so every proof stays "up to the first
   integer overflow". Done when the built-ins of such a model are proved from the declared lemmas, or
   prove with their own budget.
-- **Decode a choice with `/` and `%`.** One `choose(0..140)` decoded as `act % 4`, `act / 4 % 3` made
-  z3 give up on every claim across that step; the same choice decoded by comparisons
-  (`if act < 27 {..} else if act < 29 {..}`, `x = act - 27`) proves (`retire_at_cover.dg`). Done when
-  division and remainder by a literal lower to a bounded case split.
 - **Prove a big step.** One `aux` block with all of the actions of a model made z3 give up; the same
   actions each behind its own `load` (one step each) prove. Done when a step's query is split by its
   branches before it goes to z3.

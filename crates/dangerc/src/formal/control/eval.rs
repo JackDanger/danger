@@ -345,6 +345,8 @@ pub struct Eval<'w> {
     pub drawn: bool,
     /// Constraints on the fresh constants an evaluation introduced.
     pub facts: Vec<T>,
+    /// Upper bounds on unsigned terms introduced during evaluation, such as bounded `choose` draws.
+    bounds: BTreeMap<T, u64>,
     pub reading: Reading,
     /// The keys at which a hypothesis about messages or a set is instantiated.
     pub known: Offered,
@@ -507,6 +509,7 @@ impl<'w> Eval<'w> {
             sites: Vec::new(),
             drawn: false,
             facts: Vec::new(),
+            bounds: BTreeMap::new(),
             reading: Reading::Claim(Vec::new()),
             known: Offered::default(),
             skolems: Vec::new(),
@@ -1656,6 +1659,60 @@ impl<'w> Eval<'w> {
                 self.site(both, line, Kind::Panic);
                 self.site(both, line, Kind::Overflow);
             }
+            if !signed {
+                if let Some(d) = self.terms.as_bv(b).filter(|d| *d > 0) {
+                    if d == 1 {
+                        return wrap(if op == "/" { a } else { self.terms.bv(w, 0) });
+                    }
+                    if d.is_power_of_two() {
+                        let out = if op == "/" {
+                            let shift = self.terms.bv(w, u64::from(d.trailing_zeros()));
+                            self.terms.bin("bvlshr", a, shift)
+                        } else {
+                            let mask = self.terms.bv(w, d - 1);
+                            self.terms.bin("bvand", a, mask)
+                        };
+                        return wrap(out);
+                    }
+                    if let Some(hi) = self.most(a) {
+                        let q_max = hi / d;
+                        if q_max <= 256 {
+                            let out = if op == "/" {
+                                let mut out = self.terms.bv(w, q_max);
+                                for q in (0..q_max).rev() {
+                                    let bound = self.terms.bv(w, (q + 1) * d);
+                                    let less = self.terms.cmp("bvult", a, bound);
+                                    let val = self.terms.bv(w, q);
+                                    out = self.terms.ite(less, val, out);
+                                }
+                                self.bounds.insert(out, q_max);
+                                out
+                            } else {
+                                let mut out = if q_max == 0 {
+                                    a
+                                } else {
+                                    let sub = self.terms.bv(w, q_max * d);
+                                    self.terms.bin("bvsub", a, sub)
+                                };
+                                for q in (0..q_max).rev() {
+                                    let bound = self.terms.bv(w, (q + 1) * d);
+                                    let less = self.terms.cmp("bvult", a, bound);
+                                    let val = if q == 0 {
+                                        a
+                                    } else {
+                                        let sub = self.terms.bv(w, q * d);
+                                        self.terms.bin("bvsub", a, sub)
+                                    };
+                                    out = self.terms.ite(less, val, out);
+                                }
+                                self.bounds.insert(out, d - 1);
+                                out
+                            };
+                            return wrap(out);
+                        }
+                    }
+                }
+            }
             let name = match (op, signed) {
                 ("/", false) => "bvudiv",
                 ("%", false) => "bvurem",
@@ -1813,6 +1870,12 @@ impl<'w> Eval<'w> {
         };
         let fact = self.terms.or(&[inside, empty]);
         self.facts.push(fact);
+        if !signed && self.terms.as_bool(empty) == Some(false) {
+            if let Some(top) = self.most(hi) {
+                let limit = if inclusive { top } else { top.saturating_sub(1) };
+                self.bounds.insert(t, limit);
+            }
+        }
         let some = self.terms.cmp(if inclusive { le } else { lt }, lo, hi);
         self.require(some, line);
         if signed {
@@ -2673,7 +2736,7 @@ impl<'w> Eval<'w> {
 
     /// The most that an unsigned word can be, from the limits of the params in it.
     fn most(&self, t: T) -> Option<u64> {
-        if let Some(n) = self.terms.as_bv(t).or_else(|| self.world.limits.get(&t).copied()) {
+        if let Some(n) = self.terms.as_bv(t).or_else(|| self.world.limits.get(&t).copied()).or_else(|| self.bounds.get(&t).copied()) {
             return Some(n);
         }
         let (op, args) = self.terms.applied(t)?;
@@ -2684,7 +2747,12 @@ impl<'w> Eval<'w> {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             },
+            ("bvlshr", [a, b]) if self.terms.as_bv(*b).is_some() => {
+                let shift = self.terms.as_bv(*b)?;
+                Some(if shift >= 64 { 0 } else { self.most(*a)? >> shift })
+            }
             ("bvudiv", [a, b]) if self.terms.as_bv(*b).is_some_and(|b| b > 0) => Some(self.most(*a)? / self.terms.as_bv(*b)?),
+            ("bvurem", [_, b]) if self.terms.as_bv(*b).is_some_and(|b| b > 0) => Some(self.terms.as_bv(*b)? - 1),
             ("bvadd", [a, b]) => self.most(*a)?.checked_add(self.most(*b)?).filter(|n| *n <= ones(self.terms.width(t))),
             ("bvmul", [a, b]) => self.most(*a)?.checked_mul(self.most(*b)?).filter(|n| *n <= ones(self.terms.width(t))),
             (op, [a]) if op.starts_with("(_ zero_extend") => self.most(*a),

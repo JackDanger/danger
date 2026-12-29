@@ -2410,3 +2410,36 @@ fn guesses_written_literals_beside_mailboxes() {
         invariant told_ok: forall Msg::Told { ok } in sent { ok };";
     assert_eq!(proof(source).invariant, "told_ok");
 }
+
+#[test]
+fn decodes_bounded_choice_with_div_and_rem() {
+    if !live_z3() {
+        return;
+    }
+    let source = "aux a: [u64; 4] = [0; 4];
+        aux b: [u64; 3] = [0; 3];
+        aux total: u64 = 0;
+        shared tick: u64 = 0;
+        proc world {
+            loop {
+                store tick = 1;
+                let act: u64 = choose(0..140);
+                let lane: u64 = act % 4;
+                let group: u64 = (act / 4) % 3;
+                let tag: u64 = act / 12;
+                aux {
+                    if tag < 12 && a[lane as usize] < 10 && b[group as usize] < 10 {
+                        a[lane as usize] += 1;
+                        b[group as usize] += 1;
+                        total += 1;
+                    }
+                }
+            }
+        }
+        lemma sum_lanes: total == a[0] + a[1] + a[2] + a[3];
+        invariant bounded_lanes: forall i in 0..4 { a[i] <= 10 };
+        invariant bounded_groups: forall i in 0..3 { b[i] <= 10 };
+        invariant bounded_total: total <= 40;";
+    let report = attempt(source, &[]).unwrap();
+    assert!(report.proved, "{:?}", report.findings);
+}
