@@ -904,7 +904,10 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 }
             };
             let done = tried.missed == 0 || tried.over;
-            if done || best.as_ref().is_none_or(|(least, _)| tried.missed < least.missed) {
+            // On a tie, the attempt that found more real runs breaking a claim says more: an
+            // attempt with the author's lemmas alone runs first and knows of none.
+            let real = |t: &Tried| t.failed.iter().filter(|(_, f)| f.real).count();
+            if done || best.as_ref().is_none_or(|(least, _)| tried.missed < least.missed || (tried.missed == least.missed && real(&tried) > real(least))) {
                 best = Some((tried, pinned));
             }
             if done {
