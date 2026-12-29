@@ -1,0 +1,115 @@
+-- AArch64 load-to-store dependencies and read-independence.
+--
+-- Adapted from the ARM64 ordering proof architecture in `punnerud/rattle-mpe`
+-- (`rattle/compiler/backend/arm64/order/specs/Graph.antt` and `lemmas/`, Apache-2.0).
+--
+-- Formalizes two properties for Danger's AArch64 memory-model proofs:
+-- 1. `dep_order_in_ob` and `no_thin_air_with_dependencies`: AArch64's four
+--    dependency-ordered-before (`dob`) edges (`addr; [W]`, `data; [W]`,
+--    `ctrl; [W]`, and `addr; [M]; po; [W]`) are all in `ob`, so `dob ∪ rfe`
+--    is acyclic (no out-of-thin-air cycles).
+-- 2. `independent_access_persists`: in any thread semantics where an access's
+--    occurrence depends only on the values of reads with a dependency path
+--    (`addr`/`data`/`ctrl`) to it, changing the value returned by a read with
+--    no dependency path to `e` leaves `e` performed. This formalizes the
+--    thread-independence premise noted for `Replay.antt` in `proofs/README.md`.
+
+from Prim.Native.Nat use ℕ
+from danger_proofs.AcquireOrder use Plus, decide, widen
+from std.Bool use Bool, true
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use refl, subst, ◌≡◌
+
+pub record DepExecution : Type 1 where
+  thread : ℕ → ℕ
+  is_read : ℕ → Bool
+  is_write : ℕ → Bool
+  po : ℕ → ℕ → Type 0
+  rf : ℕ → ℕ → Type 0
+  ob : ℕ → ℕ → Type 0
+  addr_dep : ℕ → ℕ → Type 0
+  data_dep : ℕ → ℕ → Type 0
+  ctrl_dep : ℕ → ℕ → Type 0
+  -- AArch64 `aarch64.cat` dependency-ordered-before (`dob`) axioms:
+  -- `addr; [Exp & W]`, `data; [Exp & W]`, `ctrl; [Exp & W]`, and
+  -- `addr; [Exp & M]; po; [Exp & W]` are each in `ob`.
+  addr_to_write_in_ob : (r w : ℕ) → addr_dep r w → is_write w ≡ true → ob r w
+  data_to_write_in_ob : (r w : ℕ) → data_dep r w → is_write w ≡ true → ob r w
+  ctrl_to_write_in_ob : (r w : ℕ) → ctrl_dep r w → is_write w ≡ true → ob r w
+  addr_po_to_write_in_ob : (r m w : ℕ) → addr_dep r m →
+      ((is_read m ≡ true) ⊎ (is_write m ≡ true)) → po m w → is_write w ≡ true → ob r w
+  -- External reads-from (`rfe`) is in `ob`.
+  external_rf_is_observed : (w r : ℕ) → rf w r → thread w ≢ thread r → ob w r
+  observed_before_is_acyclic : (a : ℕ) → Plus ob a a → ⊥
+
+mod _ (x : DepExecution) where
+
+  -- AArch64 dependency-ordered-before (`dob`) relation.
+  pub data DepOrder : ℕ → ℕ → Type 0 where
+    by_addr : {r w : ℕ} → x.addr_dep r w → x.is_write w ≡ true → DepOrder r w
+    by_data : {r w : ℕ} → x.data_dep r w → x.is_write w ≡ true → DepOrder r w
+    by_ctrl : {r w : ℕ} → x.ctrl_dep r w → x.is_write w ≡ true → DepOrder r w
+    by_addr_po : {r m w : ℕ} → x.addr_dep r m →
+        ((x.is_read m ≡ true) ⊎ (x.is_write m ≡ true)) → x.po m w → x.is_write w ≡ true → DepOrder r w
+
+  pub dep_order_in_ob : (a b : ℕ) → DepOrder a b → x.ob a b
+  dep_order_in_ob r w (by_addr d w_is_w) = x.addr_to_write_in_ob r w d w_is_w
+  dep_order_in_ob r w (by_data d w_is_w) = x.data_to_write_in_ob r w d w_is_w
+  dep_order_in_ob r w (by_ctrl d w_is_w) = x.ctrl_to_write_in_ob r w d w_is_w
+  dep_order_in_ob r w (by_addr_po d m_mem mw w_is_w) = x.addr_po_to_write_in_ob r _ w d m_mem mw w_is_w
+
+  pub data DepOrRfe : ℕ → ℕ → Type 0 where
+    by_dob : {a b : ℕ} → DepOrder a b → DepOrRfe a b
+    by_rfe : {a b : ℕ} → x.rf a b → x.thread a ≢ x.thread b → DepOrRfe a b
+
+  dep_or_rfe_in_ob : (a b : ℕ) → DepOrRfe a b → x.ob a b
+  dep_or_rfe_in_ob a b (by_dob d) = dep_order_in_ob a b d
+  dep_or_rfe_in_ob a b (by_rfe r apart) = x.external_rf_is_observed a b r apart
+
+  -- No out-of-thin-air cycle of AArch64 `dob` dependencies and external reads-from.
+  pub no_thin_air_with_dependencies : (a : ℕ) → Plus DepOrRfe a a → ⊥
+  no_thin_air_with_dependencies a cycle =
+      x.observed_before_is_acyclic a (widen DepOrRfe x.ob dep_or_rfe_in_ob a a cycle)
+
+-- Thread-local execution semantics parameterized by read-value assignments.
+-- Captures the two thread-semantics properties assumed by `Replay.antt`:
+-- equal read values yield the same accesses, and an access with no dependency
+-- path from a read `r0` persists regardless of the value `r0` returns.
+pub record ThreadSemantics : Type 1 where
+  dep_path : ℕ → ℕ → Type 0
+  performed : (ℕ → ℕ) → ℕ → Type 0
+  depends_only_on_deps : (v1 v2 : ℕ → ℕ) (e : ℕ) →
+      ((r : ℕ) → dep_path r e → v1 r ≡ v2 r) → performed v1 e → performed v2 e
+
+abbrev pub update_case : (r r0 : ℕ) → (r ≡ r0) ⊎ (r ≢ r0) → ℕ → ℕ → ℕ
+update_case r r0 (inl _) new_val _ = new_val
+update_case r r0 (inr _) _ old_val = old_val
+
+abbrev pub update_val : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+update_val v r0 new_val r = update_case r r0 (decide r r0) new_val (v r)
+
+pub update_val_other : (v : ℕ → ℕ) (r0 new_val r : ℕ) → r ≢ r0 → v r ≡ update_val v r0 new_val r
+update_val_other v r0 new_val r apart = by_dec (decide r r0)
+  where
+    by_dec : (d : (r ≡ r0) ⊎ (r ≢ r0)) → v r ≡ update_case r r0 d new_val (v r)
+    by_dec (inl same) = absurd (apart same)
+    by_dec (inr _) = refl
+
+mod _ (t : ThreadSemantics) where
+
+  pub equal_reads_preserve_access :
+      (v1 v2 : ℕ → ℕ) (e : ℕ) → ((r : ℕ) → v1 r ≡ v2 r) → t.performed v1 e → t.performed v2 e
+  equal_reads_preserve_access v1 v2 e agree perf =
+      t.depends_only_on_deps v1 v2 e (λ r _. agree r) perf
+
+  -- Changing the value returned by a read `r0` that has no dependency path to
+  -- access `e` does not prevent `e` from being performed.
+  pub independent_access_persists :
+      (v : ℕ → ℕ) (r0 new_val e : ℕ) → (t.dep_path r0 e → ⊥) →
+      t.performed v e → t.performed (update_val v r0 new_val) e
+  independent_access_persists v r0 new_val e indep perf =
+      t.depends_only_on_deps v (update_val v r0 new_val) e agree perf
+    where
+      agree : (r : ℕ) → t.dep_path r e → v r ≡ update_val v r0 new_val r
+      agree r path = update_val_other v r0 new_val r
+          (λ same. indep (subst (λ k. t.dep_path k e) same path))

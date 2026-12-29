@@ -1,0 +1,144 @@
+-- AArch64 lock-free handover ordering theorems.
+--
+-- Adapted from the ARM64 handover proofs in `punnerud/rattle-mpe`
+-- (`rattle/compiler/backend/arm64/order/HANDOVERS.md`, `Shared.antt`,
+-- `Cleared.antt`, Apache-2.0).
+--
+-- Proves that every plain write before a release handover is observed-before
+-- every plain read after the matching acquire handover across all three
+-- AArch64 handover protocols used by Danger's runtime and lock-free allocators:
+-- 1. `STLR` -> `rfe` -> `LDAR`/`LDAPR`
+-- 2. `LDADDAL`/`SWPAL`/`CASAL` -> `rfe` -> `LDADDAL`/`SWPAL`/`CASAL`
+-- 3. `STLR`/`CASAL` -> `rfe` -> `CASAL` + `DMB ISHLD` -> plain read
+-- And consequently `handover_prevents_stale_read` and
+-- `chained_handovers_prevent_stale_read`.
+
+from Prim.Native.Nat use ℕ
+from danger_proofs.AcquireOrder use Plus, more, one
+from danger_proofs.Relaxed use plus_append
+from std.Bool use Bool, true
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+pub record HandoverExecution : Type 1 where
+  thread : ℕ → ℕ
+  po : ℕ → ℕ → Type 0
+  rf : ℕ → ℕ → Type 0
+  fr : ℕ → ℕ → Type 0
+  ob : ℕ → ℕ → Type 0
+  is_release_store : ℕ → Bool
+  is_acquire_load : ℕ → Bool
+  is_rmw_al : ℕ → Bool
+  is_dmb_ishld : ℕ → Bool
+  -- Barrier-ordered-before (`bob`) for `STLR`, `LDAR`/`LDAPR`, `LDADDAL`/`SWPAL`/`CASAL`,
+  -- and `DMB ISHLD`.
+  po_before_release : (w rel : ℕ) → po w rel → is_release_store rel ≡ true → ob w rel
+  po_after_acquire : (acq r : ℕ) → is_acquire_load acq ≡ true → po acq r → ob acq r
+  po_before_rmw_al : (w u : ℕ) → po w u → is_rmw_al u ≡ true → ob w u
+  po_after_rmw_al : (u r : ℕ) → is_rmw_al u ≡ true → po u r → ob u r
+  rmw_before_dmb_ishld : (u f : ℕ) → is_rmw_al u ≡ true → is_dmb_ishld f ≡ true → po u f → ob u f
+  dmb_ishld_before_po : (f r : ℕ) → is_dmb_ishld f ≡ true → po f r → ob f r
+  -- External reads-from (`rfe`) and external from-reads (`fre`) are in `ob`.
+  external_rf_is_observed : (a b : ℕ) → rf a b → thread a ≢ thread b → ob a b
+  external_fr_is_observed : (r w : ℕ) → fr r w → thread r ≢ thread w → ob r w
+  observed_before_is_acyclic : (a : ℕ) → Plus ob a a → ⊥
+
+mod _ (x : HandoverExecution) where
+
+  -- AArch64 handover protocols transferring ownership from a plain write `w`
+  -- on the releasing thread to a plain read `r` on the acquiring thread.
+  pub data Handover (w r : ℕ) : Type 0 where
+    stlr_ldar : (rel acq : ℕ) →
+        x.po w rel → x.is_release_store rel ≡ true →
+        x.rf rel acq → x.thread rel ≢ x.thread acq →
+        x.is_acquire_load acq ≡ true → x.po acq r →
+        Handover w r
+    rmw_al : (u1 u2 : ℕ) →
+        x.po w u1 → x.is_rmw_al u1 ≡ true →
+        x.rf u1 u2 → x.thread u1 ≢ x.thread u2 →
+        x.is_rmw_al u2 ≡ true → x.po u2 r →
+        Handover w r
+    stlr_casal_dmb_ishld : (rel cas f : ℕ) →
+        x.po w rel → x.is_release_store rel ≡ true →
+        x.rf rel cas → x.thread rel ≢ x.thread cas →
+        x.is_rmw_al cas ≡ true →
+        x.po cas f → x.is_dmb_ishld f ≡ true → x.po f r →
+        Handover w r
+    casal_casal_dmb_ishld : (u1 u2 f : ℕ) →
+        x.po w u1 → x.is_rmw_al u1 ≡ true →
+        x.rf u1 u2 → x.thread u1 ≢ x.thread u2 →
+        x.is_rmw_al u2 ≡ true →
+        x.po u2 f → x.is_dmb_ishld f ≡ true → x.po f r →
+        Handover w r
+
+  pub stlr_ldar_observed_before :
+      (w rel acq r : ℕ) →
+      x.po w rel → x.is_release_store rel ≡ true →
+      x.rf rel acq → x.thread rel ≢ x.thread acq →
+      x.is_acquire_load acq ≡ true → x.po acq r →
+      Plus x.ob w r
+  stlr_ldar_observed_before w rel acq r w_rel rel_ok rf_ra apart acq_ok acq_r =
+      more
+        (more (one (x.po_before_release w rel w_rel rel_ok))
+          (x.external_rf_is_observed rel acq rf_ra apart))
+        (x.po_after_acquire acq r acq_ok acq_r)
+
+  pub rmw_al_observed_before :
+      (w u1 u2 r : ℕ) →
+      x.po w u1 → x.is_rmw_al u1 ≡ true →
+      x.rf u1 u2 → x.thread u1 ≢ x.thread u2 →
+      x.is_rmw_al u2 ≡ true → x.po u2 r →
+      Plus x.ob w r
+  rmw_al_observed_before w u1 u2 r w_u1 u1_ok rf_u apart u2_ok u2_r =
+      more
+        (more (one (x.po_before_rmw_al w u1 w_u1 u1_ok))
+          (x.external_rf_is_observed u1 u2 rf_u apart))
+        (x.po_after_rmw_al u2 r u2_ok u2_r)
+
+  pub casal_dmb_ishld_observed_before :
+      (w u1 u2 f r : ℕ) →
+      x.po w u1 → x.is_rmw_al u1 ≡ true →
+      x.rf u1 u2 → x.thread u1 ≢ x.thread u2 →
+      x.is_rmw_al u2 ≡ true →
+      x.po u2 f → x.is_dmb_ishld f ≡ true → x.po f r →
+      Plus x.ob w r
+  casal_dmb_ishld_observed_before w u1 u2 f r w_u1 u1_ok rf_u apart u2_ok u2_f f_ok f_r =
+      more
+        (more
+          (more (one (x.po_before_rmw_al w u1 w_u1 u1_ok))
+            (x.external_rf_is_observed u1 u2 rf_u apart))
+          (x.rmw_before_dmb_ishld u2 f u2_ok f_ok u2_f))
+        (x.dmb_ishld_before_po f r f_ok f_r)
+
+  pub handover_observed_before : (w r : ℕ) → Handover w r → Plus x.ob w r
+  handover_observed_before w r (stlr_ldar rel acq w_rel rel_ok rf_ra apart acq_ok acq_r) =
+      stlr_ldar_observed_before w rel acq r w_rel rel_ok rf_ra apart acq_ok acq_r
+  handover_observed_before w r (rmw_al u1 u2 w_u1 u1_ok rf_u apart u2_ok u2_r) =
+      rmw_al_observed_before w u1 u2 r w_u1 u1_ok rf_u apart u2_ok u2_r
+  handover_observed_before w r (stlr_casal_dmb_ishld rel cas f w_rel rel_ok rf_rc apart cas_ok cas_f f_ok f_r) =
+      more
+        (more
+          (more (one (x.po_before_release w rel w_rel rel_ok))
+            (x.external_rf_is_observed rel cas rf_rc apart))
+          (x.rmw_before_dmb_ishld cas f cas_ok f_ok cas_f))
+        (x.dmb_ishld_before_po f r f_ok f_r)
+  handover_observed_before w r (casal_casal_dmb_ishld u1 u2 f w_u1 u1_ok rf_u apart u2_ok u2_f f_ok f_r) =
+      casal_dmb_ishld_observed_before w u1 u2 f r w_u1 u1_ok rf_u apart u2_ok u2_f f_ok f_r
+
+  -- No plain read after a matching acquire handover can read a value
+  -- coherence-before a plain write preceding the release handover.
+  pub handover_prevents_stale_read :
+      (w r : ℕ) → Handover w r → x.fr r w → x.thread r ≢ x.thread w → ⊥
+  handover_prevents_stale_read w r h stale apart =
+      x.observed_before_is_acyclic w
+        (more (handover_observed_before w r h) (x.external_fr_is_observed r w stale apart))
+
+  -- Transitive handover across an intermediate thread also prevents stale reads.
+  pub chained_handovers_prevent_stale_read :
+      (w mid r : ℕ) → Handover w mid → Handover mid r →
+      x.fr r w → x.thread r ≢ x.thread w → ⊥
+  chained_handovers_prevent_stale_read w mid r h1 h2 stale apart =
+      x.observed_before_is_acyclic w
+        (more
+          (plus_append x.ob w mid r (handover_observed_before w mid h1) (handover_observed_before mid r h2))
+          (x.external_fr_is_observed r w stale apart))

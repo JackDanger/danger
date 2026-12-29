@@ -91,6 +91,11 @@ Where one does not hold yet, the gap is a request below.
 - **Finish RISC-V.** `--target riscv64` builds with the LLVM back end and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
+- **Run post-link AArch64 validation and deterministic relink checks on Cargo `--verdict` builds.**
+  `crates/dangerc/src/arm64_validate.rs` (`danger validate-arm64`) validates standalone AArch64 `--verdict`
+  executables and supports `--relink` deterministic relink verification, but Cargo `--verdict` builds do not
+  yet invoke it automatically or relink twice to check determinism. Done when Cargo AArch64 `--verdict`
+  builds run `arm64_validate` and optionally verify deterministic relinks.
 - **Emit NEON instructions for the aarch64 intrinsics.** `library/core/src/arch/aarch64.rt` answers the
   NEON intrinsics that `httparse`, `simd-adler32` and `vsimd` reach for (lane-wise add/sub/compare,
   min/max both by lane and across the vector, saturating add/sub, widen, the pairwise `v*` family,

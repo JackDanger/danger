@@ -233,7 +233,16 @@ impl Build<'_> {
                     )?;
                 }
             }
-            _ => write_executable(self.output, &self.remote_build(edition, false)?.download(false)?)?,
+            _ => {
+                let bytes = self.remote_build(edition, false)?.download(false)?;
+                if self.verdict && self.target == Target::Aarch64 {
+                    crate::arm64_validate::validate_binary_bytes(
+                        &bytes,
+                        &crate::arm64_validate::OrderingContract::verified_default(),
+                    )?;
+                }
+                write_executable(self.output, &bytes)?;
+            }
         }
         if verbose {
             let secs = started.elapsed().as_secs_f64();
