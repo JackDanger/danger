@@ -44,13 +44,30 @@ impl<'src> Checker<'src> {
             return Ok(None);
         };
         let inherent = self.cx.inherent_methods(name, pointee);
-        let found = self.probe_in(
+        let mut found = self.probe_in(
             Some(holder),
             pointee,
             Receiver::Value,
             inherent.as_slice(),
             in_scope,
         )?;
+        if found.is_none()
+            && !in_scope.is_empty()
+            && (holder.pointer == unsized_ids::box_slice()
+                || holder.pointer == unsized_ids::boxed_item("text").child("BoxStr"))
+            && let Some(marker) = self.unsized_marker_of_wide(pointee)
+        {
+            found = self.probe_in(
+                Some(Holder {
+                    pointer: unsized_ids::unsized_box(),
+                    is_borrowed: holder.is_borrowed,
+                }),
+                marker,
+                Receiver::Value,
+                &[],
+                in_scope,
+            )?;
+        }
         let ty = self.cx.ty(place);
         let Some((method, self_ty)) = self.or_in_dyn_impl(found, ty, holder, pointee, name)? else {
             return Ok(None);
@@ -208,6 +225,15 @@ impl<'src> Checker<'src> {
             Some((Access::Shared, inner)) if !borrows => (inner, true),
             _ => (written, borrows),
         };
+        if let Some((subj, _)) = self.unsized_box_part_subject(ty) {
+            return Some((
+                Holder {
+                    pointer: unsized_ids::unsized_box(),
+                    is_borrowed,
+                },
+                subj,
+            ));
+        }
         if let Head::Named(pointer) = self.cx.head(ty) {
             if (pointer == unsized_ids::box_slice()
                 || pointer == ItemId::root("std").child("sync").child("ArcSlice")
@@ -308,6 +334,8 @@ pub(super) fn takes_self_in(cx: &Context, method: Method, given: Option<Holder>)
         (Some(own), Some(other)) => {
             own.is_borrowed == other.is_borrowed
                 && (own.pointer == other.pointer
+                    || (own.pointer == unsized_ids::unsized_box()
+                        && other.pointer == unsized_ids::boxed_item("Box"))
                     || dyn_form(cx.items(), own.pointer) == Some(other.pointer)
                     || cx.scope().origin_of(other.pointer) == own.pointer)
         }
@@ -347,13 +375,26 @@ pub(super) fn holder_of(cx: &Context, method: Method) -> Option<Holder>
             pointer,
             is_borrowed: false,
         },
-        Head::Reference(_) => match table.head_at(*table.children_at(first).first()?) {
-            Head::Named(pointer) => Holder {
-                pointer,
-                is_borrowed: true,
-            },
-            _ => return None,
+        Head::Part(_) if is_unsized_box_part(cx.items(), method.item, table, first) => Holder {
+            pointer: unsized_ids::unsized_box(),
+            is_borrowed: false,
         },
+        Head::Reference(_) => {
+            let inner = *table.children_at(first).first()?;
+            match table.head_at(inner) {
+                Head::Named(pointer) => Holder {
+                    pointer,
+                    is_borrowed: true,
+                },
+                Head::Part(_) if is_unsized_box_part(cx.items(), method.item, table, inner) => {
+                    Holder {
+                        pointer: unsized_ids::unsized_box(),
+                        is_borrowed: true,
+                    }
+                }
+                _ => return None,
+            }
+        }
         _ => return None,
     };
 
@@ -362,6 +403,72 @@ pub(super) fn holder_of(cx: &Context, method: Method) -> Option<Holder>
     } else {
         Some(holder)
     }
+}
+
+fn is_unsized_box_part(
+    items: &Items,
+    method: &types::Item,
+    table: &types::Table,
+    ty: Ty,
+) -> bool {
+    let Head::Part(part_idx) = table.head_at(ty) else {
+        return false;
+    };
+    let unsized_box = unsized_ids::unsized_box();
+    let Some(ub_item) = items.find_known(unsized_box) else {
+        return false;
+    };
+    let ItemKind::Trait(ub_tr) = ub_item.kind() else {
+        return false;
+    };
+    if !matches!(
+        ub_tr.parts().get(part_idx as usize),
+        Some(types::Part::Type(name)) if name.as_str() == "Boxed"
+    ) {
+        return false;
+    }
+    let Some(&mut_cur) = table.children_at(ty).first() else {
+        return false;
+    };
+    let mut cur = mut_cur;
+    let mut path = base::SmallVec::<u32>::new();
+    while let Head::Part(idx) = table.head_at(cur) {
+        path.push(idx);
+        let Some(&next) = table.children_at(cur).first() else {
+            return false;
+        };
+        cur = next;
+    }
+    let Head::Parameter(param_idx) = table.head_at(cur) else {
+        return false;
+    };
+    let Some(&types::Parameter::Witness(mut bound)) =
+        method.generics().parameters().get(param_idx as usize)
+    else {
+        return false;
+    };
+    let mut bound_table = method.own_table();
+    while let Some(sub_idx) = path.pop() {
+        if !bound_table.has(bound) {
+            return false;
+        }
+        let Head::Bound { trait_id, .. } = bound_table.head_at(bound) else {
+            return false;
+        };
+        let Some(tr_item) = items.find_known(trait_id) else {
+            return false;
+        };
+        let ItemKind::Trait(tr) = tr_item.kind() else {
+            return false;
+        };
+        let Some(&types::Part::Witness(sub_bound)) = tr.parts().get(sub_idx as usize) else {
+            return false;
+        };
+        bound = sub_bound;
+        bound_table = tr_item.own_table();
+    }
+    bound_table.has(bound)
+        && matches!(bound_table.head_at(bound), Head::Bound { trait_id, .. } if trait_id == unsized_box)
 }
 
 fn is_in_dyn_impl(items: &Items, method: Method) -> bool {
