@@ -1295,6 +1295,11 @@ fn only(request: &Request, program: Program) -> Result<Program, String> {
     out.invariants.retain(|c| kept(&c.name));
     out.lemmas.retain(|c| kept(&c.name));
     out.transitions.retain(|c| kept(&c.name));
+    for claim in out.invariants.iter_mut().chain(&mut out.lemmas).chain(&mut out.transitions) {
+        if let Some(by) = &mut claim.by {
+            by.retain(|n| kept(n));
+        }
+    }
     out.acceptances.retain(|a| kept(&a.claim) || BUILT_IN.contains(&a.claim.as_str()));
     if out.invariants.is_empty() && out.lemmas.is_empty() && out.transitions.is_empty() {
         let Some(mut stand_in) = first else { return Ok(out) };

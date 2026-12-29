@@ -217,6 +217,15 @@ pub struct Goal<'a> {
     /// Proved by an earlier run of the same program (`--assume`): a hypothesis like the others,
     /// with the same reading of its arithmetic, that this run does not prove again.
     pub given: bool,
+    /// The only claims that its proof may use beside itself and the helper facts, if it says so.
+    pub by: Option<&'a [String]>,
+}
+
+impl Goal<'_> {
+    /// Whether its proof may use `other`.
+    pub fn may_use(&self, other: &Goal<'_>) -> bool {
+        other.helper || other.name == self.name || self.by.is_none_or(|by| by.iter().any(|n| n == other.name))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -532,6 +541,26 @@ struct Heard {
     overflow: Overflow,
     /// Each goal with the cells at which it was read.
     goals: Vec<(usize, Vec<T>, Claim)>,
+}
+
+/// Which claims are read as hypotheses.
+#[derive(Clone, Copy)]
+enum Among {
+    All,
+    /// All but the lemmas after this one.
+    Upto(usize),
+    /// Those that the proof of this one may use.
+    Of(usize),
+}
+
+impl Among {
+    fn has(self, goals: &[Goal<'_>], g: usize) -> bool {
+        match self {
+            Among::All => true,
+            Among::Upto(last) => g <= last || !goals[g].lemma,
+            Among::Of(claim) => goals[claim].may_use(&goals[g]),
+        }
+    }
 }
 
 /// How many states are kept: a step reads the one before it and the one after it.
@@ -998,7 +1027,7 @@ impl Search<'_, '_> {
     /// Whether the fact that `text` writes has a meaning and is true in every state of `reached`.
     fn outlives(&mut self, text: &str, reached: &States) -> Result<bool, Halt> {
         let Ok(fact) = saved::Fact::parse(text) else { return Ok(false) };
-        let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, lemma: false, helper: true, given: false };
+        let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, lemma: false, helper: true, given: false, by: None };
         let system = self.system;
         let Ok(says) = claim(system, &mut self.terms, (&system.state, None), &goal, Reading::Seen, Overflow::Wraps, (&Keys::new(), &[])) else { return Ok(false) };
         if says.partial {
@@ -1278,12 +1307,12 @@ impl Search<'_, '_> {
     /// The claims and the network at `pre`, read at the messages in `keys` and at those that they
     /// name in turn.
     fn assumed(&mut self, pre: &State, roots: &[T], keys: &mut Keys, at: &[T], overflow: Overflow) -> Result<Assumed, Halt> {
-        self.assumed_up_to(pre, roots, keys, at, overflow, None)
+        self.assumed_up_to(pre, roots, keys, at, overflow, Among::All)
     }
 
     /// Like [`Search::assumed`], optionally skipping `lemma`s after `upto` so earlier lemmas do
     /// not pay for or instantiate witnesses from later ones.
-    fn assumed_up_to(&mut self, pre: &State, roots: &[T], keys: &mut Keys, at: &[T], overflow: Overflow, upto: Option<usize>) -> Result<Assumed, Halt> {
+    fn assumed_up_to(&mut self, pre: &State, roots: &[T], keys: &mut Keys, at: &[T], overflow: Overflow, among: Among) -> Result<Assumed, Halt> {
         let system = self.system;
         let groups = system.world.mail.groups(&system.state);
         let mut known: Vec<Option<T>> = Vec::new();
@@ -1296,7 +1325,7 @@ impl Search<'_, '_> {
             members.clear();
             spilled.clear();
             for (g, goal) in self.goals.iter().enumerate() {
-                known.push(if goal.step || upto.is_some_and(|u| g > u && goal.lemma) {
+                known.push(if goal.step || !among.has(self.goals, g) {
                     None
                 } else {
                     match self.heard(pre, g, at, keys, overflow) {
@@ -1340,7 +1369,7 @@ impl Search<'_, '_> {
         for (step, case) in system.transitions.iter().zip(cases) {
             let built = self.terms.len();
             for (g, goal) in self.goals.iter().enumerate() {
-                let lens = if proving[g] { self.focus_one((step, case), g, (pool, alive), overflow, goal.lemma.then_some(g))? } else { None };
+                let lens = if proving[g] { self.focus_one((step, case), g, (pool, alive), overflow, if goal.lemma && goal.by.is_none() { Among::Upto(g) } else { Among::Of(g) })? } else { None };
                 case.focus.push(lens);
             }
             self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
@@ -1354,7 +1383,7 @@ impl Search<'_, '_> {
         g: usize,
         (pool, alive): (&[Fact], &[bool]),
         overflow: Overflow,
-        upto: Option<usize>,
+        among: Among,
     ) -> Result<Option<Lens>, Halt> {
         let system = self.system;
         let goal = &self.goals[g];
@@ -1377,7 +1406,7 @@ impl Search<'_, '_> {
         named(&self.terms, &groups, &roots, &mut keys);
         let asked = keys.clone();
         let at = self.places(&roots, &skolems);
-        let Assumed { known, members, mut network, spilled } = self.assumed_up_to(&pre, &roots, &mut keys, &at, overflow, upto)?;
+        let Assumed { known, members, mut network, spilled } = self.assumed_up_to(&pre, &roots, &mut keys, &at, overflow, among)?;
         network.extend(kept);
         if overflow == Overflow::Excluded {
             network.extend(spilled.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
@@ -1396,7 +1425,7 @@ impl Search<'_, '_> {
         }
         let mut stated = Vec::new();
         for (e, earlier) in self.goals[..g].iter().enumerate() {
-            stated.push(if earlier.lemma {
+            stated.push(if earlier.lemma && goal.may_use(earlier) {
                 Some(self.heard(&step.next, e, &at, &keys, overflow)?.holds)
             } else {
                 None
@@ -1412,9 +1441,20 @@ impl Search<'_, '_> {
         Ok(Some(Lens { keys, claim: Some(says), known, stated, said, network }))
     }
 
+    /// Which of the claims `proving` the proof of claim `g` may use.
+    fn usable(&self, g: usize, proving: &[bool]) -> Vec<bool> {
+        proving.iter().zip(self.goals).map(|(p, other)| *p && self.goals[g].may_use(other)).collect()
+    }
+
+    /// Whether claims `g` and `h` may use the same claims, so that one solver holds them for both.
+    fn alike(&self, g: usize, h: usize) -> bool {
+        self.goals[g].by.is_none() && self.goals[h].by.is_none()
+    }
+
     /// What claim `g` is judged against: everything that holds before the step, the guesses after
     /// it, and the lemmas after it that come before the claim and are not `lost`.
     fn against(&self, case: &Case, g: usize, alive: &[bool], proving: &[bool], lost: &BTreeSet<usize>) -> Vec<T> {
+        let proving = &self.usable(g, proving)[..];
         let Some(Some(lens)) = case.focus.get(g) else {
             let mut out = self.hypotheses(case, case.given.clone(), alive, proving);
             out.extend(self.after(case, alive, proving, self.covers[g].is_none()));
@@ -1862,8 +1902,9 @@ impl Search<'_, '_> {
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
             let mut declared = Set::default();
             let mut ready = false;
-            let settled = self.after(if n == 0 { start } else { &cases[n - 1] }, alive, proving, true);
             let mut told = false;
+            // The claim whose hypotheses the solver holds.
+            let mut held: Option<usize> = None;
             let order = self.order(if n == 0 { start } else { &cases[n - 1] });
             // The claims that were asked about at once, and those of them that hold.
             let (mut grouped, mut sure) = (BTreeSet::new(), BTreeSet::new());
@@ -1878,15 +1919,15 @@ impl Search<'_, '_> {
                 // It fails only if nothing but what the proof looks at counts.
                 let mut unfound = false;
                 let verdict = if case.lens(g).is_some() {
-                    (ready, told) = (false, false);
+                    (ready, told, held) = (false, false, None);
                     let lost: BTreeSet<usize> = out.keys().copied().collect();
                     let others = self.against(case, g, alive, proving, &lost);
                     let (mut verdict, mut used) = self.focused(&mut z3, case, g, &others)?;
                     // A lemma focused only on earlier lemmas falls back to mutual induction if needed.
-                    if verdict != Verdict::Unsat && goal.lemma && self.goals[g + 1..].iter().any(|h| h.lemma) {
+                    if verdict != Verdict::Unsat && goal.lemma && goal.by.is_none() && self.goals[g + 1..].iter().any(|h| h.lemma) {
                         if let Some(step) = step {
                             let built = self.terms.len();
-                            if let Some(wide) = self.focus_one((step, &mut cases[n - 1]), g, (pool, alive), overflow, None)? {
+                            if let Some(wide) = self.focus_one((step, &mut cases[n - 1]), g, (pool, alive), overflow, Among::All)? {
                                 self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
                                 cases[n - 1].focus[g] = Some(wide);
                                 let case = &cases[n - 1];
@@ -1899,6 +1940,10 @@ impl Search<'_, '_> {
                     self.rested.extend(used.map(|used| ((n, g), used)));
                     verdict
                 } else {
+                    if held.is_some_and(|h| h != g && !self.alike(g, h)) {
+                        (ready, told) = (false, false);
+                    }
+                    held = Some(g);
                     if !ready {
                         let lost = out.keys().copied().collect();
                         let hypotheses = self.against(case, g, alive, proving, &lost);
@@ -1908,12 +1953,12 @@ impl Search<'_, '_> {
                         ready = true;
                     }
                     if !told && self.covers[g].is_none() {
-                        self.assume(&mut z3, &settled, &mut declared)?;
+                        self.assume(&mut z3, &self.after(case, alive, &self.usable(g, proving), true), &mut declared)?;
                         told = true;
                     }
                     if grouped.insert(g) {
                         let open = |h: &usize| proving[*h] && !out.contains_key(h) && case.claims[*h].is_some_and(|t| self.terms.as_bool(t) != Some(true));
-                        let like = |h: &usize| case.lens(*h).is_none() && self.covers[*h].is_none() == self.covers[g].is_none();
+                        let like = |h: &usize| (*h == g || self.alike(g, *h)) && case.lens(*h).is_none() && self.covers[*h].is_none() == self.covers[g].is_none();
                         let all: Vec<usize> = order.iter().copied().filter(|h| open(h) && like(h)).collect();
                         sure.extend(self.together(&mut z3, case, &all, &mut declared)?);
                         grouped.extend(all);
@@ -1965,6 +2010,9 @@ impl Search<'_, '_> {
                     }
                 };
                 if let Some(failure) = failure {
+                    if super::solver::tracing() {
+                        eprintln!("danger prove: open: `{}`: {}", goal.name, failure.reason);
+                    }
                     if !failure.reason.starts_with("z3 gave up") {
                         at.insert(g, n);
                     }
@@ -2140,20 +2188,27 @@ impl Search<'_, '_> {
                 self.open_ahead(&all[n..], &open, alive, proving);
             }
             let hypotheses = self.risked(risk, alive, proving);
-            z3.reset()?;
+            let few = !system.world.mail.families.is_empty();
             let mut declared = Set::default();
-            self.assume(&mut z3, &hypotheses, &mut declared)?;
+            if !few {
+                z3.reset()?;
+                self.assume(&mut z3, &hypotheses, &mut declared)?;
+            }
             for site in risk.sites.iter().chain(&risk.case.spilled) {
                 if open.contains(&(site.line, site.kind)) {
                     continue;
                 }
                 let safe = self.terms.not(site.when);
-                match self.refute(&mut z3, &[safe], &mut declared) {
+                let verdict = if few { self.averted(&mut z3, risk, &hypotheses, safe) } else { self.refute(&mut z3, &[safe], &mut declared) };
+                match verdict {
                     Ok(Verdict::Unsat) => {}
                     Ok(_) | Err(Halt::Work) => drop(open.insert((site.line, site.kind))),
+                    Err(Halt::Failed(why)) if super::solver::died(&why) => drop(open.insert((site.line, site.kind))),
                     Err(halt) => return Err(halt),
                 }
-                z3.send("(pop)\n")?;
+                if !few {
+                    z3.send("(pop)\n")?;
+                }
             }
         }
         self.solvers.lock().unwrap().push(z3);

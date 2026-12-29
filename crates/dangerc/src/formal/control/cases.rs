@@ -231,7 +231,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             let given = assumed(&system, &mut terms, &system.state, &goals, &alive)?;
             for cover in &plan.covers {
                 let tokens = predicate(&cover.outside);
-                let goal = Goal { name: "cover", line: cover.line, expr: &tokens, step: false, lemma: false, helper: true, given: false };
+                let goal = Goal { name: "cover", line: cover.line, expr: &tokens, step: false, lemma: false, helper: true, given: false, by: None };
                 let outside = infer::claim(&system, &mut terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
                 let inside = terms.not(outside.holds);
                 let mut all = given.clone();
@@ -433,7 +433,7 @@ fn unassumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goa
     let left = LEFT.get().into_iter().flatten().map(|(name, line, expr)| (name.as_str(), *line, expr, Left::Out));
     let broken = goals.iter().zip(alive).filter(|(_, a)| !**a).map(|(g, _)| (g.name, g.line, g.expr, Left::Broken));
     for (name, line, expr, why) in left.chain(broken).take(RESCUERS) {
-        let goal = Goal { name, line, expr, step: false, lemma: true, helper: false, given: false };
+        let goal = Goal { name, line, expr, step: false, lemma: true, helper: false, given: false, by: None };
         let c = infer::claim(system, terms, (state, None), &goal, Reading::Assume(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
         let mut holds = vec![c.holds];
         holds.extend(c.overflows.iter().map(|s| terms.not(s.when)));
@@ -445,7 +445,7 @@ fn unassumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goa
 fn assumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goal<'_>], alive: &[bool]) -> Result<Vec<T>, String> {
     let mut out = system.shape.clone();
     for (name, line, expr) in EXTRA.get().into_iter().flatten() {
-        let goal = Goal { name, line: *line, expr, step: false, lemma: true, helper: false, given: false };
+        let goal = Goal { name, line: *line, expr, step: false, lemma: true, helper: false, given: false, by: None };
         let c = infer::claim(system, terms, (state, None), &goal, Reading::Assume(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
         out.push(c.holds);
     }
@@ -479,7 +479,7 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
         let mut terms = Terms::default();
         let system = built(base, selected, &mut terms)?;
         let given = assumed(&system, &mut terms, &system.state, goals, alive)?;
-        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false };
+        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None };
         let c = infer::claim(&system, &mut terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
         let mut all = given;
         all.extend(c.overflows.iter().map(|s| terms.not(s.when)));

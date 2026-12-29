@@ -55,6 +55,37 @@ fn refused(source: &str, line: u32, what: &str) {
     }
 }
 
+/// What a claim names after `by` is all that its proof may use, and two that name each other are proved
+/// together or not at all.
+#[test]
+fn a_claim_rests_on_what_it_names() {
+    if !live_z3() {
+        return;
+    }
+    let program = |x: &str, y: &str, step: &str| {
+        format!(
+            "enum M {{ Go {{ n: u64 }} }}\naux x: u64 = 0;\naux y: u64 = 0;\n\
+             proc a {{ for k in 0..3 {{ send to b: M::Go {{ n: 1 }}; }} }}\n\
+             proc b daemon mailbox<M> {{ loop {{ receive {{ M::Go {{ n }} => {{ aux {{ {step} }} }} }} }} }}\n\
+             invariant one{x}: x == 0;\ninvariant two{y}: y == 0;"
+        )
+    };
+    let swap = "let old = x; x = y; y = old;";
+    let settled = |x: &str, y: &str, step: &str| {
+        let source = program(x, y, step);
+        let program = model(&source);
+        let job = Job { search: super::Effort::None, seeds: Some(&super::Seeds::default()), ..Job::new("test", &program, &[], BUDGET) };
+        prove(&job).is_ok_and(|report| report.proved)
+    };
+    assert!(settled("", "", swap) && settled(" by two", " by one", swap));
+    assert!(!settled(" by ()", " by one", swap) && !settled(" by two", " by ()", swap));
+    assert!(!settled(" by two", " by one", "x = x.wrapping_add(n);"));
+    let unknown = parser::parse(lexer::lex(&program(" by three", "", swap)).unwrap()).unwrap_err();
+    assert!(unknown.message.contains("`one` rests on `three`, which is no invariant or lemma beside it"), "{}", unknown.message);
+    let itself = parser::parse(lexer::lex(&program(" by one", "", swap)).unwrap()).unwrap_err();
+    assert!(itself.message.contains("write `by ()` for nothing else"), "{}", itself.message);
+}
+
 /// The attempts at the built-in claims take the declared ones for granted only if they were proved
 /// without the absence of an overflow or a panic, and with no other param held.
 #[test]

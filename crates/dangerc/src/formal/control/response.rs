@@ -190,7 +190,7 @@ fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[Str
 
 fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unwrapped: bool, holds: &dyn Fn(&str) -> bool) -> Option<Finding> {
     let (program, sure) = (all.job.program, lex("true").ok()?);
-    let mine = Goal { name: &property.name, line: promise.line, expr: &sure, step: false, lemma: false, helper: false, given: false };
+    let mine = Goal { name: &property.name, line: promise.line, expr: &sure, step: false, lemma: false, helper: false, given: false, by: None };
     let goals: Vec<Goal<'_>> = all.goals.iter().filter(|g| (g.lemma || holds(g.name)) && !g.step).copied().chain([mine]).collect();
     let pins = all.pins.params.clone();
     let every: Vec<String> = program.params.iter().map(|p| p.name.clone()).collect();
@@ -277,7 +277,7 @@ fn together(found: Vec<Finding>, property: &Property, program: &Program) -> Opti
 }
 
 fn one(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, claim: &Tokens, holds: &dyn Fn(&str) -> bool) -> Option<Finding> {
-    let mine = Goal { name: &property.name, line: promise.line, expr: claim, step: false, lemma: false, helper: false, given: false };
+    let mine = Goal { name: &property.name, line: promise.line, expr: claim, step: false, lemma: false, helper: false, given: false, by: None };
     let beside: Vec<Goal<'_>> = all.goals.iter().filter(|g| holds(g.name) && !g.step).copied().chain([mine]).collect();
     let pins = all.pins.params.clone();
     let mut turns: Vec<(&[String], &[Goal<'_>])> = vec![(&[], &beside)];

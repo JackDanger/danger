@@ -294,7 +294,9 @@ millions of states in each atomicity mode, which takes minutes.
 
 **What a pass here means.** With 3 acceptors, 2 proposers and the `model` block's rounds, every
 interleaving and every timeout refines `Consensus`. power.md marks refinement as checked within
-the model: no proof covers other sizes.
+the model. `danger prove examples/paxos.dg` proves `agreement` for every number of rounds, still with 3
+acceptors and 2 proposers. The lemmas of the file are that proof, and each names after `by` what it
+rests on.
 
 ## 5. Memory orderings: `mpmc_queue.dg`
 

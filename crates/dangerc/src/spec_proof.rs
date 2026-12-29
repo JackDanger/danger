@@ -242,6 +242,9 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
     out.shared = made.shared;
     out.invariants = made.invariants;
     out.lemmas = made.lemmas;
+    for claim in out.invariants.iter_mut().chain(&mut out.lemmas) {
+        claim.by = spec.invariants.iter().chain(&spec.lemmas).find(|c| c.name == claim.name).and_then(|c| c.by.clone());
+    }
     out.rust_items.extend(made.rust_items);
     out.auxes.clear();
     out.transitions.clear();

@@ -3,7 +3,7 @@
 
 
 use super::super::solver::{number, Ask, Halt, Solver, Verdict};
-use super::super::term::{Scalar, Set, Sort, Terms, Value, T};
+use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
 use super::Search;
 
 /// How many values a claim's arbitrary value may take for a hard question to be split by them, and
@@ -61,8 +61,10 @@ impl Search<'_, '_> {
         left.retain(|t| !own.contains(t));
         let first = [parts(&self.terms, stated).into_iter().collect(), parts(&self.terms, lemmas).into_iter().collect()];
         for part in parts(&self.terms, &[claim]) {
-            if self.pursued(z3, &mut used, &mut left, &first, part, skolems)? {
-                continue;
+            match self.pursued(z3, &mut used, &mut left, &first, part, skolems)? {
+                Verdict::Unsat => continue,
+                Verdict::Sat => return Ok((Verdict::Sat, None)),
+                Verdict::Unknown => {}
             }
             let all: Vec<T> = known.iter().chain(others).copied().collect();
             let verdict = self.follow(z3, &all, &[part], Ask::Full)?;
@@ -75,8 +77,9 @@ impl Search<'_, '_> {
     }
 
     /// Whether a few hypotheses prove `claim`. They stay in `used`, since they may serve again. A
-    /// question that is hard as a whole is split into cases.
-    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: &[T]) -> Result<bool, Halt> {
+    /// question that is hard as a whole is split into cases. `Sat` says that some state agrees with
+    /// every hypothesis and not with the claim, and `Unknown` that all have to be asked at once.
+    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: &[T]) -> Result<Verdict, Halt> {
         let mut cases = vec![Vec::new()];
         let mut whole = true;
         let mut rounds = 0;
@@ -93,25 +96,30 @@ impl Search<'_, '_> {
                     whole = false;
                     continue;
                 }
-                Verdict::Unknown => return Ok(false),
+                Verdict::Unknown => return Ok(Verdict::Unknown),
                 Verdict::Sat => {}
             }
-            let gained = self.contradicted(z3, &declared, left, first)?;
+            let (gained, mut env) = self.contradicted(z3, &declared, left, first)?;
             rounds += 1;
-            if gained.is_empty() || rounds > ROUNDS {
-                return Ok(false);
+            if gained.is_empty() {
+                let mut holds = |t: &T| self.terms.word(*t, &mut env, &mut Value::zero) != 0;
+                let agrees = used.iter().chain(case).all(&mut holds) && !holds(&claim);
+                return Ok(if agrees { Verdict::Sat } else { Verdict::Unknown });
+            }
+            if rounds > ROUNDS {
+                return Ok(Verdict::Unknown);
             }
             left.retain(|t| !gained.contains(t));
             let from = used.len();
             used.extend(gained);
             used[from..].sort_unstable();
         }
-        Ok(true)
+        Ok(Verdict::Unsat)
     }
 
-    /// Some of `left` that are false in the solver's counterexample. What lemmas say after the step
+    /// Some of `left` that are false in the solver's counterexample, and that state. What lemmas say after the step
     /// comes first, since a claim often follows from that alone, and then lemmas and small ones.
-    fn contradicted(&self, z3: &mut Solver, declared: &Set, left: &[T], [stated, lemmas]: &[Set; 2]) -> Result<Set, Halt> {
+    fn contradicted(&self, z3: &mut Solver, declared: &Set, left: &[T], [stated, lemmas]: &[Set; 2]) -> Result<(Set, Env), Halt> {
         let leaves = self.terms.leaves(declared);
         let names: Vec<String> = leaves.iter().map(|t| self.terms.text(*t)).collect();
         let values = z3.values(&names)?;
@@ -127,12 +135,12 @@ impl Search<'_, '_> {
         broken.sort_unstable();
         let after: Set = broken.iter().filter(|(_, t)| stated.contains(t)).take(STATED).map(|(_, t)| *t).collect();
         if !after.is_empty() {
-            return Ok(after);
+            return Ok((after, env));
         }
         let before = broken.iter().filter(|(_, t)| lemmas.contains(t)).take(STATED);
         let small = broken.iter().filter(|(size, t)| *size <= SMALL && !lemmas.contains(t)).take(GAINED);
         let gained: Set = before.chain(small).map(|(_, t)| *t).collect();
-        Ok(if gained.is_empty() { broken.iter().take(LARGE).map(|(_, t)| *t).collect() } else { gained })
+        Ok((if gained.is_empty() { broken.iter().take(LARGE).map(|(_, t)| *t).collect() } else { gained }, env))
     }
 
     /// The cases of `skolems` that can take only a few values, such as the index of a process.

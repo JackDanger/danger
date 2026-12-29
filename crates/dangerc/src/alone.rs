@@ -203,7 +203,7 @@ fn claims(program: &Program) -> (Alone, Program, Vec<Open>) {
             }
             Some(terms) => {
                 let expr = |text: &str| sugar::quantify(&sugar::toks(text, 1)).expect("a claim is well formed");
-                let all = terms.iter().enumerate().map(|(k, text)| Invariant { name: format!("__dg_alone_{}_{k}", item.name), expr: expr(text), when: Vec::new() });
+                let all = terms.iter().enumerate().map(|(k, text)| Invariant { name: format!("__dg_alone_{}_{k}", item.name), expr: expr(text), when: Vec::new(), by: None });
                 let first = invariants.len();
                 invariants.extend(all);
                 let names = invariants[first..].iter().map(|i| i.name.clone()).collect();

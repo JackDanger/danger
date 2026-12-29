@@ -44,6 +44,8 @@ at the end.
 | `machine NAME[i in LO..HI] MODIFIERS { .. }` | A P-style state machine |
 | `invariant NAME: EXPR;` | Holds in every reachable state |
 | `invariant [VARIANT, !VARIANT] NAME: EXPR;` | The same, claimed only while the first variant is on and the second off. A `transition` takes brackets too |
+| `lemma NAME: EXPR;` | A helper invariant: `danger prove` proves it, and proves the other claims with its help |
+| `lemma NAME by A, B: EXPR;` | The same, proved from these claims alone, or from no other for `by ()`. An `invariant` and a `transition` take `by` too. See [Induction](formal-induction.md) |
 | `transition NAME: EXPR;` | Holds across every step: bare names are the state after the step, `old.NAME` the state before |
 | `property NAME [for i in DOMAIN]: TEMPORAL;` | A liveness property, one instance per `i` with `for` |
 | `spec NAME { .. }` | An abstract transition system, TLA+-style |

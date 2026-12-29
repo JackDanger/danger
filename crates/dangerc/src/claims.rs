@@ -884,6 +884,15 @@ pub(crate) fn distinct(program: &Program) -> Result<()> {
             return Err(Error::at(line, format!("`{}` is claimed by `{name}`, which is no `variant` of this program", claim.name)));
         }
     }
+    let own = (&program.invariants, &program.lemmas);
+    for (n, (invariants, lemmas)) in [own].into_iter().chain(program.specs.iter().map(|s| (&s.invariants, &s.lemmas))).enumerate() {
+        for claim in invariants.iter().chain(lemmas).chain(program.transitions.iter().filter(|_| n == 0)) {
+            if let Some(missing) = claim.by.iter().flatten().find(|n| !invariants.iter().chain(lemmas).any(|c| c.name == **n)) {
+                let line = first(&claim.expr).unwrap_or(1);
+                return Err(Error::at(line, format!("`{}` rests on `{missing}`, which is no invariant or lemma beside it", claim.name)));
+            }
+        }
+    }
     let claims = declared(program, None);
     for (k, accept) in program.acceptances.iter().enumerate() {
         // `danger audit` answers for these two: a break it makes, and a variant no `expect` runs.

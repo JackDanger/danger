@@ -605,7 +605,8 @@ impl Telling {
         }
         out.push_str("}\n");
         for (k, claim) in self.claims.iter().enumerate() {
-            writeln!(out, "invariant c{k}: {};", claim.text(0)).unwrap();
+            let by = named(k, self.claims.len(), out.len());
+            writeln!(out, "invariant c{k}{by}: {};", claim.text(0)).unwrap();
         }
         out
     }
@@ -743,5 +744,14 @@ impl Telling {
             }
         }
         out
+    }
+}
+
+/// What claim `n` of `count` names after `by`. Half of them name nothing, so that each may use every other.
+fn named(n: usize, count: usize, written: usize) -> String {
+    match (written + n) % 4 {
+        0 if count > 1 => format!(" by c{}", (n + 1) % count),
+        1 => " by ()".into(),
+        _ => String::new(),
     }
 }

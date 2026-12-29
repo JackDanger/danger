@@ -51,7 +51,7 @@ pub(super) fn in_order(program: &Program, selected: &[String]) -> Option<Program
     let line = program.invariants.iter().find_map(|c| c.expr.first()).map_or(1, |t| t.line);
     for (k, text) in texts.iter().enumerate() {
         let name = if k == 0 { CLAIM.to_owned() } else { format!("{CLAIM}_{}", k + 1) };
-        copy.invariants.insert(k, Invariant { name, expr: crate::sugar::quantify(&crate::sugar::toks(text, line)).ok()?, when: Vec::new() });
+        copy.invariants.insert(k, Invariant { name, expr: crate::sugar::quantify(&crate::sugar::toks(text, line)).ok()?, when: Vec::new(), by: None });
     }
     Some(copy)
 }

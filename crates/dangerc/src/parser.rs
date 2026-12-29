@@ -1219,12 +1219,12 @@ impl Parser {
         let expr = quantify(&self.until(&[";"])?)?;
         self.expect(";")?;
         Ok(match over {
-            None => vec![Invariant { name, expr, when: Vec::new() }],
+            None => vec![Invariant { name, expr, when: Vec::new(), by: None }],
             Some((var, values)) => values
                 .into_iter()
                 .map(|k| {
                     let expr = expr.iter().map(|t| if t.is_ident() && t.text == var { Token { kind: Kind::Literal, text: k.to_string(), line: t.line } } else { t.clone() }).collect();
-                    Invariant { name: format!("{name}[{k}]"), expr, when: Vec::new() }
+                    Invariant { name: format!("{name}[{k}]"), expr, when: Vec::new(), by: None }
                 })
                 .collect(),
         })
@@ -1232,10 +1232,34 @@ impl Parser {
 
     fn named_predicate(&mut self) -> Result<Invariant> {
         let name = self.ident()?;
+        let by = if self.eat("by") { Some(self.supports(&name)?) } else { None };
         self.expect(":")?;
         let expr = quantify(&self.until(&[";"])?)?;
         self.expect(";")?;
-        Ok(Invariant { name, expr, when: Vec::new() })
+        Ok(Invariant { name, expr, when: Vec::new(), by })
+    }
+
+    /// The claims after `by`, or `()` for none.
+    fn supports(&mut self, claim: &str) -> Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        if self.eat("(") {
+            self.expect(")")?;
+            return Ok(out);
+        }
+        loop {
+            let line = self.line();
+            let name = self.ident()?;
+            if name == claim {
+                return Err(Error::at(line, format!("the proof of `{claim}` may always use `{claim}` before the step: leave it out, or write `by ()` for nothing else")));
+            }
+            if out.contains(&name) {
+                return Err(Error::at(line, format!("`{name}` stands twice after `by`")));
+            }
+            out.push(name);
+            if !self.eat(",") {
+                return Ok(out);
+            }
+        }
     }
 
     /// The same behind `[VARIANT, !VARIANT]`, if that stands there.
@@ -1266,7 +1290,7 @@ impl Parser {
             expr.extend(crate::lexer::lex(")")?);
             let line = expr.iter().map(|t| t.line).max().unwrap_or(line);
             expr.iter_mut().filter(|t| t.line <= 1).for_each(|t| t.line = line);
-            claim = Invariant { name: claim.name, expr, when };
+            claim = Invariant { name: claim.name, expr, when, by: claim.by };
         }
         Ok(claim)
     }

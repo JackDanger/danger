@@ -4,7 +4,7 @@
 //! same questions in its own order, charges the same work and decides alone, so no outcome depends
 //! on what was asked here or on whether it was asked in time.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
@@ -38,6 +38,13 @@ pub(super) struct Risk<'r> {
     pub sites: &'r [Site],
 }
 
+/// One place where a step may overflow or panic, and what says that it does not.
+struct Spot<'r> {
+    risk: &'r Risk<'r>,
+    at: (u32, Kind),
+    safe: super::T,
+}
+
 impl Search<'_, '_> {
     /// In which order the claims of `case` are asked: first those that share hypotheses.
     pub(super) fn order(&self, case: &Case) -> Vec<usize> {
@@ -52,7 +59,9 @@ impl Search<'_, '_> {
         for (place, case) in checked.all.iter().enumerate().skip(from) {
             let open = |g: &usize| checked.proving[*g] && case.claims[*g].is_some_and(|t| self.terms.as_bool(t) != Some(true));
             let (apart, together): (Vec<usize>, Vec<usize>) = self.order(case).into_iter().filter(open).partition(|g| case.lens(*g).is_some());
+            let (own, together): (Vec<usize>, Vec<usize>) = together.into_iter().partition(|g| self.goals[*g].by.is_some());
             errands.extend((!together.is_empty()).then_some(Errand { place, goals: together }));
+            errands.extend(own.into_iter().map(|g| Errand { place, goals: vec![g] }));
             errands.extend(apart.into_iter().map(|g| Errand { place, goals: vec![g] }));
         }
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(errands.len());
@@ -99,6 +108,14 @@ impl Search<'_, '_> {
         self.hypotheses(risk.case, risk.when.iter().chain(&self.system.shape).copied().collect(), alive, proving)
     }
 
+    /// Whether a step keeps clear of an overflow or panic, which `safe` says. A few of the `hypotheses`
+    /// usually tell.
+    pub(super) fn averted(&mut self, z3: &mut Solver, risk: &Risk<'_>, hypotheses: &[super::T], safe: super::T) -> Result<Verdict, Halt> {
+        let known: Vec<super::T> = risk.when.iter().chain(&self.system.shape).copied().collect();
+        let lemmas: Vec<super::T> = risk.case.known.iter().flatten().copied().collect();
+        Ok(self.judged(z3, &Question { known: &known, others: hypotheses, stated: &[], lemmas: &lemmas, claim: safe, skolems: &[] })?.0)
+    }
+
     /// Asks whether each step in `all` can overflow or panic, as if none did. `open` are the places
     /// known to.
     pub(super) fn open_ahead(&self, all: &[Risk<'_>], open: &BTreeSet<(u32, Kind)>, alive: &[bool], proving: &[bool]) {
@@ -106,12 +123,17 @@ impl Search<'_, '_> {
         let mut own = self.apart(&meter);
         let mut open = open.clone();
         let mut errands: Vec<(&Risk<'_>, Vec<super::T>)> = Vec::new();
+        let mut spots: Vec<Spot<'_>> = Vec::new();
         for risk in all {
             open.extend(risk.case.presumed.iter().map(|s| (s.line, s.kind)));
             let sites = risk.sites.iter().chain(&risk.case.spilled).filter(|s| !open.contains(&(s.line, s.kind)));
             // In the order in which the check makes these terms, which their names tell.
-            let safe: Vec<super::T> = sites.map(|s| own.terms.not(s.when)).collect();
+            let safe: Vec<super::T> = sites.clone().map(|s| own.terms.not(s.when)).collect();
+            spots.extend(sites.zip(&safe).map(|(s, safe)| Spot { risk, at: (s.line, s.kind), safe: *safe }));
             errands.extend((!safe.is_empty()).then_some((risk, safe)));
+        }
+        if !self.system.world.mail.families.is_empty() {
+            return own.spots_ahead(spots, alive, proving);
         }
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(errands.len());
         if workers < 2 {
@@ -129,6 +151,34 @@ impl Search<'_, '_> {
                         for t in safe {
                             own.refute(&mut z3, &[*t], &mut declared)?;
                             z3.send("(pop)\n")?;
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        });
+    }
+
+    /// The same for steps with messages, where each question starts from few hypotheses. One process
+    /// that may fail at a line leaves the line open, so each line is asked about once before any twice.
+    fn spots_ahead(&self, spots: Vec<Spot<'_>>, alive: &[bool], proving: &[bool]) {
+        let mut seen: BTreeMap<(u32, Kind), usize> = BTreeMap::new();
+        let mut turns: Vec<(usize, Spot<'_>)> = spots.into_iter().map(|s| (*seen.entry(s.at).and_modify(|n| *n += 1).or_default(), s)).collect();
+        turns.sort_by_key(|(turn, _)| *turn);
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(turns.len());
+        let (next, open) = (AtomicUsize::new(0), Mutex::new(BTreeSet::new()));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| -> Result<(), Halt> {
+                    let mut own = self.apart(self.meter);
+                    let mut z3 = own.solver()?;
+                    while let Some((_, spot)) = turns.get(next.fetch_add(1, Relaxed)) {
+                        if open.lock().unwrap().contains(&spot.at) {
+                            continue;
+                        }
+                        let hypotheses = own.risked(spot.risk, alive, proving);
+                        if own.averted(&mut z3, spot.risk, &hypotheses, spot.safe)? != Verdict::Unsat {
+                            open.lock().unwrap().insert(spot.at);
                         }
                     }
                     Ok(())
@@ -169,7 +219,7 @@ impl Search<'_, '_> {
         for &g in &errand.goals {
             let Some(claim) = case.claims[g].filter(|_| failed[g].load(Relaxed) >= errand.place) else { continue };
             if self.covers[g].is_none() && !std::mem::replace(&mut told, true) {
-                self.assume(z3, &self.after(case, alive, proving, true), &mut declared)?;
+                self.assume(z3, &self.after(case, alive, &self.usable(g, proving), true), &mut declared)?;
             }
             self.doubt(z3, &[claim], &mut declared)?;
             if z3.seems(meter)? == Some(Verdict::Sat) {
@@ -199,7 +249,7 @@ impl Search<'_, '_> {
                     self.assume(z3, &hypotheses, &mut declared)?;
                 }
                 if self.covers[g].is_none() && !std::mem::replace(&mut told, true) {
-                    self.assume(z3, &self.after(case, alive, proving, true), &mut declared)?;
+                    self.assume(z3, &self.after(case, alive, &self.usable(g, proving), true), &mut declared)?;
                 }
                 if grouped.insert(g) {
                     let like: Vec<usize> = open.iter().copied().filter(|h| self.covers[*h].is_none() == self.covers[g].is_none()).collect();

@@ -145,8 +145,193 @@ proc proposer[p in 0..PROPOSERS] mailbox<Reply> {
     }
 }
 
-invariant agreement: chosen.len() <= 1;
-invariant every_proposer_tries: forall p in 0..PROPOSERS { !proposer[p].done() || proposer[p].ballot > 0 };
+// The proof that `agreement` holds at every number of rounds: `danger prove examples/paxos.dg`. Each
+// lemma names after `by` all that it rests on.
+
+// What an acceptor promised and voted for.
+lemma fresh by ():
+    forall a in 0..ACCEPTORS {
+        !acceptor[a].at("start") || (acceptor[a].promised == 0 && acceptor[a].accepted.is_none())
+    };
+lemma accepted_promised by fresh:
+    forall a in 0..ACCEPTORS {
+        match acceptor[a].accepted { Some((b, _)) => b <= acceptor[a].promised, None => true }
+    };
+lemma vote_told by ():
+    votes.iter().all(|(b, v, _)| sent(Request::Accept { ballot: *b, value: *v } to acceptor));
+lemma vote_promised by fresh: votes.iter().all(|(b, _, a)| *b <= acceptor[*a].promised);
+lemma vote_kept by fresh, accepted_promised:
+    votes.iter().all(|(b, _, a)| {
+        match acceptor[*a].accepted { Some((last, _)) => *b <= last, None => false }
+    });
+lemma accepted_voted by fresh:
+    forall a in 0..ACCEPTORS {
+        match acceptor[a].accepted { Some((b, v)) => votes.contains(&(b, v, a)), None => true }
+    };
+lemma promising by fresh, accepted_promised:
+    forall a in 0..ACCEPTORS {
+        !acceptor[a].at("send to proposer : Reply::Promise { ballot, accepted }")
+            || (acceptor[a].ballot == acceptor[a].promised && match acceptor[a].accepted { Some((b, _)) => b < acceptor[a].promised, None => true })
+    };
+lemma promise_kept by fresh, accepted_promised, promising, vote_kept, accepted_voted, vote_promised:
+    forall Reply::Promise { ballot, accepted } from acceptor[a] in sent {
+        ballot <= acceptor[a].promised
+            && match accepted {
+                None => votes.iter().all(|(b, _, x)| *x != a || *b >= ballot),
+                Some((last, v)) => last < ballot && votes.contains(&(last, v, a)) && votes.iter().all(|(b, _, x)| *x != a || *b <= last || *b >= ballot),
+            }
+    };
+
+// Whose ballots are whose, so that one ballot has one value.
+lemma own_ballot by ():
+    forall p in 0..PROPOSERS {
+        proposer[p].at("start")
+            || proposer[p].done()
+            || proposer[p].ballot == proposer[p].round * PROPOSERS as u64 + p as u64 + 1
+    };
+lemma own_accept by own_ballot:
+    forall Request::Accept { ballot, .. } from proposer[p] in sent {
+        !proposer[p].at("start")
+            && 0 < ballot
+            && ballot <= proposer[p].ballot
+            && ballot % PROPOSERS as u64 == (p as u64 + 1) % PROPOSERS as u64
+    };
+lemma asking by own_ballot, own_accept:
+    forall Request::Accept { ballot, .. } from proposer[p] in sent {
+        !(proposer[p].at("send to acceptor[k]: Request::Prepare { ballot }")
+            || proposer[p].at("after `send to acceptor[k]: Request::Prepare { ballot }`")
+            || proposer[p].at("receive { Reply::Promise { ballot : b, accepted } if b == ballot => { promises += 1; if first_promise"))
+            || ballot < proposer[p].ballot
+    };
+lemma own_value by own_ballot, own_accept, asking:
+    forall Request::Accept { ballot, value } from proposer[p] in sent {
+        ballot != proposer[p].ballot || value == proposer[p].value
+    };
+lemma one_value by own_ballot, own_accept, asking, own_value:
+    forall Request::Accept { ballot: b, value: v } in sent {
+        forall Request::Accept { ballot: c, value: w } in sent { b != c || v == w }
+    };
+
+// A promise is made once for a ballot, and its proposer reads it at that ballot.
+lemma own_prepare by own_ballot:
+    forall Request::Prepare { ballot } from proposer[p] in sent {
+        !proposer[p].at("start")
+            && 0 < ballot
+            && ballot <= proposer[p].ballot
+            && ballot % PROPOSERS as u64 == (p as u64 + 1) % PROPOSERS as u64
+    };
+lemma own_promise by own_ballot, own_prepare, promising:
+    forall Reply::Promise { ballot, .. } to proposer[p] in sent {
+        !proposer[p].at("start")
+            && 0 < ballot
+            && ballot <= proposer[p].ballot
+            && ballot % PROPOSERS as u64 == (p as u64 + 1) % PROPOSERS as u64
+    };
+lemma promise_new by fresh, promising, promise_kept:
+    forall a in 0..ACCEPTORS {
+        !acceptor[a].at("send to proposer : Reply::Promise { ballot, accepted }")
+            || forall Reply::Promise { ballot, .. } from acceptor[x] in sent {
+                x != a || ballot < acceptor[a].promised
+            }
+    };
+lemma promise_once by promising, promise_new:
+    forall Reply::Promise { ballot, accepted } from acceptor[a] to proposer[p] in sent {
+        waiting(Reply::Promise { ballot, .. } from acceptor[a] to proposer[p]) == 0
+            || (waiting(Reply::Promise { ballot, .. } from acceptor[a] to proposer[p]) == 1 && !received(Reply::Promise { ballot, .. } from acceptor[a] to proposer[p]))
+    };
+lemma promise_unread by own_ballot, own_promise:
+    forall Reply::Promise { ballot, .. } to proposer[p] in received {
+        !(proposer[p].at("send to acceptor[k]: Request::Prepare { ballot }")
+            || proposer[p].at("after `send to acceptor[k]: Request::Prepare { ballot }`"))
+            || ballot < proposer[p].ballot
+    };
+lemma counted by own_ballot, own_promise, promise_unread, promise_once:
+    forall p in 0..PROPOSERS {
+        !proposer[p].at("receive { Reply::Promise { ballot : b, accepted } if b == ballot => { promises += 1; if first_promise")
+            || proposer[p].promises == (0..ACCEPTORS).filter(|a| received(Reply::Promise { ballot: proposer[p].ballot, .. } from acceptor[*a] to proposer[p])).count()
+    };
+lemma heard by counted, promise_once, own_promise, promise_unread:
+    forall p in 0..PROPOSERS {
+        !(proposer[p].at("send to acceptor[k]: Request::Accept { ballot, value }")
+            || proposer[p].at("after `send to acceptor[k]: Request::Accept { ballot, value }`"))
+            || (0..ACCEPTORS).filter(|a| received(Reply::Promise { ballot: proposer[p].ballot, .. } from acceptor[*a] to proposer[p])).count() >= majority()
+    };
+
+// What a proposer knows of the earlier votes once it hears from a majority.
+lemma highest by promise_unread, own_promise:
+    forall Reply::Promise { ballot, accepted } to proposer[p] in received {
+        !(proposer[p].at("receive { Reply::Promise { ballot : b, accepted } if b == ballot => { promises += 1; if first_promise")
+            || (proposer[p].at("send to acceptor[k]: Request::Accept { ballot, value }") || proposer[p].at("after `send to acceptor[k]: Request::Accept { ballot, value }`")))
+            || ballot != proposer[p].ballot
+            || accepted <= proposer[p].highest
+    };
+lemma told by fresh, own_ballot, own_promise, promise_unread, promise_kept, vote_told:
+    votes.iter().all(|(c, _, a)| {
+        (0..PROPOSERS).all(|p| {
+            !(proposer[p].at("receive { Reply::Promise { ballot : b, accepted } if b == ballot => { promises += 1; if first_promise")
+                || (proposer[p].at("send to acceptor[k]: Request::Accept { ballot, value }") || proposer[p].at("after `send to acceptor[k]: Request::Accept { ballot, value }`")))
+                || *c >= proposer[p].ballot
+                || !received(Reply::Promise { ballot: proposer[p].ballot, .. } from acceptor[*a] to proposer[p])
+                || match proposer[p].highest { Some((h, _)) => *c <= h, None => false }
+        })
+    });
+lemma highest_asked by own_ballot, promise_kept, vote_told, own_promise, highest:
+    forall p in 0..PROPOSERS {
+        !(proposer[p].at("receive { Reply::Promise { ballot : b, accepted } if b == ballot => { promises += 1; if first_promise")
+            || (proposer[p].at("send to acceptor[k]: Request::Accept { ballot, value }") || proposer[p].at("after `send to acceptor[k]: Request::Accept { ballot, value }`")))
+            || match proposer[p].highest {
+                Some((b, v)) => b < proposer[p].ballot && sent(Request::Accept { ballot: b, value: v } to acceptor),
+                None => true,
+            }
+    };
+lemma value_kept by ():
+    forall p in 0..PROPOSERS {
+        !(proposer[p].at("send to acceptor[k]: Request::Accept { ballot, value }")
+            || proposer[p].at("after `send to acceptor[k]: Request::Accept { ballot, value }`"))
+            || match proposer[p].highest { Some((_, v)) => proposer[p].value == v, None => true }
+    };
+
+// A majority has promised each ballot that a value is asked for at.
+lemma behind_ready by
+    fresh, heard, counted, promise_once, own_promise, promise_unread, promise_kept, own_ballot:
+    forall p in 0..PROPOSERS {
+        !(proposer[p].at("send to acceptor[k]: Request::Accept { ballot, value }")
+            || proposer[p].at("after `send to acceptor[k]: Request::Accept { ballot, value }`"))
+            || (0..ACCEPTORS).filter(|a| acceptor[*a].promised >= proposer[p].ballot).count() >= majority()
+    };
+lemma behind_asked by fresh, behind_ready:
+    forall Request::Accept { ballot, .. } in sent {
+        (0..ACCEPTORS).filter(|a| acceptor[*a].promised >= ballot).count() >= majority()
+    };
+
+// The heart of it: once a value is asked for at a ballot, some majority will never vote for
+// another value at an earlier one. `ready` says so of a proposer about to ask, and `safe` of
+// every request. Each needs the other at the step before.
+lemma ready by
+    vote_told, vote_promised, one_value, told, heard, highest_asked, value_kept, behind_ready,
+    behind_asked, own_ballot, fresh, promise_kept, safe:
+    forall p in 0..PROPOSERS {
+        !(proposer[p].at("send to acceptor[k]: Request::Accept { ballot, value }")
+            || proposer[p].at("after `send to acceptor[k]: Request::Accept { ballot, value }`"))
+            || forall Request::Accept { ballot: c, value: w } in sent {
+                c >= proposer[p].ballot
+                    || w == proposer[p].value
+                    || (0..ACCEPTORS).filter(|a| acceptor[*a].promised > c && !votes.contains(&(c, w, *a))).count() >= majority()
+            }
+    };
+lemma safe by
+    vote_told, vote_promised, one_value, told, heard, highest_asked, value_kept, behind_ready,
+    behind_asked, own_ballot, fresh, promise_kept, ready:
+    forall Request::Accept { ballot: b, value: v } in sent {
+        forall Request::Accept { ballot: c, value: w } in sent {
+            c >= b
+                || v == w
+                || (0..ACCEPTORS).filter(|a| acceptor[*a].promised > c && !votes.contains(&(c, w, *a))).count() >= majority()
+        }
+    };
+invariant agreement by vote_told, one_value, safe: chosen.len() <= 1;
+invariant every_proposer_tries by own_ballot:
+    forall p in 0..PROPOSERS { !proposer[p].done() || rounds_for(p) == 0 || proposer[p].ballot > 0 };
 
 spec Consensus {
     var chosen: BTreeSet<u64> = BTreeSet::new();

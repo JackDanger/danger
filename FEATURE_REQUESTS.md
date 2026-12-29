@@ -244,24 +244,23 @@ Where one does not hold yet, the gap is a request below.
   that can repeat without an interleaving point": after the `store` the proof no longer knows that
   `i` is 9. A function that loops up to a param without a limit is refused too.
   Done when both prove, or a fact about the loop does.
-- **Prove Paxos.** With topological `focus()` (and mutual-induction fallback), 22 of the inductive
-  lemmas of `examples/paxos.dg` (ballot ownership/uniqueness, `votes.iter().all(|(b, _, a)|
-  !acceptor[*a].at("start") && *b <= acceptor[*a].promised)`, `accepted_valid`, `votes_le_accepted`,
-  `promise_ballot`, `promise_no_votes`, `promise_once`, `promise_unique`, `proposer_one_promise`,
-  `proposer_two_promises`, `proposer_highest`, `accept_quorum`) now prove for unbounded
-  `ROUNDS_FIRST`/`ROUNDS_REST` at `ACCEPTORS = 3, PROPOSERS = 2`. Only the final safety lemma
-  (`safe_sent` / `safe_votes`: a lower-ballot value cannot win, with nested `forall Request::Accept`
-  and `votes.iter().all` over a majority) still spends the work limit (147 KB query reaching Z3
-  `Unknown`). Done when agreement is proved for every number of ballots, and the example has the lemmas.
 - **Prove what depends on the order of messages of one kind.** A proof keeps the order of two kinds of
   message from one sender, and lets two of one kind overtake each other. After `send Msg::Data { n: 1 };
   send Msg::Data { n: 2 }` to a default mailbox, `check` settles that 2 is not received first, and
   `--prove` does not. Done when a receiver of numbered messages is proved to see the numbers rise.
+- **Name a predicate over processes.** The lemmas of `paxos.dg` repeat `proposer[p].at("..") || ..` for the same
+  three places, since a `fn` cannot read a process. Done when a claim can name such a predicate once and
+  use it at any `p`.
+- **Write `by` for the user.** `danger prove` finds which hypotheses each step used, and a long proof still
+  needs its `by` lists by hand. Done when a proof that ends without them prints the lists that make it fast,
+  and one that runs out of work names the lemmas that its last counterexample contradicts.
+- **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
+  part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove protocols for any number of nodes.** With mailboxes the size of every process set stays at
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.
 - **Prove large models in seconds.** At load 20 the first `prove` of `termination.dg` takes 63 s,
-  of `two_phase_commit.dg` 73, of `mpmc_queue.dg` 28 to 37, and `paxos.dg` gives up after 29. Nearly all of
+  of `two_phase_commit.dg` 73, and of `mpmc_queue.dg` 28 to 37. `paxos.dg` takes 52 CPU-seconds. Nearly all of
   it is z3. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
   each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds
   for `gzippy_ring.dg`, 0.1 for `mpmc_queue.dg` and 3 for `termination.dg` and `two_phase_commit.dg`: each

@@ -56,7 +56,7 @@ danger check src/queue.dg --json | jq '.claims[] | select(.outcome != "settled")
 - If the search does not end, use `--prove`, which can settle a claim for every number of steps. When the
   reason says that a word `kept growing`, do not raise `--max-states`: bound each word it names. Never read `undecided` as a pass.
 - `stuck` is a step that a proof could not rule out. The program may never take it, so do not "fix" it.
-  State the fact that rules it out as `lemma NAME: ..;`. If you believe that a run does reach it, shrink the
+  State the fact that rules it out as `lemma NAME: ..;`, or `lemma NAME by A, B: ..;` if it rests on those claims alone. If you believe that a run does reach it, shrink the
   model until the search finds the run.
 - `scope: "model"` holds for the model's values only, and `constrained` only within its `constraint`s.
 - When a gap is acceptable, write `accept CLAIM: "REASON";` in the file. Do that only for a gap that a person

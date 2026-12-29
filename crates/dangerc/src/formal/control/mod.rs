@@ -590,7 +590,7 @@ fn stated(program: &Program) -> Vec<Goal<'_>> {
     for (list, step) in [(&program.lemmas, false), (&program.invariants, false), (&program.transitions, true)] {
         for inv in list {
             let lemma = std::ptr::eq(list, &program.lemmas);
-            goals.push(Goal { name: &inv.name, line: inv.expr.first().map_or(1, |t| t.line), expr: &inv.expr, step, lemma, helper: false, given: false });
+            goals.push(Goal { name: &inv.name, line: inv.expr.first().map_or(1, |t| t.line), expr: &inv.expr, step, lemma, helper: false, given: false, by: inv.by.as_deref() });
         }
     }
     goals
@@ -874,6 +874,17 @@ impl<'t, 'j> Attempts<'t, 'j> {
         split.or(followed)
     }
 
+    /// An attempt with no search. Each claim that names what it rests on brings work of its own, as if
+    /// proved by a run of its own, so that a long proof in small parts needs no larger limit.
+    fn plainly(&mut self, pinned: &[String], plan: &Plan, seeds: Option<&Seeds>, share: u64) -> Result<Tried, Halt> {
+        let apart = self.goals.iter().filter(|g| g.by.is_some()).count() as u64;
+        let own = self.job.budget / 8 * apart;
+        self.left += own;
+        let tried = self.attempt(pinned, plan, seeds, share + own);
+        self.left = self.left.saturating_sub(own);
+        tried
+    }
+
     /// Checks the claims and `seeds` against each other, without a search.
     fn recheck(&mut self, seeds: &Seeds, pins: &[String], reduce: Option<u64>) -> Result<Option<(Tried, Vec<String>)>, Halt> {
         let held: Vec<String> = seeds.held.iter().filter(|h| self.job.program.params.iter().any(|p| p.name == **h)).cloned().collect();
@@ -888,7 +899,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut best: Option<(Tried, Vec<String>)> = None;
         for held in contexts {
             let share = self.left / 4;
-            let tried = match self.attempt(&held, &plan, Some(seeds), share) {
+            let tried = match self.plainly(&held, &plan, Some(seeds), share) {
                 Ok(tried) => tried,
                 Err(Halt::Clock) => return Err(Halt::Clock),
                 Err(_) => continue,
@@ -1045,7 +1056,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 _ => self.left / 2,
             };
             let share = share.min(self.job.most);
-            let tried = match self.attempt(pinned, plan, seeds, share) {
+            let bare = matches!(&plan.source, Source::Given(facts) if facts.is_empty());
+            let tried = match if bare { self.plainly(pinned, plan, seeds, share) } else { self.attempt(pinned, plan, seeds, share) } {
                 Ok(tried) => tried,
                 Err(Halt::Clock) => return Err(Halt::Clock),
                 Err(halt) => {
@@ -1304,7 +1316,7 @@ fn posed<'g>(program: &Program, claims: &[Goal<'g>], system: &steps::System<'_>,
     let mut goals = claims.to_vec();
     let mut places = Vec::new();
     for fact in seeds.iter().flat_map(|s| &s.facts) {
-        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, lemma: false, helper: true, given: false };
+        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, lemma: false, helper: true, given: false, by: None };
         let fits = crate::messages::fits(program, &fact.expr).map_err(|e| e.message);
         places.push(fits.and_then(|()| infer::meaning(system, terms, &goal)).map(|()| {
             goals.push(goal);
@@ -1527,6 +1539,10 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         if !pins.is_empty() {
             attempts.push((&pins, plan(Source::Search)));
         }
+    }
+    // Claims that name what they rest on have small questions, and seldom need a fact beyond.
+    if mailboxes && job.search == Effort::Full && all.goals.iter().any(|g| g.by.is_some()) {
+        attempts.insert(0, (if needed { &pins } else { no_pins }, plan(Source::Given(Vec::new()))));
     }
     // The lemmas often say all that a proof needs.
     if !program.lemmas.is_empty() && job.search == Effort::Full && !mailboxes {

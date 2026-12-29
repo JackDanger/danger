@@ -674,7 +674,8 @@ impl Program {
                 Atom::Sent(said) => format!("{}sent(Msg::Go)", if *said { "" } else { "!" }),
                 Atom::At(p, said) => format!("{}p{p}[0].at(here)", if *said { "" } else { "!" }),
             }).collect();
-            writeln!(out, "invariant c{n}: {};", atoms.join(" || ")).unwrap();
+            let by = named(n, self.claims.len(), out.len());
+            writeln!(out, "invariant c{n}{by}: {};", atoms.join(" || ")).unwrap();
         }
         out
     }
@@ -795,4 +796,13 @@ fn expr(look: &Look, e: Expr) -> String {
 
 fn cond(look: &Look, Cond(of, op, n): Cond) -> String {
     look.compare(&name(look, of), op, n)
+}
+
+/// What claim `n` of `count` names after `by`. Half of them name nothing, so that each may use every other.
+fn named(n: usize, count: usize, written: usize) -> String {
+    match (written + n) % 4 {
+        0 if count > 1 => format!(" by c{}", (n + 1) % count),
+        1 => " by ()".into(),
+        _ => String::new(),
+    }
 }

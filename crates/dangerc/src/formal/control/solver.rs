@@ -772,7 +772,7 @@ impl TracedAsk<'_> {
 }
 
 /// Whether `why` says that the z3 process ended, or ran out of memory, before it answered.
-fn died(why: &str) -> bool {
+pub(super) fn died(why: &str) -> bool {
     why.starts_with("z3 stopped") || why.contains("out of memory")
 }
 

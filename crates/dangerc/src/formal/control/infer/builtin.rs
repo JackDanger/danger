@@ -691,7 +691,7 @@ impl Search<'_, '_> {
             }
         }
         for (name, expr) in &system.watched {
-            let goal = Goal { name, line: expr.first().map_or(1, |t| t.line), expr, step: false, helper: false, lemma: false, given: false };
+            let goal = Goal { name, line: expr.first().map_or(1, |t| t.line), expr, step: false, helper: false, lemma: false, given: false, by: None };
             match claim(system, &mut self.terms, (&state, None), &goal, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])) {
                 Ok(c) => sites.extend(c.panics.into_iter().chain(c.overflows)),
                 Err(refusal) => {

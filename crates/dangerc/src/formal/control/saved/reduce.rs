@@ -64,6 +64,9 @@ impl Kept<'_> {
 /// The facts that each claim needs. Where the meter ends the search early, more than it needs.
 pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Result<Written, Halt> {
     let claims: Vec<usize> = (0..search.goals.len()).filter(|g| !search.goals[*g].helper).collect();
+    if !kept.alive.contains(&true) && !search.goals.iter().zip(kept.proving).any(|(goal, proving)| *proving && goal.helper) {
+        return Ok(Written { few: Some(claims.into_iter().map(|g| (g, Vec::new())).collect()), ..Written::default() });
+    }
     let mut text: BTreeMap<Item, String> = BTreeMap::new();
     for (k, fact) in kept.pool.iter().enumerate().filter(|(k, _)| kept.alive[*k]) {
         text.extend(written::fact(&search.terms, search.system, names, fact).map(|t| (Item::Fact(k), t)));

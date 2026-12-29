@@ -421,6 +421,20 @@ lemma own_votes: forall Msg::Vote { from, .. } from participant[p] in sent { fro
 lemma committed_was_told: forall p in participant { p.state != Phase::Committed || sent(Msg::Commit to participant) };
 ```
 
+In a long proof, say what each claim rests on:
+
+```rust
+lemma safe by one_value, promised, ready: forall Request::Accept { ballot: b, value: v } in sent { .. };
+lemma fresh by (): forall a in 0..ACCEPTORS { !acceptor[a].at("start") || acceptor[a].promised == 0 };
+```
+
+The proof of a claim with `by` uses only itself, the claims named there and the helper facts, and `by ()`
+names none. Its questions to Z3 stay small however many lemmas the file has, and it gets work of its own, as
+if proved by a run of its own. Two claims that need each other name each other, and are proved together or
+not at all. A claim without `by` may use every other. To write such a proof, prove one lemma at a time with
+[`--only` and `--assume`](#one-claim), then put the names given to `--assume` after `by`.
+[paxos.dg](../examples/paxos.dg) is proved this way, for every number of ballots.
+
 The size of a process set is held at the model's value in a program with mailboxes, so a count of
 votes ranges over known voters. Other params stay free where the proof allows it.
 

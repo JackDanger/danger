@@ -329,6 +329,9 @@ pub struct Invariant {
     /// `invariant [a, !b] NAME: ..;`: the variants that must be on, or off, for the claim to be made.
     /// `expr` says so too, so an engine that does not look here judges no more than is claimed.
     pub when: Vec<(String, bool)>,
+    /// `lemma NAME by a, b: ..;`: the only claims that its proof may use beside itself, and none for
+    /// `by ()`. The claim says the same without them.
+    pub by: Option<Vec<String>>,
 }
 
 impl Invariant {
