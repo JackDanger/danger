@@ -1,4 +1,4 @@
-// A C host of life.dg linked statically with musl, as ClickHouse links it (tests/hosted.rs).
+// A C host of life.dg linked statically with musl (tests/hosted.rs).
 #include <stddef.h>
 #include <stdint.h>
 int printf(const char *, ...);

@@ -447,7 +447,7 @@ which builds the standard library once into the shared cache. The build checks t
 `readelf -n`. `DANGER_BRANCH_PROTECTION=off` builds without them.
 
 `--libc musl` builds the archive for `ARCH-unknown-linux-musl`, with a standard library built for it
-the same way, so that a host linked with musl (as ClickHouse is) finds no glibc-only name such as
+the same way, so that a host linked with musl finds no glibc-only name such as
 `open64`. The host gives `_Unwind_*` (libunwind), as it does for C++.
 `tests/fixtures/hosted/life_musl.c` is such a host, linked statically against Rust's own musl.
 
@@ -524,7 +524,7 @@ c++ host.o libalpha.a libbeta.a libother_rust.a -lpthread -ldl -o host
 ```
 
 - Each library calls its own std. Its global allocator is its own (`System`, so libc `malloc`, which is
-  the process's: a host that replaces `malloc`, as ClickHouse does with jemalloc, serves Danger's
+  the process's: a host that replaces `malloc`, with jemalloc for example, serves Danger's
   allocations too), and a `#[global_allocator]` in another Rust library neither replaces it nor is
   replaced by it.
 - A panic that reaches a Danger `extern "C"` function aborts the process at that boundary (rustc's

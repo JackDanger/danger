@@ -5,7 +5,7 @@
 //! `-Zbranch-protection=bti,pac-ret`, and so is the standard library it links: the stock one is
 //! built without, so a nightly `cargo -Zbuild-std` builds one once into the shared cache, and the
 //! program is compiled against that sysroot. The same build gives the standard library for musl
-//! (`--libc musl`), which a host such as ClickHouse links instead of glibc.
+//! (`--libc musl`), for a host that links musl instead of glibc.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
