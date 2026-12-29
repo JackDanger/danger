@@ -10,6 +10,8 @@
 //! without inlining the callee's body. When a contract fails, a concrete counterexample input (and
 //! return value, when applicable) is extracted from the Z3 model.
 
+mod subtyping;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -119,6 +121,9 @@ pub fn verify_at(
     selected: &[String],
 ) -> ContractReport {
     let mut report = ContractReport::default();
+    if subtyping::present(program) {
+        subtyping::check(module, program, selected, &mut report);
+    }
     let contracted: Vec<(String, u32)> = ordered_contracted_fns(program);
     if contracted.is_empty() {
         return report;
@@ -1279,7 +1284,7 @@ pub fn none_in(file: &str) -> String {
 
 /// Checks if a program has any contracted functions (convenience helper for callers).
 pub fn has_contracts(program: &Program) -> bool {
-    program.contracted_fns().next().is_some()
+    program.contracted_fns().next().is_some() || subtyping::present(program)
 }
 
 /// Helper to render a `ContractClause` expression for diagnostics.

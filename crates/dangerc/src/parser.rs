@@ -11,6 +11,8 @@ use crate::ops::{is_just_last_temp, starts_op, Hoister, Host};
 use crate::rename::{leaves, rename, unshadow, unused_name};
 use crate::sugar::{clause_expr, monitor_gotos, quantify, split_top, toks};
 
+mod storage;
+
 const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod"];
 
 pub const ATOMIC_PRIMS: &[&str] = &["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool"];
@@ -1415,9 +1417,26 @@ impl Parser {
         let name = self.ident()?;
         self.expect("{")?;
         let mut spec = Spec { name, vars: Vec::new(), actions: Vec::new(), invariants: Vec::new(), lemmas: Vec::new(), properties: Vec::new(), covers: Vec::new(), line };
+        let mut storage = storage::Storage::default();
         while !self.eat("}") {
             let at = self.line();
             match self.peek_text().as_str() {
+                "durable" | "volatile" => {
+                    let durable = self.bump().is("durable");
+                    let var = self.var()?;
+                    storage.word(&var, durable, at)?;
+                    spec.vars.push(var);
+                }
+                "crash" => {
+                    self.bump();
+                    self.expect("epochs")?;
+                    storage.limit(&self.until(&[";"])?, at)?;
+                    self.expect(";")?;
+                }
+                "recovery" => {
+                    self.bump();
+                    storage.recover(self.braced()?, at)?;
+                }
                 "var" => {
                     self.bump();
                     spec.vars.push(self.var()?);
@@ -1487,6 +1506,7 @@ impl Parser {
                 }
             }
         }
+        storage.lower(&mut spec)?;
         if spec.actions.is_empty() {
             return Err(Error::at(line, format!("spec `{}` has no actions", spec.name)));
         }

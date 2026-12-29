@@ -22,6 +22,18 @@ pub(crate) fn check(
 ) -> Result<std::process::ExitCode, String> {
     let modules = model_modules(manifest.parent().unwrap_or(Path::new(".")))?;
     if modules.is_empty() {
+        if request.prove && request.arch.is_none() && !request.optimize && !request.strict
+            && request.module.is_none() && request.model.is_none() && request.spec.is_none()
+            && request.variants.is_empty() && request.protect_specs.is_none()
+            && request.bin.is_none() && !request.lib && request.explorer.is_none()
+            && request.selection.arguments().is_empty() && request.passthrough.is_empty()
+            && request.receipt.is_none()
+            && crate::ONLY.get().is_none_or(Vec::is_empty)
+        {
+            let linked = super::contracts::load(manifest)?;
+            crate::formal::z3::prepare()?;
+            return crate::prove_program_contracts(request, manifest, &linked.program, Some(&linked.files));
+        }
         if request.prove || request.arch.is_some() || request.optimize || request.strict
             || request.module.is_some()
             || request.model.is_some()

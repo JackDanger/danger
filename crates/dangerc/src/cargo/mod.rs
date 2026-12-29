@@ -3,6 +3,7 @@
 //! `docs/rust-reach.md`, "Cargo, build scripts and procedural macros", gives the design.
 
 pub mod cfg;
+pub(crate) mod contracts;
 mod direct;
 mod discover;
 pub(crate) use discover::module_name;

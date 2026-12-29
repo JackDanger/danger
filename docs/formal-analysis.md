@@ -52,6 +52,51 @@ the same repair twice has the same result. The Rust lowering and the choice
 of storage model remain assumptions. Run `proofs/check.sh` to check the
 theorems.
 
+### Storage specifications
+
+[Journal](../examples/crash_epochs.dg) models a client acknowledgement that must
+survive two power failures. Check the whole model, then force the variant to
+acknowledge an unflushed write and replay the resulting three-step failure.
+
+```sh
+danger check examples/crash_epochs.dg --spec Journal --prove
+danger sim examples/crash_epochs.dg --spec Journal --variant skip_fsync \
+  --fault 1:write --fault 2:early_ack --fault 3:crash --write-trace lost.json
+danger check examples/crash_epochs.dg --spec Journal --variant skip_fsync --trace lost.json
+```
+
+Inside a `spec`, declare at least one `durable` word and a positive bound
+`crash epochs N;`. The model starts at epoch zero. Each word has a live
+value and an independently persisted copy. For example, `durable data: u64 = 0;`
+creates `disk_data` and the background action `persist_data`. This action can
+save the live value whenever it differs from the persisted copy. Each action
+is atomic, so only the last write to each word in that action is visible.
+A final standalone `fsync();` saves all durable words in the same step.
+Use a separate action to expose a crash point before a flush.
+
+The generated `crash` action increments `epoch`, sets `recovering`, restores
+the durable words from their persisted copies and resets each `volatile`
+word to its initializer. Ordinary `var` fields keep their values across
+crashes. Use them for state outside the failed server, such as what the
+client was told. Invariants apply immediately, including before recovery.
+A second crash can occur while recovering, up to the total bound. Ordinary
+actions pause until the weakly fair `recovery` action executes the optional
+`recovery { ... }` block and clears `recovering`. Recovery is one atomic
+step and may also end with `fsync();`.
+
+Storage words use `bool`, `u8`, `u16`, `u32`, `u64` or `usize` with plain
+boolean or decimal literal initializers. The names `epoch`, `recovering`,
+`crash`, `recovery`, `fsync` and the prefixes `disk_` and `persist_` are
+reserved in storage specs. Read the generated state in guards and claims.
+Action and recovery bodies cannot use the generated names, `let` or `return`.
+
+The local checker, simulation and spec induction share the same generated
+actions. [CrashImages.antt](../proofs/src/CrashImages.antt) proves in
+`sync_cuts_history` that after a successful flush all earlier persistence
+choices are irrelevant to the next crash image of a word. The Rust lowering
+is trusted. This model assumes atomic words and successful flushes. It makes
+no claim about a native filesystem, hardware, or crashes inside an action.
+
 ## Replaying an observed trace
 
 `danger check model.dg --trace TRACE` replays a recorded sequence of

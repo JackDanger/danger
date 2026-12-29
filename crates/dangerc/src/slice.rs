@@ -95,7 +95,7 @@ const ENDS_AT_SEMICOLON: &[&str] = &[
     "expect", "fair", "requires", "guarantees", "binds", "local", "assumed", "ghost",
 ];
 /// Members of a spec that end at the first `;`. An action ends at its body's `}`.
-const SPEC_ENDS_AT_SEMICOLON: &[&str] = &["var", "invariant", "lemma", "property", "cover", "constraint"];
+const SPEC_ENDS_AT_SEMICOLON: &[&str] = &["var", "durable", "volatile", "crash", "invariant", "lemma", "property", "cover", "constraint"];
 
 /// A top-level item, or a member of a spec: its tokens, attributes included.
 #[derive(Debug, Clone)]
@@ -612,6 +612,17 @@ fn consts_of(pieces: &[Piece], sel: &Selection) -> Consts {
         }
         // Spec state and other members that define a name.
         for m in &p.members {
+            // Storage lowering introduces these variables after slicing the source.
+            // They shadow equally named params and variants just like an explicit var.
+            if m.kind == "crash" {
+                defined.insert("epoch".into(), 2);
+                defined.insert("recovering".into(), 2);
+            }
+            if m.kind == "durable" {
+                if let Some(name) = &m.name {
+                    defined.insert(format!("disk_{name}"), 2);
+                }
+            }
             if let Some(n) = &m.name {
                 *defined.entry(n.clone()).or_default() += 2;
             }

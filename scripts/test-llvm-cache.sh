@@ -51,6 +51,20 @@ VALUE=43 build same_runtime hit --target-cpu x86-64 --no-lto "${args[@]}"
 VALUE=43 build checked miss --target-cpu x86-64 --no-lto --verified verdict --sha256 unused
 VALUE=43 build unchanged hit --target-cpu x86-64 --no-lto "${args[@]}"
 
+# A verdict always compiles its verified MIR again, including x86-64-v3 O3
+# builds. It must neither read nor replace the ordinary executable cache.
+build ordinary_v3 miss --target-cpu x86-64-v3 "${args[@]}"
+build proved_v3 miss --target-cpu x86-64-v3 --verified verdict --sha256 unused
+build proved_again miss --target-cpu x86-64-v3 --verified verdict --sha256 unused
+build ordinary_again hit --target-cpu x86-64-v3 "${args[@]}"
+build opt_changed miss --target-cpu x86-64-v3 --opt 2 "${args[@]}"
+build opt_repeated hit --target-cpu x86-64-v3 --opt 2 "${args[@]}"
+cp compile.sh compile.new
+echo '# revised compiler driver' >> compile.new
+mv compile.new compile.sh
+build driver_changed miss --target-cpu x86-64-v3 --opt 2 "${args[@]}"
+build driver_repeated hit --target-cpu x86-64-v3 --opt 2 "${args[@]}"
+
 # Two programs sharing the last-build slot cannot mix a key and a payload.
 VALUE=42 build concurrent_a miss "${args[@]}" & a=$!
 VALUE=43 build concurrent_b miss "${args[@]}" & b=$!

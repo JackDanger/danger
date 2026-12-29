@@ -223,3 +223,88 @@ fn sim_replays_a_spec_and_rejects_wrong_choice_indices_or_counts() {
     assert_eq!(code, 2, "{out}\n{err}");
     assert!(out.contains("INCONCLUSIVE") && !out.contains("PASS"), "{out}");
 }
+
+#[test]
+fn crash_after_an_unflushed_ack_is_the_same_bug_in_simulation_check_and_replay() {
+    let s = Suite::new("journal");
+    let file = model("crash_epochs.dg");
+    let (code, out, err) = s.run(&["test", &file, "--brief"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let trace = s.0.join("power.json");
+    let trace = trace.to_str().unwrap();
+    for cmd in [
+        vec!["sim", &file, "--spec", "Journal", "--variant", "skip_fsync",
+             "--fault", "1:write", "--fault", "2:early_ack", "--fault", "3:crash", "--write-trace", trace],
+        vec!["check", &file, "--spec", "Journal", "--variant", "skip_fsync", "--trace", trace],
+        vec!["check", &file, "--spec", "Journal", "--variant", "skip_fsync"],
+    ] {
+        let (code, out, err) = s.run(&cmd);
+        assert_eq!(code, 1, "{cmd:?}\n{out}\n{err}");
+        assert!(out.contains("survives"), "{out}");
+    }
+}
+
+#[test]
+fn storage_words_persist_independently_and_recovery_can_flush_before_a_second_crash() {
+    let s = Suite::new("epochs");
+    let file = s.0.join("recover.dg");
+    fs::write(&file, r#"
+        spec Recovery {
+            durable data: u64 = 0;
+            durable commit: bool = false;
+            volatile cached: bool = false;
+            crash epochs 2;
+            recovery { data = 2; fsync(); }
+            action write() when data == 0 && !commit { data = 1; commit = true; cached = true; }
+            invariant bounded: epoch <= 2;
+            invariant consistent: !commit || data != 0;
+            invariant cold: !recovering || !cached;
+        }
+    "#).unwrap();
+    let file = file.to_str().unwrap();
+    let (code, out, err) = s.run(&[
+        "sim", file, "--spec", "Recovery", "--fault", "1:write", "--fault", "2:persist_commit", "--fault", "3:crash",
+    ]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("INVARIANT VIOLATED: `consistent`"), "{out}");
+
+    let replay = |names: &[&str]| {
+        let trace = s.0.join("steps.json");
+        let steps = names.iter().map(|name| format!(r#"{{"proc":"{name}","choices":[]}}"#)).collect::<Vec<_>>();
+        fs::write(&trace, format!(r#"{{"steps":[{}]}}"#, steps.join(","))).unwrap();
+        s.run(&["check", file, "--spec", "Recovery", "--trace", trace.to_str().unwrap()])
+    };
+    let (code, out, err) = replay(&["write", "crash", "recovery", "crash", "recovery"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    for change in ["epoch: 1 -> 2", "cached: true -> false", "disk_data: 0 -> 2"] {
+        assert!(out.contains(change), "{out}");
+    }
+    for moves in [vec!["crash", "write"], vec!["crash", "crash", "crash"]] {
+        let (code, out, err) = replay(&moves);
+        assert_eq!(code, 1, "{out}\n{err}");
+        assert!(out.contains(&format!("TRACE VIOLATED: `trace_{}`", moves.len())), "{out}");
+    }
+}
+
+#[test]
+fn storage_rejects_ambiguous_flushes_and_unguarded_metadata_writes() {
+    let s = Suite::new("bad_disk");
+    let file = s.0.join("bad.dg");
+    for (declarations, body, reason) in [
+        ("", "", "needs a crash bound"),
+        ("crash epochs 0;", "", "positive decimal"),
+        ("crash epochs 2;", "if d { fsync(); }", "final standalone"),
+        ("crash epochs 2;", "fsync(); d = true;", "final standalone"),
+        ("crash epochs 2;", "disk_d = true;", "cannot use"),
+        ("crash epochs 2;", "epoch = 0;", "cannot use"),
+        ("crash epochs 2; var recovering: bool = false;", "", "reserved"),
+        ("crash epochs 2; volatile d: u8 = 0;", "", "duplicate storage field"),
+        ("crash epochs 2; volatile v: u8 = 256;", "", "literal initializer"),
+        ("crash epochs 2; action shadow(d in 0..2) {}", "", "shadows storage field"),
+    ] {
+        fs::write(&file, format!("spec S {{ durable d: bool = false; {declarations} action write() {{ {body} }} }}")).unwrap();
+        let (code, out, err) = s.run(&["check", file.to_str().unwrap(), "--spec", "S"]);
+        assert_ne!(code, 0, "{out}\n{err}");
+        assert!(err.contains(reason), "{out}\n{err}");
+    }
+}

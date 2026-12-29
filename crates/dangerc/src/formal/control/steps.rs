@@ -1787,6 +1787,32 @@ fn genuine(world: &World, terms: &mut Terms, state: &State) -> Vec<T> {
     out
 }
 
+// In a parameter type, unlike an expression, angle brackets also protect
+// commas. Keep Result<T, E> together so parse_ty sees both payload types.
+// Comparisons in array lengths or const blocks stay inside their delimiters.
+fn parameters(tokens: &[Token]) -> Option<Vec<&[Token]>> {
+    let mut groups = 0usize;
+    let mut angles = 0usize;
+    let mut start = 0;
+    let mut params = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        match t.text.as_str() {
+            "(" | "[" | "{" => groups += 1,
+            ")" | "]" | "}" => groups = groups.checked_sub(1)?,
+            "<" if groups == 0 => angles += 1,
+            ">" if groups == 0 => angles = angles.checked_sub(1)?,
+            ">>" if groups == 0 => angles = angles.checked_sub(2)?,
+            "," if groups == 0 && angles == 0 => {
+                params.push(&tokens[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    params.push(&tokens[start..]);
+    (groups == 0 && angles == 0).then_some(params)
+}
+
 fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> Option<Function> {
     let fn_pos = body.iter().position(|t| t.is("fn"))?;
     let open = fn_pos + body[fn_pos..].iter().position(|t| t.is("("))?;
@@ -1801,7 +1827,7 @@ fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> O
         })?;
     let brace = close + body[close..].iter().position(|t| t.is("{"))?;
     let mut params = Vec::new();
-    for p in split_top(&body[open + 1..close], ",").iter().filter(|p| !p.is_empty()) {
+    for p in parameters(&body[open + 1..close])?.into_iter().filter(|p| !p.is_empty()) {
         if let Some(colon) = p.iter().position(|t| t.is(":")) {
             if colon == 0 {
                 return None;

@@ -37,6 +37,26 @@ For an immutable primitive array `a: &[T; N]`, the complete function body must b
 See `literal_index`, `guarded_index` and `remainder_index` in
 [ContractElision.antt](../proofs/src/ContractElision.antt).
 
+The same rustc release path can also replace a guarded `unwrap()` with safe
+`unwrap_or`. For example, this function becomes `v.unwrap_or(d)` after the solver
+proves its contract for every input.
+
+```rust
+#[ensures(|r| v.is_some() || r == d)]
+pub fn read(v: Option<u8>, d: u8) -> u8 {
+    if v.is_some() { v.unwrap() } else { d }
+}
+```
+
+The complete body must test the same immutable, by-value argument with `is_some()`
+or `is_ok()`, or use `is_none()` or `is_err()` with the branches reversed. The
+payload and any `Result` error must be primitive integers up to 64 bits or booleans.
+The fallback is a second parameter of the payload type, or, for a single-argument
+function, `0`, `true` or `false` of that type. A fallback call could cause side
+effects if evaluated eagerly and stays guarded. The file restrictions above apply
+and the pass also skips files containing `!`. See `guarded_unwrap` and
+`inverted_guarded_unwrap` in [ContractElision.antt](../proofs/src/ContractElision.antt).
+
 A Rattle library build checks the crate on the configured host. It does not produce an executable or a Rust `.rlib`. A library check has no schedule to explore. Use an executable that calls your library to check schedules. The optional `--verdict` requires matching proof tools and checks the library’s contracts, theorem and MIR typing. It gives no verdict about programs using the library. Standalone Rattle release builds on x86-64 request these proofs by default.
 
 The short commands `b`, `c`, `r` and `t` mean build, check, run and test. You can select a Rust toolchain with `danger +stable build` or `danger +nightly test`. This uses rustup for that invocation only. Common Cargo commands such as `danger fmt --check`, `danger clippy --all-targets` and `danger tree` pass through to Cargo.
@@ -209,6 +229,11 @@ reserves it for the fifth step. Repeat the option to request further steps of
 the same or other fault processes. An injection runs one normal model step.
 Its guards still apply. The walk stops if the requested step is blocked or no
 sampled process can move. A blocked sample leaves other choices unexplored.
+
+[Storage specifications](formal-analysis.md#storage-specifications) generate
+`crash`, `recovery` and independent persistence actions. Use `--fault 3:crash`
+to inject a power failure or `--fault 2:persist_commit` to persist just
+the word named `commit` at the second step.
 
 A panic, failed invariant, transition or refinement exits 1. The simulator
 tries deleting chunks of the schedule, keeping a deletion only when the

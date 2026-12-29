@@ -300,3 +300,38 @@ fn count(n: u64) -> u64 {
     assert_eq!(code, 0, "{out}\n{err}");
     assert!(out.contains("inferred i <= n"), "{out}");
 }
+
+#[test]
+fn cargo_contracts_link_external_modules_and_workspace_members() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contracts-workspace");
+    let write = |name: &str, text: &str| {
+        let file = root.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers=['base','app']\nresolver='2'\n");
+    write("base/Cargo.toml", "[package]\nname='base'\nversion='0.1.0'\nedition='2021'\n");
+    write("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nbase={path='../base'}\n");
+    write("base/src/lib.rs", "pub mod math;");
+    write("base/src/math.rs", "#[requires(x < 255)] #[ensures(|r| r == x + 1)] pub fn inc(x: u8) -> u8 { x + 1 } #[ensures(|r| r == a[0])] pub fn first(a: &[u8; 4]) -> u8 { a[0] }");
+    let caller = "#[requires(x < 255)] #[ensures(|r| r == x + 1)] pub fn inc(x: u8) -> u8 { base::math::inc(x) }";
+    write("app/src/lib.rs", caller);
+    let path = root.to_str().unwrap();
+    let check = || run(&["check", path, "--prove", "--json"]);
+    let (code, out, err) = check();
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("math.rs") && out.contains("app/src/lib.rs"), "{out}");
+    let (code, out, err) = run(&["audit", path, "--json"]);
+    assert!(matches!(code, 0 | 1) && out.contains("contract"), "{code} {out} {err}");
+    let build = || run(&["build", path, "--release", "--contracts"]);
+    let (code,out,err)=build();
+    assert_eq!(code,0,"{out} {err}");
+    assert!(err.contains("Elided 1 verified projection"), "{err}");
+    assert_eq!(std::fs::read_to_string(root.join("app/src/lib.rs")).unwrap(), caller);
+    write("app/src/lib.rs", &caller.replace("x < 255", "x <= 255"));
+    let (code, out, err) = check();
+    assert_eq!(code, 1, "{out} {err}");
+    assert_ne!(build().0, 0);
+    write("app/src/lib.rs", &caller.replace("base::math", "unknown::math"));
+    assert_eq!(check().0, 4);
+}

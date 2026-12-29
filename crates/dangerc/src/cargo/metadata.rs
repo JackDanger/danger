@@ -166,7 +166,7 @@ fn run(command: &mut Command, what: &str) -> Result<String, String> {
 }
 
 /// Read workspace paths without resolving the graph or vendoring dependencies.
-fn workspace(manifest: &Path) -> Result<Json, String> {
+pub(super) fn workspace(manifest: &Path) -> Result<Json, String> {
     let text = run(
         Command::new("cargo")
             .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"])

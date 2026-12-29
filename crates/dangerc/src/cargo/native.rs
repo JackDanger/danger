@@ -304,6 +304,9 @@ fn mixed_cargo(args: &[OsString], model: &Path) -> Result<ExitCode, String> {
 pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCode>, String> {
     let command = args[0].clone();
     let cmd = command.to_str().ok_or("expected a UTF-8 command name")?;
+    if cmd == "build" && args.iter().take_while(|a| *a != "--").any(|a| a == "--contracts") {
+        return super::contracts::build(&args[1..]).map(Some);
+    }
     // Reserve --prove before a Cargo option can swallow it as a value or
     // force a native check. danger_options validates the entire command.
     if proving {

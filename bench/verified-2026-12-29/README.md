@@ -44,3 +44,54 @@ leaves inline hints opt-in. In the second run the default beat rustc on
 six of seven medians. Both the prior and default versions missed
 `sieve_matmul`. Its samples vary considerably, so the measurements
 do not establish a stable ordering for that workload.
+
+## Verified LLVM loop unrolling on Intel and AMD
+
+On the same x86-64-v3 inputs, raising LLVM 19's aggressive unroll threshold
+to 400 for the O3 pre-link pass changed only `sieve_matmul` among the seven
+programs. Its executable grew from 82,608 to 86,560 bytes. The compiler
+emitted 128 `vpmulld` instructions instead of 24. A trial with 1024 at both
+compile and link time hurt `alias_kernel` (798 ms against 239 ms over
+18 Intel samples), so we discarded it.
+
+Median elapsed milliseconds for the final comparison follow. The tuned
+build led on all seven Intel medians and six AMD medians in this sample.
+The AMD Collatz gaps were under 0.3%. Scheduling, memory traffic and
+queue contention can move these timings by more than that.
+
+| Program | Intel, tuned | Intel, rustc | AMD, tuned | AMD, rustc |
+| --- | ---: | ---: | ---: | ---: |
+| `collatz` | 377.409 | 404.592 | 560.722 | 562.173 |
+| `collatz_wrapping` | 377.263 | 400.259 | 562.665 | 562.878 |
+| `sieve_matmul` | 56.796 | 58.855 | 93.846 | 90.351 |
+| `alias_kernel` | 247.053 | 306.717 | 533.236 | 585.033 |
+| `mpmc_handwritten` | 567.946 | 604.765 | 961.780 | 981.962 |
+| `word_frequency` | 157.757 | 225.806 | 218.216 | 306.118 |
+| `generic_dispatch` | 256.707 | 347.180 | 456.769 | 627.220 |
+
+The two hosts ran the same executables. We built on Intel with the toolchain
+and flags above, using the default driver plus `-mllvm -unroll-threshold-aggressive=400`
+when compiling the LLVM IR. All seven verdicts again recorded no axioms.
+Verified MIR and LLVM IR were byte-identical to the prior default builds.
+The [prior hashes](SHA256SUMS) apply to all `.default-run` and `.rustc`
+executables. For the tuned build only `sieve_matmul` has a new SHA-256,
+`e5bf3c250885d018b884c1c7337123c7358e3e62be134583a0e83fd05a9964ec`.
+All stdout hashes matched [default.csv](default.csv).
+
+- [Intel Core i9-14900K](unroll-intel.csv) used the quiet host and CPU set
+  above. Six rounds each ran tuned, rustc, rustc, tuned in that order
+  for each program. This gives twelve samples of each executable.
+- [AMD EPYC 7282](unroll-epyc.csv) ran on a shared Linux host. After checking
+  SHA-256 on the copied binaries, we alternated order for twelve pairs per
+  program. Every six pairs we picked the four least busy cores over the
+  preceding second, counting both hardware threads. For `sieve_matmul`
+  we included the prior binary and ran all six orders eleven times. The
+  AMD host rechecked the transferred MIR's digest and format with
+  `mir-llvm emit --verified`. It had no proof kit to regenerate the verdicts.
+- Both CSVs use `T` for tuned, `R` for rustc and `P` for prior in the order
+  column. [A separate Intel sieve run](unroll-sieve.csv) cycled through all
+  six orders in each of eleven quiet rounds. It records `narrow` for tuned
+  and `default-run` for prior. Total median times were 56.536 ms prior,
+  53.740 ms tuned and 53.808 ms for rustc. Matrix multiplication alone went
+  from 4.986 to 3.096 ms. On AMD the corresponding total medians were
+  97.752, 93.846 and 90.351 ms. Most of the remaining gap was in the sieve.

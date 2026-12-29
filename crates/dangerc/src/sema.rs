@@ -798,6 +798,42 @@ fn inline_bindings(tokens: &[Token]) -> HashSet<&str> {
     out
 }
 
+/// A tuple parameter in an iterator closure binds its names only through
+/// that argument. A same-named hoisted local after the call still needs a
+/// scope check, even when it occurs in the very same statement.
+fn tuple_closure_binds(tokens: &[Token], use_site: &Token) -> bool {
+    for (i, head) in tokens.windows(3).enumerate() {
+        if !head[0].is("(") || !head[1].is("|") || !head[2].is("(") {
+            continue;
+        }
+        let tail = &tokens[i + 3..];
+        let Some(end) = tail.iter().position(|t| t.is(")")) else { continue };
+        let params = &tail[..end];
+        if !tail.get(end + 1).is_some_and(|t| t.is("|"))
+            || !params.iter().all(|t| t.is_ident() || t.is(",") || t.is("&"))
+            || !params.iter().any(|t| t.is(&use_site.text))
+        {
+            continue;
+        }
+        if params.iter().any(|p| std::ptr::eq(p, use_site)) {
+            return true;
+        }
+        let mut depth = 0;
+        for t in &tail[end + 2..] {
+            if std::ptr::eq(t, use_site) {
+                return true;
+            }
+            match t.text.as_str() {
+                "(" | "{" | "[" => depth += 1,
+                ")" | "}" | "]" if depth > 0 => depth -= 1,
+                "," | ")" | "}" | "]" if depth == 0 => break,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 const ASSIGNMENT_OPS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="];
 
 pub fn free_identifiers(tokens: &[Token]) -> Vec<&Token> {
@@ -876,7 +912,11 @@ impl Checker<'_> {
         for t in free_identifiers(tokens) {
             let name = t.text.as_str();
             if !bound.contains(name) {
-                self.check_hoisted_scope(name, t.line)?;
+                if let Err(error) = self.check_hoisted_scope(name, t.line) {
+                    if !tuple_closure_binds(tokens, t) {
+                        return Err(error);
+                    }
+                }
             }
         }
         Ok(())
@@ -1251,4 +1291,11 @@ impl Checker<'_> {
         self.loops -= 1;
         result
     }
+}
+
+#[test]
+fn tuple_parameters_end_at_the_closure_boundary() {
+    let tokens = crate::lexer::lex("items.map(|(slot, _)| f(*slot, 1)).chain(slot)").unwrap();
+    let uses: Vec<_> = tokens.iter().filter(|t| t.is("slot")).map(|t| tuple_closure_binds(&tokens, t)).collect();
+    assert_eq!(uses, [true, true, false]);
 }

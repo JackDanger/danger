@@ -204,6 +204,13 @@ done
 link=(-static -nostdlib -fuse-ld=lld ${link_flags[@]+"${link_flags[@]}"})
 objects=("$output.runtime.o" ${builtins[@]+"${builtins[@]}"} ${unwinder[@]+"${unwinder[@]}"} ${atomics[@]+"${atomics[@]}"})
 
+compile_codegen=("${codegen[@]}")
+# LLVM 19 leaves short vector loops rolled at its default threshold.
+# Set the budget only for the verified x86-64-v3 O3 pre-link pass.
+if [[ -n $verdict && $target == x86_64 && ${target_cpu:-$cpu} == x86-64-v3 && $opt == 3 && $lto == true ]]; then
+  compile_codegen+=(-mllvm -unroll-threshold-aggressive=400)
+fi
+
 # The Cargo driver can request just the executable. Fingerprint the exact
 # program and runtime inputs in link order without the staging paths. The
 # driver traces resolve target-cpu=native and any Clang configuration files.
@@ -217,7 +224,7 @@ link_inputs() {
   sha256sum "$0" "$driver" "$linker" || return 1
   ldd "$driver" "$linker" | awk '$2 == "=>" && $3 ~ /^\// {print $3}' |
     LC_ALL=C sort -u | xargs -r -d '\n' stat -Lc '%n %d %i %s %y %z' || return 1
-  "$clang" "${codegen[@]}" -### -x ir -c - -o /dev/null </dev/null 2>&1 || return 1
+  "$clang" "${compile_codegen[@]}" -### -x ir -c - -o /dev/null </dev/null 2>&1 || return 1
   "$clang" "${codegen[@]}" -### "${link[@]}" /dev/null -o /dev/null 2>&1 || return 1
   sha256sum "$output.ll" "${objects[@]}" | cut -c1-64
 }
@@ -251,6 +258,6 @@ if [[ $entry == */* && -z $verdict && $unwind == false && ! -e $output && ! -L $
 else
   input_key=
 fi
-"$clang" "${codegen[@]}" -c "$output.ll" -o "$output.o"
+"$clang" "${compile_codegen[@]}" -c "$output.ll" -o "$output.o"
 "$clang" "${codegen[@]}" "${link[@]}" "$output.o" "${objects[@]}" -o "$output"
 if [[ -n $input_key ]]; then save_link 2>/dev/null || :; fi

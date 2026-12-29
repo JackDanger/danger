@@ -75,6 +75,11 @@ Where one does not hold yet, the gap is a request below.
 
 ### Every architecture
 
+- **Tune vector loop unrolling across LLVM releases.** LLVM 19's pre-link threshold of 400
+  changes only `sieve_matmul` among seven verified x86-64-v3 binaries. A threshold of 1024
+  at compile and link time slowed `alias_kernel` from 239 to 798 ms. Done when the same gate
+  runs on other supported LLVM versions and targets before any wider rollout.
+
 - **Prove the LLVM projection and argument attributes.** The verdict driver passes optional inline and
   feature sidecars to mir-llvm. Arbitrary MIR projections still cannot take `inbounds` (the
   before-allocation counterexample in `docs/proof-track.md`). Done when an AnTT witness identifies
@@ -201,16 +206,24 @@ Where one does not hold yet, the gap is a request below.
   proves equal counters and their bounds with Houdini. Done when a second counter that advances
   by two instead of one also proves `result == 2 * n` under `n <= u64::MAX / 2` without annotations.
 
-- **Prove Cargo contracts across crate boundaries.** Standalone contract loops now check
-  early returns. The rustc release path can elide checks in simple fixed-array readers
-  (`formal/control/elide/bounds.rs`). Done when a workspace's clients and trait implementations
-  prove every call and refinement obligation across crates and release builds use those proofs
-  for safe slice indexing and unwraps.
+- **Extend [Cargo contracts](docs/formal-induction.md#rust-contracts-in-a-cargo-workspace) to imports.**
+  Path-only workspaces now support proof, audit and a checked `build --release --contracts`.
+  Done when renamed imports, selected features, receivers and mixed Rust/model packages
+  preserve the same proof identities and a change to the callee invalidates every caller.
+
+- **Track the scope of every Rust pattern.** The tuple closure in
+  `examples/epoch_reclamation.dg` now binds `slot` through its argument only.
+  Done when nested closures and destructuring in every raw Rust expression agree with rustc.
 
 - **Linearize calls inside long-running processes.** `examples/linear_counter.dg` checks
   one parameterless action per completed process. Done when a queue can use an internal
   point for each of many calls, match arguments and return values, and export a checked
   sequential interface to a client.
+
+- **Verify traits with receivers.** `danger check limit.rs --prove` in the
+  [induction guide](docs/formal-induction.md#trait-contracts) checks scalar associated functions.
+  Done when `&self`, `&mut self`, generic impls and default methods have the same checks, and
+  callers through a trait use the verified trait summary across modules.
 
 - **Auto-split on an action's parameters, not only state words (Track C, 2026-12-29).** newengine's TombRef
   (`action call(h in 0..64, k in 0..65, f in 0..3, m in 0..3)`, state only `bad`) at the production shape ends
@@ -218,6 +231,10 @@ Where one does not hold yet, the gap is a request below.
   the auto-split looks only at state words, and there are none. Moving the parameters into state words set by a
   `pick` action and writing `split on ph in 0..64 | _, pf in 0..3 | _` proves it in 7 s (261 cases, 520 terms at
   most). Done when the split considers an action's parameters (with their domains) like state words.
+- **Elide unwraps after an early return.** The [release pass](docs/cli.md) handles
+  `if v.is_err() { 0 } else { v.unwrap() }` for scalar results. Done when it also
+  handles `if v.is_err() { return 0; } v.unwrap()` and a regression demonstrates
+  that reassigning `v` between the guard and the unwrap blocks this optimization.
 - **Read a long output array at a symbolic index.** A claim that reads `out[J]` of a `[u64; 529]` step
   result for a param `J` ends in z3 "gave up" (SharedMergeTree step functions), so the claim is unrolled
   over literal `j` by hand. Every literal index proves since `BIT_BLAST` expands selects of stores. Done
@@ -384,10 +401,10 @@ Where one does not hold yet, the gap is a request below.
   `K_READ`, ..) gets them as constants in the ABI header, not as an `enum class` with a `_name`:
   only a `codes` family is one. Done when the author can say which prefixes are families without
   rewriting each as `codes`, or a lint names the families that should be.
-- **Model storage and network faults directly.** `danger sim --fault 5:crash` runs a step of a
-  process or spec action written by the model author. The separate durability analysis handles
-  one straight-line writer. Done when simulation and exhaustive checking can both step through
-  fsync, crash epochs, Byzantine delivery and eventual synchrony and agree on safety failures.
+- **Crash during repair and network faults.** Storage specs now cover independently persisted
+  scalar words, `fsync();`, bounded crash epochs and an atomic recovery action in exhaustive
+  checks and seeded simulation. Done when recovery itself can crash between repair steps and
+  both engines support Byzantine delivery and eventual synchrony with the same traces.
 - **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
   slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
   builds its queue, where an env now hand-rolls one late slot in fixed words.

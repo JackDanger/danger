@@ -1,4 +1,4 @@
-//! Sound `--release` overflow and bounds-check elision from proved contracts.
+//! Sound `--release` overflow, bounds and guarded unwrap elision from proved contracts.
 //!
 //! Backed by the zero-axiom AnTT soundness proof in `proofs/src/ContractElision.antt`
 //! (`elided_matches_checked`, `all_calls_match`, `unproved_overflow_diverges`):
@@ -14,13 +14,76 @@
 //! For primitive array reads the rustc path additionally checks the complete signature
 //! and body against the closed set of proved rules in `bounds`. No caller precondition
 //! can authorize an unchecked read.
+//!
+//! Guarded enum projections are rewritten to safe unwrap_or only for immutable
+//! scalar parameters, as proved by guarded_unwrap and inverted_guarded_unwrap.
 
 mod bounds;
+mod unwrap;
 
 use std::collections::BTreeSet;
 
 use super::contracts::{ContractProofMethod, ContractReport, ContractVerdict};
 use crate::ast::{Program, RustItem};
+use crate::lexer::lex;
+
+/// Restrict to a closed set of plain function items. This rules out aliases
+/// shadowing primitives (including usize with an overloaded remainder),
+/// imported bindings, lint attributes, proc macros, cfg and external modules.
+/// Decline raw strings and character literals that could confuse the span
+/// scanner. The tokens must be precisely those the prover saw.
+fn plain_module(source: &str, program: &Program) -> bool {
+    if !source.is_ascii()
+        || source.contains(['#', '"', '\''])
+        || program
+            .rust_items
+            .iter()
+            .any(|item| item.keyword != "fn" || !item.attrs.is_empty())
+    {
+        return false;
+    }
+    let Ok(tokens) = lex(source) else {
+        return false;
+    };
+    tokens.iter().map(|t| &t.text).eq(program
+        .rust_items
+        .iter()
+        .flat_map(|item| &item.body)
+        .map(|t| &t.text))
+}
+
+fn scalar(ty: &str) -> bool {
+    matches!(
+        ty,
+        "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" | "bool"
+    )
+}
+
+fn projection(source: &str, name: &str, program: &Program, allow_unwrap: bool) -> Option<String> {
+    let mut named = program
+        .rust_items
+        .iter()
+        .filter(|item| item.name.as_deref() == Some(name));
+    let item = named.next()?;
+    if named.next().is_some()
+        || !item.contract.requires.is_empty()
+        || item.contract.ensures.is_empty()
+    {
+        return None;
+    }
+    let tokens = lex(source).ok()?;
+    if !tokens
+        .iter()
+        .map(|t| &t.text)
+        .eq(item.body.iter().map(|t| &t.text))
+    {
+        return None;
+    }
+    let words: Vec<_> = tokens.iter().map(|t| t.text.as_str()).collect();
+    bounds::expression(&words).or_else(|| {
+        if allow_unwrap { unwrap::expression(&words) } else { None }
+    })
+}
 
 /// Result of running release check elision on contract-stripped Rust source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +169,7 @@ fn is_public_fn(item: &RustItem) -> bool {
 /// proved-no-overflow functions to wrapping operations (`wrapping_add`, `wrapping_sub`,
 /// `wrapping_mul`) and annotates each rewritten function with `#[allow(arithmetic_overflow)]`.
 ///
-/// On rustc, also lower the complete array readers recognized by `bounds`.
+/// On rustc, also lower complete array readers and guarded scalar enum projections.
 /// Expects `source` to already have contract attributes stripped (or strips none itself).
 pub fn elide_proved_checks(
     source: &str,
@@ -114,7 +177,16 @@ pub fn elide_proved_checks(
     report: &ContractReport,
     rustc: bool,
 ) -> ElisionResult {
-    let eligible = eligible_for_elision(program, report);
+    lower(source, program, &eligible_for_elision(program, report), rustc, true)
+}
+
+/// The workspace linker proved names in a different namespace. Only the
+/// closed, precondition-free projection rules can cross that boundary.
+pub(crate) fn project_workspace(source: &str, program: &Program, eligible: &BTreeSet<String>) -> ElisionResult {
+    lower(source, program, eligible, true, false)
+}
+
+fn lower(source: &str, program: &Program, eligible: &BTreeSet<String>, rustc: bool, arithmetic: bool) -> ElisionResult {
     if eligible.is_empty() {
         return ElisionResult {
             source: source.to_owned(),
@@ -123,7 +195,7 @@ pub fn elide_proved_checks(
         };
     }
 
-    let spans = find_fn_body_spans(source, &eligible);
+    let spans = find_fn_body_spans(source, eligible);
     if spans.is_empty() {
         return ElisionResult {
             source: source.to_owned(),
@@ -137,20 +209,25 @@ pub fn elide_proved_checks(
     let mut elided_fns = Vec::new();
     let mut total_ops = 0usize;
 
-    let arrays = rustc && source.contains('[') && bounds::plain_module(source, program);
+    let unwraps = rustc && source.contains("unwrap") && !source.contains('!');
+    let projections = rustc && (source.contains('[') || unwraps) && plain_module(source, program);
     for span in spans {
         let body_src = &source[span.body_open + 1..span.body_close];
-        let index = if arrays && body_src.contains('[') {
-            bounds::read(&source[span.fn_start..=span.body_close], &span.name, program)
+        let candidate = body_src.contains('[') || (unwraps && body_src.contains("unwrap"));
+        let replacement = if projections && candidate {
+            projection(&source[span.fn_start..=span.body_close], &span.name, program, unwraps)
         } else {
             None
         };
-        if let Some(read) = index {
+        if let Some(read) = replacement {
             out.push_str(&source[cursor..=span.body_open]);
             out.push_str(&read);
             out.extend(body_src.chars().filter(|&c| c == '\n'));
             total_ops += 1;
         } else {
+            if !arithmetic {
+                continue;
+            }
             let (rewritten_body, ops) = rewrite_body_arithmetic(body_src);
             if ops == 0 {
                 continue;
@@ -838,6 +915,111 @@ fn unverified_main(v: u8) -> u8 {
     }
 
     #[test]
+    fn guarded_unwraps_use_the_same_value_and_a_copy_fallback() {
+        let src = r#"
+#[ensures(|r| v.is_some() || r == d)]
+pub fn opt(v: Option<u8>, d: u8) -> u8 {
+    if v.is_some() { v.unwrap() } else { d }
+}
+
+#[ensures(|r| v.is_ok() || r == 0)]
+pub fn res(v: Result<u8, u16>) -> u8 {
+    if v.is_err() { 0 } else { v.unwrap() }
+}
+"#;
+        let prog = parse_prog(src);
+        let report = contracts::verify("guarded", &prog, &[]);
+        let stripped = contracts::strip_contract_attrs(src).unwrap();
+        let result = elide_proved_checks(&stripped, &prog, &report, true);
+        assert_eq!(result.elided_ops, 2, "{result:?} {:?}", report.results);
+        assert!(result.source.contains("v.unwrap_or(d)"));
+        assert!(result.source.contains("v.unwrap_or(0)"));
+        assert!(!result.source.contains("unsafe"));
+        assert!(!result.source.contains(".unwrap()"));
+        assert_eq!(result.source.lines().count(), stripped.lines().count());
+        assert_eq!(elide_proved_checks(&stripped, &prog, &report, false).source, stripped);
+        assert_eq!(elide_proved_checks(&stripped, &prog, &ContractReport::default(), true).source, stripped);
+
+        let main = r#"
+fn main() {
+    for i in u8::MIN..=u8::MAX {
+        assert_eq!(opt(Some(i), !i), i);
+        assert_eq!(opt(None, i), i);
+        assert_eq!(res(Ok(i)), i);
+        assert_eq!(res(Err(i.into())), 0);
+    }
+}
+"#;
+        run_rewritten("unwraps", result.source, main);
+    }
+
+    fn run_rewritten(name: &str, source: String, main: &str) {
+        let file = std::env::temp_dir().join(format!("danger_{name}_{}.rs", std::process::id()));
+        let exe = file.with_extension(std::env::consts::EXE_EXTENSION);
+        std::fs::write(&file, source + main).unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition=2021", "-O", "-o"]).arg(&exe).arg(&file).status().unwrap();
+        let passed = compiled.success() && std::process::Command::new(&exe).status().unwrap().success();
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(exe);
+        assert!(passed);
+    }
+
+    #[test]
+    fn unwraps_need_the_right_guard_and_an_effect_free_fallback() {
+        for src in [
+            "fn f(v: Option<u8>) -> u8 { v.unwrap() }",
+            "fn f(v: Option<u8>) -> u8 { if v.is_none() { v.unwrap() } else { 0 } }",
+            "fn f(v: Option<u8>) -> u8 { if v.is_some() { other.unwrap() } else { 0 } }",
+            "fn f(v: Option<u8>) -> u8 { if v.is_some() { v.unwrap() } else { fail() } }",
+            "fn f(v: Option<u8>) -> u8 { if v.is_some() { let v = None; v.unwrap() } else { 0 } }",
+            "fn f(v: &Option<u8>) -> u8 { if v.is_some() { v.unwrap() } else { 0 } }",
+            "fn f(v: Result<u8, E>) -> u8 { if v.is_ok() { v.unwrap() } else { 0 } }",
+            "fn f(v: Result<u8, u8>) -> u8 { if v.is_ok() { 0 } else { v.unwrap() } }",
+        ] {
+            let prog = parse_prog(&format!("#[ensures(|r| r == 0)]\n{src}"));
+            assert!(projection(src, "f", &prog, true).is_none(), "{src}");
+        }
+
+        let reader = "fn f(v: Option<u8>) -> u8 { if v.is_some() { v.unwrap() } else { 0 } }";
+        let conditional = parse_prog(&format!(
+            "#[requires(v.is_some())] #[ensures(|r| r == v.unwrap())] {reader}"
+        ));
+        assert!(projection(reader, "f", &conditional, true).is_none());
+        for prefix in ["type Option<T> = Custom<T>;", "use custom::Option;", "#[cfg(test)]"] {
+            let shadowed = format!("{prefix} {reader}");
+            assert!(!plain_module(&shadowed, &parse_prog(&shadowed)), "{shadowed}");
+        }
+
+        let src = r#"
+#[ensures(|r| v.is_none() || r == v.unwrap())]
+fn opt(v: Option<u8>) -> u8 { if v.is_none() { 0 } else { v.unwrap() } }
+#[ensures(|r| v.is_err() || r == v.unwrap())]
+fn res(v: Result<u8, u16>, d: u8) -> u8 { if v.is_ok() { v.unwrap() } else { d } }
+#[ensures(|r| r == 0)]
+fn bad(v: Result<u8, u16>) -> u8 { v.unwrap() }
+"#;
+        let prog = parse_prog(src);
+        let report = contracts::verify("unwraps", &prog, &[]);
+        let stripped = contracts::strip_contract_attrs(src).unwrap();
+        let result = elide_proved_checks(&stripped, &prog, &report, true);
+        assert_eq!(result.elided_fns, ["opt", "res"], "{:?}", report.results);
+        assert_eq!(result.source.matches(".unwrap()").count(), 1);
+        assert!(report.results.iter().any(|r|
+            r.name == "bad" && matches!(r.verdict, ContractVerdict::Broken { .. })
+        ));
+        for changed in [
+            stripped.replace("v.is_ok()", "v.is_err()"),
+            format!("#[cfg(test)]\n{stripped}"),
+            format!("use custom::Option;\n{stripped}"),
+            format!("type Result<T,E> = Custom<T,E>;\n{stripped}"),
+            format!("fn g() {{ custom!(); }}\n{stripped}"),
+        ] {
+            assert_eq!(elide_proved_checks(&changed, &prog, &report, true).source, changed);
+        }
+    }
+
+    #[test]
     fn reads_are_safe_for_all_callers_and_keep_the_guard() {
         let src = r#"
 #[ensures(|r| r == a[2])]
@@ -882,15 +1064,7 @@ fn main() {
     }
 }
 "#;
-        let file = std::env::temp_dir().join(format!("danger_readers_{}.rs", std::process::id()));
-        let exe = file.with_extension(std::env::consts::EXE_EXTENSION);
-        std::fs::write(&file, result.source + main).unwrap();
-        let compiled = std::process::Command::new("rustc")
-            .args(["--edition=2021", "-O", "-o"]).arg(&exe).arg(&file).status().unwrap();
-        let passed = compiled.success() && std::process::Command::new(&exe).status().unwrap().success();
-        let _ = std::fs::remove_file(file);
-        let _ = std::fs::remove_file(exe);
-        assert!(passed);
+        run_rewritten("readers", result.source, main);
     }
 
     #[test]
@@ -908,12 +1082,12 @@ fn main() {
             "fn f(a: &[u8; 4], i: MyIndex) -> u8 { a[i % 2] }",
         ] {
             let prog = parse_prog(&format!("#[ensures(|r| r == 0)]\n{src}"));
-            assert!(bounds::read(src, "f", &prog).is_none(), "{src}");
+            assert!(projection(src, "f", &prog, false).is_none(), "{src}");
         }
         let proved = parse_prog("#[ensures(|r| r == a[0])] fn f(a: &[u8; 4]) -> u8 { a[0] }");
         let changed = "unsafe fn f(a: &[u8; 4]) -> u8 { a[0] }";
-        assert!(bounds::read(changed, "f", &proved).is_none());
-        assert!(!bounds::plain_module(changed, &proved));
+        assert!(projection(changed, "f", &proved, false).is_none());
+        assert!(!plain_module(changed, &proved));
     }
 
     #[test]

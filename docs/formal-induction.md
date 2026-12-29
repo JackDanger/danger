@@ -155,6 +155,93 @@ and Z3's answers are trusted inputs to that theorem. Run `proofs/check.sh` for t
 `cargo test -p dangerc formal::` with Z3 available for the translation
 and live solver checks.
 
+## Rust contracts in a Cargo workspace
+
+Use these commands at the root of a workspace whose packages use local path dependencies.
+
+```sh
+danger check Cargo.toml --prove --json
+danger audit Cargo.toml --json
+danger build Cargo.toml --release --contracts
+```
+
+For example, put `pub mod math;` in `base/src/lib.rs` and this function in
+`base/src/math.rs`.
+
+```rust
+#[requires(x < 255)]
+#[ensures(|r| r == x + 1)]
+pub fn inc(x: u8) -> u8 { x + 1 }
+```
+
+A second member with `base = { path = "../base" }` under `[dependencies]`
+can call it from `app/src/lib.rs`.
+
+```rust
+#[requires(x < 255)]
+#[ensures(|r| r == x + 1)]
+pub fn inc(x: u8) -> u8 { base::math::inc(x) }
+```
+
+The two functions have separate proof identities. Change the caller's bound
+to `x <= 255` to see the failing call. The JSON report gives each function's
+source file. The audit first requires every function contract to have a proof.
+
+The linker uses offline Cargo metadata and visits all member library and
+binary roots. It understands external modules (`mod m;`), local calls,
+`self`, `super`, `crate` and unrenamed workspace dependency paths. Keep
+contracts on plain functions, including callers of functions with
+preconditions. Only contracted bodies are verified. Private visibility,
+Rust typing and borrow checking remain the compiler's job. The linker
+refuses imports, conditional declarations, build scripts, macro items,
+other target kinds and dependencies outside this subset. For a package
+with models under `src/`, check the models separately.
+
+The explicit `--contracts` release build takes the same checked snapshot,
+removes contract attributes, and builds a temporary workspace with Cargo's
+default release profile and the original package names, editions and target
+paths under `src/`. It omits custom profile and feature settings. The output
+is under `danger-contracts/release` in Cargo's target directory. The only
+cross-module elisions are complete fixed-array readers and guarded scalar
+enum projections whose exact bodies pass the local checks. A caller's
+precondition alone never authorizes unsafe indexing. Ordinary Cargo builds
+retain their original behavior.
+
+## Trait contracts
+
+Run `danger check limit.rs --prove --json` on this file.
+
+```rust
+trait Limit {
+    #[requires(x <= 100)]
+    #[ensures(|r| r >= x)]
+    fn apply(x: u8) -> u8;
+}
+
+struct Fast;
+impl Limit for Fast {
+    #[requires(y <= 200)]
+    #[ensures(|v| v == y)]
+    fn apply(y: u8) -> u8 { y }
+}
+```
+
+The claim `contract::<Fast as Limit>::apply` checks the implementation
+body against its own contract. It also checks that every input allowed by
+the trait satisfies the implementation's requirements. For each such input,
+every result allowed by the implementation contract must satisfy the trait
+guarantee. Changing `y <= 200` to `y < 100` loses the input 100. Changing
+`v == y` to `v <= y` loses the guarantee even if the code still returns `y`.
+The rule is [`substitutable`](../proofs/src/BehavioralSubtyping.antt).
+The SMT encoding of Rust expressions remains part of the trusted code.
+
+This check covers explicit, top-level implementations of local traits with
+associated functions on `bool` and fixed-width integers through 64 bits.
+Use plain named arguments, an explicit result type and a single expression
+over those arguments and literals. Contract predicates must be defined for
+every input in their domain. Receivers, generics, calls and default bodies
+remain outside this check. The proof supplies no dynamic dispatch summary.
+
 ## Claims about params alone
 
 A claim that reads no shared word, no local and no `aux` state is as true in one state as in any

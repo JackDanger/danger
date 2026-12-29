@@ -192,6 +192,8 @@ build with llvm. A standalone .rs file can say #![panic(unwind)].
 
 Common options
   -r, --release              Enable release settings
+      --contracts            With build --release, prove a path-only Cargo
+                             workspace and compile its checked snapshot.
   -o, --output PATH          Set the output file for a Danger build
   -w, --watch                Rebuild automatically on every file save (Rattle)
   -v, --verbose              Show build stages and timings

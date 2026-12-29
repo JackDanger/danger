@@ -266,24 +266,28 @@ fn of_file(request: &Request) -> Result<Audit, String> {
         let locate = |e| crate::located(&display, &text, e);
         let tokens = crate::lexer::lex(&text).map_err(locate)?;
         let program = crate::parser::parse(tokens).map_err(locate)?;
-        if !crate::formal::control::contracts::has_contracts(&program) {
-            return Err(crate::formal::control::contracts::none_in(&display));
-        }
-        crate::formal::z3::prepare()?;
-        let contracts = crate::formal::control::contracts::audit(&program, &request.variants);
-        if contracts.is_empty() {
-            return Err(format!("no contract of {display} is proved, so there is none to audit. Run `danger prove {display}` first"));
-        }
-        let cheats = cheat::synthesize(&program, &request.variants);
-        return Ok(Audit {
-            variants: request.variants.clone(),
-            model: request.model.clone(),
-            contracts,
-            cheats,
-            ..Audit::default()
-        });
+        return contract_audit(request, &program, &display);
     }
     audit(&Source::load(&request.file)?, request)
+}
+
+fn contract_audit(request: &Request, program: &Program, display: &str) -> Result<Audit, String> {
+    if !crate::formal::control::contracts::has_contracts(program) {
+        return Err(crate::formal::control::contracts::none_in(display));
+    }
+    crate::formal::z3::prepare()?;
+    let contracts = crate::formal::control::contracts::audit(program, &request.variants);
+    if contracts.is_empty() {
+        return Err(format!("no contract of {display} is proved, so there is none to audit. Run `danger prove {display}` first"));
+    }
+    let cheats = cheat::synthesize(program, &request.variants);
+    Ok(Audit {
+        variants: request.variants.clone(),
+        model: request.model.clone(),
+        contracts,
+        cheats,
+        ..Audit::default()
+    })
 }
 
 /// A model of a package, and what its audit says or why there is none.
@@ -294,7 +298,18 @@ fn of_package(package: &Path, request: &Request) -> Result<Vec<Audited>, String>
     let package = if package.as_os_str().is_empty() { Path::new(".") } else { package };
     let mut models = crate::cargo::model_modules(package)?;
     if models.is_empty() {
-        return Err(format!("{} has no .dg models under src/", package.display()));
+        if !request.variants.is_empty() || request.model.is_some() || request.protect_specs.is_some() {
+            return Err(format!("{} has no .dg models under src/", package.display()));
+        }
+        let file = package.join("Cargo.toml");
+        let linked = crate::cargo::contracts::load(&file)?;
+        crate::formal::z3::prepare()?;
+        let report = crate::formal::control::contracts::verify_at("workspace", &file, &linked.program, &[]);
+        if report.results.is_empty() || report.proved.len() != report.results.len() {
+            return Err("prove every workspace contract with danger check --prove before auditing".into());
+        }
+        let audit = contract_audit(request, &linked.program, &file.display().to_string())?;
+        return Ok(vec![(Request { file, ..request.clone() }, Ok(audit))]);
     }
     if !request.variants.is_empty() || request.model.is_some() {
         let chosen = crate::Invocation { variants: request.variants.clone(), model: request.model.clone(), ..crate::Invocation::default() };

@@ -1105,7 +1105,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     // If a standalone `.rs` file carries Danger function contracts (`#[requires]`/`#[ensures]`/`#[decreases]`/`#[antt_proof]`),
     // strip them from a cached build copy (zero runtime cost, preserving line numbers) so rustc/LLVM/Rattle
     // compile cleanly, verify them with SMT/AnTT when `--prove` is passed, and in `--release` builds elide
-    // checked arithmetic for proved-no-overflow functions whose callers are verified (proved sound in
+    // proved arithmetic checks and locally validated array or enum checks (see
     // `proofs/src/ContractElision.antt`).
     let mut compile_source = direct.source.clone();
     if !direct.is_rattle {
@@ -1133,7 +1133,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
                             if !elided.elided_fns.is_empty() {
                                 if invocation.verbose {
                                     eprintln!(
-                                        "danger: elided {} arithmetic or bounds check(s) in proved function(s): {}",
+                                        "danger: elided {} arithmetic, bounds or unwrap check(s) in proved function(s): {}",
                                         elided.elided_ops,
                                         elided.elided_fns.join(", ")
                                     );
@@ -1247,13 +1247,21 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
 
 /// Runs automated SMT/AnTT function-contract verification for `danger check FILE.rs --prove`.
 fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> Result<ExitCode, String> {
-    use formal::control::contracts::{self, ContractProofMethod, ContractVerdict};
     let display = file.display().to_string();
     let locate = |e| located(&display, text, e);
     let tokens = lexer::lex(text).map_err(locate)?;
     let program = parser::parse(tokens).map_err(locate)?;
+    prove_program_contracts(invocation, file, &program, None)
+}
+
+fn prove_program_contracts(
+    invocation: &Invocation, file: &Path, program: &ast::Program,
+    files: Option<&std::collections::BTreeMap<String, PathBuf>>,
+) -> Result<ExitCode, String> {
+    use formal::control::contracts::{self, ContractProofMethod, ContractVerdict};
+    let display = file.display().to_string();
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
-    let report = contracts::verify_at(stem, file, &program, &invocation.variants);
+    let report = contracts::verify_at(stem, file, program, &invocation.variants);
     if report.results.is_empty() {
         return Err(contracts::none_in(&display));
     }
@@ -1317,13 +1325,15 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
     if invocation.json {
         let claims_json: Vec<String> = claims_out
             .iter()
-            .map(|(id, line, out, reason, trace, next)| {
+            .zip(&report.results)
+            .map(|((id, line, out, reason, trace, next), result)| {
+                let source = files.and_then(|map| map.get(&result.name)).map_or(file, PathBuf::as_path);
                 let trace_json = trace.as_deref().map_or_else(|| "null".into(), cli::quoted);
                 let next_json = if next.is_empty() { "null".into() } else { cli::quoted(next) };
                 format!(
                     "{{\"kind\":\"contract\",\"id\":{},\"file\":{},\"line\":{line},\"outcome\":{},\"reason\":{},\"trace\":{trace_json},\"next\":{next_json}}}",
                     cli::quoted(id),
-                    cli::quoted(&display),
+                    cli::quoted(&source.display().to_string()),
                     cli::quoted(out),
                     cli::quoted(reason),
                 )

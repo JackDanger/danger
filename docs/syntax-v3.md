@@ -123,7 +123,10 @@ promise     := expr "leads_to" expr
 fair        := "fair" ("weak" | "strong") action_path ";"
 action_path := IDENT ["[" expr "]"] ["." IDENT]
 
-spec        := "spec" IDENT "{" {mvar | action | invariant | lemma | property} "}"
+spec        := "spec" IDENT "{" {mvar | storage | action | invariant | lemma | property} "}"
+storage     := ("durable" | "volatile") IDENT ":" type "=" literal ";"
+             | "crash" "epochs" INT ";"
+             | "recovery" block
 action      := ["fair" ["strong"]] "action" IDENT "(" [binding {"," binding}] ")" ["when" expr] [split] block
 split       := "split" "on" expr "in" domain {"," expr "in" domain}   (a hint for danger prove)
 domain      := INT ".." INT | INT "..=" INT | "[" INT {"," INT} "]"
@@ -157,6 +160,7 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | `proc`, `machine` | A set of threads. A machine is a proc that loops over one `receive` per state. |
 | `invariant`, `transition`, `property` | As v2. `leads_to` replaces `~>`, and `eventually always` is added. |
 | `fair weak A;`, `fair strong A;` | Fairness on a named action. |
+| `durable`, `volatile`, `crash epochs`, `recovery` in a spec | Declare words and a crash bound. End an action or recovery with `fsync();` to save all durable words. See [storage specifications](formal-analysis.md#storage-specifications). |
 | `spec`, `refines`, `monitor`, `model`, `expect` | As v2. `model` may hold `constraint EXPR;`, which reads what an invariant reads and never a mailbox or a lock's owner, so both atomicity modes prune alike (`proofs/src/Stuttering.antt`, `constraints_agree`). Verdicts gain `race` and `leak`. |
 
 `#[model]` and `#[native]` keep an item in one build. `#[inductive]` on an `invariant` asks for the
