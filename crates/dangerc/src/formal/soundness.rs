@@ -47,9 +47,12 @@ fn split(source: &str) -> crate::ast::Program {
 }
 
 /// Runs `f` once for each seed in `first..first + count`, across up to `max_workers` threads.
+/// Caps inner concurrency at half the available cores (minimum 1) so parallel `cargo test`
+/// runs do not oversubscribe small CI runners with too many concurrent Z3 processes.
 fn for_each_seed(first: u64, count: u64, max_workers: usize, f: impl Fn(u64) + Sync) {
     let next = AtomicU64::new(first);
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(max_workers).max(1));
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| (n.get() / 2).max(1).min(max_workers).max(1));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
@@ -672,55 +675,61 @@ fn builtin_claims_hold_beside_sets_and_messages() {
     let count = setting("DANGER_SOUNDNESS_BESIDE", 18);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 20_000_000);
-    let (mut proved, mut broken) = ([0; 3], [0; 3]);
+    let proved = [const { AtomicU64::new(0) }; 3];
+    let broken = [const { AtomicU64::new(0) }; 3];
     let slot = |kind: Kind| [Kind::Panic, Kind::Overflow, Kind::Deadlock].iter().position(|k| *k == kind);
     let certificates = |source: &str| {
         let mut parsed = parse(source);
         parsed.apply_model(None).unwrap();
         control::findings(&parsed, budget).into_iter().filter_map(|f| f.certificate).collect::<Vec<_>>()
     };
-    let mut count = count;
-    for seed in first..first + 6 * count {
-        let met = proved.iter().chain(&broken).all(|n: &u64| *n > 0);
-        if seed >= first + count {
-            if met {
-                break;
-            }
-            count += 1;
-        }
+    let check_seed = |seed: u64| {
         let mut rng = Rng::new(seed);
-        let mut program = messages::Program::random(&mut rng, seed % 2 == 0);
-        for _ in 0..if seed % 3 == 0 { 0 } else { 12 } {
+        let mut program = messages::Program::random(&mut rng, seed.is_multiple_of(2));
+        for _ in 0..if seed.is_multiple_of(3) { 0 } else { 12 } {
             if !program.faults(2_000).1 {
                 break;
             }
-            program = messages::Program::random(&mut rng, seed % 2 == 0);
+            program = messages::Program::random(&mut rng, seed.is_multiple_of(2));
         }
         let (panics, stuck) = program.faults(20_000);
         let faults = [panics, false, stuck];
         let source = program.patient();
-        (0..3).for_each(|k| broken[k] += u64::from(faults[k]));
+        (0..3).for_each(|k| {
+            broken[k].fetch_add(u64::from(faults[k]), Ordering::Relaxed);
+        });
         for proof in certificates(&source) {
             let Some(k) = slot(proof.kind) else { continue };
-            proved[k] += 1;
+            proved[k].fetch_add(1, Ordering::Relaxed);
             assert!(!faults[k], "messages, seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
         }
         let telling = telling::Telling::random(&mut Rng::new(seed));
-        let (Some(here), Some(anywhere)) = (telling.faults(true, 50_000), telling.faults(false, 50_000)) else { continue };
+        let (Some(here), Some(anywhere)) = (telling.faults(true, 50_000), telling.faults(false, 50_000)) else { return };
         let source = telling.source();
-        broken[0] += u64::from(anywhere.0 != telling::Broken::default());
-        broken[1] += u64::from(anywhere.1);
+        broken[0].fetch_add(u64::from(anywhere.0 != telling::Broken::default()), Ordering::Relaxed);
+        broken[1].fetch_add(u64::from(anywhere.1), Ordering::Relaxed);
         for proof in certificates(&source) {
             let Some(k) = slot(proof.kind) else { continue };
             let held = proof.params.iter().any(|(_, scope)| *scope != ParamScope::Every);
             let (panics, overflows) = if held { here } else { anywhere };
             let faults = [panics.despite(proof.arithmetic != Arithmetic::Wraps), overflows, false];
-            proved[k] += u64::from(k < 2);
+            proved[k].fetch_add(u64::from(k < 2), Ordering::Relaxed);
             assert!(!faults[k], "telling, seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
         }
+    };
+    for_each_seed(first, count, 4, check_seed);
+    let mut ran = count;
+    for seed in first + count..first + 6 * count {
+        if proved.iter().chain(&broken).all(|n| n.load(Ordering::Relaxed) > 0) {
+            break;
+        }
+        check_seed(seed);
+        ran += 1;
     }
-    println!("built-in claims beside sets and messages: {count} programs of each kind, {proved:?} proved of no panic, no overflow and no deadlock, {broken:?} broken");
-    assert!(proved.iter().all(|n| *n > 0) && broken.iter().all(|n| *n > 0), "too few to mean anything: {proved:?}, {broken:?} of {count}");
+    let proved = proved.map(AtomicU64::into_inner);
+    let broken = broken.map(AtomicU64::into_inner);
+    println!("built-in claims beside sets and messages: {ran} programs of each kind, {proved:?} proved of no panic, no overflow and no deadlock, {broken:?} broken");
+    assert!(proved.iter().all(|n| *n > 0) && broken.iter().all(|n| *n > 0), "too few to mean anything: {proved:?}, {broken:?} of {ran}");
 }
 
 /// The programs that `mir_agrees` runs are what `covered` lists, except for claims about messages.

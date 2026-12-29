@@ -8,7 +8,7 @@ out=$(mktemp -d)
 trap 'rm -f -- "$out"/*.txt; rmdir -- "$out"' EXIT
 cores=$(getconf _NPROCESSORS_ONLN)
 export RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(((cores + 1) / 2))}
-parts=(prover soundness units long rest)
+parts=(prover soundness units long saved rest)
 pids=()
 for part in "${parts[@]}"; do
     (

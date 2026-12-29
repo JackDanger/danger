@@ -426,21 +426,32 @@ fn a_tried_fact_about_messages_needs_a_claim_about_messages() {
 
 #[test]
 fn the_proofs_beside_the_examples_are_current() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let all: Vec<PathBuf> = fs::read_dir(examples).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "proof")).collect();
     assert!(!all.is_empty());
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(3).min(all.len()));
     let failures: Vec<String> = std::thread::scope(|s| {
-        let jobs: Vec<_> = all
-            .iter()
-            .map(|proof| {
-                s.spawn(move || {
-                    let model = proof.with_extension("dg");
-                    let out = start::prover().arg("prove").arg(&model).arg("--check").output().unwrap();
-                    (!out.status.success()).then(|| format!("run `danger prove {}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout)))
+        let jobs: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut bad = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= all.len() {
+                            return bad;
+                        }
+                        let model = all[i].with_extension("dg");
+                        let out = start::prover().arg("prove").arg(&model).arg("--check").output().unwrap();
+                        if !out.status.success() {
+                            bad.push(format!("run `danger prove {}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout)));
+                        }
+                    }
                 })
             })
             .collect();
-        jobs.into_iter().filter_map(|j| j.join().unwrap()).collect()
+        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
     });
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
