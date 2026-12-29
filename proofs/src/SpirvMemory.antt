@@ -1,0 +1,270 @@
+-- Vulkan / SPIR-V scoped memory semantics and availability-visibility theorems.
+--
+-- Inspired by `openrattleorg/rattle` (`spirv-model/`, Apache-2.0) and
+-- `rattle-foundation/rattle` (Apache-2.0).
+--
+-- Formalizes Vulkan/SPIR-V memory scopes (`Workgroup`, `QueueFamily`, `Device`)
+-- and availability/visibility operations (`MakePointerAvailable` /
+-- `MakePointerVisible`):
+-- 1. Scope hierarchy (`workgroup_inside_queue_family`, `queue_family_inside_device`,
+--    `workgroup_inside_device`).
+-- 2. `available_then_visible_prevents_stale_read`: a write made available before
+--    a release barrier and made visible after a matching acquire barrier in the
+--    same scope is observed-before the reader's load, forbidding stale reads.
+-- 3. `missing_visibility_allows_stale_read` (and `missing_availability_allows_stale_read`,
+--    contrasted with `available_and_visible_forbids_stale_read`): counterexample
+--    model showing why availability alone without visibility is insufficient.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from danger_proofs.AcquireOrder use Plus, more, one
+from danger_proofs.Relations use Rel, acyclic, events_below, keep
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], any, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use refl, ◌≡◌
+
+pub data SpirvUnit : Type 0 where
+  spirv_unit : SpirvUnit
+
+pub data SpirvScope : Type 0 where
+  workgroup : SpirvScope
+  queue_family : SpirvScope
+  device : SpirvScope
+
+abbrev pub InSpirvScope : (ℕ → ℕ) → (ℕ → ℕ) → SpirvScope → ℕ → ℕ → Type 0
+InSpirvScope wg_of qf_of workgroup t1 t2 = wg_of t1 ≡ wg_of t2
+InSpirvScope wg_of qf_of queue_family t1 t2 = qf_of t1 ≡ qf_of t2
+InSpirvScope wg_of qf_of device t1 t2 = SpirvUnit
+
+pub record SpirvExecution : Type 1 where
+  thread : ℕ → ℕ
+  wg_of : ℕ → ℕ
+  qf_of : ℕ → ℕ
+  wg_implies_qf : (t1 t2 : ℕ) → wg_of t1 ≡ wg_of t2 → qf_of t1 ≡ qf_of t2
+  scope_of : ℕ → SpirvScope
+  is_release_barrier : ℕ → Bool
+  is_acquire_barrier : ℕ → Bool
+  -- `MakePointerAvailable`: write `w` is made available at release barrier `rel`.
+  makes_available : ℕ → ℕ → Type 0
+  -- `MakePointerVisible`: read `r` observes memory made visible at acquire barrier `acq`.
+  makes_visible : ℕ → ℕ → Type 0
+  rf : ℕ → ℕ → Type 0
+  fr : ℕ → ℕ → Type 0
+  ob : ℕ → ℕ → Type 0
+  avail_before_release : (w rel : ℕ) →
+      makes_available w rel → is_release_barrier rel ≡ true → ob w rel
+  scoped_barrier_sync : (rel acq : ℕ) →
+      is_release_barrier rel ≡ true → is_acquire_barrier acq ≡ true →
+      rf rel acq → thread rel ≢ thread acq →
+      InSpirvScope wg_of qf_of (scope_of rel) (thread rel) (thread acq) →
+      InSpirvScope wg_of qf_of (scope_of acq) (thread rel) (thread acq) →
+      ob rel acq
+  acquire_before_visible : (acq r : ℕ) →
+      is_acquire_barrier acq ≡ true → makes_visible acq r → ob acq r
+  external_fr_is_observed : (r w : ℕ) → fr r w → thread r ≢ thread w → ob r w
+  observed_before_is_acyclic : (a : ℕ) → Plus ob a a → ⊥
+
+mod _ (x : SpirvExecution) where
+
+  pub workgroup_inside_queue_family : (t1 t2 : ℕ) →
+      InSpirvScope x.wg_of x.qf_of workgroup t1 t2 →
+      InSpirvScope x.wg_of x.qf_of queue_family t1 t2
+  workgroup_inside_queue_family t1 t2 same_wg = x.wg_implies_qf t1 t2 same_wg
+
+  pub queue_family_inside_device : (t1 t2 : ℕ) →
+      InSpirvScope x.wg_of x.qf_of queue_family t1 t2 →
+      InSpirvScope x.wg_of x.qf_of device t1 t2
+  queue_family_inside_device t1 t2 _ = spirv_unit
+
+  pub workgroup_inside_device : (t1 t2 : ℕ) →
+      InSpirvScope x.wg_of x.qf_of workgroup t1 t2 →
+      InSpirvScope x.wg_of x.qf_of device t1 t2
+  workgroup_inside_device t1 t2 same_wg =
+      queue_family_inside_device t1 t2 (workgroup_inside_queue_family t1 t2 same_wg)
+
+  pub available_then_visible_observed_before :
+      (w rel acq r : ℕ) →
+      x.makes_available w rel → x.is_release_barrier rel ≡ true →
+      x.rf rel acq → x.thread rel ≢ x.thread acq →
+      InSpirvScope x.wg_of x.qf_of (x.scope_of rel) (x.thread rel) (x.thread acq) →
+      InSpirvScope x.wg_of x.qf_of (x.scope_of acq) (x.thread rel) (x.thread acq) →
+      x.is_acquire_barrier acq ≡ true → x.makes_visible acq r →
+      Plus x.ob w r
+  available_then_visible_observed_before w rel acq r avail rel_ok rf_ra apart s_rel s_acq acq_ok vis =
+      more
+        (more (one (x.avail_before_release w rel avail rel_ok))
+          (x.scoped_barrier_sync rel acq rel_ok acq_ok rf_ra apart s_rel s_acq))
+        (x.acquire_before_visible acq r acq_ok vis)
+
+  -- A write made available before a release barrier and made visible after a
+  -- matching acquire barrier in the same scope cannot be bypassed by a stale read.
+  pub available_then_visible_prevents_stale_read :
+      (w rel acq r : ℕ) →
+      x.makes_available w rel → x.is_release_barrier rel ≡ true →
+      x.rf rel acq → x.thread rel ≢ x.thread acq →
+      InSpirvScope x.wg_of x.qf_of (x.scope_of rel) (x.thread rel) (x.thread acq) →
+      InSpirvScope x.wg_of x.qf_of (x.scope_of acq) (x.thread rel) (x.thread acq) →
+      x.is_acquire_barrier acq ≡ true → x.makes_visible acq r →
+      x.fr r w → x.thread r ≢ x.thread w → ⊥
+  available_then_visible_prevents_stale_read w rel acq r avail rel_ok rf_ra apart s_rel s_acq acq_ok vis stale rw_apart =
+      x.observed_before_is_acyclic w
+        (more
+          (available_then_visible_observed_before w rel acq r avail rel_ok rf_ra apart s_rel s_acq acq_ok vis)
+          (x.external_fr_is_observed r w stale rw_apart))
+
+-- Concrete finite SPIR-V execution model witnessing why availability alone
+-- without visibility allows a stale read.
+pub record SpirvEvent : Type 0 where
+  pub thread : ℕ
+  pub wg_id : ℕ
+  pub qf_id : ℕ
+  pub loc : ℕ
+  pub is_rel : Bool
+  pub is_acq : Bool
+  pub make_available : Bool
+  pub make_visible : Bool
+  pub scope : SpirvScope
+
+pub record SpirvGraph : Type 0 where
+  pub events : List SpirvEvent
+  pub po : Rel
+  pub rf : Rel
+  pub mo : Rel
+
+abbrev pub spirv_nothing : SpirvEvent
+spirv_nothing = record {
+  thread = zero; wg_id = zero; qf_id = zero; loc = zero;
+  is_rel = false; is_acq = false;
+  make_available = false; make_visible = false;
+  scope = workgroup
+}
+
+abbrev pub spirv_event_at : List SpirvEvent → ℕ → SpirvEvent
+spirv_event_at [] i = spirv_nothing
+spirv_event_at (e ∷ es) zero = e
+spirv_event_at (e ∷ es) (suc i) = spirv_event_at es i
+
+abbrev pub spirv_size : List SpirvEvent → ℕ
+spirv_size [] = zero
+spirv_size (_ ∷ es) = suc (spirv_size es)
+
+abbrev pub spirv_has : Rel → ℕ → ℕ → Bool
+spirv_has r a b = any r (λ e. eqb e.0 a && eqb e.1 b)
+
+abbrev pub spirv_pairs_from : ℕ → List ℕ → Rel
+spirv_pairs_from a [] = []
+spirv_pairs_from a (b ∷ bs) = (a, b) ∷ spirv_pairs_from a bs
+
+abbrev pub spirv_all_pairs : List ℕ → List ℕ → Rel
+spirv_all_pairs [] ys = []
+spirv_all_pairs (a ∷ rest) ys = spirv_pairs_from a ys ++ spirv_all_pairs rest ys
+
+abbrev pub in_spirv_scope_b : SpirvScope → SpirvEvent → SpirvEvent → Bool
+in_spirv_scope_b workgroup a b = eqb a.wg_id b.wg_id
+in_spirv_scope_b queue_family a b = eqb a.qf_id b.qf_id
+in_spirv_scope_b device _ _ = true
+
+mod _ (g : SpirvGraph) where
+
+  abbrev pub n : ℕ
+  n = spirv_size g.events
+
+  abbrev pub ids : List ℕ
+  ids = events_below n
+
+  abbrev pub ev : ℕ → SpirvEvent
+  ev i = spirv_event_at g.events i
+
+  abbrev pub relation : (ℕ → ℕ → Bool) → Rel
+  relation p = keep (λ e. p e.0 e.1) (spirv_all_pairs ids ids)
+
+  abbrev pub ext : ℕ → ℕ → Bool
+  ext a b = not (eqb (ev a).thread (ev b).thread)
+
+  -- Availability edge: plain write `w` is made available by a subsequent release op `rel`.
+  abbrev pub avail_edge : ℕ → ℕ → Bool
+  avail_edge w rel = spirv_has g.po w rel && (ev rel).is_rel && (ev rel).make_available
+
+  -- Synchronizes-with edge: release op read by acquire op within both ops' scopes.
+  abbrev pub sw_edge : ℕ → ℕ → Bool
+  sw_edge rel acq =
+      (ev rel).is_rel && (ev acq).is_acq && spirv_has g.rf rel acq && ext rel acq
+        && in_spirv_scope_b (ev rel).scope (ev rel) (ev acq)
+        && in_spirv_scope_b (ev acq).scope (ev rel) (ev acq)
+
+  -- Visibility edge: acquire op `acq` makes memory visible to a subsequent read `r`.
+  abbrev pub vis_edge : ℕ → ℕ → Bool
+  vis_edge acq r = spirv_has g.po acq r && (ev acq).is_acq && (ev acq).make_visible
+
+  abbrev pub fre : ℕ → ℕ → Bool
+  fre r w = ext r w && any ids (λ v. spirv_has g.rf v r && spirv_has g.mo v w)
+
+  abbrev pub spirv_ob : Rel
+  spirv_ob = relation (λ a b. avail_edge a b || sw_edge a b || vis_edge a b || fre a b)
+
+  abbrev pub spirv_consistent : Bool
+  spirv_consistent = acyclic n spirv_ob
+
+abbrev pub spirv_init : ℕ → SpirvEvent
+spirv_init l = record {
+  thread = zero; wg_id = zero; qf_id = zero; loc = l;
+  is_rel = false; is_acq = false;
+  make_available = false; make_visible = false;
+  scope = device
+}
+
+abbrev pub spirv_plain : ℕ → ℕ → SpirvEvent
+spirv_plain t l = record {
+  thread = t; wg_id = zero; qf_id = zero; loc = l;
+  is_rel = false; is_acq = false;
+  make_available = false; make_visible = false;
+  scope = workgroup
+}
+
+abbrev pub spirv_rel : ℕ → ℕ → Bool → SpirvEvent
+spirv_rel t l avail = record {
+  thread = t; wg_id = zero; qf_id = zero; loc = l;
+  is_rel = true; is_acq = false;
+  make_available = avail; make_visible = false;
+  scope = workgroup
+}
+
+abbrev pub spirv_acq : ℕ → ℕ → Bool → SpirvEvent
+spirv_acq t l vis = record {
+  thread = t; wg_id = zero; qf_id = zero; loc = l;
+  is_rel = false; is_acq = true;
+  make_available = false; make_visible = vis;
+  scope = workgroup
+}
+
+-- Vulkan/SPIR-V message-passing test within a workgroup, parameterized by
+-- whether the release makes writes available and whether the acquire makes
+-- memory visible:
+--   T1: x = 1; release(y = 1, avail)
+--   T2: acquire(y == 1, vis); r = x (stale read 0)
+abbrev pub spirv_mp : Bool → Bool → SpirvGraph
+spirv_mp avail vis = record {
+  events =
+    spirv_init 0 ∷ spirv_init 1
+      ∷ spirv_plain 1 0 ∷ spirv_rel 1 1 avail
+      ∷ spirv_acq 2 1 vis ∷ spirv_plain 2 0 ∷ [];
+  po = (2, 3) ∷ (4, 5) ∷ [];
+  rf = (3, 4) ∷ (0, 5) ∷ [];
+  mo = (0, 2) ∷ (1, 3) ∷ []
+}
+
+-- Availability alone without visibility allows the stale read.
+pub missing_visibility_allows_stale_read : spirv_consistent (spirv_mp true false) ≡ true
+unfolding any
+missing_visibility_allows_stale_read = refl
+
+-- Visibility alone without availability also allows the stale read.
+pub missing_availability_allows_stale_read : spirv_consistent (spirv_mp false true) ≡ true
+unfolding any
+missing_availability_allows_stale_read = refl
+
+-- Both MakePointerAvailable and MakePointerVisible forbid the stale read.
+pub available_and_visible_forbids_stale_read : spirv_consistent (spirv_mp true true) ≡ false
+unfolding any
+available_and_visible_forbids_stale_read = refl

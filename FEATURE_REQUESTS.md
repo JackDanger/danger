@@ -96,6 +96,12 @@ Where one does not hold yet, the gap is a request below.
   executables and supports `--relink` deterministic relink verification, but Cargo `--verdict` builds do not
   yet invoke it automatically or relink twice to check determinism. Done when Cargo AArch64 `--verdict`
   builds run `arm64_validate` and optionally verify deterministic relinks.
+- **Wire PTX, SPIR-V, and Windows x86-64 target models into `danger check` and codegen.**
+  `proofs/src/PtxScopes.antt`, `proofs/src/SpirvMemory.antt`, and `proofs/src/Win64Model.antt` prove the
+  scoped GPU memory-ordering and Windows x64 ABI/TSO contracts in AnTT, but `.dg` models cannot yet declare
+  PTX/SPIR-V thread scopes (`CTA`/`Workgroup`/`GPU`/`Device`) and the Windows PE32+/x86-64 backend does not
+  yet emit a post-link ABI/stack-alignment validator. Done when `danger check` checks scoped GPU models and
+  Windows x64 `--verdict` builds validate shadow-space and non-volatile register preservation.
 - **Emit NEON instructions for the aarch64 intrinsics.** `library/core/src/arch/aarch64.rt` answers the
   NEON intrinsics that `httparse`, `simd-adler32` and `vsimd` reach for (lane-wise add/sub/compare,
   min/max both by lane and across the vector, saturating add/sub, widen, the pairwise `v*` family,

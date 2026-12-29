@@ -1,0 +1,340 @@
+-- NVIDIA PTX scoped memory ordering theorems.
+--
+-- Inspired by `openrattleorg/rattle` and `rattle-foundation/rattle`
+-- (`ptx-model/`, Apache-2.0).
+--
+-- Formalizes NVIDIA PTX memory scopes (`CTA`, `GPU`, `SYS`), orderings
+-- (`Weak`, `Relaxed`, `Acquire`, `Release`, `AcqRel`), and barriers/fences
+-- (`bar.sync`, `membar.cta`, `membar.gl`, `membar.sys`):
+-- 1. Scope inclusion (`cta_inside_gpu`, `gpu_inside_sys`, `cta_inside_sys`,
+--    `scope_monotone`).
+-- 2. Same-scope synchronization (`scoped_handover_prevents_stale_read`,
+--    `membar_handover_prevents_stale_read`, `bar_sync_prevents_stale_read`).
+-- 3. Cross-scope non-synchronization (`cta_fence_does_not_order_across_ctas`,
+--    contrasted with `gpu_fence_orders_across_ctas`, `sys_fence_orders_across_ctas`,
+--    and `cta_fence_orders_within_cta`).
+
+from Prim.Native.Nat use suc, zero, ℕ
+from danger_proofs.AcquireOrder use Plus, more, one
+from danger_proofs.Relations use Rel, acyclic, events_below, keep
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], any, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use refl, ◌≡◌
+
+pub data PtxUnit : Type 0 where
+  ptx_unit : PtxUnit
+
+pub data Scope : Type 0 where
+  cta : Scope
+  gpu : Scope
+  sys : Scope
+
+pub data PtxOrder : Type 0 where
+  weak : PtxOrder
+  relaxed : PtxOrder
+  acquire : PtxOrder
+  release : PtxOrder
+  acq_rel : PtxOrder
+
+pub data PtxBarrier : Type 0 where
+  bar_sync : PtxBarrier
+  membar_cta : PtxBarrier
+  membar_gl : PtxBarrier
+  membar_sys : PtxBarrier
+
+abbrev pub barrier_scope : PtxBarrier → Scope
+barrier_scope bar_sync = cta
+barrier_scope membar_cta = cta
+barrier_scope membar_gl = gpu
+barrier_scope membar_sys = sys
+
+abbrev pub at_least_acq : PtxOrder → Bool
+at_least_acq weak = false
+at_least_acq relaxed = false
+at_least_acq acquire = true
+at_least_acq release = false
+at_least_acq acq_rel = true
+
+abbrev pub at_least_rel : PtxOrder → Bool
+at_least_rel weak = false
+at_least_rel relaxed = false
+at_least_rel acquire = false
+at_least_rel release = true
+at_least_rel acq_rel = true
+
+pub data ScopeLe : Scope → Scope → Type 0 where
+  scope_refl : {s : Scope} → ScopeLe s s
+  cta_le_gpu : ScopeLe cta gpu
+  gpu_le_sys : ScopeLe gpu sys
+  cta_le_sys : ScopeLe cta sys
+
+abbrev pub InScope : (ℕ → ℕ) → (ℕ → ℕ) → Scope → ℕ → ℕ → Type 0
+InScope cta_of gpu_of cta t1 t2 = cta_of t1 ≡ cta_of t2
+InScope cta_of gpu_of gpu t1 t2 = gpu_of t1 ≡ gpu_of t2
+InScope cta_of gpu_of sys t1 t2 = PtxUnit
+
+pub record PtxExecution : Type 1 where
+  thread : ℕ → ℕ
+  cta_of : ℕ → ℕ
+  gpu_of : ℕ → ℕ
+  cta_implies_gpu : (t1 t2 : ℕ) → cta_of t1 ≡ cta_of t2 → gpu_of t1 ≡ gpu_of t2
+  order_of : ℕ → PtxOrder
+  scope_of : ℕ → Scope
+  is_barrier : ℕ → Bool
+  barrier_of : ℕ → PtxBarrier
+  po : ℕ → ℕ → Type 0
+  rf : ℕ → ℕ → Type 0
+  fr : ℕ → ℕ → Type 0
+  bar_meet : ℕ → ℕ → Type 0
+  ob : ℕ → ℕ → Type 0
+  po_before_release : (w rel : ℕ) → po w rel → at_least_rel (order_of rel) ≡ true → ob w rel
+  po_after_acquire : (acq r : ℕ) → at_least_acq (order_of acq) ≡ true → po acq r → ob acq r
+  po_before_barrier : (w f : ℕ) → po w f → is_barrier f ≡ true → ob w f
+  po_after_barrier : (f r : ℕ) → is_barrier f ≡ true → po f r → ob f r
+  scoped_rf_is_observed : (rel acq : ℕ) →
+      at_least_rel (order_of rel) ≡ true → at_least_acq (order_of acq) ≡ true →
+      rf rel acq → thread rel ≢ thread acq →
+      InScope cta_of gpu_of (scope_of rel) (thread rel) (thread acq) →
+      InScope cta_of gpu_of (scope_of acq) (thread rel) (thread acq) →
+      ob rel acq
+  membar_rf_is_observed : (f1 w_flag r_flag f2 : ℕ) →
+      is_barrier f1 ≡ true → po f1 w_flag →
+      rf w_flag r_flag → thread w_flag ≢ thread r_flag →
+      po r_flag f2 → is_barrier f2 ≡ true →
+      InScope cta_of gpu_of (barrier_scope (barrier_of f1)) (thread w_flag) (thread r_flag) →
+      InScope cta_of gpu_of (barrier_scope (barrier_of f2)) (thread w_flag) (thread r_flag) →
+      ob f1 f2
+  bar_sync_is_observed : (b1 b2 : ℕ) →
+      is_barrier b1 ≡ true → barrier_of b1 ≡ bar_sync →
+      is_barrier b2 ≡ true → barrier_of b2 ≡ bar_sync →
+      bar_meet b1 b2 →
+      InScope cta_of gpu_of cta (thread b1) (thread b2) →
+      ob b1 b2
+  external_fr_is_observed : (r w : ℕ) → fr r w → thread r ≢ thread w → ob r w
+  observed_before_is_acyclic : (a : ℕ) → Plus ob a a → ⊥
+
+mod _ (x : PtxExecution) where
+
+  pub cta_inside_gpu : (t1 t2 : ℕ) →
+      InScope x.cta_of x.gpu_of cta t1 t2 → InScope x.cta_of x.gpu_of gpu t1 t2
+  cta_inside_gpu t1 t2 same_cta = x.cta_implies_gpu t1 t2 same_cta
+
+  pub gpu_inside_sys : (t1 t2 : ℕ) →
+      InScope x.cta_of x.gpu_of gpu t1 t2 → InScope x.cta_of x.gpu_of sys t1 t2
+  gpu_inside_sys t1 t2 _ = ptx_unit
+
+  pub cta_inside_sys : (t1 t2 : ℕ) →
+      InScope x.cta_of x.gpu_of cta t1 t2 → InScope x.cta_of x.gpu_of sys t1 t2
+  cta_inside_sys t1 t2 same_cta = gpu_inside_sys t1 t2 (cta_inside_gpu t1 t2 same_cta)
+
+  pub scope_monotone : (s1 s2 : Scope) → ScopeLe s1 s2 → (t1 t2 : ℕ) →
+      InScope x.cta_of x.gpu_of s1 t1 t2 → InScope x.cta_of x.gpu_of s2 t1 t2
+  scope_monotone s _ scope_refl t1 t2 h = h
+  scope_monotone _ _ cta_le_gpu t1 t2 h = cta_inside_gpu t1 t2 h
+  scope_monotone _ _ gpu_le_sys t1 t2 h = gpu_inside_sys t1 t2 h
+  scope_monotone _ _ cta_le_sys t1 t2 h = cta_inside_sys t1 t2 h
+
+  -- A release write synchronized with an acquire read in the same scope
+  -- orders prior plain writes before later plain reads.
+  pub scoped_handover_observed_before :
+      (w rel acq r : ℕ) →
+      x.po w rel → at_least_rel (x.order_of rel) ≡ true →
+      x.rf rel acq → x.thread rel ≢ x.thread acq →
+      InScope x.cta_of x.gpu_of (x.scope_of rel) (x.thread rel) (x.thread acq) →
+      InScope x.cta_of x.gpu_of (x.scope_of acq) (x.thread rel) (x.thread acq) →
+      at_least_acq (x.order_of acq) ≡ true → x.po acq r →
+      Plus x.ob w r
+  scoped_handover_observed_before w rel acq r w_rel rel_ok rf_ra apart s_rel s_acq acq_ok acq_r =
+      more
+        (more (one (x.po_before_release w rel w_rel rel_ok))
+          (x.scoped_rf_is_observed rel acq rel_ok acq_ok rf_ra apart s_rel s_acq))
+        (x.po_after_acquire acq r acq_ok acq_r)
+
+  pub scoped_handover_prevents_stale_read :
+      (w rel acq r : ℕ) →
+      x.po w rel → at_least_rel (x.order_of rel) ≡ true →
+      x.rf rel acq → x.thread rel ≢ x.thread acq →
+      InScope x.cta_of x.gpu_of (x.scope_of rel) (x.thread rel) (x.thread acq) →
+      InScope x.cta_of x.gpu_of (x.scope_of acq) (x.thread rel) (x.thread acq) →
+      at_least_acq (x.order_of acq) ≡ true → x.po acq r →
+      x.fr r w → x.thread r ≢ x.thread w → ⊥
+  scoped_handover_prevents_stale_read w rel acq r w_rel rel_ok rf_ra apart s_rel s_acq acq_ok acq_r stale rw_apart =
+      x.observed_before_is_acyclic w
+        (more
+          (scoped_handover_observed_before w rel acq r w_rel rel_ok rf_ra apart s_rel s_acq acq_ok acq_r)
+          (x.external_fr_is_observed r w stale rw_apart))
+
+  -- Matching `membar.{cta,gl,sys}` fences within their scope prevent stale reads.
+  pub membar_handover_prevents_stale_read :
+      (w f1 w_flag r_flag f2 r : ℕ) →
+      x.po w f1 → x.is_barrier f1 ≡ true → x.po f1 w_flag →
+      x.rf w_flag r_flag → x.thread w_flag ≢ x.thread r_flag →
+      x.po r_flag f2 → x.is_barrier f2 ≡ true → x.po f2 r →
+      InScope x.cta_of x.gpu_of (barrier_scope (x.barrier_of f1)) (x.thread w_flag) (x.thread r_flag) →
+      InScope x.cta_of x.gpu_of (barrier_scope (x.barrier_of f2)) (x.thread w_flag) (x.thread r_flag) →
+      x.fr r w → x.thread r ≢ x.thread w → ⊥
+  membar_handover_prevents_stale_read w f1 w_flag r_flag f2 r w_f1 f1_ok f1_wf rf_fr apart rf_f2 f2_ok f2_r s1 s2 stale rw_apart =
+      x.observed_before_is_acyclic w
+        (more
+          (more
+            (more (one (x.po_before_barrier w f1 w_f1 f1_ok))
+              (x.membar_rf_is_observed f1 w_flag r_flag f2 f1_ok f1_wf rf_fr apart rf_f2 f2_ok s1 s2))
+            (x.po_after_barrier f2 r f2_ok f2_r))
+          (x.external_fr_is_observed r w stale rw_apart))
+
+  -- `bar.sync` within a CTA orders prior writes of one thread before later reads of another.
+  pub bar_sync_prevents_stale_read :
+      (w b1 b2 r : ℕ) →
+      x.po w b1 → x.is_barrier b1 ≡ true → x.barrier_of b1 ≡ bar_sync →
+      x.is_barrier b2 ≡ true → x.barrier_of b2 ≡ bar_sync →
+      x.bar_meet b1 b2 → InScope x.cta_of x.gpu_of cta (x.thread b1) (x.thread b2) →
+      x.po b2 r → x.fr r w → x.thread r ≢ x.thread w → ⊥
+  bar_sync_prevents_stale_read w b1 b2 r w_b1 b1_ok b1_bar b2_ok b2_bar meet same_cta b2_r stale rw_apart =
+      x.observed_before_is_acyclic w
+        (more
+          (more
+            (more (one (x.po_before_barrier w b1 w_b1 b1_ok))
+              (x.bar_sync_is_observed b1 b2 b1_ok b1_bar b2_ok b2_bar meet same_cta))
+            (x.po_after_barrier b2 r b2_ok b2_r))
+          (x.external_fr_is_observed r w stale rw_apart))
+
+-- Concrete finite PTX execution model to witness cross-scope non-synchronization.
+pub record PtxEvent : Type 0 where
+  pub thread : ℕ
+  pub cta_id : ℕ
+  pub gpu_id : ℕ
+  pub loc : ℕ
+  pub is_fence : Bool
+  pub fence_scope : Scope
+
+pub record PtxGraph : Type 0 where
+  pub events : List PtxEvent
+  pub po : Rel
+  pub rf : Rel
+  pub mo : Rel
+
+abbrev pub ptx_nothing : PtxEvent
+ptx_nothing = record { thread = zero; cta_id = zero; gpu_id = zero; loc = zero; is_fence = false; fence_scope = cta }
+
+abbrev pub ptx_event_at : List PtxEvent → ℕ → PtxEvent
+ptx_event_at [] i = ptx_nothing
+ptx_event_at (e ∷ es) zero = e
+ptx_event_at (e ∷ es) (suc i) = ptx_event_at es i
+
+abbrev pub ptx_size : List PtxEvent → ℕ
+ptx_size [] = zero
+ptx_size (_ ∷ es) = suc (ptx_size es)
+
+abbrev pub ptx_has : Rel → ℕ → ℕ → Bool
+ptx_has r a b = any r (λ e. eqb e.0 a && eqb e.1 b)
+
+abbrev pub ptx_pairs_from : ℕ → List ℕ → Rel
+ptx_pairs_from a [] = []
+ptx_pairs_from a (b ∷ bs) = (a, b) ∷ ptx_pairs_from a bs
+
+abbrev pub ptx_all_pairs : List ℕ → List ℕ → Rel
+ptx_all_pairs [] ys = []
+ptx_all_pairs (a ∷ rest) ys = ptx_pairs_from a ys ++ ptx_all_pairs rest ys
+
+abbrev pub in_scope_b : Scope → PtxEvent → PtxEvent → Bool
+in_scope_b cta a b = eqb a.cta_id b.cta_id
+in_scope_b gpu a b = eqb a.gpu_id b.gpu_id
+in_scope_b sys _ _ = true
+
+mod _ (g : PtxGraph) where
+
+  abbrev pub n : ℕ
+  n = ptx_size g.events
+
+  abbrev pub ids : List ℕ
+  ids = events_below n
+
+  abbrev pub ev : ℕ → PtxEvent
+  ev i = ptx_event_at g.events i
+
+  abbrev pub relation : (ℕ → ℕ → Bool) → Rel
+  relation p = keep (λ e. p e.0 e.1) (ptx_all_pairs ids ids)
+
+  abbrev pub ext : ℕ → ℕ → Bool
+  ext a b = not (eqb (ev a).thread (ev b).thread)
+
+  abbrev pub fence_edge : ℕ → ℕ → Bool
+  fence_edge a b =
+      (ptx_has g.po a b && (ev b).is_fence)
+        || (ptx_has g.po a b && (ev a).is_fence)
+
+  -- A pair of fences synchronizes via an external reads-from between them iff
+  -- both fences' scopes include both threads.
+  abbrev pub scoped_fence_sync : ℕ → ℕ → Bool
+  scoped_fence_sync f1 f2 =
+      (ev f1).is_fence && (ev f2).is_fence
+        && any ids (λ w. any ids (λ r.
+            ptx_has g.po f1 w && ptx_has g.rf w r && ext w r && ptx_has g.po r f2
+              && in_scope_b (ev f1).fence_scope (ev w) (ev r)
+              && in_scope_b (ev f2).fence_scope (ev w) (ev r)))
+
+  abbrev pub fre : ℕ → ℕ → Bool
+  fre r w =
+      ext r w && any ids (λ v. ptx_has g.rf v r && ptx_has g.mo v w)
+
+  abbrev pub ptx_ob : Rel
+  ptx_ob = relation (λ a b. fence_edge a b || scoped_fence_sync a b || fre a b)
+
+  abbrev pub ptx_consistent : Bool
+  ptx_consistent = acyclic n ptx_ob
+
+abbrev pub ptx_init : ℕ → PtxEvent
+ptx_init l = record { thread = zero; cta_id = zero; gpu_id = zero; loc = l; is_fence = false; fence_scope = sys }
+
+abbrev pub ptx_mem : ℕ → ℕ → ℕ → ℕ → PtxEvent
+ptx_mem t c g l = record { thread = t; cta_id = c; gpu_id = g; loc = l; is_fence = false; fence_scope = cta }
+
+abbrev pub ptx_fence : ℕ → ℕ → ℕ → PtxBarrier → PtxEvent
+ptx_fence t c g b = record { thread = t; cta_id = c; gpu_id = g; loc = zero; is_fence = true; fence_scope = barrier_scope b }
+
+-- Message passing across two distinct CTAs (CTA 0 and CTA 1 on GPU 0):
+--   T1 (CTA 0): x = 1; fence(b); y = 1
+--   T2 (CTA 1): r1 = y (reads 1); fence(b); r2 = x (stale read 0)
+abbrev pub cross_cta_mp : PtxBarrier → PtxGraph
+cross_cta_mp b = record {
+  events =
+    ptx_init 0 ∷ ptx_init 1
+      ∷ ptx_mem 1 0 0 0 ∷ ptx_fence 1 0 0 b ∷ ptx_mem 1 0 0 1
+      ∷ ptx_mem 2 1 0 1 ∷ ptx_fence 2 1 0 b ∷ ptx_mem 2 1 0 0 ∷ [];
+  po = (2, 3) ∷ (3, 4) ∷ (5, 6) ∷ (6, 7) ∷ [];
+  rf = (4, 5) ∷ (0, 7) ∷ [];
+  mo = (0, 2) ∷ (1, 4) ∷ []
+}
+
+-- Same message passing within one CTA (CTA 0 on GPU 0).
+abbrev pub same_cta_mp : PtxBarrier → PtxGraph
+same_cta_mp b = record {
+  events =
+    ptx_init 0 ∷ ptx_init 1
+      ∷ ptx_mem 1 0 0 0 ∷ ptx_fence 1 0 0 b ∷ ptx_mem 1 0 0 1
+      ∷ ptx_mem 2 0 0 1 ∷ ptx_fence 2 0 0 b ∷ ptx_mem 2 0 0 0 ∷ [];
+  po = (2, 3) ∷ (3, 4) ∷ (5, 6) ∷ (6, 7) ∷ [];
+  rf = (4, 5) ∷ (0, 7) ∷ [];
+  mo = (0, 2) ∷ (1, 4) ∷ []
+}
+
+-- A CTA-scoped fence (`membar.cta`) alone does NOT synchronize threads in distinct CTAs.
+pub cta_fence_does_not_order_across_ctas : ptx_consistent (cross_cta_mp membar_cta) ≡ true
+unfolding any
+cta_fence_does_not_order_across_ctas = refl
+
+-- Upgrading to GPU scope (`membar.gl`) or SYS scope (`membar.sys`) forbids the cross-CTA stale read.
+pub gpu_fence_orders_across_ctas : ptx_consistent (cross_cta_mp membar_gl) ≡ false
+unfolding any
+gpu_fence_orders_across_ctas = refl
+
+pub sys_fence_orders_across_ctas : ptx_consistent (cross_cta_mp membar_sys) ≡ false
+unfolding any
+sys_fence_orders_across_ctas = refl
+
+-- Within the same CTA, `membar.cta` does forbid the stale read.
+pub cta_fence_orders_within_cta : ptx_consistent (same_cta_mp membar_cta) ≡ false
+unfolding any
+cta_fence_orders_within_cta = refl
