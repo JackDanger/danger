@@ -138,6 +138,9 @@ impl Quick<'_> {
         }
         self.forget_older(dir);
         let linked = std::fs::create_dir_all(dir).and_then(|()| std::fs::hard_link(&checker, &binary)).is_ok() || binary.is_file();
+        if !linked && !checker.is_file() {
+            return None;
+        }
         Some(Built::Checker(if linked { binary } else { checker }, String::new()))
     }
 
@@ -242,7 +245,8 @@ impl Common {
             if bytes <= SHARED / 4 * 3 || age <= KEPT {
                 break;
             }
-            if std::fs::remove_file(file).is_ok() {
+            let still = file.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > KEPT));
+            if still && std::fs::remove_file(file).is_ok() {
                 bytes -= size;
             }
         }
@@ -326,6 +330,18 @@ impl Runtime {
     }
 }
 
+/// Tells a compiler from another that took its place under the same name.
+fn stamp(compiler: &Path) -> Option<String> {
+    let file = if compiler.components().count() > 1 {
+        compiler.to_owned()
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(compiler)).find(|f| f.is_file())?
+    };
+    let about = file.canonicalize().ok()?.metadata().ok()?;
+    let age = about.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{} {}", about.len(), age.as_nanos()))
+}
+
 /// Names the runtime's source and its compiler.
 fn key(runtime: &Path, compiler: &Path) -> Option<String> {
     let mut files = vec![runtime.join("Cargo.toml")];
@@ -347,6 +363,7 @@ fn key(runtime: &Path, compiler: &Path) -> Option<String> {
         add(&std::fs::read(file).ok()?);
     }
     add(compiler.as_os_str().as_encoded_bytes());
+    add(stamp(compiler).unwrap_or_default().as_bytes());
     Some(sha256_bytes(&all)[..16].to_owned())
 }
 

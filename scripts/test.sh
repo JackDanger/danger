@@ -16,10 +16,13 @@ inputs() {
     local all tools rattle top part of
     mapfile -t top < <(git -C "$root" ls-tree --name-only HEAD | grep -vx rattle)
     all=$(git -C "$root" ls-files -z -co --exclude-standard --deduplicate -- "${top[@]}" |
-        (command cd "$root" && xargs -0 sha256sum 2>&1) || true)
+        (command cd "$root" && xargs -0 sha256sum 2>&1) || true
+        git -C "$root" ls-files -s -- "${top[@]}" | awk '$1 != 100644 { print $1, $4 }'
+        git -C "$root" diff --summary HEAD -- "${top[@]}" | grep 'mode change' || true)
     tools=$(rustc -vV; "${DANGER_Z3:-z3}" --version 2>&1 || true; go version 2>&1 || true
-        env | grep -E '^(DANGER_|RATTLE|RUST|CARGO_(PROFILE|BUILD|ENCODED))' | grep -v '^RUST_TEST_THREADS=' | sort || true)
-    rattle=$(git -C "$root" rev-parse HEAD:rattle; git -C "$root" diff HEAD -- rattle; git -C "$root" ls-files -o --exclude-standard -- rattle; ls -l "$root/rattle/rattle/build" 2>&1 || true)
+        cat "${CARGO_HOME:-$HOME/.cargo}"/config{,.toml} 2>/dev/null || true
+        env | grep -E '^(DANGER_|RATTLE|RUST|CC=|CFLAGS|GOFLAGS|CARGO_(PROFILE|BUILD|ENCODED|TARGET_.*_))' | grep -vE '^(RUST_TEST_THREADS|CARGO_TARGET_DIR)=' | sort || true)
+    rattle=$(git -C "$root" rev-parse HEAD:rattle; git -C "$root" diff HEAD -- rattle; (command cd "$root" && git ls-files -z -o --exclude-standard -- rattle | xargs -0r sha256sum); ls -lR "$root/rattle/rattle/build" 2>&1 || true)
     for part in "${parts[@]}"; do
         # A test file matters to the part that runs it, and what the compiler port holds to two parts.
         of=$all
@@ -69,5 +72,5 @@ touch "$passed"
 for part in "${good[@]}"; do
     grep -xFf <(grep "^$part " "$out/before") "$out/after" >>"$passed" || true
 done
-tail -n 200 "$passed" >"$out/kept" && cp -- "$out/kept" "$passed"
+tail -n 200 "$passed" >"$passed.$$" && mv -- "$passed.$$" "$passed"
 exit "$failed"
