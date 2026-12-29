@@ -12,7 +12,6 @@ use super::metadata::Package;
 const PATCHED: &[(&str, &[&str])] = &[
     ("half", &["2.7.1"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
-    ("zerovec", &["0.11.5", "0.11.6", "0.11.8", "0.11.9"]),
 ];
 
 /// How a package's source is patched.
@@ -266,76 +265,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             };
         }
         "##.to_string();
-            }
-        }
-        "zerovec" => {
-            if out.contains("macro_rules! tuple_varule")
-                && out.contains("ZeroFrom <'a, $name<$($T,)+ Format>>") {
-                if let (Some(idx), Some(end)) = (
-                    out.find("        impl<'a, $($T,)+ $($T_alt,)+ Format> ZeroFrom"),
-                    out.find("        #[cfg(feature = \"serde\")]\n        impl<$($T: serde::Serialize"),
-                ) {
-                    out.replace_range(idx..end, "");
-                }
-            }
-            if out.contains("pub struct MultiFieldsULE<const LEN: usize, Format: VarZeroVecFormat>(") {
-                out = out
-                    .replace(
-                        "crate::varzerovec::components::compute_serializable_len_without_length::<_, _, Format>(",
-                        "crate::varzerovec::components::compute_serializable_len_without_length::<&'static [u8], _, Format>(",
-                    )
-                    .replace(
-                        "crate::varzerovec::components::write_serializable_bytes_without_length::<_, _, Format>(",
-                        "crate::varzerovec::components::write_serializable_bytes_without_length::<&'static [u8], _, Format>(",
-                    )
-                    .replace(
-                        "        debug_assert!(\n            <VarZeroLengthlessSlice<[u8], Format>>::parse_bytes(LEN as u32, output).is_ok(),\n            \"Encoded slice must be valid VarZeroSlice\"\n        );",
-                        "",
-                    )
-                    .replace(
-                        "let slice = <VarZeroLengthlessSlice<[u8], Format>>::from_bytes_unchecked_mut(output);",
-                        "let slice = VarZeroLengthlessSlice::<&'static [u8], Format>::from_bytes_unchecked_mut(output);",
-                    )
-                    .replace(
-                        "mem::transmute(<VarZeroLengthlessSlice<[u8], Format>>::from_bytes_unchecked(bytes))",
-                        "mem::transmute::<&[u8], &Self>(bytes)",
-                    )
-                    .replace(
-                        "unsafe impl EncodeAsVarULE<[u8]> for BlankSliceEncoder {",
-                        "unsafe impl EncodeAsVarULE<&'static [u8]> for BlankSliceEncoder {\n    fn encode_var_ule_as_slices<R>(&self, _: impl FnOnce(&[&[u8]]) -> R) -> R { unreachable!() }\n    fn encode_var_ule_len(&self) -> usize { self.0 }\n    fn encode_var_ule_write(&self, _dst: &mut [u8]) {}\n}\n\nunsafe impl EncodeAsVarULE<[u8]> for BlankSliceEncoder {",
-                    );
-            }
-            if out.contains("VarZeroSlice::fmt(self, f)") {
-                out = out
-                    .replace(
-                        "        if self.is_empty() || other.is_empty() {\n            return self.is_empty() && other.is_empty();\n        }\n        // VarULE has an API guarantee that byte equality is semantic equality.\n        // For non-empty VZVs, there's only a single metadata representation,\n        // so this guarantee extends to the whole VZV representation.\n        self.as_bytes().eq(other.as_bytes())",
-                        "        let a: &[u8] = match &self.0 {\n            #[cfg(feature = \"alloc\")]\n            VarZeroVecInner::Owned(v) => v.as_bytes(),\n            VarZeroVecInner::Borrowed(v) => unsafe { core::mem::transmute::<&VarZeroSlice<T, F>, &[u8]>(*v) },\n        };\n        let b: &[u8] = match &other.0 {\n            #[cfg(feature = \"alloc\")]\n            VarZeroVecInner::Owned(v) => v.as_bytes(),\n            VarZeroVecInner::Borrowed(v) => unsafe { core::mem::transmute::<&VarZeroSlice<T, F>, &[u8]>(*v) },\n        };\n        a == b",
-                    );
-            }
-            if out.contains("unsafe impl VarULE for str {")
-                && !out.contains("unsafe impl VarULE for &'static str {") {
-                out = out
-                    .replace(
-                        "unsafe impl VarULE for str {",
-                        "unsafe impl VarULE for &'static str {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> {\n        core::str::from_utf8(bytes).map_err(|_| UleError::parse::<u8>())?;\n        Ok(())\n    }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { (*self).as_bytes() }\n}\n\nunsafe impl<T: ULE> VarULE for &'static [T] {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> { T::validate_bytes(bytes) }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { T::slice_as_bytes(self) }\n}\n\nunsafe impl VarULE for str {",
-                    );
-            }
-            if out.contains("pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<")
-                && !out.contains("impl<'a, T: ?Sized, F> VarZeroVec<'a, T, F> {\n    pub const unsafe fn from_bytes_unchecked") {
-                let target = "    pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<\n            &[u8],\n            &VarZeroSlice<T, F>,\n        >(bytes)))\n    }";
-                let repl = "}\n\nimpl<'a, T: ?Sized, F> VarZeroVec<'a, T, F> {\n    pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<\n            &[u8],\n            &VarZeroSlice<T, F>,\n        >(bytes)))\n    }\n}\n\nimpl<'a, T: VarULE + ?Sized, F: VarZeroVecFormat> VarZeroVec<'a, T, F> {";
-                out = out.replace(target, repl);
-            }
-            if out.contains("impl<'a, T, F> Eq for VarZeroVec<'a, T, F>\nwhere\n    T: VarULE,\n    T: ?Sized,\n    T: Eq,") {
-                out = out
-                    .replace(
-                        "where\n    T: VarULE,\n    T: ?Sized,\n    T: PartialEq,\n    F: VarZeroVecFormat,",
-                        "where\n    T: ?Sized,\n    F: VarZeroVecFormat,",
-                    )
-                    .replace(
-                        "impl<'a, T, F> Eq for VarZeroVec<'a, T, F>\nwhere\n    T: VarULE,\n    T: ?Sized,\n    T: Eq,\n    F: VarZeroVecFormat,",
-                        "impl<'a, T, F> Eq for VarZeroVec<'a, T, F>\nwhere\n    T: ?Sized,\n    F: VarZeroVecFormat,",
-                    );
             }
         }
         _ => {}

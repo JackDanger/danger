@@ -458,7 +458,7 @@ fn subject<'a>(
             if scope.settings().unsized_syntax
                 && let Ok(trait_item) = scope.trait_named(path)
                 && trait_needs_mut_slice(scope.definitions(), trait_item.id())
-                && is_promotable_written_members(written, trait_item, true)
+                && is_promotable_written_members(written, trait_item, true, false)
             {
                 if !scope.definitions().is_last_resort() {
                     return Err((written.self_type().span(), Error::Unavailable));
@@ -549,7 +549,7 @@ fn subject<'a>(
         && let syntax::TypeKind::Slice(inner) = written.self_type().kind()
         && let Ok(trait_item) = scope.trait_named(path)
         && trait_needs_mut_slice(scope.definitions(), trait_item.id())
-        && is_promotable_written_members(written, trait_item, true)
+        && is_promotable_written_members(written, trait_item, true, false)
     {
         if !scope.definitions().is_last_resort() {
             return Err((written.self_type().span(), Error::Unavailable));
@@ -880,6 +880,7 @@ fn is_promotable_written_members(
     written: syntax::Impl<'_>,
     trait_item: &Item,
     allow_mut: bool,
+    is_custom_dst: bool,
 ) -> bool {
     if written.polarity() != Polarity::Positive || written.name().is_some() {
         return false;
@@ -915,13 +916,23 @@ fn is_promotable_written_members(
                     }
                     _ => (false, 0usize),
                 };
+                let is_custom_dst_slice_ref = is_custom_dst
+                    && has_shared_recv
+                    && matches!(
+                        func.result().map(|r| r.kind()),
+                        Some(syntax::TypeKind::Reference { access, target, .. })
+                            if access_of(access) == Some(Access::Shared)
+                                && matches!(target.kind(), syntax::TypeKind::Slice(_))
+                    );
                 if let Some(result) = func.result() {
                     if first_pattern == 0 {
-                        if is_bare_or_ref_self(result) {
+                        if is_bare_or_ref_self(result) && !result_only_shared_ref_to_self(result) {
                             return false;
                         }
                     } else if mentions_self_type(result, true)
                         && !(has_shared_recv && is_shared_ref_to_self(result))
+                        && !result_only_shared_ref_to_self(result)
+                        && !is_custom_dst_slice_ref
                     {
                         return false;
                     }
@@ -967,6 +978,7 @@ fn is_promotable_unsized_impl(
     let items = definitions.items();
     let self_lang = items.find(self_id).and_then(|it| it.lang());
     let is_mut = matches!(self_lang, Some(LangItem::MutSlice | LangItem::MutDyn));
+    let is_custom_dst = self_id == ItemId::root("core").child("slice").child("CustomDstRef");
     let is_ref_type = matches!(
         self_lang,
         Some(
@@ -977,17 +989,18 @@ fn is_promotable_unsized_impl(
                 | LangItem::RefDyn
                 | LangItem::MutDyn
         )
-    ) || definitions
-        .forms
-        .find(definitions.forms.origin_of(self_id), crate::resolver::Shape::Reference)
-        == Some(self_id);
+    ) || is_custom_dst
+        || definitions
+            .forms
+            .find(definitions.forms.origin_of(self_id), crate::resolver::Shape::Reference)
+            == Some(self_id);
     if !is_ref_type {
         return false;
     }
     let Some(trait_item) = items.find(trait_id) else {
         return false;
     };
-    if !is_promotable_written_members(written, trait_item, is_mut) {
+    if !is_promotable_written_members(written, trait_item, is_mut, is_custom_dst) {
         return false;
     }
     let ItemKind::Trait(tr) = trait_item.kind() else {
@@ -1148,23 +1161,85 @@ fn is_bare_or_ref_self(ty: syntax::Type<'_>) -> bool {
     }
 }
 
+fn result_only_shared_ref_to_self(ty: syntax::Type<'_>) -> bool {
+    if is_shared_ref_to_self(ty) {
+        return true;
+    }
+    let syntax::TypeKind::Path(path) = ty.kind() else {
+        return false;
+    };
+    if crate::scope::is_self(ty) {
+        return false;
+    }
+    let segs = path.segments();
+    let mut saw_self = false;
+    for index in 0..segs.len() {
+        let seg = segs.element(index);
+        if let syntax::SegmentArguments::Angle(args) = seg.arguments() {
+            for a_idx in 0..args.len() {
+                if let syntax::GenericArgument::Type(arg_ty) = args.element(a_idx)
+                    && mentions_self_type(arg_ty, true)
+                {
+                    if !result_only_shared_ref_to_self(arg_ty) {
+                        return false;
+                    }
+                    saw_self = true;
+                }
+            }
+        }
+    }
+    saw_self
+}
+
+fn table_only_shared_ref_to_self(table: &Table, ty: Ty) -> bool {
+    if !table.has(ty) {
+        return false;
+    }
+    if is_table_shared_ref_to_self(table, ty) {
+        return true;
+    }
+    if table.head_at(ty) == Head::Parameter(0) {
+        return false;
+    }
+    for &child in table.children_at(ty) {
+        if ty_mentions_param0(table, child) && !table_only_shared_ref_to_self(table, child) {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_promotable_trait_method(m_item: &Item, allow_mut: bool) -> bool {
     let ItemKind::Function(sig) = m_item.kind() else {
         return false;
     };
-    let ok_recv = match sig.receiver() {
-        None => true,
-        Some(types::Receiver::Reference(Access::Shared)) => true,
-        Some(types::Receiver::Reference(Access::Unique)) => allow_mut || sig.has_body(),
+    let table = m_item.own_table();
+    match sig.receiver() {
+        Some(types::Receiver::Reference(Access::Shared)) => {
+            !method_mentions_self_param(table, sig.ty())
+        }
+        Some(types::Receiver::Reference(Access::Unique)) if allow_mut || sig.has_body() => {
+            !method_mentions_self_param(table, sig.ty())
+        }
+        None => {
+            if !table.has(sig.ty()) {
+                return false;
+            }
+            let children = table.children_at(sig.ty());
+            if !children.is_empty()
+                && children
+                    .get(1..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .all(|&param| !ty_mentions_param0(table, param))
+                && table_only_shared_ref_to_self(table, children[0])
+            {
+                return true;
+            }
+            !method_has_bare_self_param(table, sig.ty())
+        }
         _ => false,
-    };
-    if !ok_recv {
-        return false;
     }
-    if sig.receiver().is_none() {
-        return !method_has_bare_self_param(m_item.own_table(), sig.ty());
-    }
-    !method_mentions_self_param(m_item.own_table(), sig.ty())
 }
 
 fn method_has_bare_self_param(table: &Table, fn_ty: Ty) -> bool {
