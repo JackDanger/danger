@@ -3,6 +3,7 @@
 
 
 use super::super::solver::{number, Ask, Halt, Solver, Verdict};
+use super::super::saved::trail;
 use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
 use super::Search;
 
@@ -96,7 +97,10 @@ impl Search<'_, '_> {
         let mut used = parts(&self.terms, known);
         let mut left = parts(&self.terms, others);
         let own: Set = used.iter().copied().collect();
-        let lesson = like.map(|g| self.lessons.of(g)).unwrap_or_default();
+        let (all, work) = (left.clone(), z3.work);
+        let name = known.iter().chain([&claim]).fold(trail::Name::of(all.len()), |name, t| name.and(&self.terms.text(*t)));
+        let told = trail::ask(name).map(|places| places.iter().filter_map(|k| all.get(*k as usize)).copied().collect());
+        let lesson: Set = told.or_else(|| like.map(|g| self.lessons.of(g))).unwrap_or_default();
         used.extend(left.iter().filter(|t| lesson.contains(t) && !own.contains(t)));
         left.retain(|t| !own.contains(t) && !lesson.contains(t));
         let first = [parts(&self.terms, stated).into_iter().collect(), parts(&self.terms, lemmas).into_iter().collect()];
@@ -123,6 +127,10 @@ impl Search<'_, '_> {
                 return Ok((verdict, None));
             }
             whole = false;
+        }
+        if whole {
+            let needed: Set = used.iter().copied().collect();
+            trail::note(name, (0..).zip(&all).filter(|(_, t)| needed.contains(*t)).map(|(k, _)| k).collect(), z3.work - work);
         }
         Ok((Verdict::Unsat, whole.then_some(used)))
     }

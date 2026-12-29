@@ -12,7 +12,7 @@ use super::super::{alongside, entire, races, relates_weak, stated, Effort, Fate,
 use super::clause::general::{general, Reach, Set};
 use super::super::solver::recent;
 use super::settled::Settled;
-use super::{BUILT_IN, beside, clause, package, searched, sorted, write, Block, Book, ByClaim, Fact, Seeds};
+use super::{BUILT_IN, beside, clause, package, searched, sorted, trail, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
 use super::super::solver::second::{self, Replayed, Second};
 use crate::cli::brief;
@@ -720,6 +720,10 @@ fn decide_ordered(request: &Request, module: &str, program: &Program) -> Result<
 fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {
     let file = beside(&request.file);
     let book = Book::load(&request.file);
+    match &book {
+        Some(book) if !request.fresh => trail::follow(&book.trail),
+        _ => trail::forget(),
+    }
     let goals = stated(program);
     if goals.is_empty() && program.properties.is_empty() {
         return Err(format!("{} declares no invariant, lemma, transition or property to prove", request.file.display()));
@@ -1076,7 +1080,7 @@ fn in_general(request: &Request, job: &Job<'_>, blocks: Vec<Block>, refused: &[B
             continue;
         }
         let written: Vec<Block> = blocks.iter().map(|b| Block { facts: wide[&b.claim].clone(), ..b.clone() }).collect();
-        let book = Book { blocks: written.clone(), problems: Vec::new() };
+        let book = Book { blocks: written.clone(), ..Book::default() };
         let seeds = book.select(&request.variants);
         let again = Job { seeds: seeds.as_ref(), reduce: None, search: Effort::None, every: true, ..job.clone() };
         if checked(request, &again, Some(&book)).saved == Some("current") {
@@ -1113,6 +1117,8 @@ fn keep(request: &Request, out: &mut Answer, mut book: Book, blocks: Vec<Block>)
         }
         return Ok(());
     }
+    let alone = book.blocks.iter().all(|b| b.variants == sorted(&request.variants));
+    book.trail = trail::walked(&book.trail, alone);
     let text = book.text(&request.file);
     if std::fs::read_to_string(&file).is_ok_and(|old| old == text) {
         out.notes.push(format!("{} is unchanged", file.display()));

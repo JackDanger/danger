@@ -335,10 +335,11 @@ Where one does not hold yet, the gap is a request below.
   `owe == 9 * (pend + pin) + intents` is a lemma made z3 give up; with increment-only ghosts
   (`owed += 19`, `repaid += 9`) `mops + owed <= credit + repaid` proves alone. Done when an
   unsigned subtraction guarded by a lemma's lower bound proves like the addition it replaces.
-- **Check a saved proof about messages in seconds.** A check from an empty cache takes 11 CPU-seconds for
-  `examples/two_phase_commit.dg`, 22 for `examples/termination.dg` and 119 for `examples/paxos.dg`. Most of the
-  questions only find out which hypotheses a step needs, which the search knew. A list of them for every
-  question took 11 to 7 for the first and saved a twentieth for the second, at over 100 KB of file.
+- **Check a saved proof about messages in seconds.** A check from an empty cache takes 9 CPU-seconds for
+  `examples/two_phase_commit.dg`, 22 for `examples/termination.dg` and 55 for `examples/paxos.dg` (6, 8 and 17 s on
+  a busy machine of 8 cores). The file now names what each costly question needs (`saved/trail.rs`). What is left are
+  the questions themselves, tries of `ask.rs` that give up before the one that answers, and in `paxos.dg`
+  a tenth on where it may panic, which its file could say.
   Done when uncached `--check` finishes in seconds and only encodes touched messages.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves

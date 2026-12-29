@@ -149,6 +149,7 @@ fn settle_as(
         let failed = scalar.iter().any(|f| f.severity == super::Severity::Error);
         let ordered = follows && !relates_weak(&steps::selected(program, selected), lowered);
         let book = Book::load(path);
+        book.iter().for_each(|b| saved::trail::follow(&b.trail));
         let seeds = book.as_ref().and_then(|b| b.select(selected));
         let job = Job { path, seeds: seeds.as_ref(), spec, ..Job::new(module, program, selected, solver::scale(BUDGET)) };
         let declared = spec
@@ -762,7 +763,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _, deeper: _, unproved: _, lost: _, refused: _, outright: _, sure } = self;
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
-        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}", meter.left())
+        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}\n{}", saved::trail::known(), meter.left())
     }
 
     fn anew(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {

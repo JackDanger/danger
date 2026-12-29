@@ -12,6 +12,7 @@ pub mod reduce;
 pub mod run;
 mod settled;
 pub mod stuck;
+pub mod trail;
 pub mod written;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,6 +156,7 @@ pub struct Book {
     pub blocks: Vec<Block>,
     /// The parts of the file that were skipped, by line.
     pub problems: Vec<(u32, String)>,
+    pub trail: trail::Trail,
 }
 
 /// The spec that this `danger prove` proves, set once by `--spec` (or by a file of one spec), for
@@ -181,7 +183,7 @@ impl Book {
 
     /// The book at `path`. One that cannot be read holds nothing but the reason.
     fn read(path: &Path) -> Book {
-        let unreadable = |why: String| Book { blocks: Vec::new(), problems: vec![(1, why)] };
+        let unreadable = |why: String| Book { problems: vec![(1, why)], ..Book::default() };
         match std::fs::metadata(path) {
             Ok(m) if m.is_file() && m.len() <= MOST_BYTES => {}
             Ok(_) => return unreadable("it is not a file of at most a megabyte".into()),
@@ -212,6 +214,18 @@ impl Book {
                 if let (true, true, Some(name)) = (word.is("solver"), end.is(";"), super::syntax::quoted(&name.text)) {
                     solver = Some(name);
                     at += 3;
+                    continue;
+                }
+            }
+            if let [word, open, rest @ ..] = &tokens[at..] {
+                if word.is("trail") && open.is("{") {
+                    let len = rest.iter().take_while(|t| !t.is("}")).count();
+                    let text: Option<String> = rest[..len].iter().filter(|t| !t.is(";")).map(|t| super::syntax::quoted(&t.text)).collect();
+                    match text.and_then(|text| trail::read(&text)) {
+                        Some(trail) => book.trail = trail,
+                        None => book.problems.push((line, "a trail that cannot be read".into())),
+                    }
+                    at += len + 3;
                     continue;
                 }
             }
@@ -286,6 +300,13 @@ impl Book {
             }
             for fact in &block.facts {
                 out.push_str(&format!("    fact {};\n", fact.text));
+            }
+            out.push_str("}\n");
+        }
+        if !self.trail.is_empty() {
+            out.push_str("\n// What the costly questions needed. A check starts from it, and the solver decides all the same.\ntrail {\n");
+            for line in trail::written(&self.trail) {
+                out.push_str(&format!("    \"{line}\";\n"));
             }
             out.push_str("}\n");
         }

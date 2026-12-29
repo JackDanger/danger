@@ -60,6 +60,24 @@ fn a_book_reads_back_as_it_was_written() {
 }
 
 /// A clause over two processes and one array cell is the widest shape that the search guesses.
+/// Each question starts from what another one needed, and the answers are the same.
+#[test]
+fn a_wrong_trail_proves_nothing_and_hides_nothing() {
+    if !live_z3() {
+        return;
+    }
+    let book = Book::parse(include_str!("../../../../../../examples/two_phase_commit.proof"));
+    assert!(book.problems.is_empty() && book.trail.len() > 9, "{:?}", book.problems);
+    let wrong: trail::Trail = book.trail.keys().copied().zip(book.trail.values().cycle().skip(5).cloned()).collect();
+    assert_ne!(wrong, book.trail);
+    trail::follow(&wrong);
+    let program = model(include_str!("../../../../../../examples/two_phase_commit.dg"));
+    let seeds = book.select(&[]).unwrap();
+    let proves = |variants: &[String], most: u64| prove(&Job { seeds: Some(&seeds), search: Effort::None, ..Job::new("test", &program, variants, most) }).is_ok_and(|r| r.proved);
+    assert!(proves(&[], BUDGET));
+    assert!(!proves(&["eager".to_owned()], BUDGET / 10));
+}
+
 /// Claims proved apart each say what they hold, and a check holds no more than that for each.
 #[test]
 fn a_file_says_what_each_claim_holds() {

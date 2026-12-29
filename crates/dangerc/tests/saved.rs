@@ -585,6 +585,26 @@ fn the_proofs_beside_the_examples_are_current() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The trail names what the costly questions need, so a check need not find it again.
+#[test]
+fn a_trail_saves_a_check_a_quarter_of_its_work() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let proof = read("two_phase_commit.proof");
+    let (bare, _) = proof.split_once("trail {").unwrap();
+    let work = |name: &str, proof: &str| -> u64 {
+        let dir = Dir::new(name, &read("two_phase_commit.dg"));
+        dir.write("m.proof", proof);
+        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        let trace = String::from_utf8_lossy(&out.stderr);
+        let spent = |line: &str| line.split_once(" claims open, ")?.1.split(' ').next()?.parse::<u64>().ok();
+        trace.lines().filter_map(spent).sum()
+    };
+    let (with, without) = (work("trail", &proof), work("no-trail", bare));
+    assert!(with * 4 < without * 3, "{with} {without}");
+}
+
 /// `few` holds of wrapping counters too, and `ahead` only until one wraps, so a check tries no more of it.
 #[test]
 fn a_file_says_which_lemmas_end_at_an_overflow() {

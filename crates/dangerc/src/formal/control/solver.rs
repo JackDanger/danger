@@ -338,6 +338,8 @@ pub struct Solver {
     guard: Instant,
     /// Z3's running count of work.
     counted: u64,
+    /// The work of every question so far.
+    pub work: u64,
     written: u64,
     /// The command that settled the last query.
     answered: &'static str,
@@ -399,7 +401,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", rung: 0, script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, written: 0, answered: "", rung: 0, script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
     }
 
     /// Gives up at `guard` from here on.
@@ -730,6 +732,7 @@ impl Solver {
         self.counted = self.count()?;
         self.talk.understood()?;
         traced.done(verdict, self.counted);
+        self.work += self.counted.saturating_sub(before);
         meter.charge(self.counted.saturating_sub(before))?;
         Ok(verdict)
     }

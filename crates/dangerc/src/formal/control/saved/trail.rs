@@ -1,0 +1,184 @@
+//! Which hypotheses the costly questions of a proof needed, kept in its file.
+//!
+//! Most of the work of such a question goes to finding them. A check starts from those that the file names
+//! and asks the solver all the same, so a wrong trail costs time and never proves a claim. An entry is found by the
+//! text of its question, so after an edit those of other questions still serve.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// The work of a question that is worth an entry. On three protocols these are a fifth to two thirds of the
+/// entries and nine tenths of the work.
+const COSTLY: u64 = 1_000_000;
+/// The most entries of a file.
+const MOST: usize = 1000;
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// How many letters go on a line, a multiple of four.
+const WIDTH: usize = 96;
+
+/// For each question, the places of the hypotheses that it needed among those that it may use.
+pub type Trail = BTreeMap<u32, Vec<u32>>;
+
+#[derive(Default)]
+struct Walked {
+    known: Trail,
+    /// Those of `known` that a question asked for.
+    used: Trail,
+    new: Trail,
+}
+
+static WALKED: Mutex<Walked> = Mutex::new(Walked { known: Trail::new(), used: Trail::new(), new: Trail::new() });
+
+/// Names a question by its text. It is the same in every build and on every machine.
+#[derive(Clone, Copy)]
+pub struct Name(u64);
+
+impl Name {
+    pub fn of(places: usize) -> Name {
+        Name(0xcbf2_9ce4_8422_2325).and(&places.to_string())
+    }
+
+    pub fn and(self, text: &str) -> Name {
+        Name(text.bytes().chain([0]).fold(self.0, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)))
+    }
+
+    fn short(self) -> u32 {
+        (self.0 ^ (self.0 >> 32)) as u32
+    }
+}
+
+/// Starts questions from what `trail` says.
+pub fn follow(trail: &Trail) {
+    if !trail.is_empty() {
+        WALKED.lock().unwrap().known.extend(trail.clone());
+    }
+}
+
+/// Starts every question from nothing again.
+pub fn forget() {
+    *WALKED.lock().unwrap() = Walked::default();
+}
+
+/// How many entries are known, on which the work of an attempt depends.
+pub fn known() -> usize {
+    WALKED.lock().unwrap().known.len()
+}
+
+pub fn ask(name: Name) -> Option<Vec<u32>> {
+    WALKED.lock().unwrap().known.get(&name.short()).cloned()
+}
+
+/// Notes the places that a question with a proof needed, after `work`.
+pub fn note(name: Name, places: Vec<u32>, work: u64) {
+    let mut walked = WALKED.lock().unwrap();
+    let name = name.short();
+    let to = if walked.known.contains_key(&name) {
+        &mut walked.used
+    } else if work >= COSTLY {
+        &mut walked.new
+    } else {
+        return;
+    };
+    // Several attempts may ask the same, in any order.
+    let kept = to.entry(name).or_insert_with(|| places.clone());
+    if (places.len(), &places) < (kept.len(), kept) {
+        *kept = places;
+    }
+}
+
+/// What a file that said `old` is to say now. It stays as it is unless a costly question had no entry. `alone`
+/// says that the file is about nothing but what this run asked.
+pub fn walked(old: &Trail, alone: bool) -> Trail {
+    let walked = WALKED.lock().unwrap();
+    if walked.new.is_empty() && !old.is_empty() {
+        return old.clone();
+    }
+    let kept = if alone { &walked.used } else { old };
+    walked.new.iter().chain(kept).take(MOST).map(|(name, places)| (*name, places.clone())).collect()
+}
+
+/// The lines of a file that say `trail`.
+pub fn written(trail: &Trail) -> Vec<String> {
+    let mut bytes = Vec::new();
+    for (name, places) in trail {
+        bytes.extend(name.to_le_bytes());
+        number(&mut bytes, places.len() as u32);
+        let mut next = 0;
+        for place in places {
+            number(&mut bytes, place - next);
+            next = place + 1;
+        }
+    }
+    let letters: Vec<u8> = bytes
+        .chunks(3)
+        .flat_map(|c| {
+            let word = c.iter().fold(0, |w, b| (w << 8) | u32::from(*b)) << (8 * (3 - c.len()));
+            (0..=c.len()).map(move |k| ALPHABET[(word >> (18 - 6 * k)) as usize & 63])
+        })
+        .collect();
+    letters.chunks(WIDTH).map(|line| String::from_utf8_lossy(line).into_owned()).collect()
+}
+
+/// Nothing if `text` is not what [`written`] gives.
+pub fn read(text: &str) -> Option<Trail> {
+    let mut bytes = Vec::new();
+    for c in text.as_bytes().chunks(4) {
+        let word = c.iter().try_fold(0u32, |w, l| Some((w << 6) | ALPHABET.iter().position(|a| a == l)? as u32))? << (6 * (4 - c.len()));
+        bytes.extend(word.to_be_bytes()[1..].iter().take(c.len() - 1));
+    }
+    let mut trail = Trail::new();
+    let mut left = bytes.as_slice();
+    while !left.is_empty() {
+        let (name, rest) = left.split_first_chunk::<4>()?;
+        left = rest;
+        let count = taken(&mut left)?;
+        let mut next = 0u32;
+        let mut places = Vec::new();
+        for _ in 0..count {
+            let place = next.checked_add(taken(&mut left)?)?;
+            places.push(place);
+            next = place.checked_add(1)?;
+        }
+        trail.insert(u32::from_le_bytes(*name), places);
+    }
+    Some(trail)
+}
+
+/// Seven bits a byte, the lowest first.
+fn number(out: &mut Vec<u8>, mut n: u32) {
+    while n > 127 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn taken(left: &mut &[u8]) -> Option<u32> {
+    let mut out = 0;
+    for shift in (0..32).step_by(7) {
+        let (byte, rest) = left.split_first()?;
+        *left = rest;
+        out |= u32::from(byte & 127) << shift;
+        if byte & 128 == 0 {
+            return Some(out);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trail_reads_back_as_it_was_written() {
+        for entries in 0..9u32 {
+            let trail: Trail = (0..entries).map(|k| (k.wrapping_mul(0x9e37_79b9), (0..k * 40).filter(|p| p % (k + 1) != 0).map(|p| p * p * 97).collect())).collect();
+            let lines = written(&trail);
+            assert!(lines.iter().all(|l| l.len() <= WIDTH), "{lines:?}");
+            assert_eq!(read(&lines.concat()), Some(trail));
+        }
+        assert_eq!(read("no trail!"), None);
+        assert_eq!(read("AAAA"), None);
+    }
+}
