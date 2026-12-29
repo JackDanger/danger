@@ -114,7 +114,7 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
         if let Some(all) = combinations {
             // A split whose domain ends in `| _` is open: one case for each value and one for the
             // rest, so it needs no cover. The others are closed: the guard keeps the word inside.
-            let (open, closed): (Vec<&(Tokens, Tokens)>, Vec<&(Tokens, Tokens)>) = a.split.iter().partition(|(_, d)| open_domain(d).is_some());
+            let (open, closed): (Vec<_>, Vec<_>) = a.split.iter().partition(|(_, d)| open_domain(d).is_some());
             let splits: Vec<(&Tokens, Vec<u64>)> = closed
                 .iter()
                 .map(|(on, domain)| split_values(domain).map(|v| (on, v)).ok_or_else(|| format!("`spec {n}`: `split on {} in {}`: the values must be integer literals, as `0..4` or `[0, 2, 5]`", render(on), render(domain))))

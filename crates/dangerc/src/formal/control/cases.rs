@@ -113,6 +113,9 @@ impl Cti {
     }
 }
 
+/// Words of a case, each with the literals it is compared with.
+pub type Compared = Vec<(String, Vec<u64>)>;
+
 /// The words that are not 0 in a state, or why there is none to show.
 type Before = Result<Vec<(String, u64)>, String>;
 
@@ -135,7 +138,7 @@ pub(crate) struct Outcome {
     pub notes: Vec<String>,
     /// Each case that z3 gave up on, by its process, with the words that decide its branches, the
     /// most telling first: each with the literals it is compared with.
-    pub gave_up: Vec<(String, Vec<(String, Vec<u64>)>)>,
+    pub gave_up: Vec<(String, Compared)>,
 }
 
 /// One case's answers in one round.

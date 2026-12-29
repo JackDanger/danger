@@ -1514,7 +1514,8 @@ mod tests {
             plain != no
         };
         let mut decided = 0;
-        let mut facts: Vec<(T, Box<dyn Fn(u64) -> bool>)> = all.iter().map(|&(t, c, kind, no)| (t, Box::new(move |v| holds(v, c, kind, no)) as Box<dyn Fn(u64) -> bool>)).collect();
+        type Says = Box<dyn Fn(u64) -> bool>;
+        let mut facts: Vec<(T, Says)> = all.iter().map(|&(t, c, kind, no)| (t, Box::new(move |v| holds(v, c, kind, no)) as Says)).collect();
         for (a, b) in [(2u64, 9u64), (0, 15), (5, 6)] {
             let (ka, kb) = (terms.bv(4, a), terms.bv(4, b));
             let parts = [terms.eq(x, ka), terms.eq(x, kb)];
