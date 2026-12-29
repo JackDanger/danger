@@ -1,10 +1,12 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! ARM64 code generation for scalar integer, 128-bit integer, floating-point, wide, and atomic operations.
 
 use crate::arm64::*;
 use crate::buf::*;
+use crate::pfacts::ProvedAtomicOrder;
 use crate::runtime::rt_key;
 use mir::{BinaryOp, Format, IntTy, Mode, Rounding, Ty, UnaryOp, WideOp};
 
@@ -229,6 +231,16 @@ fn emit_unary_float(b: &mut CodeBuf, op: UnaryOp, fmt: Format) {
 // ---- Scalar <= 64-bit Binary Ops (inputs in X0, X1; output in X0; clobbers X2..X4, X9..X14)
 
 pub fn emit_binary_scalar(b: &mut CodeBuf, op: BinaryOp, ty: Ty) {
+    emit_binary_scalar_proved(b, op, ty, false, false);
+}
+
+pub fn emit_binary_scalar_proved(
+    b: &mut CodeBuf,
+    op: BinaryOp,
+    ty: Ty,
+    skip_div_zero: bool,
+    div_pow2: bool,
+) {
     match ty {
         Ty::Bool => {
             if matches!(op, BinaryOp::BitNand) {
@@ -236,18 +248,18 @@ pub fn emit_binary_scalar(b: &mut CodeBuf, op: BinaryOp, ty: Ty) {
                 b.emit(movz(X9, 1, 0));
                 b.emit(eor_reg(X0, X0, X9));
             } else {
-                emit_binary_int(b, op, IntTy::U8);
+                emit_binary_int(b, op, IntTy::U8, skip_div_zero, div_pow2);
             }
         }
-        Ty::RawPointer | Ty::NonNull | Ty::Usize => emit_binary_int(b, op, IntTy::U64),
-        Ty::Isize => emit_binary_int(b, op, IntTy::I64),
-        Ty::Int(ity) => emit_binary_int(b, op, ity),
+        Ty::RawPointer | Ty::NonNull | Ty::Usize => emit_binary_int(b, op, IntTy::U64, skip_div_zero, div_pow2),
+        Ty::Isize => emit_binary_int(b, op, IntTy::I64, skip_div_zero, div_pow2),
+        Ty::Int(ity) => emit_binary_int(b, op, ity, skip_div_zero, div_pow2),
         Ty::Float(fmt) | Ty::MaybeNan(fmt) => emit_binary_float(b, op, fmt),
         _ => {}
     }
 }
 
-fn emit_binary_int(b: &mut CodeBuf, op: BinaryOp, ity: IntTy) {
+fn emit_binary_int(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, skip_div_zero: bool, div_pow2: bool) {
     let bits = int_bits(ity);
     let signed = is_int_signed(ity);
     match op {
@@ -364,25 +376,44 @@ fn emit_binary_int(b: &mut CodeBuf, op: BinaryOp, ity: IntTy) {
             }
         }
         BinaryOp::Add(_) => {
-            b.emit(add_reg(X0, X0, X1));
-            mask_int(b, X0, X0, ity);
+            if bits == 32 {
+                b.emit(add_w(X0, X0, X1));
+            } else {
+                b.emit(add_reg(X0, X0, X1));
+                mask_int(b, X0, X0, ity);
+            }
         }
         BinaryOp::Sub(_) => {
-            b.emit(sub_reg(X0, X0, X1));
-            mask_int(b, X0, X0, ity);
+            if bits == 32 {
+                b.emit(sub_w(X0, X0, X1));
+            } else {
+                b.emit(sub_reg(X0, X0, X1));
+                mask_int(b, X0, X0, ity);
+            }
         }
         BinaryOp::Mul(_) => {
-            b.emit(mul(X0, X0, X1));
-            mask_int(b, X0, X0, ity);
+            if bits == 32 {
+                b.emit(mul_w(X0, X0, X1));
+            } else {
+                b.emit(mul(X0, X0, X1));
+                mask_int(b, X0, X0, ity);
+            }
         }
         BinaryOp::Div(_) => {
             extend_int(b, X0, X0, ity);
             extend_int(b, X1, X1, ity);
-            let nz = b.new_label();
-            b.cbnz(X1, nz);
-            b.jump_item(rt_key(RT_PANIC));
-            b.bind(nz);
-            if signed && matches!(op, BinaryOp::Div(Mode::Saturating)) {
+            if !skip_div_zero && !div_pow2 {
+                let nz = b.new_label();
+                b.cbnz(X1, nz);
+                b.jump_item(rt_key(RT_PANIC));
+                b.bind(nz);
+            }
+            if !signed && div_pow2 {
+                // Unsigned division by a proved power-of-two divisor: shift by ctz(X1).
+                b.emit(rbit(X10, X1));
+                b.emit(clz(X10, X10));
+                b.emit(lsrv(X0, X0, X10));
+            } else if signed && matches!(op, BinaryOp::Div(Mode::Saturating)) {
                 emit_saturating_sdiv(b, ity);
             } else if signed {
                 b.emit(sdiv(X0, X0, X1));
@@ -394,16 +425,24 @@ fn emit_binary_int(b: &mut CodeBuf, op: BinaryOp, ity: IntTy) {
         BinaryOp::Rem(_) => {
             extend_int(b, X0, X0, ity);
             extend_int(b, X1, X1, ity);
-            let nz = b.new_label();
-            b.cbnz(X1, nz);
-            b.jump_item(rt_key(RT_PANIC));
-            b.bind(nz);
-            if signed {
-                b.emit(sdiv(X2, X0, X1));
-            } else {
-                b.emit(udiv(X2, X0, X1));
+            if !skip_div_zero && !div_pow2 {
+                let nz = b.new_label();
+                b.cbnz(X1, nz);
+                b.jump_item(rt_key(RT_PANIC));
+                b.bind(nz);
             }
-            b.emit(msub(X0, X2, X1, X0));
+            if !signed && div_pow2 {
+                // Unsigned remainder by a proved power-of-two divisor: X0 & (X1 - 1).
+                b.emit(sub_imm(X10, X1, 1));
+                b.emit(and_reg(X0, X0, X10));
+            } else {
+                if signed {
+                    b.emit(sdiv(X2, X0, X1));
+                } else {
+                    b.emit(udiv(X2, X0, X1));
+                }
+                b.emit(msub(X0, X2, X1, X0));
+            }
             mask_int(b, X0, X0, ity);
         }
         BinaryOp::BitAnd => {
@@ -1792,27 +1831,39 @@ fn emit_128_to_float(b: &mut CodeBuf, signed: bool, double: bool) {
 
 // ---- Atomics (ARMv8.1 LSE or ARMv8.0-A LL/SC; addr in X1, value in X2, expected in X0 for CAS; result in X0)
 
-pub fn emit_atomic_load(b: &mut CodeBuf, w: Width) {
-    b.emit(ldar(w, X0, X1));
+pub fn emit_atomic_load(b: &mut CodeBuf, w: Width, order: Option<ProvedAtomicOrder>) {
+    match order {
+        Some(ProvedAtomicOrder::Monotonic | ProvedAtomicOrder::Release) => {
+            b.emit(ldr_uoff(w, X0, X1, 0));
+        }
+        _ => b.emit(ldar(w, X0, X1)),
+    }
 }
 
-pub fn emit_atomic_store(b: &mut CodeBuf, w: Width) {
-    b.emit(stlr(w, X2, X1));
+pub fn emit_atomic_store(b: &mut CodeBuf, w: Width, order: Option<ProvedAtomicOrder>) {
+    match order {
+        Some(ProvedAtomicOrder::Monotonic | ProvedAtomicOrder::Acquire) => {
+            b.emit(str_uoff(w, X2, X1, 0));
+        }
+        _ => b.emit(stlr(w, X2, X1)),
+    }
 }
 
-pub fn emit_atomic_swap(b: &mut CodeBuf, w: Width, armv80: bool) {
+pub fn emit_atomic_swap(b: &mut CodeBuf, w: Width, armv80: bool, order: Option<ProvedAtomicOrder>) {
     if armv80 {
         let retry = b.new_label();
         b.bind(retry);
         b.emit(ldaxr(w, X0, X1));
         b.emit(stlxr(w, X5, X2, X1));
         b.cbnz(X5, retry);
+    } else if matches!(order, Some(ProvedAtomicOrder::Monotonic)) {
+        b.emit(swp_rlx(w, X2, X0, X1));
     } else {
         b.emit(swpal(w, X2, X0, X1));
     }
 }
 
-pub fn emit_atomic_cas(b: &mut CodeBuf, w: Width, armv80: bool) {
+pub fn emit_atomic_cas(b: &mut CodeBuf, w: Width, armv80: bool, order: Option<ProvedAtomicOrder>) {
     if armv80 {
         // Strong ARMv8.0-A LL/SC CAS: compares [X1] with X0; if equal stores X2; returns old value in X0.
         let retry = b.new_label();
@@ -1829,6 +1880,8 @@ pub fn emit_atomic_cas(b: &mut CodeBuf, w: Width, armv80: bool) {
         b.bind(mismatch);
         b.emit(CLREX);
         b.bind(done);
+    } else if matches!(order, Some(ProvedAtomicOrder::Monotonic)) {
+        b.emit(cas_rlx(w, X0, X2, X1));
     } else {
         // casal compares [X1] with X0; if equal stores X2; writes old value back into X0!
         b.emit(casal(w, X0, X2, X1));
@@ -1861,7 +1914,7 @@ fn emit_atomic_alu(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, dst: u32, old: u32
     }
 }
 
-pub fn emit_atomic_fetch(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, armv80: bool) {
+pub fn emit_atomic_fetch(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, armv80: bool, order: Option<ProvedAtomicOrder>) {
     let w = int_width(ity);
     if armv80 {
         // ARMv8.0-A LL/SC retry loop: X1 = addr, X2 = rhs; returns old value in X0.
@@ -1873,47 +1926,48 @@ pub fn emit_atomic_fetch(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, armv80: bool
         b.cbnz(X5, retry);
         return;
     }
+    let rlx = matches!(order, Some(ProvedAtomicOrder::Monotonic));
     match op {
         BinaryOp::Add(_) => {
-            b.emit(ldaddal(w, X2, X0, X1));
+            b.emit(if rlx { ldadd_rlx(w, X2, X0, X1) } else { ldaddal(w, X2, X0, X1) });
         }
         BinaryOp::Sub(_) => {
             b.emit(neg_reg(X4, X2));
-            b.emit(ldaddal(w, X4, X0, X1));
+            b.emit(if rlx { ldadd_rlx(w, X4, X0, X1) } else { ldaddal(w, X4, X0, X1) });
         }
         BinaryOp::BitAnd => {
             b.emit(mvn_reg(X4, X2));
-            b.emit(ldclral(w, X4, X0, X1));
+            b.emit(if rlx { ldclr_rlx(w, X4, X0, X1) } else { ldclral(w, X4, X0, X1) });
         }
         BinaryOp::BitOr => {
-            b.emit(ldsetal(w, X2, X0, X1));
+            b.emit(if rlx { ldset_rlx(w, X2, X0, X1) } else { ldsetal(w, X2, X0, X1) });
         }
         BinaryOp::BitXor => {
-            b.emit(ldeoral(w, X2, X0, X1));
+            b.emit(if rlx { ldeor_rlx(w, X2, X0, X1) } else { ldeoral(w, X2, X0, X1) });
         }
         BinaryOp::Min(_) | BinaryOp::Minimum(_) => {
             if ity.is_signed() {
-                b.emit(ldsminal(w, X2, X0, X1));
+                b.emit(if rlx { ldsmin_rlx(w, X2, X0, X1) } else { ldsminal(w, X2, X0, X1) });
             } else {
-                b.emit(lduminal(w, X2, X0, X1));
+                b.emit(if rlx { ldumin_rlx(w, X2, X0, X1) } else { lduminal(w, X2, X0, X1) });
             }
         }
         BinaryOp::Max(_) | BinaryOp::Maximum(_) => {
             if ity.is_signed() {
-                b.emit(ldsmaxal(w, X2, X0, X1));
+                b.emit(if rlx { ldsmax_rlx(w, X2, X0, X1) } else { ldsmaxal(w, X2, X0, X1) });
             } else {
-                b.emit(ldumaxal(w, X2, X0, X1));
+                b.emit(if rlx { ldumax_rlx(w, X2, X0, X1) } else { ldumaxal(w, X2, X0, X1) });
             }
         }
         _ => {
             // General LSE CAS retry loop (e.g. BitNand): X1 = addr, X2 = rhs; returns old value in X0!
             let retry = b.new_label();
-            b.emit(ldar(w, X0, X1));
+            b.emit(if rlx { ldr_uoff(w, X0, X1, 0) } else { ldar(w, X0, X1) });
             b.bind(retry);
             b.emit(mov_reg(X3, X0)); // expected
             emit_atomic_alu(b, op, ity, X4, X3, X2);
             b.emit(mov_reg(X0, X3));
-            b.emit(casal(w, X0, X4, X1));
+            b.emit(if rlx { cas_rlx(w, X0, X4, X1) } else { casal(w, X0, X4, X1) });
             mask_int(b, X0, X0, ity);
             mask_int(b, X3, X3, ity);
             b.emit(cmp_reg(X0, X3));

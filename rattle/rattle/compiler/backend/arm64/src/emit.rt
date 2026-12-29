@@ -9,6 +9,7 @@ use crate::buf::*;
 use crate::data::Interner;
 use crate::homes::{DEEPEST_BODY, LARGEST_PROMOTED, Wanted, is_shallow, share};
 use crate::ops::*;
+use crate::pfacts::{FnProofFacts, IntRange, ProofFacts};
 use crate::runtime::{is_word_type, rt_key};
 use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
@@ -17,7 +18,220 @@ use mir::{
     GenericArg, ImplConstant, IntTy, Intrinsic, Local, Mask, Operand, Place, Projection, Rvalue,
     Statement, Ty, UnaryOp, VectorOp,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+fn operand_local(op: Operand) -> Option<Local> {
+    match op {
+        Operand::Copy(l) => Some(l),
+        _ => None,
+    }
+}
+
+fn operand_const_i128(op: Operand, signed: bool) -> Option<i128> {
+    match op {
+        Operand::Constant(_, v) => {
+            if signed {
+                Some((v as i64) as i128)
+            } else {
+                Some(v as i128)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates `r <op> c` when `r = [lo, hi_incl]` makes the comparison statically constant.
+fn eval_range_cmp(r: IntRange, op: BinaryOp, c: i128) -> Option<bool> {
+    match op {
+        BinaryOp::Lt => {
+            if r.hi_incl < c { Some(true) } else if r.lo >= c { Some(false) } else { None }
+        }
+        BinaryOp::Le => {
+            if r.hi_incl <= c { Some(true) } else if r.lo > c { Some(false) } else { None }
+        }
+        BinaryOp::Gt => {
+            if r.lo > c { Some(true) } else if r.hi_incl <= c { Some(false) } else { None }
+        }
+        BinaryOp::Ge => {
+            if r.lo >= c { Some(true) } else if r.hi_incl < c { Some(false) } else { None }
+        }
+        BinaryOp::Eq => {
+            if r.lo == c && r.hi_incl == c {
+                Some(true)
+            } else if c < r.lo || c > r.hi_incl {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        BinaryOp::Ne => {
+            if r.lo == c && r.hi_incl == c {
+                Some(false)
+            } else if c < r.lo || c > r.hi_incl {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn flip_cmp(op: BinaryOp) -> Option<BinaryOp> {
+    match op {
+        BinaryOp::Lt => Some(BinaryOp::Gt),
+        BinaryOp::Le => Some(BinaryOp::Ge),
+        BinaryOp::Gt => Some(BinaryOp::Lt),
+        BinaryOp::Ge => Some(BinaryOp::Le),
+        BinaryOp::Eq => Some(BinaryOp::Eq),
+        BinaryOp::Ne => Some(BinaryOp::Ne),
+        _ => None,
+    }
+}
+
+/// Conservative check: true if `body` might exit normally to an enclosing scope (`Return`/`Exit`/`Loop`).
+#[partial]
+fn body_may_escape(body: &Body<'_>) -> bool {
+    for stmt in body.clone() {
+        match stmt {
+            Statement::Return(_) | Statement::Exit(_) | Statement::Loop(_) => return true,
+            Statement::Block(inner) | Statement::WithStorage(_, _, inner) => {
+                if body_may_escape(&inner) {
+                    return true;
+                }
+            }
+            Statement::Cond(_, t, f) => {
+                if body_may_escape(&t) || body_may_escape(&f) {
+                    return true;
+                }
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                if body_may_escape(&otherwise) {
+                    return true;
+                }
+                for arm in arms.clone() {
+                    if body_may_escape(&arm.body) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when `body` unconditionally traps via a trap kind ruled out by `fn_facts`.
+///
+/// When `unreachable_trap` is proved, any branch that unconditionally ends in
+/// `Statement::Unreachable` or `Statement::Abort` without escaping via `Return`/`Exit`/`Loop`
+/// (including Rust/Rattle's `Location` construction + `panic_bounds_check` call followed by
+/// `Unreachable`) can never be entered at runtime and is eliminated.
+#[partial]
+fn is_dead_trap(body: &Body<'_>, fn_facts: Option<&FnProofFacts>) -> bool {
+    let Some(facts) = fn_facts else { return false; };
+    if !facts.unreachable_trap && !facts.no_overflow {
+        return false;
+    }
+    for stmt in body.clone() {
+        match stmt {
+            Statement::Abort(kind) => {
+                if facts.unreachable_trap {
+                    return true;
+                }
+                if facts.no_overflow && !matches!(kind, AbortKind::UserAbort) {
+                    return true;
+                }
+                return false;
+            }
+            Statement::Unreachable => {
+                if facts.unreachable_trap {
+                    return true;
+                }
+                return false;
+            }
+            Statement::Block(inner) | Statement::WithStorage(_, _, inner) => {
+                if is_dead_trap(&inner, fn_facts) {
+                    return true;
+                }
+                if !facts.unreachable_trap || body_may_escape(&inner) {
+                    return false;
+                }
+            }
+            Statement::Cond(_, t, f) => {
+                if is_dead_trap(&t, fn_facts) && is_dead_trap(&f, fn_facts) {
+                    return true;
+                }
+                if !facts.unreachable_trap || body_may_escape(&t) || body_may_escape(&f) {
+                    return false;
+                }
+            }
+            Statement::Assign(_, _)
+            | Statement::Store(_, _)
+            | Statement::ReadConstant(_, _, _, _)
+            | Statement::Bulk(_, _, _)
+            | Statement::Vector(_, _) => {}
+            Statement::Call(_, _, _) => {
+                if !facts.unreachable_trap {
+                    return false;
+                }
+            }
+            Statement::Return(_) | Statement::Exit(_) | Statement::Loop(_) => return false,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Identifies a `core::sync::atomic::plain` wrapper method and returns `(width, int_ty, op_kind)`.
+/// `op_kind`: 0=load, 1=store, 2=swap, 3=fetch_add, 4=fetch_sub, 5=fetch_and, 6=fetch_or, 7=fetch_xor.
+fn match_atomic_wrapper(callee_id: ItemId) -> Option<(Width, IntTy, u8)> {
+    let plain = ItemId::root("core").child("sync").child("atomic").child("plain");
+    let specs: [(&str, &str, Width, IntTy); 10] = [
+        ("impl-Atomic-u8", "impl-Atomic-u8-2", Width::B8, IntTy::U8),
+        ("impl-Atomic-u16", "impl-Atomic-u16-2", Width::B16, IntTy::U16),
+        ("impl-Atomic-u32", "impl-Atomic-u32-2", Width::B32, IntTy::U32),
+        ("impl-Atomic-u64", "impl-Atomic-u64-2", Width::B64, IntTy::U64),
+        ("impl-Atomic-usize", "impl-Atomic-usize-2", Width::B64, IntTy::U64),
+        ("impl-Atomic-i8", "impl-Atomic-i8-2", Width::B8, IntTy::I8),
+        ("impl-Atomic-i16", "impl-Atomic-i16-2", Width::B16, IntTy::I16),
+        ("impl-Atomic-i32", "impl-Atomic-i32-2", Width::B32, IntTy::I32),
+        ("impl-Atomic-i64", "impl-Atomic-i64-2", Width::B64, IntTy::I64),
+        ("impl-Atomic-isize", "impl-Atomic-isize-2", Width::B64, IntTy::I64),
+    ];
+    let mut i: usize = 0;
+    while i < specs.len() {
+        let (imp1, imp2, w, ity) = specs[i];
+        let m1 = plain.child(imp1);
+        if callee_id == m1.child("load") || callee_id == m1.child("relaxed_load") {
+            return Some((w, ity, 0));
+        }
+        if callee_id == m1.child("store") || callee_id == m1.child("relaxed_store") {
+            return Some((w, ity, 1));
+        }
+        if callee_id == m1.child("swap") || callee_id == m1.child("relaxed_swap") {
+            return Some((w, ity, 2));
+        }
+        let m2 = plain.child(imp2);
+        if callee_id == m2.child("fetch_add") || callee_id == m2.child("relaxed_fetch_add") {
+            return Some((w, ity, 3));
+        }
+        if callee_id == m2.child("fetch_sub") {
+            return Some((w, ity, 4));
+        }
+        if callee_id == m2.child("fetch_and") {
+            return Some((w, ity, 5));
+        }
+        if callee_id == m2.child("fetch_or") {
+            return Some((w, ity, 6));
+        }
+        if callee_id == m2.child("fetch_xor") {
+            return Some((w, ity, 7));
+        }
+        i = i.wrapping_add(1);
+    }
+    None
+}
 
 // Match the entire numbered description produced by syntax/expand. A
 // second instruction, offset, clobber or output must still reach the usual
@@ -190,6 +404,16 @@ struct FnCtx<'a, 'b> {
     scratch_depth: u64,
     /// Emit ARMv8.0-A LL/SC atomics (`ldaxr`/`stlxr`) instead of ARMv8.1 LSE.
     armv80_atomics: bool,
+    /// Proof-derived optimization facts for this function (from `.pfacts` format 1).
+    fn_facts: Option<&'a FnProofFacts>,
+    /// Whole-program proof facts (used for callee `ret_range` propagation).
+    all_facts: Option<&'a ProofFacts>,
+    /// Number of MIR parameters (locals `0..param_count` are parameters).
+    param_count: usize,
+    /// Known integer ranges for locals (from `param_range` / `ret_range`), cleared inside loops.
+    local_ranges: HashMap<u32, IntRange>,
+    /// Statically folded boolean locals from range-known comparisons, cleared inside loops.
+    known_bools: HashMap<u32, bool>,
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
@@ -918,10 +1142,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         }
                     }
                     _ => {
-                        self.load_word(*a, X0);
-                        self.load_word(*b_op, X1);
-                        emit_binary_scalar(&mut self.b, *op, st);
-                        self.store_word(to, X0);
+                        self.emit_binary_scalar_rvalue(to, *op, *a, *b_op, st);
                     }
                 }
             }
@@ -1567,45 +1788,50 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             Intrinsic::AtomicLoad(_, ty) => {
                 let c = self.resolve_ty(*ty)?;
                 let sz = self.types.layout(c).map(|l| l.size()).unwrap_or(8);
+                let order = self.fn_facts.and_then(|f| f.atomic_order);
                 if let Some(&ptr) = ops.get(0) {
                     self.load_word(ptr, X1);
-                    emit_atomic_load(&mut self.b, Width::from_bytes(sz));
+                    emit_atomic_load(&mut self.b, Width::from_bytes(sz), order);
                     self.store_word(to, X0);
                 }
             }
             Intrinsic::AtomicStore(_, ty) => {
                 let c = self.resolve_ty(*ty)?;
                 let sz = self.types.layout(c).map(|l| l.size()).unwrap_or(8);
+                let order = self.fn_facts.and_then(|f| f.atomic_order);
                 if let (Some(&ptr), Some(&val)) = (ops.get(0), ops.get(1)) {
                     self.load_word(ptr, X1);
                     self.load_word(val, X2);
-                    emit_atomic_store(&mut self.b, Width::from_bytes(sz));
+                    emit_atomic_store(&mut self.b, Width::from_bytes(sz), order);
                 }
             }
             Intrinsic::Swap(_, ty) => {
                 let c = self.resolve_ty(*ty)?;
                 let sz = self.types.layout(c).map(|l| l.size()).unwrap_or(8);
+                let order = self.fn_facts.and_then(|f| f.atomic_order);
                 if let (Some(&ptr), Some(&val)) = (ops.get(0), ops.get(1)) {
                     self.load_word(ptr, X1);
                     self.load_word(val, X2);
-                    emit_atomic_swap(&mut self.b, Width::from_bytes(sz), self.armv80_atomics);
+                    emit_atomic_swap(&mut self.b, Width::from_bytes(sz), self.armv80_atomics, order);
                     self.store_word(to, X0);
                 }
             }
             Intrinsic::CompareExchange(_, ty) => {
                 let c = self.resolve_ty(*ty)?;
                 let sz = self.types.layout(c).map(|l| l.size()).unwrap_or(8);
+                let order = self.fn_facts.and_then(|f| f.atomic_order);
                 if let (Some(&ptr), Some(&exp), Some(&new_val)) = (ops.get(0), ops.get(1), ops.get(2))
                 {
                     self.load_word(ptr, X1);
                     self.load_word(exp, X0);
                     self.load_word(new_val, X2);
-                    emit_atomic_cas(&mut self.b, Width::from_bytes(sz), self.armv80_atomics);
+                    emit_atomic_cas(&mut self.b, Width::from_bytes(sz), self.armv80_atomics, order);
                     self.store_word(to, X0);
                 }
             }
             Intrinsic::Fetch(bop, _, ty) => {
                 let c = self.resolve_ty(*ty)?;
+                let order = self.fn_facts.and_then(|f| f.atomic_order);
                 let ity = match self.scalar_ty_of(c) {
                     Ty::Int(i) => i,
                     Ty::Bool => IntTy::U8,
@@ -1616,7 +1842,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 if let (Some(&ptr), Some(&val)) = (ops.get(0), ops.get(1)) {
                     self.load_word(ptr, X1);
                     self.load_word(val, X2);
-                    emit_atomic_fetch(&mut self.b, *bop, ity, self.armv80_atomics);
+                    emit_atomic_fetch(&mut self.b, *bop, ity, self.armv80_atomics, order);
                     self.store_word(to, X0);
                 }
             }
@@ -2384,10 +2610,168 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     #[partial]
+    fn emit_binary_scalar_rvalue(
+        &mut self,
+        to: Local,
+        op: BinaryOp,
+        a: Operand,
+        b_op: Operand,
+        st: Ty,
+    ) {
+        let mut folded: Option<bool> = None;
+        if !self.local_ranges.is_empty() {
+            if let Some(la) = operand_local(a) {
+                if let Some(&ra) = self.local_ranges.get(&la) {
+                    if let Some(cb) = operand_const_i128(b_op, ra.signed) {
+                        folded = eval_range_cmp(ra, op, cb);
+                    }
+                }
+            }
+            if folded.is_none() {
+                if let Some(lb) = operand_local(b_op) {
+                    if let Some(&rb) = self.local_ranges.get(&lb) {
+                        if let Some(ca) = operand_const_i128(a, rb.signed) {
+                            if let Some(flipped) = flip_cmp(op) {
+                                folded = eval_range_cmp(rb, flipped, ca);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(bval) = folded {
+            self.b.emit(movz(X0, if bval { 1 } else { 0 }, 0));
+            self.store_word(to, X0);
+            self.known_bools.insert(to, bval);
+            return;
+        }
+        let b_param = operand_local(b_op)
+            .map(|l| l as usize)
+            .filter(|&idx| idx < self.param_count);
+        let skip_div_zero = self
+            .fn_facts
+            .map(|f| f.unreachable_trap || b_param.map(|p| f.is_param_nonzero(p)).unwrap_or(false))
+            .unwrap_or(false);
+        let div_pow2 = self
+            .fn_facts
+            .map(|f| b_param.map(|p| f.is_param_pow2(p)).unwrap_or(false))
+            .unwrap_or(false);
+        self.load_word(a, X0);
+        self.load_word(b_op, X1);
+        emit_binary_scalar_proved(&mut self.b, op, st, skip_div_zero, div_pow2);
+        self.store_word(to, X0);
+    }
+
+    #[partial]
+    fn emit_cond_stmt(
+        &mut self,
+        test: Operand,
+        t_body: &Body<'_>,
+        f_body: &Body<'_>,
+        cur_depth: u64,
+    ) -> Result<(), String> {
+        if let Some(local) = operand_local(test) {
+            if let Some(&bval) = self.known_bools.get(&local) {
+                if bval {
+                    return self.emit_body(t_body, cur_depth);
+                }
+                return self.emit_body(f_body, cur_depth);
+            }
+        }
+        if is_dead_trap(t_body, self.fn_facts) {
+            return self.emit_body(f_body, cur_depth);
+        }
+        if is_dead_trap(f_body, self.fn_facts) {
+            return self.emit_body(t_body, cur_depth);
+        }
+        let end = self.b.new_label();
+        self.load_word(test, X0);
+        if f_body.is_empty() {
+            self.b.test(false, end);
+            self.emit_body(t_body, cur_depth)?;
+        } else if t_body.is_empty() {
+            self.b.test(true, end);
+            self.emit_body(f_body, cur_depth)?;
+        } else {
+            let other = self.b.new_label();
+            self.b.test(false, other);
+            self.emit_body(t_body, cur_depth)?;
+            self.b.b(end);
+            self.b.bind(other);
+            self.emit_body(f_body, cur_depth)?;
+        }
+        self.b.bind(end);
+        self.known_bools.clear();
+        Ok(())
+    }
+
+    #[partial]
+    fn try_emit_proved_atomic_call(
+        &mut self,
+        to: Local,
+        fref: &FunctionRef<'_>,
+        arg_ops: &[Operand],
+    ) -> bool {
+        let Some(order) = self.fn_facts.and_then(|f| f.atomic_order) else {
+            return false;
+        };
+        let FunctionRef::Function(callee_id, _) = fref else {
+            return false;
+        };
+        let Some((w, ity, kind)) = match_atomic_wrapper(*callee_id) else {
+            return false;
+        };
+        let Some(&ptr) = arg_ops.get(0) else {
+            return false;
+        };
+        match kind {
+            0 => {
+                self.load_word(ptr, X1);
+                emit_atomic_load(&mut self.b, w, Some(order));
+                self.store_word(to, X0);
+                true
+            }
+            1 => {
+                let Some(&val) = arg_ops.get(1) else { return false; };
+                self.load_word(ptr, X1);
+                self.load_word(val, X2);
+                emit_atomic_store(&mut self.b, w, Some(order));
+                true
+            }
+            2 => {
+                let Some(&val) = arg_ops.get(1) else { return false; };
+                self.load_word(ptr, X1);
+                self.load_word(val, X2);
+                emit_atomic_swap(&mut self.b, w, self.armv80_atomics, Some(order));
+                self.store_word(to, X0);
+                true
+            }
+            3 | 4 | 5 | 6 | 7 => {
+                let Some(&val) = arg_ops.get(1) else { return false; };
+                let bop = match kind {
+                    3 => BinaryOp::Add(mir::Mode::Wrapping),
+                    4 => BinaryOp::Sub(mir::Mode::Wrapping),
+                    5 => BinaryOp::BitAnd,
+                    6 => BinaryOp::BitOr,
+                    _ => BinaryOp::BitXor,
+                };
+                self.load_word(ptr, X1);
+                self.load_word(val, X2);
+                emit_atomic_fetch(&mut self.b, bop, ity, self.armv80_atomics, Some(order));
+                self.store_word(to, X0);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[partial]
     fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
         for stmt in body.clone() {
             match stmt {
                 Statement::Assign(to, rval) => {
+                    let _ = self.local_ranges.remove(&to);
+                    let _ = self.known_bools.remove(&to);
                     self.emit_assign(to, &rval)?;
                 }
                 Statement::Store(place, op) => {
@@ -2478,6 +2862,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             continue;
                         }
                     }
+                    if self.try_emit_proved_atomic_call(to, &fref, &arg_ops) {
+                        let _ = self.local_ranges.remove(&to);
+                        let _ = self.known_bools.remove(&to);
+                        continue;
+                    }
                     // Pre-materialize any non-word constant args into stack slots
                     let mut const_depths: Vec<Option<u64>> = Vec::with_capacity(arg_ops.len());
                     let mut ai: usize = 0;
@@ -2547,6 +2936,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     if rh.is_word && rh.size > 0 {
                         self.store_word(to, X0);
                     }
+                    let _ = self.local_ranges.remove(&to);
+                    let _ = self.known_bools.remove(&to);
+                    if let (Some(all), FunctionRef::Function(callee_id, _)) = (self.all_facts, &fref) {
+                        if let Some(cf) = all.lookup(*callee_id, "") {
+                            if let Some(r) = cf.ret_range {
+                                self.local_ranges.insert(to, r);
+                            }
+                        }
+                    }
                 }
                 Statement::ReadConstant(to, warg, _, idx) => {
                     if let GenericArg::Known(widx) = warg {
@@ -2581,23 +2979,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     self.b.jump_item(rt_key(RT_OVERFLOW));
                 }
                 Statement::Cond(test, t_body, f_body) => {
-                    let end = self.b.new_label();
-                    self.load_word(test, X0);
-                    if f_body.is_empty() {
-                        self.b.test(false, end);
-                        self.emit_body(&t_body, cur_depth)?;
-                    } else if t_body.is_empty() {
-                        self.b.test(true, end);
-                        self.emit_body(&f_body, cur_depth)?;
-                    } else {
-                        let other = self.b.new_label();
-                        self.b.test(false, other);
-                        self.emit_body(&t_body, cur_depth)?;
-                        self.b.b(end);
-                        self.b.bind(other);
-                        self.emit_body(&f_body, cur_depth)?;
-                    }
-                    self.b.bind(end);
+                    self.emit_cond_stmt(test, &t_body, &f_body, cur_depth)?;
                 }
                 Statement::Switch(scrut, arms, otherwise) => {
                     let sty = self.operand_ty(scrut)?;
@@ -2663,12 +3045,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     self.b.bind(l_end);
                 }
                 Statement::Loop(inner) => {
+                    // Loops can reassign locals across iterations; drop path-sensitive range/bool facts.
+                    self.local_ranges.clear();
+                    self.known_bools.clear();
                     let l_top = self.b.new_label();
                     self.b.bind(l_top);
                     self.exits.push(l_top);
                     self.emit_body(&inner, cur_depth)?;
                     let _ = self.exits.pop();
                     self.b.b(l_top);
+                    self.local_ranges.clear();
+                    self.known_bools.clear();
                 }
                 Statement::Exit(depth) => {
                     let idx = self.exits.len().wrapping_sub(1).wrapping_sub(depth as usize);
@@ -2719,6 +3106,8 @@ pub fn compile_function(
     armv80_atomics: bool,
     short_branches: bool,
     relocatable: bool,
+    fn_facts: Option<&FnProofFacts>,
+    all_facts: Option<&ProofFacts>,
 ) -> Result<CodeBuf, String> {
     if !is_shallow(&func.body) {
         return Err(format!("error: a function nests more than {DEEPEST_BODY} blocks"));
@@ -2735,7 +3124,7 @@ pub fn compile_function(
     let result_size = result_layout.size();
     let result_is_word = is_word_type(types, result_ty);
 
-    // Lay out local homes starting at depth 64 below FP
+    // Lay out local homes starting at depth 64 below FP (reserving 56 bytes for up to 7 callee-saved regs + return ptr)
     let mut cursor: u64 = 64;
     let mut homes: Vec<Home> = Vec::new();
     let param_count = func.parameters.len();
@@ -2810,6 +3199,17 @@ pub fn compile_function(
         16,
     );
 
+    let mut local_ranges: HashMap<u32, IntRange> = HashMap::new();
+    if let Some(f) = fn_facts {
+        let mut p: usize = 0;
+        while p < param_count {
+            if let Some(r) = f.param_range(p) {
+                local_ranges.insert(p as u32, r);
+            }
+            p = p.wrapping_add(1);
+        }
+    }
+
     let mut ctx = FnCtx {
         types,
         env,
@@ -2824,6 +3224,11 @@ pub fn compile_function(
         resume_labels: Vec::new(),
         scratch_depth,
         armv80_atomics,
+        fn_facts,
+        all_facts,
+        param_count,
+        local_ranges,
+        known_bools: HashMap::new(),
     };
 
     // ---- Prologue: stack limit check, frame setup, then arguments directly to homes.
@@ -2897,28 +3302,31 @@ pub fn compile_function(
 
     ctx.emit_body(&func.body, cursor)?;
     let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
-    ctx.b.promote(entry, &ranges);
+    let callee_saved = ctx.b.promote(entry, &ranges);
 
-    let mut slots: Vec<Slot> = Vec::new();
-    let mut small: Vec<Wanted> = Vec::new();
-    for (i, h) in ctx.homes.iter().enumerate() {
-        if h.depth <= small_end {
-            slots.push(Slot { depth: h.depth, size: h.size, moved: h.depth });
-            small.push(Wanted { local: i as Local, size: h.size.max(8), align: h.align });
+    // Omit FP/LR frame and stack-limit check for pure leaf functions with zero spills.
+    if !ctx.b.omit_leaf_frame(entry, callee_saved) {
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut small: Vec<Wanted> = Vec::new();
+        for (i, h) in ctx.homes.iter().enumerate() {
+            if h.depth <= small_end {
+                slots.push(Slot { depth: h.depth, size: h.size, moved: h.depth });
+                small.push(Wanted { local: i as Local, size: h.size.max(8), align: h.align });
+            }
         }
-    }
-    if let Some(used) = ctx.b.used(&slots, small_end) {
-        let mut kept = used.iter();
-        small.retain(|_| kept.next().copied().unwrap_or(true));
-        let mut kept = used.iter();
-        slots.retain(|_| kept.next().copied().unwrap_or(true));
-        let (moved, deepest) = share(&func.body, &small, ctx.homes.len(), 64, given);
-        for (slot, depth) in slots.iter_mut().zip(moved) {
-            slot.moved = depth;
-        }
-        let freed = small_end.saturating_sub(deepest) & !15;
-        if freed > 0 {
-            ctx.b.pack(opened, &slots, small_end, freed);
+        if let Some(used) = ctx.b.used(&slots, small_end) {
+            let mut kept = used.iter();
+            small.retain(|_| kept.next().copied().unwrap_or(true));
+            let mut kept = used.iter();
+            slots.retain(|_| kept.next().copied().unwrap_or(true));
+            let (moved, deepest) = share(&func.body, &small, ctx.homes.len(), 64, given);
+            for (slot, depth) in slots.iter_mut().zip(moved) {
+                slot.moved = depth;
+            }
+            let freed = small_end.saturating_sub(deepest) & !15;
+            if freed > 0 {
+                ctx.b.pack(opened, &slots, small_end, freed);
+            }
         }
     }
     ctx.b.simplify_copies();

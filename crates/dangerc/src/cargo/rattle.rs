@@ -251,6 +251,7 @@ pub(crate) fn build(
                 user_specs,
                 extra_options,
                 work_dir: None,
+                proof_facts: crate::daemon::resolve_proof_facts(Some(&canonical)),
             };
             if use_daemon {
                 let label = format!("rattle:{program} ({})", canonical.display());

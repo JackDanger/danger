@@ -154,6 +154,7 @@ pub(super) fn try_local_rattle(
         user_specs: plan.user_specs.clone(),
         extra_options: plan.extra_options.clone(),
         work_dir: Some(plan.stage_dir.clone()),
+        proof_facts: daemon::resolve_proof_facts(None),
     };
 
     let build_started = Instant::now();
@@ -290,6 +291,7 @@ pub(super) fn watch_local_rattle(
         user_specs: plan.user_specs.clone(),
         extra_options: plan.extra_options.clone(),
         work_dir: Some(plan.stage_dir.clone()),
+        proof_facts: daemon::resolve_proof_facts(None),
     };
 
     daemon::run_watch(

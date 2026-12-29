@@ -1,0 +1,354 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Format 1 `.pfacts` proof-fact parser for Rattle's native ARM64 backend.
+//!
+//! Consumes proof-derived optimization facts emitted by Danger's SMT contract
+//! prover, AnTT soundness proofs, and concurrency memory-model synthesizer:
+//!   format 1
+//!   no_overflow <path_or_name>
+//!   unreachable_trap <path_or_name>
+//!   ret_range <path_or_name> <lo> <hi_incl> <s|u>
+//!   param_range <path_or_name> <param_idx> <lo> <hi_incl> <s|u>
+//!   param_pow2 <path_or_name> <param_idx>
+//!   param_nonzero <path_or_name> <param_idx>
+//!   atomic_order <path_or_name> <monotonic|relaxed|acquire|release|acq_rel>
+
+use base::ItemId;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct IntRange {
+    pub lo: i128,
+    pub hi_incl: i128,
+    pub signed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ParamFact {
+    Range(IntRange),
+    Pow2,
+    NonZero,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProvedAtomicOrder {
+    Monotonic,
+    Acquire,
+    Release,
+    AcqRel,
+}
+
+#[derive(Clone, Drop)]
+pub struct FnProofFacts {
+    pub no_overflow: bool,
+    pub unreachable_trap: bool,
+    pub ret_range: Option<IntRange>,
+    pub param_facts: Vec<(usize, ParamFact)>,
+    pub atomic_order: Option<ProvedAtomicOrder>,
+}
+
+impl FnProofFacts {
+    pub fn empty() -> Self {
+        FnProofFacts {
+            no_overflow: false,
+            unreachable_trap: false,
+            ret_range: None,
+            param_facts: Vec::new(),
+            atomic_order: None,
+        }
+    }
+
+    pub fn is_param_nonzero(&self, idx: usize) -> bool {
+        let mut i: usize = 0;
+        while i < self.param_facts.len() {
+            if let Some(&(p, fact)) = self.param_facts.get(i) {
+                if p == idx {
+                    match fact {
+                        ParamFact::NonZero | ParamFact::Pow2 => return true,
+                        ParamFact::Range(r) => {
+                            if r.lo > 0 || r.hi_incl < 0 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
+    pub fn is_param_pow2(&self, idx: usize) -> bool {
+        let mut i: usize = 0;
+        while i < self.param_facts.len() {
+            if let Some(&(p, fact)) = self.param_facts.get(i) {
+                if p == idx && matches!(fact, ParamFact::Pow2) {
+                    return true;
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
+    pub fn param_range(&self, idx: usize) -> Option<IntRange> {
+        let mut i: usize = 0;
+        while i < self.param_facts.len() {
+            if let Some(&(p, fact)) = self.param_facts.get(i) {
+                if p == idx {
+                    if let ParamFact::Range(r) = fact {
+                        return Some(r);
+                    }
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        None
+    }
+}
+
+#[derive(Drop)]
+pub struct ProofFacts {
+    by_id: HashMap<u64, FnProofFacts>,
+    by_name: HashMap<String, FnProofFacts>,
+}
+
+impl ProofFacts {
+    pub fn empty() -> Self {
+        ProofFacts {
+            by_id: HashMap::new(),
+            by_name: HashMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty() && self.by_name.is_empty()
+    }
+
+    /// Loads `format 1` `.pfacts` files named in `RATTLE_PROOF_FACTS` (colon-separated paths).
+    #[partial]
+    pub fn from_env() -> Self {
+        let mut out = ProofFacts::empty();
+        let Ok(raw) = std::env::var("RATTLE_PROOF_FACTS") else {
+            return out;
+        };
+        if raw.is_empty() {
+            return out;
+        }
+        for path in raw.split(':') {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(trimmed) {
+                let _ = out.add_text(&text);
+            }
+        }
+        out
+    }
+
+    #[partial]
+    pub fn add_text(&mut self, text: &str) -> bool {
+        let mut saw_header = false;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !saw_header {
+                if line != "format 1" {
+                    return false;
+                }
+                saw_header = true;
+                continue;
+            }
+            let parts = split_ws(line);
+            let Some(kind) = parts.get(0).copied() else { continue; };
+            let Some(target) = parts.get(1).copied() else { continue; };
+            if kind == "no_overflow" && parts.len() == 2 {
+                self.entry_mut(target).no_overflow = true;
+            } else if kind == "unreachable_trap" && parts.len() == 2 {
+                self.entry_mut(target).unreachable_trap = true;
+            } else if kind == "ret_range" && parts.len() == 5 {
+                if let (Some(lo_s), Some(hi_s), Some(sign_s)) = (parts.get(2), parts.get(3), parts.get(4)) {
+                    if let Some(r) = parse_range(lo_s, hi_s, sign_s) {
+                        self.entry_mut(target).ret_range = Some(r);
+                    }
+                }
+            } else if kind == "param_range" && parts.len() == 6 {
+                if let (Some(idx_s), Some(lo_s), Some(hi_s), Some(sign_s)) =
+                    (parts.get(2), parts.get(3), parts.get(4), parts.get(5))
+                {
+                    if let (Some(idx), Some(r)) = (parse_usize(idx_s), parse_range(lo_s, hi_s, sign_s)) {
+                        self.entry_mut(target).param_facts.push((idx, ParamFact::Range(r)));
+                    }
+                }
+            } else if kind == "param_pow2" && parts.len() == 3 {
+                if let Some(idx_s) = parts.get(2) {
+                    if let Some(idx) = parse_usize(idx_s) {
+                        self.entry_mut(target).param_facts.push((idx, ParamFact::Pow2));
+                    }
+                }
+            } else if kind == "param_nonzero" && parts.len() == 3 {
+                if let Some(idx_s) = parts.get(2) {
+                    if let Some(idx) = parse_usize(idx_s) {
+                        self.entry_mut(target).param_facts.push((idx, ParamFact::NonZero));
+                    }
+                }
+            } else if kind == "atomic_order" && parts.len() == 3 {
+                if let Some(&ord_s) = parts.get(2) {
+                    let ord = if ord_s == "monotonic" || ord_s == "relaxed" {
+                        Some(ProvedAtomicOrder::Monotonic)
+                    } else if ord_s == "acquire" {
+                        Some(ProvedAtomicOrder::Acquire)
+                    } else if ord_s == "release" {
+                        Some(ProvedAtomicOrder::Release)
+                    } else if ord_s == "acq_rel" {
+                        Some(ProvedAtomicOrder::AcqRel)
+                    } else {
+                        None
+                    };
+                    if let Some(o) = ord {
+                        self.entry_mut(target).atomic_order = Some(o);
+                    }
+                }
+            }
+        }
+        saw_header
+    }
+
+    #[partial]
+    fn entry_mut(&mut self, target: &str) -> &mut FnProofFacts {
+        if let Some(id_bits) = parse_target_id(target) {
+            if !self.by_id.contains_key(&id_bits) {
+                self.by_id.insert(id_bits, FnProofFacts::empty());
+            }
+            return self.by_id.get_mut(&id_bits).unwrap_or_else(|| unreachable!());
+        }
+        let key = String::from(target);
+        if !self.by_name.contains_key(&key) {
+            self.by_name.insert(key.clone(), FnProofFacts::empty());
+        }
+        self.by_name.get_mut(&key).unwrap_or_else(|| unreachable!())
+    }
+
+    #[partial]
+    pub fn lookup(&self, id: ItemId, full_path: &str) -> Option<&FnProofFacts> {
+        if let Some(f) = self.by_id.get(&id.to_bits()) {
+            return Some(f);
+        }
+        let short = short_name(full_path);
+        self.by_name.get(short)
+    }
+}
+
+fn short_name(full_path: &str) -> &str {
+    let mut last = full_path;
+    for part in full_path.split("::") {
+        last = part;
+    }
+    last
+}
+
+#[partial]
+fn split_ws(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for part in line.split_whitespace() {
+        out.push(part);
+    }
+    out
+}
+
+#[partial]
+fn parse_target_id(target: &str) -> Option<u64> {
+    if let Some(hex) = target.strip_prefix("0x") {
+        return parse_hex_u64(hex);
+    }
+    if target.contains("::") {
+        let mut iter = target.split("::");
+        let first = iter.next()?;
+        let mut id = ItemId::root(first);
+        for seg in iter {
+            id = id.child(seg);
+        }
+        return Some(id.to_bits());
+    }
+    None
+}
+
+fn parse_hex_u64(s: &str) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for b in s.as_bytes() {
+        let d: u64 = if *b >= b'0' && *b <= b'9' {
+            (*b - b'0') as u64
+        } else if *b >= b'a' && *b <= b'f' {
+            (*b - b'a' + 10) as u64
+        } else if *b >= b'A' && *b <= b'F' {
+            (*b - b'A' + 10) as u64
+        } else {
+            return None;
+        };
+        v = v.checked_mul(16)?.checked_add(d)?;
+    }
+    Some(v)
+}
+
+fn parse_usize(s: &str) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v: usize = 0;
+    for b in s.as_bytes() {
+        if *b < b'0' || *b > b'9' {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((*b - b'0') as usize)?;
+    }
+    Some(v)
+}
+
+fn parse_i128(s: &str) -> Option<i128> {
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut v: i128 = 0;
+    for b in rest.as_bytes() {
+        if *b < b'0' || *b > b'9' {
+            return None;
+        }
+        let d = (*b - b'0') as i128;
+        v = if neg {
+            v.checked_mul(10)?.checked_sub(d)?
+        } else {
+            v.checked_mul(10)?.checked_add(d)?
+        };
+    }
+    Some(v)
+}
+
+fn parse_range(lo_s: &str, hi_s: &str, sign_s: &str) -> Option<IntRange> {
+    let lo = parse_i128(lo_s)?;
+    let hi_incl = parse_i128(hi_s)?;
+    let signed = if sign_s == "s" {
+        true
+    } else if sign_s == "u" {
+        false
+    } else {
+        return None;
+    };
+    if lo > hi_incl {
+        return None;
+    }
+    Some(IntRange { lo, hi_incl, signed })
+}

@@ -29,6 +29,24 @@ use self::stdlib::STDLIB_LIST;
 
 const DEFAULT_IDLE_SECS: u64 = 1800;
 
+/// Resolve `.pfacts` paths for a Rattle build: prefers `RATTLE_PROOF_FACTS` when set,
+/// otherwise auto-detects a sibling `<source>.pfacts` file when present.
+pub(crate) fn resolve_proof_facts(source: Option<&Path>) -> Option<String> {
+    if let Ok(val) = std::env::var("RATTLE_PROOF_FACTS") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let src = source?;
+    let sibling = src.with_extension("pfacts");
+    if sibling.is_file() {
+        let canonical = sibling.canonicalize().unwrap_or(sibling);
+        return Some(canonical.to_string_lossy().into_owned());
+    }
+    None
+}
+
 /// Build arguments for `rattle build --unproved ...` given prebuilt stdlib specs,
 /// user crate specs, and options.
 pub(crate) struct DirectRattleSpec {
@@ -41,6 +59,7 @@ pub(crate) struct DirectRattleSpec {
     pub(crate) user_specs: Vec<String>,
     pub(crate) extra_options: Vec<String>,
     pub(crate) work_dir: Option<PathBuf>,
+    pub(crate) proof_facts: Option<String>,
 }
 
 impl DirectRattleSpec {
@@ -90,6 +109,17 @@ impl DirectRattleSpec {
         if let Some(wd) = self.work_dir.clone().or_else(|| std::env::current_dir().ok()) {
             material.push_str(&format!("cwd:{}\n", wd.display()));
         }
+        if let Some(pf) = &self.proof_facts {
+            material.push_str(&format!("pfacts:{pf}\n"));
+            for part in pf.split(':') {
+                if !part.is_empty() {
+                    let stamp = FileStamp::of(Path::new(part))
+                        .map(FileStamp::encode)
+                        .unwrap_or_default();
+                    material.push_str(&format!("pfact-stamp:{part}:{stamp}\n"));
+                }
+            }
+        }
         for arg in self.rattle_args(true) {
             material.push_str(&arg);
             material.push('\n');
@@ -131,6 +161,9 @@ pub(crate) fn run_direct_once(
     if let Some(wd) = &spec.work_dir {
         cmd.current_dir(wd);
     }
+    if let Some(pf) = &spec.proof_facts {
+        cmd.env("RATTLE_PROOF_FACTS", pf);
+    }
     let output = cmd
         .output()
         .map_err(|e| format!("cannot run Rattle compiler {}: {e}", spec.rattle.display()))?;
@@ -171,6 +204,9 @@ pub(crate) fn run_watch(
         .stderr(Stdio::piped());
     if let Some(wd) = &spec.work_dir {
         cmd.current_dir(wd);
+    }
+    if let Some(pf) = &spec.proof_facts {
+        cmd.env("RATTLE_PROOF_FACTS", pf);
     }
     let mut child = cmd
         .spawn()
@@ -507,6 +543,9 @@ fn spawn_daemon(
         .arg(idle_secs.to_string());
     if let Some(wd) = &spec.work_dir {
         cmd.arg("--cwd").arg(wd);
+    }
+    if let Some(pf) = &spec.proof_facts {
+        cmd.env("RATTLE_PROOF_FACTS", pf);
     }
     cmd.arg("--")
         .arg(&spec.rattle)

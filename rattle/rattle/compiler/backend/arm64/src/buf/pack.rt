@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 // Moves the frame's small slots closer together once `promote` has emptied most of them.
 use super::promote::access;
@@ -152,4 +153,136 @@ impl CodeBuf {
         self.words = out;
         self.frame = frame;
     }
+
+    /// Strips the prologue (stack-limit check, `stp x29, x30`, `mov x29, sp`, `sub sp, sp, #frame`)
+    /// and epilogue (`mov sp, x29`, `ldp x29, x30`) for pure leaf functions that have no calls,
+    /// no callee-saved spills, and no remaining FP/SP accesses after register promotion.
+    #[partial]
+    pub fn omit_leaf_frame(&mut self, entry: usize, callee_saved: u32) -> bool {
+        if callee_saved != 0 || self.variable_sp || !self.escaped.is_empty() || entry == 0 || entry > self.words.len() {
+            return false;
+        }
+        // Any call or runtime jump in the body requires a frame / LR.
+        for fix in &self.fixups {
+            if fix.word_idx >= entry {
+                match fix.kind {
+                    super::FixupKind::Branch { .. } | super::FixupKind::CallExt => return false,
+                    _ => {}
+                }
+            }
+        }
+        // No label or branch target may land inside the prologue (except the stack-check ok label at entry-3).
+        for edge in &self.patches {
+            if edge.word_idx >= entry {
+                if let Some(Some(dest)) = self.labels.get(edge.label) {
+                    if *dest < entry {
+                        return false;
+                    }
+                }
+            }
+        }
+        let epilogue_mov = mov_sp(SP, FP);
+        let epilogue_ldp = ldp_post(FP, LR, SP, 2);
+        let mut pc = entry;
+        while pc < self.words.len() {
+            let w = *self.words.get(pc).unwrap_or(&0);
+            if w == epilogue_mov || w == epilogue_ldp || w == RET || w == NOP || w == YIELD || w == DMB_ISH || w == CLREX {
+                pc = pc.wrapping_add(1);
+                continue;
+            }
+            if w == blr(X16) || access(w, self.frame).is_some() {
+                return false;
+            }
+            // Reject any remaining body instruction that reads or writes FP (X29) or SP (31).
+            if touches_fp_or_sp(w) {
+                return false;
+            }
+            pc = pc.wrapping_add(1);
+        }
+
+        // Eligible! Strip prologue [0..entry) and epilogue mov_sp/ldp_post before RET.
+        // Drop prologue branch patches and prologue fixups (the stack-limit overflow check).
+        self.patches.retain(|p| p.word_idx >= entry);
+        self.fixups.retain(|f| f.word_idx >= entry);
+
+        let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
+        let mut out = Vec::with_capacity(self.words.len().saturating_sub(entry));
+        for (i, &w) in self.words.iter().enumerate() {
+            now.push(out.len());
+            if i < entry || w == epilogue_mov || w == epilogue_ldp {
+                continue;
+            }
+            out.push(w);
+        }
+        now.push(out.len());
+        self.reindex(&now);
+        self.words = out;
+        self.frame = 0;
+        self.leaf = true;
+        true
+    }
+}
+
+/// Conservative check for whether an encoded ARM64 instruction reads or writes FP (X29) or SP (31).
+fn touches_fp_or_sp(w: u32) -> bool {
+    if w == 0 {
+        return false;
+    }
+    let top6 = w >> 26;
+    if top6 == 0b000101 || top6 == 0b010101 || top6 == 0b001101 || top6 == 0b010100 {
+        return false;
+    }
+    if (w & 0x7E00_0000) == 0x3400_0000 || (w & 0x7E00_0000) == 0x3600_0000 {
+        return false;
+    }
+    if top6 == 0b100101 || (w & 0xFE00_0000) == 0xD600_0000 {
+        return true;
+    }
+    match w & 0xffe0_fc00 {
+        0x1e60_2800 | 0x1e60_3800 | 0x1e60_0800 | 0x1e60_1800 | 0x1e60_2000
+        | 0x1e20_2800 | 0x1e20_3800 | 0x1e20_0800 | 0x1e20_1800 | 0x1e20_2000 => return false,
+        _ => {}
+    }
+    let rd = w & 31;
+    let rn = (w >> 5) & 31;
+    let rm = (w >> 16) & 31;
+    let has_fp = rd == FP || rn == FP || rm == FP;
+    if (w & 0x1f80_0000) == 0x1280_0000 {
+        return rd == FP;
+    }
+    if (w & 0x1f80_0000) == 0x1100_0000 {
+        return rd == FP || rd == SP || rn == FP || rn == SP;
+    }
+    let is_alu = (w & 0x1f00_0000) == 0x0b00_0000
+        || (w & 0x1f00_0000) == 0x0a00_0000
+        || (w & 0x7f80_0000) == 0x5300_0000
+        || (w & 0x7f80_0000) == 0x1300_0000;
+    if is_alu {
+        return has_fp;
+    }
+    let is_alu2 = (w & 0xffe0_0c00) == 0x9a80_0000
+        || (w & 0xffff_0fe0) == 0x9a9f_07e0
+        || (w & 0x7f00_0000) == 0x1b00_0000
+        || (w & 0x7fe0_0000) == 0x1ac0_0000;
+    if is_alu2 {
+        return has_fp;
+    }
+    let is_mem = (w & 0x3f80_0000) == 0x3900_0000
+        || (w & 0x3fa0_0c00) == 0x3800_0000
+        || (w & 0x3e00_0000) == 0x2800_0000;
+    if is_mem {
+        return rd == FP || rn == FP || rn == SP;
+    }
+    if (w & 0x3b20_0c00) == 0x3820_0800 {
+        return has_fp || rn == SP;
+    }
+    if (w & 0x3f00_0000) == 0x0800_0000 || (w & 0x3f20_0000) == 0x3820_0000 {
+        return has_fp || rn == SP;
+    }
+    match w & 0xffff_fc00 {
+        0x9e67_0000 | 0x1e27_0000 => return rn == FP,
+        0x9e66_0000 | 0x1e26_0000 => return rd == FP,
+        _ => {}
+    }
+    true
 }
