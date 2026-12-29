@@ -1455,9 +1455,6 @@ fn threads() -> usize {
 struct Share<S> {
     first: usize,
     roots: Vec<u32>,
-    /// The leaves that the tree had, and so the width that these roots are for. Then the same for the
-    /// roots of the steps.
-    leaves: usize,
     /// The fingerprints of each. A lean log has none, and they are summed again from the leaves.
     prints: Vec<(u64, u64)>,
     states: Vec<Expansion<S>>,
@@ -1466,7 +1463,7 @@ struct Share<S> {
 
 impl<S> Default for Share<S> {
     fn default() -> Self {
-        Share { first: 0, roots: Vec::new(), leaves: 0, prints: Vec::new(), states: Vec::new(), steps: Steps::default() }
+        Share { first: 0, roots: Vec::new(), prints: Vec::new(), states: Vec::new(), steps: Steps::default() }
     }
 }
 
@@ -1526,7 +1523,6 @@ impl<S> Common<S> {
     fn expand<M: Model<State = S>>(&self, claims: Option<&Claims<S>>, room: &mut tree::Room, Sent(mut share): Sent<Share<S>>) -> Sent<Share<S>> {
         let (rows, tree) = self.rows.as_ref().expect("a share is of states with rows");
         let mut tree = tree.reading(room);
-        let had = std::mem::replace(&mut share.leaves, tree.leaves());
         let ask = claims.map(|all| Ask {
             invariants: &all.invariants,
             refinements: &all.refinements,
@@ -1539,8 +1535,7 @@ impl<S> Common<S> {
         share.states.clear();
         share.steps.clear();
         for (at, &root) in share.roots.iter().enumerate() {
-            let kept = tree.tree();
-            let read = kept.risen(root, had).and_then(|root| kept.read(root)).unwrap_or_else(|| replay_diverged());
+            let read = tree.tree().read(root).unwrap_or_else(|| replay_diverged());
             let state = Box::new(rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
             let from = share.prints.get(at).copied().unwrap_or_else(|| read.prints());
             let rest = expand::<M>(&state, Some((&read, from)), &hand, (ask, Some(&mut tree)), None, &mut share.steps);
@@ -1565,8 +1560,6 @@ struct Kept<S> {
     roots: Vec<u32>,
     /// The state of each root.
     index: tree::Index,
-    /// The leaves that the tree has.
-    leaves: usize,
 }
 
 /// A state, when the search needs more of it than its row, and where what its steps did ends among
@@ -1988,7 +1981,7 @@ impl<M: Model> Explorer<M> {
                     }
                 };
                 let tree = tree::Tree::new(width, may_take);
-                Kept { rows, leaves: tree.leaves(), tree: Arc::new(tree::Shared::new(tree)), roots: Vec::new(), index: tree::Index::default() }
+                Kept { rows, tree: Arc::new(tree::Shared::new(tree)), roots: Vec::new(), index: tree::Index::default() }
             }),
         }
     }
@@ -2017,20 +2010,6 @@ impl<M: Model> Explorer<M> {
                 tree::prints(&words)
             }
         }
-    }
-
-    /// The root of a step's state whose row was too wide for the tree, which grows for it. Once a
-    /// state has no tree the rest are found by their fingerprints, and it grows no more.
-    #[inline(never)]
-    fn widened(&mut self, state: &M::State) -> Option<u32> {
-        let kept = self.rows.as_mut().filter(|kept| kept.roots.len() == self.history.len())?;
-        let mut words = Vec::new();
-        kept.rows.encode(state, &mut words);
-        if words.len() > kept.tree.read().capacity() {
-            (kept.roots, kept.index) = kept.tree.widen(words.len(), &kept.roots)?;
-            kept.leaves = kept.tree.read().leaves();
-        }
-        kept.tree.add(&words)
     }
 
     /// Keeps the packed row of the state just admitted, or else the state itself among the recent ones.
@@ -2124,7 +2103,6 @@ impl<M: Model> Explorer<M> {
         share.first = first;
         share.roots.clear();
         share.roots.extend_from_slice(&kept.roots[first..first + count]);
-        share.leaves = kept.leaves;
         Ok(true)
     }
 
@@ -2573,7 +2551,6 @@ impl<M: Model> Explorer<M> {
                     }
                     let state = self.state(current)?;
                     ready.first = current;
-                    ready.leaves = self.rows.as_ref().map_or(0, |kept| kept.leaves);
                     ready.states.clear();
                     ready.steps.clear();
                     let rest = self.expand_here(&state, None, &mut ready.steps);
@@ -2587,7 +2564,7 @@ impl<M: Model> Explorer<M> {
             let (shipped, mut rest) = (expansion.state.take(), expansion.rest.take());
             self.witnessed.note(&ready.steps.saw[begun_at.1..expansion.saw]);
             // Where the steps of the states after this one end, and more of a wide one go.
-            let (end, mut leaves) = (ready.steps.events.len(), ready.leaves);
+            let end = ready.steps.events.len();
             // The state expanded, read from its row only when it is needed.
             let mut here: Option<Rc<M::State>> = shipped.map(|state| Rc::new(*state));
             macro_rules! here {
@@ -2661,13 +2638,6 @@ impl<M: Model> Explorer<M> {
                         };
                         enabled |= 1 << pid;
                         transitions += 1;
-                        // Kept states are the same as this one exactly when their roots are, once the tree is
-                        // as wide as for them.
-                        let root = match (root, &self.rows, &next) {
-                            (Some(root), Some(kept), _) if kept.leaves != leaves => kept.tree.raise(root, leaves),
-                            (None, Some(_), Some(next)) => self.widened(next),
-                            (root, ..) => root,
-                        };
                         if root.is_none() && next.is_none() {
                             next = Some(self.stepped(current, pid, choice));
                         }
@@ -2759,7 +2729,6 @@ impl<M: Model> Explorer<M> {
                 let _ = here!();
                 let state = Rc::clone(here.as_ref().expect("a wide state goes with its steps"));
                 ready.steps.events.truncate(end);
-                leaves = self.rows.as_ref().map_or(0, |kept| kept.leaves);
                 rest = self.expand_here(&state, Some(more), &mut ready.steps);
                 turn = end..ready.steps.events.len();
             }
