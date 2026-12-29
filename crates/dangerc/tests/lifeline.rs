@@ -27,6 +27,7 @@ proc p3 { for i in 0..STEPS { let x = load c; std::thread::sleep(std::time::Dura
 expect [] => pass;
 "#;
 
+/// A slow model. All who check it at once share the optimized checker, which takes long to build.
 struct Project(PathBuf);
 
 impl Project {
@@ -42,14 +43,15 @@ impl Project {
         Self(path)
     }
 
-    fn start(&self, command: &str) -> Child {
+    /// `name` is for what it says.
+    fn start(&self, command: &str, name: &str) -> Child {
         let mut c = start::danger();
         c.env("DANGER_HOME", self.0.join("runtime"))
             .current_dir(&self.0)
             .args([command, "slow.dg"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(self.0.join(format!("{command}.err"))).unwrap())
+            .stderr(fs::File::create(self.0.join(format!("{name}.err"))).unwrap())
             .spawn()
             .unwrap()
     }
@@ -89,13 +91,13 @@ fn is_checker(command: &str) -> bool {
 }
 
 /// The checker that `client` runs once it has run for a while, past the short first try.
-fn checker_of(project: &Project, command: &str, client: &mut Child) -> u32 {
+fn checker_of(project: &Project, name: &str, client: &mut Child) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut seen: Option<(u32, Instant)> = None;
     while Instant::now() < deadline {
         if let Some(status) = client.try_wait().unwrap() {
-            let said = fs::read_to_string(project.0.join(format!("{command}.err"))).unwrap_or_default();
-            panic!("`danger {command}` ended with {status} before its checker had run for long:\n{said}");
+            let said = fs::read_to_string(project.0.join(format!("{name}.err"))).unwrap_or_default();
+            panic!("`danger` for {name} ended with {status} before its checker had run for long:\n{said}");
         }
         let now = processes().into_iter().find(|(_, parent, state, command)| {
             *parent == client.id() && !state.starts_with('Z') && is_checker(command)
@@ -108,8 +110,8 @@ fn checker_of(project: &Project, command: &str, client: &mut Child) -> u32 {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let said = fs::read_to_string(project.0.join(format!("{command}.err"))).unwrap_or_default();
-    panic!("`danger {command}` never ran a checker:\n{said}");
+    let said = fs::read_to_string(project.0.join(format!("{name}.err"))).unwrap_or_default();
+    panic!("`danger` for {name} never ran a checker:\n{said}");
 }
 
 fn signal(pid: u32, name: &str) {
@@ -141,14 +143,14 @@ impl Drop for Reap {
 
 #[test]
 fn a_checker_ends_with_the_danger_that_started_it() {
+    let project = &Project::new("one");
     std::thread::scope(|scope| {
         for (command, sig) in [("check", "TERM"), ("check", "INT"), ("check", "KILL"), ("test", "KILL")] {
             scope.spawn(move || {
-                // Two checks of one file take turns.
-                let project = Project::new(&format!("{command}-{sig}"));
-                let mut client = project.start(command);
+                let name = format!("{command}-{sig}");
+                let mut client = project.start(command, &name);
                 let _client = Reap(client.id());
-                let checker = checker_of(&project, command, &mut client);
+                let checker = checker_of(project, &name, &mut client);
                 let _reap = Reap(checker);
                 signal(client.id(), sig);
                 let _ = client.wait();
@@ -158,12 +160,10 @@ fn a_checker_ends_with_the_danger_that_started_it() {
     });
 
     // Each danger has its own lifeline: ending one leaves the other's checker running.
-    let project = Project::new("one");
-    let other = Project::new("other");
-    let mut first = project.start("check");
-    let mut second = other.start("check");
+    let mut first = project.start("check", "first");
+    let mut second = project.start("check", "second");
     let _clients = (Reap(first.id()), Reap(second.id()));
-    let (one, two) = (checker_of(&project, "check", &mut first), checker_of(&other, "check", &mut second));
+    let (one, two) = (checker_of(project, "first", &mut first), checker_of(project, "second", &mut second));
     let _reap = (Reap(one), Reap(two));
     signal(first.id(), "KILL");
     let _ = first.wait();
