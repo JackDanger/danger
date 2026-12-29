@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::ast::*;
 use crate::diag::{Error, Result};
@@ -96,7 +96,11 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
             types.insert(var.clone(), "usize".to_string());
         }
         collect_hoisted(&proc.body, &mut info, &symbols, &mut types, true)?;
-        let mut checker = Checker { program, symbols: &symbols, info: &info, proc, locks: Vec::new(), loops: 0 };
+        let mut initial = HashSet::new();
+        if let Some((var, _, _)) = &proc.index {
+            initial.insert(var.clone());
+        }
+        let mut checker = Checker { program, symbols: &symbols, info: &info, proc, locks: Vec::new(), loops: 0, scopes: vec![initial] };
         checker.stmts(&proc.body)?;
         infos.push(info);
     }
@@ -737,6 +741,43 @@ struct Checker<'a> {
     proc: &'a Proc,
     locks: Vec<Held>,
     loops: usize,
+    scopes: Vec<HashSet<String>>,
+}
+
+/// Identifiers bound inline inside a raw Rust/aux token slice (`let x`, `for x in`, `|x|`).
+fn inline_bindings(tokens: &[Token]) -> HashSet<&str> {
+    let mut out = HashSet::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is("let") || tokens[i].is("for") {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| t.is("mut")) {
+                j += 1;
+            }
+            if let Some(t) = tokens.get(j).filter(|t| t.is_ident()) {
+                out.insert(t.text.as_str());
+            }
+        } else if tokens[i].is("|") {
+            let mut j = i + 1;
+            let mut valid = true;
+            let mut found = Vec::new();
+            while j < tokens.len() && !tokens[j].is("|") {
+                if tokens[j].is_ident() && !tokens.get(j - 1).is_some_and(|p| p.is(":")) {
+                    found.push(tokens[j].text.as_str());
+                } else if !matches!(tokens[j].text.as_str(), "," | ":" | "&" | "mut" | "_") && !tokens[j].is_ident() {
+                    valid = false;
+                    break;
+                }
+                j += 1;
+            }
+            if valid && j < tokens.len() && tokens[j].is("|") {
+                out.extend(found);
+                i = j;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 const ASSIGNMENT_OPS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="];
@@ -787,12 +828,65 @@ impl Checker<'_> {
         self.locks.iter().find(|h| h.guard == name)
     }
 
+    fn in_scope(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains(name))
+    }
+
+    fn is_global_name(&self, name: &str) -> bool {
+        self.symbols.params.contains_key(name)
+            || self.symbols.consts.contains_key(name)
+            || self.symbols.fn_returns.contains_key(name)
+            || self.symbols.procs.contains_key(name)
+            || self.symbols.atomics.contains_key(name)
+            || self.symbols.mutexes.contains_key(name)
+            || self.symbols.auxes.contains_key(name)
+    }
+
+    fn check_hoisted_scope(&self, name: &str, line: u32) -> Result<()> {
+        if self.info.hoisted.iter().any(|h| h.name == name)
+            && !self.in_scope(name)
+            && self.held(name).is_none()
+            && !self.is_global_name(name)
+        {
+            return Err(Error::at(line, format!("`{name}` is not in scope here")));
+        }
+        Ok(())
+    }
+
+    fn check_tokens_scope(&self, tokens: &[Token]) -> Result<()> {
+        let bound = inline_bindings(tokens);
+        for t in free_identifiers(tokens) {
+            let name = t.text.as_str();
+            if !bound.contains(name) {
+                self.check_hoisted_scope(name, t.line)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scoped<F>(&mut self, extra: &[String], f: F) -> Result<()>
+    where
+        F: FnOnce(&mut Self) -> Result<()>,
+    {
+        let mut frame = HashSet::new();
+        for name in extra {
+            if name != "_" {
+                frame.insert(name.clone());
+            }
+        }
+        self.scopes.push(frame);
+        let res = f(self);
+        self.scopes.pop();
+        res
+    }
+
     fn real(&self, tokens: &[Token]) -> Result<()> {
         for (i, t) in tokens.iter().enumerate() {
             if t.is("announce") && tokens.get(i + 1).is_some_and(|n| n.is("(")) {
                 return Err(Error::at(t.line, "`announce(..)` is callable only in `aux` code"));
             }
         }
+        self.check_tokens_scope(tokens)?;
         for t in free_identifiers(tokens) {
             let name = t.text.as_str();
             if self.symbols.atomics.contains_key(name) {
@@ -818,6 +912,7 @@ impl Checker<'_> {
         if let Some((_, t)) = leaves(tokens) {
             return Err(Error::at(t.line, format!("aux code may not `{}` out of its block: erasing it would change the program", t.text)));
         }
+        self.check_tokens_scope(tokens)?;
         for (i, t) in tokens.iter().enumerate() {
             let assigned = tokens.get(i + 1).is_some_and(|n| ASSIGNMENT_OPS.contains(&n.text.as_str()));
             let free = i == 0 || !matches!(tokens[i - 1].text.as_str(), "." | "::" | "let" | "mut");
@@ -860,15 +955,15 @@ impl Checker<'_> {
         }
     }
 
-    fn op(&self, op: &Op, line: u32) -> Result<()> {
+    fn op(&mut self, op: &Op, line: u32) -> Result<()> {
         if let Some(place) = op.place() {
             self.place(place, line)?;
         }
         match op {
             Op::Load { until, .. } => {
-                if let Some((_, cond)) = until {
+                if let Some((var, cond)) = until {
                     self.not_under_level("`load .. until` waits", line)?;
-                    self.real(cond)?;
+                    self.scoped(std::slice::from_ref(var), |s| s.real(cond))?;
                 }
                 Ok(())
             }
@@ -910,13 +1005,19 @@ impl Checker<'_> {
                     format!("`{message}` is linear, so an arm must consume every field: this pattern discards some with `_` or `..` (derive `Copy` or implement `Drop` to allow it)"),
                 ));
             }
-            if let Some(guard) = &arm.guard {
-                self.real(guard)?;
+            let mut extra = crate::rename::binders(&arm.pattern);
+            if let Some(from) = &arm.from {
+                extra.push(from.clone());
             }
-            if arm.total || self.proc.total {
-                self.total(&arm.body, arm.line)?;
-            }
-            self.stmts(&arm.body)?;
+            self.scoped(&extra, |s| {
+                if let Some(guard) = &arm.guard {
+                    s.real(guard)?;
+                }
+                if arm.total || s.proc.total {
+                    s.total(&arm.body, arm.line)?;
+                }
+                s.stmts(&arm.body)
+            })?;
         }
         if self.proc.total {
             self.exhaustive(arms, timeout, &message, s.line)?;
@@ -925,7 +1026,7 @@ impl Checker<'_> {
             if let Some(duration) = &timeout.duration {
                 self.real(duration)?;
             }
-            self.stmts(&timeout.body)?;
+            self.scoped(&[], |s| s.stmts(&timeout.body))?;
         }
         Ok(())
     }
@@ -967,10 +1068,36 @@ impl Checker<'_> {
 
     fn stmt(&mut self, s: &Stmt) -> Result<()> {
         match &s.kind {
-            StmtKind::Let { aux: true, rhs: Rhs::Expr(e), .. } => self.aux(e),
-            StmtKind::Let { rhs: Rhs::Expr(e), .. } => self.real(e),
-            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::OpStmt(op) => self.op(op, s.line),
+            StmtKind::Let { name, aux: true, rhs: Rhs::Expr(e), .. } => {
+                self.aux(e)?;
+                if name != "_" {
+                    if let Some(frame) = self.scopes.last_mut() {
+                        frame.insert(name.clone());
+                    }
+                }
+                Ok(())
+            }
+            StmtKind::Let { name, rhs: Rhs::Expr(e), .. } => {
+                self.real(e)?;
+                if name != "_" {
+                    if let Some(frame) = self.scopes.last_mut() {
+                        frame.insert(name.clone());
+                    }
+                }
+                Ok(())
+            }
+            StmtKind::Let { name, rhs: Rhs::Op(op), .. } => {
+                self.op(op, s.line)?;
+                if name != "_" {
+                    if let Some(frame) = self.scopes.last_mut() {
+                        frame.insert(name.clone());
+                    }
+                }
+                Ok(())
+            }
+            StmtKind::OpStmt(op) => self.op(op, s.line),
             StmtKind::Assign { name, op } => {
+                self.check_hoisted_scope(name, s.line)?;
                 if self.info.aux_locals.contains(name) {
                     return Err(Error::at(s.line, format!("aux `{name}` cannot receive a real atomic result")));
                 }
@@ -1005,13 +1132,13 @@ impl Checker<'_> {
                 }
                 if let Some(cond) = until {
                     self.not_under_level("`lock .. until` waits", s.line)?;
-                    self.real(cond)?;
+                    self.scoped(std::slice::from_ref(guard), |s| s.real(cond))?;
                 }
                 if self.proc.total && level.is_none() {
                     return Err(Error::at(s.line, format!("`#[total]` `{}` takes `{lock}`, which has no level", self.proc.name)));
                 }
                 self.locks.push(Held { guard: guard.clone(), lock: lock.clone(), level: *level });
-                let result = self.stmts(body);
+                let result = self.scoped(&[], |s| s.stmts(body));
                 self.locks.pop();
                 result
             }
@@ -1047,33 +1174,48 @@ impl Checker<'_> {
                 if s.needs_lowering() && cond.first().is_some_and(|t| t.is("let")) {
                     return Err(Error::at(s.line, "`if let` may not contain an interleaving point here (prototype limit): use `match`"));
                 }
-                self.real(cond)?;
-                self.stmts(then)?;
+                let cond_binders = if cond.first().is_some_and(|t| t.is("let")) {
+                    if let Some(eq) = cond.iter().position(|t| t.is("=")) {
+                        self.real(&cond[eq + 1..])?;
+                        crate::rename::binders(&cond[1..eq])
+                    } else {
+                        self.real(cond)?;
+                        Vec::new()
+                    }
+                } else {
+                    self.real(cond)?;
+                    Vec::new()
+                };
+                self.scoped(&cond_binders, |s| s.stmts(then))?;
                 if let Some(o) = otherwise {
-                    self.stmts(o)?;
+                    self.scoped(&[], |s| s.stmts(o))?;
                 }
                 Ok(())
             }
             StmtKind::While { cond, body } => {
                 self.real(cond)?;
-                self.looped(body)
+                self.scoped(&[], |s| s.looped(body))
             }
-            StmtKind::Loop { body } => self.looped(body),
-            StmtKind::For { iter, body, .. } => {
+            StmtKind::Loop { body } => self.scoped(&[], |s| s.looped(body)),
+            StmtKind::For { var, iter, body } => {
                 self.real(iter)?;
-                self.looped(body)
+                self.scoped(std::slice::from_ref(var), |s| s.looped(body))
             }
             StmtKind::Match { scrutinee, arms, .. } => {
                 self.real(scrutinee)?;
                 for (head, body) in arms {
-                    if let (_, Some(guard)) = arm_parts(head) {
-                        self.real(&guard)?;
-                    }
-                    self.stmts(body)?;
+                    let (pat, guard) = arm_parts(head);
+                    let extra = crate::rename::binders(&pat);
+                    self.scoped(&extra, |s| {
+                        if let Some(guard) = &guard {
+                            s.real(guard)?;
+                        }
+                        s.stmts(body)
+                    })?;
                 }
                 Ok(())
             }
-            StmtKind::Block(body) => self.stmts(body),
+            StmtKind::Block(body) => self.scoped(&[], |s| s.stmts(body)),
             StmtKind::Break | StmtKind::Continue => {
                 if self.loops == 0 {
                     Err(Error::at(s.line, "`break`/`continue` outside a loop"))

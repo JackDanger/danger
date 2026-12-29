@@ -126,9 +126,6 @@ Where one does not hold yet, the gap is a request below.
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.
-- **Refuse a local that is read after its block.** `proc p { { let x: u8 = load a; } store a = x; }` passes
-  `danger check`, which reads the last value of `x`, while `danger build` says that `x` is not in scope. No
-  program that builds is judged wrongly. Done when `check`, `test`, `audit` and `prove` give the build's answer.
 - **Audit models that call their package.** `danger audit` refuses a model that calls code of its package, and
   leaves a break in a `machine` that catches panics undecided. Each broken program is a file, which
   `crates/dangerc/src/audit/written.rs` writes, so it would have to take the model's place in a copy of the

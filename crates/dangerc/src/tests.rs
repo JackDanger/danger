@@ -1791,3 +1791,14 @@ fn lowered_for_wildcard_lock_store_and_bitwise_not_compile_and_interpret() {
     judge("shared done: u8 = 0;\nproc a { send to b: 1u8; }\nproc b mailbox<u8> { receive { v => { store done = v; } } }\ninvariant ok: done == 0 || done == 1;\n");
     judge("shared x: u64 = 0;\nproc p { let v: u64 = 0x1ff; let m = !255u64; store x = v & m; }\ninvariant ok: x == 0 || x == 0x100;\n");
 }
+
+#[test]
+fn a_hoisted_local_is_rejected_after_its_block_ends() {
+    rejected_with(
+        "shared a: u8 = 0;\nproc p { { let x: u8 = load a; } store a = x; }\ninvariant ok: a == 0;\n",
+        "`x` is not in scope here",
+    );
+    // Still allowed when an outer `x` is in scope, or when used inside its own block.
+    compiles("shared a: u8 = 0;\nproc p { let x: u8 = 1; { let x: u8 = load a; } store a = x; }\ninvariant ok: a <= 1;\n");
+    compiles("shared a: u8 = 0;\nproc p { { let x: u8 = load a; store a = x; } }\ninvariant ok: a == 0;\n");
+}
