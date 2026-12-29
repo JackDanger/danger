@@ -45,7 +45,7 @@ while [ $# -gt 0 ]; do
     --lib) library=true emit_options+=("$1"); shift ;;
     --shims) emit_options+=("$1" "$2"); shift 2 ;;
     --verified) verdict=$2; shift 2 ;;
-    --sha256|--references|--machine|--features|--hints) emit_options+=("$1" "$2"); shift 2 ;;
+    --sha256|--references|--machine|--features|--hints|--proof-facts) emit_options+=("$1" "$2"); shift 2 ;;
     *) inputs+=("$1"); shift ;;
   esac
 done

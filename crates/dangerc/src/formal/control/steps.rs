@@ -1129,6 +1129,7 @@ fn qualify_ty(ty: Ty, prefix: Option<&str>, local_types: &BTreeSet<String>) -> T
     match ty {
         Ty::Struct(s) if !s.contains("::") && local_types.contains(&s) => Ty::Struct(format!("{p}::{s}")),
         Ty::Array(elem, len) => Ty::Array(Box::new(qualify_ty(*elem, prefix, local_types)), len),
+        Ty::Slice(elem) => Ty::Slice(Box::new(qualify_ty(*elem, prefix, local_types))),
         Ty::Option(inner) => Ty::Option(Box::new(qualify_ty(*inner, prefix, local_types))),
         Ty::Result(good, bad) => Ty::Result(
             Box::new(qualify_ty(*good, prefix, local_types)),

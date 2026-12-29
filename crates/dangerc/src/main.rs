@@ -1390,13 +1390,18 @@ fn prove_program_contracts(
                 .map_err(|e| format!("cannot create {}: {e}", out_path.display()))?;
             std::io::Write::write_all(&mut output, elided.source.as_bytes())
                 .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+            let pfacts = formal::control::elide::emit_proof_facts(program, &report);
+            let pfacts_path = PathBuf::from(format!("{}.pfacts", out_path.display()));
+            std::fs::write(&pfacts_path, &pfacts)
+                .map_err(|e| format!("cannot write {}: {e}", pfacts_path.display()))?;
             eprintln!(
-                "danger: proved {}/{} contracts; elided {} check(s) in {} function(s): {}",
+                "danger: proved {}/{} contracts; elided {} check(s) in {} function(s): {} (facts: {})",
                 report.proved.len(),
                 report.results.len(),
                 elided.elided_ops,
                 elided.elided_fns.len(),
-                elided.elided_fns.join(", ")
+                elided.elided_fns.join(", "),
+                pfacts_path.display()
             );
         }
     }

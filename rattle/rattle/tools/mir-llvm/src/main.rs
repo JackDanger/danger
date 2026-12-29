@@ -10,6 +10,7 @@ mod layout;
 mod mir;
 mod ops_test;
 mod program;
+mod proofs;
 mod sections;
 mod sha256;
 mod shard;
@@ -93,6 +94,7 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     let mut references = Vec::new();
     let mut feature_files = Vec::new();
     let mut hint_files = Vec::new();
+    let mut proof_fact_files = Vec::new();
     let mut target_cpu = None;
     let mut target_features = Vec::new();
     let mut target_triple = None;
@@ -120,6 +122,7 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             "--references" => references.push(words.next().ok_or(USAGE)?.clone()),
             "--features" => feature_files.push(words.next().ok_or(USAGE)?.clone()),
             "--hints" => hint_files.push(words.next().ok_or(USAGE)?.clone()),
+            "--proof-facts" => proof_fact_files.push(words.next().ok_or(USAGE)?.clone()),
             "--target-cpu" => target_cpu = Some(words.next().ok_or(USAGE)?.clone()),
             "--target-triple" => target_triple = Some(words.next().ok_or(USAGE)?.clone()),
             "--target-datalayout" => target_datalayout = Some(words.next().ok_or(USAGE)?.clone()),
@@ -225,6 +228,9 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
         } else {
             module.hints = hints::Hints::read(&inputs)?;
         }
+    }
+    for path in &proof_fact_files {
+        module.proof_facts.read_file(path)?;
     }
     if unwinds {
         if verified {

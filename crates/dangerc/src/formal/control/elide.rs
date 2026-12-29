@@ -228,7 +228,14 @@ fn lower(source: &str, program: &Program, eligible: &BTreeSet<String>, rustc: bo
             if !arithmetic {
                 continue;
             }
-            let (rewritten_body, ops) = rewrite_body_arithmetic(body_src);
+            let slice_params = extract_slice_params(&source[span.fn_start..span.body_open]);
+            let (indexed_body, idx_ops) = if !slice_params.is_empty() && body_src.contains('[') {
+                rewrite_body_slice_indexing(body_src, &slice_params, rustc)
+            } else {
+                (body_src.to_owned(), 0)
+            };
+            let (rewritten_body, arith_ops) = rewrite_body_arithmetic(&indexed_body);
+            let ops = idx_ops + arith_ops;
             if ops == 0 {
                 continue;
             }
@@ -248,6 +255,338 @@ fn lower(source: &str, program: &Program, eligible: &BTreeSet<String>, rustc: bo
         source: out,
         elided_fns,
         elided_ops: total_ops,
+    }
+}
+
+/// Extracts parameter names whose signature type is an unsized slice (`&[T]`, `&mut [T]`).
+/// Fixed-size arrays (`[T; N]`) are handled separately by `bounds::expression` on rustc.
+fn extract_slice_params(sig: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(lparen) = sig.find('(') else { return out };
+    let Some(rparen) = sig[lparen + 1..].find(')').map(|i| lparen + 1 + i) else {
+        return out;
+    };
+    let params = &sig[lparen + 1..rparen];
+    for param in params.split(',') {
+        let Some((lhs, rhs)) = param.split_once(':') else { continue };
+        if rhs.contains('[') && !rhs.contains(';') {
+            if let Some(name) = lhs.split_whitespace().last() {
+                if !name.is_empty() {
+                    out.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lowers SMT-proved in-bounds `p[idx]` reads and `p[idx] = rhs;` writes on slice/array
+/// parameters `p` inside an eligible proved function to unchecked pointer/slice indexing.
+fn rewrite_body_slice_indexing(
+    body: &str,
+    slice_params: &BTreeSet<String>,
+    rustc: bool,
+) -> (String, usize) {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len() + 64);
+    let mut i = 0usize;
+    let mut ops = 0usize;
+
+    while i < bytes.len() {
+        if let Some(next) = skip_comment_or_string(bytes, i) {
+            out.push_str(&body[i..next]);
+            i = next;
+            continue;
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident(bytes, i);
+            let ident = &body[i..end];
+            if slice_params.contains(ident) {
+                let mut j = end;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'[' {
+                    if let Some(close) = find_matching_bracket(bytes, j) {
+                        let idx_raw = body[j + 1..close].trim();
+                        // Recursively rewrite any nested slice indexing inside the index expression.
+                        let (idx_expr, sub_ops) = rewrite_body_slice_indexing(idx_raw, slice_params, rustc);
+                        ops += sub_ops;
+                        let mut k = close + 1;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len()
+                            && bytes[k] == b'='
+                            && (k + 1 >= bytes.len() || bytes[k + 1] != b'=')
+                        {
+                            // Assignment: `ident[idx] = rhs;` -> find matching `;` at depth 0.
+                            let rhs_start = k + 1;
+                            if let Some(semi) = find_stmt_end(bytes, rhs_start) {
+                                let rhs_raw = body[rhs_start..semi].trim();
+                                let (rhs_expr, rhs_ops) =
+                                    rewrite_body_slice_indexing(rhs_raw, slice_params, rustc);
+                                ops += rhs_ops + 1;
+                                if rustc {
+                                    out.push_str(&format!(
+                                        "unsafe {{ *({ident}).get_unchecked_mut(({idx_expr}) as usize) = {rhs_expr} }};"
+                                    ));
+                                } else {
+                                    out.push_str(&format!(
+                                        "unsafe {{ *({ident}).as_mut_ptr().add(({idx_expr}) as usize) = {rhs_expr} }};"
+                                    ));
+                                }
+                                i = semi + 1;
+                                continue;
+                            }
+                        } else {
+                            ops += 1;
+                            if rustc {
+                                out.push_str(&format!(
+                                    "unsafe {{ *({ident}).get_unchecked(({idx_expr}) as usize) }}"
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "unsafe {{ *({ident}).as_ptr().add(({idx_expr}) as usize) }}"
+                                ));
+                            }
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(ident);
+            i = end;
+            continue;
+        }
+        let ch = body[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, ops)
+}
+
+fn find_matching_bracket(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        if let Some(next) = skip_comment_or_string(bytes, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_stmt_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        if let Some(next) = skip_comment_or_string(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b';' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Emits a `format 1` proof-facts sidecar for `mir-llvm --proof-facts`, carrying
+/// SMT/AnTT-proved `no_overflow`, `unreachable_trap`, return `ret_range`, and
+/// parameter `param_range` / `param_nonzero` / `param_pow2` facts.
+pub fn emit_proof_facts(program: &Program, report: &ContractReport) -> String {
+    let eligible = eligible_for_elision(program, report);
+    let mut out = String::from("format 1\n");
+    if eligible.is_empty() {
+        return out;
+    }
+    for item in program.contracted_fns() {
+        let Some(name) = item.name.as_deref() else { continue };
+        if !eligible.contains(name) {
+            continue;
+        }
+        out.push_str(&format!("no_overflow {name}\n"));
+        out.push_str(&format!("unreachable_trap {name}\n"));
+
+        // Extract scalar parameter names/types and return type from item.body tokens.
+        let (params, ret_signed) = parse_fn_sig_types(&item.body);
+
+        // Extract parameter range / nonzero / pow2 facts from `#[requires]`.
+        for (p_idx, (p_name, p_signed)) in params.iter().enumerate() {
+            let mut lo: Option<i128> = None;
+            let mut hi: Option<i128> = None;
+            let mut nonzero = false;
+            let mut pow2 = false;
+            for req in &item.contract.requires {
+                let text = render_tokens(&req.expr);
+                if text.contains(&format!("({p_name} & ({p_name} - 1)) == 0"))
+                    || text.contains(&format!("{p_name} & ({p_name} - 1) == 0"))
+                {
+                    pow2 = true;
+                }
+                for conj in text.split("&&") {
+                    extract_var_bound(conj.trim(), p_name, &mut lo, &mut hi, &mut nonzero);
+                }
+            }
+            if pow2 {
+                out.push_str(&format!("param_pow2 {name} {p_idx}\n"));
+            }
+            if nonzero {
+                out.push_str(&format!("param_nonzero {name} {p_idx}\n"));
+            }
+            if let (Some(l), Some(h)) = (lo, hi) {
+                if l <= h {
+                    let s = if *p_signed { 's' } else { 'u' };
+                    out.push_str(&format!("param_range {name} {p_idx} {l} {h} {s}\n"));
+                }
+            }
+        }
+
+        // Extract return value range from `#[ensures]`.
+        if let Some(signed) = ret_signed {
+            let mut lo: Option<i128> = if signed { None } else { Some(0) };
+            let mut hi: Option<i128> = None;
+            let mut _nz = false;
+            for ens in &item.contract.ensures {
+                let text = render_tokens(&ens.expr);
+                for conj in text.split("&&") {
+                    extract_var_bound(conj.trim(), &ens.ret, &mut lo, &mut hi, &mut _nz);
+                }
+            }
+            if let (Some(l), Some(h)) = (lo, hi) {
+                if l <= h {
+                    let s = if signed { 's' } else { 'u' };
+                    out.push_str(&format!("ret_range {name} {l} {h} {s}\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn render_tokens(tokens: &[crate::lexer::Token]) -> String {
+    tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+fn parse_fn_sig_types(tokens: &[crate::lexer::Token]) -> (Vec<(String, bool)>, Option<bool>) {
+    let mut params = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() && tokens[i].text != "(" {
+        i += 1;
+    }
+    if i >= tokens.len() {
+        return (params, None);
+    }
+    i += 1;
+    let mut depth = 1usize;
+    let mut cur: Vec<&str> = Vec::new();
+    while i < tokens.len() && depth > 0 {
+        let t = tokens[i].text.as_str();
+        if t == "(" {
+            depth += 1;
+            cur.push(t);
+        } else if t == ")" {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+            cur.push(t);
+        } else if t == "," && depth == 1 {
+            if let Some(p) = parse_param_signed(&cur) {
+                params.push(p);
+            }
+            cur.clear();
+        } else {
+            cur.push(t);
+        }
+        i += 1;
+    }
+    if let Some(p) = parse_param_signed(&cur) {
+        params.push(p);
+    }
+    let mut ret_signed = None;
+    while i < tokens.len() && tokens[i].text != "{" {
+        if tokens[i].text == "->" && i + 1 < tokens.len() {
+            ret_signed = int_type_signed(tokens[i + 1].text.as_str());
+            break;
+        }
+        i += 1;
+    }
+    (params, ret_signed)
+}
+
+fn parse_param_signed(toks: &[&str]) -> Option<(String, bool)> {
+    let colon = toks.iter().position(|&t| t == ":")?;
+    let name = toks[..colon].last()?.to_string();
+    let ty = toks.get(colon + 1).copied()?;
+    let signed = int_type_signed(ty).unwrap_or(false);
+    Some((name, signed))
+}
+
+fn int_type_signed(ty: &str) -> Option<bool> {
+    match ty {
+        "i8" | "i16" | "i32" | "i64" | "isize" => Some(true),
+        "u8" | "u16" | "u32" | "u64" | "usize" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_i128_lit(s: &str) -> Option<i128> {
+    let s = s.trim().replace(' ', "");
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        i128::from_str_radix(&hex.replace('_', ""), 16).ok()
+    } else {
+        s.replace('_', "").parse::<i128>().ok()
+    }
+}
+
+fn extract_var_bound(
+    conj: &str,
+    var: &str,
+    lo: &mut Option<i128>,
+    hi: &mut Option<i128>,
+    nonzero: &mut bool,
+) {
+    let parts: Vec<&str> = conj.split_whitespace().collect();
+    // Handle `var OP lit` or `var OP - lit`
+    if parts.len() >= 3 && parts[0] == var {
+        let op = parts[1];
+        let rhs = parts[2..].join("");
+        if let Some(v) = parse_i128_lit(&rhs) {
+            match op {
+                ">=" => *lo = Some(lo.map_or(v, |c| c.max(v))),
+                ">" => *lo = Some(lo.map_or(v + 1, |c| c.max(v + 1))),
+                "<=" => *hi = Some(hi.map_or(v, |c| c.min(v))),
+                "<" => *hi = Some(hi.map_or(v - 1, |c| c.min(v - 1))),
+                "==" => {
+                    *lo = Some(lo.map_or(v, |c| c.max(v)));
+                    *hi = Some(hi.map_or(v, |c| c.min(v)));
+                }
+                "!=" if v == 0 => *nonzero = true,
+                _ => {}
+            }
+        }
     }
 }
 

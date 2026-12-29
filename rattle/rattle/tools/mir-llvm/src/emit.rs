@@ -8,6 +8,7 @@ mod placement;
 use crate::features::Features;
 use crate::foreign::{Foreign, ForeignCall, Role};
 use crate::hints::Hints;
+use crate::proofs::{FnProofFacts, IntRange, ParamFact, ProofFacts, ProvedAtomicOrder};
 use crate::layout::{Layout, Layouts, Shape, Tagging};
 use crate::mir::*;
 use crate::program::{INPUT_BOUNDS, INPUT_BYTES, INPUT_POINTERS, Program};
@@ -236,6 +237,8 @@ pub struct Module<'p> {
     pub unwind: Option<Facts>,
     /// The inline and cold attributes of the functions that MIR defines.
     pub hints: Hints,
+    /// Proof-derived optimization facts from Danger's SMT/AnTT/concurrency provers.
+    pub proof_facts: ProofFacts,
     pub machine: Machine,
     pub features: Features,
     pub target_triple: Option<String>,
@@ -275,6 +278,7 @@ impl<'p> Module<'p> {
             alias_attributes: true,
             unwind: None,
             hints: Hints::default(),
+            proof_facts: ProofFacts::default(),
             machine: Machine::AcquireRelease,
             features: Features::plain(target),
             sections: Sections::default(),
@@ -836,7 +840,7 @@ impl<'p> Module<'p> {
 
     fn instance_text(&mut self, instance: InstanceId, id: ItemId, arguments: &[Concrete], name: &str) -> Result<String> {
         let program = self.program;
-        let (_, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
+        let (fn_path, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
         let environment = self.terms.instantiate(&function.generics, arguments);
         let signature = self.signature(&environment, function)?;
         if self.machine == Machine::AcquireRelease && id == crate::program::item_id(&FENCE) {
@@ -868,6 +872,7 @@ impl<'p> Module<'p> {
         let reference_attributes = self.reference_attributes(id, arguments, function, &environment);
         let relaxing = if self.machine == Machine::Weak { weak::relaxing(id) } else { None };
         let relaxed = relaxing == Some(Relaxing::Access) && is_relaxed_atomic(function);
+        let proof_facts = self.proof_facts.lookup(id, fn_path).cloned();
         let feature_set = self.feature_set_of(instance, id);
         let mut emitter = FunctionEmitter::new(self, environment.clone(), &signature);
         emitter.reference_attributes = reference_attributes;
@@ -876,9 +881,11 @@ impl<'p> Module<'p> {
         emitter.instance = instance.0;
         emitter.steps_in_bounds = program.steps.contains(&id) && is_bare_step(function);
         emitter.relaxed = relaxed;
+        emitter.proof_facts = proof_facts.clone();
         emitter.pad = pad;
         emitter.set_sites(sites);
         emitter.prologue(function)?;
+        emitter.emit_param_assumes();
         if let Some(Relaxing::Fence(order)) = relaxing {
             emitter.line(&format!("fence {order}"));
         }
@@ -895,10 +902,18 @@ impl<'p> Module<'p> {
         emitter.write_unwind_pads();
         let FunctionEmitter { allocas, code, parameters, .. } = emitter;
         let return_type = signature.defined_return_type();
+        let ret_range_attr = proof_facts
+            .as_ref()
+            .and_then(|f| f.ret_range)
+            .and_then(|r| match signature.result {
+                Pass::Scalar(ty) => format_llvm_range_attr(ty, r),
+                _ => None,
+            })
+            .unwrap_or_default();
         let attributes = self.function_attributes(feature_set, id);
         let suffix = self.definition_suffix_with_section(id, &attributes);
         Ok(format!(
-            "define internal {return_type} {name}({}) {suffix} {{\nstart:\n{allocas}  br label %body\nbody:\n{code}}}\n",
+            "define internal {ret_range_attr}{return_type} {name}({}) {suffix} {{\nstart:\n{allocas}  br label %body\nbody:\n{code}}}\n",
             parameters.join(", ")
         ))
     }
@@ -1435,6 +1450,8 @@ pub struct FunctionEmitter<'m, 'p> {
     instance: usize,
     steps_in_bounds: bool,
     relaxed: bool,
+    proof_facts: Option<FnProofFacts>,
+    scalar_param_args: Vec<Option<(Ty, String)>>,
     feature_set: u32,
     constants: HashMap<Local, u128>,
     /// Where a call that unwinds lands, if anywhere.
@@ -1477,6 +1494,8 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             instance: 0,
             steps_in_bounds: false,
             relaxed: false,
+            proof_facts: None,
+            scalar_param_args: Vec::new(),
             feature_set: 0,
             constants: HashMap::new(),
             pad: None,
@@ -1707,13 +1726,16 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             let slot = if layout.size == 0 { None } else { Some(self.alloca(layout.size, layout.align)) };
             if local < function.parameters.len() {
                 match self.parameter_passes[local] {
-                    Pass::Skip => {}
+                    Pass::Skip => {
+                        self.scalar_param_args.push(None);
+                    }
                     Pass::Scalar(scalar) => {
                         let name = format!("%arg{argument}");
                         let attributes = self.reference_attributes.get(local).map_or("", String::as_str);
                         self.parameters.push(format!("{}{attributes} {name}", value_type(scalar)));
                         let stored = self.memory_form(scalar, &name);
                         writeln!(self.allocas, "  store {} {stored}, ptr {}", memory_type(scalar), slot.as_ref().unwrap()).unwrap();
+                        self.scalar_param_args.push(Some((scalar, name)));
                         argument += 1;
                     }
                     Pass::Slice(slice) => {
@@ -1725,6 +1747,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                         writeln!(self.allocas, "  store ptr {start}, ptr %{}.start", &start[1..]).unwrap();
                         writeln!(self.allocas, "  %{}.length = getelementptr inbounds i8, ptr {slot}, i64 {}", &start[1..], slice.length_offset).unwrap();
                         writeln!(self.allocas, "  store i64 {length}, ptr %{}.length", &start[1..]).unwrap();
+                        self.scalar_param_args.push(None);
                         argument += 2;
                     }
                     Pass::Pointer => {
@@ -1739,6 +1762,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                             layout.size
                         )
                         .unwrap();
+                        self.scalar_param_args.push(None);
                         argument += 1;
                     }
                 }
@@ -2213,6 +2237,9 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                         let Value::Scalar(_, text) = value else {
                             return Err("a scalar function returns memory".into());
                         };
+                        if let Some(range) = self.proof_facts.as_ref().and_then(|f| f.ret_range) {
+                            self.emit_int_range_assume(want, &text, range);
+                        }
                         self.terminate(&format!("ret {} {text}", value_type(want)));
                     }
                     (Pass::Pointer, Value::Memory(ty, from)) => {
@@ -2243,7 +2270,11 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 Ok(())
             }
             Statement::Abort(kind) => {
-                self.abort_with(*kind);
+                if self.proof_facts.as_ref().is_some_and(|f| f.unreachable_trap) {
+                    self.terminate("unreachable");
+                } else {
+                    self.abort_with(*kind);
+                }
                 Ok(())
             }
             Statement::Unreachable => {
@@ -2674,14 +2705,22 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         };
         let width = bits_of(ty);
         let overflow_name = |name: &str| format!("{}{name}", if signed { "s" } else { "u" });
+        let no_overflow_fn = self.proof_facts.as_ref().is_some_and(|f| f.no_overflow);
+        let ovf_flag = |mode: Mode| -> &'static str {
+            if mode == Mode::Strict || no_overflow_fn {
+                if signed { " nsw" } else { " nuw" }
+            } else {
+                ""
+            }
+        };
         match op {
             BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating) => {
                 let name = overflow_name(if matches!(op, BinaryOp::Add(_)) { "add.sat" } else { "sub.sat" });
                 self.module.declare(&format!("declare {t} @llvm.{name}.{t}({t}, {t})"));
                 self.line(&format!("{result} = call {t} @llvm.{name}.{t}({t} {a}, {t} {b})"));
             }
-            BinaryOp::Add(_) => self.line(&format!("{result} = add {t} {a}, {b}")),
-            BinaryOp::Sub(_) => self.line(&format!("{result} = sub {t} {a}, {b}")),
+            BinaryOp::Add(mode) => self.line(&format!("{result} = add{} {t} {a}, {b}", ovf_flag(mode))),
+            BinaryOp::Sub(mode) => self.line(&format!("{result} = sub{} {t} {a}, {b}", ovf_flag(mode))),
             BinaryOp::Mul(Mode::Saturating) => {
                 let name = overflow_name("mul.with.overflow");
                 self.module.declare(&format!("declare {{{t}, i1}} @llvm.{name}.{t}({t}, {t})"));
@@ -2703,10 +2742,10 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 };
                 self.line(&format!("{result} = select i1 {overflowed}, {t} {limit}, {t} {product}"));
             }
-            BinaryOp::Mul(_) => self.line(&format!("{result} = mul {t} {a}, {b}")),
+            BinaryOp::Mul(mode) => self.line(&format!("{result} = mul{} {t} {a}, {b}", ovf_flag(mode))),
             BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
                 let is_div = matches!(op, BinaryOp::Div(_));
-                if !signed || mode == Mode::Strict {
+                if !signed || mode == Mode::Strict || no_overflow_fn {
                     let instruction = match (is_div, signed) {
                         (true, true) => "sdiv",
                         (true, false) => "udiv",
@@ -4146,7 +4185,68 @@ fn int_of_width(width: u32) -> IntTy {
 }
 
 impl FunctionEmitter<'_, '_> {
+    fn emit_param_assumes(&mut self) {
+        let Some(facts) = self.proof_facts.clone() else { return };
+        for (idx, fact) in facts.param_facts {
+            let Some(Some((ty, ref arg))) = self.scalar_param_args.get(idx).cloned() else {
+                continue;
+            };
+            if !is_integer(ty) {
+                continue;
+            }
+            match fact {
+                ParamFact::Range(range) => self.emit_int_range_assume(ty, arg, range),
+                ParamFact::NonZero => {
+                    self.module.declare("declare void @llvm.assume(i1 noundef)");
+                    let cond = self.fresh();
+                    let t = value_type(ty);
+                    self.line(&format!("{cond} = icmp ne {t} {arg}, 0"));
+                    self.line(&format!("call void @llvm.assume(i1 {cond})"));
+                }
+                ParamFact::Pow2 => {
+                    self.module.declare("declare void @llvm.assume(i1 noundef)");
+                    let t = value_type(ty);
+                    let nz = self.fresh();
+                    let dec = self.fresh();
+                    let masked = self.fresh();
+                    let is_p2 = self.fresh();
+                    let both = self.fresh();
+                    self.line(&format!("{nz} = icmp ne {t} {arg}, 0"));
+                    self.line(&format!("{dec} = add {t} {arg}, -1"));
+                    self.line(&format!("{masked} = and {t} {arg}, {dec}"));
+                    self.line(&format!("{is_p2} = icmp eq {t} {masked}, 0"));
+                    self.line(&format!("{both} = and i1 {nz}, {is_p2}"));
+                    self.line(&format!("call void @llvm.assume(i1 {both})"));
+                }
+            }
+        }
+    }
+
+    fn emit_int_range_assume(&mut self, ty: Ty, val: &str, range: IntRange) {
+        if !is_integer(ty) {
+            return;
+        }
+        self.module.declare("declare void @llvm.assume(i1 noundef)");
+        let t = value_type(ty);
+        let ge = if range.signed { "sge" } else { "uge" };
+        let le = if range.signed { "sle" } else { "ule" };
+        let c1 = self.fresh();
+        let c2 = self.fresh();
+        let both = self.fresh();
+        self.line(&format!("{c1} = icmp {ge} {t} {val}, {}", range.lo));
+        self.line(&format!("{c2} = icmp {le} {t} {val}, {}", range.hi_incl));
+        self.line(&format!("{both} = and i1 {c1}, {c2}"));
+        self.line(&format!("call void @llvm.assume(i1 {both})"));
+    }
+
     fn atomic_order(&self, ordering: Ordering) -> AtomicOrder {
+        if let Some(proved) = self.proof_facts.as_ref().and_then(|f| f.atomic_order) {
+            return match proved {
+                ProvedAtomicOrder::Monotonic => AtomicOrder::ProvedMonotonic,
+                ProvedAtomicOrder::Acquire => AtomicOrder::Relaxed,
+                ProvedAtomicOrder::Release | ProvedAtomicOrder::AcqRel => AtomicOrder::AcquireRelease,
+            };
+        }
         match ordering {
             Ordering::SeqCst => AtomicOrder::SeqCst,
             Ordering::AcquireRelease if self.relaxed => AtomicOrder::Relaxed,
@@ -4268,6 +4368,7 @@ fn kept_if_seq_cst(ordering: Ordering) -> &'static str {
 /// and every read keeps `acquire`, so no load is buffered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AtomicOrder {
+    ProvedMonotonic,
     Relaxed,
     AcquireRelease,
     SeqCst,
@@ -4276,6 +4377,7 @@ enum AtomicOrder {
 impl AtomicOrder {
     fn load(self) -> &'static str {
         match self {
+            AtomicOrder::ProvedMonotonic => "monotonic",
             AtomicOrder::Relaxed | AtomicOrder::AcquireRelease => "acquire",
             AtomicOrder::SeqCst => "seq_cst",
         }
@@ -4283,7 +4385,7 @@ impl AtomicOrder {
 
     fn store(self) -> &'static str {
         match self {
-            AtomicOrder::Relaxed => "monotonic",
+            AtomicOrder::ProvedMonotonic | AtomicOrder::Relaxed => "monotonic",
             AtomicOrder::AcquireRelease => "release",
             AtomicOrder::SeqCst => "seq_cst",
         }
@@ -4291,6 +4393,7 @@ impl AtomicOrder {
 
     fn read_modify_write(self) -> &'static str {
         match self {
+            AtomicOrder::ProvedMonotonic => "monotonic",
             AtomicOrder::Relaxed => "acquire",
             AtomicOrder::AcquireRelease => "acq_rel",
             AtomicOrder::SeqCst => "seq_cst",
@@ -4299,11 +4402,35 @@ impl AtomicOrder {
 
     fn compare_exchange(self) -> (&'static str, &'static str) {
         match self {
+            AtomicOrder::ProvedMonotonic => ("monotonic", "monotonic"),
             AtomicOrder::Relaxed => ("acquire", "acquire"),
             AtomicOrder::AcquireRelease => ("acq_rel", "acquire"),
             AtomicOrder::SeqCst => ("seq_cst", "seq_cst"),
         }
     }
+}
+
+fn format_llvm_range_attr(ty: Ty, range: IntRange) -> Option<String> {
+    if !is_integer(ty) {
+        return None;
+    }
+    let bits = bits_of(ty);
+    if bits > 64 {
+        return None;
+    }
+    let hi_excl = range.hi_incl.checked_add(1)?;
+    let (min_v, max_v) = if range.signed {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    } else {
+        (0i128, (1i128 << bits) - 1)
+    };
+    if range.lo < min_v || range.hi_incl > max_v || hi_excl > max_v {
+        return None;
+    }
+    if range.lo == min_v && range.hi_incl == max_v {
+        return None;
+    }
+    Some(format!("range({} {}, {hi_excl}) ", value_type(ty), range.lo))
 }
 
 fn zero_of(ty: Ty) -> &'static str {
@@ -4627,5 +4754,53 @@ mod tests {
         assert!(text.contains("@static.b = internal constant <{ ptr }> <{ ptr @\"app::my_ctor#"), "{text}");
         assert!(text.contains(", section \".init_array\", align 8"), "{text}");
         assert!(!text.contains("@static.a"), "{text}");
+    }
+
+    #[test]
+    fn proof_facts_emit_nsw_range_assume_and_unreachable_trap() {
+        let f = Function {
+            generics: Generics::default(),
+            parameters: vec![Ty::Int(IntTy::I32)],
+            result: Ty::Int(IntTy::I32),
+            variables: vec![Ty::Int(IntTy::I32)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Cond(
+                    Operand::Constant(Ty::Bool, 0),
+                    vec![Statement::Abort(AbortKind::UserAbort)],
+                    vec![],
+                ),
+                Statement::Assign(
+                    1,
+                    Rvalue::Binary(
+                        BinaryOp::Add(Mode::Wrapping),
+                        Ty::Int(IntTy::I32),
+                        Operand::Copy(0),
+                        Operand::Constant(Ty::Int(IntTy::I32), 1),
+                    ),
+                ),
+                Statement::Return(Operand::Copy(1)),
+            ],
+        };
+        let mut program = Program::load(&[]).unwrap();
+        program.functions.insert(42, ("app::proved_inc".into(), f));
+        let mut module = Module::new(&program, Target::X86_64);
+        module
+            .proof_facts
+            .add(
+                "test.pfacts",
+                "format 1\n\
+                 no_overflow proved_inc\n\
+                 unreachable_trap proved_inc\n\
+                 param_range proved_inc 0 0 100 s\n\
+                 ret_range proved_inc 1 101 s\n",
+            )
+            .unwrap();
+        let instance = module.instance(42, vec![]);
+        let ir = module.instance_text(instance, 42, &[], "@proved_inc").unwrap();
+        assert!(ir.contains("define internal range(i32 1, 102) i32 @proved_inc"), "{ir}");
+        assert!(ir.contains("add nsw i32"), "{ir}");
+        assert!(ir.contains("call void @llvm.assume(i1"), "{ir}");
+        assert!(!ir.contains("@rattle_user_abort"), "{ir}");
     }
 }
