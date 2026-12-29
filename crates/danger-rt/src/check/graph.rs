@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io;
 use std::mem::size_of;
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const PAGE: usize = 2048;
 const EDGE_BYTES: usize = 13;
@@ -219,7 +219,7 @@ impl Page {
 }
 
 pub(super) struct Row {
-    page: Rc<Page>,
+    page: Arc<Page>,
     id: usize,
     first: usize,
     end: usize,
@@ -260,14 +260,14 @@ impl Row {
 #[derive(Default)]
 struct Cache {
     /// By the page's number, once any was read.
-    pages: Vec<Option<Rc<Page>>>,
+    pages: Vec<Option<Arc<Page>>>,
     order: VecDeque<usize>,
     bytes: usize,
     most: usize,
 }
 
 impl Cache {
-    fn keep(&mut self, index: usize, page: &Rc<Page>) {
+    fn keep(&mut self, index: usize, page: &Arc<Page>) {
         if self.pages.len() <= index {
             self.pages.resize(index + 1, None);
         }
@@ -276,7 +276,7 @@ impl Cache {
             let first = self.order.pop_front().expect("a page to forget");
             self.bytes -= self.pages[first].take().map_or(0, |page| page.bytes());
         }
-        self.pages[index] = Some(Rc::clone(page));
+        self.pages[index] = Some(Arc::clone(page));
         self.order.push_back(index);
     }
 }
@@ -291,7 +291,7 @@ pub(super) struct Graph {
     regions: Vec<Range<usize>>,
     current: Page,
     pending: Vec<Edge>,
-    hot: Vec<Rc<Page>>,
+    hot: Vec<Arc<Page>>,
     resident: usize,
     disk: Option<File>,
     index: Vec<(u64, usize)>,
@@ -299,6 +299,23 @@ pub(super) struct Graph {
 }
 
 impl Graph {
+    /// The same finished graph for another thread, which reads pages back for itself. `among` threads
+    /// have the room for those that one has.
+    pub fn shared(&self, among: usize) -> io::Result<Self> {
+        debug_assert!(self.pending.is_empty() && self.current.runs.is_empty());
+        let most = self.cache.borrow().most / among;
+        Ok(Self {
+            count: self.count,
+            regions: self.regions.clone(),
+            hot: self.hot.clone(),
+            resident: self.resident,
+            disk: self.disk.as_ref().map(File::try_clone).transpose()?,
+            index: self.index.clone(),
+            cache: RefCell::new(Cache { most, ..Cache::default() }),
+            ..Self::default()
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.count
     }
@@ -388,7 +405,7 @@ impl Graph {
     pub fn seal(&mut self) {
         if !self.current.runs.is_empty() {
             self.resident += self.current.bytes();
-            self.hot.push(Rc::new(std::mem::take(&mut self.current)));
+            self.hot.push(Arc::new(std::mem::take(&mut self.current)));
         }
     }
 
@@ -409,19 +426,19 @@ impl Graph {
         Ok(())
     }
 
-    fn page(&self, index: usize) -> io::Result<Rc<Page>> {
+    fn page(&self, index: usize) -> io::Result<Arc<Page>> {
         if index >= self.index.len() {
             return self.hot.get(index - self.index.len()).cloned().ok_or_else(invalid);
         }
         if let Some(Some(page)) = self.cache.borrow().pages.get(index) {
-            return Ok(Rc::clone(page));
+            return Ok(Arc::clone(page));
         }
         let (off, size) = self.index[index];
         let mut data = Vec::new();
         data.try_reserve_exact(size).map_err(io::Error::other)?;
         data.resize(size, 0);
         history::read_at(self.disk.as_ref().ok_or_else(invalid)?, &mut data, off)?;
-        let page = Rc::new(Page::decode(&data, self.count)?);
+        let page = Arc::new(Page::decode(&data, self.count)?);
         // Only full pages can spill. Validate the last row once per
         // load, never once per outgoing edge during traversal.
         if (index + 1) * PAGE == self.count {

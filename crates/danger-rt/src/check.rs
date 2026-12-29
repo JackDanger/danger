@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::mem::size_of;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 mod again;
@@ -981,9 +982,35 @@ struct Liveness {
     // even if all of the corresponding edge pages are later spilled.
     goals_at_rest: Vec<bool>,
     cuts: GoalCuts,
+    /// The properties that are known to hold.
+    kept: Vec<bool>,
     persistent_at_rest: Vec<bool>,
     fair: u64,
 }
+
+impl Liveness {
+    /// Whether a run can neither stop nor go round without reaching the goal, as the order in which
+    /// the states were found tells.
+    fn returns_at_goals(&self, k: usize) -> bool {
+        self.goals_at_rest[k] && self.cuts.covers_returns(k)
+    }
+}
+
+/// Whether every fair run that reaches `p` reaches `q` from there.
+fn keeps(graph: &Graph, p: &Flags, q: &Flags, at_rest: bool, fair: u64, outside: &HashSet<usize>) -> io::Result<bool> {
+    let pending = graph.pending(p, q, None)?;
+    if !at_rest {
+        for id in (0..graph.len()).filter(|id| pending.get(*id) && !outside.contains(id)) {
+            if graph.row(id)?.permits_stutter(fair) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(graph.fair_component(fair, &|id| pending.get(id), None)?.is_none())
+}
+
+/// A graph of fewer states is looked through by one thread, but for tests of what several find.
+const ALONE: usize = if cfg!(test) { 1 } else { 50_000 };
 
 type Component = (Vec<usize>, HashSet<usize>);
 
@@ -1846,6 +1873,7 @@ impl<M: Model> Explorer<M> {
             persistent: vec![Flags::default(); persistence.len()],
             goals_at_rest: vec![true; properties.len()],
             cuts: GoalCuts::new(properties.len()),
+            kept: vec![false; properties.len()],
             persistent_at_rest: vec![true; persistence.len()],
             fair: (0..processes).filter(|&p| M::is_fair(p)).fold(0, |mask, p| mask | 1 << p),
         });
@@ -2740,6 +2768,7 @@ impl<M: Model> Explorer<M> {
         if !untested.is_empty() {
             verdict = Verdict::Vacuous;
         }
+        self.settle_side_by_side();
         for k in 0..self.properties.len() + self.persistence.len() {
             evidence();
             let (name, broken) = match k.checked_sub(self.properties.len()) {
@@ -2922,6 +2951,31 @@ impl<M: Model> Explorer<M> {
         Ok(())
     }
 
+    /// Finds the properties that every fair run keeps, each on a thread of its own. A property that
+    /// is not found here is looked at in its turn, which also says what breaks it.
+    fn settle_side_by_side(&mut self) {
+        let Some(live) = &self.liveness else { return };
+        let open: Vec<usize> = (0..self.properties.len()).filter(|&k| live.p[k].count_without(&live.q[k]) != 0 && !live.returns_at_goals(k)).collect();
+        let threads = threads().min(open.len());
+        // The search for a cycle numbers each state twice, and keeps a stack of them.
+        let room = (live.edges.len() * threads * 4 * size_of::<usize>()) as u64;
+        if threads < 2 || live.edges.len() < ALONE || !memory::has_room_for(room) {
+            return;
+        }
+        let Ok(graphs) = (0..threads).map(|_| live.edges.shared(threads)).collect::<io::Result<Vec<_>>>() else { return };
+        let (p, q, rest, fair, outside) = (&live.p, &live.q, &live.goals_at_rest, live.fair, &self.outside);
+        let (next, open) = (&AtomicUsize::new(0), &open);
+        let kept: Vec<usize> = std::thread::scope(|scope| {
+            let work = |graph: Graph| {
+                let mine = std::iter::from_fn(|| open.get(next.fetch_add(1, Ordering::Relaxed)).copied());
+                mine.filter(|&k| matches!(keeps(&graph, &p[k], &q[k], rest[k], fair, outside), Ok(true))).collect::<Vec<_>>()
+            };
+            let all: Vec<_> = graphs.into_iter().map(|graph| scope.spawn(move || work(graph))).collect();
+            all.into_iter().flat_map(|one| one.join().unwrap_or_default()).collect()
+        });
+        self.liveness.as_mut().into_iter().for_each(|live| kept.iter().for_each(|&k| live.kept[k] = true));
+    }
+
     fn check_leads_to(&self, k: usize) -> io::Result<Option<Waits>> {
         let never = self.check_eventually(k)?;
         match self.properties[k].within {
@@ -2956,7 +3010,7 @@ impl<M: Model> Explorer<M> {
         let triggers = p.count_without(q);
         // A bad suffix must be able to stutter or complete a cycle
         // avoiding the goal, including the path back after a return.
-        if triggers == 0 || (live.goals_at_rest[k] && live.cuts.covers_returns(k)) {
+        if triggers == 0 || live.kept[k] || live.returns_at_goals(k) {
             if bound.is_none() {
                 words::holds(name, Some(triggers));
             }
