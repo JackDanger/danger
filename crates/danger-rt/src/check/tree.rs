@@ -419,7 +419,9 @@ impl Index {
         if self.names.get(root).is_none() {
             self.names.clone_from(&tree.read().names);
         }
-        self.names.get(root).expect("the tree has a name for each root it gave").store(id + 1, Ordering::Relaxed);
+        // A tree that ran out of room as it grew may have numbers without names.
+        let Some(name) = self.names.get(root) else { return false };
+        name.store(id + 1, Ordering::Relaxed);
         true
     }
 }
@@ -1001,6 +1003,32 @@ mod tests {
         let rows = (0..10_000u64).map(|n| (0..if n % 100 == 0 { 20 } else { 12 }).map(|at| number(n, (at + 1) / 4)).collect::<Vec<u64>>());
         let roots: Vec<u32> = rows.map(|r| add(&tree, &r).root).collect();
         assert!(tree.better_order(&roots).is_none());
+    }
+
+    #[test]
+    fn a_root_from_a_tree_that_ran_out_while_it_grew_has_no_state_rather_than_a_panic() {
+        static LEFT: AtomicUsize = AtomicUsize::new(0);
+        let may_take = |_| {
+            let left = LEFT.load(Ordering::Relaxed);
+            LEFT.store(left.saturating_sub(1), Ordering::Relaxed);
+            left > 0
+        };
+        // Rows whose trees are leaves, have two leaves, and four.
+        for width in [2, 5, 12] {
+            let mut unnamed = 0;
+            for left in 0..40 {
+                LEFT.store(left, Ordering::Relaxed);
+                let (tree, mut index) = (shared(width, may_take), Index::default());
+                for (id, root) in (0..3_000).filter_map(|n| tree.add(&vec![n; width])).enumerate() {
+                    if index.add(root, id, &tree) {
+                        assert_eq!(index.find(root), Some(id));
+                    } else {
+                        unnamed += 1;
+                    }
+                }
+            }
+            assert!(unnamed > 0, "no budget ran out between the numbers and their names");
+        }
     }
 
     #[test]
