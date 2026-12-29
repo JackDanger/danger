@@ -435,12 +435,6 @@ Where one does not hold yet, the gap is a request below.
   `ne_put(o, n, CREATE TOMBSTONE, 7, ...)`: a literal 7 = NX - 1 used as a *value* (a handle), not as a bound. It is
   a model-reserved position that is a real part handle at NX = 64. Done when lint reports a literal equal to a
   shape, or a shape - 1, passed as an argument or stored, not only literals that bound a range or a comparison.
-- **Lint message: a `>` bound prints the constant with the normalized value (Track C, 2026-12-29; a message bug).**
-  09099ab61 rewrites `s > C` as `s >= C + 1` and then prints C's name beside C + 1. newengine's
-  `input[4 + 3 * j] > RS_NONODE` is reported as "the bound `RS_NONODE` (2)" though `RS_NONODE` is 1 (emit
-  `--functions` writes `pub const RS_NONODE : u64 = 1`). Repro: `shape NH: u64 = 2 prod 64; const ONE: u64 = 1;
-  fn f(s: u64) -> u64 { if s > ONE { return 1; } 0 }` gives "the bound `ONE` (2)"; the literal form `s > 1` prints
-  "the bound 1". Done when the message shows the written value and the normalized one (`ONE` (1): `s > 1`, i.e. `s >= 2`).
 - **Lint: mark a file or a function as model-only (Track C, 2026-12-29).** On the full newengine module, 84 of 90
   findings are in the model's own environment (env.dg, model.dg), whose world layout is fixed at the model shape by
   design. Done when `shape` declarations can scope the lint to the shipped functions (for example `--only
