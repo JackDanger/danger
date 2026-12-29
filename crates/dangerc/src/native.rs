@@ -254,7 +254,9 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
     out.push_str("use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n");
     out.push_str("fn __dg_choose<T: TryFrom<u128> + TryInto<u128> + Copy>(range: std::ops::Range<T>) -> T { danger_rt::native::choose_range(range) }\n\n");
     out.push_str(&gen::rust_items(program, Only::Native));
-    out.push_str(&gen::envelope(program, symbols));
+    if !symbols.message_types.is_empty() {
+        out.push_str(&gen::envelope(program, symbols));
+    }
     out.push_str(&gen::pid_module(program));
 
     let mut waits = BTreeSet::new();

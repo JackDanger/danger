@@ -134,6 +134,30 @@ macro_rules! model_snapshots {
             }
         }
     };
+    ($codec:ident, $state:ident, $globals:ty, {$($proc:ident: $locals:ty),* $(,)?}) => {
+        #[derive(Default)]
+        struct $codec {
+            g: $crate::check::packed::Dictionary<$globals>,
+            $($proc: $crate::check::packed::Dictionary<$locals>,)*
+        }
+        impl $crate::check::packed::Codec<$state> for $codec {
+            fn pack(&mut self, s: &$state, w: &mut $crate::check::packed::Writer<'_>) -> Option<()> {
+                w.one(&mut self.g, &s.g)?;
+                $(w.many(&mut self.$proc, &s.$proc)?;)*
+                Some(())
+            }
+            fn unpack(&self, r: &mut $crate::check::packed::Reader<'_>) -> Option<$state> {
+                Some($state {
+                    g: r.one(&self.g)?.clone(),
+                    $($proc: r.many(&self.$proc)?,)*
+                })
+            }
+            fn matches(&self, r: &mut $crate::check::packed::Reader<'_>, s: &$state) -> Option<bool> {
+                Some(r.one(&self.g)? == &s.g
+                    $(&& r.same(&self.$proc, &s.$proc)?)*)
+            }
+        }
+    };
 }
 
 pub(super) struct Cache<S> {

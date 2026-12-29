@@ -188,7 +188,11 @@ pub fn code(program: &Program, infos: &[ProcInfo], broken: &Broken, words: &Hash
     for name in program.shared.iter().map(|s| &s.name).chain(program.auxes.iter().map(|a| &a.name)) {
         writeln!(out, "        s.g.{name}.hash(h);").unwrap();
     }
-    out.push_str("    }\n\n    fn mail<H: std::hash::Hasher>(s: &__State, h: &mut H) {\n        use std::hash::Hash;\n        s.net.hash(h);\n    }\n\n    fn labels(s: &__State, pid: usize) -> u64 {\n");
+    if program.procs.iter().any(|p| p.mailbox.is_some()) {
+        out.push_str("    }\n\n    fn mail<H: std::hash::Hasher>(s: &__State, h: &mut H) {\n        use std::hash::Hash;\n        s.net.hash(h);\n    }\n\n    fn labels(s: &__State, pid: usize) -> u64 {\n");
+    } else {
+        out.push_str("    }\n\n    fn mail<H: std::hash::Hasher>(_: &__State, _: &mut H) {}\n\n    fn labels(s: &__State, pid: usize) -> u64 {\n");
+    }
     out.push_str(&per_process("0", &|k| {
         let bits: String = labels(&program.procs[k]).iter().enumerate().map(|(b, l)| format!(" | (u64::from(l.at_{l}()) << {b})")).collect();
         format!("{} return 0{bits};", local(k))

@@ -131,9 +131,14 @@ pub fn generated(
     let remembers = (remembered.any(Seen::Sent), remembered.any(Seen::Received));
     let helpers = remembered.code(program);
     let mut program = crate::messages::expand(program);
+    let mut constraints_owned = constraints.to_vec();
+    crate::array_ref::rewrite(&mut program, &mut constraints_owned);
+    let constraints: &[Tokens] = &constraints_owned;
     let points = Points::take(&mut program);
     let program = &program;
     let tracked = symbols.weak_orderings();
+    let has_mail = !symbols.message_types.is_empty();
+    let has_locks = !symbols.mutexes.is_empty();
     let mut out = String::from(gen::LINT_ALLOWS);
     // See `quick.rs`: the same search, already compiled in the runtime.
     out.push_str("#![allow(unexpected_cfgs)]\n#[cfg(not(danger_quick))]\nuse danger_rt::check as __check;\n#[cfg(danger_quick)]\nuse danger_rt::check::erased::check as __check;\n");
@@ -145,9 +150,13 @@ pub fn generated(
     out.push_str(&gen::rust_items(program, Only::Model));
     let (names, words) = types::of(program);
     out.push_str(&words);
-    out.push_str(&gen::envelope(program, symbols));
+    if has_mail {
+        out.push_str(&gen::envelope(program, symbols));
+    }
     out.push_str(&gen::pid_module(program));
-    out.push_str(&location_module(program));
+    if tracked || audit.is_some() {
+        out.push_str(&location_module(program));
+    }
     writeln!(out, "const __DONE: u32 = {DONE};\n").unwrap();
 
     let dormant = program.procs.iter().any(|p| p.dormant);
@@ -237,32 +246,36 @@ pub fn generated(
     }
 
     // A lock's number is its position among the locks, plus their count for each element before it.
-    let locks = symbols.mutexes.len().max(1);
-    writeln!(out, "fn __unlock(g: &mut __Globals, lock: usize, __me: usize) {{\n    match lock % {locks} {{").unwrap();
-    for (k, name) in symbols.mutexes.keys().enumerate() {
-        let (at, element) = if symbols.lock_arrays.contains(name) { (format!("[lock / {locks}]"), format!("lock / {locks}")) } else { (String::new(), "0".into()) };
-        let hb = if tracked { format!(" g.__hb.unlock(__me, loc::{name}({element}));") } else { String::new() };
-        writeln!(out, "        {k} => {{ g.{name}__owner{at} = None;{hb} }}").unwrap();
+    if has_locks {
+        let locks = symbols.mutexes.len().max(1);
+        writeln!(out, "fn __unlock(g: &mut __Globals, lock: usize, __me: usize) {{\n    match lock % {locks} {{").unwrap();
+        for (k, name) in symbols.mutexes.keys().enumerate() {
+            let (at, element) = if symbols.lock_arrays.contains(name) { (format!("[lock / {locks}]"), format!("lock / {locks}")) } else { (String::new(), "0".into()) };
+            let hb = if tracked { format!(" g.__hb.unlock(__me, loc::{name}({element}));") } else { String::new() };
+            writeln!(out, "        {k} => {{ g.{name}__owner{at} = None;{hb} }}").unwrap();
+        }
+        out.push_str("        _ => unreachable!(),\n    }\n}\n\n");
     }
-    out.push_str("        _ => unreachable!(),\n    }\n}\n\n");
 
-    out.push_str("/// The receiver's mailbox discipline: (unordered, lossy, duplicating).\nfn __discipline(pid: usize) -> (bool, bool, bool) {\n");
-    for proc in &program.procs {
-        let m = proc.mailbox.clone().unwrap_or_default();
-        writeln!(
-            out,
-            "    if pid >= pid::base_{0}() && pid < pid::base_{0}() + pid::count_{0}() {{ return ({1}, {2}, {3}); }}",
-            proc.name, m.unordered, m.lossy, m.duplicating
-        )
-        .unwrap();
+    if has_mail {
+        out.push_str("/// The receiver's mailbox discipline: (unordered, lossy, duplicating).\nfn __discipline(pid: usize) -> (bool, bool, bool) {\n");
+        for proc in &program.procs {
+            let m = proc.mailbox.clone().unwrap_or_default();
+            writeln!(
+                out,
+                "    if pid >= pid::base_{0}() && pid < pid::base_{0}() + pid::count_{0}() {{ return ({1}, {2}, {3}); }}",
+                proc.name, m.unordered, m.lossy, m.duplicating
+            )
+            .unwrap();
+        }
+        out.push_str("    unreachable!(\"no process {pid}\")\n}\n\n");
+        out.push_str(
+            "fn __deliver(net: &mut danger_rt::Net<__Message>, to: usize, from: usize, message: __Message, o: &mut danger_rt::Oracle) {\n    \
+             let (__unordered, __lossy, __duplicating) = __discipline(to);\n    \
+             let copies = match (__lossy, __duplicating) { (false, false) => 1, (true, false) => o.choose(2), (false, true) => 1 + o.choose(2), (true, true) => o.choose(3) };\n    \
+             for _ in 0..copies { net.send(to, from, message.clone(), __unordered); }\n}\n\n",
+        );
     }
-    out.push_str("    unreachable!(\"no process {pid}\")\n}\n\n");
-    out.push_str(
-        "fn __deliver(net: &mut danger_rt::Net<__Message>, to: usize, from: usize, message: __Message, o: &mut danger_rt::Oracle) {\n    \
-         let (__unordered, __lossy, __duplicating) = __discipline(to);\n    \
-         let copies = match (__lossy, __duplicating) { (false, false) => 1, (true, false) => o.choose(2), (false, true) => 1 + o.choose(2), (true, true) => o.choose(3) };\n    \
-         for _ in 0..copies { net.send(to, from, message.clone(), __unordered); }\n}\n\n",
-    );
     for monitor in &program.monitors {
         out.push_str(&monitor_code(monitor));
     }
@@ -282,14 +295,21 @@ pub fn generated(
     for proc in &program.procs {
         writeln!(out, "    pub {0}: Vec<__{0}Locals>,", proc.name).unwrap();
     }
-    out.push_str("    pub net: danger_rt::Net<__Message>,\n}\n\n");
-    out.push_str("danger_rt::model_snapshots!(__Snapshots, __State, __Globals, __Message, {\n");
+    if has_mail {
+        out.push_str("    pub net: danger_rt::Net<__Message>,\n}\n\n");
+        out.push_str("danger_rt::model_snapshots!(__Snapshots, __State, __Globals, __Message, {\n");
+    } else {
+        out.push_str("}\n\n");
+        out.push_str("danger_rt::model_snapshots!(__Snapshots, __State, __Globals, {\n");
+    }
     for proc in &program.procs {
         writeln!(out, "    {0}: __{0}Locals,", proc.name).unwrap();
     }
     out.push_str("});\n\n");
 
-    out.push_str(&gen::view_struct(program, symbols));
+    if !program.transitions.is_empty() {
+        out.push_str(&gen::view_struct(program, symbols));
+    }
     out.push_str(&helpers);
     let symmetry = if audit.is_some() { String::new() } else { crate::symmetry::code(program, symbols, infos, constraints, &steps) };
     let rows = rows_code(&out, &symbols.message_types, &names);
@@ -358,13 +378,17 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
 
     let n = &proc.name;
     let mut out = String::new();
+    let has_mail = !symbols.message_types.is_empty();
+    let has_locks = !symbols.mutexes.is_empty();
+    let has_pending = has_mail || has_locks;
     let plain = info.hoisted.iter().all(|h| blank(&h.ty) == "Default::default()");
     let derived = if plain { ", Default" } else { "" };
-    writeln!(
-        out,
-        "#[derive(Clone, PartialEq, Eq, Hash, Debug{derived})]\npub struct __{n}Locals {{\n    pub pc: u32,\n    pub __pending: Vec<danger_rt::Pending<__Message>>,"
-    )
-    .unwrap();
+    writeln!(out, "#[derive(Clone, PartialEq, Eq, Hash, Debug{derived})]\npub struct __{n}Locals {{\n    pub pc: u32,").unwrap();
+    if has_mail {
+        out.push_str("    pub __pending: Vec<danger_rt::Pending<__Message>>,\n");
+    } else if has_locks {
+        out.push_str("    pub __pending: Vec<danger_rt::Pending<()>>,\n");
+    }
     for h in &info.hoisted {
         writeln!(out, "    {}pub {}: {},", line_mark(h.line), h.name, saved_type(&h.ty)).unwrap();
     }
@@ -374,17 +398,22 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     out.push_str("}\n\n");
 
     if !plain {
+        let pending = if has_pending { "__pending: Vec::new(), " } else { "" };
         let waited = if symbols.weak_orderings() { "__waited: false, " } else { "" };
         let fields: String = info
             .hoisted
             .iter()
             .map(|h| format!("{}: {}, ", h.name, if saved_type(&h.ty) == h.ty { blank(&h.ty) } else { "Default::default()".into() }))
             .collect();
-        writeln!(out, "impl Default for __{n}Locals {{\n    fn default() -> Self {{ Self {{ pc: 0, __pending: Vec::new(), {waited}{fields}}} }}\n}}\n").unwrap();
+        writeln!(out, "impl Default for __{n}Locals {{\n    fn default() -> Self {{ Self {{ pc: 0, {pending}{waited}{fields}}} }}\n}}\n").unwrap();
     }
 
     writeln!(out, "impl __{n}Locals {{").unwrap();
-    out.push_str("    pub fn done(&self) -> bool { self.pc == __DONE && self.__pending.is_empty() }\n");
+    if has_pending {
+        out.push_str("    pub fn done(&self) -> bool { self.pc == __DONE && self.__pending.is_empty() }\n");
+    } else {
+        out.push_str("    pub fn done(&self) -> bool { self.pc == __DONE }\n");
+    }
     writeln!(out, "    pub fn started(&self) -> bool {{ self.pc != {entry} }}").unwrap();
     out.push_str("    pub fn panicked(&self) -> bool { false }\n");
 
@@ -457,18 +486,35 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     }
     out.push_str("        __DONE => \"done\",\n        _ => \"(inside a step)\",\n    }\n}\n\n");
 
-    writeln!(
-        out,
-        "fn step_{n}(__L: &mut __{n}Locals, __g: &mut __Globals, __net: &mut danger_rt::Net<__Message>, __me: usize, __o: &mut danger_rt::Oracle) -> __Status {{"
-    )
-    .unwrap();
+    if has_mail {
+        writeln!(
+            out,
+            "fn step_{n}(__L: &mut __{n}Locals, __g: &mut __Globals, __net: &mut danger_rt::Net<__Message>, __me: usize, __o: &mut danger_rt::Oracle) -> __Status {{"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "fn step_{n}(__L: &mut __{n}Locals, __g: &mut __Globals, __me: usize, __o: &mut danger_rt::Oracle) -> __Status {{"
+        )
+        .unwrap();
+    }
     if proc.dormant {
         out.push_str("    if !__g.__started[__me] { return __Status::Blocked; }\n");
     }
     writeln!(out, "    let me = Pid::<{}>::new(__me);", gen::message_type(proc)).unwrap();
-    out.push_str(
-        "    if !__L.__pending.is_empty() {\n        match __L.__pending.remove(0) {\n            danger_rt::Pending::Send(to, message) => __deliver(__net, to, __me, message, __o),\n            danger_rt::Pending::Unlock(lock) => __unlock(__g, lock, __me),\n        }\n        return __Status::Ran;\n    }\n",
-    );
+    match (has_mail, has_locks) {
+        (true, true) => out.push_str(
+            "    if !__L.__pending.is_empty() {\n        match __L.__pending.remove(0) {\n            danger_rt::Pending::Send(to, message) => __deliver(__net, to, __me, message, __o),\n            danger_rt::Pending::Unlock(lock) => __unlock(__g, lock, __me),\n        }\n        return __Status::Ran;\n    }\n",
+        ),
+        (true, false) => out.push_str(
+            "    if !__L.__pending.is_empty() {\n        if let danger_rt::Pending::Send(to, message) = __L.__pending.remove(0) { __deliver(__net, to, __me, message, __o); }\n        return __Status::Ran;\n    }\n",
+        ),
+        (false, true) => out.push_str(
+            "    if !__L.__pending.is_empty() {\n        if let danger_rt::Pending::Unlock(lock) = __L.__pending.remove(0) { __unlock(__g, lock, __me); }\n        return __Status::Ran;\n    }\n",
+        ),
+        (false, false) => {}
+    }
     out.push_str("    if __L.pc == __DONE { return __Status::Done; }\n    let mut __pc = __L.pc;\n    let mut __step_acquired: u64 = 0;\n");
     for h in &info.hoisted {
         let unwrap = if saved_type(&h.ty) == h.ty { "" } else { ".0" };
@@ -1325,6 +1371,8 @@ fn top_level_range(iter: &[Token]) -> Option<usize> {
 
 
 fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens], symmetry: &str, remembered: &Remembered) -> String {
+    let has_mail = !symbols.message_types.is_empty();
+    let has_pending = has_mail || !symbols.mutexes.is_empty();
     let mut out = String::from("pub struct __TheModel;\n\nimpl danger_rt::Model for __TheModel {\n    type State = __State;\n\n");
     out.push_str("    fn snapshots() -> Option<Box<dyn danger_rt::check::packed::Codec<__State>>> {\n        Some(Box::new(__Snapshots::default()))\n    }\n\n");
     out.push_str("    fn init() -> __State {\n        __State {\n            g: __Globals::new(),\n");
@@ -1336,8 +1384,12 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
         };
         writeln!(out, "            {n}: (0..pid::count_{n}()).map(|k| __{n}Locals {{ {index}..Default::default() }}).collect(),").unwrap();
     }
-    let open = if remembered.any(Seen::Sent) || remembered.any(Seen::Received) { "remembering" } else { "new" };
-    write!(out, "            net: danger_rt::Net::{open}(pid::total()),\n        }}\n    }}\n\n").unwrap();
+    if has_mail {
+        let open = if remembered.any(Seen::Sent) || remembered.any(Seen::Received) { "remembering" } else { "new" };
+        write!(out, "            net: danger_rt::Net::{open}(pid::total()),\n        }}\n    }}\n\n").unwrap();
+    } else {
+        out.push_str("        }\n    }\n\n");
+    }
     out.push_str("    fn processes(_: &__State) -> usize { pid::total() }\n\n");
 
     let dispatch = |body: &dyn Fn(&Proc) -> String| -> String {
@@ -1373,13 +1425,22 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     out.push_str("        false\n    }\n\n    fn is_done(s: &__State, pid: usize) -> bool {\n");
     out.push_str(&dispatch(&|p| {
         let unstarted = if p.dormant { "!s.g.__started[pid] || " } else { "" };
-        format!("return {unstarted}(s.{0}[k].pc == __DONE && s.{0}[k].__pending.is_empty());", p.name)
+        if has_pending {
+            format!("return {unstarted}(s.{0}[k].pc == __DONE && s.{0}[k].__pending.is_empty());", p.name)
+        } else {
+            format!("return {unstarted}(s.{0}[k].pc == __DONE);", p.name)
+        }
     }));
     out.push_str("    }\n\n    fn location(s: &__State, pid: usize) -> String {\n");
     out.push_str(&dispatch(&|p| format!("return location_{0}(s.{0}[k].pc).to_string();", p.name)));
     out.push_str("    }\n\n    fn step(s: &mut __State, pid: usize, o: &mut danger_rt::Oracle) -> __Status {\n");
-    out.push_str("        let __State { g, net, .. } = s;\n");
-    out.push_str(&dispatch(&|p| format!("return step_{0}(&mut s.{0}[k], g, net, pid, o);", p.name)));
+    if has_mail {
+        out.push_str("        let __State { g, net, .. } = s;\n");
+        out.push_str(&dispatch(&|p| format!("return step_{0}(&mut s.{0}[k], g, net, pid, o);", p.name)));
+    } else {
+        out.push_str("        let __State { g, .. } = s;\n");
+        out.push_str(&dispatch(&|p| format!("return step_{0}(&mut s.{0}[k], g, pid, o);", p.name)));
+    }
     out.push_str("    }\n\n");
 
     out.push_str("    fn describe(s: &__State) -> Vec<(String, String)> {\n        let mut d = Vec::new();\n");
@@ -1413,7 +1474,9 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
         };
         writeln!(out, "            let who = {prefix};").unwrap();
         writeln!(out, "            d.push((format!(\"{{who}}.pc\"), location_{}(l.pc).to_string()));", proc.name).unwrap();
-        out.push_str("            if danger_rt::fine() { d.push((format!(\"{who} pending\"), format!(\"{:?}\", l.__pending))); }\n");
+        if has_pending {
+            out.push_str("            if danger_rt::fine() { d.push((format!(\"{who} pending\"), format!(\"{:?}\", l.__pending))); }\n");
+        }
         for h in &info.hoisted {
             if h.name.starts_with("__") || proc.index.as_ref().is_some_and(|(v, _, _)| *v == h.name) {
                 continue;
@@ -1459,8 +1522,12 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     }
     out.push_str("        all\n    }\n\n    fn persistence() -> Vec<__Invariant<__State>> {\n        let mut all = Vec::new();\n");
     out.push_str(&persistence_code(&program.properties, &view, "__State"));
-    out.push_str("        all\n    }\n\n    fn leaked(s: &__State) -> Option<String> {\n");
-    out.push_str("        for (p, mailbox) in s.net.boxes.iter().enumerate() {\n            if let Some((_, m)) = mailbox.iter().find(|(_, m)| m.is_linear()) {\n                return Some(format!(\"{} holds the linear message {:?}, and no process can move to receive it\", Self::process_name(p), m));\n            }\n        }\n        None\n    }\n\n");
+    if has_mail {
+        out.push_str("        all\n    }\n\n    fn leaked(s: &__State) -> Option<String> {\n");
+        out.push_str("        for (p, mailbox) in s.net.boxes.iter().enumerate() {\n            if let Some((_, m)) = mailbox.iter().find(|(_, m)| m.is_linear()) {\n                return Some(format!(\"{} holds the linear message {:?}, and no process can move to receive it\", Self::process_name(p), m));\n            }\n        }\n        None\n    }\n\n");
+    } else {
+        out.push_str("        all\n    }\n\n    fn leaked(_: &__State) -> Option<String> { None }\n\n");
+    }
     out.push_str(symmetry);
     out.push_str("    fn stands_apart(invariant: &str, pid: usize) -> bool {\n        let process = Self::process_name(pid);\n        let process = process.split('[').next().unwrap_or_default();\n        match invariant {\n");
     for (claim, procs) in crate::cone::apart(program).into_iter().filter(|(_, procs)| !procs.is_empty()) {
@@ -1638,11 +1705,29 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
             )
             .unwrap();
         }
-        for v in &spec.vars {
-            writeln!(out, "        let mut {0} = self.{0}.clone();", v.name).unwrap();
+        if let Some(guard) = &a.guard {
+            let mut deferred_clones = Vec::new();
+            for v in &spec.vars {
+                let copy = gen::is_copy_prim(&render(&v.ty));
+                if copy {
+                    writeln!(out, "        let {0} = self.{0};", v.name).unwrap();
+                    deferred_clones.push(format!("let mut {0} = {0}; ", v.name));
+                } else if !crate::array_ref::mentions_ident(guard, &v.name) {
+                    deferred_clones.push(format!("let mut {0} = self.{0}.clone(); ", v.name));
+                } else if crate::array_ref::guard_can_borrow_var(guard, &v.name) {
+                    writeln!(out, "        let {0} = &self.{0};", v.name).unwrap();
+                    deferred_clones.push(format!("let mut {0} = self.{0}.clone(); ", v.name));
+                } else {
+                    writeln!(out, "        let mut {0} = self.{0}.clone();", v.name).unwrap();
+                }
+            }
+            writeln!(out, "        if {} {{ {}{} __out.push({n} {{ {} }}); }}", render(guard), deferred_clones.concat(), render(&a.body), rebuild.join(", ")).unwrap();
+        } else {
+            for v in &spec.vars {
+                writeln!(out, "        let mut {0} = self.{0}.clone();", v.name).unwrap();
+            }
+            writeln!(out, "        {{ {} __out.push({n} {{ {} }}); }}", render(&a.body), rebuild.join(", ")).unwrap();
         }
-        let guard = a.guard.as_ref().map_or("true".to_string(), |g| render(g));
-        writeln!(out, "        if {guard} {{ {} __out.push({n} {{ {} }}); }}", render(&a.body), rebuild.join(", ")).unwrap();
         for _ in &a.params {
             out.push_str("        }\n");
         }
@@ -1661,12 +1746,24 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
             )
             .unwrap();
         }
-        for v in &spec.vars {
-            writeln!(out, "        let mut {0} = self.{0}.clone();", v.name).unwrap();
-        }
-        let guard = a.guard.as_ref().map_or("true".to_string(), |g| render(g));
         let shown: Vec<String> = a.params.iter().map(|(param, _)| format!("(\"{param}\".to_string(), format!(\"{{:?}}\", {param}))")).collect();
-        writeln!(out, "        if {guard} {{ __out.push(vec![{}]); }}", shown.join(", ")).unwrap();
+        if let Some(guard) = &a.guard {
+            for v in &spec.vars {
+                if !crate::array_ref::mentions_ident(guard, &v.name) {
+                    continue;
+                }
+                if gen::is_copy_prim(&render(&v.ty)) {
+                    writeln!(out, "        let {0} = self.{0};", v.name).unwrap();
+                } else if crate::array_ref::guard_can_borrow_var(guard, &v.name) {
+                    writeln!(out, "        let {0} = &self.{0};", v.name).unwrap();
+                } else {
+                    writeln!(out, "        let mut {0} = self.{0}.clone();", v.name).unwrap();
+                }
+            }
+            writeln!(out, "        if {} {{ __out.push(vec![{}]); }}", render(guard), shown.join(", ")).unwrap();
+        } else {
+            writeln!(out, "        __out.push(vec![{}]);", shown.join(", ")).unwrap();
+        }
         for _ in &a.params {
             out.push_str("        }\n");
         }
@@ -1937,16 +2034,19 @@ fn rows_code(code: &str, message_types: &[String], names: &types::Names) -> Opti
     }
     let names = |fields: &[(String, String)]| fields.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
     let mut out = String::new();
-    let tags: String = (0..message_types.len()).map(|k| format!("__Message::__{k}(m) => {{ out.push({k}); m.put(out); }} ")).collect();
-    let takes: String = (0..message_types.len()).map(|k| format!("{k} => Some(__Message::__{k}(danger_rt::check::rows::Words::take(input)?)), ")).collect();
-    let scrutinee = if message_types.is_empty() { "*self" } else { "self" };
-    writeln!(
-        out,
-        "impl danger_rt::check::rows::Words for __Message {{\n    #[allow(unused_variables)]\n    fn put(&self, out: &mut Vec<u64>) {{ use danger_rt::check::rows::Words; match {scrutinee} {{ {tags}}} }}\n    #[allow(unused_variables, unreachable_code)]\n    fn take(input: &mut danger_rt::check::rows::Take<'_>) -> Option<Self> {{ match input.word()? {{ {takes}_ => None }} }}\n}}\n"
-    )
-    .unwrap();
     let locals: Vec<String> = procs.iter().map(|(p, l, f)| format!("    {p}: {l} {{ {} }},", names(f))).collect();
-    writeln!(out, "danger_rt::model_rows!(__State, __Globals {{ {} }}, {{\n{}\n}});\n", names(&globals), locals.join("\n")).unwrap();
+    if !message_types.is_empty() {
+        let tags: String = (0..message_types.len()).map(|k| format!("__Message::__{k}(m) => {{ out.push({k}); m.put(out); }} ")).collect();
+        let takes: String = (0..message_types.len()).map(|k| format!("{k} => Some(__Message::__{k}(danger_rt::check::rows::Words::take(input)?)), ")).collect();
+        writeln!(
+            out,
+            "impl danger_rt::check::rows::Words for __Message {{\n    #[allow(unused_variables)]\n    fn put(&self, out: &mut Vec<u64>) {{ use danger_rt::check::rows::Words; match self {{ {tags}}} }}\n    #[allow(unused_variables, unreachable_code)]\n    fn take(input: &mut danger_rt::check::rows::Take<'_>) -> Option<Self> {{ match input.word()? {{ {takes}_ => None }} }}\n}}\n"
+        )
+        .unwrap();
+        writeln!(out, "danger_rt::model_rows!(__State, __Globals {{ {} }}, {{\n{}\n}});\n", names(&globals), locals.join("\n")).unwrap();
+    } else {
+        writeln!(out, "danger_rt::model_rows!(__State, no_net, __Globals {{ {} }}, {{\n{}\n}});\n", names(&globals), locals.join("\n")).unwrap();
+    }
     Some(out)
 }
 

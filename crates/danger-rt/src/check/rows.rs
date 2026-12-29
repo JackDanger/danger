@@ -298,6 +298,40 @@ macro_rules! model_rows {
             }
         }
     };
+    ($state:ident, no_net, $globals:ident { $($g:ident),* $(,)? }, { $($proc:ident: $locals:ident { $($l:ident),* $(,)? }),* $(,)? }) => {
+        impl $crate::check::rows::Words for $globals {
+            #[inline]
+            fn put(&self, out: &mut Vec<u64>) {
+                $($crate::check::rows::Words::put(&self.$g, out);)*
+            }
+            fn take(input: &mut $crate::check::rows::Take<'_>) -> Option<Self> {
+                Some($globals { $($g: $crate::check::rows::Words::take(input)?,)* })
+            }
+        }
+        $(
+            impl $crate::check::rows::Words for $locals {
+                #[inline]
+                fn put(&self, out: &mut Vec<u64>) {
+                    $($crate::check::rows::Words::put(&self.$l, out);)*
+                }
+                fn take(input: &mut $crate::check::rows::Take<'_>) -> Option<Self> {
+                    Some($locals { $($l: $crate::check::rows::Words::take(input)?,)* })
+                }
+            }
+        )*
+        impl $crate::check::rows::Words for $state {
+            fn put(&self, out: &mut Vec<u64>) {
+                $crate::check::rows::Words::put(&self.g, out);
+                $($crate::check::rows::Words::put(&self.$proc, out);)*
+            }
+            fn take(input: &mut $crate::check::rows::Take<'_>) -> Option<Self> {
+                Some($state {
+                    g: $crate::check::rows::Words::take(input)?,
+                    $($proc: $crate::check::rows::Words::take(input)?,)*
+                })
+            }
+        }
+    };
 }
 
 /// How a model writes its state as a row and reads it back. Only a state that can move to another

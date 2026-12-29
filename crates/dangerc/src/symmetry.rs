@@ -21,9 +21,11 @@ struct Set<'a> {
 }
 
 /// The step function's own handling of the index and the process id, which the checker relabels.
-const OWN_LINES: [&str; 2] = [
+const OWN_LINES: [&str; 4] = [
     "danger_rt::Pending::Send(to, message) => __deliver(__net, to, __me, message, __o),",
     "danger_rt::Pending::Unlock(lock) => __unlock(__g, lock, __me),",
+    "if let danger_rt::Pending::Send(to, message) = __L.__pending.remove(0) { __deliver(__net, to, __me, message, __o); }",
+    "if let danger_rt::Pending::Unlock(lock) = __L.__pending.remove(0) { __unlock(__g, lock, __me); }",
 ];
 
 fn step_tokens(text: &str, index: Option<&str>) -> Option<Vec<Token>> {
@@ -206,9 +208,11 @@ pub fn code(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraint
         writeln!(out, "        n.g.{name}__owner = s.g.{name}__owner.map(|p| to[p]);").unwrap();
     }
     out.push_str("        n\n    }\n\n    fn process_key(s: &__State, pid: usize) -> u64 {\n        use std::hash::{Hash, Hasher};\n        let mut h = danger_rt::check::key_hasher();\n");
+    let has_pending = !symbols.message_types.is_empty() || !symbols.mutexes.is_empty();
     for set in &sets {
         let n = &set.proc.name;
-        writeln!(out, "        if pid >= pid::base_{n}() && pid < pid::base_{n}() + pid::count_{n}() {{\n            let k = pid - pid::base_{n}();\n            let l = &s.{n}[k];\n            (l.pc, &l.__pending).hash(&mut h);").unwrap();
+        let pc_hash = if has_pending { "(l.pc, &l.__pending).hash(&mut h);" } else { "l.pc.hash(&mut h);" };
+        writeln!(out, "        if pid >= pid::base_{n}() && pid < pid::base_{n}() + pid::count_{n}() {{\n            let k = pid - pid::base_{n}();\n            let l = &s.{n}[k];\n            {pc_hash}").unwrap();
         for local in set.info.hoisted.iter().filter(|l| l.name != set.index) {
             writeln!(out, "            l.{}.hash(&mut h);", local.name).unwrap();
         }

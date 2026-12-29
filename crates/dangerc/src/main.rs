@@ -1,6 +1,7 @@
 mod alone;
 mod apart;
 mod arm64_validate;
+mod array_ref;
 mod ast;
 mod audit;
 mod backend;

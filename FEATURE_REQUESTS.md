@@ -43,10 +43,11 @@ Where one does not hold yet, the gap is a request below.
 - **Search less below a function with many callees.** The fast back end decides what to inline by
   searching all that a function reaches. A `main` that calls 24 functions, each of which calls 25 more,
   takes about 170 ms to make again after any edit below it. Done when that takes under 50 ms.
-- **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1 s after an edit. Of
-  that 40 ms is `rustc` reading the generated Rust, and the rest its code generation and the linker. Generate
-  less Rust, link faster, or build with the fast back end. A quarter of the code compiled for a program
-  without mailboxes handles messages, about 15 ms.
+- **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1–0.2 s after an edit.
+  Unused mailbox, lock-pending, weak-ordering `loc`, and transition `__View` machinery is now omitted from
+  generated Rust (14–25% less generated code, ~10–12% faster edit-to-check on `peterson.dg`), leaving `rustc`
+  codegen and the linker. Done when an edit-to-check cycle finishes under 50 ms (faster linking or the fast
+  back end).
 
 ### Superset of Rust and Rattle
 
@@ -169,12 +170,6 @@ Where one does not hold yet, the gap is a request below.
   the tree, and one decides each step in order, which takes 0.35 s of paxos's 22 s of work. With a load
   of 12 to 15 on 8 cores, paxos takes 22.0 s on 1 thread and 5.0 on 8. Done when 8 threads are measured
   to run 6x faster than one with nothing else running, or what stops them is known.
-- **Pass a state's array by reference to a helper that only reads it.** A spec's helpers take
-  `w: [u64; WN]` by value, so each call copies the state (4.4 KB on newengine): `can_turn` copies it
-  for `running`, `up` and `can_fault` for every candidate step, and `memcpy` is a third of the time.
-  Rewritten by hand to take `&[u64; WN]` (and the guard to read `&self.w`), the checker runs 13% faster
-  on merge to 1M states (14.1 -> 12.2 s user); by reference alone, 5%. Done when the generated Rust passes
-  an array parameter that is never assigned by reference, and calls pass `&`.
 - **Spill the tree to disk.** `DANGER_STATE_MEMORY_MB` gives the tree half of its budget. When that is
   spent, or the machine runs short (`memory::has_room_for`: a quarter of it or of the control group must
   stay free), the tree stops growing; the log is then made whole again from the tree, and the search goes
