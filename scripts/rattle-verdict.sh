@@ -219,6 +219,13 @@ in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" -
   "${all_interfaces[@]}" "$source_file"
 references=(--references "$work/$name.rtm.references")
 for crate in "${crates[@]}"; do references+=(--references "$kit/references/$crate.rtm.references"); done
+sidecars=()
+[ ! -f "$work/$name.rtm.inline" ] || sidecars+=(--hints "$work/$name.rtm.inline")
+[ ! -f "$work/$name.rtm.features" ] || sidecars+=(--features "$work/$name.rtm.features")
+for crate in "${crates[@]}"; do
+  [ ! -f "$kit/references/$crate.rtm.inline" ] || sidecars+=(--hints "$kit/references/$crate.rtm.inline")
+  [ ! -f "$kit/references/$crate.rtm.features" ] || sidecars+=(--features "$kit/references/$crate.rtm.features")
+done
 if [ -n "${MIR_LLVM:-}" ]; then
   mir_llvm=$MIR_LLVM
 elif [ -x "$fork_root/mir-llvm/target/release/mir-llvm" ]; then

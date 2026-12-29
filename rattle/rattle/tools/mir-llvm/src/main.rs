@@ -95,6 +95,8 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     let mut hint_files = Vec::new();
     let mut target_cpu = None;
     let mut target_features = Vec::new();
+    let mut target_triple = None;
+    let mut target_datalayout = None;
     let mut output = None;
     let mut shard_dir = None;
     let mut shards: usize = 64;
@@ -119,6 +121,8 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             "--features" => feature_files.push(words.next().ok_or(USAGE)?.clone()),
             "--hints" => hint_files.push(words.next().ok_or(USAGE)?.clone()),
             "--target-cpu" => target_cpu = Some(words.next().ok_or(USAGE)?.clone()),
+            "--target-triple" => target_triple = Some(words.next().ok_or(USAGE)?.clone()),
+            "--target-datalayout" => target_datalayout = Some(words.next().ok_or(USAGE)?.clone()),
             "--target-feature" => {
                 let flags = words.next().ok_or(USAGE)?;
                 target_features.extend(flags.split(',').filter(|flag| !flag.is_empty()).map(str::to_string));
@@ -198,6 +202,8 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     let mut module = emit::Module::new(&program, target);
     module.alias_attributes = alias_attributes;
     module.machine = machine;
+    module.target_triple = target_triple;
+    module.target_datalayout = target_datalayout;
     module.features = features::Features::new(target, target_cpu.as_deref(), &target_features)?;
     if verified {
         for path in &feature_files {

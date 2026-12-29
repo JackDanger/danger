@@ -238,6 +238,8 @@ pub struct Module<'p> {
     pub hints: Hints,
     pub machine: Machine,
     pub features: Features,
+    pub target_triple: Option<String>,
+    pub target_datalayout: Option<String>,
     pub sections: Sections,
     placement: placement::Placement,
     pub foreign: Option<Foreign>,
@@ -283,6 +285,8 @@ impl<'p> Module<'p> {
             layouts: Layouts::new(),
             program,
             target,
+            target_triple: None,
+            target_datalayout: None,
             instances: HashMap::new(),
             instance_list: Vec::new(),
             queue: VecDeque::new(),
@@ -290,9 +294,9 @@ impl<'p> Module<'p> {
             tables_seen_by_openers: BTreeMap::new(),
             statics: BTreeMap::new(),
             static_queue: VecDeque::new(),
-            // Reserve the first two metadata IDs for edges into a direct trap.
-            globals: "!0 = !{!\"branch_weights\", i32 1, i32 2000}\n!1 = !{!\"branch_weights\", i32 2000, i32 1}\n".to_string(),
-            loop_metadata: 2,
+            // Reserve !0/!1 (trap branch_weights), !2 (bool range), and !3 (nonnull/noundef).
+            globals: "!0 = !{!\"branch_weights\", i32 1, i32 2000}\n!1 = !{!\"branch_weights\", i32 2000, i32 1}\n!2 = !{i8 0, i8 2}\n!3 = !{}\n".to_string(),
+            loop_metadata: 4,
             tables: BTreeMap::new(),
             identity_tables: HashMap::new(),
             dispatchers: BTreeMap::new(),
@@ -691,8 +695,10 @@ impl<'p> Module<'p> {
             }
         }
         let mut head = String::new();
-        writeln!(head, "target datalayout = \"{}\"", self.target.datalayout()).unwrap();
-        writeln!(head, "target triple = \"{}\"", self.target.triple()).unwrap();
+        let datalayout = self.target_datalayout.as_deref().unwrap_or_else(|| self.target.datalayout());
+        let triple = self.target_triple.as_deref().unwrap_or_else(|| self.target.triple());
+        writeln!(head, "target datalayout = \"{datalayout}\"").unwrap();
+        writeln!(head, "target triple = \"{triple}\"").unwrap();
         head.push_str(&self.module_assembly()?);
         sink(ModuleChunk::Text(&head));
         sink(ModuleChunk::Text(&self.globals));
@@ -720,6 +726,12 @@ impl<'p> Module<'p> {
             writeln!(tables_out, "{name} = internal constant {{ i64, i64 }} {{ i64 {size}, i64 {align} }}, align 8").unwrap();
         }
         sink(ModuleChunk::Text(&tables_out));
+        let stack_check = if self.target_triple.as_deref().is_some_and(|t| t.contains("apple-")) {
+            "\"frame-pointer\"=\"non-leaf\" \"probe-stack\"=\"__chkstk_darwin\"".to_string()
+        } else {
+            self.target.stack_check()
+        };
+        let base_attrs = format!("{stack_check}{}", self.features.base_attributes());
         let reserved = self.runtime_thread_local_bytes();
         let mut entry_out = String::new();
         if let Some(main_name) = main_name {
@@ -739,9 +751,8 @@ impl<'p> Module<'p> {
             if self.unwind.is_some() {
                 writeln!(
                     entry_out,
-                    "@rattle_unwind_area_bytes = constant i64 {reserved}\n@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr @rattle.root\nattributes #{FUNCTION_ATTRIBUTES} = {{ uwtable {} }}",
+                    "@rattle_unwind_area_bytes = constant i64 {reserved}\n@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr @rattle.root\nattributes #{FUNCTION_ATTRIBUTES} = {{ uwtable {base_attrs} }}",
                     self.thread_local_size.max(reserved),
-                    self.target.stack_check()
                 )
                 .unwrap();
                 self.declare("declare i32 @rattle_personality(...)");
@@ -750,18 +761,16 @@ impl<'p> Module<'p> {
             } else {
                 writeln!(
                     entry_out,
-                    "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {entry_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind {} }}",
+                    "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {entry_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind {base_attrs} }}",
                     self.thread_local_size.max(reserved),
-                    self.target.stack_check()
                 )
                 .unwrap();
             }
         } else {
             writeln!(
                 entry_out,
-                "@rattle_thread_local_size = constant i64 {}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind {} }}",
+                "@rattle_thread_local_size = constant i64 {}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind {base_attrs} }}",
                 self.thread_local_size.max(reserved),
-                self.target.stack_check()
             )
             .unwrap();
         }
@@ -1689,7 +1698,16 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
     fn prologue(&mut self, function: &Function) -> Result<()> {
         let mut argument = 0;
         if self.result_pass == Pass::Pointer {
-            self.parameters.push("ptr %result".to_string());
+            let result_ty = self.resolve(function.result)?;
+            let result_layout = self.module.layout(result_ty)?;
+            if self.module.alias_attributes && result_layout.size > 0 {
+                self.parameters.push(format!(
+                    "ptr noalias writable nonnull noundef align {} dereferenceable({}) %result",
+                    result_layout.align, result_layout.size
+                ));
+            } else {
+                self.parameters.push("ptr %result".to_string());
+            }
         }
         let all: Vec<Ty> = function.parameters.iter().chain(function.variables.iter()).copied().collect();
         for (local, &ty) in all.iter().enumerate() {
@@ -1720,7 +1738,14 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                     }
                     Pass::Pointer => {
                         let name = format!("%arg{argument}");
-                        self.parameters.push(format!("ptr {name}"));
+                        if self.module.alias_attributes && layout.size > 0 {
+                            self.parameters.push(format!(
+                                "ptr noalias readonly nonnull noundef align {} dereferenceable({}) {name}",
+                                layout.align, layout.size
+                            ));
+                        } else {
+                            self.parameters.push(format!("ptr {name}"));
+                        }
                         writeln!(
                             self.allocas,
                             "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {name}, i64 {}, i1 false)",
@@ -1784,7 +1809,12 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             return "zeroinitializer".to_string();
         }
         let loaded = self.fresh();
-        self.line(&format!("{loaded} = load {}, ptr {pointer}, align {align}", memory_type(ty)));
+        let meta = match ty {
+            Ty::Bool => ", !range !2, !noundef !3",
+            Ty::NonNull => ", !nonnull !3, !noundef !3",
+            _ => "",
+        };
+        self.line(&format!("{loaded} = load {}, ptr {pointer}, align {align}{meta}", memory_type(ty)));
         if ty == Ty::Bool {
             let narrowed = self.fresh();
             self.line(&format!("{narrowed} = trunc i8 {loaded} to i1"));
@@ -2107,10 +2137,18 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 let concrete = self.resolve(*ty)?;
                 let layout = self.module.layout(concrete)?;
                 let memory = self.alloca(layout.size, layout.align);
-                self.write_local(*local, Value::Scalar(Ty::RawPointer, memory))?;
+                if layout.size > 0 {
+                    self.module.declare("declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)");
+                    self.module.declare("declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)");
+                    self.line(&format!("call void @llvm.lifetime.start.p0(i64 {}, ptr {memory})", layout.size));
+                }
+                self.write_local(*local, Value::Scalar(Ty::RawPointer, memory.clone()))?;
                 self.storage.push(*local);
                 let result = self.body(body);
                 self.storage.pop();
+                if result.is_ok() && !self.terminated && layout.size > 0 {
+                    self.line(&format!("call void @llvm.lifetime.end.p0(i64 {}, ptr {memory})", layout.size));
+                }
                 result
             }
             Statement::WithWitness(table, trait_id, terms, variables, body) => self.open_witness(table, *trait_id, terms, variables, body),
@@ -2270,7 +2308,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                     };
                     let size = self.module.layout(element)?.size;
                     let index = self.integer_operand(index, 64)?;
-                    pointer = self.index_pointer(&pointer, &index, size);
+                    pointer = self.index_pointer_inbounds(&pointer, &index, size);
                     ty = element;
                 }
                 Projection::Further(count) => {
@@ -2288,7 +2326,13 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             return pointer.to_string();
         }
         let moved = self.fresh();
-        self.line(&format!("{moved} = getelementptr i8, ptr {pointer}, i64 {offset}"));
+        self.line(&format!("{moved} = getelementptr inbounds i8, ptr {pointer}, i64 {offset}"));
+        moved
+    }
+
+    fn index_pointer_inbounds(&mut self, pointer: &str, index: &str, size: u64) -> String {
+        let moved = self.fresh();
+        self.line(&format!("{moved} = getelementptr inbounds [{size} x i8], ptr {pointer}, i64 {index}"));
         moved
     }
 
@@ -2669,7 +2713,15 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 self.module.declare(&format!("declare {t} @llvm.{name}.{t}({t}, {t})"));
                 self.line(&format!("{result} = call {t} @llvm.{name}.{t}({t} {a}, {t} {b})"));
             }
+            BinaryOp::Add(Mode::Strict) => {
+                let flag = if signed { "nsw " } else { "nuw " };
+                self.line(&format!("{result} = add {flag}{t} {a}, {b}"));
+            }
             BinaryOp::Add(_) => self.line(&format!("{result} = add {t} {a}, {b}")),
+            BinaryOp::Sub(Mode::Strict) => {
+                let flag = if signed { "nsw " } else { "nuw " };
+                self.line(&format!("{result} = sub {flag}{t} {a}, {b}"));
+            }
             BinaryOp::Sub(_) => self.line(&format!("{result} = sub {t} {a}, {b}")),
             BinaryOp::Mul(Mode::Saturating) => {
                 let name = overflow_name("mul.with.overflow");
@@ -2691,6 +2743,10 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                     "-1".to_string()
                 };
                 self.line(&format!("{result} = select i1 {overflowed}, {t} {limit}, {t} {product}"));
+            }
+            BinaryOp::Mul(Mode::Strict) => {
+                let flag = if signed { "nsw " } else { "nuw " };
+                self.line(&format!("{result} = mul {flag}{t} {a}, {b}"));
             }
             BinaryOp::Mul(_) => self.line(&format!("{result} = mul {t} {a}, {b}")),
             BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
@@ -4415,7 +4471,7 @@ mod tests {
         let result_of = |op: &str| {
             text.lines().find(|line| line.contains(op)).unwrap().split_whitespace().next().unwrap()
         };
-        let field = result_of("getelementptr i8");
+        let field = result_of("getelementptr inbounds i8");
         let test = result_of(&format!("icmp ne ptr {field}, null"));
         assert!(text.contains(&format!("call void @llvm.assume(i1 {test})")));
         assert!(ir(Ty::NonNull, vec![]).contains("icmp ne ptr"));

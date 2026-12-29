@@ -130,12 +130,15 @@ if [ "$hosted" = true ] && [ "$library" = false ]; then
     rm -rf "$shard_dir"
     mkdir -p "$shard_dir/ll"
     shard_opt=$opt
-    [ "$shard_opt" = 3 ] && shard_opt=2
+    shard_lto=()
+    if [ "$lto" = true ] && [ "$opt" != 0 ] && [ "$opt" != 1 ]; then
+      shard_lto=(-flto=thin)
+    fi
     jobs=${PARALLEL:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}
     shard_cache=${DANGER_SHARD_CACHE:-$HOME/.cache/danger/llvm-shards}
     mkdir -p "$shard_cache"
     clang_ver=$("$clang" --version | head -n 1)
-    cache_salt="$clang_ver|$triple|${program_machine[*]}|-O$shard_opt"
+    cache_salt="$clang_ver|$triple|${program_machine[*]}|-O$shard_opt|${shard_lto[*]}"
     "$tool" emit --target "$target" ${emit_options[@]+"${emit_options[@]}"} \
       --shard-dir "$shard_dir/ll" --shards "$shards" \
       --shard-cache "$shard_cache" --cache-salt "$cache_salt" "${program[@]}"
@@ -144,11 +147,11 @@ if [ "$hosted" = true ] && [ "$library" = false ]; then
         set -euo pipefail
         IFS=$'\''\t'\'' read -r src cached <<< "$1"
         tmp="$cached.tmp.$$"
-        "'"$clang"'" --target="'"$triple"'" '"${program_machine[*]}"' -O"'"$shard_opt"'" -fPIC -c "$src" -o "$tmp"
+        "'"$clang"'" --target="'"$triple"'" '"${program_machine[*]}"' -O"'"$shard_opt"'" '"${shard_lto[*]}"' -fPIC -c "$src" -o "$tmp"
         mv -f "$tmp" "$cached"
       ' _
     fi
-    "$clang" --target=$triple -march=$cpu ${target_flags[@]+"${target_flags[@]}"} -O2 -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
+    "$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${shard_lto[@]+"${shard_lto[@]}"} -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
     if [ -n "$response_file" ]; then
       { cat "$shard_dir/ll/objects.txt"; printf '%s\n' "$output.hosted.o"; } > "$response_file"
     else
@@ -161,12 +164,20 @@ if [ "$hosted" = true ] && [ "$library" = false ]; then
 fi
 "$tool" emit --target "$target" ${emit_options[@]+"${emit_options[@]}"} --output "$output.ll" "${program[@]}"
 if [ "$library" = true ]; then
-  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" -fPIC -c "$output.ll" -o "$output"
+  lib_lto=()
+  if [ "$lto" = true ] && [ "$opt" != 0 ] && [ "$opt" != 1 ]; then
+    lib_lto=(-flto)
+  fi
+  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${lib_lto[@]+"${lib_lto[@]}"} -fPIC -c "$output.ll" -o "$output"
   exit 0
 fi
 if [ "$hosted" = true ]; then
-  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" -fPIC -c "$output.ll" -o "$output.program.o"
-  "$clang" --target=$triple -march=$cpu ${target_flags[@]+"${target_flags[@]}"} -O2 -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
+  hosted_lto=()
+  if [ "$lto" = true ] && [ "$opt" != 0 ] && [ "$opt" != 1 ]; then
+    hosted_lto=(-flto)
+  fi
+  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${hosted_lto[@]+"${hosted_lto[@]}"} -fPIC -c "$output.ll" -o "$output.program.o"
+  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${hosted_lto[@]+"${hosted_lto[@]}"} -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
   "$lld" -r "$output.program.o" "$output.hosted.o" -o "$output"
   exit 0
 fi
@@ -175,7 +186,7 @@ if [ "$lto" = true ] && [ "$hosted" = false ] && [ "$opt" != 0 ] && [ "$opt" != 
   lto_flags=(-flto)
 fi
 codegen=(--target=$triple "${program_machine[@]}" -O"$opt" ${lto_flags[@]+"${lto_flags[@]}"})
-runtime_flags=(--target=$triple -march=$cpu ${target_flags[@]+"${target_flags[@]}"} -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic)
+runtime_flags=(--target=$triple "${program_machine[@]}" -O"$opt" -ffreestanding -fno-builtin -fno-stack-protector -fno-pic)
 unwinder=() link_flags=() atomics=()
 if [ "$target" = aarch64 ]; then
   atomics_cache=${UNWINDER_CACHE:-$here/target/unwinder}/outline-atomics

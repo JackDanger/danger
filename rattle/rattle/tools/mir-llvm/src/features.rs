@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 #[derive(Debug)]
 pub struct Features {
     target: Target,
+    cpu: Option<String>,
     own: HashMap<ItemId, BTreeSet<String>>,
     baseline: BTreeSet<String>,
     global: Vec<String>,
@@ -14,7 +15,7 @@ pub struct Features {
 impl Features {
     pub fn plain(target: Target) -> Features {
         let baseline = closure(target, &cpu_features(target, None).iter().map(|f| f.to_string()).collect());
-        Features { target, own: HashMap::new(), baseline, global: Vec::new(), sets: vec![BTreeSet::new()] }
+        Features { target, cpu: None, own: HashMap::new(), baseline, global: Vec::new(), sets: vec![BTreeSet::new()] }
     }
 
     pub fn new(target: Target, cpu: Option<&str>, global: &[String]) -> Result<Features, String> {
@@ -33,7 +34,7 @@ impl Features {
             kept.push(flag.clone());
         }
         let baseline = closure(target, &baseline);
-        Ok(Features { target, own: HashMap::new(), baseline, global: kept, sets: vec![BTreeSet::new()] })
+        Ok(Features { target, cpu: cpu.map(str::to_string), own: HashMap::new(), baseline, global: kept, sets: vec![BTreeSet::new()] })
     }
 
     pub fn read(&mut self, paths: &[String]) -> Result<(), String> {
@@ -114,6 +115,17 @@ impl Features {
         let mut flags = self.global.clone();
         flags.extend(set.iter().map(|feature| format!("+{feature}")));
         Some(format!("\"target-features\"=\"{}\"", flags.join(",")))
+    }
+
+    pub fn base_attributes(&self) -> String {
+        let mut out = String::new();
+        if let Some(cpu) = &self.cpu {
+            out.push_str(&format!(" \"target-cpu\"=\"{cpu}\""));
+        }
+        if !self.global.is_empty() {
+            out.push_str(&format!(" \"target-features\"=\"{}\"", self.global.join(",")));
+        }
+        out
     }
 
     pub fn needs_attribute(&self, needs: &[&str]) -> String {
@@ -227,10 +239,10 @@ fn cpu_features(target: Target, cpu: Option<&str>) -> &'static [&'static str] {
     match (target, cpu.unwrap_or("")) {
         (Target::X86_64, "x86-64-v2") => V2,
         (Target::X86_64, "x86-64-v3") => V3,
-        (Target::X86_64, "x86-64-v4") => V4,
-        (Target::X86_64, "haswell" | "broadwell" | "skylake" | "alderlake" | "znver1" | "znver2" | "znver3") => V3_CLMUL,
+        (Target::X86_64, "x86-64-v4" | "znver4" | "znver5" | "sapphirerapids" | "emeraldrapids" | "graniterapids") => V4,
+        (Target::X86_64, "haswell" | "broadwell" | "skylake" | "alderlake" | "raptorlake" | "meteorlake" | "znver1" | "znver2" | "znver3") => V3_CLMUL,
         (Target::X86_64, _) => V1,
-        (Target::Aarch64, "neoverse-n1" | "neoverse-n2" | "neoverse-v1" | "neoverse-v2" | "apple-m1" | "apple-m2" | "apple-m3") => SERVER_ARM,
+        (Target::Aarch64, "neoverse-n1" | "neoverse-n2" | "neoverse-v1" | "neoverse-v2" | "neoverse-v3" | "apple-m1" | "apple-m2" | "apple-m3" | "apple-m4" | "apple-m5") => SERVER_ARM,
         (Target::Aarch64, _) => ARMV8,
         (Target::Riscv64, _) => &["a", "c", "d", "f", "m", "zicsr", "zifencei"],
     }
