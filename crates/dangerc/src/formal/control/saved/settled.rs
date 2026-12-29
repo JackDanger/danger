@@ -31,10 +31,9 @@ const SURE: Duration = Duration::from_secs(600);
 /// share one take turns in it, and each knows its own by the whole key.
 const PLACES: usize = 4;
 
-/// Whether more goes into an answer than the program's own text: files that it names, or a checker,
-/// which confirms each broken claim that it accepts.
+/// Whether more goes into an answer than the program's own text: files that it names.
 fn has_more(program: &Program) -> bool {
-    !program.acceptances.is_empty() || !program.bindings.is_empty() || program.rust_items.iter().any(|i| i.module_source.is_some() || i.attrs.iter().any(|t| t.is("path")))
+    !program.bindings.is_empty() || program.rust_items.iter().any(|i| i.module_source.is_some() || i.attrs.iter().any(|t| t.is("path")))
 }
 
 /// None if the facts are there and nobody can read them.

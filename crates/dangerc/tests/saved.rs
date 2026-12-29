@@ -181,7 +181,7 @@ fn an_answer_is_given_again_only_while_nothing_that_it_rests_on_changed() {
 #[cfg(unix)]
 #[test]
 fn an_answer_is_not_given_again_without_its_solver() {
-    let dir = Dir::new("again", "shared n: u32 = 0;\nproc p { store n = 1; store n = 2; }\ninvariant two: n <= 2;\n");
+    let dir = Dir::new("again", "shared n: u32 = 0;\nproc p { store n = 1; store n = 2; }\ninvariant two: n <= 2;\naccept break_two: \"only audit reads this\";\n");
     let z3 = dir.0.join("own-z3");
     let real = String::from_utf8(std::process::Command::new("sh").args(["-c", "command -v \"$0\""]).arg(start::real_z3()).output().unwrap().stdout).unwrap();
     let whole = || std::os::unix::fs::symlink(fs::canonicalize(real.trim()).unwrap(), &z3).unwrap();

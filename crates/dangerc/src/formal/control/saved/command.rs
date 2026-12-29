@@ -448,6 +448,9 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     if let Some(second) = second.filter(|_| out.code == SETTLED) {
         agreed(&mut out, &second);
     }
+    if out.findings.iter().any(|f| f.subject.as_ref().is_some_and(|about| about.run.is_some())) {
+        *settled = None;
+    }
     claims::confirm(&mut out.findings, &source, &run);
     for (fact, result, why) in out.tries.iter_mut().filter(|t| t.1 == "false") {
         let values = out.runs.get(fact).cloned().unwrap_or_default();
