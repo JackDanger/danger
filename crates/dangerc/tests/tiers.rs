@@ -49,6 +49,13 @@ impl Drop for Dir {
     }
 }
 
+const DAMAGED: &str = "not a library";
+
+/// Where the tests share what is named by its content.
+fn shared() -> PathBuf {
+    std::env::var_os("DANGER_SHARED_DIR").filter(|d| !d.is_empty()).map_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("shared"), PathBuf::from)
+}
+
 fn counters(to: u32) -> String {
     let count = |name: &str| format!("shared {name}: u32 = 0;\nproc count_{name} {{ loop {{ let was: u32 = fetch {name} += 1; if was == {} {{ break; }} }} }}\n", to - 1);
     format!("{}{}invariant bounded: a <= {to} && b <= {to};\n", count("a"), count("b"))
@@ -71,7 +78,7 @@ fn a_small_model_never_waits_for_the_optimizer() {
 #[test]
 fn a_checker_is_compiled_once_for_all_directories_that_share() {
     use std::os::unix::fs::MetadataExt as _;
-    let shared = std::env::var_os("DANGER_SHARED_DIR").filter(|d| !d.is_empty()).map_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("shared"), PathBuf::from);
+    let shared = shared();
     let source = counters(4);
     let (one, two) = (Dir::new("one", &source), Dir::new("two", &source));
     let check = |dir: &Dir| dir.ran(start::danger().env("DANGER_SHARED_DIR", &shared), &["check", "m.dg", "--json"]);
@@ -158,13 +165,24 @@ fn a_checker_follows_its_source_there_and_back() {
 #[test]
 fn a_damaged_runtime_library_is_built_again() {
     let dir = Dir::new("damaged", &counters(3));
-    assert_eq!(dir.run_apart(&["check", "m.dg"]).0, 0);
-    let quick = dir.0.join("cache/shared");
-    let runtime = fs::read_dir(&quick).unwrap().flatten().find(|d| d.file_name().to_string_lossy().starts_with("runtime-")).unwrap();
-    fs::write(runtime.path().join("libdanger_rt.rlib"), "not a library").unwrap();
+    assert_eq!(dir.run(&["check", "m.dg"]).0, 0);
+    let libraries = |shared: &Path| -> Vec<PathBuf> {
+        let named = |d: &fs::DirEntry| d.file_name().to_string_lossy().starts_with("runtime-");
+        fs::read_dir(shared).unwrap().flatten().filter(named).map(|d| d.path().join("libdanger_rt.rlib")).collect()
+    };
+    let own = dir.0.join("cache/shared");
+    for library in libraries(&shared()).into_iter().filter(|l| l.is_file()) {
+        let damaged = own.join(library.parent().unwrap().file_name().unwrap());
+        fs::create_dir_all(&damaged).unwrap();
+        fs::write(damaged.join("libdanger_rt.rlib"), DAMAGED).unwrap();
+    }
+    let before = libraries(&own).len();
     fs::write(dir.0.join("m.dg"), counters(4)).unwrap();
     let (code, text) = dir.run_apart(&["check", "m.dg"]);
     assert!(code == 0 && dir.built("quick") && !dir.built("fast"), "{text}");
+    let after = libraries(&own);
+    let whole = after.iter().filter(|l| fs::read(l).unwrap() != DAMAGED.as_bytes()).count();
+    assert_eq!((after.len(), whole), (before, 1), "the damaged library in use was not built again in its place");
 }
 
 #[test]
