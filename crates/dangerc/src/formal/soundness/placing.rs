@@ -525,8 +525,10 @@ impl Placed {
                     match claim.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }) {
                         Ok(holds) => reached.broken[k] |= !holds && !spilled,
                         Err(why) => {
-                            reached.broken[k] |= why == Ended::Panic;
-                            reached.ends(&why);
+                            reached.broken[k] |= why == Ended::Panic && !spilled;
+                            if why == Ended::Overflow || !spilled {
+                                reached.ends(&why);
+                            }
                             ends = !goes_on;
                         }
                     }
