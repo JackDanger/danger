@@ -831,7 +831,7 @@ fn a_promise_that_is_proved_is_kept_in_every_fair_run() {
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 4]);
     std::thread::scope(|scope| {
-        for _ in 0..2 {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) {
             scope.spawn(|| {
                 loop {
                     let seed = next.fetch_add(1, Ordering::Relaxed);
@@ -876,7 +876,7 @@ fn locks_that_are_proved_free_of_deadlock_are_so_in_every_run() {
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 3]);
     std::thread::scope(|scope| {
-        for _ in 0..2 {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) {
             scope.spawn(|| {
                 loop {
                     let seed = next.fetch_add(1, Ordering::Relaxed);

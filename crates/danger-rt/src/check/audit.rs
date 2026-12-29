@@ -32,6 +32,60 @@ thread_local! {
     static TEXTS: RefCell<HashMap<(u64, u64), String>> = RefCell::new(HashMap::new());
 }
 
+/// What the threads of one audit have in common. A process may run several audits at once.
+#[derive(Clone, Copy, Default)]
+struct Run {
+    /// Whether steps are those of `--fine`, if this thread belongs to an audit.
+    fine: Option<bool>,
+    program: Option<&'static Program>,
+}
+
+/// The program that an audit is about, where its model does not say.
+pub type Program = dyn std::any::Any + Send + Sync;
+
+thread_local! {
+    static RUN: Slot<Run> = const { Slot::new(Run { fine: None, program: None }) };
+}
+
+/// Until it is dropped, this thread belongs to another run than before.
+struct Joined(Run);
+
+impl Run {
+    fn join(self) -> Joined {
+        Joined(RUN.replace(self))
+    }
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        RUN.set(self.0);
+    }
+}
+
+pub(super) fn fine() -> Option<bool> {
+    RUN.get().fine
+}
+
+/// The program that this thread was told of with [`about`].
+pub fn program() -> Option<&'static Program> {
+    RUN.get().program
+}
+
+/// Runs `work`, in which every thread of an audit finds `program`.
+pub fn about<T>(program: &'static Program, work: impl FnOnce() -> T) -> T {
+    let _joined = Run { program: Some(program), ..RUN.get() }.join();
+    work()
+}
+
+/// Takes note of the panics of the threads that belong to an audit, and leaves those of others.
+fn silence_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| if fine().is_some() { super::note_panic(info) } else { before(info) }));
+    });
+}
+
 /// A value that a step read from shared state.
 #[derive(Clone, Copy)]
 struct Saw {
@@ -1764,10 +1818,12 @@ pub fn answers<M: Audited>(args: impl Iterator<Item = String>, out: &mut dyn FnM
 where
     M::State: Send + Sync,
 {
-    super::silence_panics();
+    silence_panics();
     super::SPLITS_LOCKS.store(true, Ordering::Relaxed);
-    // A bound counts the small steps, and the interpreter's process may audit more than one model.
-    super::FINE.store(M::properties().iter().any(|p| p.within.is_some()), Ordering::Relaxed);
+    let _joined = Run { fine: Some(false), ..RUN.get() }.join();
+    // A bound counts the small steps.
+    let counts = M::properties().iter().any(|p| p.within.is_some());
+    RUN.set(Run { fine: Some(counts), ..RUN.get() });
     let mut options = Options::read(args);
     let bytes = M::bytes(&M::init()) + 64;
     let asked = options.states;
@@ -2005,11 +2061,13 @@ fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Goals, S
 /// thread computes which.
 fn in_parallel<T: Send, C>(count: usize, each: impl Fn() -> C + Sync, work: impl Fn(&C, usize) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);
+    let run = RUN.get();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS).min(count.max(1));
     let mut all: Vec<(usize, T)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
+                    let _joined = run.join();
                     let context = each();
                     let mut mine = Vec::new();
                     loop {

@@ -15,7 +15,7 @@ mod value;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError};
 
 use danger_rt::audit::{Anything, Audited, Cell, Look, What};
 use danger_rt::{Invariant, LeadsTo, Model, Oracle, Refinement, Status, Transition};
@@ -34,8 +34,12 @@ fn load(checker: &str, features: &[String]) -> Result<Loaded, String> {
     Loaded::new(lower::Program::new(items, features)?)
 }
 
-static PROGRAM: RwLock<Option<&'static Loaded>> = RwLock::new(None);
-static GAVE_UP: Mutex<Option<String>> = Mutex::new(None);
+/// A program that is run, and why the interpreter gave up on it.
+struct Running {
+    loaded: Loaded,
+    gave_up: Mutex<Option<String>>,
+}
+
 /// Whether this process does nothing else, so that giving up may end it.
 static ALONE: AtomicBool = AtomicBool::new(false);
 
@@ -51,7 +55,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let features: Vec<String> = features.split(',').filter(|f| !f.is_empty()).map(str::to_string).collect();
     match load(&text, &features) {
-        Ok(loaded) => deep(|| run(loaded, options, &mut |line| println!("{line}"))),
+        Ok(loaded) => deep(|| Running::new(loaded).run(options, &mut |line| println!("{line}"))),
         Err(why) => give_up(&why),
     }
     Ok(())
@@ -67,23 +71,24 @@ fn deep<T: Send>(run: impl FnOnce() -> T + Send) -> T {
     })
 }
 
-fn run(loaded: Loaded, options: &[String], out: &mut dyn FnMut(String)) {
-    *PROGRAM.write().unwrap_or_else(PoisonError::into_inner) = Some(Box::leak(Box::new(loaded)));
-    danger_rt::audit::answers::<Interpreted>(options.iter().cloned(), out);
+impl Running {
+    fn new(loaded: Loaded) -> &'static Running {
+        Box::leak(Box::new(Running { loaded, gave_up: Mutex::new(None) }))
+    }
+
+    fn run(&'static self, options: &[String], out: &mut dyn FnMut(String)) {
+        danger_rt::audit::about(self, || danger_rt::audit::answers::<Interpreted>(options.iter().cloned(), out));
+    }
 }
 
 /// What `main` prints, from this process, or why the interpreter gives up.
 #[cfg(test)]
 pub fn answers(checker: &str, features: &[String], options: &[&str]) -> Result<String, String> {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let loaded = load(checker, features)?;
+    let running = Running::new(load(checker, features)?);
     let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
-    let before = std::panic::take_hook();
     let mut out = String::new();
-    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(loaded, &options, &mut |line| out.extend([line.as_str(), "\n"]))));
-    std::panic::set_hook(before);
-    match GAVE_UP.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| running.run(&options, &mut |line| out.extend([line.as_str(), "\n"]))));
+    match running.gave_up.lock().unwrap_or_else(PoisonError::into_inner).take() {
         Some(why) => Err(why),
         None => ran.map(|()| out).map_err(|_| "a panic of the interpreter".to_string()),
     }
@@ -94,12 +99,18 @@ fn give_up(why: &str) -> ! {
         eprintln!("{why}");
         std::process::exit(UNSURE);
     }
-    GAVE_UP.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(|| why.to_string());
+    if let Some(running) = running() {
+        running.gave_up.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(|| why.to_string());
+    }
     panic!("the interpreter gave up: {why}")
 }
 
+fn running() -> Option<&'static Running> {
+    danger_rt::audit::program()?.downcast_ref()
+}
+
 fn program() -> &'static Loaded {
-    PROGRAM.read().unwrap_or_else(PoisonError::into_inner).unwrap_or_else(|| give_up("no program is loaded"))
+    running().map_or_else(|| give_up("no program is loaded"), |r| &r.loaded)
 }
 
 /// What a run of the program gives, or a stop where the interpreter itself panics. The bound on the
