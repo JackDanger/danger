@@ -162,7 +162,7 @@ pub fn obvious(system: &System<'_>, terms: &Terms, f: &Fact) -> bool {
     let counted = |n: &str| ["sent(", "received(", "waiting("].iter().any(|w| n.starts_with(w));
     match rest.as_slice() {
         [] | [Atom::Is(Word::Local(..), _)] => true,
-        [Atom::Compare(_, Word::Local(..), Word::Number(1) | Word::Param(_)) | Atom::Compare(Order::Le, Word::Local(..), Word::Number(_))] => true,
+        [Atom::Compare(_, Word::Local(..), Word::Number(1) | Word::Param(_) | Word::Op(..)) | Atom::Compare(Order::Le, Word::Local(..), Word::Number(_))] => true,
         [Atom::Is(Word::Global(n), false)] => begins && counted(n),
         [Atom::Compare(Order::Eq, Word::Global(n), Word::Number(0))] => begins && counted(n),
         [Atom::Compare(_, Word::Local(_, n), Word::Number(0))] => begins || !posted(n) || matches!(rest[0], Atom::Compare(Order::Eq, ..)),

@@ -425,6 +425,10 @@ impl Mail {
                 let map = self.map(state, t.seen, f);
                 for (n, key) in keys.iter().enumerate() {
                     let all = self.read(world, terms, state, k, key);
+                    if let Some(only) = self.only(world, terms, t, key) {
+                        let one = terms.get(map, &only);
+                        out.push(terms.eq(one, all));
+                    }
                     let one = terms.get(map, key);
                     if t.seen != Seen::Waiting {
                         out.push(terms.implies(one, all));
@@ -446,6 +450,26 @@ impl Mail {
         out.extend(self.lined_up(world, terms, state, known));
         out.retain(|t| terms.as_bool(*t) != Some(true));
         out
+    }
+
+    /// The one message with the kept parts of `key`, where nothing else about it can differ: a single
+    /// process gets every such message, or sends it, and the rest of the key is kept.
+    fn only(&self, world: &World, terms: &mut Terms, t: &Tracked, key: &[T]) -> Option<Vec<T>> {
+        let f = &self.families[t.family];
+        let single = |terms: &Terms, set: usize| {
+            let (lo, hi) = (world.procs[set].lo, world.procs[set].hi);
+            (terms.as_bv(lo)?.checked_add(1) == Some(terms.as_bv(hi)?)).then_some(lo)
+        };
+        let mut only = key.to_vec();
+        for at in (0..key.len()).filter(|at| !t.keep.contains(at)) {
+            only[at] = match (at, f.senders.as_slice()) {
+                (0, _) => single(terms, f.to)?,
+                (1, [sender]) => terms.bv(8, *sender as u64),
+                (2, [sender]) => single(terms, *sender)?,
+                _ => return None,
+            };
+        }
+        Some(only)
     }
 
     /// What the counts and the orders say of each other between the processes that the messages in

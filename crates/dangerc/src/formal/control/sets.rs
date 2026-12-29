@@ -244,7 +244,11 @@ impl Captured {
     fn told(&self, body: &Expr) -> bool {
         let bound = |n: &str| self.scopes.iter().any(|s| s.contains_key(n));
         let mut out = false;
-        visit(body, &mut |e| out |= matches!(&*e.kind, ExprKind::Name(n) if bound(n)) || matches!(&*e.kind, ExprKind::Macro(..)));
+        visit(body, &mut |e| match &*e.kind {
+            ExprKind::Name(n) => out |= bound(n),
+            ExprKind::Macro(_, tokens) => out |= tokens.iter().any(|t| t.is_ident() && bound(&t.text)),
+            _ => {}
+        });
         out
     }
 }

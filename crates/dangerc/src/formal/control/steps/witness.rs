@@ -78,7 +78,7 @@ impl Pointer {
 
 /// What holds of a count if a question about the processes shown has no answer. They stand for any
 /// others, so what none of them can do none of the set does.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Side {
     pub unless: T,
     pub gives: T,
@@ -740,11 +740,22 @@ fn within(world: &World, terms: &mut Terms, set: usize, index: T) -> T {
     terms.and(&[above, below])
 }
 
-/// The places at which a step writes to long arrays, a few of them.
+/// The places at which a step writes to long arrays and to what is known of messages, a few of them.
 fn written(terms: &Terms, old: &State, next: &State) -> Vec<T> {
-    let words = |state: &State, name: &String| if let Some(Val::Words { words, .. }) = state.globals.get(name) { Some(*words) } else { None };
-    let changed: Vec<T> = next.globals.keys().filter_map(|name| words(next, name).filter(|now| words(old, name) != Some(*now))).collect();
-    let mut out = terms.indexes(&changed);
+    let of = |state: &State, name: &String| match state.globals.get(name) {
+        Some(Val::Words { words, .. }) => Some((*words, true)),
+        Some(Val::Map(map)) => Some((*map, false)),
+        _ => None,
+    };
+    let changed = next.globals.keys().filter_map(|name| of(next, name).filter(|now| of(old, name) != Some(*now)));
+    let (arrays, maps): (Vec<_>, Vec<_>) = changed.partition(|(_, array)| *array);
+    let roots = |all: Vec<(T, bool)>| all.into_iter().map(|(t, _)| t).collect::<Vec<T>>();
+    let mut out = terms.indexes(&roots(arrays));
+    for t in terms.written(&roots(maps)).into_iter().flatten().filter(|t| terms.sort(**t) == Sort::Scalar(Scalar::Bv(64))) {
+        if !out.contains(t) {
+            out.push(*t);
+        }
+    }
     out.truncate(PLACES);
     out
 }

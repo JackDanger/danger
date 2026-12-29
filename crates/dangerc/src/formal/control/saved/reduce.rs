@@ -16,6 +16,9 @@ use super::written::{self, Names};
 enum Item {
     Fact(usize),
     Goal(usize),
+    /// What holds of the counts at a step, by the step's place and its own among those: the step shows
+    /// it from the rest, as it does a fact.
+    Count(usize, usize),
 }
 
 /// One step of the proof, and the items that it rests on.
@@ -28,6 +31,13 @@ struct Need<'k> {
     base: Vec<T>,
     shown: Vec<T>,
     used: BTreeSet<Item>,
+}
+
+impl Need<'_> {
+    /// Whether `shown` is to hold, and not to be ruled out.
+    fn holds(&self) -> bool {
+        !matches!(self.owner, None | Some(Item::Count(..)))
+    }
 }
 
 pub struct Kept<'k> {
@@ -63,6 +73,10 @@ impl Kept<'_> {
     fn all(&self) -> impl Iterator<Item = &Case> {
         [self.start].into_iter().chain(self.cases)
     }
+
+    fn counts(&self) -> impl Iterator<Item = Item> + '_ {
+        self.all().enumerate().flat_map(|(place, case)| (0..case.settled.len()).map(move |n| Item::Count(place, n)))
+    }
 }
 
 /// The facts that each claim needs. Where the meter ends the search early, more than it needs.
@@ -81,7 +95,7 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     let wanted: BTreeSet<Item> = claims.iter().map(|g| Item::Goal(*g)).collect();
     let leaned: BTreeSet<Item> = kept.leaned.into_iter().flatten().map(|k| Item::Fact(*k)).collect();
     let wanted: BTreeSet<Item> = wanted.into_iter().chain(leaned.iter().copied()).collect();
-    let every: BTreeSet<Item> = text.keys().copied().chain(wanted.iter().copied()).collect();
+    let every: BTreeSet<Item> = text.keys().copied().chain(wanted.iter().copied()).chain(kept.counts()).collect();
     let ranges = text.keys().filter_map(|i| if let Item::Fact(k) = i { written::ranges(&search.terms, search.system, names, &kept.pool[*k]) } else { None });
     let mut all: Vec<String> = text.values().cloned().chain(ranges).collect::<BTreeSet<_>>().into_iter().collect();
     all.sort_by_key(String::len);
@@ -162,7 +176,7 @@ fn without(
         let Some((n, need)) = shaken else { return Ok(Some(changed)) };
         match (support(search, z3, meter, need, &left, &Cost { needed: &left, text })?, need.owner) {
             (Some(used), _) => drop(changed.insert(n, used)),
-            (None, Some(fact)) if text.contains_key(&fact) => {
+            (None, Some(fact)) if text.contains_key(&fact) || matches!(fact, Item::Count(..)) => {
                 gone.insert(fact);
                 left.remove(&fact);
             }
@@ -239,9 +253,17 @@ fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>,
         let mut batch = Vec::new();
         for (place, case) in kept.all().enumerate() {
             for item in &fresh {
-                let lens = if let Item::Goal(g) = item { case.lens(*g) } else { None };
+                if matches!(item, Item::Count(at, _) if *at != place) {
+                    continue;
+                }
+                let lens = match item {
+                    Item::Goal(g) => case.lens(*g),
+                    Item::Count(..) => case.aside.as_ref(),
+                    Item::Fact(_) => None,
+                };
                 let mut shown: Vec<T> = match (item, lens) {
                     (Item::Fact(k), _) => case.after[*k].clone().unwrap_or_default(),
+                    (Item::Count(_, n), _) => vec![case.settled[*n].unless],
                     (Item::Goal(_), Some(lens)) => lens.claim.into_iter().collect(),
                     (Item::Goal(g), None) => case.claims[*g].into_iter().collect(),
                 };
@@ -261,13 +283,24 @@ fn assumed(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>) -> V
     let case = need.case;
     let mut out: Vec<(Item, T)> = Vec::new();
     let claim = matches!(need.owner, Some(Item::Goal(_)));
-    if let Some((g, lens)) = need.owner.and_then(|o| if let Item::Goal(g) = o { Some((g, case.lens(g)?)) } else { None }) {
+    if !matches!(need.owner, Some(Item::Count(..))) {
+        let mine = |i: &&Item| matches!(i, Item::Count(at, _) if *at == need.place);
+        out.extend(from.iter().filter(mine).filter_map(|i| if let Item::Count(_, n) = i { Some((*i, case.settled[*n].gives)) } else { None }));
+    }
+    let lens = need.owner.and_then(|o| match o {
+        Item::Goal(g) => Some((g, case.lens(g)?)),
+        Item::Count(..) => Some((0, case.aside.as_ref()?)),
+        Item::Fact(_) => None,
+    });
+    let count = matches!(need.owner, Some(Item::Count(..)));
+    if let Some((g, lens)) = lens {
         for item in from {
             match item {
                 Item::Fact(k) => match lens.said.iter().find(|(said, _)| said == k) {
                     Some((_, all)) => out.extend(all.iter().map(|t| (*item, *t))),
-                    None => out.extend(case.before[*k].iter().chain(&case.after[*k]).flatten().map(|t| (*item, *t))),
+                    None => out.extend(case.before[*k].iter().chain(case.after[*k].iter().filter(|_| !count)).flatten().map(|t| (*item, *t))),
                 },
+                Item::Count(..) => {}
                 Item::Goal(h) => out.extend(lens.known[*h].iter().chain(lens.stated.get(*h).filter(|_| *h < g).into_iter().flatten()).map(|t| (*item, *t))),
             }
         }
@@ -287,6 +320,7 @@ fn assumed(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>) -> V
                 out.extend(case.known[*g].map(|t| (*item, t)));
                 out.extend(case.tallies[*g].filter(|_| told).map(|t| (*item, t)));
             }
+            Item::Count(..) => {}
         }
     }
     out.retain(|(_, t)| search.terms.as_bool(*t) != Some(true));
@@ -368,7 +402,7 @@ fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>
     let mut from = assumed(search, need, among);
     // A core keeps the first ones where it can.
     from.sort_by_key(|(i, _)| cost.of(*i));
-    let hold = need.owner.is_some();
+    let hold = need.holds();
     let (mut declared, mut text) = (Set::default(), String::from("(set-option :produce-unsat-cores true)\n(set-option :smt.core.minimize true)\n"));
     for t in need.base.iter().chain(from.iter().map(|(_, t)| t)).chain(&need.shown) {
         terms.declare(*t, &mut declared, &mut text);
@@ -404,7 +438,7 @@ fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<
     }
     let terms = &search.terms;
     let from = assumed(search, need, among);
-    let hold = need.owner.is_some();
+    let hold = need.holds();
     let mut declared = Set::default();
     let mut text = String::new();
     for t in need.base.iter().chain(from.iter().map(|(_, t)| t)).chain(&need.shown) {

@@ -927,6 +927,20 @@ impl Terms {
         out
     }
 
+    /// What some term below `roots` compares with a value of its own, and that is made of `fixed` alone.
+    pub fn limits(&self, roots: &[T], fixed: &[T]) -> Vec<T> {
+        let (seen, _) = self.below(roots);
+        let mut out = BTreeSet::new();
+        for t in seen {
+            let Node::App(op, args) = &self.nodes[t as usize].0 else { continue };
+            if matches!(op.as_str(), "bvult" | "bvule" | "=") {
+                let made = |t: &&T| matches!(self.nodes[**t as usize].0, Node::App(..)) && self.is_word(**t) && self.constants(&[**t]).iter().all(|c| fixed.contains(c));
+                out.extend(args.iter().filter(made));
+            }
+        }
+        out.into_iter().filter(|t| self.as_bv(*t).is_none()).collect()
+    }
+
     /// The unconstrained constants below `roots`.
     pub fn constants(&self, roots: &[T]) -> Vec<T> {
         let (seen, bound) = self.below(roots);

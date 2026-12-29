@@ -552,6 +552,7 @@ impl Family {
                     Arith::Minus if a <= u64::from(u8::MAX) => a.wrapping_sub(b) & u64::from(u8::MAX),
                     Arith::Minus => a.wrapping_sub(b),
                     Arith::Rem => a.checked_rem(b).unwrap_or(a),
+                    Arith::Over => a.checked_div(b).unwrap_or(u64::MAX),
                 }),
             });
         }

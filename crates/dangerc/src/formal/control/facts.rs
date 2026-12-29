@@ -76,6 +76,8 @@ pub enum Arith {
     Times,
     Minus,
     Rem,
+    /// Division without a sign.
+    Over,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -530,6 +532,7 @@ impl Reader<'_> {
                     Arith::Minus => "bvsub",
                     Arith::Rem if matches!(shape, Shape::Int(_, true)) => "bvsrem",
                     Arith::Rem => "bvurem",
+                    Arith::Over => "bvudiv",
                 };
                 (terms.bin(op, a, b), shape)
             }

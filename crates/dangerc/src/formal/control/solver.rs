@@ -29,7 +29,7 @@ const LADDER: [(&str, u64); 5] = [
     (BIT_BLAST, 12_000_000),
 ];
 /// The rungs of [`Solver::check_aside`].
-const ASIDE: [(&str, u64); 2] = [("(check-sat)", 1_000_000), (SMT, 1_000_000)];
+const ASIDE: [(&str, u64); 2] = [("(check-sat)", 300_000), (FREED, 500_000)];
 /// The rungs of [`Solver::check_case`].
 const CASES: [(&str, u64); 2] = [("(check-sat)", 20_000_000), (BIT_BLAST, 20_000_000)];
 /// The same for a division of long words by one that is not a number, which has too many bits to

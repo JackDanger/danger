@@ -290,8 +290,12 @@ pub struct Case {
     risky: Vec<(usize, Site)>,
     /// What may follow for the counts, if the hypotheses rule something out for every process.
     sides: Vec<Vec<Side>>,
+    /// Those of them that the hypotheses do not rule out. Fewer hypotheses never will.
+    denied: BTreeSet<Side>,
     /// What does follow for them under the hypotheses that are left.
-    settled: Vec<T>,
+    pub settled: Vec<Side>,
+    /// What `sides` are judged against, where messages are in play: nothing of the state after.
+    pub aside: Option<Lens>,
 }
 
 impl Case {
@@ -317,7 +321,9 @@ impl Case {
             at,
             risky: Vec::new(),
             sides: Vec::new(),
+            denied: BTreeSet::new(),
             settled: Vec::new(),
+            aside: None,
         }
     }
 }
@@ -714,7 +720,7 @@ pub fn offers(
     for case in &mut steps {
         let known: Vec<T> = case.before.iter().chain(&case.after).flatten().flatten().copied().collect();
         case.given.extend(known);
-        case.given.extend(&case.settled);
+        case.given.extend(case.settled.iter().map(|s| s.gives));
     }
     let mut found = Vec::new();
     for short in [true, false] {
@@ -925,6 +931,9 @@ impl Search<'_, '_> {
         self.possible(&start)?;
         phase.ends("building the steps");
         let mut round = 0;
+        if !alone && !system.world.mail.families.is_empty() {
+            self.asides(&mut cases, &pool, overflow)?;
+        }
         if alone {
             self.settle(&start, &mut cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
         }
@@ -985,9 +994,6 @@ impl Search<'_, '_> {
         phase.ends("overflow and panic");
         let complete = failures.keys().all(|g| self.goals[*g].helper);
         let facts = if let (Some(most), true) = (plan.reduce, complete) {
-            for case in &mut cases {
-                case.given.extend(&case.settled);
-            }
             let names = std::mem::take(&mut self.names);
             let leaned = self.leans.take().filter(|_| !builtins.is_empty()).map(|l| l.on);
             let meter = Meter::new(most, self.meter.guard());
@@ -1077,7 +1083,7 @@ impl Search<'_, '_> {
             let known: Vec<T> = case.before.iter().chain(&case.after).flatten().flatten().copied().collect();
             case.given.extend(known);
             case.given.extend(&case.network);
-            case.given.extend(&case.settled);
+            case.given.extend(case.settled.iter().map(|s| s.gives));
         }
         self.terms.short = true;
         let found = directed::Directed::new(self, start, steps, proving, demands).and_then(directed::Directed::facts);
@@ -1136,6 +1142,9 @@ impl Search<'_, '_> {
             given.extend(&step.tallied.bounds);
             let mut sides = step.tallied.sides.clone();
             sides.extend(system.witnesses.related(&system.world, &mut self.terms, &pre));
+            sides.retain(|group| group.iter().all(|s| self.terms.as_bool(s.gives) != Some(true)));
+            sides.sort_unstable();
+            sides.dedup();
             for site in &step.sites {
                 if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
                     given.push(self.terms.not(site.when));
@@ -1197,6 +1206,9 @@ impl Search<'_, '_> {
                 roots.extend(stated.iter().flat_map(|c| &c.skolems));
                 roots.extend(&given);
             }
+            if mail {
+                roots.extend(sides.iter().flatten().map(|s| s.unless));
+            }
             named(&self.terms, &groups, &roots, &mut keys);
             for v in view(&self.terms, &step.next).arrays.values() {
                 roots.extend(words(v));
@@ -1215,7 +1227,11 @@ impl Search<'_, '_> {
             let Assumed { known, members, mut network, spilled: presumable } = if alone {
                 let mut net_roots = roots.clone();
                 net_roots.extend(&given);
-                Assumed { known: vec![None; self.goals.len()], members: Vec::new(), network: self.network(&pre, &keys, &net_roots)?, spilled: Vec::new() }
+                let asked: Vec<T> = sides.iter().flatten().map(|s| s.unless).collect();
+                let met = if mail && !asked.is_empty() { system.world.mail.witnesses(&system.world, &mut self.terms, &pre, &asked, &mut keys, &mut BTreeSet::new()) } else { Vec::new() };
+                let mut network = self.network(&pre, &keys, &net_roots)?;
+                network.extend(met);
+                Assumed { known: vec![None; self.goals.len()], members: Vec::new(), network, spilled: Vec::new() }
             } else {
                 self.assumed(&pre, &roots, &mut keys, &at, overflow)?
             };
@@ -1268,7 +1284,9 @@ impl Search<'_, '_> {
                 at,
                 risky,
                 sides,
+                denied: BTreeSet::new(),
                 settled: Vec::new(),
+                aside: None,
             });
             self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
         }
@@ -1395,6 +1413,54 @@ impl Search<'_, '_> {
         Ok(())
     }
 
+    /// Finds what the hypotheses say of the messages that the questions about counts speak of.
+    fn asides(&mut self, cases: &mut [Case], pool: &[Fact], overflow: Overflow) -> Result<(), Halt> {
+        let system = self.system;
+        let groups = system.world.mail.groups(&system.state);
+        for (step, case) in system.transitions.iter().zip(cases).filter(|(_, case)| !case.sides.is_empty()) {
+            let built = self.terms.len();
+            let mut pre = system.state.clone();
+            pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
+            let before = watched(&mut self.terms, system, &pre);
+            let mut keys = Keys::new();
+            for choice in step.arrival.iter().flat_map(|a| &a.choices) {
+                keys.entry(group(choice.family)).or_default().push(choice.key.clone());
+            }
+            let kept = self.working_on(&pre, step.slot, &mut keys)?;
+            let mut roots: Vec<T> = case.sides.iter().flatten().map(|s| s.unless).collect();
+            roots.extend(&step.when);
+            named(&self.terms, &groups, &roots, &mut keys);
+            let at = self.places(&roots, &[]);
+            let Assumed { known, mut network, .. } = self.assumed(&pre, &roots, &mut keys, &at, overflow)?;
+            network.extend(kept);
+            let mut said = Vec::new();
+            for (k, fact) in pool.iter().enumerate().filter(|(_, f)| f.said.is_some()) {
+                said.push((k, instances(&mut self.terms, system, (&before, &pre), fact, &at, &keys).unwrap_or_default()));
+            }
+            case.aside = Some(Lens { keys, claim: None, known, stated: Vec::new(), said, network });
+            self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
+        }
+        Ok(())
+    }
+
+    /// What the questions about counts at a step are judged against.
+    fn beside(&self, case: &Case, alive: &[bool], proving: &[bool]) -> Vec<T> {
+        let own = if proving.contains(&true) { case.given.len() } else { case.own };
+        let given = case.given[..own].to_vec();
+        let Some(lens) = &case.aside else { return self.hypotheses_base(case, given, alive, proving) };
+        let mut out = given;
+        out.extend(&lens.network);
+        for k in (0..alive.len()).filter(|k| alive[*k] && !lens.said.iter().any(|(said, _)| said == k)) {
+            out.extend(case.before[k].iter().flatten());
+        }
+        out.extend(lens.said.iter().filter(|(k, _)| alive[*k]).flat_map(|(_, all)| all));
+        out.extend(lens.known.iter().zip(proving).filter(|(_, proving)| **proving).filter_map(|(t, _)| *t));
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|t| self.terms.as_bool(*t) != Some(true));
+        out
+    }
+
     fn focus_one(
         &mut self,
         (step, case): (&Transition, &mut Case),
@@ -1480,7 +1546,7 @@ impl Search<'_, '_> {
         };
         let spoken: BTreeSet<usize> = lens.said.iter().map(|(k, _)| *k).collect();
         let mut out = case.given.clone();
-        out.extend(&case.settled);
+        out.extend(case.settled.iter().map(|s| s.gives));
         out.extend(&lens.network);
         for k in (0..alive.len()).filter(|k| alive[*k] && !spoken.contains(k)) {
             out.extend(case.before[k].iter().chain(&case.after[k]).flatten());
@@ -1604,7 +1670,9 @@ impl Search<'_, '_> {
             at: fresh,
             risky: Vec::new(),
             sides: Vec::new(),
+            denied: BTreeSet::new(),
             settled: Vec::new(),
+            aside: None,
         })
     }
 
@@ -1643,7 +1711,7 @@ impl Search<'_, '_> {
     }
 
     fn hypotheses(&self, case: &Case, mut given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
-        given.extend(&case.settled);
+        given.extend(case.settled.iter().map(|s| s.gives));
         self.hypotheses_base(case, given, alive, proving)
     }
 
@@ -1659,22 +1727,25 @@ impl Search<'_, '_> {
             if case.sides.is_empty() {
                 continue;
             }
-            let own = if proving.contains(&true) { case.given.len() } else { case.own };
-            let hypotheses = self.hypotheses_base(case, case.given[..own].to_vec(), alive, proving);
+            let hypotheses = self.beside(case, alive, proving);
             z3.reset()?;
             let mut declared = Set::default();
             self.assume(&mut z3, &hypotheses, &mut declared)?;
             let mut bounds = Vec::new();
             for group in &case.sides {
                 for side in group {
+                    if case.denied.contains(side) {
+                        continue;
+                    }
                     let never = self.terms.not(side.unless);
                     self.doubt(&mut z3, &[never], &mut declared)?;
                     let verdict = z3.check_aside(self.meter)?;
                     z3.send("(pop)\n")?;
                     if verdict == Verdict::Unsat {
-                        bounds.push(side.gives);
+                        bounds.push(*side);
                         break;
                     }
+                    case.denied.insert(*side);
                 }
             }
             if case.settled != bounds {

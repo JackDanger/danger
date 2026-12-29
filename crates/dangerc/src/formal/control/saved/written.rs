@@ -380,12 +380,15 @@ impl Writer<'_, '_> {
             Word::Fixed(_) => return None,
             Word::Op(op, a, b) => {
                 let (x, y) = self.pair(a, b, beside)?;
-                let x = if matches!(**a, Word::Op(Arith::Rem, ..)) { format!("({x})") } else { x };
+                let x = if matches!(**a, Word::Op(Arith::Rem | Arith::Over, ..)) { format!("({x})") } else { x };
                 match op {
                     Arith::Plus => format!("{x}.wrapping_add({y})"),
                     Arith::Times => format!("{x}.wrapping_mul({y})"),
                     Arith::Minus => format!("{x}.wrapping_sub({y})"),
-                    Arith::Rem => format!("{x} % {}", if matches!(**b, Word::Op(..)) { format!("({y})") } else { y }),
+                    Arith::Rem | Arith::Over => {
+                        let sign = if *op == Arith::Rem { "%" } else { "/" };
+                        format!("{x} {sign} {}", if matches!(**b, Word::Op(..)) { format!("({y})") } else { y })
+                    }
                 }
             }
         })

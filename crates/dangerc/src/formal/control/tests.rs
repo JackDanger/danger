@@ -1645,6 +1645,40 @@ fn two_majorities_share_a_member_whatever_the_size() {
     }
 }
 
+/// Voters that each send one vote, to one of two candidates that wait for a majority.
+fn ballots(body: &str, claims: &str) -> String {
+    let candidate = |name: &str| format!("proc {name} mailbox<Rep> {{\n    let mut votes: usize = 0;\n    while votes <= N / 2 {{ receive {{ Rep::Yes => {{ votes += 1; }} }} }}\n    label won;\n}}\n");
+    format!("param N: usize = 64;\nmodel {{ N = 3; }}\n#[derive(Clone, Copy)]\nenum Rep {{ Yes }}\nproc voter[i in 0..N] {{ {body} }}\n{}{}{claims}", candidate("one"), candidate("two"))
+}
+
+const EITHER: &str = "if choose(0..2) == 0 { send to one: Rep::Yes; } else { send to two: Rep::Yes; }";
+
+/// The tallies are counts of the messages received, and nothing else is stated.
+#[test]
+fn two_majorities_of_messages_share_a_sender_whatever_the_size() {
+    if !live_z3() {
+        return;
+    }
+    let tally = |name: &str| format!("lemma {name}s: {name}.votes == (0..N).filter(|i| received(Rep::Yes from voter[*i] to {name})).count();\n");
+    let claims = format!("{}{}invariant agree: !(one.at(won) && two.at(won));", tally("one"), tally("two"));
+    assert_eq!(proof(&ballots(EITHER, &claims)).params, [("N".to_owned(), ParamScope::Every)]);
+    let _blind = super::blind(true);
+    assert!(!proves(&ballots("send to one: Rep::Yes; send to two: Rep::Yes;", &claims), &[]));
+}
+
+/// A single process gets every message, so all that wait from one sender are one message.
+#[test]
+fn what_waits_for_a_single_process_from_one_sender_is_one_message() {
+    if !live_z3() {
+        return;
+    }
+    let quiet = "lemma quiet: forall a in 0..N { !(voter[a].at(\"start\") || voter[a].at(\"send to one : Rep::Yes\")) || !sent(Rep::Yes from voter[a] to one) };\n";
+    let single = |most: u8| format!("{quiet}lemma single: forall Rep::Yes from voter[e] to one in waiting {{ waiting(Rep::Yes from voter[e] to one) <= {most} }};\ninvariant fine: one.votes >= 0;");
+    assert_eq!(proof(&ballots(EITHER, &single(1))).params, [("N".to_owned(), ParamScope::Every)]);
+    let _blind = super::blind(true);
+    assert!(!proves(&ballots(EITHER, &single(0)), &[]));
+}
+
 /// Who passes one filter passes the other, so one count is no more than the other.
 #[test]
 fn a_count_of_some_is_no_more_than_the_count_of_all_of_them() {

@@ -14,6 +14,8 @@ const MOST: usize = 60_000;
 const SMALL: u64 = 3;
 /// The most distinct literal values guessed for one local of a process.
 const WRITTEN: usize = 6;
+/// The most values that params alone decide with which the locals of a process are compared.
+const LIMITS: usize = 3;
 
 pub(super) type Words = Vec<(Word, Shape)>;
 
@@ -115,6 +117,21 @@ impl Guesses<'_> {
         out
     }
 
+    /// Comparisons of each local in `mine` with what this process compares with that only params decide,
+    /// such as `N / 2`: a loop that goes on until enough voted leaves that said of its counter.
+    fn limited(&self, terms: &Terms, slot: usize, mine: &Words) -> Vec<Atom> {
+        let params: Vec<T> = self.system.params.iter().map(|(_, t, _)| *t).collect();
+        let roots: Vec<T> = self.system.transitions.iter().filter(|t| t.slot == slot).flat_map(|t| t.when.iter().copied().chain([t.next.slots[slot].pc])).collect();
+        let limits: Vec<(Word, u32)> = terms.limits(&roots, &params).into_iter().filter_map(|t| Some((made(terms, self.system, t)?, terms.width(t)))).take(LIMITS).collect();
+        let mut out = Vec::new();
+        for (word, shape) in mine {
+            for (limit, _) in limits.iter().filter(|(_, width)| *shape == Shape::Int(*width, false)) {
+                out.extend(ORDERS.map(|op| Atom::Compare(op, word.clone(), limit.clone())));
+            }
+        }
+        out
+    }
+
     /// The locals that some statement uses together with shared or aux state.
     pub(super) fn locals(&self, slot: usize) -> Words {
         let linked = &self.system.linked[self.system.state.slots[slot].set];
@@ -152,6 +169,7 @@ pub fn guesses(terms: &mut Terms, system: &System<'_>, private: bool) -> Vec<Fac
         let mine = all.locals(*slot);
         let mut own = all.atoms(&mine, &globals);
         own.extend(all.written_locals(terms, *slot, &mine));
+        own.extend(all.limited(terms, *slot, &mine));
         for atom in &own {
             all.put(&[*who], &[], Some(atom));
         }
@@ -228,6 +246,26 @@ fn awaited(all: &Guesses<'_>, terms: &Terms, slot: usize) -> Vec<(Word, String)>
         }
     }
     out.into_iter().collect()
+}
+
+/// `t` as a word of a fact, if it is made of params and numbers.
+fn made(terms: &Terms, system: &System<'_>, t: T) -> Option<Word> {
+    if let Some((name, ..)) = system.params.iter().find(|p| p.1 == t) {
+        return Some(Word::Param(name.clone()));
+    }
+    if let Some(n) = terms.as_bv(t) {
+        return Some(Word::Number(n));
+    }
+    let (op, [a, b]) = terms.applied(t)? else { return None };
+    let of = |op, b| Some(Word::Op(op, Box::new(made(terms, system, *a)?), Box::new(b)));
+    match op {
+        "bvadd" => of(Arith::Plus, made(terms, system, *b)?),
+        "bvsub" => of(Arith::Minus, made(terms, system, *b)?),
+        "bvurem" => of(Arith::Rem, made(terms, system, *b)?),
+        "bvudiv" => of(Arith::Over, made(terms, system, *b)?),
+        "bvlshr" => of(Arith::Over, Word::Number(1u64.checked_shl(terms.as_bv(*b)?.try_into().ok()?)?)),
+        _ => None,
+    }
 }
 
 fn literal_values(terms: &Terms, t: T, out: &mut BTreeSet<u64>, seen: &mut BTreeSet<T>) {

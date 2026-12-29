@@ -54,6 +54,8 @@ const BUDGET: u64 = 1_000_000_000;
 /// What the first attempt may spend, which settles a small model fast. It never takes more than a
 /// twelfth of what is left, so that the attempts after it can still search.
 const GUESSING: u64 = 16_000_000;
+/// What an attempt may spend that leaves the sizes of the process sets free in a program with mailboxes.
+const UNHELD: u64 = 100_000_000;
 /// What a proof from the declared lemmas alone may cost, which `danger audit` tries without each.
 const ABLATING: u64 = 24_000_000;
 /// What cutting the facts of a proof to a few may cost.
@@ -1087,6 +1089,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 Source::Plain if !self.job.program.procs.iter().any(|p| p.mailbox.is_some()) => GUESSING.min(self.left / 12),
                 Source::Given(_) => self.left / 4,
                 Source::Outline { helped: true } => self.left / 4 * 3,
+                Source::Outline { .. } if pinned.is_empty() && self.pins.needed => UNHELD.min(self.left / 4),
                 _ if n + 1 == attempts.len() => self.left,
                 _ => self.left / 2,
             };
@@ -1570,6 +1573,10 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     if mailboxes && !program.lemmas.is_empty() {
         let held = if needed { &pins } else { no_pins };
         attempts.splice(0..0, [false, true].map(|helped| (held, plan(Source::Outline { helped }))));
+        // A lemma that counts processes may say what a proof for any number of them needs.
+        if needed && program.lemmas.iter().any(|l| l.expr.iter().any(|t| t.is("count"))) {
+            attempts.insert(0, (no_pins, plan(Source::Outline { helped: false })));
+        }
     }
     if job.search == Effort::Full && !mailboxes {
         let at = if job.reduce.is_some() { 1 } else { attempts.len() };
@@ -1623,7 +1630,8 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 }
                 let saved_helpers = all.helpers.clone();
                 all.left = job.budget;
-                match all.attempt(no_pins, &plan(Source::Given(wide)), seeds, job.budget / 2) {
+                let share = if mailboxes && pinned.iter().any(|p| bounds_proc(p)) { UNHELD.min(job.budget / 2) } else { job.budget / 2 };
+                match all.attempt(no_pins, &plan(Source::Given(wide)), seeds, share) {
                     Ok(wider) if wider.missed == 0 => {
                         *tried = wider;
                         pinned.clear();

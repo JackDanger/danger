@@ -548,8 +548,15 @@ not at all. A claim without `by` may use every other. To write such a proof, pro
 [`--only` and `--assume`](#one-claim), then put the names given to `--assume` after `by`.
 [paxos.dg](../examples/paxos.dg) is proved this way, for every number of ballots.
 
-The size of a process set is held at the model's value in a program with mailboxes, so a count of
-votes ranges over known voters. Other params stay free where the proof allows it.
+In a program with mailboxes the size of a process set is held at the model's value, unless a lemma
+counts processes. State each tally as the count of the messages that it stands for, and a claim about
+majorities holds for every number of voters:
+
+```rust
+lemma heard: one.votes == (0..N).filter(|i| received(Rep::Yes from voter[*i] to one)).count();
+```
+
+Other params stay free where the proof allows it.
 
 The search has a limit of work, which Z3 counts alike on every machine, so
 the same source gets the same verdict on a slow or busy one. A report of `undecided: time ran out on this
