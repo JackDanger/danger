@@ -74,10 +74,14 @@ pub fn range(tokens: &[Token]) -> Option<Vec<u64>> {
     let int = |t: &Token| if t.kind == Kind::Literal { crate::lint::int_value(&t.text) } else { None };
     match tokens {
         [a, dots, b] if dots.is("..") || dots.is("..=") => {
-            let (a, b) = (int(a)?, int(b)? + u64::from(dots.is("..=")));
+            let a = int(a)?;
+            let b = int(b)?.checked_add(u64::from(dots.is("..=")))?;
             (a < b && b - a <= 4096).then(|| (a..b).collect())
         }
-        [open, inner @ .., close] if open.is("[") && close.is("]") => inner.split(|t| t.is(",")).filter(|p| !p.is_empty()).map(|p| if let [t] = p { int(t) } else { None }).collect(),
+        [open, inner @ .., close] if open.is("[") && close.is("]") => {
+            let items: Option<Vec<u64>> = inner.split(|t| t.is(",")).filter(|p| !p.is_empty()).map(|p| if let [t] = p { int(t) } else { None }).collect();
+            items.filter(|v| !v.is_empty())
+        }
         _ => None,
     }
 }
@@ -168,7 +172,12 @@ fn parse(tokens: &[Token], at: usize) -> Result<(Matrix, usize)> {
                 matrix.columns.push(Column { label, goal, when });
             }
             "names" => {
-                matrix.names = part[1..].split(|t| t.is(",")).map(|p| if let [t] = p { string(Some(t)) } else { None }).collect::<Option<_>>().ok_or_else(|| here("`names` lists strings"))?;
+                matrix.names = part[1..]
+                    .split(|t| t.is(","))
+                    .filter(|p| !p.is_empty())
+                    .map(|p| if let [t] = p { string(Some(t)) } else { None })
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| here("`names` lists strings"))?;
                 if matrix.names.len() > matrix.rows.len() {
                     return Err(here("more names than rows"));
                 }
@@ -316,6 +325,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
         if let Some(dir) = &results {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         }
+        let mut specs: Vec<(PathBuf, Option<String>)> = Vec::new();
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -325,44 +335,67 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
                 [f, model] => (base.join(f), *model),
                 _ => return Err(format!("{}:{}: a job is `[FILE] MODEL`", jobs.display(), n + 1)),
             };
-            let model = (model != "default").then(|| model.to_owned());
-            let saved = results.as_ref().map(|d| d.join(result_name(&job_file, model.as_deref(), &variants)));
-            let kept = saved.as_ref().filter(|p| !fresh && p.exists()).and_then(|p| std::fs::read_to_string(p).ok());
-            let text = match kept {
-                Some(text) => text,
-                None => {
-                    let exe = std::env::current_exe().map_err(|e| format!("cannot find this danger: {e}"))?;
-                    let mut cmd = vec!["check".to_owned(), job_file.display().to_string(), "--json".into()];
-                    if let Some(m) = &model {
-                        cmd.extend(["--model".into(), m.clone()]);
+            specs.push((job_file, (model != "default").then(|| model.to_owned())));
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("cannot find this danger: {e}"))?;
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(specs.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<std::result::Result<Evidence, String>>>> = (0..specs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= specs.len() {
+                        break;
                     }
-                    if let Some(s) = &spec {
-                        cmd.extend(["--spec".into(), s.clone()]);
-                    }
-                    for v in &variants {
-                        cmd.extend(["--variant".into(), v.clone()]);
-                    }
-                    if !passed.is_empty() {
-                        cmd.push("--".into());
-                        cmd.extend(passed.iter().cloned());
-                    }
-                    if !json {
-                        eprintln!("coverage: danger {}", cmd.join(" "));
-                    }
-                    let output = Command::new(exe).args(&cmd).output().map_err(|e| format!("cannot run danger check: {e}"))?;
-                    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-                    if let Some(p) = &saved {
-                        std::fs::write(p, &text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
-                    }
-                    text
-                }
-            };
-            let path = saved.clone().unwrap_or_else(|| job_file.clone());
-            let (covered, code) = match read_result(&path, &text) {
-                Ok((_, _, _, covered, code)) => (Ok(covered), code),
-                Err(e) => (Err(e), -1),
-            };
-            evidence.push(Evidence { file: job_file, model, variants: variants.clone(), covered, code });
+                    let (job_file, model) = &specs[idx];
+                    let saved = results.as_ref().map(|d| d.join(result_name(job_file, model.as_deref(), &variants)));
+                    let kept = saved.as_ref().filter(|p| !fresh && p.exists()).and_then(|p| std::fs::read_to_string(p).ok());
+                    let outcome = (|| -> std::result::Result<Evidence, String> {
+                        let (text, from_cache) = match kept {
+                            Some(text) => (text, true),
+                            None => {
+                                let mut cmd = vec!["check".to_owned(), job_file.display().to_string(), "--json".into()];
+                                if let Some(m) = model {
+                                    cmd.extend(["--model".into(), m.clone()]);
+                                }
+                                if let Some(s) = &spec {
+                                    cmd.extend(["--spec".into(), s.clone()]);
+                                }
+                                for v in &variants {
+                                    cmd.extend(["--variant".into(), v.clone()]);
+                                }
+                                if !passed.is_empty() {
+                                    cmd.push("--".into());
+                                    cmd.extend(passed.iter().cloned());
+                                }
+                                if !json {
+                                    eprintln!("coverage: danger {}", cmd.join(" "));
+                                }
+                                let output = Command::new(&exe).args(&cmd).output().map_err(|e| format!("cannot run danger check: {e}"))?;
+                                (String::from_utf8_lossy(&output.stdout).into_owned(), false)
+                            }
+                        };
+                        let path = saved.clone().unwrap_or_else(|| job_file.clone());
+                        let (covered, code) = match read_result(&path, &text) {
+                            Ok((_, _, _, covered, code)) => {
+                                if !from_cache {
+                                    if let Some(p) = &saved {
+                                        std::fs::write(p, &text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+                                    }
+                                }
+                                (Ok(covered), code)
+                            }
+                            Err(e) => (Err(e), -1),
+                        };
+                        Ok(Evidence { file: job_file.clone(), model: model.clone(), variants: variants.clone(), covered, code })
+                    })();
+                    *slots[idx].lock().unwrap() = Some(outcome);
+                });
+            }
+        });
+        for slot in slots {
+            evidence.push(slot.into_inner().unwrap().unwrap()?);
         }
     } else if let Some(dir) = &results {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)

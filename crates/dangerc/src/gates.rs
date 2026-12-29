@@ -137,30 +137,51 @@ pub(crate) fn run(args: Vec<String>) -> Result<ExitCode, String> {
             spec_selected(&program, &args).unwrap_or_else(|| "none".into())
         ));
     }
-    let mut rows = Vec::new();
-    let mut failed = 0;
-    for gate in &gates {
-        let mut child = args.clone();
-        let at = child.iter().position(|a| a == "--").unwrap_or(child.len());
-        let mut added: Vec<String> = gate.variants.iter().flat_map(|v| ["--variant".to_string(), v.clone()]).collect();
-        if let (Verdict::Violates(names), "check") = (&gate.verdict, command.as_str()) {
-            // As `danger test`: the search goes on until each named claim is broken, or another is first.
-            let mut until = vec!["--".to_string(), "--until".to_string(), names.join(",")];
-            if at < child.len() {
-                until.remove(0);
-            }
-            child.extend(until);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(gates.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<_, String>>>> = (0..gates.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= gates.len() {
+                    break;
+                }
+                let gate = &gates[idx];
+                let mut child = args.clone();
+                let at = child.iter().position(|a| a == "--").unwrap_or(child.len());
+                let mut added: Vec<String> = gate.variants.iter().flat_map(|v| ["--variant".to_string(), v.clone()]).collect();
+                let has_until = child.get(at..).is_some_and(|rest| rest.iter().any(|a| a == "--until" || a.starts_with("--until=")));
+                if let (Verdict::Violates(names), "check") = (&gate.verdict, command.as_str()) {
+                    if !has_until {
+                        // As `danger test`: the search goes on until each named claim is broken, or another is first.
+                        let mut until = vec!["--".to_string(), "--until".to_string(), names.join(",")];
+                        if at < child.len() {
+                            until.remove(0);
+                        }
+                        child.extend(until);
+                    }
+                }
+                child.splice(at..at, added.drain(..));
+                let row = run_json(&child).map(|run| {
+                    let result = judge(&command, &gate.verdict, &run);
+                    let variants = format!("[{}]", gate.variants.join(", "));
+                    let states = run.json.get("states");
+                    let states = if let Json::Number(n) = states { format!(", {n} states") } else { String::new() };
+                    (gate.line, variants, gate.verdict.to_string(), result, run.code, states, run.args.join(" "))
+                });
+                *slots[idx].lock().unwrap() = Some(row);
+            });
         }
-        child.splice(at..at, added.drain(..));
-        let run = run_json(&child)?;
-        let result = judge(&command, &gate.verdict, &run);
-        let variants = format!("[{}]", gate.variants.join(", "));
-        let states = run.json.get("states");
-        let states = if let Json::Number(n) = states { format!(", {n} states") } else { String::new() };
-        if result.is_err() {
+    });
+    let mut rows = Vec::with_capacity(gates.len());
+    let mut failed = 0;
+    for slot in slots {
+        let row = slot.into_inner().unwrap().unwrap()?;
+        if row.3.is_err() {
             failed += 1;
         }
-        rows.push((gate.line, variants, gate.verdict.to_string(), result, run.code, states, run.args.join(" ")));
+        rows.push(row);
     }
     if json_out {
         let items: Vec<String> = rows

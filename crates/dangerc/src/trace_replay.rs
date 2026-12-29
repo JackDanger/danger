@@ -195,10 +195,18 @@ tuples!((0 A, 1 B), (0 A, 1 B, 2 C), (0 A, 1 B, 2 C, 3 D));
 
 /// The first place where `model` is not what the trace says, as `PATH: trace X, model Y`.
 fn differ(path: &str, trace: &Json, model: &Json) -> Option<String> {
-    let num = |n: &str| n.parse::<i128>().ok();
+    let same_num = |a: &str, b: &str| {
+        a.parse::<i128>().ok().zip(b.parse::<i128>().ok()).is_some_and(|(x, y)| x == y)
+            || a.parse::<u128>().ok().zip(b.parse::<u128>().ok()).is_some_and(|(x, y)| x == y)
+    };
+    let same_hex = |hex: &str, dec: &str| {
+        let h = &hex[2..];
+        i128::from_str_radix(h, 16).ok().zip(dec.parse::<i128>().ok()).is_some_and(|(x, y)| x == y)
+            || u128::from_str_radix(h, 16).ok().zip(dec.parse::<u128>().ok()).is_some_and(|(x, y)| x == y)
+    };
     match (trace, model) {
-        (Json::Num(a), Json::Num(b)) if num(a).is_some() && num(a) == num(b) => None,
-        (Json::Str(s), Json::Num(b)) if s.starts_with("0x") && i128::from_str_radix(&s[2..], 16).ok() == num(b) => None,
+        (Json::Num(a), Json::Num(b)) if same_num(a, b) => None,
+        (Json::Str(s), Json::Num(b)) if s.starts_with("0x") && same_hex(s, b) => None,
         (Json::Arr(a), Json::Arr(b)) => {
             if a.len() != b.len() { return Some(format!("{path}: the trace has {} items, the model {}", a.len(), b.len())); }
             a.iter().zip(b).enumerate().find_map(|(k, (x, y))| differ(&format!("{path}[{k}]"), x, y))
@@ -266,6 +274,55 @@ pub fn main() {
 }
 "##;
 
+/// Whether `tokens` is a type that the replayer's `J` trait implements.
+fn j_type(tokens: &[Token]) -> bool {
+    match tokens {
+        [] => false,
+        [t] => matches!(
+            t.text.as_str(),
+            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "bool"
+        ),
+        [a, b] if a.is("(") && b.is(")") => true,
+        [name, lt, inner @ .., gt] if (name.is("Vec") || name.is("Option")) && lt.is("<") && gt.is(">") => j_type(inner),
+        [open, inner @ .., close] if open.is("[") && close.is("]") => {
+            let mut depth = 0i32;
+            let semi = inner.iter().position(|t| {
+                match t.text.as_str() {
+                    "(" | "[" | "<" => depth += 1,
+                    ")" | "]" | ">" => depth -= 1,
+                    _ => {}
+                }
+                depth == 0 && t.is(";")
+            });
+            semi.is_some_and(|s| j_type(&inner[..s]) && !inner[s + 1..].is_empty())
+        }
+        [open, inner @ .., close] if open.is("(") && close.is(")") => {
+            let mut parts = Vec::new();
+            let mut depth = 0i32;
+            let mut start = 0;
+            for k in 0..=inner.len() {
+                let end = k == inner.len();
+                if !end {
+                    match inner[k].text.as_str() {
+                        "(" | "[" | "<" => depth += 1,
+                        ")" | "]" | ">" => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if end || (depth == 0 && inner[k].is(",")) {
+                    let part = &inner[start..k];
+                    start = k + 1;
+                    if !part.is_empty() {
+                        parts.push(part);
+                    }
+                }
+            }
+            (2..=4).contains(&parts.len()) && parts.into_iter().all(j_type)
+        }
+        _ => false,
+    }
+}
+
 /// `fn NAME(a: T, ..) -> R`: the types of a function's parameters and what it returns, when a trace
 /// can give each of them.
 fn signature(body: &[Token]) -> Option<(String, Vec<String>, String)> {
@@ -291,7 +348,7 @@ fn signature(body: &[Token]) -> Option<(String, Vec<String>, String)> {
     }
     let close = close?;
     let inside = &body[at + 3..close];
-    if inside.iter().any(|t| t.is("&") || t.is("&&") || t.is("impl") || t.is("self") || t.is("mut")) {
+    if inside.iter().any(|t| t.is("&") || t.is("&&") || t.is("impl") || t.is("self")) {
         return None;
     }
     let mut params = Vec::new();
@@ -313,11 +370,21 @@ fn signature(body: &[Token]) -> Option<(String, Vec<String>, String)> {
                 continue;
             }
             let colon = part.iter().position(|t| t.is(":"))?;
-            params.push(render(&part[colon + 1..]));
+            let ty = &part[colon + 1..];
+            if !j_type(ty) {
+                return None;
+            }
+            params.push(render(ty));
         }
     }
     let open = (close..body.len()).find(|&k| body[k].is("{") || body[k].is("where"))?;
-    let ret = if body.get(close + 1).is_some_and(|t| t.is("->")) { render(&body[close + 2..open]) } else { "()".to_string() };
+    let ret_tokens = if body.get(close + 1).is_some_and(|t| t.is("->")) { Some(&body[close + 2..open]) } else { None };
+    if let Some(rt) = ret_tokens {
+        if !j_type(rt) {
+            return None;
+        }
+    }
+    let ret = ret_tokens.map_or_else(|| "()".to_string(), render);
     Some((name, params, ret))
 }
 
@@ -442,11 +509,12 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let bin = dir.join(format!("replay-{}", &key[..16]));
     if !bin.exists() {
         // Named by what it holds and by this process, so that two replays at once build apart. Not after a dot, since rustc drops an extension.
-        let main = dir.join(format!("replay-{}.rs", &key[..16]));
-        let building = dir.join(format!("replay-{}-{}", &key[..16], std::process::id()));
+        let pid = std::process::id();
+        let main = dir.join(format!("replay-{}-{pid}.rs", &key[..16]));
+        let building = dir.join(format!("replay-{}-{pid}", &key[..16]));
         std::fs::write(&main, &text).map_err(|e| format!("cannot write {}: {e}", main.display()))?;
         let mut rustc = std::process::Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
-        rustc.args(["--edition", "2021", "-O", "-C", "overflow-checks=on", "-o"]).arg(&building).arg(&main);
+        rustc.args(["--edition", "2021", "-C", "overflow-checks=on", "-o"]).arg(&building).arg(&main);
         for v in &variants {
             rustc.args(["--cfg", &format!("feature=\"{v}\"")]);
         }
@@ -454,10 +522,14 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
         if !built.status.success() {
             return Err(format!("{file}: the replayer does not compile ({}): {}", main.display(), String::from_utf8_lossy(&built.stderr).lines().take(12).collect::<Vec<_>>().join("\n")));
         }
+        let _ = std::fs::remove_file(&main);
         std::fs::rename(&building, &bin).map_err(|e| format!("cannot move {} to {}: {e}", building.display(), bin.display()))?;
     }
     let ran = std::process::Command::new(&bin).arg(&trace).output().map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
-    let said = String::from_utf8_lossy(&ran.stdout).trim().to_string();
+    let mut said = String::from_utf8_lossy(&ran.stdout).trim().to_string();
+    if said.is_empty() && !ran.status.success() {
+        said = String::from_utf8_lossy(&ran.stderr).trim().to_string();
+    }
     let code = ran.status.code().unwrap_or(4);
     let code = if [0, 1, 4].contains(&code) { code } else { 4 };
     if json {

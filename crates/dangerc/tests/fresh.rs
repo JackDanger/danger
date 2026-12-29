@@ -19,20 +19,31 @@ fn run(args: &[&str]) -> (i32, String) {
 fn each_reuse_bug_breaks_panic_and_each_fix_passes() {
     let file = fixture("reuse.dg");
     let path = file.to_str().unwrap();
-    for (spec, bug, pool) in [
+    let cases = [
         ("ObjectKey", "key_by_x", "Key"),
         ("StatementId", "counter_resets", "Stmt"),
         ("Tombstone", "tomb_seven", "Tomb"),
         ("SnapshotPut", "put_over_held", "Obj"),
         ("MutationId", "glue_max", "Mut"),
-    ] {
-        let (code, text) = run(&["check", path, "--spec", spec, "--json"]);
-        assert_eq!(code, 0, "{spec}: {text}");
-        let (code, text) = run(&["check", path, "--spec", spec, "--variant", bug, "--json"]);
-        assert_eq!(code, 1, "{spec} {bug}: {text}");
-        assert!(text.contains(&format!("`{pool}` handle is still live or held")), "{spec} {bug}: {text}");
-        assert!(text.contains(r#""id":"panic","kind":"panic""#), "{spec} {bug}: {text}");
-    }
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(spec, bug, pool)| {
+                scope.spawn(move || {
+                    let (code, text) = run(&["check", path, "--spec", spec, "--json"]);
+                    assert_eq!(code, 0, "{spec}: {text}");
+                    let (code, text) = run(&["check", path, "--spec", spec, "--variant", bug, "--json"]);
+                    assert_eq!(code, 1, "{spec} {bug}: {text}");
+                    assert!(text.contains(&format!("`{pool}` handle is still live or held")), "{spec} {bug}: {text}");
+                    assert!(text.contains(r#""id":"panic","kind":"panic""#), "{spec} {bug}: {text}");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
     let (code, text) = run(&["test", path, "--brief"]);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("\"failed\":0"), "{text}");

@@ -57,25 +57,25 @@ fn is_trivially_false(tokens: &[Token]) -> bool {
     matches!(unwrapped(tokens), [t] if t.is("false"))
 }
 
+fn is_vacuous_temporal(formula: &Temporal) -> bool {
+    match formula {
+        Temporal::LeadsTo { p: lhs, q: rhs } => is_trivially_false(lhs) || is_trivially_true(rhs),
+        Temporal::Eventually { p: inner } | Temporal::AlwaysEventually { p: inner } | Temporal::EventuallyAlways { p: inner } => is_trivially_true(inner),
+        Temporal::Within { formula, .. } => is_vacuous_temporal(formula),
+    }
+}
+
 /// Warns on trivially true or vacuously satisfied claims (inspired by `apenugon/maraca`, Apache-2.0).
 fn vacuous_claims(program: &Program, out: &mut Vec<(u32, String)>) {
-    for c in program.invariants.iter().chain(&program.transitions).chain(&program.lemmas) {
+    let spec_claims = program.specs.iter().flat_map(|s| s.invariants.iter().chain(&s.lemmas));
+    for c in program.invariants.iter().chain(&program.transitions).chain(&program.lemmas).chain(spec_claims) {
         if is_trivially_true(&c.expr) {
             let line = c.expr.first().map_or(1, |t| t.line);
             out.push((line, format!("`{}` is vacuously true: it holds of every state and tests nothing", c.name)));
         }
     }
     for p in &program.properties {
-        let vacuous = match &p.formula {
-            Temporal::LeadsTo { p: lhs, q: rhs } => is_trivially_false(lhs) || is_trivially_true(rhs),
-            Temporal::Eventually { p: inner } | Temporal::AlwaysEventually { p: inner } | Temporal::EventuallyAlways { p: inner } => is_trivially_true(inner),
-            Temporal::Within { formula, .. } => match &**formula {
-                Temporal::LeadsTo { p: lhs, q: rhs } => is_trivially_false(lhs) || is_trivially_true(rhs),
-                Temporal::Eventually { p: inner } | Temporal::AlwaysEventually { p: inner } | Temporal::EventuallyAlways { p: inner } => is_trivially_true(inner),
-                _ => false,
-            },
-        };
-        if vacuous {
+        if is_vacuous_temporal(&p.formula) {
             let line = p.formula.parts().first().and_then(|t| t.first()).map_or(1, |t| t.line);
             out.push((line, format!("`{}` is vacuously true: it tests nothing", p.name)));
         }

@@ -506,26 +506,39 @@ pub(crate) fn audit_antt_text(rel: &Path, text: &str, out: &mut StaticAudit) {
     for (idx, raw) in text.lines().enumerate() {
         let line_no = (idx + 1) as u32;
         let mut stripped = String::with_capacity(raw.len());
-        let bytes = raw.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if block_depth == 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-                break;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'-' {
-                block_depth += 1;
-                i += 2;
+        let mut chars = raw.chars().peekable();
+        let mut in_string = false;
+        while let Some(c) = chars.next() {
+            if block_depth == 0 && in_string {
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == '"' {
+                    in_string = false;
+                    stripped.push(' ');
+                }
                 continue;
             }
-            if block_depth > 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'}' {
+            if block_depth == 0 && c == '"' {
+                in_string = true;
+                stripped.push(' ');
+                continue;
+            }
+            if block_depth == 0 && c == '-' && chars.peek() == Some(&'-') {
+                break;
+            }
+            if c == '{' && chars.peek() == Some(&'-') {
+                block_depth += 1;
+                chars.next();
+                continue;
+            }
+            if block_depth > 0 && c == '-' && chars.peek() == Some(&'}') {
                 block_depth -= 1;
-                i += 2;
+                chars.next();
                 continue;
             }
             if block_depth == 0 {
-                stripped.push(bytes[i] as char);
+                stripped.push(c);
             }
-            i += 1;
         }
         if has_word(&stripped, "axiom") {
             out.axioms.push((rel.to_path_buf(), line_no));
@@ -542,6 +555,21 @@ pub(crate) fn audit_antt_text(rel: &Path, text: &str, out: &mut StaticAudit) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_audit_handles_utf8_and_string_literals() {
+        let mut audit = StaticAudit::default();
+        let src = "\
+pub msg : String = \" {- not a block comment; axiom ? unproved \"
+-- UTF-8 symbols must stay intact
+pub thm : ∀ x → x ≡ x = ?
+axiom sneaking_after_string : Bool
+";
+        audit_antt_text(Path::new("Utf8.antt"), src, &mut audit);
+        assert_eq!(audit.holes, vec![(PathBuf::from("Utf8.antt"), 3)]);
+        assert_eq!(audit.axioms, vec![(PathBuf::from("Utf8.antt"), 4)]);
+        assert!(audit.unproved.is_empty());
+    }
 
     #[test]
     fn static_audit_detects_axioms_holes_and_unproved_ignoring_comments() {

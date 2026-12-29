@@ -93,7 +93,12 @@ fn parse(tokens: &[Token], start: usize) -> Result<(Names, usize)> {
     let mut at = start + 4;
     let mut prefix = name.to_uppercase();
     if tokens.get(at).is_some_and(|t| t.is("as")) {
-        prefix = tokens.get(at + 1).filter(|t| t.is_ident()).ok_or_else(|| Error::at(line, format!("`names {name}: {ty} as PREFIX`: the prefix is a name")))?.text.clone();
+        prefix = tokens
+            .get(at + 1)
+            .filter(|t| t.is_ident())
+            .ok_or_else(|| Error::at(line, format!("`names {name}: {ty} as PREFIX`: the prefix is a name")))?
+            .text
+            .to_uppercase();
         at += 2;
     }
     if !tokens.get(at).is_some_and(|t| t.is("{")) {
@@ -136,6 +141,15 @@ fn parse(tokens: &[Token], start: usize) -> Result<(Names, usize)> {
     }
     if entries.is_empty() {
         return Err(Error::at(line, format!("`names {name}` has no names")));
+    }
+    let max_count: u64 = match ty.as_str() {
+        "u8" => u8::MAX as u64,
+        "u16" => u16::MAX as u64,
+        "u32" => u32::MAX as u64,
+        _ => u64::MAX,
+    };
+    if (entries.len() as u64) > max_count {
+        return Err(Error::at(line, format!("`names {name}: {ty}` has {} entries, so `{prefix}_COUNT` does not fit in {ty}", entries.len())));
     }
     Ok((Names { name, ty, prefix, entries, line }, at))
 }

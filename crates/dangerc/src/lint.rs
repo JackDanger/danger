@@ -139,8 +139,8 @@ impl Eval<'_> {
                 "|" => left | right,
                 "^" => left ^ right,
                 "&" => left & right,
-                "<<" => left.checked_shl(right as u32)?,
-                ">>" => left.checked_shr(right as u32)?,
+                "<<" => left.checked_shl(u32::try_from(right).ok()?)?,
+                ">>" => left.checked_shr(u32::try_from(right).ok()?)?,
                 "+" => left.checked_add(right)?,
                 "-" => left.checked_sub(right)?,
                 "*" => left.checked_mul(right)?,
@@ -183,8 +183,11 @@ impl Eval<'_> {
         };
         while self.peek() == Some("as") {
             self.at += 2;
-            if self.tokens.get(self.at - 1).is_some_and(|t| t.is("u32")) {
-                v &= u32::MAX as u64;
+            match self.tokens.get(self.at - 1).map(|t| t.text.as_str()) {
+                Some("u8") => v &= u8::MAX as u64,
+                Some("u16") => v &= u16::MAX as u64,
+                Some("u32") => v &= u32::MAX as u64,
+                _ => {}
             }
         }
         Some(v)
@@ -215,7 +218,7 @@ pub(crate) fn consts(tokens: &[Token]) -> Vec<(String, Vec<Token>, u32)> {
 /// one that names a later one), with `over` in place of the program's own values.
 pub(crate) fn values(items: &[(String, Vec<Token>, u32)], over: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
     let mut env: BTreeMap<String, u64> = over.clone();
-    for _ in 0..4 {
+    loop {
         let before = env.len();
         for (name, expr, _) in items {
             if over.contains_key(name) || env.contains_key(name) {
@@ -235,14 +238,48 @@ pub(crate) fn values(items: &[(String, Vec<Token>, u32)], over: &BTreeMap<String
 /// The shape parameters of a program: its `shape` items, the constants that `prod` (a file of
 /// `const`s) gives other values, and every constant computed from one.
 pub fn shapes(program: &Program, tokens: &[Token], prod: Option<&[Token]>) -> Result<Vec<Shape>> {
-    let items = consts(tokens);
+    let mut items = consts(tokens);
+    let mut seen: BTreeSet<String> = items.iter().map(|(n, _, _)| n.clone()).collect();
+    for p in &program.params {
+        if seen.insert(p.name.clone()) {
+            items.push((p.name.clone(), p.value.clone(), p.line));
+        }
+    }
     let model = values(&items, &BTreeMap::new());
     let mut over: BTreeMap<String, u64> = BTreeMap::new();
     let mut declared: BTreeSet<String> = BTreeSet::new();
-    for (name, bound) in &program.shapes {
-        let v = Eval::of(bound, &model).ok_or_else(|| Error::at(bound.first().map_or(0, |t| t.line), format!("`shape {name}`: its `prod` bound is no constant")))?;
-        over.insert(name.clone(), v);
-        declared.insert(name.clone());
+    // Evaluate `shape` prod bounds against `prod` values as they become known, falling back to `model`.
+    let mut pending: Vec<&(String, Vec<Token>)> = program.shapes.iter().collect();
+    loop {
+        let mut prod_env = model.clone();
+        prod_env.extend(over.iter().map(|(k, &v)| (k.clone(), v)));
+        let before = over.len();
+        let mut next_pending = Vec::new();
+        for s in pending {
+            let (name, bound) = s;
+            let names_pending = bound.iter().any(|t| t.is_ident() && !over.contains_key(&t.text) && program.shapes.iter().any(|(n, _)| n == &t.text && n != name));
+            if names_pending {
+                next_pending.push(s);
+                continue;
+            }
+            let v = Eval::of(bound, &prod_env).ok_or_else(|| Error::at(bound.first().map_or(0, |t| t.line), format!("`shape {name}`: its `prod` bound is no constant")))?;
+            over.insert(name.clone(), v);
+            declared.insert(name.clone());
+        }
+        if next_pending.is_empty() {
+            break;
+        }
+        if over.len() == before {
+            let mut prod_env = model.clone();
+            prod_env.extend(over.iter().map(|(k, &v)| (k.clone(), v)));
+            for (name, bound) in next_pending {
+                let v = Eval::of(bound, &prod_env).ok_or_else(|| Error::at(bound.first().map_or(0, |t| t.line), format!("`shape {name}`: its `prod` bound is no constant")))?;
+                over.insert(name.clone(), v);
+                declared.insert(name.clone());
+            }
+            break;
+        }
+        pending = next_pending;
     }
     if let Some(prod) = prod {
         let theirs = consts(prod);
@@ -343,26 +380,30 @@ impl Linter<'_> {
                 let start = k.checked_sub(1).and_then(|j| literal(&body[j])).filter(|_| k >= 2 && !body[k - 2].is(".")).unwrap_or(0);
                 let start = if k >= 1 && literal(&body[k - 1]).is_none() { None } else { Some(start) };
                 let value = literal(end).or_else(|| self.plain.get(&end.text).copied().filter(|_| end.is_ident()));
-                let Some(value) = value else { continue };
-                let value = value + u64::from(inclusive);
+                let Some(value) = value.and_then(|v| v.checked_add(u64::from(inclusive))) else { continue };
                 let count = start.and_then(|s| value.checked_sub(s));
                 let what = if end.is_ident() { format!("the range's end `{}` ({value}), a constant that is no shape parameter,", end.text) } else { format!("the range's end {value}") };
                 self.bound(end.line, &what, value, count);
             }
             if matches!(t.text.as_str(), "<" | "<=" | ">" | ">=") && t.kind == Kind::Punct {
-                let (lit, other) = if matches!(t.text.as_str(), "<" | "<=") { (body.get(k + 1), k.checked_sub(1).map(|j| &body[j])) } else { (k.checked_sub(1).map(|j| &body[j]), body.get(k + 1)) };
-                let (Some(lit), Some(other)) = (lit, other) else { continue };
+                let const_val = |tok: &Token| literal(tok).or_else(|| self.plain.get(&tok.text).copied().filter(|_| tok.is_ident()));
+                let left = k.checked_sub(1).map(|j| &body[j]);
+                let right = body.get(k + 1);
+                let (lit, other, lit_right, next) = match (left, right) {
+                    (Some(l), Some(r)) if const_val(r).is_some() => (r, l, true, body.get(k + 2)),
+                    (Some(l), Some(r)) if const_val(l).is_some() => (l, r, false, k.checked_sub(2).map(|j| &body[j])),
+                    _ => continue,
+                };
                 // `x < 5` alone, not `x < 5 + k` or a generic `Vec<u8>`.
-                let next = if matches!(t.text.as_str(), "<" | "<=") { body.get(k + 2) } else { k.checked_sub(2).map(|j| &body[j]) };
                 if next.is_some_and(|n| matches!(n.text.as_str(), "+" | "-" | "*" | "/" | "<<" | "as" | "." | "(" | "::")) {
                     continue;
                 }
                 if !(other.is_ident() || other.is(")") || other.is("]")) || other.is("as") {
                     continue;
                 }
-                let value = literal(lit).or_else(|| self.plain.get(&lit.text).copied().filter(|_| lit.is_ident()));
-                let Some(value) = value else { continue };
-                let value = value + u64::from(t.is("<=") || t.is(">="));
+                let Some(raw) = const_val(lit) else { continue };
+                let bump = if lit_right { t.is("<=") || t.is(">") } else { t.is(">=") || t.is("<") };
+                let Some(value) = raw.checked_add(u64::from(bump)) else { continue };
                 let what = if lit.is_ident() { format!("the bound `{}` ({value}), a constant that is no shape parameter,", lit.text) } else { format!("the bound {}", lit.text) };
                 self.bound(lit.line, &what, value, None);
             }
@@ -401,8 +442,8 @@ impl Linter<'_> {
                 let Some(value) = literal(lit) else { continue };
                 let how = match op.text.as_str() {
                     "<" => Some(("is capped at", value)),
-                    "<=" => Some(("is capped at", value + 1)),
-                    "&" if (value + 1).is_power_of_two() => Some(("wraps at", value + 1)),
+                    "<=" => value.checked_add(1).map(|v| ("is capped at", v)),
+                    "&" => value.checked_add(1).filter(|v| v.is_power_of_two()).map(|v| ("wraps at", v)),
                     "%" => Some(("wraps at", value)),
                     _ => None,
                 };
@@ -424,6 +465,16 @@ impl Linter<'_> {
 
     /// `sentinel`: a bound that starts at the maximum and is lowered only under a condition.
     fn sentinels(&mut self, body: &[Token]) {
+        let mut depths = Vec::with_capacity(body.len());
+        let mut d = 0i64;
+        for t in body {
+            depths.push(d);
+            if t.is("{") {
+                d += 1;
+            } else if t.is("}") {
+                d -= 1;
+            }
+        }
         let max_at = |j: usize| {
             let t = &body[j];
             (t.is_ident() && body.get(j + 1).is_some_and(|n| n.is("::")) && body.get(j + 2).is_some_and(|n| n.is("MAX")))
@@ -439,12 +490,11 @@ impl Linter<'_> {
             let Some(name) = typed.or_else(|| k.checked_sub(1).map(|j| &body[j]).filter(|n| n.is_ident())) else {
                 continue;
             };
-            let depth_at = |at: usize| body[..at].iter().filter(|t| t.is("{")).count() as i64 - body[..at].iter().filter(|t| t.is("}")).count() as i64;
-            let here = depth_at(k);
+            let here = depths[k];
             let later = &body[k + 1..];
             let assigned: Vec<usize> = (0..later.len()).filter(|&j| later[j].text == name.text && later.get(j + 1).is_some_and(|n| n.is("="))).map(|j| k + 1 + j).collect();
             let bounds = (0..later.len()).any(|j| later[j].text == name.text && j > 0 && (later[j - 1].is("<") || later[j - 1].is("<=")));
-            let guarded = !assigned.is_empty() && assigned.iter().all(|&a| depth_at(a) > here && (k..a).any(|b| body[b].is("if")));
+            let guarded = !assigned.is_empty() && assigned.iter().all(|&a| depths[a] > here && (k..a).any(|b| body[b].is("if")));
             if bounds && guarded {
                 self.report(
                     name.line,

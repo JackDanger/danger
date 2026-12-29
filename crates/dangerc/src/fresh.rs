@@ -40,7 +40,7 @@ fn tok(kind: Kind, text: &str, line: u32) -> Token {
 /// The length tokens of an array variable `NAME: [T; LEN]` declared anywhere in `tokens`.
 fn array_len(tokens: &[Token], name: &str) -> Option<Vec<Token>> {
     (0..tokens.len().saturating_sub(3)).find_map(|i| {
-        let decl = i > 0 && matches!(tokens[i - 1].text.as_str(), "var" | "shared" | "aux" | "mut" | "let");
+        let decl = i > 0 && matches!(tokens[i - 1].text.as_str(), "var" | "shared" | "atomic" | "aux" | "mut" | "let");
         if !(decl && tokens[i].is_ident() && tokens[i].text == name && tokens[i + 1].is(":")) {
             return None;
         }
@@ -119,9 +119,18 @@ fn parse(tokens: &[Token], at: usize) -> Result<(Pool, usize)> {
         return Err(usage("name at least one place"));
     }
     if let Some(except) = except {
+        if except.is_empty() {
+            return Err(usage("`except` takes a value, such as `except 0`"));
+        }
         // `except V`: V is no handle, and is free whatever holds it.
         let mut guarded = crate::lexer::lex("fresh_handle != ")?;
-        guarded.extend(except);
+        if except.len() > 1 {
+            guarded.push(tok(Kind::Punct, "(", line));
+            guarded.extend(except);
+            guarded.push(tok(Kind::Punct, ")", line));
+        } else {
+            guarded.extend(except);
+        }
         guarded.push(tok(Kind::Punct, "&&", line));
         guarded.push(tok(Kind::Punct, "(", line));
         guarded.extend(busy);

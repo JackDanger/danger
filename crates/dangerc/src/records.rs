@@ -263,14 +263,19 @@ fn parse_record(tokens: &[Token], start: usize, codes: &[crate::codes::Codes]) -
         } else {
             next_bit
         };
-        if shift + bits > width {
-            return Err(Error::at(fline, format!("`{name}.{fname}` takes bits {shift}..{} of a {word}, which has {width}", shift + bits)));
+        let end_bit = shift.checked_add(bits);
+        if end_bit.is_none_or(|e| e > width) {
+            return Err(Error::at(
+                fline,
+                format!("`{name}.{fname}` takes bits {shift}..{} of a {word}, which has {width}", (shift as u64) + (bits as u64)),
+            ));
         }
-        if let Some((s, b, other)) = taken.iter().find(|(s, b, _)| shift < s + b && *s < shift + bits) {
-            return Err(Error::at(fline, format!("`{name}.{fname}` (bits {shift}..{}) overlaps `{other}` (bits {s}..{})", shift + bits, s + b)));
+        let end_bit = end_bit.unwrap();
+        if let Some((s, b, other)) = taken.iter().find(|(s, b, _)| shift < s + b && *s < end_bit) {
+            return Err(Error::at(fline, format!("`{name}.{fname}` (bits {shift}..{end_bit}) overlaps `{other}` (bits {s}..{})", s + b)));
         }
         taken.push((shift, bits, fname.clone()));
-        next_bit = shift + bits;
+        next_bit = end_bit;
         if fname != "_" {
             if fields.iter().any(|f| f.name == fname) {
                 return Err(Error::at(fline, format!("`{name}` has two fields named `{fname}`")));

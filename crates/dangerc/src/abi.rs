@@ -75,8 +75,11 @@ fn token(kind: Kind, text: &str) -> Token {
 fn collect(program: &Program, prod: Option<&[Token]>) -> crate::diag::Result<Abi> {
     let (consts, fns) = generated(program);
     let mut found: Vec<Constant> = Vec::new();
+    let mut all_consts: Vec<Constant> = Vec::new();
     for p in &program.params {
-        found.push(Constant { name: p.name.clone(), ty: render(&p.ty), expr: p.value.clone() });
+        let c = Constant { name: p.name.clone(), ty: render(&p.ty), expr: p.value.clone() };
+        all_consts.push(Constant { name: c.name.clone(), ty: c.ty.clone(), expr: c.expr.clone() });
+        found.push(c);
     }
     let mut functions = Vec::new();
     for item in &program.rust_items {
@@ -85,8 +88,13 @@ fn collect(program: &Program, prod: Option<&[Token]>) -> crate::diag::Result<Abi
         }
         match item.keyword.as_str() {
             "const" => {
-                if let Some(c) = constant(&item.body).filter(|c| !consts.contains(&c.name)) {
-                    found.push(c);
+                if let Some(c) = constant(&item.body) {
+                    if !consts.contains(&c.name) {
+                        all_consts.push(Constant { name: c.name.clone(), ty: c.ty.clone(), expr: c.expr.clone() });
+                        found.push(c);
+                    } else {
+                        all_consts.push(c);
+                    }
                 }
             }
             "fn" if !item.inlined => {
@@ -97,9 +105,9 @@ fn collect(program: &Program, prod: Option<&[Token]>) -> crate::diag::Result<Abi
             _ => {}
         }
     }
-    // The constants as one stream of items, for the evaluator that `danger lint` uses.
+    // All constants (including generated `codes`/`names`/`record` constants) as one stream for evaluation.
     let mut tokens = Vec::new();
-    for c in &found {
+    for c in &all_consts {
         tokens.push(token(Kind::Ident, "const"));
         tokens.push(token(Kind::Ident, &c.name));
         tokens.push(token(Kind::Punct, ":"));
