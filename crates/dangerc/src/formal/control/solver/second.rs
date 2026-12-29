@@ -76,16 +76,30 @@ impl Second {
         Ok(Second { program: Path::new(path).into(), ways, name })
     }
 
-    /// `sat`, `unsat`, or why there is no answer.
-    fn answer(&self, question: &str) -> Result<String, String> {
+    /// `sat`, `unsat`, or why there is no answer, and whether the linear-integer abstraction
+    /// (`whole::read`) was used to settle a symbolic-division query.
+    fn answer(&self, question: &str) -> (Result<String, String>, bool) {
         let mut last = Err("it was never asked".to_owned());
-        for (args, seconds) in self.ways {
+        let mut tried_whole = false;
+        for (index, (args, seconds)) in self.ways.iter().enumerate() {
             last = self.ask(question, args, Duration::from_secs(*seconds));
             if matches!(last.as_deref(), Ok("sat" | "unsat")) {
-                break;
+                return (last, false);
+            }
+            // Symbolic 64-bit bitvector division/remainder stalls both bit-blasting and NIA in
+            // cvc5. Try the sound QF_ALIA over-approximation from `whole::read` right after the
+            // first fast raw-BV attempt: `unsat` on the over-approximation soundly implies `unsat`
+            // on the raw query, while `sat` may be spurious and is never treated as a contradiction.
+            if index == 0 && !tried_whole && (question.contains("(bvurem ") || question.contains("(bvudiv ")) {
+                tried_whole = true;
+                if let Some(whole) = super::whole::read(question).filter(|w| w.divides) {
+                    if self.ask(&whole.script, args, Duration::from_secs(20)).as_deref() == Ok("unsat") {
+                        return (Ok("unsat".to_owned()), true);
+                    }
+                }
             }
         }
-        last
+        (last, false)
     }
 
     fn ask(&self, question: &str, args: &[&str], most: Duration) -> Result<String, String> {
@@ -132,10 +146,14 @@ impl Second {
             for _ in 0..WORKERS {
                 scope.spawn(|| {
                     while let Some(question) = all.get(next.fetch_add(1, Relaxed)) {
-                        let answer = self.answer(question);
+                        let (answer, abstracted) = self.answer(question);
                         let mut found = found.lock().unwrap();
                         match answer.as_deref() {
-                            Ok("unsat") => {}
+                            Ok("unsat") => {
+                                if abstracted {
+                                    found.abstracted += 1;
+                                }
+                            }
                             Ok("sat") => found.against.push(question.clone()),
                             Ok(other) => found.open.push((question.clone(), format!("it answers {other}"))),
                             Err(why) => found.open.push((question.clone(), why.clone())),
@@ -151,6 +169,8 @@ impl Second {
 #[derive(Default)]
 pub struct Replayed {
     pub asked: usize,
+    /// Questions confirmed via the sound QF_ALIA linear-integer abstraction (`whole::read`).
+    pub abstracted: usize,
     /// The questions that it answers `sat`.
     pub against: Vec<String>,
     /// Those that it does not answer, and why.
@@ -165,5 +185,13 @@ mod tests {
     fn a_question_keeps_only_what_is_still_open() {
         let script = "(set-option :smt.core.minimize true)\n(declare-const a Bool)\n(push)\n(assert a)\n(push)\n(assert (not a))\n(pop)\n(pop)\n(push)\n(assert (or a a))\n";
         assert_eq!(standing(script), "(declare-const a Bool)\n(assert (or a a))\n");
+    }
+
+    #[test]
+    fn whole_abstraction_is_produced_for_symbolic_64bit_remainder() {
+        let script = "(declare-const pos (_ BitVec 64))\n(declare-const cap (_ BitVec 64))\n(assert (bvult (_ bv1 64) cap))\n(assert (bvule cap (bvurem pos cap)))\n";
+        let whole = super::super::whole::read(script).expect("symbolic bvurem should lower to QF_ALIA");
+        assert!(whole.divides, "64-bit symbolic remainder should mark divides=true");
+        assert!(whole.script.contains("(< "), "linear-integer abstraction should bound remainder below divisor");
     }
 }

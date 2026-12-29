@@ -210,9 +210,6 @@ Where one does not hold yet, the gap is a request below.
 - **Check a saved proof about messages in seconds.** `danger prove --check` took 25 s for
   `examples/two_phase_commit.dg` and 52 s for `examples/termination.dg`, where the full search took 84 s
   and 66 s, on a busy machine. Done when a query encodes only the messages that its step sends or reads.
-- **Confirm `mpmc_queue` with cvc5.** `danger prove examples/mpmc_queue.dg --check --solver cvc5` confirms 325 of
-  its 336 questions, and 11 of them, which divide by a param, get no answer in a minute. The other
-  examples with a saved proof are confirmed whole.
 - **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
   number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
   of `mutex` is 4.4 s of it. Done when the first run takes 2 s.

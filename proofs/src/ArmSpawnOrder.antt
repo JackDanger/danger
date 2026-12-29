@@ -1,0 +1,79 @@
+-- AArch64 thread-spawn ordering and dependency-cycle freedom.
+--
+-- Adapted from the ARM64 ordering proof architecture in `punnerud/rattle-mpe`
+-- (`rattle/compiler/backend/arm64/order/`: `Graph.antt`, `GatedRun.antt`,
+-- `Handed.antt`, `Example.antt`, Apache-2.0).
+--
+-- Proves two properties for Danger's AArch64 runtime and memory-model layer:
+-- 1. `child_cannot_read_stale_before_parent_store`: when thread spawn is gated
+--    by a barrier (`dmb ish` before `pthread_create`/`clone`), every parent plain
+--    store before the spawn gate is observed-before every child access, so no
+--    child load can read a write coherence-before that parent store.
+-- 2. `never_from_nothing`: when load-to-store dependencies (`addr`/`data`/`ctrl`)
+--    and external reads-from are both in `ob`, no out-of-thin-air `dep ∪ rfe`
+--    cycle can occur.
+
+from Prim.Native.Nat use ℕ
+from danger_proofs.AcquireOrder use Plus, more, one, widen
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use subst, ◌≡◌
+
+pub record SpawnExecution : Type 1 where
+  thread : ℕ → ℕ
+  po : ℕ → ℕ → Type 0
+  ob : ℕ → ℕ → Type 0
+  rf : ℕ → ℕ → Type 0
+  fr : ℕ → ℕ → Type 0
+  dep : ℕ → ℕ → Type 0
+  -- A gated spawn edge from the parent's pre-spawn barrier to the child's entry event.
+  spawn : ℕ → ℕ → Type 0
+  po_transitive : (a b c : ℕ) → po a b → po b c → po a c
+  -- `dmb ish` orders every prior parent access before the spawn gate.
+  before_spawn_gate : (w g c : ℕ) → po w g → spawn g c → ob w g
+  -- The OS spawn handoff orders the spawn gate before the child's entry event.
+  spawn_is_observed : (g c : ℕ) → spawn g c → ob g c
+  -- Child accesses follow the child's entry event in observed-before.
+  after_child_entry : (g c r : ℕ) → spawn g c → po c r → ob c r
+  -- External from-reads (`fre`) is in observed-before on AArch64.
+  external_fr_is_observed : (r w : ℕ) → fr r w → thread r ≢ thread w → ob r w
+  -- External reads-from (`rfe`) is in observed-before on AArch64.
+  external_rf_is_observed : (w r : ℕ) → rf w r → thread w ≢ thread r → ob w r
+  -- Load-to-store dependencies (`addr`, `data`, `ctrl; [W]`) are in observed-before.
+  dep_is_observed : (r w : ℕ) → dep r w → ob r w
+  observed_before_is_acyclic : (a : ℕ) → Plus ob a a → ⊥
+
+mod _ (x : SpawnExecution) where
+
+  abbrev pub PoOrSame : ℕ → ℕ → Type 0
+  PoOrSame a b = (a ≡ b) ⊎ x.po a b
+
+  pub parent_store_observed_by_child :
+      (w g c r : ℕ) → x.po w g → x.spawn g c → PoOrSame c r → Plus x.ob w r
+  parent_store_observed_by_child w g c r wg sp (inl same) =
+      subst (λ s. Plus x.ob w s) same
+        (more (one (x.before_spawn_gate w g c wg sp)) (x.spawn_is_observed g c sp))
+  parent_store_observed_by_child w g c r wg sp (inr cr) =
+      more
+        (more (one (x.before_spawn_gate w g c wg sp)) (x.spawn_is_observed g c sp))
+        (x.after_child_entry g c r sp cr)
+
+  pub child_cannot_read_stale_before_parent_store :
+      (w g c r : ℕ) → x.po w g → x.spawn g c → PoOrSame c r →
+      x.fr r w → x.thread r ≢ x.thread w → ⊥
+  child_cannot_read_stale_before_parent_store w g c r wg sp cr stale apart =
+      x.observed_before_is_acyclic w
+        (more (parent_store_observed_by_child w g c r wg sp cr)
+          (x.external_fr_is_observed r w stale apart))
+
+  pub data DepOrRfe : ℕ → ℕ → Type 0 where
+    by_dep : {a b : ℕ} → x.dep a b → DepOrRfe a b
+    by_rfe : {a b : ℕ} → x.rf a b → x.thread a ≢ x.thread b → DepOrRfe a b
+
+  dep_or_rfe_in_ob : (a b : ℕ) → DepOrRfe a b → x.ob a b
+  dep_or_rfe_in_ob a b (by_dep d) = x.dep_is_observed a b d
+  dep_or_rfe_in_ob a b (by_rfe r apart) = x.external_rf_is_observed a b r apart
+
+  -- No out-of-thin-air cycle of dependencies and external reads-from can occur.
+  pub never_from_nothing : (a : ℕ) → Plus DepOrRfe a a → ⊥
+  never_from_nothing a cycle =
+      x.observed_before_is_acyclic a (widen DepOrRfe x.ob dep_or_rfe_in_ob a a cycle)

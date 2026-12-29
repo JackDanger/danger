@@ -534,7 +534,7 @@ fn unsettled(out: Answer, report: Report, headline: &str) -> Answer {
 
 /// Counts a proof only if `second` answers every question that it rests on as z3 did.
 fn agreed(out: &mut Answer, second: &Second) {
-    let Replayed { asked, against, open } = second.replay();
+    let Replayed { asked, abstracted, against, open } = second.replay();
     let first = super::solver();
     if asked == 0 {
         out.notes.push(format!("the proof asks no solver anything, so {} had nothing to replay", second.name));
@@ -551,6 +551,8 @@ fn agreed(out: &mut Answer, second: &Second) {
         (out.code, out.saved) = (UNDECIDED, Some("not_replayed"));
         out.headline = format!("{name} does not confirm {} of {asked} questions: {why}{kept}", open.len());
         out.next = None;
+    } else if abstracted > 0 {
+        out.notes.push(format!("{name} agrees with {first} on all {asked} questions that the proof rests on ({abstracted} via linear-integer abstraction)"));
     } else {
         out.notes.push(format!("{name} agrees with {first} on all {asked} questions that the proof rests on"));
     }

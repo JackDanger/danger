@@ -120,7 +120,7 @@ fn collect(node: &Json, fallback_file: Option<&str>, out: &mut Summary) {
                 out.broken += 1;
                 let mut msg = format!("claim `{id}` broken: {reason}");
                 if let Some(trace) = claim.get("trace").str().filter(|t| !t.is_empty()) {
-                    msg.push_str("\n");
+                    msg.push('\n');
                     msg.push_str(trace);
                 }
                 out.results.push(ResultItem { rule: "danger/claim-broken", level: "error", message: msg, file: claim_file, line });
