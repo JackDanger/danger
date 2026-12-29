@@ -139,7 +139,11 @@ pub(crate) fn distinct(program: &Program) -> Result<()> {
     }
     for expect in &program.expectations {
         for verdict in [Some(&expect.verdict), expect.local_verdict.as_ref()].into_iter().flatten() {
-            let Verdict::Proved { claim, given } = verdict else { continue };
+            let (claim, given): (&String, &[String]) = match verdict {
+                Verdict::Proved { claim, given } => (claim, given),
+                Verdict::Unproved(claim) => (claim, &[]),
+                _ => continue,
+            };
             // A claim of a spec, which `danger test` proves of that spec.
             let of_spec = |id: &str| program.specs.iter().any(|s| s.invariants.iter().chain(&s.lemmas).any(|i| i.name == id));
             if let Some(unknown) = [claim].into_iter().chain(given).find(|id| !claims.iter().any(|c| c.id == **id) && !of_spec(id)) {
@@ -311,6 +315,13 @@ impl Report {
             Status::Proved { given, .. } => Some(given),
             _ => None,
         })
+    }
+
+    /// Whether the claim has no proof, and the prover failed to prove it or a run breaks it: what
+    /// `expect [BUG] => unproved CLAIM;` asks.
+    pub(crate) fn refuted(&self, id: &str) -> bool {
+        let answers = self.claims.answers(id);
+        self.proofs(id).next().is_none() && answers.iter().any(|c| matches!(c.status, Status::Unproved { .. } | Status::Broken { .. }))
     }
 
     /// The claims that a run breaks.

@@ -248,7 +248,7 @@ fn local(
     // There is nothing to find past the failures that a case expects.
     match &case.expected {
         _ if inv.trace.is_some() => {}
-        Verdict::Pass | Verdict::Proved { .. } => {}
+        Verdict::Pass | Verdict::Proved { .. } | Verdict::Unproved(_) => {}
         Verdict::Violates(names) => {
             cmd.args(["--until", &names.join(",")]);
         }

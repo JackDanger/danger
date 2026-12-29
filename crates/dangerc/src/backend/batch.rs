@@ -74,7 +74,7 @@ impl BuildHost {
         writeln!(setup, "danger_check() {{\n{run}\n}}").unwrap();
         for (index, case) in cases.iter().enumerate() {
             let until = match &case.expected {
-                Verdict::Pass | Verdict::Proved { .. } => String::new(),
+                Verdict::Pass | Verdict::Proved { .. } | Verdict::Unproved(_) => String::new(),
                 Verdict::Violates(names) => names.join(","),
                 other => other.to_string(),
             };

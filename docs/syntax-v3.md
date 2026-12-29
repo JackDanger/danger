@@ -121,9 +121,11 @@ refines     := "refines" IDENT "{" IDENT ":" expr {"," IDENT ":" expr} [","] "}"
 monitor     := "monitor" IDENT "observes" type "{" {mvar | state} "}"
 
 model       := "model" [IDENT] "{" {IDENT "=" expr ";" | "constraint" expr ";"} "}"
-expect      := "expect" "[" [IDENT {"," IDENT}] "]" ["model" IDENT] "=>" verdict ";"
+expect      := "expect" "[" [IDENT {"," IDENT}] "]" ["model" IDENT] ["spec" IDENT] "=>" verdict ";"
 accept      := "accept" IDENT ":" STRING ";"
-verdict     := "proved" IDENT ["given" IDENT {"," IDENT}] | "pass" | "violates" IDENT {"," IDENT} | "assertion" | "deadlock" | "race" | "leak"
+verdict     := "proved" claim ["given" IDENT {"," IDENT}] | "unproved" claim | "pass" | "violates" claim {"," claim}
+             | "assertion" | "deadlock" | "race" | "leak"
+claim       := IDENT | IDENT "." IDENT                                (a claim, or SPEC.CLAIM)
 
 clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "total_if" antt | ..
 ```

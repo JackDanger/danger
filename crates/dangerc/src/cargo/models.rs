@@ -55,7 +55,7 @@ pub(crate) fn default_for<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> E
 /// checker cannot run goes to a configured MIR explorer.
 pub(crate) fn explorer_for(inv: &Invocation, path: &Path) -> Explorer {
     let chosen = explorer(inv);
-    const LOCAL: &[&str] = &["--max-states", "--no-liveness", "--no-symmetry", "--allow-slow-storage", "--first-failure", "--every-failure", "--fine", "--trace"];
+    const LOCAL: &[&str] = &["--max-states", "--no-liveness", "--no-symmetry", "--allow-slow-storage", "--first-failure", "--every-failure", "--strict-vacuity", "--fine", "--trace"];
     let of_mir = |option: &String| option.starts_with("--") && !LOCAL.contains(&option.as_str());
     let asked = inv.explorer.is_some() || needs_target(inv) || inv.passthrough.iter().any(of_mir);
     let alone = || Source::load(path).is_ok_and(|s| crate::covered::stands_alone(&s.program, &s.file, &s.text));

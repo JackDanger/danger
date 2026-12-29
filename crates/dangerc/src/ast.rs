@@ -431,9 +431,25 @@ pub enum Verdict {
     Barrier,
     /// A proof of one claim that rests on the claims `given` and no other.
     Proved { claim: String, given: Vec<String> },
+    /// `unproved CLAIM`: the prover does not prove the claim, as a variant with a bug in it must not.
+    Unproved(String),
 }
 
 impl Verdict {
+    /// Whether the prover, not a search, decides this verdict.
+    pub fn proves(&self) -> bool {
+        matches!(self, Verdict::Proved { .. } | Verdict::Unproved(_))
+    }
+
+    /// Every claim the verdict names.
+    pub fn named(&self) -> Vec<&String> {
+        match self {
+            Verdict::Violates(names) => names.iter().collect(),
+            Verdict::Proved { claim, .. } | Verdict::Unproved(claim) => vec![claim],
+            _ => Vec::new(),
+        }
+    }
+
     /// The claims that a `violates` names.
     pub fn violated(&self) -> impl Iterator<Item = &String> {
         let names: &[String] = if let Verdict::Violates(names) = self { names } else { &[] };
@@ -453,6 +469,7 @@ impl std::fmt::Display for Verdict {
             Verdict::Barrier => write!(f, "barrier"),
             Verdict::Proved { claim, given } if given.is_empty() => write!(f, "proved {claim}"),
             Verdict::Proved { claim, given } => write!(f, "proved {claim} given {}", given.join(", ")),
+            Verdict::Unproved(claim) => write!(f, "unproved {claim}"),
         }
     }
 }
@@ -470,6 +487,9 @@ pub struct Acceptance {
 pub struct Expectation {
     pub variants: Vec<String>,
     pub model: Option<String>,
+    /// The spec whose claims the verdict names: `violates Engine.acked`, or a name that only one
+    /// spec declares. None for the program's own claims.
+    pub spec: Option<String>,
     pub verdict: Verdict,
     pub local_verdict: Option<Verdict>,
     pub slow: bool,

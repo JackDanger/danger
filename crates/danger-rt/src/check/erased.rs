@@ -104,6 +104,7 @@ trait Table: Sync {
     fn refinements(&self) -> Vec<Box<dyn Refinement<State>>>;
     fn persistence(&self) -> Vec<Invariant<State>>;
     fn constraints(&self) -> Vec<Invariant<State>>;
+    fn antecedents(&self) -> Vec<Invariant<State>>;
     fn leaked(&self, s: &State) -> Option<String>;
     fn interchangeable(&self, s: &State) -> Vec<Range<usize>>;
     fn permute(&self, s: &State, to: &[usize]) -> State;
@@ -213,6 +214,10 @@ impl<M: Model<State: 'static>> Table for Of<M> {
         predicates(M::constraints())
     }
 
+    fn antecedents(&self) -> Vec<Invariant<State>> {
+        predicates(M::antecedents())
+    }
+
     fn leaked(&self, s: &State) -> Option<String> {
         M::leaked(s.get())
     }
@@ -316,6 +321,10 @@ impl Model for Named {
 
     fn constraints() -> Vec<Invariant<State>> {
         table().constraints()
+    }
+
+    fn antecedents() -> Vec<Invariant<State>> {
+        table().antecedents()
     }
 
     fn leaked(s: &State) -> Option<String> {

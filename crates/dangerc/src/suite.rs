@@ -27,9 +27,10 @@ fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool
             &["coarse"]
         };
         // A proof takes the coarse steps, whatever step size a search runs at.
-        let modes = if matches!(e.expected(local), Verdict::Proved { .. }) { &modes[..1] } else { modes };
+        let modes = if e.expected(local).proves() { &modes[..1] } else { modes };
         // `proved CLAIM` of a claim that only a spec states is a proof of that spec.
         let spec = match e.expected(local) {
+            _ if e.spec.is_some() => e.spec.clone(),
             Verdict::Proved { claim, .. } if !source.program.invariants.iter().chain(&source.program.lemmas).any(|i| i.name == *claim) => {
                 source.program.specs.iter().find(|s| s.invariants.iter().chain(&s.lemmas).any(|i| i.name == *claim)).map(|s| s.name.clone())
             }
@@ -275,7 +276,7 @@ fn judged(
     for ((output, _), case) in results.iter_mut().zip(cases) {
         relaxed::judge(output, inv, source, case);
         search::mir(output, inv, Some((source, case)));
-        if let (Some(report), Verdict::Proved { .. }) = (&mut output.report, &case.expected) {
+        if let (Some(report), true) = (&mut output.report, case.expected.proves()) {
             report.proved(&proofs(source, inv, case)?);
         }
     }
@@ -296,7 +297,7 @@ pub(crate) fn local_check(
     progress: bool,
 ) -> Result<crate::backend::ExploreOutput, String> {
     let show = if progress { Show::Progress } else { Show::Nothing };
-    if !matches!(case.expected, Verdict::Proved { .. }) {
+    if !case.expected.proves() {
         return checker.explore(inv, case, show, None);
     }
     search::with_proof(checker, inv, case, show, false, || proofs(checker.source, inv, case))

@@ -258,7 +258,7 @@ pub fn generated(
         out.push_str(&monitor_code(monitor));
     }
     for spec in &program.specs {
-        out.push_str(&spec_code(spec, program.refinements.iter().any(|r| r.spec == spec.name))?);
+        out.push_str(&spec_code(spec, program.refinements.iter().any(|r| r.spec == spec.name), &crate::vacuity::fixed_names(program))?);
     }
 
     let claimed = crate::scopes::claimed(program, constraints);
@@ -1403,7 +1403,9 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
         )
         .unwrap();
     }
-    out.push_str("        ]\n    }\n\n    fn constraints() -> Vec<__Invariant<__State>> {\n        vec![\n");
+    out.push_str("        ]\n    }\n\n");
+    out.push_str(&antecedents_code(&program.invariants, &crate::vacuity::fixed_names(program), &view, "__State"));
+    out.push_str("    fn constraints() -> Vec<__Invariant<__State>> {\n        vec![\n");
     for (k, c) in constraints.iter().enumerate() {
         writeln!(out, "            __Invariant {{ name: \"constraint {k}\".to_string(), holds: Box::new(|__s: &__State| {{ {view} {} }}) }},", render(c)).unwrap();
     }
@@ -1569,7 +1571,7 @@ fn monitor_code(m: &Monitor) -> String {
 /// A spec: its state struct, one successor function per action (each parameter ranges over its
 /// domain, evaluated in the state before the step), and a model with one process per action, so
 /// `danger check --spec NAME` explores it as TLC would and `fair` actions get their fairness.
-fn spec_code(spec: &Spec, refined: bool) -> Result<String> {
+fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<String>) -> Result<String> {
     let n = &spec.name;
     let mut out = format!("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct {n} {{\n");
     for v in &spec.vars {
@@ -1657,7 +1659,9 @@ fn spec_code(spec: &Spec, refined: bool) -> Result<String> {
         )
         .unwrap();
     }
-    out.push_str("        ]\n    }\n    fn properties() -> Vec<__LeadsTo<Self::State>> {\n        let mut all = Vec::new();\n");
+    out.push_str("        ]\n    }\n");
+    out.push_str(&antecedents_code(&spec.invariants, fixed, &view, n));
+    out.push_str("    fn properties() -> Vec<__LeadsTo<Self::State>> {\n        let mut all = Vec::new();\n");
     let props = properties_code(&spec.properties, &view, n).replace("__is_initial(__s)", &format!("*__s == {n}::init()"));
     out.push_str(&props);
     out.push_str("        all\n    }\n    fn refinements() -> Vec<Box<dyn __Refinement<Self::State>>> { Vec::new() }\n");
@@ -1673,6 +1677,22 @@ fn spec_code(spec: &Spec, refined: bool) -> Result<String> {
         writeln!(out, "static __WITHIN_{n}: std::sync::OnceLock<danger_rt::check::within::Reached<{n}>> = std::sync::OnceLock::new();\n\nfn __within_{n}() -> &'static danger_rt::check::within::Reached<{n}> {{ __WITHIN_{n}.get_or_init(|| danger_rt::check::within::reached::<__TheModel, {n}>(refmap_{n})) }}\n").unwrap();
     }
     Ok(out)
+}
+
+/// `Model::antecedents`: the guard of each claim that is an implication (see [`crate::vacuity`]).
+fn antecedents_code(claims: &[Invariant], fixed: &std::collections::BTreeSet<String>, view: &str, state: &str) -> String {
+    let guards: Vec<String> = claims
+        .iter()
+        .filter_map(|claim| {
+            let (rust, text) = crate::vacuity::antecedent(&claim.expr, fixed)?;
+            let name = format!("{}\u{1f}{}", claim.name, text);
+            Some(format!("            __Invariant {{ name: {name:?}.to_string(), holds: Box::new(|__s: &{state}| {{ {view} {} }}) }},\n", render(&rust)))
+        })
+        .collect();
+    if guards.is_empty() {
+        return String::new();
+    }
+    format!("    fn antecedents() -> Vec<__Invariant<{state}>> {{\n        vec![\n{}        ]\n    }}\n\n", guards.concat())
 }
 
 /// What a model whose state writes as rows adds to its `Model` impl. See `danger_rt::check::rows`.

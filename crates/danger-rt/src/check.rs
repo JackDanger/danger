@@ -153,6 +153,22 @@ pub(crate) mod words {
         }
     }
 
+    /// Each claim whose guard no explored state made true: it held, but said nothing.
+    #[inline(never)]
+    pub fn untriggered(claims: &[(String, String)], states: usize, finished: bool, strict: bool) {
+        if claims.is_empty() {
+            return;
+        }
+        let seen = if finished { format!("in all {states} states") } else { format!("in the {states} states explored") };
+        say!("");
+        for (claim, guard) in claims {
+            say!("UNTRIGGERED: `{claim}`: its guard `{guard}` is false {seen}, so the claim was never put to the test");
+        }
+        if !strict {
+            say!("  A claim of the form `!GUARD || CLAIM` says nothing where its guard never holds. Reach the guard in a `model`, or fix what keeps it false; `--strict-vacuity` makes this undecided.");
+        }
+    }
+
     #[inline(never)]
     pub fn covered(states: usize, transitions: u64, failed: bool, cut: u64) {
         if failed {
@@ -345,6 +361,8 @@ struct Found {
     /// How the search ended that went on past a failure.
     end: Option<Verdict>,
     growing: Vec<Growing>,
+    /// Claims whose guard held in no explored state, with the guard.
+    untriggered: Vec<(String, String)>,
 }
 
 /// What the search still asks of an invariant, transition or refinement.
@@ -667,6 +685,11 @@ pub trait Model {
     fn constraints() -> Vec<Invariant<Self::State>> {
         Vec::new()
     }
+    /// The guard of each claim that is an implication: the claim is put to the test only in a
+    /// state where its guard holds. Each is named `CLAIM\u{1f}GUARD`, with the guard's text.
+    fn antecedents() -> Vec<Invariant<Self::State>> {
+        Vec::new()
+    }
     /// A linear message that can never be received, in a state where no process can move.
     fn leaked(_s: &Self::State) -> Option<String> {
         None
@@ -733,6 +756,8 @@ pub struct Options {
     /// Sets the constraint of a `spec` that does not end, and says how many states it allows and
     /// whether they are all of the program's. See [`within`].
     pub within: Option<fn() -> (usize, bool)>,
+    /// `--strict-vacuity`: a claim whose guard held in no explored state is undecided, not checked.
+    pub strict_vacuity: bool,
 }
 
 /// Whether reading older states back from disk has taken over a minute and most of the time since
@@ -753,6 +778,7 @@ impl Default for Options {
             until: None,
             every_failure: false,
             within: None,
+            strict_vacuity: false,
         }
     }
 }
@@ -781,7 +807,7 @@ pub fn splits_locks() -> bool {
 }
 
 const CHECKER_OPTIONS: &str =
-    "the checker takes --max-states N, --no-liveness, --no-symmetry, --fine, --first-failure, --until NAMES, --every-failure, --trace PATH and --allow-slow-storage";
+    "the checker takes --max-states N, --no-liveness, --no-symmetry, --fine, --first-failure, --until NAMES, --every-failure, --strict-vacuity, --trace PATH and --allow-slow-storage";
 
 fn refuse_option(message: String) -> ! {
     eprintln!("error: {message}; {CHECKER_OPTIONS}");
@@ -807,6 +833,7 @@ impl Options {
                 "--allow-slow-storage" => options.allow_slow_storage = true,
                 "--first-failure" => options.until = Some(Vec::new()),
                 "--every-failure" => options.every_failure = true,
+                "--strict-vacuity" => options.strict_vacuity = true,
                 "--until" => {
                     let names = args.next().unwrap_or_else(|| refuse_option("--until needs the names of claims".to_owned()));
                     options.until = Some(names.split(',').map(str::to_owned).collect());
@@ -1018,7 +1045,10 @@ pub fn check<M: Model>(name: &str, options: Options) {
                             }
                         };
                     }
-                    (verdict, explorer.found.take(), explorer.history.len())
+                    let mut found = explorer.found.take();
+                    found.untriggered = explorer.witnessed.unseen(&explorer.antecedents).collect();
+                    words::untriggered(&found.untriggered, explorer.history.len(), found.finished, options.strict_vacuity);
+                    (verdict, found, explorer.history.len())
                 }
             };
             leave(&answers::<M>(&verdict, found, states, &options));
@@ -1167,7 +1197,13 @@ fn settle(
         if let Some(at) = found.broken.iter().position(|c| c.id == id) {
             return found.broken.swap_remove(at);
         }
-        let (status, reason, next) = if kind == Kind::LeadsTo && !options.check_liveness {
+        let guard = found.untriggered.iter().find(|(claim, _)| kind == Kind::Invariant && *claim == id).map(|(_, guard)| guard.clone());
+        let (status, reason, next) = if let (Some(guard), true, true) = (&guard, options.strict_vacuity, found.finished) {
+            undecided(
+                format!("its guard `{guard}` held in no state, so it was never put to the test"),
+                format!("change the `model {{ .. }}` values, or the program, so that a run reaches a state where `{guard}` holds"),
+            )
+        } else if kind == Kind::LeadsTo && !options.check_liveness {
             undecided("--no-liveness left it out".into(), "check again without --no-liveness".into())
         } else if let Some((_, by)) = silent.iter().find(|(name, _)| *name == id) {
             undecided(format!("it panicked instead of being true or false, which breaks `{by}`, and was not asked again"), fix.clone())
@@ -1201,6 +1237,10 @@ fn settle(
             (Answer::Checked { scope }, format!("no fair run among the {states} states breaks it"), String::new())
         } else {
             undecided(stopped.clone(), resume.clone())
+        };
+        let reason = match (&guard, &status) {
+            (Some(guard), Answer::Checked { .. }) => format!("{reason}, but its guard `{guard}` held in none of them"),
+            _ => reason,
         };
         Claim { kind, id, line: None, status, reason, next, accepted: None }
     });
@@ -1335,6 +1375,54 @@ struct Hand<'a, S> {
     here: bool,
 }
 
+/// Which guards of claims (see [`Model::antecedents`]) some explored state has made true. The
+/// threads that expand states note them as they judge each step, so it is shared.
+pub(crate) struct Witnessed {
+    seen: Vec<std::sync::atomic::AtomicBool>,
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl Witnessed {
+    fn new(count: usize) -> Self {
+        Witnessed { seen: (0..count).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), left: std::sync::atomic::AtomicUsize::new(count) }
+    }
+
+    /// Asks each guard not yet seen about a state. Once all are seen, this costs one load.
+    fn note<S>(&self, antecedents: &[Invariant<S>], state: &S) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.left.load(Relaxed) == 0 {
+            return;
+        }
+        for (k, guard) in antecedents.iter().enumerate() {
+            if !self.seen[k].load(Relaxed) && matches!(ask("", "", || (guard.holds)(state)), Ok(true)) && !self.seen[k].swap(true, Relaxed) {
+                self.left.fetch_sub(1, Relaxed);
+            }
+        }
+    }
+
+    fn unseen<'a, S>(&'a self, antecedents: &'a [Invariant<S>]) -> impl Iterator<Item = (String, String)> + 'a {
+        antecedents.iter().zip(&self.seen).filter(|(_, seen)| !seen.load(std::sync::atomic::Ordering::Relaxed)).map(|(guard, _)| {
+            let (claim, text) = guard.name.split_once('\u{1f}').unwrap_or((&guard.name, ""));
+            (claim.to_owned(), text.to_owned())
+        })
+    }
+}
+
+/// What a thread asks of each step's state: the invariants, and the guards not yet seen.
+pub(crate) struct Ask<'a, S> {
+    invariants: &'a [Invariant<S>],
+    antecedents: &'a [Invariant<S>],
+    witnessed: &'a Witnessed,
+}
+
+impl<S> Clone for Ask<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for Ask<'_, S> {}
+
 /// What the invariants say of a state: which hold, and which answered instead of panicking.
 #[derive(Clone, Copy)]
 pub(crate) struct Judged {
@@ -1396,7 +1484,7 @@ pub(crate) struct Ran<S> {
 
 /// Takes every step of every process from `state`. With `invariants`, asks them of each step's state.
 fn expand<M: Model>(
-    state: &M::State, from: Option<(&tree::Read, (u64, u64))>, hand: &Hand<'_, M::State>, invariants: Option<&[Invariant<M::State>]>,
+    state: &M::State, from: Option<(&tree::Read, (u64, u64))>, hand: &Hand<'_, M::State>, invariants: Option<Ask<'_, M::State>>,
     start: Option<Rest>,
 ) -> (Vec<Event<M::State>>, Option<Rest>) {
     let mut events = Vec::new();
@@ -1475,7 +1563,7 @@ fn expand<M: Model>(
 /// invariants say of it, and its state only where the search will need it.
 fn ran<M: Model>(
     next: std::borrow::Cow<'_, M::State>, (sender, spurious): (u16, bool), from: Option<(&tree::Read, (u64, u64))>, hand: &Hand<'_, M::State>,
-    invariants: Option<&[Invariant<M::State>]>, words: &mut Vec<u64>,
+    invariants: Option<Ask<'_, M::State>>, words: &mut Vec<u64>,
 ) -> Ran<M::State> {
     let raw = hand.raw.then(|| Box::new(next.clone().into_owned()));
     let next = if hand.symmetry.is_none() { next } else { std::borrow::Cow::Owned(hand.symmetry.canonical::<M>(next.into_owned()).0) };
@@ -1490,7 +1578,10 @@ fn ran<M: Model>(
             }
         }
     };
-    let judged = invariants.map(|all| judge(all, &next));
+    let judged = invariants.map(|ask| {
+        ask.witnessed.note(ask.antecedents, &*next);
+        judge(ask.invariants, &next)
+    });
     let next = (hand.states || judged.is_none() || shape.is_none()).then(|| Box::new(next.into_owned()));
     Ran { next, raw, judged, prints, shape, sender, spurious }
 }
@@ -1523,6 +1614,8 @@ struct Explorer<M: Model> {
     name: String,
     processes: usize,
     invariants: Vec<Invariant<M::State>>,
+    antecedents: Vec<Invariant<M::State>>,
+    witnessed: Witnessed,
     properties: Vec<LeadsTo<M::State>>,
     refinements: Vec<Box<dyn Refinement<M::State>>>,
     persistence: Vec<Invariant<M::State>>,
@@ -1597,6 +1690,8 @@ impl<M: Model> Explorer<M> {
             every_failure: options.every_failure,
             widths: Widths::default(),
             invariants: M::invariants(),
+            antecedents: M::antecedents(),
+            witnessed: Witnessed::new(M::antecedents().len()),
             properties,
             refinements: M::refinements(),
             persistence,
@@ -1724,7 +1819,7 @@ impl<M: Model> Explorer<M> {
                 prints.push((record.hash, record.hash2));
             }
         }
-        let one = |id: usize, invariants: Option<&[Invariant<M::State>]>| -> (usize, Expansion<M::State>) {
+        let one = |id: usize, invariants: Option<Ask<'_, M::State>>| -> (usize, Expansion<M::State>) {
             let read = kept.tree.read(kept.roots[id]).unwrap_or_else(|| replay_diverged());
             let state = Box::new(kept.rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
             let from = prints.get(id - first).copied().unwrap_or_else(|| read.prints());
@@ -1735,14 +1830,18 @@ impl<M: Model> Explorer<M> {
         };
         if threads <= 1 || end - first < 2 * SHARE {
             let invariants = judges.then(M::invariants);
-            return Ok((first..end).map(|id| one(id, invariants.as_deref())).collect());
+            let ask = invariants.as_deref().map(|invariants| Ask { invariants, antecedents: &self.antecedents, witnessed: &self.witnessed });
+            return Ok((first..end).map(|id| one(id, ask)).collect());
         }
         // This thread takes a share too, so the pool has one thread fewer.
         let pool = self.pool.get_or_init(|| pool::Pool::new(threads - 1));
         let next = std::sync::atomic::AtomicUsize::new(first);
         let done: std::sync::Mutex<Vec<Shared<M::State>>> = std::sync::Mutex::new(Vec::new());
+        let witnessed = &self.witnessed;
         let share = || {
             let invariants = judges.then(M::invariants);
+            let antecedents = if judges { M::antecedents() } else { Vec::new() };
+            let ask = invariants.as_deref().map(|invariants| Ask { invariants, antecedents: &antecedents, witnessed });
             let mut mine = Vec::new();
             loop {
                 let from = next.fetch_add(SHARE, std::sync::atomic::Ordering::Relaxed);
@@ -1751,7 +1850,7 @@ impl<M: Model> Explorer<M> {
                 }
                 // SAFETY: `Rows` is only made for a `Send` state, see `rows::Rows::of`, and an
                 // expansion holds nothing but states, strings and numbers.
-                mine.push((from, Sent((from..(from + SHARE).min(end)).map(|id| one(id, invariants.as_deref())).collect())));
+                mine.push((from, Sent((from..(from + SHARE).min(end)).map(|id| one(id, ask)).collect())));
             }
             done.lock().unwrap_or_else(|e| e.into_inner()).append(&mut mine);
         };
@@ -1833,6 +1932,7 @@ impl<M: Model> Explorer<M> {
 
     /// Asks every invariant about a state that was just admitted.
     fn ask_invariants(&mut self, state: &M::State, id: usize, transitions: u64) -> io::Result<()> {
+        self.witnessed.note(&self.antecedents, state);
         for k in 0..self.invariants.len() {
             while self.asked_invariants[k] != Asked::Nothing {
                 match self.breaks(k, state) {

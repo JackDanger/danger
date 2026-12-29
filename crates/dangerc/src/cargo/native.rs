@@ -199,7 +199,7 @@ fn danger_options(
                 }
             }
             "--no-liveness" if inline.is_none() => extra.push(flag.into()),
-            "--allow-slow-storage" | "--no-symmetry" | "--every-failure" if inline.is_none() => extra.push(flag.into()),
+            "--allow-slow-storage" | "--no-symmetry" | "--every-failure" | "--strict-vacuity" if inline.is_none() => extra.push(flag.into()),
             "--release"
             | "--lib"
             | "--verdict"
@@ -243,10 +243,10 @@ fn danger_options(
     if seen.contains("--unproved") && seen.contains("--verdict") {
         return Err("choose either --verdict or --unproved".into());
     }
-    if ["--max-states", "--no-liveness", "--allow-slow-storage", "--no-symmetry", "--every-failure"].iter().any(|flag| seen.contains(*flag))
+    if ["--max-states", "--no-liveness", "--allow-slow-storage", "--no-symmetry", "--every-failure", "--strict-vacuity"].iter().any(|flag| seen.contains(*flag))
         && !matches!(cmd.as_str(), "check" | "test")
     {
-        return Err("--max-states, --no-liveness, --no-symmetry, --allow-slow-storage and --every-failure apply to model checking only".into());
+        return Err("--max-states, --no-liveness, --no-symmetry, --allow-slow-storage, --every-failure and --strict-vacuity apply to model checking only".into());
     }
     let mut file = input.map(PathBuf::from).or(project).ok_or_else(|| format!(
         "no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or a project directory. See `danger {cmd} --help`."))?;
@@ -335,7 +335,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
                 && iter.peek().is_some_and(|s| {
                     !matches!(
                         s.to_str(),
-                        Some("--max-states" | "--no-liveness" | "--no-symmetry" | "--preemptions" | "--fine" | "--allow-slow-storage")
+                        Some("--max-states" | "--no-liveness" | "--no-symmetry" | "--preemptions" | "--fine" | "--allow-slow-storage" | "--strict-vacuity")
                     )
                 })
             {
@@ -377,7 +377,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
             }
             "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
             | "--model" | "-o" | "--output" | "-w" | "--watch" | "--module" | "--explorer" | "--spec" | "--fine"
-            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--no-symmetry" | "--allow-slow-storage" | "--edition" | "--json" | "--brief"
+            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--no-symmetry" | "--allow-slow-storage" | "--strict-vacuity" | "--edition" | "--json" | "--brief"
             | "--on-host" | "--rattle-deps" | "--arch" | "--memory-model" | "--strict"
             | "--optimize" | "--synthesize-orderings" => {
                 danger = true;

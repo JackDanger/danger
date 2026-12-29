@@ -179,8 +179,6 @@ Where one does not hold yet, the gap is a request below.
   file. Done when a test holds every order of the model options and an unknown one is called unknown.
 - **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims
   does not finish in 2M states. Done when it finishes in minutes: the liveness benchmark beside the safety ones.
-- **Name a spec's claims in `expect`.** `expect [] => violates safe` is "unknown rule" for a spec's
-  claim, and `ObjectLife.safe` does not parse. Done when either form names it.
 
 ### Prover
 
@@ -308,3 +306,10 @@ Where one does not hold yet, the gap is a request below.
   (a 16-bit version and a flag at bit 16) that is still decoded by hand, and a status is a `u8` whose
   three values a reader must keep apart. Done when `aux: Aux` packs a record of 24 bits, and
   `status: enum Status` reads as a Rust enum that `match` must cover.
+- **Ask the guards of more claims.** `danger check` reports an invariant `!G || C` whose guard no
+  state reached (`UNTRIGGERED`), and a `leads_to` whose left side none did. A `transition`, a
+  `forall` over processes (`forall p in w { !p.done() || .. }`) and the MIR explorer are not asked.
+  Done when each is, and `danger prove` says when a proved claim's guard is unsatisfiable.
+- **Run variant gates side by side.** `check --gates` runs one gate after another; newengine has 55
+  variants, each a separate checker run of minutes. Done when gates share one checker build and run
+  on `DANGER_JOBS` lanes, with the memory of each capped.

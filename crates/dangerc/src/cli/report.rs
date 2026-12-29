@@ -165,6 +165,8 @@ pub(crate) struct Outcome {
     /// States the checker did not search past because they break a `constraint`.
     cut_states: usize,
     vacuous: Vec<String>,
+    /// Claims whose guard no explored state made true (`UNTRIGGERED:` lines).
+    untriggered: Vec<String>,
     /// The process exit code this run asks for.
     code: u8,
     /// `"overall":..,"claims":[..]` when the run answered for its claims.
@@ -296,6 +298,11 @@ impl Outcome {
             .lines()
             .filter_map(|line| line.strip_prefix("VACUOUS: ").map(str::to_owned))
             .collect();
+        let untriggered = output
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("UNTRIGGERED: ").map(str::to_owned))
+            .collect();
         let code = match status {
             "pass" | "replayed" => 0,
             "fail" => 1,
@@ -311,6 +318,7 @@ impl Outcome {
             retry_limit,
             cut_states,
             vacuous,
+            untriggered,
             code,
             claims: None,
         }
@@ -332,6 +340,9 @@ impl Outcome {
         }
         if !self.vacuous.is_empty() {
             json.push_str(&format!(",\"vacuous\":[{}]", list(&self.vacuous)));
+        }
+        if !self.untriggered.is_empty() {
+            json.push_str(&format!(",\"untriggered\":[{}]", list(&self.untriggered)));
         }
         if let Some(reason) = interrupted(output.exit_code) {
             json.push_str(&format!(",\"error\":{}", quoted(reason)));
@@ -984,6 +995,12 @@ impl<'a> Report<'a> {
             // The search may still be open, but it must not have found a failure.
             let exact = |g: &std::collections::BTreeSet<String>| g.iter().eq(given.iter().collect::<std::collections::BTreeSet<_>>());
             if report.overall() != Overall::Broken && report.proofs(claim).any(exact) {
+                outcome.verdict = Some(case.expected.clone());
+            }
+        }
+        // `unproved CLAIM`: the prover answered, and has no proof of the claim, on any facts.
+        if let (Verdict::Unproved(claim), Some(report)) = (&case.expected, &output.report) {
+            if report.refuted(claim) {
                 outcome.verdict = Some(case.expected.clone());
             }
         }

@@ -186,6 +186,29 @@ subprocess.run(case["replay"], check=False)
 
 A local `pass` with a nonzero `cut_states` holds only inside the model's `constraint`s: that many states broke one, were checked, and were not searched past. `outcome: "vacuous"` has a null verdict. Nothing failed, but the model has no process or a `leads_to` listed in `vacuous` never triggered. A vacuous case does not satisfy `expect [] => pass`.
 
+A claim written as an implication, `!GUARD || CLAIM` (or `GUARD == false || CLAIM`, or several
+guards), holds wherever its guard is false. `danger check` asks each guard of every explored state,
+and names each claim whose guard none made true in `untriggered`, with a line
+`UNTRIGGERED: `CLAIM`: its guard `GUARD` is false in all N states` and a claim reason that ends
+`but its guard .. held in none of them`. The run still passes: a scenario may leave a claim for
+another. `--strict-vacuity` makes each such claim undecided (`outcome: "vacuous"`, exit 2). A
+guard that reads only variants, params and constants (`SCEN != 6 || ..`, `probe == false || ..`)
+turns the claim off on purpose and is never reported.
+
+### Variant gates
+
+An `expect` states what a variant must do: `expect [no_cas] model small => violates Alloc.unique;`
+says that variant `no_cas` breaks `unique` of `spec Alloc` under `model small`, and
+`expect [no_cas] => unproved unique;` that the prover must not prove it with `no_cas`. A claim
+that only one spec declares may go without its spec's name; `expect [] spec Alloc => pass;` names
+the spec of a verdict that names no claim. `danger test` runs every `expect`.
+`danger check FILE.dg --spec Alloc --model small --gates [OPTIONS]` runs the gates of that model
+and spec whose verdict a search decides, one run each, with exactly those options and the gate's
+variants (and `--until` the claims of a `violates`, as `danger test` adds); `danger prove FILE.dg
+--gates` runs those that the prover decides. Each prints `ok` or `FAIL` with the command that
+replays it, and the exit code is 1 when any gate does not hold. `--json` gives
+`{"matched","failed","gates":[{"line","variants","expected","matched","got","run"}]}`.
+
 ### Claims
 
 A model check answers each [claim](claims.md) by name: every `invariant`, `transition`, `property`

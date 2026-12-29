@@ -227,10 +227,41 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
             program.properties.push(hot_property(proc));
         }
     }
+    spec_of_expectations(&mut program);
     check_expected_verdicts(&program)?;
     crate::claims::distinct(&program)?;
     crate::sugar::members(&mut program);
     Ok(program)
+}
+
+/// The names of a spec's claims that a verdict can name.
+fn spec_claims(spec: &Spec) -> impl Iterator<Item = &String> {
+    spec.invariants.iter().chain(&spec.lemmas).map(|i| &i.name).chain(spec.properties.iter().map(|p| &p.name))
+}
+
+/// Gives an `expect` whose verdict names only claims of one spec that spec, so that it is checked
+/// as `--spec` checks it.
+fn spec_of_expectations(program: &mut Program) {
+    let own = |name: &String, program: &Program| {
+        program.invariants.iter().chain(&program.transitions).chain(&program.lemmas).any(|p| p.name == *name)
+            || program.properties.iter().any(|p| p.name == *name)
+            || program.monitors.iter().any(|m| m.name == *name)
+            || program.refinements.iter().any(|r| r.spec == *name)
+    };
+    let mut found: Vec<Option<String>> = Vec::new();
+    for e in &program.expectations {
+        let names = e.verdict.named();
+        let owner = if e.spec.is_some() || names.is_empty() || names.iter().any(|n| own(n, program)) {
+            e.spec.clone()
+        } else {
+            let specs: Vec<&Spec> = program.specs.iter().filter(|s| names.iter().all(|n| spec_claims(s).any(|c| c == *n))).collect();
+            (specs.len() == 1).then(|| specs[0].name.clone())
+        };
+        found.push(owner);
+    }
+    for (e, spec) in program.expectations.iter_mut().zip(found) {
+        e.spec = spec;
+    }
 }
 
 // Validate before choosing an explorer, including in a read-only test plan.
@@ -241,7 +272,7 @@ fn check_expected_verdicts(program: &Program) -> Result<()> {
         if e.local_verdict.is_some() && variants.len() != e.variants.len() {
             return Err(Error::at(e.line, "duplicate variant on an `expect` with `#[expect_local(...)]`"));
         }
-        if let Some(previous) = cases.insert((&e.model, variants), e) {
+        if let Some(previous) = cases.insert((&e.model, &e.spec, e.verdict.proves(), variants), e) {
             if previous.local_verdict.is_some() || e.local_verdict.is_some() {
                 return Err(Error::at(e.line, format!(
                     "duplicate `expect` for the same variants and model as line {}. Use one declaration with `#[expect_local(...)]`",
@@ -249,11 +280,23 @@ fn check_expected_verdicts(program: &Program) -> Result<()> {
                 )));
             }
         }
+        if let Some(spec) = &e.spec {
+            let Some(found) = program.specs.iter().find(|s| s.name == *spec) else {
+                return Err(Error::at(e.line, format!("`expect` names `{spec}.`, and there is no `spec {spec}`")));
+            };
+            for name in e.verdict.named() {
+                if !spec_claims(found).any(|c| c == name) {
+                    return Err(Error::at(e.line, format!("`spec {spec}` has no claim `{name}`")));
+                }
+            }
+            continue;
+        }
         for (name, local) in e.verdict.violated().map(|n| (n, false)).chain(e.local_verdict.iter().flat_map(Verdict::violated).map(|n| (n, true))) {
             let known = program.invariants.iter().chain(&program.transitions).any(|p| p.name == *name)
                 || program.properties.iter().any(|p| p.name == *name)
                 || program.monitors.iter().any(|m| m.name == *name)
-                || program.refinements.iter().any(|r| r.spec == *name);
+                || program.refinements.iter().any(|r| r.spec == *name)
+                || program.specs.iter().any(|s| spec_claims(s).any(|c| c == name));
             if !known {
                 let place = if local { "#[expect_local(violates(..))]" } else { "expect" };
                 return Err(Error::at(e.line, format!("unknown rule `{name}` in `{place}`: `violates` takes the name of a claim in this file")));
@@ -1398,10 +1441,28 @@ impl Parser {
             self.eat(",");
         }
         let model = if self.eat("model") { Some(self.ident()?) } else { None };
+        let mut spec: Option<String> = if self.eat("spec") { Some(self.ident()?) } else { None };
         self.expect("=>")?;
         let verdict = self.verdict()?;
         self.expect(";")?;
-        Ok(Expectation { variants, model, verdict, local_verdict, slow, line })
+        // `Spec.claim` names a claim of a spec; the verdict keeps the claim's own name.
+        let mut bare = |name: &mut String| -> Result<()> {
+            if let Some((qualifier, claim)) = name.split_once('.') {
+                if spec.as_deref().is_some_and(|s| s != qualifier) {
+                    return Err(Error::at(line, format!("this `expect` names claims of two specs, `{}` and `{qualifier}`: write one `expect` for each", spec.as_deref().unwrap_or(""))));
+                }
+                spec = Some(qualifier.to_owned());
+                *name = claim.to_owned();
+            }
+            Ok(())
+        };
+        let mut verdict = verdict;
+        match &mut verdict {
+            Verdict::Violates(names) => names.iter_mut().try_for_each(&mut bare)?,
+            Verdict::Proved { claim, .. } | Verdict::Unproved(claim) => bare(claim)?,
+            _ => {}
+        }
+        Ok(Expectation { variants, model, spec, verdict, local_verdict, slow, line })
     }
 
     /// The claims after `violates`.
@@ -1409,7 +1470,7 @@ impl Parser {
         let mut claims: Vec<String> = Vec::new();
         loop {
             let line = self.line();
-            let claim = self.ident()?;
+            let claim = self.claim_name()?;
             if matches!(claim.as_str(), "assertion" | "overflow" | "deadlock" | "leak" | "barrier") {
                 return Err(Error::at(line, format!("`{claim}` is a verdict of its own: write `=> {claim}`. `violates` takes the name of a claim")));
             }
@@ -1423,6 +1484,15 @@ impl Parser {
         }
     }
 
+    /// A claim in a verdict: `NAME`, or `SPEC.NAME` for a claim of a spec.
+    fn claim_name(&mut self) -> Result<String> {
+        let name = self.ident()?;
+        if self.eat(".") {
+            return Ok(format!("{name}.{}", self.ident()?));
+        }
+        Ok(name)
+    }
+
     fn verdict(&mut self) -> Result<Verdict> {
         let line = self.line();
         Ok(match self.ident()?.as_str() {
@@ -1433,8 +1503,9 @@ impl Parser {
             "deadlock" => Verdict::Deadlock,
             "leak" => Verdict::Leak,
             "barrier" => Verdict::Barrier,
+            "unproved" => Verdict::Unproved(self.claim_name()?),
             "proved" => {
-                let claim = self.ident()?;
+                let claim = self.claim_name()?;
                 let mut given = Vec::new();
                 if self.eat("given") {
                     given.push(self.ident()?);
@@ -1451,7 +1522,7 @@ impl Parser {
                 ))
             }
             other => {
-                return Err(Error::at(line, format!("unknown verdict `{other}`: expected pass, violates NAME, assertion, overflow, deadlock, leak, barrier or proved CLAIM")))
+                return Err(Error::at(line, format!("unknown verdict `{other}`: expected pass, violates NAME, assertion, overflow, deadlock, leak, barrier, proved CLAIM or unproved CLAIM")))
             }
         })
     }

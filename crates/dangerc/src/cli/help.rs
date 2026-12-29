@@ -110,6 +110,9 @@ a saved proof. With --check it means every saved proof.
   --assume LEMMA   With --only, the lemmas to prove with it (repeatable)
   --check          Write nothing, and ask only whether the saved proof is current
   --fresh          Ignore the saved facts and search again
+  --gates          Run each `expect [V] => proved C` or `unproved C` whose model
+                   and spec these options select, with exactly these options
+                   and the expect's variants: a bug variant must stay unproved
   --json           Print one JSON object
   --brief          The same, cut to what is left to do
 
@@ -269,6 +272,12 @@ Model options
   --no-symmetry     Explore every relabeling of interchangeable processes (local)
   --every-failure   Go on past the first broken claim, to --max-states or the
                     end, and report each claim that breaks (local)
+  --strict-vacuity  A claim `!GUARD || CLAIM` whose guard no explored state
+                    made true is undecided, not checked. Without it, check
+                    names each such claim UNTRIGGERED and still passes (local)
+  --gates           Run each `expect` whose model and spec these options select,
+                    once, with exactly these options and the expect's variants,
+                    and compare its answer with the verdict (also for prove)
   --allow-slow-storage
                     Go on when reading older states back from disk has
                     taken over a minute and most of the time. The

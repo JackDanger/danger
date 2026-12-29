@@ -31,6 +31,7 @@ mod moments;
 mod once;
 mod facts;
 mod flow;
+mod gates;
 mod fields;
 mod fold;
 mod native;
@@ -54,6 +55,7 @@ mod sugar;
 mod suite;
 mod symmetry;
 mod unpack;
+mod vacuity;
 mod covered;
 #[cfg(test)]
 mod tests;
@@ -330,7 +332,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         let mut flags = invocation.passthrough.iter().filter(|_| !builds);
         while let Some(flag) = flags.next() {
             match flag.as_str() {
-                "--no-liveness" | "--no-symmetry" => {}
+                "--no-liveness" | "--no-symmetry" | "--strict-vacuity" => {}
                 "--allow-slow-storage" => {}
                 "--max-states" | "--preemptions" if flags.next().is_some_and(|n| n.parse::<usize>().is_ok()) => {}
                 _ => return Err(format!("unsupported explorer argument `{flag}` with --prove")),
@@ -370,7 +372,11 @@ fn main() -> ExitCode {
     // Every checker this run starts ends when it does (danger_rt::lifeline).
     danger_rt::lifeline::hold();
     let mut args = std::env::args_os().skip(1);
-    let done = if args.next().is_some_and(|command| command == interpret::COMMAND) {
+    let all: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let gated = matches!(all.first().map(String::as_str), Some("check" | "prove")) && all.iter().take_while(|a| *a != "--").any(|a| a == "--gates");
+    let done = if gated {
+        gates::run(all)
+    } else if args.next().is_some_and(|command| command == interpret::COMMAND) {
         let rest: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
         interpret::main(&rest).map(|()| ExitCode::SUCCESS)
     } else {
