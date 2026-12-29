@@ -201,8 +201,9 @@ impl Search<'_, '_> {
         let able = self.able();
         let (mut groups, words) = self.compared();
         let Some(sample) = self.sample(&mut groups, &able, &words)? else { return Ok(Some("no small instance shows how the answer comes".to_owned())) };
+        let waits_facts = self.waits_facts(known, overflow)?;
         if sample.at.is_empty() {
-            let never = matches!(self.falls(known, overflow, &groups, &able, &[], &[])?, Falls::Always);
+            let never = matches!(self.falls(known, overflow, &groups, &able, (&[], &[]), &waits_facts)?, Falls::Always);
             return Ok((!never).then(|| "no small run asks for an answer".to_owned()));
         }
         let mut last = "in small instances no simple measure falls until the answer comes".to_owned();
@@ -214,14 +215,14 @@ impl Search<'_, '_> {
                 if !tried.insert(format!("{levels:?}{helpers:?}")) {
                     break;
                 }
-                let answer = self.falls(known, overflow, &groups, &able, &levels, &helpers)?;
+                let answer = self.falls(known, overflow, &groups, &able, (&levels, &helpers), &waits_facts)?;
                 match answer {
                     Falls::Always => return Ok(None),
                     Falls::NoHelper => {
                         last = "nothing shows that some process can go on that brings the answer nearer".to_owned();
                         for h in &helpers {
-                            if h.atoms.is_empty() && !groups[h.group].atoms.is_empty() {
-                                refuted.helpers.insert((h.group, Vec::new()));
+                            if h.atoms.len() < 2 && !groups[h.group].atoms.is_empty() {
+                                refuted.helpers.insert((h.group, h.atoms.clone()));
                             }
                         }
                         break;
@@ -350,37 +351,15 @@ impl Search<'_, '_> {
         words.append(&mut more);
         words.truncate(COUNTERS);
         for group in &mut groups {
+            // Put boolean flags (own, shared, mailbox) first so they stay within PAIRED.
             for a in 0..own[group.slots[0]].len() {
-                let (_, shape) = own[group.slots[0]][a];
-                if shape == Shape::Bool {
+                if own[group.slots[0]][a].1 == Shape::Bool {
                     group.atoms.push(group.slots.iter().map(|k| own[*k][a].0).collect());
-                    continue;
-                }
-                let of = |k: usize| own[k][a].0;
-                let mut others: Vec<Vec<(T, Shape)>> = (0..own[group.slots[0]].len()).filter(|b| *b > a).map(|b| group.slots.iter().map(|k| own[*k][b]).collect()).collect();
-                let outside = shared.iter().copied().chain(single.iter().filter(|k| !group.slots.contains(k)).flat_map(|k| own[*k].iter().copied()));
-                others.extend(outside.map(|w| vec![w; group.slots.len()]));
-                for (w, n) in &numbers {
-                    let n = self.terms.bv(*w, *n);
-                    others.push(vec![(n, Shape::Int(*w, false)); group.slots.len()]);
-                }
-                for other in others.into_iter().filter(|o| matches!((o[0].1, shape), (Shape::Int(w, _), Shape::Int(v, false)) if w == v)) {
-                    let pairs: Vec<(T, T)> = group.slots.iter().zip(&other).map(|(k, o)| (of(*k), o.0)).collect();
-                    group.atoms.push(pairs.iter().map(|(a, b)| self.terms.eq(*a, *b)).collect());
-                    group.atoms.push(pairs.iter().map(|(a, b)| self.terms.cmp("bvult", *a, *b)).collect());
-                    group.atoms.push(pairs.iter().map(|(a, b)| self.terms.cmp("bvult", *b, *a)).collect());
                 }
             }
             for (w, shape) in &shared {
-                match shape {
-                    Shape::Bool => group.atoms.push(vec![*w; group.slots.len()]),
-                    Shape::Int(width, _) => {
-                        for (_, n) in numbers.iter().filter(|(w, _)| w == width) {
-                            let n = self.terms.bv(*width, *n);
-                            let same = self.terms.eq(*w, n);
-                            group.atoms.push(vec![same; group.slots.len()]);
-                        }
-                    }
+                if *shape == Shape::Bool {
+                    group.atoms.push(vec![*w; group.slots.len()]);
                 }
             }
             for (family, _) in system.world.mail.families.iter().enumerate().filter(|(_, f)| f.to == group.set) {
@@ -403,6 +382,46 @@ impl Search<'_, '_> {
                         })
                         .collect();
                     group.atoms.push(has);
+                }
+            }
+            for a in 0..own[group.slots[0]].len() {
+                let (_, shape) = own[group.slots[0]][a];
+                if let Shape::Int(width, false) = shape {
+                    let of = |k: usize| own[k][a].0;
+                    for (w, n) in numbers.iter().filter(|(w, _)| *w == width) {
+                        let n = self.terms.bv(*w, *n);
+                        group.atoms.push(group.slots.iter().map(|k| self.terms.eq(of(*k), n)).collect());
+                    }
+                }
+            }
+            for a in 0..own[group.slots[0]].len() {
+                let (_, shape) = own[group.slots[0]][a];
+                if shape == Shape::Bool {
+                    continue;
+                }
+                let of = |k: usize| own[k][a].0;
+                let mut others: Vec<Vec<(T, Shape)>> = Vec::new();
+                let outside = shared.iter().copied().chain(single.iter().filter(|k| !group.slots.contains(k)).flat_map(|k| own[*k].iter().copied()));
+                others.extend(outside.map(|w| vec![w; group.slots.len()]));
+                for (w, n) in &numbers {
+                    let n = self.terms.bv(*w, *n);
+                    others.push(vec![(n, Shape::Int(*w, false)); group.slots.len()]);
+                }
+                others.extend((0..own[group.slots[0]].len()).filter(|b| *b > a).map(|b| group.slots.iter().map(|k| own[*k][b]).collect()));
+                for other in others.into_iter().filter(|o| matches!((o[0].1, shape), (Shape::Int(w, _), Shape::Int(v, false)) if w == v)) {
+                    let pairs: Vec<(T, T)> = group.slots.iter().zip(&other).map(|(k, o)| (of(*k), o.0)).collect();
+                    group.atoms.push(pairs.iter().map(|(a, b)| self.terms.eq(*a, *b)).collect());
+                    group.atoms.push(pairs.iter().map(|(a, b)| self.terms.cmp("bvult", *a, *b)).collect());
+                    group.atoms.push(pairs.iter().map(|(a, b)| self.terms.cmp("bvult", *b, *a)).collect());
+                }
+            }
+            for (w, shape) in &shared {
+                if let Shape::Int(width, _) = shape {
+                    for (_, n) in numbers.iter().filter(|(w, _)| w == width) {
+                        let n = self.terms.bv(*width, *n);
+                        let same = self.terms.eq(*w, n);
+                        group.atoms.push(vec![same; group.slots.len()]);
+                    }
                 }
             }
         }
@@ -621,8 +640,69 @@ impl Search<'_, '_> {
         Ok(Some(out))
     }
 
+    /// Predicates that hold in every waiting state (`__late != 0`): always `!Q` (since `Promise::late`
+    /// resets `__late` to `0` whenever `Q` holds), and `P` whenever `P` is proved stable while `!Q`.
+    fn waits_facts(&mut self, known: &Known<'_>, overflow: Overflow) -> Result<Vec<T>, Halt> {
+        let mut out = Vec::new();
+        let not_q = self.system.promise_answers.map(|q| self.terms.not(q));
+        if let Some(nq) = not_q {
+            out.push(nq);
+        }
+        if let Some(p) = self.system.promise_asks {
+            if self.stable_asks(known, overflow, p, not_q)? {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `p` is preserved by every step that does not establish `Q` (where `not_q` is `!Q`).
+    fn stable_asks(&mut self, known: &Known<'_>, overflow: Overflow, p: T, not_q: Option<T>) -> Result<bool, Halt> {
+        let system = self.system;
+        let state = view(&self.terms, &system.state);
+        let vars = leaves(&state, &state, &system.state);
+        for step in system.transitions.iter().chain(&system.mirrored) {
+            let after = leaves(&state, &view(&self.terms, &step.next), &step.next);
+            let mut into: HashMap<T, T> = HashMap::new();
+            for (var, t) in vars.iter().zip(&after) {
+                let Some(var) = var else { continue };
+                let t = t.unwrap_or_else(|| {
+                    let sort = self.terms.sort(*var);
+                    self.terms.fresh("unknown", sort)
+                });
+                into.insert(*var, t);
+            }
+            let p_next = self.terms.moved(p, &mut into);
+            if p_next == p || self.terms.as_bool(p_next) == Some(true) {
+                continue;
+            }
+            let mut given = step.when.clone();
+            for site in step.sites.iter().filter(|s| s.kind == Kind::Panic || (s.kind == Kind::Overflow && overflow == Overflow::Excluded)) {
+                given.push(self.terms.not(site.when));
+            }
+            given.push(p);
+            if let Some(nq) = not_q {
+                given.push(nq);
+                given.push(self.terms.moved(nq, &mut into));
+            }
+            let roots: Vec<T> = given.iter().copied().chain([p_next]).collect();
+            let mover = system.stops.iter().find(|s| (s.slot, s.from) == (step.slot, step.from));
+            given.extend(self.around(&system.state, mover, known, &roots, overflow, &mut Keys::new())?);
+            given.extend(self.around(&step.next, None, known, &roots, overflow, &mut Keys::new())?);
+            let mut z3 = self.solver()?;
+            let lost = self.unproved(&mut z3, &given, &[(0, p_next)]);
+            self.solvers.lock().unwrap().push(z3);
+            match lost {
+                Ok(lost) if lost.is_empty() => {}
+                Ok(_) | Err(Halt::Work) => return Ok(false),
+                Err(halt) => return Err(halt),
+            }
+        }
+        Ok(true)
+    }
+
     /// Why the solver does not show that the measure falls, or nothing if it does.
-    fn falls(&mut self, known: &Known<'_>, overflow: Overflow, groups: &[Group], able: &[T], levels: &[Level], helpers: &[Helpers]) -> Result<Falls, Halt> {
+    fn falls(&mut self, known: &Known<'_>, overflow: Overflow, groups: &[Group], able: &[T], (levels, helpers): (&[Level], &[Helpers]), waits_facts: &[T]) -> Result<Falls, Halt> {
         let system = self.system;
         let state = view(&self.terms, &system.state);
         let vars = leaves(&state, &state, &system.state);
@@ -678,7 +758,7 @@ impl Search<'_, '_> {
         let zero = self.terms.bv(64, 0);
         let answered = self.terms.eq(due, zero);
         let waits = self.terms.not(answered);
-        if !self.helped(known, overflow, waits, &helps)? {
+        if !self.helped(known, overflow, waits, waits_facts, &helps)? {
             return Ok(Falls::NoHelper);
         }
         // The arbitrary process takes every step that the first of its set does.
@@ -706,6 +786,10 @@ impl Search<'_, '_> {
                 given.push(self.terms.not(site.when));
             }
             given.extend([waits, self.terms.moved(waits, &mut into)]);
+            for &wf in waits_facts {
+                given.push(wf);
+                given.push(self.terms.moved(wf, &mut into));
+            }
             let mut fell: Vec<T> = Vec::new();
             let mut wanted = Vec::new();
             for (n, level) in numbers.iter().enumerate() {
@@ -761,10 +845,17 @@ impl Search<'_, '_> {
     }
 
     /// Whether there is a helper in every state in which an answer is due.
-    fn helped(&mut self, known: &Known<'_>, overflow: Overflow, waits: T, helps: &[Vec<(usize, T)>]) -> Result<bool, Halt> {
+    fn helped(&mut self, known: &Known<'_>, overflow: Overflow, waits: T, waits_facts: &[T], helps: &[Vec<(usize, T)>]) -> Result<bool, Halt> {
         let system = self.system;
         let state = system.state.clone();
         let mut given = vec![waits];
+        given.extend_from_slice(waits_facts);
+        for (set, p) in system.world.procs.iter().enumerate().filter(|(_, p)| p.symbolic) {
+            if let Some(first) = state.slots.iter().find(|s| s.set == set) {
+                let non_empty = self.terms.cmp("bvult", p.lo, p.hi);
+                given.push(self.terms.implies(non_empty, first.exists));
+            }
+        }
         for (_, helps) in helps.iter().flatten() {
             given.push(self.terms.not(*helps));
         }

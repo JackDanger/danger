@@ -1086,8 +1086,9 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 tried.failed.insert(g, failure);
                 continue;
             }
-            tried.failed.remove(&g);
-            tried.missed -= 1;
+            if tried.failed.remove(&g).is_some() {
+                tried.missed -= 1;
+            }
             holds |= !pinned.is_empty();
             if alone.helpers.is_empty() && pinned.is_empty() {
                 carried.push(goals[g]);
@@ -1132,8 +1133,9 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 Some((mut alone, pinned)) if alone.missed == 0 => {
                     *holds |= !pinned.is_empty();
                     tried.findings[g] = alone.findings.swap_remove(place);
-                    tried.failed.remove(&g);
-                    tried.missed -= 1;
+                    if tried.failed.remove(&g).is_some() {
+                        tried.missed -= 1;
+                    }
                     tried.adopt(alone, few);
                     since = 0;
                 }

@@ -389,6 +389,9 @@ pub struct System<'a> {
     pub stated: usize,
     /// The limit of a promise whose steps are counted, if it is a number.
     pub limit: Option<u64>,
+    /// The trigger and answer predicates of an unbounded promise, evaluated on `state`.
+    pub promise_asks: Option<T>,
+    pub promise_answers: Option<T>,
     /// Predicates that only the explorer judges, but whose evaluation must not fail either.
     pub watched: Vec<(String, Tokens)>,
     /// Declarations that only the explorer evaluates.
@@ -681,6 +684,13 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         init.globals.insert(LATE.to_owned(), Val::Int { signed: false, t: late });
     }
     let state = arbitrary(program, &world, terms, &types, &tallied, &init)?;
+    let (mut promise_asks, mut promise_answers) = (None, None);
+    if let Some(promise) = setup.promise {
+        promise_answers = Some(promise.holds(&world, terms, &state, &promise.answers)?);
+        if let Some(asks) = &promise.asks {
+            promise_asks = Some(promise.holds(&world, terms, &state, asks)?);
+        }
+    }
     shape.extend(witnesses.counted(&world, terms, &state));
     for slot in &state.slots {
         let boundary = locations[slot.set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
@@ -780,6 +790,8 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         stated,
         bounds,
         limit,
+        promise_asks,
+        promise_answers,
         watched: watched(program),
         unread: unread(program),
         indexes,

@@ -286,14 +286,13 @@ Where one does not hold yet, the gap is a request below.
   a third (`tests/soundness.rs`): long loops beside locks run out of work, since each combination of
   places gets its own guesses. Mailboxes, weak reads and sets of any size are declined. Done when `K` may grow
   with a `param`, such as `within 3 * N`.
-- **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `danger prove` now
-  settles unbounded `leads_to` and `eventually` beside mailboxes (including multi-hop rings with
-  `receive` arm lowering) and weak-ordering rings (`spsc_ring`), while rejecting broken variants.
-  Full `examples/termination.dg`, `examples/gzippy_ring.dg`, and `examples/mpmc_queue.dg` still lack
-  the inductive progress/conservation lemmas (e.g. token existence `>= 1` in `termination.dg`,
-  `writer.i == blocks_written` / block ownership in `gzippy_ring.dg`, and `received == dequeue_pos` /
-  producer progress in `mpmc_queue.dg`) needed to prove `helped()`. Done when all three examples prove
-  their `property` claims.
+- **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
+  propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
+  `helped()`, prioritizes boolean/literal atoms within `PAIRED`, and `response::eventually` keeps normal
+  step boundaries with a scaled meter and process-pin turn. Remaining gaps: `termination.dg` (`detected`)
+  triggers at `start` before `active = true`, where `mail.rs`'s bag abstraction lets `Msg::Token` starve
+  `Msg::Work`; `gzippy_ring.dg` (`writer_finishes`) and `mpmc_queue.dg` (`consumer_finishes`) need
+  FIFO/slot-ownership witness instantiation without `STATES` truncation. Done when all three prove.
 - **Prove a spec whose action runs a whole protocol step.** A spec over the SharedMergeTree world
   (`[u64; 1320]`, PartLifecycleS6 of `lc/ind/pi.dg`) has an action `world = turn(world, s)`, which
   runs six step functions. With the world symbolic, one step built 5.1M terms in 6-11 s, 4.9M of them

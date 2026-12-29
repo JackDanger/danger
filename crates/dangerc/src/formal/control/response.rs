@@ -64,7 +64,7 @@ impl Promise {
     }
 
     /// Whether `state` satisfies a predicate, exactly: both answers count here.
-    fn holds(&self, world: &World, terms: &mut Terms, state: &State, tokens: &Tokens) -> Parsed<T> {
+    pub(super) fn holds(&self, world: &World, terms: &mut Terms, state: &State, tokens: &Tokens) -> Parsed<T> {
         let mut e = Eval::new(world, terms, state.clone());
         let v = e.tokens(tokens, self.line)?;
         let holds = e.truth(v, self.line)?;
@@ -132,11 +132,7 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> Vec<Findin
         return Vec::new();
     }
     let seeds = job.seeds;
-    let mut fine = job.program.clone();
-    if !fine.procs.iter().any(|p| p.mailbox.is_some()) {
-        crate::moments::defer(&mut fine);
-    }
-    let job = Job { program: &fine, seeds: None, reduce: None, ..*job };
+    let job = Job { seeds: None, reduce: None, ..*job };
     let Ok(mut all) = Attempts::new(&job) else { return Vec::new() };
     all.helpers = facts.to_vec();
     let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
@@ -193,28 +189,40 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     let goals: Vec<Goal<'_>> = all.goals.iter().filter(|g| (g.lemma || holds(g.name)) && !g.step).copied().chain([mine]).collect();
     let pins = all.pins.params.clone();
     let every: Vec<String> = program.params.iter().map(|p| p.name.clone()).collect();
+    let proc_pins: Vec<String> = program
+        .params
+        .iter()
+        .filter(|p| program.procs.iter().any(|proc| proc.index.as_ref().is_some_and(|(_, lo, hi)| lo.iter().chain(hi).any(|t| t.is(&p.name)))))
+        .map(|p| p.name.clone())
+        .collect();
     let mail = program.procs.iter().any(|p| p.mailbox.is_some());
-    let mut turns: Vec<(&[String], bool)> = Vec::new();
+    let mut turns: Vec<(Vec<String>, bool)> = Vec::new();
     if !mail || pins.is_empty() {
-        turns.extend([(&[][..], true), (&[][..], false)]);
+        turns.extend([(Vec::new(), true), (Vec::new(), false)]);
     }
     if !pins.is_empty() {
-        turns.extend([(pins.as_slice(), true), (pins.as_slice(), false)]);
+        turns.extend([(pins.clone(), true), (pins.clone(), false)]);
+    }
+    if !proc_pins.is_empty() && proc_pins != pins && proc_pins != every {
+        turns.push((proc_pins, false));
     }
     if every.len() > pins.len() {
-        turns.push((&every, false));
+        turns.push((every, false));
     }
-    let meter = Meter::new(5 * TRYING, all.guard);
+    let meter = Meter::new(super::solver::scale(25 * TRYING), all.guard);
     let overflows = if unwrapped { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
-    for (pinned, arbitrary) in turns {
-        let Some(promises) = each(program, property, promise, pinned, arbitrary) else { continue };
+    for (pinned, arbitrary) in &turns {
+        let Some(promises) = each(program, property, promise, pinned, *arbitrary) else { continue };
         for overflow in overflows {
             let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
             for &lean in modes {
-                let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, &meter)).collect();
+                let turn_meter = (!lean && modes.len() > 1).then(|| Meter::new(super::solver::scale(5 * TRYING), all.guard));
+                let active_meter = turn_meter.as_ref().unwrap_or(&meter);
+                let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, active_meter)).collect();
                 match found {
                     Ok(found) => return together(found, property, program),
                     Err(Halt::Failed(_)) => {}
+                    Err(Halt::Work) if turn_meter.is_some() => {}
                     Err(Halt::Clock | Halt::Work) => return None,
                 }
             }
