@@ -1225,6 +1225,9 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
     let program = parser::parse(tokens).map_err(locate)?;
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
     let report = contracts::verify(stem, &program, &invocation.variants);
+    if report.results.is_empty() {
+        return Err(contracts::none_in(&display));
+    }
     let mut claims_out = Vec::new();
     let mut any_broken = false;
     let mut any_undecided = false;

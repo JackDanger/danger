@@ -531,18 +531,14 @@ fn answer_contracts_file(request: &Request) -> Result<Answer, String> {
 
 fn answer_contracts_program(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {
     use super::super::contracts::{self, ContractVerdict};
-    if !contracts::has_contracts(program) {
-        return Ok(Answer {
-            code: SETTLED,
-            headline: format!("{}: no function contracts declared", request.file.display()),
-            ..Answer::default()
-        });
-    }
     let second = request.solver.as_deref().map(Second::find).transpose()?;
     if second.is_some() {
         second::record();
     }
     let report = contracts::verify(module, program, &request.variants);
+    if report.results.is_empty() {
+        return Err(contracts::none_in(&request.file.display().to_string()));
+    }
     let total = report.results.len();
     let proved = report.proved.len();
     let broken = report.results.iter().find_map(|r| match &r.verdict {

@@ -262,6 +262,9 @@ fn of_file(request: &Request) -> Result<Audit, String> {
         let tokens = crate::lexer::lex(&text).map_err(locate)?;
         let program = crate::parser::parse(tokens).map_err(locate)?;
         let contracts = crate::formal::control::contracts::audit(&program, &request.variants);
+        if contracts.is_empty() {
+            return Err(crate::formal::control::contracts::none_in(&display));
+        }
         return Ok(Audit {
             variants: request.variants.clone(),
             model: request.model.clone(),

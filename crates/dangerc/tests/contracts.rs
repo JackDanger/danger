@@ -143,3 +143,13 @@ pub fn bump(x: u64, y: u64) -> u64 {
     assert_eq!(code, 2, "expected exit 2 for audit --sarif:\nstdout:\n{sarif}\nstderr:\n{err}");
     assert!(sarif.contains("danger/redundant-precondition"), "expected SARIF rule:\n{sarif}");
 }
+
+#[test]
+fn a_file_without_contracts_is_never_called_proved() {
+    let path = write_temp("none.rs", "pub fn inc(x: u8) -> u8 { x + 1 }\npub fn main() {}\n");
+    let p = path.to_str().unwrap();
+    for args in [&["prove", p][..], &["check", p, "--prove"], &["audit", p]] {
+        let (code, out, err) = run(args);
+        assert!(code == 4 && format!("{out}{err}").contains("no function with a contract"), "{args:?}: {code}\n{out}\n{err}");
+    }
+}

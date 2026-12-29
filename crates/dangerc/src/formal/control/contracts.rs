@@ -816,6 +816,11 @@ pub fn strip_contract_attrs(source: &str) -> Option<String> {
     changed.then(|| String::from_utf8(out).expect("ASCII whitespace preserves UTF-8"))
 }
 
+/// Why a file without contracts gets no answer: nothing of it would have been proved.
+pub fn none_in(file: &str) -> String {
+    format!("{file} has no function with a contract, so there is nothing to prove. State one with #[requires(..)], #[ensures(..)] or #[decreases(..)]")
+}
+
 /// Checks if a program has any contracted functions (convenience helper for callers).
 pub fn has_contracts(program: &Program) -> bool {
     program.contracted_fns().next().is_some()

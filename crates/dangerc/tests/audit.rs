@@ -215,7 +215,7 @@ fn the_command_line_is_checked() {
     for (args, said) in [
         (&["audit"][..], "takes one .dg file or one Cargo package"),
         (&["audit", "a.dg", "b.dg"], "takes one .dg file or one Cargo package"),
-        (&["audit", "main.rs"], "is neither a .dg file nor a Cargo package"),
+        (&["audit", "main.txt"], "is neither a .dg/.rs file nor a Cargo package"),
         (&["audit", "a.dg", "--nope"], "unknown option `--nope`"),
         (&["audit", "a.dg", "--max-states", "0"], "takes a positive integer"),
         (&["audit", "a.dg", "--variant"], "--variant takes a name"),
