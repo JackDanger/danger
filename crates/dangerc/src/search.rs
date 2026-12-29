@@ -4,7 +4,8 @@ use std::cell::OnceCell;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use danger_rt::claims::{Answers, Claim, Kind, Scope, Status, ANSWERS};
@@ -114,10 +115,11 @@ pub(crate) fn open(source: &Source, case: &Case) -> Report {
     Report::of(&program, &source.display, case.spec.as_deref(), &case.variants, default)
 }
 
-/// The states that an unoptimized checker explores before an optimized one is built, and how long it
-/// may take, which is about as long as the optimizer does. Most models have fewer, and never wait for
-/// the optimizer.
+/// The states that an unoptimized checker explores in about the time that an optimized one takes to
+/// build.
 const QUICK: usize = 250_000;
+/// How long an unoptimized checker runs before an optimized one is built beside it. Most models never
+/// need the optimizer.
 const SOON: Duration = Duration::from_millis(1000);
 
 /// The checker of one generated model, built when it is first needed.
@@ -154,7 +156,7 @@ impl<'s> Checker<'s> {
     pub(crate) fn explore(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<ExploreOutput, String> {
         if inv.trace.is_some() && self.optimized.get().is_none() {
             let binary = self.built(Tier::Quick)?;
-            return Ok(local(&binary, self.source, inv, case, show, limit, None)?.expect("nothing limits its time"));
+            return local(&binary, self.source, inv, case, show, limit);
         }
         let forgotten = self.quick.get().is_some_and(|draft| !draft.is_file());
         if self.optimized.get().is_none() && !forgotten && !self.long(case).exists() {
@@ -167,7 +169,7 @@ impl<'s> Checker<'s> {
         }
         let binary = self.built(Tier::Optimized)?;
         let started = Instant::now();
-        let output = local(&binary, self.source, inv, case, show, limit, None)?.expect("nothing limits its time");
+        let output = local(&binary, self.source, inv, case, show, limit)?;
         if started.elapsed() < SOON / 4 && output.report.as_ref().is_some_and(|r| !r.stopped_at_bound() && r.states().is_some_and(|n| n < QUICK)) {
             let _ = std::fs::remove_file(self.long(case));
         }
@@ -189,15 +191,16 @@ impl<'s> Checker<'s> {
         Ok(made)
     }
 
-    /// What an unoptimized checker finds, if it comes to an end soon.
+    /// What an unoptimized checker finds, if it comes to an end before the optimized one is built.
     fn quickly(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<Option<ExploreOutput>, String> {
         let binary = self.built(Tier::Quick)?;
-        let asked = limit.or_else(|| bound(inv));
-        let most = asked.map_or(QUICK, |n| n.min(QUICK));
-        let Some(output) = local(&binary, self.source, inv, case, Show::Nothing, Some(most), Some(SOON))? else { return Ok(None) };
-        // A search that goes on past a failure does not say that the bound then stopped it.
-        let ended = output.report.is_some() && crate::cli::report::interrupted(output.exit_code).is_none()
-            && (asked == Some(most) || output.report.as_ref().is_some_and(|r| !r.stopped_at_bound() && r.states().is_some_and(|n| n < most)));
+        let slip = Slip::new(self.source)?;
+        let first = race(command(&binary, inv, case, limit, &slip), SOON, || self.built(Tier::Optimized)).map_err(|e| failed(self.source, &e))?;
+        let output = match first {
+            First::Ended(output) => reported(output, &slip, self.source, inv, case),
+            First::Built(optimized) => return optimized.map(|_| None),
+        };
+        let ended = output.report.is_some() && crate::cli::report::interrupted(output.exit_code).is_none();
         if ended && show == Show::Everything {
             eprint!("{}", output.stderr);
             relay_text(&output.stdout);
@@ -213,7 +216,13 @@ impl<'s> Checker<'s> {
 }
 
 /// Runs `cmd` to its end, or gives up and stops it after `time`.
-pub(crate) fn within(mut cmd: Command, time: Duration) -> std::io::Result<Option<ExploreOutput>> {
+pub(crate) fn within(cmd: Command, time: Duration) -> std::io::Result<Option<ExploreOutput>> {
+    let end = Instant::now() + time;
+    unless(cmd, &|| Instant::now() > end)
+}
+
+/// Runs `cmd` to its end, or stops it once `over` says so.
+fn unless(mut cmd: Command, over: &dyn Fn() -> bool) -> std::io::Result<Option<ExploreOutput>> {
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let all = |from: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -224,12 +233,11 @@ pub(crate) fn within(mut cmd: Command, time: Duration) -> std::io::Result<Option
     };
     let stdout = all(child.stdout.take().map(|s| Box::new(s) as _));
     let stderr = all(child.stderr.take().map(|s| Box::new(s) as _));
-    let end = Instant::now() + time;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if Instant::now() > end {
+        if over() {
             child.kill()?;
             child.wait()?;
             return Ok(None);
@@ -240,11 +248,42 @@ pub(crate) fn within(mut cmd: Command, time: Duration) -> std::io::Result<Option
     Ok(Some(ExploreOutput { exit_code: code_of(status), stdout: text(stdout), stderr: text(stderr), report: None }))
 }
 
-/// Explores one case with the checker built for it. None if that takes longer than `time`.
-fn local(
-    binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>, time: Option<Duration>,
-) -> Result<Option<ExploreOutput>, String> {
-    let slip = Slip::new(source)?;
+/// What came first of a search and of a build that would make it faster.
+pub(crate) enum First {
+    Ended(ExploreOutput),
+    Built(Result<PathBuf, String>),
+}
+
+/// Runs `cmd`, and if it is not over `soon`, builds something faster beside it. The one that is done
+/// first stops the other.
+pub(crate) fn race(cmd: Command, soon: Duration, build: impl FnOnce() -> Result<PathBuf, String>) -> std::io::Result<First> {
+    let (ended, built) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (tell, told) = std::sync::mpsc::channel();
+    let search = std::thread::spawn({
+        let (ended, built) = (Arc::clone(&ended), Arc::clone(&built));
+        move || {
+            let _tell: std::sync::mpsc::Sender<()> = tell;
+            let output = unless(cmd, &|| built.load(Ordering::Relaxed));
+            ended.store(true, Ordering::Relaxed);
+            output
+        }
+    });
+    // The other thread never sends. It lets go of the channel when the search is over.
+    let _ = told.recv_timeout(soon);
+    let made = if ended.load(Ordering::Relaxed) { Err(String::new()) } else { crate::quick::until(&ended, build) };
+    built.store(true, Ordering::Relaxed);
+    match search.join().map_err(|_| std::io::Error::other("the search was lost"))?? {
+        Some(output) => Ok(First::Ended(output)),
+        None => Ok(First::Built(made)),
+    }
+}
+
+fn failed(source: &Source, why: &std::io::Error) -> String {
+    format!("cannot run the checker built for {}: {why}", source.display)
+}
+
+/// Explores one case with the checker built for it, which leaves its answers in `slip`.
+fn command(binary: &Path, inv: &Invocation, case: &Case, limit: Option<usize>, slip: &Slip) -> Command {
     let mut cmd = Command::new(binary);
     cmd.args(options(inv, limit)).env(ANSWERS, &slip.0).env_remove("DANGER_CHECK_PROGRESS").env_remove("DANGER_SPEC");
     if case.mode == "fine" || (case.spec.is_some() && inv.fine) {
@@ -267,12 +306,15 @@ fn local(
     if let Some(trace) = &inv.trace {
         cmd.arg("--trace").arg(trace);
     }
-    let failed = |e| format!("cannot run the checker built for {}: {e}", source.display);
-    let mut output: ExploreOutput = match show {
-        _ if time.is_some() => match within(cmd, time.unwrap_or_default()).map_err(failed)? {
-            Some(output) => output,
-            None => return Ok(None),
-        },
+    cmd
+}
+
+/// Explores one case with the checker built for it.
+fn local(binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<ExploreOutput, String> {
+    let slip = Slip::new(source)?;
+    let mut cmd = command(binary, inv, case, limit, &slip);
+    let failed = |e| failed(source, &e);
+    let output: ExploreOutput = match show {
         Show::Nothing => cmd.output().map_err(failed)?.into(),
         Show::Progress => cmd.env("DANGER_CHECK_PROGRESS", "1").stderr(Stdio::inherit()).output().map_err(failed)?.into(),
         Show::Everything => {
@@ -282,8 +324,13 @@ fn local(
             ExploreOutput { exit_code: code_of(status), stdout, stderr: String::new(), report: None }
         }
     };
+    Ok(reported(output, &slip, source, inv, case))
+}
+
+/// The output of a search with what its answers say of each claim.
+fn reported(mut output: ExploreOutput, slip: &Slip, source: &Source, inv: &Invocation, case: &Case) -> ExploreOutput {
     if inv.trace.is_some() {
-        return Ok(Some(output));
+        return output;
     }
     let mut report = open(source, case);
     if let Some(answers) = slip.read() {
@@ -293,7 +340,7 @@ fn local(
         report.searched(&unanswered(&report, why, "give the params smaller values in the `model { .. }` block, and check again"));
         output.report = Some(Box::new(report));
     }
-    Ok(Some(output))
+    output
 }
 
 /// The claims that a run breaks with `values` for the params, or why nothing could be run. A `fact`
@@ -579,4 +626,49 @@ pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(
     answers.states = read.states.map(|n| n as u64);
     report.searched(&answers);
     output.report = Some(Box::new(report));
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod race {
+    use super::*;
+
+    fn shell(text: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", text]);
+        command
+    }
+
+    fn built(seconds: u32) -> Result<PathBuf, String> {
+        let status = crate::quick::output(&mut shell(&format!("exec sleep {seconds}"))).map_err(|e| e.to_string())?.status;
+        status.success().then(|| PathBuf::from("faster")).ok_or("it failed".to_string())
+    }
+
+    #[test]
+    fn a_search_that_is_soon_over_builds_nothing() {
+        let first = super::race(shell("echo done; exit 3"), Duration::from_secs(60), || unreachable!()).unwrap();
+        assert!(matches!(first, First::Ended(output) if output.exit_code == 3 && output.stdout == "done\n"));
+    }
+
+    #[test]
+    fn a_search_that_is_over_first_stops_the_build() {
+        let started = Instant::now();
+        let first = super::race(shell("sleep 0.3; echo done"), Duration::from_millis(20), || built(60)).unwrap();
+        assert!(matches!(first, First::Ended(output) if output.stdout == "done\n"));
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_build_that_is_done_first_stops_the_search() {
+        let started = Instant::now();
+        let first = super::race(shell("exec sleep 60"), Duration::from_millis(20), || built(0)).unwrap();
+        assert!(matches!(first, First::Built(Ok(faster)) if faster == Path::new("faster")));
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_build_that_fails_says_why() {
+        let first = super::race(shell("exec sleep 60"), Duration::from_millis(20), || Err("no compiler".to_string())).unwrap();
+        assert!(matches!(first, First::Built(Err(why)) if why == "no compiler"));
+    }
 }

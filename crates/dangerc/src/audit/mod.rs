@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::ast::{Expectation, Only, Program, Property, StmtKind, Tokens, Verdict};
 use crate::lexer::render;
+use crate::search::First;
 use crate::sema::{self, free_identifiers};
 use crate::{helpers, lexer, located, quick, write_if_changed, Source, CHECKER_PROFILE};
 use breaks::Break;
@@ -146,10 +147,9 @@ pub struct Audit {
     long: bool,
 }
 
-/// How long an unoptimized checker may run, which is about as long as the optimizer takes. That is
-/// eight times as long as the build without it took, and never less than this.
-const SOON: Duration = Duration::from_secs(5);
-const OPTIMIZING: u32 = 8;
+/// How long an unoptimized checker runs before an optimized one is built beside it: as long as its
+/// own build took, and never less than this. Whichever is done first stops the other.
+const SOON: Duration = Duration::from_secs(2);
 /// A quick audit is bounded by its states.
 const UNBOUNDED: Duration = Duration::from_secs(600);
 
@@ -595,8 +595,7 @@ fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -
     if !variants.is_empty() {
         cargo.arg("--features").arg(variants.join(","));
     }
-    let built = cargo
-        .output()
+    let built = quick::output(&mut cargo)
         .map_err(|e| format!("cannot run cargo ({e}). `danger audit` builds its checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH"))?;
     if !built.status.success() {
         let shown: Vec<String> = String::from_utf8_lossy(&built.stderr).lines().take(12).map(str::to_string).collect();
@@ -673,8 +672,15 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
         started = Instant::now();
         let mut command = Command::new(&binary);
         command.args(options);
-        let soon = if options.iter().any(|o| o == "--quick") { UNBOUNDED } else { SOON.max(built * OPTIMIZING) };
-        done = crate::search::within(command, soon).map_err(|e| failed(&binary, e))?;
+        if options.iter().any(|o| o == "--quick") {
+            done = crate::search::within(command, UNBOUNDED).map_err(|e| failed(&binary, e))?;
+        } else {
+            let optimized = || compiled(source, &audit.variants, &text, Build::Optimized);
+            match crate::search::race(command, SOON.max(built), optimized).map_err(|e| failed(&binary, e))? {
+                First::Ended(output) => done = Some(output),
+                First::Built(binary) => drop(binary?),
+            }
+        }
         audit.run_seconds += started.elapsed().as_secs_f64();
         started = Instant::now();
     }

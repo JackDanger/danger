@@ -6,9 +6,13 @@
 //! the user: whatever fails and has no line in the `.dg` file is built again with Cargo, which says
 //! what is wrong.
 
+use std::cell::RefCell;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cli::toolchain::sha256_bytes;
@@ -22,6 +26,51 @@ const KEPT: Duration = Duration::from_secs(600);
 const PATIENCE: Duration = Duration::from_secs(120);
 /// How many bytes of checkers all target directories may share.
 const SHARED: u64 = 1 << 30;
+
+thread_local! {
+    /// Set once nobody waits any longer for what this thread builds.
+    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Builds a checker, and gives up once `stop` is set.
+pub(crate) fn until<T>(stop: &Arc<AtomicBool>, build: impl FnOnce() -> T) -> T {
+    let before = STOP.replace(Some(Arc::clone(stop)));
+    let built = build();
+    STOP.set(before);
+    built
+}
+
+/// What the compiler says, unless this build is to stop.
+pub(crate) fn output(command: &mut Command) -> std::io::Result<Output> {
+    let Some(stop) = STOP.with_borrow(Clone::clone) else { return command.output() };
+    let stopped = || std::io::Error::new(std::io::ErrorKind::Interrupted, "nobody waits for it");
+    if stop.load(Ordering::Relaxed) {
+        return Err(stopped());
+    }
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let all = |from: &mut dyn Read| {
+        let mut all = Vec::new();
+        from.read_to_end(&mut all).map(|_| all)
+    };
+    std::thread::scope(|scope| {
+        let stdout = scope.spawn(move || out.as_mut().map_or_else(|| Ok(Vec::new()), |from| all(from)));
+        let stderr = scope.spawn(move || err.as_mut().map_or_else(|| Ok(Vec::new()), |from| all(from)));
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if stop.load(Ordering::Relaxed) {
+                child.kill()?;
+                child.wait()?;
+                return Err(stopped());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let text = |read: std::thread::ScopedJoinHandle<'_, std::io::Result<Vec<u8>>>| read.join().unwrap_or_else(|_| Ok(Vec::new()));
+        Ok(Output { status, stdout: text(stdout)?, stderr: text(stderr)? })
+    })
+}
 
 /// How well a checker is compiled. What it answers is the same.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,7 +152,7 @@ impl Quick<'_> {
 
     /// Compiles `source` into `made`. What the compiler said, as an error if it refused.
     fn compile(&self, runtime: &Runtime, source: &Path, made: &Path) -> Option<Result<String, String>> {
-        let build = || self.rustc(runtime, source).arg("-C").arg("strip=debuginfo").arg("-o").arg(made).output().ok();
+        let build = || output(self.rustc(runtime, source).arg("-C").arg("strip=debuginfo").arg("-o").arg(made)).ok();
         let mut output = build()?;
         let mut said = String::from_utf8_lossy(&output.stderr).into_owned();
         if !output.status.success() && OTHER_COMPILER.iter().any(|code| said.contains(code)) {

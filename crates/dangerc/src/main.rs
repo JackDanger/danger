@@ -799,7 +799,7 @@ impl Source {
             if !variants.is_empty() {
                 cargo.arg("--features").arg(variants.join(","));
             }
-            cargo.output().map_err(|e| {
+            quick::output(&mut cargo).map_err(|e| {
                 format!("cannot run cargo ({e}). `danger check` and `danger test` build the checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH")
             })
         };

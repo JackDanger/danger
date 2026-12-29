@@ -100,7 +100,7 @@ fn a_large_model_is_explored_to_its_end() {
     let dir = Dir::new("large", &counters(600));
     let (code, text) = dir.run(&["check", "m.dg"]);
     assert_eq!(code, 0, "{text}");
-    assert!(states(&text) > 300_000 && dir.built("fast"), "{text}");
+    assert_eq!(states(&text), 362_404, "{text}");
     let (code, again) = dir.run(&["check", "m.dg"]);
     assert_eq!((code, states(&again)), (0, states(&text)), "{again}");
     let (code, text) = dir.run(&["check", "m.dg", "--max-states", "30"]);
@@ -108,12 +108,22 @@ fn a_large_model_is_explored_to_its_end() {
 }
 
 #[test]
-fn a_search_past_a_failure_goes_as_far_as_the_optimized_one_would() {
+fn a_search_past_a_failure_goes_as_far_whichever_checker_makes_it() {
     let source = counters(1000).replace("a <= 1000 && b <= 1000", "a + b <= 690");
     let dir = Dir::new("past", &source);
     let (code, text) = dir.run(&["check", "m.dg"]);
     assert_eq!(code, 1, "{text}");
-    assert!(dir.built("fast") && text.contains("searched on past the failure to 479558 states"), "{text}");
+    let far = "searched on past the failure to 479558 states";
+    assert!(text.contains(far), "{text}");
+    // This names the hint that a case takes long, after which only an optimized checker runs.
+    let hints = |dir: &Path| fs::read_dir(dir).unwrap().flatten().map(|d| d.path()).filter(|d| d.join("src").is_dir()).collect::<Vec<_>>();
+    for checker in hints(&dir.0.join("cache/danger")) {
+        fs::write(checker.join("long----coarse"), "").unwrap();
+    }
+    fs::write(dir.0.join("m.dg"), format!("{source}\n")).unwrap();
+    let (code, text) = dir.run(&["check", "m.dg", "--no-liveness"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(dir.built("fast") && text.contains(far), "{text}");
 }
 
 #[test]
