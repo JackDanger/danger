@@ -449,8 +449,11 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
             && !(i > 0 && top_level[i - 1].is("::"))
             && !top_level.get(i + 1).is_some_and(|n| n.is("::"))
     });
-    if comparison || (first.is("!") && tokens.len() > 1) {
+    if comparison {
         return Some("bool".into());
+    }
+    if first.is("!") && tokens.len() > 1 {
+        return infer(&tokens[1..], symbols, types);
     }
     if top_level.len() >= 2 && top_level[top_level.len() - 2].is("as") {
         let last = &top_level[top_level.len() - 1].text;
@@ -676,10 +679,11 @@ fn collect_hoisted(
                         format!("`for {var}` contains an interleaving point, so `{var}` is model state, and the prototype cannot infer its type: suffix a literal (`0u64..`) or cast an end (`..n as u64`)"),
                     ));
                 };
-                info.real_locals.insert(var.clone());
-                types.insert(var.clone(), ty.clone());
-                hoist(info, var, ty.clone(), false, s.line)?;
-                hoist(info, &format!("__end_{var}"), ty, false, s.line)?;
+                let name = for_var(var, s.line);
+                info.real_locals.insert(name.clone());
+                types.insert(name.clone(), ty.clone());
+                hoist(info, &name, ty.clone(), false, s.line)?;
+                hoist(info, &format!("__end_{name}"), ty, false, s.line)?;
             }
             StmtKind::For { var, iter, .. } => {
                 if let Some(ty) = infer(iter, symbols, types) {
@@ -701,6 +705,11 @@ fn collect_hoisted(
         }
     }
     Ok(())
+}
+
+/// Synthetic hoisted name for a lowered `for` loop binding (`_` cannot be a struct field or local).
+pub(crate) fn for_var(var: &str, line: u32) -> String {
+    if var == "_" { format!("__dg_for_{line}") } else { var.to_owned() }
 }
 
 fn hoist(info: &mut ProcInfo, name: &str, ty: String, aux: bool, line: u32) -> Result<()> {

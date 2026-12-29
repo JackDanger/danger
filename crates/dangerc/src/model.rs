@@ -531,7 +531,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
         if !b.prologue.is_empty() {
             writeln!(out, "                {}", b.prologue).unwrap();
         }
-        if !b.head.is_empty() {
+        if b.locks && !b.head.is_empty() {
             writeln!(out, "                {}{}", line_mark(b.line), b.head).unwrap();
         }
         out.push_str("                {\n");
@@ -546,6 +546,9 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
                     writeln!(out, "                    let {name} = unsafe {{ &mut *std::ptr::addr_of_mut!(__g.{lock}[{at}]) }};").unwrap();
                 }
             }
+        }
+        if !b.locks && !b.head.is_empty() {
+            writeln!(out, "                    {}{}", line_mark(b.line), b.head).unwrap();
         }
         for line in &b.code {
             writeln!(out, "                    {line}").unwrap();
@@ -1077,6 +1080,7 @@ impl Lowerer<'_> {
                 StmtKind::For { var, iter, body } => {
                     let split = top_level_range(iter)
                         .ok_or_else(|| Error::at(s.line, "a `for` loop containing an interleaving point must range over `lo..hi`"))?;
+                    let var = crate::sema::for_var(var, s.line);
                     self.blocks[cur].code.push(format!(
                         "{var} = {}; __end_{var} = {};",
                         render(&iter[..split]),

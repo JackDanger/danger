@@ -123,8 +123,6 @@ Where one does not hold yet, the gap is a request below.
 - **Refuse a local that is read after its block.** `proc p { { let x: u8 = load a; } store a = x; }` passes
   `danger check`, which reads the last value of `x`, while `danger build` says that `x` is not in scope. No
   program that builds is judged wrongly. Done when `check`, `test`, `audit` and `prove` give the build's answer.
-- **Audit a mailbox of plain numbers.** `danger audit` stops at `send to p: 1u8;` with "a method `wrap` of a
-  number", though `danger check` runs it. An `enum` message works. Done when it judges a `mailbox<u8>`.
 - **Audit models that call their package.** `danger audit` refuses a model that calls code of its package, and
   leaves a break in a `machine` that catches panics undecided. Each broken program is a file, which
   `crates/dangerc/src/audit/written.rs` writes, so it would have to take the model's place in a copy of the
@@ -138,12 +136,6 @@ Where one does not hold yet, the gap is a request below.
   liveness property. One word with `seqcst` and weaker operations has runs in C++ that the explorer does
   not make. Done when `examples/two_phase_commit.dg` and `examples/termination.dg` pass with `--explorer mir`,
   and 2,000 random programs with all that they contain end without a wrong pass.
-- **Store what a lock guards in one statement.** `lock g = m { store x = *g; }` ends in `cannot find value
-  g in this scope`, though the program is valid. `let v: u8 = *g; store x = v;` works. Done when the
-  first form checks, builds and proves as the second does.
-- **Repeat a step with `for _ in`.** `proc p { for _ in 0u64..5 { fetch n += 1; } }` ends in Rust's
-  `expected identifier, found reserved identifier `_``, though the program is valid, as the loop variable
-  lives across the step. `for i in` works. Done when both check alike.
 - **Refuse a file that a step writes and another reads.** `check/again.rs` takes steps again and compares
   the ends. If `proc p { set(3); .. }` stands before `proc q { let n = count(); .. }` over one file, the
   first sample has written the 3 already, every later read agrees, and the model passes. Done when

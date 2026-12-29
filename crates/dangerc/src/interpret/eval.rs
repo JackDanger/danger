@@ -1218,8 +1218,14 @@ impl<'p, 'o> Machine<'p, 'o> {
         if matches!(self.at(&p)?, Value::Data(def, _, _) if def.name == "Outcome") && !matches!(name, "clone" | "hash") {
             p = whole(p.then(0))?;
         }
-        if let Value::Data(def, _, _) = self.at(&p)? {
-            if let Some(k) = self.loaded.program.method(&def.name, name) {
+        let receiver_type = match self.at(&p)? {
+            Value::Data(def, _, _) => Some(def.name.as_str()),
+            Value::Int(_, num) if *num != Num::Any => Some(num.name()),
+            Value::Bool(_) => Some("bool"),
+            _ => None,
+        };
+        if let Some(ty_name) = receiver_type {
+            if let Some(k) = self.loaded.program.method(ty_name, name) {
                 let own = match self.loaded.program.routines[k].types.first() {
                     Some(Type::Ref(_)) => Value::Ref(p),
                     _ => self.at(&p)?.clone(),

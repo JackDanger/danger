@@ -1773,3 +1773,21 @@ fn a_param_may_have_any_name_but_the_two_that_mean_a_process() {
         rejected_with(&format!("param {name}: u64 = 1;\nshared n: u64 = 0;\nproc p {{ store n = {name}; }}\ninvariant s: n < 9;"), "call the param something else");
     }
 }
+
+#[test]
+fn lowered_for_wildcard_lock_store_and_bitwise_not_compile_and_interpret() {
+    let judge = |source: &str| {
+        let (_, model_rs) = compiles(source);
+        let program = parser::parse(lexer::lex(source).unwrap()).unwrap().for_build(Only::Model);
+        let out = crate::audit::judged(&program).unwrap_or_else(|e| panic!("interpreter failed on:\n{source}\nerror: {e}"));
+        assert!(out.contains("pass"), "expected pass in `{out}` for:\n{source}");
+        model_rs
+    };
+
+    let for_wild = judge("shared n: u64 = 0;\nproc p { for _ in 0u64..5 { fetch n += 1; } }\ninvariant bound: n <= 5;\n");
+    assert!(for_wild.contains("__dg_for_"), "expected synthetic hoisted loop var");
+
+    judge("use std::sync::Mutex;\nshared m: Mutex<u8> = 7;\nshared x: u8 = 0;\nproc p { lock g = m { store x = *g; } }\ninvariant ok: x == 0 || x == 7;\n");
+    judge("shared done: u8 = 0;\nproc a { send to b: 1u8; }\nproc b mailbox<u8> { receive { v => { store done = v; } } }\ninvariant ok: done == 0 || done == 1;\n");
+    judge("shared x: u64 = 0;\nproc p { let v: u64 = 0x1ff; let m = !255u64; store x = v & m; }\ninvariant ok: x == 0 || x == 0x100;\n");
+}

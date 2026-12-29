@@ -271,6 +271,7 @@ impl<'a> Builder<'a> {
                 StmtKind::For { var, iter, body } => {
                     let ends = split_top(iter, "..");
                     let [from, to] = ends.as_slice() else { return refuse(s.line, "this `for` range") };
+                    let var = crate::sema::for_var(var, s.line);
                     let start = Code::Start { var: var.clone(), from: from.clone(), to: to.clone(), line: s.line };
                     self.at[cur].code.push(start);
                     let starts = cur;
