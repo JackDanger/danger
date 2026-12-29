@@ -403,6 +403,9 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
         return infer(&range[0], symbols, types).filter(|t| t != "i32").or_else(|| infer(&range[1], symbols, types));
     }
     let first = tokens.first()?;
+    if first.is("if") || first.is("match") {
+        return None;
+    }
     if first.is("(") && matching_close(tokens, 0) == Some(tokens.len() - 1) {
         let parts: Vec<Tokens> = split_top(&tokens[1..tokens.len() - 1], ",").into_iter().filter(|p| !p.is_empty()).collect();
         if let [one] = &parts[..] {

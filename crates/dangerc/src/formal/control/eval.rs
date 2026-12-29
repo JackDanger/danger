@@ -2040,6 +2040,10 @@ impl<'w> Eval<'w> {
                 self.arms(&on, arms, Some(ty), e.line)
             }
             (ExprKind::Block(b), _) => self.block(b, Some(ty)),
+            (ExprKind::Loop(body), _) => {
+                self.repeat(e.line, &mut |s| s.block(body, None).map(|_| ()))?;
+                Ok(Val::Unit)
+            }
             _ => {
                 let v = self.expr(e)?;
                 self.coerce(v, ty, e.line)

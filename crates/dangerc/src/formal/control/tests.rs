@@ -2135,7 +2135,7 @@ fn a_shift_moves_by_a_variable() {
         assert!(proves(&source(step, claim), &[]), "{step} {claim}");
         assert!(!proves(&source(step, "x == 0 && y == 0"), &[]), "{step}");
     }
-    refused(&source("let n = if w == 5 { 3 } else { 1 }; let m: u64 = { let l = 3; l << v };", "x == 0"), 3, "nothing says the integer type of `3`");
+    refused(&source("let m: u64 = { let n = if w == 5 { 3 } else { 1 }; let l = 3; l << v };", "x == 0"), 3, "nothing says the integer type of `3`");
     let overflows = |step: &str| settled(&source(step, "k <= 3"), "overflow") != "whole";
     assert!(!overflows("store x = 1 << (v + 60);"));
     assert!(overflows("store x = 1 << (v + 61);"));
