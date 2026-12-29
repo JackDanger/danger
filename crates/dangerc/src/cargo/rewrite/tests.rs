@@ -286,3 +286,33 @@ fn resolves_direct_derive_and_attribute_through_local_reexports() {
     assert_eq!(scope.resolve(MacroKind::Derive, &["FromBytes"], &glob).unwrap().unwrap().package, "my_derive-1");
     assert_eq!(scope.resolve(MacroKind::Bang, &["transmute"], &glob).unwrap(), None);
 }
+
+#[test]
+fn glob_imports_do_not_hijack_builtin_or_core_test_attributes() {
+    let mut scope = Scope::default();
+    scope.reach.insert("tokio".to_string(), vec![(1, "tokio_macros".to_string())]);
+    scope.reach.insert("bixby_medical".to_string(), vec![(2, "tokio_macros".to_string())]);
+    scope.definitions.insert(
+        "tokio_macros".to_string(),
+        vec![MacroDef {
+            kind: MacroKind::Attribute,
+            name: "test".to_string(),
+            function: "test".to_string(),
+            helpers: Vec::new(),
+        }],
+    );
+    let file = imports("use bixby_medical::medical::kaiser::chart::VisitListing::*;");
+    assert_eq!(scope.resolve(MacroKind::Attribute, &["test"], &file).unwrap(), None);
+    assert_eq!(scope.resolve(MacroKind::Attribute, &["", "core", "prelude", "v1", "test"], &file).unwrap(), None);
+    assert_eq!(scope.resolve(MacroKind::Attribute, &["core", "prelude", "v1", "test"], &file).unwrap(), None);
+    assert_eq!(scope.resolve(MacroKind::Attribute, &["std", "prelude", "v1", "test"], &file).unwrap(), None);
+    assert_eq!(
+        scope.resolve(MacroKind::Attribute, &["tokio", "test"], &file).unwrap().unwrap().package,
+        "tokio_macros"
+    );
+    let explicit = imports("use tokio::test;");
+    assert_eq!(
+        scope.resolve(MacroKind::Attribute, &["test"], &explicit).unwrap().unwrap().package,
+        "tokio_macros"
+    );
+}

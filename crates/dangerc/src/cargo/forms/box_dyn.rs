@@ -147,23 +147,82 @@ pub(super) fn scan_box_dyn_forwarding_impls(
             || bounds_text == format!("{trait_name} + ?Sized");
         let body_open = trait_pos + 6;
         let body_close = tokens.partner[body_open];
-        if !matches_bounds || text.contains(&format!("for Box<dyn {trait_name}")) {
+        if !matches_bounds
+            || text.contains(&format!("for Box<dyn {trait_name}"))
+            || text.contains(&format!("trait {trait_name}:"))
+        {
             i = body_close + 1;
             continue;
         }
+        let mut assoc_names: Vec<String> = Vec::new();
+        let mut k = body_open + 1;
+        while k + 4 < body_close {
+            if tokens.is_ident(k, "type")
+                && tokens.kind(k + 1) == Some(Kind::Ident)
+                && tokens.is_punct(k + 2, b'=')
+            {
+                let name = tokens.slice(k + 1, k + 1).to_string();
+                if let Some(semi) = (k + 3..body_close).find(|&s| tokens.is_punct(s, b';')) {
+                    let rhs = tokens.text[tokens.list[k + 3].start..tokens.list[semi].start].trim();
+                    if rhs == format!("{param}::{name}") && !assoc_names.contains(&name) {
+                        assoc_names.push(name);
+                    }
+                    k = semi + 1;
+                    continue;
+                }
+            }
+            k += 1;
+        }
         let raw_body = &tokens.text[tokens.list[body_open].end..tokens.list[body_close].start];
-        let rewritten_body = rewrite_box_dyn_forwarding_body(raw_body, param, trait_name);
+        let rewritten_body = rewrite_box_dyn_forwarding_body(raw_body, param, &assoc_names);
         let param_remains = Tokens::lex(&rewritten_body)
             .map(|body_tokens| (0..body_tokens.len()).any(|k| body_tokens.is_ident(k, param)))
             .unwrap_or(true);
         if !param_remains {
-            let unsafe_kw = if i > 0 && tokens.is_ident(i - 1, "unsafe") {
-                "unsafe "
+            let impl_head = if i > 0 && tokens.is_ident(i - 1, "unsafe") {
+                i - 1
             } else {
-                ""
+                i
             };
+            let unsafe_kw = if impl_head < i { "unsafe " } else { "" };
+            let mut attr_start = impl_head;
+            while attr_start >= 2 && tokens.kind(attr_start - 1) == Some(Kind::Close(b'[')) {
+                let open = tokens.partner[attr_start - 1];
+                if open > 0 && tokens.is_punct(open - 1, b'#') {
+                    attr_start = open - 1;
+                } else {
+                    break;
+                }
+            }
+            let mut cfg_prefix = String::new();
+            let mut a = attr_start;
+            while a < impl_head {
+                if tokens.is_punct(a, b'#') && tokens.kind(a + 1) == Some(Kind::Open(b'[')) {
+                    let close = tokens.partner[a + 1];
+                    if tokens.is_ident(a + 2, "cfg") {
+                        cfg_prefix.push_str(&tokens.text[tokens.list[a].start..tokens.list[close].end]);
+                        cfg_prefix.push('\n');
+                    }
+                    a = close + 1;
+                } else {
+                    break;
+                }
+            }
+            let mut gen_params = String::from("'__dg");
+            let mut dyn_args = String::new();
+            if !assoc_names.is_empty() {
+                dyn_args.push('<');
+                for (idx, assoc) in assoc_names.iter().enumerate() {
+                    if idx > 0 {
+                        dyn_args.push_str(", ");
+                    }
+                    gen_params.push_str(&format!(", __Dg{assoc}"));
+                    dyn_args.push_str(&format!("{assoc} = __Dg{assoc}"));
+                }
+                dyn_args.push('>');
+            }
             let companion = format!(
-                "\n\n{unsafe_kw}impl<'__dg> {trait_name} for Box<dyn {trait_name} + '__dg> {{{rewritten_body}}}"
+                "\n\n{cfg_prefix}{unsafe_kw}impl<{gen_params}> {trait_name} for Box<dyn {trait_name}{dyn_args} + '__dg> {{{rewritten_body}}}"
             );
             let insert_at = tokens.list[body_close].end;
             edits.push((insert_at, insert_at, companion));
@@ -172,9 +231,7 @@ pub(super) fn scan_box_dyn_forwarding_impls(
     }
 }
 
-/// Rewrite `T::method(self, args)` -> `self.method(args)`, `T::method(*self, args)` ->
-/// `(*self).method(args)`, and remaining `T::` -> `Trait::` for `Box<dyn Trait>` forwarding.
-fn rewrite_box_dyn_forwarding_body(body: &str, param: &str, trait_name: &str) -> String {
+fn rewrite_box_dyn_forwarding_body(body: &str, param: &str, assoc_names: &[String]) -> String {
     let prefix = format!("{param}::");
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
@@ -185,32 +242,37 @@ fn rewrite_box_dyn_forwarding_body(body: &str, param: &str, trait_name: &str) ->
             .bytes()
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
             .count();
-        let method = &after[..name_len];
+        let member = &after[..name_len];
         let tail = &after[name_len..];
-        if !method.is_empty() && tail.starts_with("(*self") {
+        if !member.is_empty() && assoc_names.iter().any(|a| a == member) {
+            out.push_str(&format!("__Dg{member}"));
+            rest = tail;
+            continue;
+        }
+        if !member.is_empty() && tail.starts_with("(*self") {
             let after_recv = &tail["(*self".len()..];
             if let Some(after_comma) = after_recv.strip_prefix(',') {
-                out.push_str(&format!("(*self).{method}("));
+                out.push_str(&format!("(*self).{member}("));
                 rest = after_comma.trim_start();
                 continue;
             } else if after_recv.starts_with(')') {
-                out.push_str(&format!("(*self).{method}("));
+                out.push_str(&format!("(*self).{member}("));
                 rest = after_recv;
                 continue;
             }
-        } else if !method.is_empty() && tail.starts_with("(self") {
+        } else if !member.is_empty() && tail.starts_with("(self") {
             let after_recv = &tail["(self".len()..];
             if let Some(after_comma) = after_recv.strip_prefix(',') {
-                out.push_str(&format!("self.{method}("));
+                out.push_str(&format!("self.{member}("));
                 rest = after_comma.trim_start();
                 continue;
             } else if after_recv.starts_with(')') {
-                out.push_str(&format!("self.{method}("));
+                out.push_str(&format!("self.{member}("));
                 rest = after_recv;
                 continue;
             }
         }
-        out.push_str(&format!("{trait_name}::"));
+        out.push_str(&prefix);
         rest = after;
     }
     out.push_str(rest);

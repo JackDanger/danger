@@ -7,6 +7,31 @@ use super::super::tokens::{Kind, Tokens};
 
 const BUILTIN_DERIVES: [&str; 9] = ["Clone", "Copy", "Debug", "Default", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd"];
 
+const BUILTIN_ATTRIBUTES: [&str; 22] = [
+    "allow",
+    "automatically_derived",
+    "bench",
+    "cold",
+    "deny",
+    "deprecated",
+    "forbid",
+    "ignore",
+    "inline",
+    "macro_export",
+    "macro_use",
+    "must_use",
+    "no_mangle",
+    "non_exhaustive",
+    "path",
+    "repr",
+    "should_panic",
+    "target_feature",
+    "test",
+    "track_caller",
+    "used",
+    "warn",
+];
+
 /// The procedural macros that one crate's source can call.
 #[derive(Clone, Default)]
 pub struct Scope {
@@ -164,22 +189,23 @@ impl Scope {
     /// The procedural macro a path names, if it names one. A name that two macros at the same
     /// distance could have is an error.
     pub fn resolve(&self, kind: MacroKind, segments: &[&str], imports: &Imports) -> Result<Option<Found>, String> {
+        let leading_colon = segments.first() == Some(&"");
         let segments: Vec<&str> = segments.iter().copied().filter(|segment| !segment.is_empty()).collect();
         let Some((&name, path)) = segments.split_last() else { return Ok(None) };
         let mut found = Vec::new();
         if let Some(&first) = path.first() {
-            if matches!(first, "crate" | "self" | "super" | "Self") {
+            if matches!(first, "crate" | "self" | "super" | "Self" | "core" | "std" | "alloc") {
                 return Ok(None);
             }
             self.extend_candidates(first, kind, name, &mut found);
-            if found.is_empty() {
+            if found.is_empty() && !leading_colon {
                 for full in imports.names.get(first).into_iter().flatten() {
                     if let Some(root) = full.first() {
                         self.extend_candidates(root, kind, name, &mut found);
                     }
                 }
             }
-            if found.is_empty() {
+            if found.is_empty() && !leading_colon {
                 for glob in &imports.globs {
                     if let Some(root) = glob.first() {
                         self.extend_candidates(root, kind, name, &mut found);
@@ -197,6 +223,9 @@ impl Scope {
             }
             if found.is_empty() {
                 if kind == MacroKind::Derive && BUILTIN_DERIVES.contains(&name) {
+                    return Ok(None);
+                }
+                if kind == MacroKind::Attribute && BUILTIN_ATTRIBUTES.contains(&name) {
                     return Ok(None);
                 }
                 for glob in &imports.globs {

@@ -479,3 +479,50 @@ where
     assert!(out.contains("impl<__DgP0, D> PasswordReplaced<__DgP0, D>"), "{out}");
     assert!(out.contains("__DgP0: AsRef<RiReferenceStr<S>>"), "{out}");
 }
+
+#[test]
+fn box_dyn_forwarding_binds_associated_types_and_skips_supertraits() {
+    let input = r#"
+pub trait FallibleIterator {
+    type Item;
+    type Error;
+    fn next(&mut self) -> Result<Option<Self::Item>, Self::Error>;
+}
+
+#[cfg(feature = "alloc")]
+impl<I: FallibleIterator + ?Sized> FallibleIterator for Box<I> {
+    type Item = I::Item;
+    type Error = I::Error;
+
+    #[inline]
+    fn next(&mut self) -> Result<Option<I::Item>, I::Error> {
+        (**self).next()
+    }
+}
+
+pub trait DoubleEndedFallibleIterator: FallibleIterator {
+    fn next_back(&mut self) -> Result<Option<Self::Item>, Self::Error>;
+}
+
+#[cfg(feature = "alloc")]
+impl<I: DoubleEndedFallibleIterator + ?Sized> DoubleEndedFallibleIterator for Box<I> {
+    #[inline]
+    fn next_back(&mut self) -> Result<Option<I::Item>, I::Error> {
+        (**self).next_back()
+    }
+}
+"#;
+    let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
+    assert!(
+        out.contains(
+            "#[cfg(feature = \"alloc\")]\nimpl<'__dg, __DgItem, __DgError> FallibleIterator for Box<dyn FallibleIterator<Item = __DgItem, Error = __DgError> + '__dg>"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("type Item = __DgItem;"), "{out}");
+    assert!(out.contains("type Error = __DgError;"), "{out}");
+    assert!(out.contains("fn next(&mut self) -> Result<Option<__DgItem>, __DgError>"), "{out}");
+    assert!(!out.contains("FallibleIterator::Item"), "{out}");
+    assert!(!out.contains("DoubleEndedFallibleIterator::Item"), "{out}");
+    assert!(!out.contains("for Box<dyn DoubleEndedFallibleIterator"), "{out}");
+}
