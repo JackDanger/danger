@@ -22,7 +22,7 @@
 //! ([`Shared::better_order`]), and goes on with a tree whose leaves have the words in that order.
 
 use super::memory;
-use super::order::{Sample, LEAF_BYTES, NODE_BYTES};
+use super::order::{Order, Sample, FEW, LEAF_BYTES, NODE_BYTES, PAIR_BYTES};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -476,10 +476,11 @@ impl Shared {
         Some(self.reading(&mut Room::default()).add(row, None)?.root)
     }
 
-    /// An order of the words in which the rows of these roots would share more nodes, if there is one that
+    /// An order of the words, or of the bytes of a short row, in which the rows of these roots would share more nodes, if there is one that
     /// is worth a new tree.
-    pub fn better_order(&self, roots: &[u32]) -> Option<Vec<u32>> {
+    pub fn better_order(&self, roots: &[u32]) -> Option<Order> {
         let (mut rows, mut leaves, mut nodes) = (Vec::with_capacity(roots.len()), HashSet::new(), HashSet::new());
+        let mut tops = 0.0;
         for some in roots.chunks(1024) {
             // A few rows at a time, as the tree does not grow while it is read.
             let tree = self.read();
@@ -488,12 +489,23 @@ impl Shared {
                 let (of_leaves, above) = numbers.split_at(padded.len() / LEAF);
                 leaves.extend(of_leaves.iter().copied());
                 nodes.extend(above.split_last().into_iter().flat_map(|(_, below)| below).copied());
+                // A leaf that is a root counts as a leaf.
+                tops += if root & PAIR != 0 { PAIR_BYTES } else if root & TALL != 0 { NODE_BYTES } else { 0.0 };
                 rows.push(padded);
             }
         }
         // Rows that need fewer leaves than others have no nodes below their root now.
-        let before = leaves.len() as f64 * LEAF_BYTES + nodes.len() as f64 * NODE_BYTES;
+        let before = leaves.len() as f64 * LEAF_BYTES + nodes.len() as f64 * NODE_BYTES + tops;
         let width = rows.iter().map(Vec::len).max()?;
+        if width <= FEW {
+            let mut sample = Sample::new(FEW * 8);
+            for mut row in rows {
+                row.resize(FEW, 0);
+                sample.add(row.into_iter().flat_map(u64::to_le_bytes).map(u64::from));
+            }
+            let order = sample.order(LEAF * 8, &[LEAF * 8], before - roots.len() as f64 * PAIR_BYTES)?;
+            return Some(Order::Bytes(Box::new(std::array::from_fn(|place| order[place] as u8))));
+        }
         let mut groups: Vec<usize> = levels(width / LEAF).skip(1).map(|(_, width_there, _)| width / width_there).collect();
         groups.reverse();
         if groups.is_empty() {
@@ -502,14 +514,15 @@ impl Shared {
         let mut sample = Sample::new(width);
         for mut row in rows {
             row.resize(width, 0);
-            sample.add(&row);
+            sample.add(row);
         }
-        sample.order(LEAF, &groups, before)
+        let top = if width / groups[0] == 2 { PAIR_BYTES } else { NODE_BYTES };
+        sample.order(LEAF, &groups, before - roots.len() as f64 * top).map(Order::Words)
     }
 
-    /// A tree with the same rows, each word of a row where `order` says, and the root of each of `roots` in
+    /// A tree with the same rows, each in this order, and the root of each of `roots` in
     /// it. None if there is no room.
-    pub fn reordered(&self, order: Vec<u32>, roots: &[u32], threads: usize) -> Option<(Self, Vec<u32>)> {
+    pub fn reordered(&self, order: Order, roots: &[u32], threads: usize) -> Option<(Self, Vec<u32>)> {
         let old = self.read();
         let new = Shared { age: self.age + 1, ..Shared::new(Tree::ordered(order, old.may_take)) };
         let copied = |roots: &[u32]| {
@@ -592,9 +605,7 @@ pub(super) struct Tree {
     pairs: Chunks,
     pair_table: Table,
     names: Names,
-    /// Which word of the padded row each place of the leaves has, for as many as there are. Later places have
-    /// their own.
-    order: Vec<u32>,
+    order: Order,
     may_take: fn(u64) -> bool,
 }
 
@@ -603,10 +614,10 @@ impl Tree {
     /// with the others, and a longer one more. Rows that fit one leaf need no node.
     pub fn new(width: usize, may_take: fn(u64) -> bool) -> Self {
         let least = (width + 1).div_ceil(LEAF).next_power_of_two();
-        Tree { least, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), pairs: Chunks::new(), pair_table: Table::new(), names: Names::default(), order: Vec::new(), may_take }
+        Tree { least, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), pairs: Chunks::new(), pair_table: Table::new(), names: Names::default(), order: Order::AsItIs, may_take }
     }
 
-    fn ordered(order: Vec<u32>, may_take: fn(u64) -> bool) -> Self {
+    fn ordered(order: Order, may_take: fn(u64) -> bool) -> Self {
         Tree { least: order.len() / LEAF, order, ..Tree::new(0, may_take) }
     }
 
@@ -718,16 +729,14 @@ impl Tree {
         // itself, up to the one that ends it.
         let mut edge = [0u64; LEAF];
         let leaves = self.leaves(row.len());
-        if !self.order.is_empty() {
+        if !self.order.is_as_it_is() {
             let word = |at: usize| if at == 0 { row.len() as u64 } else { row.get(at - 1).copied().unwrap_or(0) };
-            ordered.clear();
-            ordered.extend(self.order.iter().map(|&at| word(at as usize)));
-            ordered.extend((self.order.len()..leaves * LEAF).map(word));
+            self.order.put(word, leaves * LEAF, ordered);
         }
         let before = old.map(Read::leaves);
         for at in 0..leaves {
             let (first, last) = ((at * LEAF).max(1) - 1, ((at + 1) * LEAF - 1).min(row.len()));
-            let block: &[u64; LEAF] = if !self.order.is_empty() {
+            let block: &[u64; LEAF] = if !self.order.is_as_it_is() {
                 ordered[at * LEAF..][..LEAF].try_into().expect("a leaf")
             } else if at > 0 && last == first + LEAF {
                 row[first..last].try_into().expect("a leaf")
@@ -800,9 +809,9 @@ impl Tree {
             padded.extend(self.blocks.get::<LEAF>(number as usize * LEAF)?);
         }
         let mut ordered = Vec::new();
-        if !self.order.is_empty() {
-            ordered = padded.clone();
-            self.order.iter().zip(&ordered).for_each(|(&at, &word)| padded[at as usize] = word);
+        if !self.order.is_as_it_is() {
+            let row = self.order.back(&padded);
+            ordered = std::mem::replace(&mut padded, row);
         }
         usize::try_from(padded[0]).ok().filter(|&n| n < leaves * LEAF)?;
         Some(Read { padded, ordered, numbers })
@@ -964,9 +973,32 @@ mod tests {
     }
 
     #[test]
+    fn a_short_row_is_split_by_its_bytes() {
+        let tree = shared(3, |_| true);
+        // Two numbers that share a word, and a row that no order was made for.
+        let rows: Vec<Vec<u64>> = (0..40_000u64).map(|n| vec![(n % 200) | ((n / 200) << 8), n % 200, 5]).collect();
+        let roots: Vec<u32> = rows.iter().map(|r| add(&tree, r).root).collect();
+        let order = tree.better_order(&roots).expect("400 leaves and not 40,000");
+        let (new, again) = tree.reordered(order, &roots, 2).unwrap();
+        let leaves = |tree: &Shared| tree.read().block_table.taken.iter().map(|taken| taken.0.load(Ordering::Relaxed)).sum::<usize>();
+        assert!(leaves(&tree) == 40_000 && leaves(&new) <= 1_000, "{}", leaves(&new));
+        for (r, &root) in rows.iter().zip(&again) {
+            assert_eq!(new.read().read(root).unwrap().words(), r);
+        }
+        let wide: Vec<u64> = (0..50).collect();
+        let back = new.read().read(add(&new, &wide).root).unwrap();
+        assert_eq!((back.words(), back.prints()), (&wide[..], prints(&wide)));
+        assert_eq!(new.reading(&mut Room::default()).add(&rows[9], Some(&back)).unwrap().root, again[9]);
+        let distinct: HashSet<u32> = again.into_iter().collect();
+        assert_eq!(distinct.len(), rows.len());
+    }
+
+    #[test]
     fn a_few_wide_rows_do_not_make_all_trees_taller() {
         let tree = shared(12, |_| true);
-        let rows = (0..10_000u64).map(|n| (0..if n % 100 == 0 { 20 } else { 12 }).map(|at| if at < 7 { n % 100 } else { n / 100 }).collect::<Vec<u64>>());
+        // Each leaf has a number of its own, so a node above two of them would be new in most rows.
+        let number = |n: u64, leaf: u64| mix(n * 4 + leaf) % 1000;
+        let rows = (0..10_000u64).map(|n| (0..if n % 100 == 0 { 20 } else { 12 }).map(|at| number(n, (at + 1) / 4)).collect::<Vec<u64>>());
         let roots: Vec<u32> = rows.map(|r| add(&tree, &r).root).collect();
         assert!(tree.better_order(&roots).is_none());
     }

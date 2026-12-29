@@ -1445,7 +1445,7 @@ const LEARN_FROM: usize = if cfg!(test) { 500 } else { 1 << 16 };
 /// Whether the search has learned an order of a row's words yet. A thread does while the search goes on.
 enum Learning {
     Waits,
-    Runs(std::thread::JoinHandle<Option<Vec<u32>>>),
+    Runs(std::thread::JoinHandle<Option<order::Order>>),
     Over,
 }
 

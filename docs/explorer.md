@@ -190,7 +190,7 @@ of replayed. The log then keeps only each state's parent, process and choice, ev
 into the bits that it needs (`check/bits.rs`), 1 to 3 bytes a state in all, and the tree keeps its leaves and nodes in 1 MiB chunks and its tables in 64 parts, so nothing
 asks for twice its size at once. Nodes are shared only where the words
 below them change together. So once a search has 131,072 states, a thread learns from the first 65,536 which
-order of a row's words makes for the fewest nodes (`check/order.rs`), and if that saves enough, the search goes
+order of a row's words, or of the bytes of a row of up to 8 words, makes for the fewest nodes (`check/order.rs`), and if that saves enough, the search goes
 on with a tree in that order, which it first fills with every state so far. Steps that were out with the old
 tree get their roots in the new one. The order only says where in the tree a word lies: states, their numbers,
 counts and traces are the same. If the tree runs out of room, the log gets each state's

@@ -7,7 +7,8 @@
 /// time. It keeps the best order it has then. It is no time, as a busy machine would give another order.
 const MOST_COUNTS: usize = 1 << 13;
 
-/// What a node and a leaf take, with their places in the tables.
+/// What a root of two children, another node and a leaf take, with their places in the tables.
+pub(super) const PAIR_BYTES: f64 = 20.0;
 pub(super) const NODE_BYTES: f64 = 28.0;
 pub(super) const LEAF_BYTES: f64 = 44.0;
 
@@ -16,6 +17,66 @@ const WORTH: f64 = 4.0;
 
 /// The bits of a counter: enough that few of the 65,536 sums that are counted share one.
 const BITS: usize = 1 << 18;
+
+/// How many words an order by bytes says the places of.
+pub(super) const FEW: usize = 8;
+
+/// Where in the tree each part of a padded row lies: for as many words as the order has, which part each
+/// place has. Later words are where they were.
+#[derive(Debug, Default)]
+pub(super) enum Order {
+    #[default]
+    AsItIs,
+    Words(Vec<u32>),
+    /// For rows so short that a word holds what changes on its own ways.
+    Bytes(Box<[u8; FEW * 8]>),
+}
+
+impl Order {
+    pub fn is_as_it_is(&self) -> bool {
+        matches!(self, Order::AsItIs)
+    }
+
+    /// How many words it says the places of.
+    pub fn len(&self) -> usize {
+        match self {
+            Order::AsItIs => 0,
+            Order::Words(words) => words.len(),
+            Order::Bytes(_) => FEW,
+        }
+    }
+
+    /// Fills `all` with `len` words of a padded row in this order.
+    #[inline]
+    pub fn put(&self, word: impl Fn(usize) -> u64, len: usize, all: &mut Vec<u64>) {
+        all.clear();
+        match self {
+            Order::AsItIs => {}
+            Order::Words(words) => all.extend(words.iter().map(|&at| word(at as usize))),
+            Order::Bytes(bytes) => {
+                let row: [[u8; 8]; FEW] = std::array::from_fn(|at| word(at).to_le_bytes());
+                let row = row.as_flattened();
+                all.extend(bytes.as_chunks::<8>().0.iter().map(|places| u64::from_le_bytes(places.map(|at| row[at as usize]))));
+            }
+        }
+        all.extend((self.len()..len).map(word));
+    }
+
+    /// The padded row that `put` had.
+    pub fn back(&self, all: &[u64]) -> Vec<u64> {
+        let mut row = all.to_vec();
+        match self {
+            Order::AsItIs => {}
+            Order::Words(words) => words.iter().zip(all).for_each(|(&at, &word)| row[at as usize] = word),
+            Order::Bytes(bytes) => {
+                let mut few = [0u8; FEW * 8];
+                bytes.iter().zip(all.iter().flat_map(|word| word.to_le_bytes())).for_each(|(&at, byte)| few[at as usize] = byte);
+                row.iter_mut().zip(few.as_chunks::<8>().0).for_each(|(word, bytes)| *word = u64::from_le_bytes(*bytes));
+            }
+        }
+        row
+    }
+}
 
 fn mix(x: u64) -> u64 {
     let x = (x ^ (x >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
@@ -43,8 +104,8 @@ impl Counter {
     }
 }
 
-/// Some rows of the same number of words, by word: a hash of each word of each row, so that the sum
-/// over some words stands for their values.
+/// Some rows of the same number of words, or of bytes, by word: a hash of each word of each row, so that the
+/// sum over some words stands for their values.
 pub(super) struct Sample {
     words: Vec<Vec<u64>>,
 }
@@ -62,8 +123,8 @@ impl Sample {
         Sample { words: vec![Vec::new(); width] }
     }
 
-    pub fn add(&mut self, row: &[u64]) {
-        for (at, (all, &word)) in self.words.iter_mut().zip(row).enumerate() {
+    pub fn add(&mut self, row: impl IntoIterator<Item = u64>) {
+        for (at, (all, word)) in self.words.iter_mut().zip(row).enumerate() {
             all.push(mix(word ^ (at as u64 + 1) << 48));
         }
     }
@@ -80,12 +141,12 @@ impl Sample {
     /// of what each node of a level below the root holds, in words.
     fn bytes(&self, order: &[u32], leaf: usize, groups: &[usize], counter: &mut Counter) -> f64 {
         let mut all = |size: usize| order.chunks(size).map(|group| counter.count(self.sums(group).into_iter())).sum::<f64>();
-        all(leaf) * LEAF_BYTES + groups.iter().map(|&size| all(size)).sum::<f64>() * NODE_BYTES
+        all(leaf) * LEAF_BYTES + groups.iter().filter(|&&size| size > leaf).map(|&size| all(size)).sum::<f64>() * NODE_BYTES
     }
 
     /// The word of the row that each place of the tree gets, if that is worth it, for leaves of `leaf`
-    /// words. `groups` are the sizes of what each node below the root holds, the largest first, and `before`
-    /// the bytes that the leaves and the nodes below the roots of these rows take now.
+    /// words. `groups` are the sizes of what each child of a root holds, and each node below, the largest
+    /// first. `before` is the most that the leaves and the nodes below the roots may take for these rows.
     pub fn order(&self, leaf: usize, groups: &[usize], before: f64) -> Option<Vec<u32>> {
         let mut counter = Counter { bits: vec![0; BITS / 64], left: MOST_COUNTS };
         let mut order: Vec<u32> = (0..self.words.len() as u32).collect();
@@ -127,6 +188,10 @@ impl Sample {
             let more = |a: usize, b: usize| counts[b][a] - sets[a].count - sets[b].count;
             let pairs = (0..sets.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
             let Some((a, b)) = pairs.min_by(|&(a, b), &(c, d)| more(a, b).total_cmp(&more(c, d))).filter(|&(a, b)| counts[b][a].is_finite()) else { break };
+            // Sets that can each have a group of their own only join if that takes fewer values.
+            if sets.len() <= order.len() / size && more(a, b) >= 0.0 {
+                break;
+            }
             sets[a].count = counts[b][a];
             let gone = sets.remove(b);
             counts.remove(b);
@@ -206,7 +271,7 @@ mod tests {
         let mut sample = Sample::new(32);
         for n in 0..10_000u64 {
             let row: Vec<u64> = (0..32).map(|at| if one.contains(&at) { n % 100 * (at as u64 + 1) } else if at % 2 == 1 { n / 100 + at as u64 } else { 7 }).collect();
-            sample.add(&row);
+            sample.add(row);
         }
         let order = sample.order(4, &[16], 20_000.0 * NODE_BYTES).expect("100 and 100 values, not 10,000");
         let mut sorted = order.clone();
@@ -218,9 +283,22 @@ mod tests {
     }
 
     #[test]
+    fn a_row_in_any_order_comes_back() {
+        let word = |at: usize| 0x0102_0304_0506_0708u64.wrapping_mul(at as u64 + 3);
+        let row: Vec<u64> = (0..20).map(word).collect();
+        let mut all = vec![7; 3];
+        for order in [Order::AsItIs, Order::Words((0..16).map(|at| at * 5 % 16).collect()), Order::Bytes(Box::new(std::array::from_fn(|at| (at * 27 % 64) as u8)))] {
+            order.put(word, 20, &mut all);
+            assert_eq!((all.len(), all == row), (20, order.is_as_it_is()));
+            assert_eq!(all[16..], row[16..]);
+            assert_eq!(order.back(&all), row);
+        }
+    }
+
+    #[test]
     fn an_order_that_brings_nothing_is_none() {
         let mut sample = Sample::new(32);
-        (0..5_000u64).for_each(|n| sample.add(&std::array::from_fn::<u64, 32, _>(|at| if at == 3 { n } else { 0 })));
+        (0..5_000u64).for_each(|n| sample.add(std::array::from_fn::<u64, 32, _>(|at| if at == 3 { n } else { 0 })));
         assert!(sample.order(4, &[16], 5_000.0 * (NODE_BYTES + LEAF_BYTES)).is_none());
     }
 }
