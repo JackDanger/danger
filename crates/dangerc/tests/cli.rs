@@ -3021,3 +3021,41 @@ fn a_recorded_check_carries_through_a_step_it_never_dispatched() {
     assert!(!carries("a.calls", &program.replace("fn helper(x: u64) -> u64 { x }", "fn helper(x: u64) -> u64 { step_b(x) - 2 }")));
     assert!(carries("a.calls", &program.replace("fn step_a(", "// the insert\nfn step_a(")));
 }
+
+#[test]
+fn a_recorded_check_carries_through_a_scenario_it_never_runs() {
+    let p = Project::new("record-calls-fold");
+    // turn() dispatches on the param itself: every model calls it.
+    let program = "param SCEN: u64 = 0;\nvariant leak;\nfn turn(x: u64) -> u64 {\n    if SCEN == 1 { return x + 2; }\n    if leak { return x + 9; }\n    x + 1\n}\n\
+                   spec S {\n    var x: u64 = 0;\n    action go() when x < 3 { x = turn(x); }\n    invariant small: x < 10;\n}\n\
+                   model a { SCEN = 0; }\nmodel b { SCEN = 1; }\n";
+    p.file("t.dg", program);
+    for model in ["a", "b"] {
+        let out = p.run(&["check", "t.dg", "--spec", "S", "--model", model, "--explorer", "local", "--record-calls", &format!("{model}.calls")]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let sidecar = fs::read_to_string(p.0.join("a.calls")).unwrap();
+    assert!(sidecar.contains("called turn ") && sidecar.contains("\nslices v2\n"), "{sidecar}");
+    let carries = |sidecar: &str, text: &str, from: Option<&str>| {
+        p.file("e.dg", text);
+        let mut args = vec!["digest", "--carry", sidecar, "e.dg"];
+        args.extend(from.map(|f| ["--from", f]).into_iter().flatten());
+        let out = p.run(&args);
+        assert!(matches!(out.status.code(), Some(0 | 1)), "{}", String::from_utf8_lossy(&out.stderr));
+        out.status.success()
+    };
+    // Scenario 1's branch, a new scenario and the variant's branch: model a runs none of them.
+    let unrelated = program.replace("x + 2; }", "x + 3; }").replace("    x + 1\n", "    if SCEN == 7 { return 0; }\n    x + 1\n").replace("x + 9", "x + 8");
+    assert!(carries("a.calls", &unrelated, None), "model a never runs these branches");
+    assert!(!carries("b.calls", &unrelated, None), "model b runs the first");
+    // What model a runs.
+    let related = program.replace("    x + 1\n", "    x + 2\n");
+    assert!(!carries("a.calls", &related, None));
+    assert!(!carries("a.calls", &program.replace("if SCEN == 1 {", "if SCEN <= 1 {"), None));
+    // With --from, the recorded file is read again: the same answers.
+    assert!(carries("a.calls", &unrelated, Some("t.dg")));
+    assert!(!carries("a.calls", &related, Some("t.dg")));
+    // A --from that is not the file the check read carries nothing.
+    p.file("other.dg", &related);
+    assert!(!carries("a.calls", &related, Some("other.dg")));
+}

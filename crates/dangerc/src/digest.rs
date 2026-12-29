@@ -34,6 +34,7 @@ pub fn semantic(text: &str, file: &Path) -> Result<String, String> {
 }
 
 /// What a run is, besides its file: the options that pick what it judges, and the rest of its options.
+#[derive(Clone)]
 pub(crate) struct Request {
     pub spec: Option<String>,
     pub model: Option<String>,
@@ -43,6 +44,11 @@ pub(crate) struct Request {
     pub run: Vec<String>,
     /// The functions a search called, from `danger check --record-calls`.
     pub called: Option<std::collections::BTreeSet<String>>,
+    /// Fold what the model fixes before slicing a check (see the fold in `slice.rs`).
+    pub fold: bool,
+    /// The SHA-256 of the binary whose answer the digest keys, when it is not this one's
+    /// (`danger digest --carry SIDECAR --from OLD.dg` keys the recorded binary's answer).
+    pub binary: Option<String>,
 }
 
 pub(crate) type Slices = (Option<String>, String, Vec<(crate::slice::Slice, String)>);
@@ -51,7 +57,7 @@ pub(crate) type Slices = (Option<String>, String, Vec<(crate::slice::Slice, Stri
 /// file `path`, with its digest; and the spec the run judges and the binary's SHA-256.
 pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<&[String]>) -> Result<Slices, String> {
     let f = path.display().to_string();
-    let Request { spec, model, variants, prove, run, called } = request;
+    let Request { spec, model, variants, prove, run, called, fold, binary } = request;
     let (spec, model, prove) = (spec.clone(), model.clone(), *prove);
     let at = |e: crate::diag::Error| format!("{f}:{}: {}", e.line, e.message);
     let resolved = crate::imports::resolve(crate::lexer::lex(text).map_err(at)?, path).map_err(at)?;
@@ -72,7 +78,10 @@ pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<
     let constraints = search.apply_model(model.as_deref()).map_err(at)?;
     crate::sema::analyze(&search).map_err(at)?;
     let params = search.params.iter().map(|p| (p.name.clone(), (p.ty.clone(), p.value.clone()))).collect();
-    let binary = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| crate::cli::toolchain::sha256_file(&exe))?;
+    let binary = match binary {
+        Some(b) => b.clone(),
+        None => std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| crate::cli::toolchain::sha256_file(&exe))?,
+    };
     let mut fixed = format!("binary {binary}\n{}\nmode {}\nrun", crate::version(), if prove { "prove" } else { "check" });
     for option in run {
         fixed.push_str(&format!(" {}", crate::cli::quoted(option)));
@@ -86,7 +95,9 @@ pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<
     };
     let mode = if prove { crate::slice::Mode::Prove } else { crate::slice::Mode::Check };
     let pinned = program.rust_items.iter().filter(|i| i.inlined).filter_map(|i| i.name.clone()).collect();
-    let selection = crate::slice::Selection { spec: spec.as_deref(), mode, variants, params, constraints, fixed, called: called.clone(), pinned };
+    // Features may turn a variant on where the fold would read it as off: then nothing folds.
+    let features = run.iter().any(|o| matches!(o.as_str(), "--features" | "-F" | "--all-features") || o.starts_with("--features="));
+    let selection = crate::slice::Selection { spec: spec.as_deref(), mode, variants, params, constraints, fixed, called: called.clone(), pinned, fold: *fold && !features };
     let mut out = Vec::new();
     for name in &names {
         let slice = crate::slice::slice(&pieces, name, &selection).map_err(|e| format!("{f}: {e}"))?;
@@ -156,9 +167,9 @@ pub(crate) fn recorded_check(raw: Vec<std::ffi::OsString>, run: impl FnOnce(Vec<
     variants.dedup();
     let path = Path::new(&file);
     let source = std::fs::read_to_string(path).map_err(|e| format!("cannot read {file}: {e}"))?;
-    let request = Request { spec, model, variants, prove: false, run: options, called: Some(called) };
+    let request = Request { spec, model, variants, prove: false, run: options, called: Some(called), fold: true, binary: None };
     let (spec, binary, slices) = slices(&source, path, &request, None)?;
-    let mut out = format!("danger calls v1\nfile {file}\nbinary {binary}\nexit {}\n", exit_number(code));
+    let mut out = format!("danger calls v1\nfile {file}\nbinary {binary}\nslices v2\nexit {}\n", exit_number(code));
     out.extend(spec.iter().map(|s| format!("spec {s}\n")));
     out.extend(request.model.iter().map(|m| format!("model {m}\n")));
     out.extend(request.variants.iter().map(|v| format!("variant {v}\n")));
@@ -180,17 +191,24 @@ fn exit_number(code: ExitCode) -> String {
     shown.chars().filter(char::is_ascii_digit).collect::<String>().parse::<u8>().map_or(shown, |n| n.to_string())
 }
 
-/// `danger digest --carry SIDECAR [FILE.dg] [--claim NAME].. [--units] [--json]`: exits 0 when the
-/// answer of the recorded check still stands for FILE (by default the recorded file): each claim's
-/// digest, over its slice without the functions that search never called, is the same. Exits 1 when
-/// one is not: run that check again.
+/// `danger digest --carry SIDECAR [FILE.dg] [--from OLD.dg] [--claim NAME].. [--units] [--json]`:
+/// exits 0 when the answer of the recorded check still stands for FILE (by default the recorded
+/// file): each claim's digest, over its slice without the functions that search never called, is
+/// the same. Exits 1 when one is not: run that check again.
+///
+/// With `--from OLD.dg`, the file the check read: each claim's recorded digest must be OLD's (a claim
+/// whose is not is not carried), and then OLD's and FILE's slices are compared folded (see
+/// the fold in `slice.rs`), both keyed by the recorded binary. So a sidecar that an earlier
+/// Danger wrote, without folding, carries through an edit to a branch its model never takes, and the
+/// answer carried is the recorded binary's.
 fn carry(args: &[String]) -> Result<ExitCode, String> {
-    let usage = "usage: danger digest --carry SIDECAR [FILE.dg] [--claim NAME].. [--units] [--json]";
-    let (mut sidecar, mut file, mut wanted, mut units, mut json) = (None, None, Vec::<String>::new(), false, false);
+    let usage = "usage: danger digest --carry SIDECAR [FILE.dg] [--from OLD.dg] [--claim NAME].. [--units] [--json]";
+    let (mut sidecar, mut file, mut from, mut wanted, mut units, mut json) = (None, None, None, Vec::<String>::new(), false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--carry" => sidecar = Some(it.next().ok_or(usage)?.clone()),
+            "--from" => from = Some(it.next().ok_or(usage)?.clone()),
             "--claim" => wanted.push(it.next().ok_or(usage)?.clone()),
             "--units" => units = true,
             "--json" | "--brief" => json = true,
@@ -205,13 +223,16 @@ fn carry(args: &[String]) -> Result<ExitCode, String> {
     if lines.next() != Some("danger calls v1") {
         return Err(format!("{sidecar} is not a file that `danger check --record-calls` wrote"));
     }
-    let mut recorded = None;
-    let mut request = Request { spec: None, model: None, variants: Vec::new(), prove: false, run: Vec::new(), called: Some(Default::default()) };
+    let (mut recorded, mut recorded_binary) = (None, None);
+    let mut request =
+        Request { spec: None, model: None, variants: Vec::new(), prove: false, run: Vec::new(), called: Some(Default::default()), fold: false, binary: None };
     let (mut shas, mut digests) = (Vec::<(String, String)>::new(), Vec::<(String, String)>::new());
     for line in lines {
         let (key, value) = line.split_once(' ').unwrap_or((line, ""));
         match key {
             "file" => recorded = Some(value.to_owned()),
+            "binary" => recorded_binary = Some(value.to_owned()),
+            "slices" => request.fold = value == "v2",
             "spec" => request.spec = Some(value.to_owned()),
             "model" => request.model = Some(value.to_owned()),
             "variant" => request.variants.push(value.to_owned()),
@@ -232,16 +253,40 @@ fn carry(args: &[String]) -> Result<ExitCode, String> {
         return Err(format!("{sidecar} has no claim `{missing}`"));
     }
     let f = file.or(recorded).ok_or(usage)?;
-    let source = std::fs::read_to_string(&f).map_err(|e| format!("cannot read {f}: {e}"))?;
+    let read = |f: &str| std::fs::read_to_string(f).map_err(|e| format!("cannot read {f}: {e}"));
+    let source = read(&f)?;
     // Every claim of FILE: a recorded claim that is gone is not carried. An input the front end
-    // refuses is never carried.
-    let (_, _, now) = slices(&source, Path::new(&f), &request, None)?;
+    // refuses is never carried. `then` is what each claim is compared with: the recorded digests,
+    // or the folded slices of OLD for the claims whose recorded digest is OLD's.
+    let (now, then): (Vec<(crate::slice::Slice, String)>, Vec<(String, String)>);
+    let mut moved_from: Option<Vec<(crate::slice::Slice, String)>> = None;
+    if let Some(old) = &from {
+        let binary = recorded_binary.clone().ok_or_else(|| format!("{sidecar} names no binary"))?;
+        let old_source = read(old)?;
+        let as_recorded = Request { binary: Some(binary.clone()), ..request.clone() };
+        let (_, _, was) = slices(&old_source, Path::new(old), &as_recorded, None)?;
+        let folded = Request { binary: Some(binary), fold: true, ..request.clone() };
+        let (_, _, old_folded) = slices(&old_source, Path::new(old), &folded, None)?;
+        then = digests
+            .iter()
+            .filter(|(name, digest)| was.iter().any(|(s, d)| s.claim == *name && d == digest))
+            .filter_map(|(name, _)| old_folded.iter().find(|(s, _)| s.claim == *name).map(|(_, d)| (name.clone(), d.clone())))
+            .collect();
+        for (name, _) in digests.iter().filter(|(n, _)| !then.iter().any(|(t, _)| t == n)) {
+            eprintln!("danger: the recorded digest of `{name}` is not {old}'s, so it is not carried");
+        }
+        now = slices(&source, Path::new(&f), &folded, None)?.2;
+        moved_from = Some(old_folded);
+    } else {
+        now = slices(&source, Path::new(&f), &request, None)?.2;
+        then = digests.clone();
+    }
     let asked = |name: &str| wanted.is_empty() || wanted.iter().any(|w| w == name);
     let mut all = true;
     let q = crate::cli::quoted;
     let mut rows = Vec::new();
-    for (name, digest) in digests.iter().filter(|(n, _)| asked(n)) {
-        let kept = now.iter().any(|(s, d)| s.claim == *name && d == digest);
+    for (name, _) in digests.iter().filter(|(n, _)| asked(n)) {
+        let kept = then.iter().any(|(t, digest)| t == name && now.iter().any(|(s, d)| s.claim == *name && d == digest));
         all &= kept;
         if json {
             rows.push(format!("{{\"claim\":{},\"carry\":{kept}}}", q(name)));
@@ -250,9 +295,19 @@ fn carry(args: &[String]) -> Result<ExitCode, String> {
         }
     }
     // Which called functions moved, to see why.
-    let run_now = now.iter().find(|(s, _)| s.claim == crate::slice::RUN).map(|(s, _)| s);
-    let moved: Vec<&String> =
-        shas.iter().filter(|(name, sha)| crate::cli::toolchain::sha256_bytes(called_text(run_now, name).as_bytes()) != *sha).map(|(name, _)| name).collect();
+    let run_of = |v: &[(crate::slice::Slice, String)]| v.iter().position(|(s, _)| s.claim == crate::slice::RUN);
+    let run_now = run_of(&now).map(|k| &now[k].0);
+    let moved: Vec<&String> = match &moved_from {
+        Some(old) => {
+            let run_old = run_of(old).map(|k| &old[k].0);
+            shas.iter().filter(|(name, _)| called_text(run_old, name) != called_text(run_now, name)).map(|(name, _)| name).collect()
+        }
+        None => shas
+            .iter()
+            .filter(|(name, sha)| crate::cli::toolchain::sha256_bytes(called_text(run_now, name).as_bytes()) != *sha)
+            .map(|(name, _)| name)
+            .collect(),
+    };
     if json {
         let moved: Vec<String> = moved.iter().map(|m| q(m)).collect();
         println!(
@@ -308,7 +363,7 @@ fn claims(args: &[String]) -> Result<ExitCode, String> {
     variants.sort();
     variants.dedup();
     let wanted = (!every).then_some(wanted);
-    let request = Request { spec, model: model.clone(), variants: variants.clone(), prove, run: run.to_vec(), called: None };
+    let request = Request { spec, model: model.clone(), variants: variants.clone(), prove, run: run.to_vec(), called: None, fold: true, binary: None };
     let (spec, binary, slices) = slices(&text, path, &request, wanted.as_deref())?;
     let q = crate::cli::quoted;
     let mut rows = Vec::new();
@@ -422,6 +477,8 @@ mod tests {
             prove: false,
             run: Vec::new(),
             called: None,
+            fold: true,
+            binary: None,
         };
         let (_, _, slices) = slices(text, Path::new("x.dg"), &request, None).unwrap();
         let get = |name: &str| slices.iter().find(|(s, _)| s.claim == name).unwrap().1.clone();
@@ -479,7 +536,7 @@ mod tests {
 
     #[test]
     fn a_claim_that_is_not_there_is_refused() {
-        let request = Request { spec: Some("S".into()), model: None, variants: Vec::new(), prove: false, run: Vec::new(), called: None };
+        let request = Request { spec: Some("S".into()), model: None, variants: Vec::new(), prove: false, run: Vec::new(), called: None, fold: true, binary: None };
         let err = slices(SPEC, Path::new("x.dg"), &request, Some(&["c".to_string()])).err().unwrap();
         assert!(err.contains("no claim `c`") && err.contains("`a`"), "{err}");
     }
@@ -498,6 +555,8 @@ mod tests {
             prove: false,
             run: Vec::new(),
             called: Some(called.iter().map(|c| c.to_string()).collect()),
+            fold: true,
+            binary: None,
         };
         slices(text, Path::new("x.dg"), &request, Some(&["small".to_string()])).unwrap().2[0].1.clone()
     }
@@ -510,7 +569,7 @@ mod tests {
         assert_eq!(base, carried(&DISPATCH.replace("x + B_STEP", "x + B_STEP + 1"), &called));
         assert_eq!(base, carried(&DISPATCH.replace("B_STEP: u64 = 2", "B_STEP: u64 = 7"), &called));
         // Without the calls, both are in the slice.
-        let request = Request { spec: Some("S".into()), model: None, variants: Vec::new(), prove: false, run: Vec::new(), called: None };
+        let request = Request { spec: Some("S".into()), model: None, variants: Vec::new(), prove: false, run: Vec::new(), called: None, fold: true, binary: None };
         let digest = |t: &str| slices(t, Path::new("x.dg"), &request, Some(&["small".to_string()])).unwrap().2[0].1.clone();
         assert_ne!(digest(DISPATCH), digest(&DISPATCH.replace("x + B_STEP", "x + B_STEP + 1")));
     }
@@ -531,5 +590,99 @@ mod tests {
         assert_ne!(carried(&with_const, &called), carried(&with_const.replace("x + B_STEP", "x + B_STEP + 1"), &called));
         // Comments carry.
         assert_eq!(base, carried(&DISPATCH.replace("fn step_a(", "// the insert\nfn step_a("), &called));
+    }
+
+    const SCENARIOS: &str = "variant leak;\nparam SCEN: u64 = 0;\nparam FAULTS: u64 = 0;\nparam K: u64 = 1 + 1;\nconst A: u64 = 1;\n\
+        fn f(x: u64) -> u64 { x + 1 }\nfn g(x: u64) -> u64 { x + 2 }\n\
+        fn turn(x: u64) -> u64 {\n    if SCEN == 1 && FAULTS == 0 { return g(x); }\n    if SCEN != 2 && x > 1 { return x; }\n    \
+        let y: u64 = if leak { x + 7 } else { x };\n    if f(y) > 3 && SCEN == 1 { return 0; }\n    if x > K { return 1; }\n    f(y)\n}\n\
+        spec S {\n    var x: u64 = 0;\n    action go() when x < 3 { x = turn(x); }\n    invariant small: x < 10;\n}\n\
+        model zero { SCEN = 0; }\nmodel one { SCEN = 1; }\n";
+
+    /// The digest of `small` in a check of `model`, with the calls of a search when `called`.
+    fn small(text: &str, model: &str, variants: &[&str], fold: bool) -> String {
+        let request = Request {
+            spec: Some("S".into()),
+            model: Some(model.into()),
+            variants: variants.iter().map(|v| v.to_string()).collect(),
+            prove: false,
+            run: Vec::new(),
+            called: None,
+            fold,
+            binary: None,
+        };
+        slices(text, Path::new("x.dg"), &request, Some(&["small".to_string()])).unwrap().2[0].1.clone()
+    }
+
+    #[test]
+    fn an_edit_to_a_branch_the_model_never_takes_keeps_its_digest() {
+        let base = small(SCENARIOS, "zero", &[], true);
+        // The scenario 1 branch, and g, which only it calls: model zero never takes it.
+        let edited = SCENARIOS.replace("return g(x); }", "return g(x) + 1; }");
+        assert_eq!(base, small(&edited, "zero", &[], true));
+        assert_ne!(small(SCENARIOS, "one", &[], true), small(&edited, "one", &[], true), "model one takes it");
+        let edited = SCENARIOS.replace("x + 2 }", "x + 3 }");
+        assert_eq!(base, small(&edited, "zero", &[], true));
+        // A new scenario's branch, and a new param it reads.
+        let added = SCENARIOS.replace("    if x > K", "    if SCEN == 9 && FAULTS == 1 { return 5; }\n    if x > K").replace("param K", "param NEW: u64 = 0;\nparam K");
+        let added = added.replace("    if x > K", "    if NEW == 1 { return 6; }\n    if x > K");
+        assert_eq!(base, small(&added, "zero", &[], true));
+        // A new conjunct that is true on the model.
+        assert_eq!(base, small(&SCENARIOS.replace("SCEN != 2 && x > 1", "SCEN != 2 && SCEN != 9 && x > 1"), "zero", &[], true));
+        // The variant's branch, while the variant is off; on, it is read.
+        let leaky = SCENARIOS.replace("x + 7 }", "x + 8 }");
+        assert_eq!(base, small(&leaky, "zero", &[], true));
+        assert_ne!(small(SCENARIOS, "zero", &["leak"], true), small(&leaky, "zero", &["leak"], true));
+        // Without the fold, each of these moves the digest.
+        assert_ne!(small(SCENARIOS, "zero", &[], false), small(&leaky, "zero", &[], false));
+        assert_ne!(small(SCENARIOS, "zero", &[], false), small(&added, "zero", &[], false));
+    }
+
+    #[test]
+    fn an_edit_to_what_the_model_runs_moves_its_digest() {
+        let base = small(SCENARIOS, "zero", &[], true);
+        // The branch it takes, and what that branch calls.
+        assert_ne!(base, small(&SCENARIOS.replace("return x; }", "return x + 1; }"), "zero", &[], true));
+        assert_ne!(base, small(&SCENARIOS.replace("x + 1 }", "x + 4 }"), "zero", &[], true));
+        // A condition that is not all constants keeps what it evaluates: f(y) runs before `SCEN == 1`.
+        let edited = SCENARIOS.replace("fn f(x: u64) -> u64 { x + 1 }", "fn f(x: u64) -> u64 { x / (x - x) }");
+        assert_ne!(base, small(&edited, "zero", &[], true));
+        assert_ne!(base, small(&SCENARIOS.replace("f(y) > 3 &&", "f(y) > 4 &&"), "zero", &[], true));
+        // A param whose value is not one literal is not folded: K is read as written.
+        assert_ne!(base, small(&SCENARIOS.replace("K: u64 = 1 + 1", "K: u64 = 1 + 2"), "zero", &[], true));
+        // A branch that the model's values now take.
+        assert_ne!(base, small(&SCENARIOS.replace("SCEN == 1 && FAULTS == 0", "SCEN == 0 && FAULTS == 0"), "zero", &[], true));
+        assert_ne!(base, small(&SCENARIOS.replace("model zero { SCEN = 0; }", "model zero { SCEN = 1; }"), "zero", &[], true));
+        // A const is not folded: an edit to A, which is named in the dead branch only, does not matter,
+        // but one in the branch taken does.
+        let with_a = SCENARIOS.replace("return x; }", "return x + A; }");
+        assert_ne!(small(&with_a, "zero", &[], true), small(&with_a.replace("A: u64 = 1", "A: u64 = 2"), "zero", &[], true));
+    }
+
+    #[test]
+    fn a_name_that_may_mean_something_else_is_not_folded() {
+        // A field and a path that spell a param's name are not the param.
+        let field = SCENARIOS.replace("    if SCEN != 2 && x > 1", "    let s = (1u64,);\n    if s.SCEN == 2 { return 4; }\n    if SCEN != 2 && x > 1");
+        assert_ne!(small(&field, "zero", &[], true), small(&field.replace("return 4;", "return 5;"), "zero", &[], true));
+        // A spec var of a param's name: nothing is folded for it.
+        let shadow = "param SCEN: u64 = 0;\nfn t(x: u64) -> u64 { x }\nspec S {\n    var SCEN: u64 = 1;\n    \
+            action go() when SCEN < 3 { if SCEN == 1 { SCEN = SCEN + 1; } }\n    invariant small: SCEN < 10;\n}\nmodel zero { SCEN = 0; }\n";
+        assert_ne!(small(shadow, "zero", &[], true), small(&shadow.replace("SCEN = SCEN + 1", "SCEN = SCEN + 2"), "zero", &[], true));
+    }
+
+    #[test]
+    fn a_run_that_names_features_folds_nothing() {
+        let request = Request {
+            spec: Some("S".into()),
+            model: Some("zero".into()),
+            variants: Vec::new(),
+            prove: false,
+            run: vec!["--features".into(), "leak".into()],
+            called: None,
+            fold: true,
+            binary: None,
+        };
+        let digest = |t: &str| slices(t, Path::new("x.dg"), &request, Some(&["small".to_string()])).unwrap().2[0].1.clone();
+        assert_ne!(digest(SCENARIOS), digest(&SCENARIOS.replace("x + 7 }", "x + 8 }")));
     }
 }

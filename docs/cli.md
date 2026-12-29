@@ -303,6 +303,16 @@ worked on, the new program makes the same calls to the same unchanged functions.
 processes is cut; a `const fn`, an `async fn` and an inlined function are never left out, and the
 slices of `--prove` are the static ones.
 
+A check's slice is taken after what the model fixes is folded: each param whose value is one literal
+and each variant is a constant, so an `if` whose condition reads only those, literals, comparisons,
+`!`, `&&` and `||` becomes the branch it takes, and a conjunct that is true on the model is dropped.
+An edit to a scenario's branch of a dispatcher that every model calls, a new scenario, or the branch
+of a variant that is off carries the models that never take it. These digests have a version of
+their own (`slices v2` in the sidecar), so a sidecar that an earlier Danger wrote matches none. To
+carry one anyway, pass the file it read: `danger digest --carry SIDECAR NEW.dg --from OLD.dg` checks
+that each recorded digest is OLD's (a claim whose is not reruns) and then compares OLD's and NEW's
+folded slices, both keyed by the binary the sidecar names: the answer carried is that binary's.
+
 ### One verdict per run
 
 `--verdict` on `danger check`, `prove` or `test` prints one object, `{"verdict":..,"exit_code":..,

@@ -338,6 +338,9 @@ pub struct Selection<'a> {
     /// of functions that run without a call the search sees (`const fn`, `async fn`, inlined ones).
     pub called: Option<BTreeSet<String>>,
     pub pinned: BTreeSet<String>,
+    /// Fold what the model fixes before slicing (see [`fold_tokens`]): a check of a spec without
+    /// processes only. A slice that folds has a digest of its own version.
+    pub fold: bool,
 }
 
 /// One claim's slice: the labels of what is in it, in order, with each one's text.
@@ -345,11 +348,14 @@ pub struct Slice {
     pub claim: String,
     pub kind: String,
     pub units: Vec<(String, String)>,
+    /// Whether what the model fixes was folded first.
+    pub folded: bool,
 }
 
 impl Slice {
     pub fn digest(&self, fixed: &str) -> String {
-        let mut text = format!("danger claim slice v1\n{fixed}\nclaim {} {}\n", self.kind, self.claim);
+        let version = if self.folded { "v2" } else { "v1" };
+        let mut text = format!("danger claim slice {version}\n{fixed}\nclaim {} {}\n", self.kind, self.claim);
         for (label, body) in &self.units {
             text.push_str("== ");
             text.push_str(label);
@@ -371,6 +377,14 @@ pub fn claims(pieces: &[Piece], spec: Option<&str>) -> Vec<(String, String)> {
 
 /// The slice of `claim` (or [`RUN`]) in `pieces`. `Err` when no claim has that name.
 pub fn slice(pieces: &[Piece], claim: &str, sel: &Selection) -> Result<Slice, String> {
+    let folds = sel.fold && sel.mode == Mode::Check && sel.spec.is_some() && !pieces.iter().any(|p| matches!(p.kind.as_str(), "proc" | "machine"));
+    let folded_pieces;
+    let pieces = if folds {
+        folded_pieces = fold_pieces(pieces, &consts_of(pieces, sel));
+        &folded_pieces[..]
+    } else {
+        pieces
+    };
     let spec = sel.spec.and_then(|s| pieces.iter().find(|p| p.kind == "spec" && p.name.as_deref() == Some(s)));
     let run = claim == RUN;
     let is_claim = |p: &Piece| CLAIMS.contains(&p.kind.as_str());
@@ -521,7 +535,392 @@ pub fn slice(pieces: &[Piece], claim: &str, sel: &Selection) -> Result<Slice, St
         units.push((k, 0, p.label(), text));
     }
     units.sort_by_key(|u| (u.0, u.1));
-    Ok(Slice { claim: claim.to_string(), kind, units: units.into_iter().map(|(_, _, label, text)| (label, text)).collect() })
+    Ok(Slice { claim: claim.to_string(), kind, units: units.into_iter().map(|(_, _, label, text)| (label, text)).collect(), folded: folds })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Folding what a model fixes.
+//
+// A `param` is a Rust `const` in the checker, and so is a `variant` (true when it is on). With the
+// model's values bound, an `if` whose condition reads only those constants, literals, `!`, `==`,
+// `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||` and brackets always takes the same branch. Before a check's
+// slice is taken (and hashed), each such `if` becomes the block it takes (an `if` with no `else`
+// whose condition is false becomes `{}`, or nothing where it is a statement: after `;`, `{` or
+// `}`), and inside a condition that does not fold a conjunct that
+// is true is dropped (`A && true` is `A`), and so is a disjunct that is false; what follows a false
+// conjunct or a true disjunct that comes first goes. So a scenario's edit to the branch of a
+// dispatcher that another model never takes moves no digest of that model, and the param and the
+// variants that the branch read are reached only if something else still names them.
+//
+// Each step keeps the meaning of the program under the model's values: the branch that is replaced
+// is never taken, a block runs as the `if` that took it did (both are expressions with a block in
+// Rust's grammar), and an `&&` or `||` with a constant operand is its other operand or a constant,
+// with no operand left out that would have been evaluated. So two programs whose folded slices are
+// the same behave the same on the model. A name is not folded in a piece where it may mean anything
+// else: after `.`, `::`, `let`, `mut`, `ref`, `const`, `static`, `fn`, `for`, `|` or a keyword that
+// defines, before `:`, `@`, `in`, `|`, `(` or `!`; nor where a spec `var` has the name, nor where
+// two definitions do. A param whose value is not a single literal is not folded, nothing in a
+// macro's arguments is, and nothing is when the run's options name features.
+// ---------------------------------------------------------------------------------------------
+
+/// A value the fold knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Val {
+    Int(u128),
+    Bool(bool),
+}
+
+/// The names a fold may replace by their value.
+type Consts = HashMap<String, Val>;
+
+fn int_literal(text: &str) -> Option<u128> {
+    let t: String = text.chars().filter(|c| *c != '_').collect();
+    let (radix, digits) = if let Some(r) = t.strip_prefix("0x") {
+        (16, r)
+    } else if let Some(r) = t.strip_prefix("0o") {
+        (8, r)
+    } else if let Some(r) = t.strip_prefix("0b") {
+        (2, r)
+    } else {
+        (10, t.as_str())
+    };
+    const SUFFIXES: &[&str] = &["u128", "usize", "u64", "u32", "u16", "u8", "i128", "isize", "i64", "i32", "i16", "i8"];
+    let digits = SUFFIXES.iter().find_map(|s| digits.strip_suffix(s)).unwrap_or(digits);
+    if digits.is_empty() || (radix == 10 && !digits.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    u128::from_str_radix(digits, radix).ok()
+}
+
+/// The value of one token of a model's value, when it is a plain literal.
+fn literal_value(tokens: &[Token]) -> Option<Val> {
+    let [t] = tokens else { return None };
+    match t.kind {
+        Kind::Ident if t.text == "true" => Some(Val::Bool(true)),
+        Kind::Ident if t.text == "false" => Some(Val::Bool(false)),
+        Kind::Literal => int_literal(&t.text).map(Val::Int),
+        _ => None,
+    }
+}
+
+/// The constants that fold in a check of `pieces` with `sel`'s params and variants.
+fn consts_of(pieces: &[Piece], sel: &Selection) -> Consts {
+    let mut defined: HashMap<String, usize> = HashMap::new();
+    for p in pieces {
+        for name in defines(p) {
+            *defined.entry(name).or_default() += 1;
+        }
+        // Spec state and other members that define a name.
+        for m in &p.members {
+            if let Some(n) = &m.name {
+                *defined.entry(n.clone()).or_default() += 2;
+            }
+        }
+    }
+    let mut out = Consts::new();
+    for p in pieces {
+        let Some(name) = p.name.as_deref() else { continue };
+        if defined.get(name) != Some(&1) {
+            continue;
+        }
+        let value = match p.kind.as_str() {
+            "variant" => Some(Val::Bool(sel.variants.iter().any(|v| v == name))),
+            "param" => sel.params.get(name).and_then(|(_, value)| literal_value(value)),
+            _ => None,
+        };
+        if let Some(v) = value {
+            out.insert(name.to_string(), v);
+        }
+    }
+    out
+}
+
+/// The constants of `consts` that every occurrence in `tokens` names as the constant.
+fn consts_in(tokens: &[Token], consts: &Consts) -> Consts {
+    const BEFORE: &[&str] = &[".", "::", "let", "mut", "ref", "const", "static", "fn", "for", "|", "var", "struct", "enum", "union", "type", "trait", "mod", "macro_rules", "action", "@", "$"];
+    const AFTER: &[&str] = &[":", "@", "in", "|", "(", "!", "::"];
+    let mut out = Consts::new();
+    let mut blocked = BTreeSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if !t.is_ident() || !consts.contains_key(&t.text) {
+            continue;
+        }
+        let before = i.checked_sub(1).map(|j| &tokens[j]);
+        let after = tokens.get(i + 1);
+        if before.is_some_and(|b| b.kind != Kind::Literal && BEFORE.contains(&b.text.as_str())) || after.is_some_and(|a| a.kind != Kind::Literal && AFTER.contains(&a.text.as_str())) {
+            blocked.insert(t.text.clone());
+        } else {
+            out.insert(t.text.clone(), consts[&t.text]);
+        }
+    }
+    out.retain(|k, _| !blocked.contains(k));
+    out
+}
+
+/// A condition, folded.
+enum Folded {
+    Const(bool),
+    Expr(Vec<Token>),
+}
+
+fn punct(text: &str) -> Token {
+    Token { kind: Kind::Punct, text: text.into(), line: 0 }
+}
+
+fn ident(text: &str) -> Token {
+    Token { kind: Kind::Ident, text: text.into(), line: 0 }
+}
+
+/// `tokens` cut at each `op` outside brackets. `None` when a part is empty.
+fn split_top<'t>(tokens: &'t [Token], op: &str) -> Option<Vec<&'t [Token]>> {
+    let (mut parts, mut depth, mut from) = (Vec::new(), 0i32, 0);
+    for (i, t) in tokens.iter().enumerate() {
+        if is_open(t) {
+            depth += 1;
+        } else if is_close(t) {
+            depth -= 1;
+        } else if depth == 0 && t.kind == Kind::Punct && t.text == op {
+            parts.push(&tokens[from..i]);
+            from = i + 1;
+        }
+    }
+    parts.push(&tokens[from..]);
+    parts.iter().all(|p| !p.is_empty()).then_some(parts)
+}
+
+/// The value of `tokens`, when only constants, literals and the operators above are in it.
+fn evaluate(tokens: &[Token], consts: &Consts) -> Option<Val> {
+    struct P<'a> {
+        t: &'a [Token],
+        at: usize,
+        consts: &'a Consts,
+    }
+    impl P<'_> {
+        fn peek(&self, s: &str) -> bool {
+            self.t.get(self.at).is_some_and(|t| t.kind == Kind::Punct && t.text == s)
+        }
+        fn or(&mut self) -> Option<Val> {
+            let mut v = self.and()?;
+            while self.peek("||") {
+                self.at += 1;
+                let r = self.and()?;
+                let (Val::Bool(a), Val::Bool(b)) = (v, r) else { return None };
+                v = Val::Bool(a || b);
+            }
+            Some(v)
+        }
+        fn and(&mut self) -> Option<Val> {
+            let mut v = self.cmp()?;
+            while self.peek("&&") {
+                self.at += 1;
+                let r = self.cmp()?;
+                let (Val::Bool(a), Val::Bool(b)) = (v, r) else { return None };
+                v = Val::Bool(a && b);
+            }
+            Some(v)
+        }
+        fn cmp(&mut self) -> Option<Val> {
+            let l = self.unary()?;
+            let Some(op) = ["==", "!=", "<=", ">=", "<", ">"].into_iter().find(|o| self.peek(o)) else { return Some(l) };
+            self.at += 1;
+            let r = self.unary()?;
+            Some(Val::Bool(match (l, r, op) {
+                (a, b, "==") if std::mem::discriminant(&a) == std::mem::discriminant(&b) => a == b,
+                (a, b, "!=") if std::mem::discriminant(&a) == std::mem::discriminant(&b) => a != b,
+                (Val::Int(a), Val::Int(b), "<") => a < b,
+                (Val::Int(a), Val::Int(b), "<=") => a <= b,
+                (Val::Int(a), Val::Int(b), ">") => a > b,
+                (Val::Int(a), Val::Int(b), ">=") => a >= b,
+                _ => return None,
+            }))
+        }
+        fn unary(&mut self) -> Option<Val> {
+            if self.peek("!") {
+                self.at += 1;
+                let Val::Bool(b) = self.unary()? else { return None };
+                return Some(Val::Bool(!b));
+            }
+            if self.peek("(") {
+                self.at += 1;
+                let v = self.or()?;
+                if !self.peek(")") {
+                    return None;
+                }
+                self.at += 1;
+                return Some(v);
+            }
+            let t = self.t.get(self.at)?;
+            self.at += 1;
+            match t.kind {
+                Kind::Ident if t.text == "true" => Some(Val::Bool(true)),
+                Kind::Ident if t.text == "false" => Some(Val::Bool(false)),
+                Kind::Ident => self.consts.get(&t.text).copied(),
+                Kind::Literal => int_literal(&t.text).map(Val::Int),
+                _ => None,
+            }
+        }
+    }
+    let mut p = P { t: tokens, at: 0, consts };
+    let v = p.or()?;
+    (p.at == tokens.len()).then_some(v)
+}
+
+/// A condition (or a bracketed part of one) folded: see above.
+fn fold_condition(tokens: &[Token], consts: &Consts) -> Folded {
+    let untouched = || Folded::Expr(tokens.to_vec());
+    let Some(disjuncts) = split_top(tokens, "||") else { return untouched() };
+    let mut kept: Vec<Vec<Token>> = Vec::new();
+    for d in disjuncts {
+        let Some(conjuncts) = split_top(d, "&&") else { return untouched() };
+        let mut all: Vec<Vec<Token>> = Vec::new();
+        let mut value = None;
+        for c in conjuncts {
+            let folded = match evaluate(c, consts) {
+                Some(Val::Bool(b)) => Folded::Const(b),
+                Some(Val::Int(_)) => return untouched(),
+                None if c.len() >= 2 && c[0].is("(") && past_group(c, 0) == c.len() => match fold_condition(&c[1..c.len() - 1], consts) {
+                    Folded::Const(b) => Folded::Const(b),
+                    Folded::Expr(inner) => Folded::Expr([vec![punct("(")], inner, vec![punct(")")]].concat()),
+                },
+                None => Folded::Expr(c.to_vec()),
+            };
+            match folded {
+                Folded::Const(true) => {}
+                Folded::Const(false) if all.is_empty() => {
+                    value = Some(false);
+                    break;
+                }
+                Folded::Const(false) => {
+                    all.push(vec![ident("false")]);
+                    break;
+                }
+                Folded::Expr(e) => all.push(e),
+            }
+        }
+        match value {
+            Some(false) => continue,
+            _ if all.is_empty() && kept.is_empty() => return Folded::Const(true),
+            _ if all.is_empty() => {
+                kept.push(vec![ident("true")]);
+                break;
+            }
+            _ => kept.push(all.join(&punct("&&"))),
+        }
+    }
+    if kept.is_empty() {
+        Folded::Const(false)
+    } else {
+        Folded::Expr(kept.join(&punct("||")))
+    }
+}
+
+/// `tokens` with each `if` that `consts` decide folded: see above.
+fn fold_tokens(tokens: &[Token], consts: &Consts) -> Vec<Token> {
+    if consts.is_empty() {
+        return tokens.to_vec();
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        // A macro's arguments are its own to read: as written.
+        if tokens[i].is_ident() && tokens.get(i + 1).is_some_and(|t| t.is("!")) && tokens.get(i + 2).is_some_and(is_open) {
+            let end = past_group(tokens, i + 2);
+            out.extend_from_slice(&tokens[i..end]);
+            i = end;
+            continue;
+        }
+        if tokens[i].is("if") {
+            if let Some((folded, end)) = fold_if(tokens, i, consts) {
+                out.extend(folded);
+                i = end;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// The `if` (and its `else` chain) at `at`, folded, and the index past it; `None` to leave it.
+fn fold_if(tokens: &[Token], at: usize, consts: &Consts) -> Option<(Vec<Token>, usize)> {
+    const NOT_IN_CONDITION: &[&str] = &["let", "if", "match", "loop", "while", "for", "move", "return", "break", "continue", "async", "unsafe", "|", "=", "=>", "..", "..=", "...", ";"];
+    let mut b = at + 1;
+    loop {
+        let t = tokens.get(b)?;
+        if t.kind != Kind::Literal && NOT_IN_CONDITION.contains(&t.text.as_str()) {
+            return None;
+        }
+        if t.is("{") {
+            break;
+        }
+        if t.is("(") || t.is("[") {
+            b = past_group(tokens, b);
+        } else if is_close(t) {
+            return None;
+        } else {
+            b += 1;
+        }
+    }
+    if b == at + 1 {
+        return None;
+    }
+    let block_end = past_group(tokens, b);
+    if !tokens.get(block_end - 1).is_some_and(|t| t.is("}")) {
+        return None;
+    }
+    let then = [vec![punct("{")], fold_tokens(&tokens[b + 1..block_end - 1], consts), vec![punct("}")]].concat();
+    let (otherwise, end) = if tokens.get(block_end).is_some_and(|t| t.is("else")) {
+        let e = block_end + 1;
+        if tokens.get(e).is_some_and(|t| t.is("if")) {
+            fold_if(tokens, e, consts)?
+        } else if tokens.get(e).is_some_and(|t| t.is("{")) {
+            let g = past_group(tokens, e);
+            if !tokens.get(g - 1).is_some_and(|t| t.is("}")) {
+                return None;
+            }
+            ([vec![punct("{")], fold_tokens(&tokens[e + 1..g - 1], consts), vec![punct("}")]].concat(), g)
+        } else {
+            return None;
+        }
+    } else {
+        (Vec::new(), block_end)
+    };
+    let folded = match fold_condition(&tokens[at + 1..b], consts) {
+        Folded::Const(true) => then,
+        // A statement that does nothing: gone, as if it had never been written.
+        Folded::Const(false) if otherwise.is_empty() && (at == 0 || [";", "{", "}"].iter().any(|t| tokens[at - 1].is(t))) => Vec::new(),
+        Folded::Const(false) if otherwise.is_empty() => vec![punct("{"), punct("}")],
+        Folded::Const(false) => otherwise,
+        Folded::Expr(cond) => {
+            let mut v = vec![ident("if")];
+            v.extend(cond);
+            v.extend(then);
+            // `else {}` is no `else`: both are of type `()`.
+            let empty = otherwise.len() == 2 && otherwise[0].is("{") && otherwise[1].is("}");
+            if !otherwise.is_empty() && !empty {
+                v.push(ident("else"));
+                v.extend(otherwise);
+            }
+            v
+        }
+    };
+    Some((folded, end))
+}
+
+/// `pieces` with what `consts` decide folded in each that runs as code.
+fn fold_pieces(pieces: &[Piece], consts: &Consts) -> Vec<Piece> {
+    pieces
+        .iter()
+        .map(|p| {
+            if matches!(p.kind.as_str(), "macro_rules" | "param" | "variant" | "model" | "use" | "#!" | "?" | "mod") {
+                return p.clone();
+            }
+            let members = fold_pieces(&p.members, consts);
+            let tokens = if p.kind == "spec" { p.tokens.clone() } else { fold_tokens(&p.tokens, &consts_in(&p.tokens, consts)) };
+            Piece { kind: p.kind.clone(), name: p.name.clone(), tokens, members }
+        })
+        .collect()
 }
 
 #[cfg(test)]
