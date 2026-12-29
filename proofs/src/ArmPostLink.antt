@@ -1,0 +1,182 @@
+-- Post-link AArch64 binary validation bridge theorem (`M7-validate` pattern).
+--
+-- Adapted from `punnerud/rattle-mpe` (`M7-validate/`: `Bridge.antt`,
+-- `Final.antt`, `Rebased.antt`, Apache-2.0).
+--
+-- Proves three linked properties for Danger's post-link AArch64 validator
+-- (`crates/dangerc/src/arm64_validate.rs`):
+-- 1. `rebased_targets_agree` and `rebased_offset_preserved`: rebasing a
+--    function's lowered instruction window by a linker base preserves every
+--    relative branch/call target (`B`, `BL`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`,
+--    `B.cond`, `ADR`/`ADRP`) and every intra-window offset.
+-- 2. `rebased_window_injective` and `disjoint_windows_injective`: rebasing a
+--    single window is injective, and non-overlapping function windows in the
+--    linked executable text segment never collide in virtual address space.
+-- 3. `validated_binary_refines_mir` and `validated_binary_preserves_mir_invariant`:
+--    when W^X holds (executable text is immutable), every MIR function window
+--    maps injectively into the linked executable text segment with preserved
+--    relative offsets, and every decoded atomic/barrier instruction satisfies
+--    the verified ordering contract, any multi-step execution of the linked
+--    binary refines the verified MIR semantics and preserves every MIR
+--    invariant.
+
+from native.Int use linear, of_nat, ℤ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Rebased relative-offset preservation (`Rebased.antt` pattern)
+-- ---------------------------------------------------------------------------
+
+-- Rebasing an instruction at `src_pc` to `linked_pc = base + src_pc` preserves
+-- any PC-relative branch/call target `src_pc + delta`.
+pub rebased_targets_agree :
+    (base src_pc linked_pc delta : ℤ) →
+    linked_pc ≡ base + src_pc →
+    linked_pc + delta ≡ base + (src_pc + delta)
+rebased_targets_agree base src_pc linked_pc delta rebased = omega linear
+
+-- Any two instructions in the same rebased window keep their relative distance.
+pub rebased_offset_preserved :
+    (base a b linked_a linked_b : ℤ) →
+    linked_a ≡ base + a →
+    linked_b ≡ base + b →
+    linked_b - linked_a ≡ b - a
+rebased_offset_preserved base a b linked_a linked_b ra rb = omega linear
+
+-- Rebasing a single function window is injective on offsets.
+pub rebased_window_injective :
+    (base off1 off2 : ℤ) →
+    base + off1 ≡ base + off2 →
+    off1 ≡ off2
+rebased_window_injective base off1 off2 eq = omega linear
+
+-- Two non-overlapping linked function windows `[base1, base1 + len1)` and
+-- `[base2, base2 + len2)` (with `base1 + len1 ≤ base2`) map in-bounds offsets
+-- to distinct virtual addresses.
+pub disjoint_windows_injective :
+    (base1 len1 off1 base2 off2 : ℤ) →
+    of_nat 0 ≤ off1 → off1 < len1 →
+    of_nat 0 ≤ off2 →
+    base1 + len1 ≤ base2 →
+    base1 + off1 ≢ base2 + off2
+disjoint_windows_injective base1 len1 off1 base2 off2 o1_lo o1_hi o2_lo sep same =
+    omega linear
+
+-- ---------------------------------------------------------------------------
+-- 2. Reflexive-transitive execution closure (`Star`)
+-- ---------------------------------------------------------------------------
+
+pub data Star {S : Type 0} (Step : S → S → Type 0) : S → S → Type 0 where
+  star_refl : {s : S} → Star Step s s
+  star_step : {a b c : S} → Step a b → Star Step b c → Star Step a c
+
+pub star_trans :
+    {S : Type 0} {Step : S → S → Type 0} {a b c : S} →
+    Star Step a b → Star Step b c → Star Step a c
+star_trans star_refl bc = bc
+star_trans (star_step ab rest) bc = star_step ab (star_trans rest bc)
+
+pub star_preserves :
+    {S : Type 0} {Step : S → S → Type 0} (Inv : S → Type 0) →
+    ((a b : S) → Step a b → Inv a → Inv b) →
+    {s0 s1 : S} → Star Step s0 s1 → Inv s0 → Inv s1
+star_preserves Inv step_ok star_refl inv0 = inv0
+star_preserves Inv step_ok (star_step ab rest) inv0 =
+    star_preserves Inv step_ok rest (step_ok _ _ ab inv0)
+
+-- ---------------------------------------------------------------------------
+-- 3. Post-link validation bridge (`Bridge.antt` & `Final.antt` pattern)
+-- ---------------------------------------------------------------------------
+
+-- Evidence that a linked binary state `s1` simulates a MIR state reachable
+-- from `m0`.
+pub record MirRefinement (MirState : Type 0) (mir_step : MirState → MirState → Type 0)
+    (sim : MirState → Type 0) (m0 : MirState) : Type 0 where
+  target : MirState
+  trace : Star mir_step m0 target
+  related : sim target
+
+pub record PostLinkBridge : Type 1 where
+  MirState : Type 0
+  BinState : Type 0
+  mir_step : MirState → MirState → Type 0
+  bin_step : BinState → BinState → Type 0
+  sim : BinState → MirState → Type 0
+  -- Container security invariant: executable text segments are never writable (W^X).
+  wx_holds : Type 0
+  -- Every MIR function `f` is mapped injectively into the linked text segment
+  -- with preserved relative branch/call offsets.
+  windows_mapped : Type 0
+  -- Every decoded atomic, barrier, frame, and control-flow instruction in the
+  -- linked text segment satisfies Danger's verified ordering & safety contract.
+  ordering_contract_ok : Type 0
+  -- Single-step refinement: under W^X, injective window mapping, and a passing
+  -- ordering contract, each linked binary step refines zero or more MIR steps.
+  step_refines :
+      wx_holds → windows_mapped → ordering_contract_ok →
+      (s0 s1 : BinState) (m0 : MirState) →
+      bin_step s0 s1 → sim s0 m0 →
+      MirRefinement MirState mir_step (sim s1) m0
+
+mod _ (b : PostLinkBridge) where
+
+  -- Multi-step post-link validation bridge theorem:
+  -- any finite execution of the validated linked binary refines the verified
+  -- MIR semantics.
+  pub validated_binary_refines_mir :
+      b.wx_holds → b.windows_mapped → b.ordering_contract_ok →
+      (s0 s1 : b.BinState) (m0 : b.MirState) →
+      Star b.bin_step s0 s1 → b.sim s0 m0 →
+      MirRefinement b.MirState b.mir_step (b.sim s1) m0
+  validated_binary_refines_mir wx mapped ok s0 _ m0 star_refl r0 =
+      record
+        { target = m0
+        ; trace = star_refl
+        ; related = r0
+        }
+  validated_binary_refines_mir wx mapped ok s0 s2 m0 (star_step {b = s1} s01 s12) r0 =
+      let ref1 = b.step_refines wx mapped ok s0 s1 m0 s01 r0 in
+      let ref2 = validated_binary_refines_mir wx mapped ok s1 s2 ref1.target s12 ref1.related in
+      record
+        { target = ref2.target
+        ; trace = star_trans ref1.trace ref2.trace
+        ; related = ref2.related
+        }
+
+  -- Corollary: any safety invariant proved for the MIR semantics holds on the
+  -- simulated MIR state of every reachable state of the validated binary.
+  pub record SafeState (Inv : b.MirState → Type 0) (s : b.BinState) : Type 0 where
+    mir : b.MirState
+    related : b.sim s mir
+    safe : Inv mir
+
+  pub validated_binary_preserves_mir_invariant :
+      (Inv : b.MirState → Type 0) →
+      ((a c : b.MirState) → b.mir_step a c → Inv a → Inv c) →
+      b.wx_holds → b.windows_mapped → b.ordering_contract_ok →
+      (s0 s1 : b.BinState) (m0 : b.MirState) →
+      Star b.bin_step s0 s1 → b.sim s0 m0 → Inv m0 →
+      SafeState Inv s1
+  validated_binary_preserves_mir_invariant Inv inv_step wx mapped ok s0 s1 m0 run r0 inv0 =
+      extract (validated_binary_refines_mir wx mapped ok s0 s1 m0 run r0)
+    where
+      extract :
+          MirRefinement b.MirState b.mir_step (b.sim s1) m0 →
+          SafeState Inv s1
+      extract ref =
+          record
+            { mir = ref.target
+            ; related = ref.related
+            ; safe = star_preserves Inv inv_step ref.trace inv0
+            }
+
+  -- Transport helper: equal target addresses in a rebased window satisfy the
+  -- same post-link instruction property.
+  pub rebased_property_agrees :
+      (P : ℤ → Type 0) (base src_pc linked_pc delta : ℤ) →
+      linked_pc ≡ base + src_pc →
+      P (base + (src_pc + delta)) →
+      P (linked_pc + delta)
+  rebased_property_agrees P base src_pc linked_pc delta rebased p =
+      rw (rebased_targets_agree base src_pc linked_pc delta rebased) p

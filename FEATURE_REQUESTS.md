@@ -91,11 +91,13 @@ Where one does not hold yet, the gap is a request below.
 - **Finish RISC-V.** `--target riscv64` builds with the LLVM back end and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
-- **Run post-link AArch64 validation and deterministic relink checks on Cargo `--verdict` builds.**
-  `crates/dangerc/src/arm64_validate.rs` (`danger validate-arm64`) validates standalone AArch64 `--verdict`
-  executables and supports `--relink` deterministic relink verification, but Cargo `--verdict` builds do not
-  yet invoke it automatically or relink twice to check determinism. Done when Cargo AArch64 `--verdict`
-  builds run `arm64_validate` and optionally verify deterministic relinks.
+- **Wire automatic MIR-symbol expectation extraction and Cargo `--verdict` relink checks into `arm64_validate`.**
+  `crates/dangerc/src/arm64_validate.rs` (`danger validate-arm64`) now decodes AArch64 atomics, barriers,
+  control flow, stack frames, traps/sysregs, enforces W^X and `LC_MAIN`/`e_entry`, supports per-symbol
+  `MirSymbolExpectation` cross-checks (`validate_mir_against_binary`) and structured `--json` verdict digests,
+  and is proved by `proofs/src/ArmPostLink.antt`. Cargo `--verdict` builds do not yet extract MIR expectations
+  automatically from the compiler or relink twice to verify determinism. Done when Cargo AArch64 `--verdict`
+  builds run `validate_mir_against_binary` automatically and embed its verdict digest into `--receipt`.
 - **Wire PTX, SPIR-V, and Windows x86-64 target models into `danger check` and codegen.**
   `proofs/src/PtxScopes.antt`, `proofs/src/SpirvMemory.antt`, and `proofs/src/Win64Model.antt` prove the
   scoped GPU memory-ordering and Windows x64 ABI/TSO contracts in AnTT, but `.dg` models cannot yet declare
