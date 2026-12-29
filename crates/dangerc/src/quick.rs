@@ -67,6 +67,17 @@ impl Quick<'_> {
         self.checker().unwrap_or(Built::Unknown)
     }
 
+    /// Whether [`Quick::build`] would find the checker of `text` and compile nothing.
+    pub(crate) fn is_built(&self, text: &str) -> bool {
+        let find = || {
+            crate::native_cache::says_all(text).then_some(())?;
+            let library = Runtime::of(self.runtime, self.shared)?.library.display().to_string();
+            let common = Common::of(self.shared).map(|kept| kept.checker(&self.key(&library, text)));
+            Some(self.named(&library, text).is_file() || common.is_some_and(|c| c.is_file()))
+        };
+        find().unwrap_or(false)
+    }
+
     fn checker(&self) -> Option<Built> {
         let text = std::fs::read_to_string(self.source).ok()?;
         let runtime = Runtime::of(self.runtime, self.shared)?;
@@ -108,7 +119,7 @@ impl Quick<'_> {
     /// says where its source is when it panics, and that must not be some other project.
     fn common(&self, kept: &Common, runtime: &Runtime, text: &str, dir: &Path, binary: PathBuf) -> Option<Built> {
         let key = self.key(&runtime.library.display().to_string(), text);
-        let checker = kept.0.join(format!("{}{}", &key[..32], std::env::consts::EXE_SUFFIX));
+        let checker = kept.checker(&key);
         if !young(&checker) {
             let own = Own::new(&kept.0)?;
             let (copy, source, made) = (own.0.join("source"), kept.0.join(format!("{}.rs", &key[..32])), own.0.join("checker"));
@@ -204,6 +215,10 @@ impl Common {
     /// None unless the user named a place to share, since nobody else would find them.
     fn of(shared: &Path) -> Option<Common> {
         std::env::var_os("DANGER_SHARED_DIR").is_some_and(|d| !d.is_empty()).then(|| Common(shared.join("checkers")))
+    }
+
+    fn checker(&self, key: &str) -> PathBuf {
+        self.0.join(format!("{}{}", &key[..32], std::env::consts::EXE_SUFFIX))
     }
 
     /// Forgets those that were not used for longest, once there are too many, but none that some

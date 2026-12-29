@@ -141,7 +141,7 @@ pub struct Audit {
 
 /// How long an unoptimized checker may run, which is about as long as the optimizer takes. That is
 /// eight times as long as the build without it took, and never less than this.
-const SOON: Duration = Duration::from_millis(1500);
+const SOON: Duration = Duration::from_secs(5);
 const OPTIMIZING: u32 = 8;
 /// A quick audit is bounded by its states.
 const UNBOUNDED: Duration = Duration::from_secs(600);
@@ -508,6 +508,13 @@ pub fn judged(program: &crate::ast::Program) -> Result<String, String> {
     crate::interpret::answers(&text, &[], &["--max-states", "60000", "--no-suggest", "--only", "none"])
 }
 
+/// Whether an earlier audit left the optimized checker of this text.
+fn is_optimized(source: &Source, variants: &[String], checker: &str) -> bool {
+    let (runtime, shared, target) = (source.home.runtime(), source.home.shared(), source.home.work.join("danger-build"));
+    let name = format!("{}-{}-audit", source.stem, source.key);
+    quick::Quick { made: quick::Made::Fast, runtime: &runtime, shared: &shared, target: &target, source: Path::new(""), name: &name, variants }.is_built(checker)
+}
+
 fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -> Result<PathBuf, String> {
     let plain = build == Build::Quick;
     let dir = source.crate_dir.join(if plain { "audit-quick" } else { "audit" });
@@ -600,7 +607,7 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
     }
     let failed = |binary: &PathBuf, e: std::io::Error| format!("cannot run {}: {e}", binary.display());
     let mut done = None;
-    if !audit.long {
+    if !audit.long && !is_optimized(source, &audit.variants, &text) {
         let binary = compiled(source, &audit.variants, &text, Build::Quick)?;
         let built = started.elapsed();
         audit.build_seconds += built.as_secs_f64();
