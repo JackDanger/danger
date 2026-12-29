@@ -79,13 +79,20 @@ it and the break does not.
   --variant NAME     Audit a variant (repeatable)
   --model NAME       Audit under another model block
   --max-states N     Search further before giving up on a break
+  --protect-specs REF
+                     Fail if claims, lemmas, expects or accepts were weakened
+                     or removed relative to git REF
   --json             Print the same facts as one JSON object
   --brief            The same, cut to what is left to do
+  --sarif            Emit SARIF 2.1.0 for code scanning
   -v, --verbose      Show build and run times
   --mutate f,g       Change one comparison, `&&`, `||`, boolean or number
                      of these functions at a time instead, and report each
                      mutant that no claim kills (--only PREFIX, --limit N,
                      --jobs N, --no-explore)
+
+When a model declares `lemma`s, `danger audit` also runs lemma ablation
+to report which lemmas are load-bearing and which are redundant.
 
 Without --variant and --model it audits the first case that the file
 expects to pass, with the values of `model audit { .. }` if the file
@@ -122,8 +129,12 @@ a saved proof. With --check it means every saved proof.
   --verdict        Print one object with the verdict, and exit with its own code:
                    0 pass, 1 violated, 2 incomplete, 3 refused, 4 invalid,
                    5 gave up (z3 answered unknown), 6 spent the work limit
+  --protect-specs REF
+                   Fail if claims, lemmas, expects or accepts were weakened
+                   or removed relative to git REF
   --json           Print one JSON object
   --brief          The same, cut to what is left to do
+  --sarif          Emit SARIF 2.1.0 for code scanning
 
 The facts go to FILE.proof beside the model, or FILE.SPEC.proof for a spec.
 Commit it. danger check --prove proves them again from the program, so a wrong
@@ -294,8 +305,12 @@ Model options
                     Go on when reading older states back from disk has
                     taken over a minute and most of the time. The
                     checker stops there otherwise.
+  --protect-specs REF
+                    Fail if claims, lemmas, expects or accepts were weakened
+                    or removed relative to git REF
   --json            Emit one result for a model, Cargo or standalone type check
   --brief           The same, cut to what is left to do
+  --sarif           Emit SARIF 2.1.0 for code scanning
   -v, --verbose     Show compiler timings
 
 A model check answers each claim by name: every invariant, transition,
@@ -362,8 +377,12 @@ Model options
   --no-symmetry     Explore every relabeling of interchangeable processes (local)
   --allow-slow-storage
                     Go on when reading states back from disk takes most of the time
+  --protect-specs REF
+                    Fail if claims, lemmas, expects or accepts were weakened
+                    or removed relative to git REF
   --json            Emit one JSON object with all results and counts
   --brief           The same, cut to the cases that do not match
+  --sarif           Emit SARIF 2.1.0 for code scanning
   -v, --verbose     Show compiler and test timings
 
   danger test --workspace

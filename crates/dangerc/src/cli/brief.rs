@@ -45,7 +45,7 @@ fn open(all: &Json) -> Fields {
             out.copy(all, &[name]);
         }
     }
-    out.copy(all, &["error", "message", "wrote", "vacuous", "untriggered", "not_checked", "notes", "stale_acceptances", "original"]);
+    out.copy(all, &["error", "message", "wrote", "vacuous", "untriggered", "not_checked", "notes", "stale_acceptances", "original", "protect_specs"]);
     out.some("models", all.get("models").array().iter().map(|model| open(model).object()).collect());
     out.claims(all);
     let cases = all.get("results").array();
@@ -54,6 +54,10 @@ fn open(all: &Json) -> Fields {
     if !breaks.is_empty() {
         out.put("closed", (breaks.len() - breaks.iter().filter(|b| todo(b)).count()).to_string());
         out.some("breaks", breaks.iter().filter(|b| todo(b)).map(|b| pick(b, &["id", "line", "break", "status", "next"])).collect());
+    }
+    let lemmas = all.get("lemmas").array();
+    if !lemmas.is_empty() {
+        out.some("lemmas", lemmas.iter().filter(|l| todo(l)).map(|l| pick(l, &["name", "line", "status", "reason", "next"])).collect());
     }
     let left = |m: &&Json| !matches!(m.get("outcome").text(), "killed" | "equivalent" | "invalid");
     out.copy(all, &["score", "totals"]);
@@ -174,5 +178,18 @@ mod tests {
         let [open] = brief.get("cases").array() else { panic!("{brief:?}") };
         assert_eq!(open.get("mode").text(), "fine");
         assert!(brief.get("skipped").is_null() && !open.get("replay").array().is_empty());
+    }
+
+    #[test]
+    fn brief_keeps_redundant_lemmas_and_protect_specs() {
+        let report = r#"{"version":1,"command":"audit","file":"m.dg","outcome":"weak","exit_code":2,"lemmas":[{"name":"ok","line":3,"status":"load_bearing","reason":"needed","accepted":null,"next":null},{"name":"extra","line":4,"status":"redundant","reason":"unused","accepted":null,"next":"remove"}]}"#;
+        let brief = Json::parse(&reduced(report, "")).unwrap();
+        let [open] = brief.get("lemmas").array() else { panic!("{brief:?}") };
+        assert_eq!(open.get("name").text(), "extra");
+
+        let drift = r#"{"version":1,"command":"check","file":"m.dg","outcome":"spec_drift","exit_code":1,"protect_specs":{"ref":"HEAD","ok":false,"violations":[{"kind":"removed_invariant","id":"safe","file":"m.dg","line":null,"reason":"removed","next":"restore"}]}}"#;
+        let brief2 = Json::parse(&reduced(drift, "")).unwrap();
+        assert_eq!(brief2.get("protect_specs").get("ref").text(), "HEAD");
+        assert_eq!(brief2.get("protect_specs").get("violations").array().len(), 1);
     }
 }

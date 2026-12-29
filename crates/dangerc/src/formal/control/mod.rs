@@ -1188,7 +1188,6 @@ fn unsettled(job: &Job<'_>, goal: &Goal<'_>, reason: &str) -> Finding {
     finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, next })
 }
 
-#[cfg(test)]
 fn prove(job: &Job<'_>) -> Result<Report, Halt> {
     search(&mut Attempts::new(job)?)
 }
@@ -1492,6 +1491,17 @@ fn named(goal: &Goal<'_>) -> (&'static str, &'static str) {
 /// Runs `danger prove`.
 pub(crate) fn prove_command(args: &[std::ffi::OsString]) -> Result<std::process::ExitCode, String> {
     command::run(args)
+}
+
+/// Checks which declared claims prove using only the program's own declared lemmas
+/// (no saved `.proof` file and no heuristic fact synthesis). Used by lemma ablation
+/// in `danger audit`.
+pub(crate) fn prove_declared_only(module: &str, program: &Program, selected: &[String]) -> Vec<Finding> {
+    let job = Job {
+        search: Effort::None,
+        ..Job::new(module, program, selected, solver::scale(GUESSING * 4))
+    };
+    prove(&job).map_or_else(|_| Vec::new(), |r| r.findings)
 }
 
 /// Whether the induction accepts a claim when no small run may refute it first.

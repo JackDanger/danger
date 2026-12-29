@@ -29,6 +29,13 @@ use smt::{query_named, Obligation};
 
 pub(super) type Lowered<'a> = Result<Lowering<'a>, String>;
 
+/// Checks which declared claims prove via scalar induction using only the program's
+/// declared lemmas. Used by lemma ablation in `danger audit`.
+pub(crate) fn prove_declared_only(module: &str, program: &Program, variants: &[String]) -> Vec<Finding> {
+    let lowered = lower_program_with_variants(program, variants);
+    analyze_with_smt(module, program, Some(&lowered), variants)
+}
+
 /// Every invariant's obligations, grouped by the words they read: a
 /// word for the single-word shape, or its sorted pair for the relational
 /// one. One invariant may carry several obligations: a conjunction of

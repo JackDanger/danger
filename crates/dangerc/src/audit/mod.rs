@@ -2,6 +2,7 @@
 
 pub mod breaks;
 mod gen;
+pub mod lemmas;
 mod mutate;
 pub mod report;
 #[cfg(test)]
@@ -128,6 +129,8 @@ pub struct Audit {
     spares: Vec<Suggestion>,
     lasts: Vec<Suggestion>,
     pub remarks: Vec<Remark>,
+    /// Ablation results for declared `lemma`s (empty when the model has no lemmas or in `--quick` mode).
+    pub lemmas: Vec<lemmas::LemmaAudit>,
     /// Why the original itself could not be audited: `broken`, `refused`, `vacuous` or `undecided`, the
     /// claim, and the reason.
     pub stopped: Option<(String, String, String)>,
@@ -164,6 +167,8 @@ pub struct Request {
     pub variants: Vec<String>,
     pub model: Option<String>,
     pub states: Option<usize>,
+    /// `--protect-specs <git-ref>`: fail if claims/specs were weakened relative to `<git-ref>`.
+    pub protect_specs: Option<String>,
     /// For `danger test`: a quick audit or none, and no claims to add.
     pub quick: bool,
 }
@@ -184,10 +189,11 @@ fn request(args: &[OsString]) -> Result<Request, String> {
         let arg = arg?;
         let mut value = |what: &str| args.next().transpose()?.map(str::to_string).ok_or(format!("{arg} takes {what}"));
         match arg {
-            "--json" | "--brief" => request.json = true,
+            "--json" | "--brief" | "--sarif" => request.json = true,
             "--verbose" | "-v" => request.verbose = true,
             "--variant" => request.variants.push(value("a name")?),
             "--model" => request.model = Some(value("a name")?),
+            "--protect-specs" => request.protect_specs = Some(value("a git ref")?),
             "--max-states" => {
                 let n = value("a positive integer")?;
                 request.states = Some(n.replace('_', "").parse().ok().filter(|&n| n > 0).ok_or(format!("--max-states takes a positive integer, not `{n}`"))?);
@@ -214,8 +220,27 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     }
     let json = args.iter().filter_map(|a| a.to_str()).any(crate::cli::brief::asks_for_json);
     let audited = request(args).and_then(|request| match &request.package {
-        Some(package) => Ok(report::print_all(package, &of_package(package, &request)?)),
-        None => Ok(report::print(&request, &of_file(&request)?)),
+        Some(package) => {
+            if let Some(git_ref) = &request.protect_specs {
+                let pkg = if package.as_os_str().is_empty() { Path::new(".") } else { package.as_path() };
+                let models = crate::cargo::model_modules(pkg)?;
+                let files: Vec<PathBuf> = models.into_iter().map(|(_, f)| f).collect();
+                let check = crate::protect_specs::check_files(&files, git_ref)?;
+                if !check.is_ok() {
+                    return Ok(crate::protect_specs::emit_failure("audit", package, &check, request.json));
+                }
+            }
+            Ok(report::print_all(package, &of_package(package, &request)?))
+        }
+        None => {
+            if let Some(git_ref) = &request.protect_specs {
+                let check = crate::protect_specs::check_file(&request.file, git_ref)?;
+                if !check.is_ok() {
+                    return Ok(crate::protect_specs::emit_failure("audit", &request.file, &check, request.json));
+                }
+            }
+            Ok(report::print(&request, &of_file(&request)?))
+        }
     });
     audited.or_else(|message| {
         report::error(json, &message);
@@ -322,6 +347,9 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
             let claims = beside_labels(source, &audit, labelled, &options);
             confirm(source, &mut audit, claims, &options);
         }
+    }
+    if !request.quick && audit.stopped.is_none() && !source.program.lemmas.is_empty() {
+        audit.lemmas = lemmas::ablate(source, &audit.variants, audit.model.as_deref());
     }
     Ok(audit)
 }

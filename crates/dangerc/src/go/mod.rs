@@ -1715,6 +1715,7 @@ fn make_model_invocation(
         abi: false,
         prod: None,
         check: None,
+        protect_specs: None,
     }
 }
 

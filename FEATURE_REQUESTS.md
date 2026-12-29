@@ -296,6 +296,11 @@ Where one does not hold yet, the gap is a request below.
   helper facts spent its work limit", after 6-17 s and 22 MB, and they name no site that stays
   open. Done when a spec's built-ins prove from its lemmas, or the report names the step and the
   site that are left.
+- **Ablate spec-scoped lemmas and allow semantic strengthening in `--protect-specs`.** `danger audit`
+  ablates top-level `lemma`s (`crates/dangerc/src/audit/lemmas.rs`), not `spec`-scoped `lemma`s or
+  `requires` preconditions; and `--protect-specs` (`crates/dangerc/src/protect_specs.rs`) compares
+  normalized token streams rather than checking SMT implication `new => old`. Done when spec lemmas
+  are ablated and `--protect-specs` accepts provably stronger rewrites of an existing claim.
 
 ### Records and lints
 

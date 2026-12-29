@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+use super::lemmas::LemmaStatus;
 use super::{Audit, Audited, Finding, Request, Status, Suggestion, Taken};
 use crate::cli::quoted;
 
@@ -22,7 +23,10 @@ fn verdict(audit: &Audit) -> (&'static str, u8) {
     let open = |status: Status| audit.findings.iter().any(|f| f.status == status && f.accepted.is_none());
     if !audit.stale.is_empty() {
         ("stale_acceptance", 4)
-    } else if audit.findings.iter().any(is_gap) || audit.remarks.iter().any(|r| r.accepted.is_none()) {
+    } else if audit.findings.iter().any(is_gap)
+        || audit.remarks.iter().any(|r| r.accepted.is_none())
+        || audit.lemmas.iter().any(|l| l.status == LemmaStatus::Redundant && l.accepted.is_none())
+    {
         ("weak", 2)
     } else if open(Status::Undecided) {
         ("undecided", 2)
@@ -269,6 +273,28 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     for remark in audit.remarks.iter().filter(|r| r.accepted.is_none()) {
         println!("\n{file}:{}: `{}`: {}\n  next: {}", remark.line, remark.id, remark.reason, remark.next);
     }
+    for lemma in audit.lemmas.iter().filter(|l| l.status == LemmaStatus::Redundant && l.accepted.is_none()) {
+        println!(
+            "\nRedundant lemma (not load-bearing for any proved claim):\n  {file}:{}: lemma `{}`: {}\n  next: remove `lemma {}` or write `accept {}: \"REASON\";`",
+            lemma.line, lemma.name, lemma.reason, lemma.name, lemma.name
+        );
+    }
+    let load_bearing: Vec<_> = audit.lemmas.iter().filter(|l| l.status == LemmaStatus::LoadBearing).collect();
+    if !load_bearing.is_empty() {
+        println!("\nLoad-bearing lemmas:");
+        for lemma in &load_bearing {
+            println!("  {file}:{}: lemma `{}` (required by: {})", lemma.line, lemma.name, lemma.dependents.join(", "));
+        }
+    }
+    for lemma in audit.lemmas.iter().filter(|l| l.status == LemmaStatus::Redundant && l.accepted.is_some()) {
+        println!(
+            "\naccepted  lemma `{}`  {file}:{}: {}\n  because {}",
+            lemma.name,
+            lemma.line,
+            lemma.reason,
+            lemma.accepted.as_deref().unwrap_or_default()
+        );
+    }
     for f in audit.findings.iter().filter(|f| f.accepted.is_some()) {
         println!("\naccepted  {}  {file}:{}: {}\n  because {}", f.made.id, f.made.line, f.made.what, f.accepted.as_deref().unwrap_or_default());
     }
@@ -305,6 +331,17 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
         if !free.is_empty() {
             let lines: Vec<String> = free.iter().map(u32::to_string).collect();
             println!("No access races with the one at these lines, so its ordering could be `relaxed`: {}", lines.join(", "));
+        }
+        if !audit.lemmas.is_empty() {
+            let lb = audit.lemmas.iter().filter(|l| l.status == LemmaStatus::LoadBearing).count();
+            let red = audit.lemmas.iter().filter(|l| l.status == LemmaStatus::Redundant && l.accepted.is_none()).count();
+            let acc = audit.lemmas.iter().filter(|l| l.status == LemmaStatus::Redundant && l.accepted.is_some()).count();
+            let und = audit.lemmas.iter().filter(|l| l.status == LemmaStatus::Undecided).count();
+            println!(
+                "Lemmas: {lb} load-bearing, {red} redundant{}{}",
+                if acc > 0 { format!(", {acc} accepted") } else { String::new() },
+                if und > 0 { format!(", {und} undecided") } else { String::new() },
+            );
         }
     }
     if request.verbose {
@@ -371,11 +408,29 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         .iter()
         .map(|r| format!("{{\"id\":{},\"line\":{},\"reason\":{},\"accepted\":{},\"next\":{}}}", quoted(&r.id), r.line, quoted(&r.reason), text(&r.accepted), text(&r.accepted.is_none().then(|| r.next.clone()))))
         .collect();
+    let lemmas = audit
+        .lemmas
+        .iter()
+        .map(|l| {
+            let next = (l.status == LemmaStatus::Redundant && l.accepted.is_none())
+                .then(|| format!("remove `lemma {}` or write `accept {}: \"REASON\";`", l.name, l.name));
+            format!(
+                "{{\"name\":{},\"line\":{},\"status\":\"{}\",\"dependents\":{},\"reason\":{},\"accepted\":{},\"next\":{}}}",
+                quoted(&l.name),
+                l.line,
+                l.status.as_str(),
+                list(l.dependents.iter().map(|d| quoted(d)).collect()),
+                quoted(&l.reason),
+                text(&l.accepted),
+                text(&next),
+            )
+        })
+        .collect();
     let stopped = audit.stopped.as_ref().map_or("null".to_string(), |(how, claim, why)| {
         format!("{{\"status\":{},\"claim\":{},\"reason\":{},\"next\":{}}}", quoted(how), quoted(claim), quoted(why), quoted(&format!("run `{}` and fix that first", command(request, audit, "check"))))
     });
     format!(
-        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
+        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"lemmas\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
         quoted(&request.file.to_string_lossy()),
         list(audit.variants.iter().map(|v| quoted(v)).collect()),
         text(&audit.model),
@@ -383,6 +438,7 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         audit.cut.is_none() && audit.stopped.is_none(),
         list(findings),
         list(remarks),
+        list(lemmas),
         list(audit.stale.iter().map(|(id, line, why)| format!("{{\"id\":{},\"line\":{line},\"reason\":{}}}", quoted(id), quoted(why))).collect()),
         audit.build_seconds + audit.run_seconds,
     )

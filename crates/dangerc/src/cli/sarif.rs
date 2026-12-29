@@ -45,6 +45,8 @@ pub(crate) fn render(report: &str) -> String {
         ("danger/claim-accepted", "Accepted gap", "An undecided claim is explicitly accepted in source."),
         ("danger/audit-break", "Uncovered audit break", "An intentional program break was not caught by any claim."),
         ("danger/audit-mutant", "Surviving mutation", "A mutated program still satisfied all claims."),
+        ("danger/redundant-lemma", "Redundant lemma", "A declared lemma is not load-bearing for any proved claim."),
+        ("danger/spec-drift", "Protected specification weakened", "A protected claim, lemma, expect, or accept was weakened or removed relative to the git baseline."),
         ("danger/model-warning", "Model warning", "A model-level soundness or vacuity warning."),
         ("danger/proof-error", "Proof or audit error", "A proof obligation or static AnTT proof audit failed."),
     ];
@@ -174,6 +176,34 @@ fn collect(node: &Json, fallback_file: Option<&str>, out: &mut Summary) {
         }
     }
 
+    for lemma in node.get("lemmas").array() {
+        if lemma.get("status").str() == Some("redundant") && lemma.get("accepted").is_null() {
+            let name = lemma.get("name").str().unwrap_or("lemma");
+            let reason = lemma.get("reason").str().unwrap_or("not load-bearing");
+            out.results.push(ResultItem {
+                rule: "danger/redundant-lemma",
+                level: "warning",
+                message: format!("redundant lemma `{name}`: {reason}"),
+                file: file.map(str::to_owned),
+                line: line_of(lemma.get("line")),
+            });
+        }
+    }
+
+    for drift in node.get("protect_specs").get("violations").array() {
+        let kind = drift.get("kind").str().unwrap_or("spec_drift");
+        let reason = drift.get("reason").str().unwrap_or("protected specification changed");
+        let drift_file = drift.get("file").str().or(file).map(str::to_owned);
+        out.broken += 1;
+        out.results.push(ResultItem {
+            rule: "danger/spec-drift",
+            level: "error",
+            message: format!("[{kind}] {reason}"),
+            file: drift_file,
+            line: line_of(drift.get("line")),
+        });
+    }
+
     for mutant in node.get("mutants").array() {
         let m_out = mutant.get("outcome").str().unwrap_or("");
         if !matches!(m_out, "killed" | "equivalent" | "invalid" | "") {
@@ -244,5 +274,24 @@ mod tests {
         assert_eq!(results[2].get("ruleId").str(), Some("danger/model-warning"));
         assert_eq!(run.get("properties").get("settled"), &Json::Number(1.0));
         assert_eq!(run.get("properties").get("broken"), &Json::Number(1.0));
+    }
+
+    #[test]
+    fn renders_sarif_for_redundant_lemmas_and_spec_drift() {
+        let audit_report = r#"{"version":1,"command":"audit","file":"m.dg","outcome":"weak","exit_code":2,"lemmas":[{"name":"l_extra","line":5,"status":"redundant","dependents":[],"reason":"still proves","accepted":null,"next":"remove"},{"name":"l_used","line":4,"status":"load_bearing","dependents":["safe"],"reason":"required","accepted":null,"next":null}]}"#;
+        let sarif = render(audit_report);
+        let parsed = Json::parse(&sarif).expect("valid SARIF");
+        let results = parsed.get("runs").array()[0].get("results").array();
+        assert_eq!(results.len(), 1, "{sarif}");
+        assert_eq!(results[0].get("ruleId").str(), Some("danger/redundant-lemma"));
+        assert_eq!(results[0].get("level").str(), Some("warning"));
+
+        let drift_report = r#"{"version":1,"command":"check","file":"m.dg","outcome":"spec_drift","exit_code":1,"protect_specs":{"ref":"HEAD","ok":false,"violations":[{"kind":"removed_invariant","id":"safe","file":"m.dg","line":null,"reason":"invariant `safe` was removed relative to `HEAD`","next":"restore"}]}}"#;
+        let sarif2 = render(drift_report);
+        let parsed2 = Json::parse(&sarif2).expect("valid SARIF");
+        let results2 = parsed2.get("runs").array()[0].get("results").array();
+        assert_eq!(results2.len(), 1, "{sarif2}");
+        assert_eq!(results2[0].get("ruleId").str(), Some("danger/spec-drift"));
+        assert_eq!(results2[0].get("level").str(), Some("error"));
     }
 }

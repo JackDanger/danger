@@ -54,6 +54,7 @@ mod single_slot;
 mod ops;
 mod parser;
 mod positions;
+mod protect_specs;
 mod quick;
 mod scopes;
 mod search;
@@ -112,6 +113,8 @@ struct Invocation {
     optimize: bool,
     prove: bool,
     strict: bool,
+    /// `--protect-specs <git-ref>`: fail if claims/specs were weakened relative to `<git-ref>`.
+    protect_specs: Option<String>,
     /// `danger emit --functions`: the program's own Rust items alone.
     functions: bool,
     /// `danger emit --records rust|cpp`: the layout of every `record`, for code outside Danger.
@@ -223,6 +226,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         optimize: false,
         prove: false,
         strict: false,
+        protect_specs: None,
         functions: false,
         records: None,
         namespace: None,
@@ -311,6 +315,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--optimize" | "--synthesize-orderings" => invocation.optimize = true,
             "--prove" => invocation.prove = true,
             "--strict" => invocation.strict = true,
+            "--protect-specs" => {
+                invocation.protect_specs = Some(args.next().ok_or("--protect-specs takes a git ref")?);
+            }
             "--" => invocation.passthrough.extend(args.by_ref()),
             other => {
                 return Err(format!("unknown option `{other}`. See `danger {} --help`.",invocation.command))
@@ -814,6 +821,15 @@ impl Source {
 
 /// `danger build`, `danger run`, `danger check`, and `danger test` of a Cargo package.
 fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
+    if let Some(git_ref) = &invocation.protect_specs {
+        let pkg = manifest.parent().unwrap_or(Path::new("."));
+        let models = cargo::model_modules(pkg)?;
+        let files: Vec<PathBuf> = models.into_iter().map(|(_, f)| f).collect();
+        let check = protect_specs::check_files(&files, git_ref)?;
+        if !check.is_ok() {
+            return Ok(protect_specs::emit_failure(&invocation.command, &manifest, &check, invocation.json));
+        }
+    }
     match invocation.command.as_str() {
         "check" => return cargo::check(invocation, &manifest),
         "test" => return suite::cargo(invocation, manifest),
@@ -1232,6 +1248,12 @@ fn drive() -> Result<ExitCode, String> {
 }
 
 fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
+    if let Some(git_ref) = &invocation.protect_specs {
+        let check = protect_specs::check_file(file, git_ref)?;
+        if !check.is_ok() {
+            return Ok(protect_specs::emit_failure(&invocation.command, file, &check, invocation.json));
+        }
+    }
     let source = Source::load(file)?;
     // The local explorer looks for a bug before it waits for a proof.
     let searches_first = invocation.prove && invocation.command == "check"

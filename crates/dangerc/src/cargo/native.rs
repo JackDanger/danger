@@ -168,7 +168,7 @@ fn danger_options(
             "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
             | "--target-cpu" | "--output" | "--features" | "--variant" | "--model" | "--module"
             | "--spec" | "--explorer" | "--trace" | "--max-states" | "--edition" | "--arch"
-            | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--check" => {
+            | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--check" | "--protect-specs" => {
                 let value = inline
                     .map(OsString::from)
                     .or_else(|| iter.next())
@@ -218,6 +218,7 @@ fn danger_options(
             | "--watch"
             | "--json"
             | "--brief"
+            | "--sarif"
             | "--fine"
             | "--optimize"
             | "--synthesize-orderings"

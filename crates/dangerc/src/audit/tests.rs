@@ -300,6 +300,46 @@ fn a_variant_that_no_expectation_runs_is_reported() {
     assert_eq!(remarks_of(text), [("untried".to_string(), 2)]);
 }
 
+#[test]
+fn lemma_ablation_separates_load_bearing_from_redundant_lemmas() {
+    let dir = Dir::new("lemma_ablation");
+    let model = r#"
+shared y: u8 = 0;
+
+lemma y_even: (y & 1) == 0;
+lemma y_redundant: y <= 255;
+invariant y_bounded: y <= 254;
+
+proc bounded {
+    loop {
+        if load y >= 250 { break; }
+        fetch y += 2;
+    }
+}
+
+expect [] => pass;
+"#;
+    let src = source(&dir.0, "lemma_ablation", model);
+    let results = lemmas::ablate(&src, &[], None);
+    assert_eq!(results.len(), 2, "{results:?}");
+
+    let even = results.iter().find(|r| r.name == "y_even").expect("y_even result");
+    assert_eq!(even.status, lemmas::LemmaStatus::LoadBearing, "{even:?}");
+    assert!(even.dependents.iter().any(|d| d == "y_bounded"), "{even:?}");
+
+    let redundant = results.iter().find(|r| r.name == "y_redundant").expect("y_redundant result");
+    assert_eq!(redundant.status, lemmas::LemmaStatus::Redundant, "{redundant:?}");
+    assert!(redundant.dependents.is_empty(), "{redundant:?}");
+}
+
+#[test]
+fn lemma_ablation_returns_empty_for_models_without_lemmas() {
+    let dir = Dir::new("no_lemmas");
+    let model = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant small: x <= 1;\nexpect [] => pass;\n";
+    let src = source(&dir.0, "no_lemmas", model);
+    assert!(lemmas::ablate(&src, &[], None).is_empty());
+}
+
 /// Slow, so it runs only when asked: `DANGER_AUDIT_FILES="a.dg b.dg" cargo test -- --ignored`.
 #[test]
 #[ignore = "checks one program for each break of each file named in DANGER_AUDIT_FILES"]

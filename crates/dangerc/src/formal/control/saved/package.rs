@@ -21,6 +21,7 @@ pub struct Request {
     pub folder: PathBuf,
     pub check: bool,
     pub fresh: bool,
+    pub protect_specs: Option<String>,
     pub json: bool,
 }
 
@@ -101,6 +102,9 @@ fn prove(request: &Request, case: &Case) -> (u8, String) {
     command.arg("prove").arg(&case.file).arg("--json");
     command.args(case.variants.iter().flat_map(|v| ["--variant", v]));
     command.args(case.spec.iter().flat_map(|s| ["--spec", s]));
+    if let Some(git_ref) = &request.protect_specs {
+        command.args(["--protect-specs", git_ref]);
+    }
     command.args(request.check.then_some("--check")).args(request.fresh.then_some("--fresh"));
     match danger_rt::lifeline::output(&mut command) {
         Err(e) => (INVALID, error(&format!("cannot start danger: {e}"))),

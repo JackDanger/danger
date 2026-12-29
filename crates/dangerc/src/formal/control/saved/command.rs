@@ -19,7 +19,7 @@ use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--json | --brief], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--json | --brief]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--json | --brief | --sarif]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -49,6 +49,7 @@ struct Request {
     /// as well.
     only: Vec<String>,
     assume: Vec<String>,
+    protect_specs: Option<String>,
     json: bool,
     /// The work that may go into the suggested facts before the whole search starts from them.
     offering: u64,
@@ -77,11 +78,29 @@ pub fn check_line(path: &Path, variants: &[String], model: Option<&str>) -> Stri
 /// The request for every model of a folder, if the arguments are one.
 fn every(args: &[OsString]) -> Option<package::Request> {
     let has = |name: &str| args.iter().any(|a| a == name);
-    let (options, paths): (Vec<_>, Vec<_>) = args.iter().partition(|a| a.as_encoded_bytes().starts_with(b"-"));
-    let known = options.iter().all(|o| ["--check", "--fresh", "--json", "--brief"].iter().any(|k| *o == k));
+    let mut protect_specs = None;
+    let mut paths = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.to_str()?;
+        match s {
+            "--check" | "--fresh" | "--json" | "--brief" | "--sarif" => {}
+            "--protect-specs" => {
+                protect_specs = Some(iter.next()?.to_str()?.to_owned());
+            }
+            _ if s.starts_with('-') => return None,
+            _ => paths.push(arg),
+        }
+    }
     let [path] = paths[..] else { return None };
-    let folder = package::folder(Path::new(path)).filter(|_| known && !(has("--check") && has("--fresh")))?;
-    Some(package::Request { folder, check: has("--check"), fresh: has("--fresh"), json: has("--json") || has("--brief") })
+    let folder = package::folder(Path::new(path)).filter(|_| !(has("--check") && has("--fresh")))?;
+    Some(package::Request {
+        folder,
+        check: has("--check"),
+        fresh: has("--fresh"),
+        protect_specs,
+        json: has("--json") || has("--brief") || has("--sarif"),
+    })
 }
 
 fn parse(args: &[OsString]) -> Result<Request, String> {
@@ -106,7 +125,8 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             "--no-split" => out.no_split = true,
             "--only" => out.only.push(value("a claim")?),
             "--assume" => out.assume.push(value("a lemma")?),
-            "--json" | "--brief" => out.json = true,
+            "--protect-specs" => out.protect_specs = Some(value("a git ref")?),
+            "--json" | "--brief" | "--sarif" => out.json = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option `{arg}`. {USAGE}")),
             _ if out.file.as_os_str().is_empty() => out.file = PathBuf::from(arg),
             _ => return Err(format!("one file at a time. {USAGE}")),
@@ -213,7 +233,19 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let mut settled = None;
     let (json, answer) = match parse(args) {
         Err(why) => (args.iter().filter_map(|a| a.to_str()).any(brief::asks_for_json), Err(why)),
-        Ok(request) => (request.json, answer(&request, &format!("{args:?}"), &mut settled)),
+        Ok(request) => {
+            if let Some(git_ref) = &request.protect_specs {
+                match crate::protect_specs::check_file(&request.file, git_ref) {
+                    Ok(rep) if !rep.is_ok() => {
+                        return Ok(crate::protect_specs::emit_failure("prove", &request.file, &rep, request.json));
+                    }
+                    Ok(_) => (request.json, answer(&request, &format!("{args:?}"), &mut settled)),
+                    Err(why) => (request.json, Err(why)),
+                }
+            } else {
+                (request.json, answer(&request, &format!("{args:?}"), &mut settled))
+            }
+        }
     };
     if let Some(said) = settled.as_mut().and_then(|s| s.said.take()) {
         say(json, &said);
