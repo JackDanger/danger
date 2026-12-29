@@ -430,12 +430,24 @@ pub(super) fn scan_cow_unsized_trait_impls(
             continue;
         }
         let raw_body = &tokens.text[tokens.list[body_open].end..tokens.list[body_close].start];
+        let body = if let Some(pos) = raw_body.find("self.as_ref().") {
+            let tail = &raw_body[pos + "self.as_ref().".len()..];
+            let end = tail.find('\n').unwrap_or(tail.len());
+            let call = tail[..end].trim();
+            let prefix = &raw_body[..pos];
+            let suffix = &tail[end..];
+            format!(
+                "{prefix}match self {{ Cow::Borrowed(v) => v.{call}, Cow::Owned(v) => v.{call} }}{suffix}"
+            )
+        } else {
+            raw_body.to_string()
+        };
         let impl_generics = lt_param.map(|lt| format!("<{lt}>")).unwrap_or_default();
         let mut companion = String::new();
         for unsized_ty in ["str", "[u8]"] {
             if text.contains(&format!("{trait_name} for {unsized_ty}")) {
                 companion.push_str(&format!(
-                    "\n\nimpl{impl_generics} {trait_name} for Cow<{cow_lt}, {unsized_ty}> {{{raw_body}}}"
+                    "\n\nimpl{impl_generics} {trait_name} for Cow<{cow_lt}, {unsized_ty}> {{{body}}}"
                 ));
             }
         }
