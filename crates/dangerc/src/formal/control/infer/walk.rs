@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::super::eval::{Reading, State};
 use super::super::facts::{reads, unknown, view, Row, View};
-use super::super::solver::Halt;
+use super::super::solver::{tracing, Halt};
 use super::super::steps::Transition;
 use super::super::term::{Known, Memo, Scalar, Sort, Value, T};
 use super::states::States;
@@ -72,6 +72,15 @@ fn leaves(now: &View, v: &View, state: &State) -> Vec<Option<T>> {
 impl Search<'_, '_> {
     /// Walks at random from initial states, and keeps every state and any claim that one violates.
     pub(super) fn walk(&mut self, steps: usize, failures: &mut BTreeMap<usize, Failure>) -> Result<(), Halt> {
+        let started = tracing().then(std::time::Instant::now);
+        let walked = self.stroll(steps, failures);
+        if let Some(started) = started {
+            eprintln!("danger prove: walk of {steps} runs, {} states, {} claims fail, {:.0} ms", self.reached.len(), failures.len(), started.elapsed().as_secs_f64() * 1e3);
+        }
+        walked
+    }
+
+    fn stroll(&mut self, steps: usize, failures: &mut BTreeMap<usize, Failure>) -> Result<(), Halt> {
         let system = self.system;
         let mut claims = Vec::new();
         for (g, goal) in self.goals.iter().enumerate().filter(|(_, g)| !g.step) {

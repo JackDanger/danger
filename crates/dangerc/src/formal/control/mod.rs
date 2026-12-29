@@ -903,6 +903,10 @@ impl<'t, 'j> Attempts<'t, 'j> {
                     continue;
                 }
             };
+            // It looks at no runs, so the attempts after it say more of a claim that fails.
+            if tried.missed > 0 && matches!(plan.source, Source::Given(_)) {
+                continue;
+            }
             let done = tried.missed == 0 || tried.over;
             // On a tie, the attempt that found more real runs breaking a claim says more: an
             // attempt with the author's lemmas alone runs first and knows of none.
