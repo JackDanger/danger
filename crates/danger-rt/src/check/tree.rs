@@ -304,9 +304,10 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    /// A tree for rows a little wider than `width`, or more where its leaves come to a power of two.
+    /// A tree for rows of `width` words, or more where its leaves come to a power of two. Rows that
+    /// fit one leaf need no node, and `widen` makes room for a longer one.
     pub fn new(width: usize, may_take: fn(u64) -> bool) -> Self {
-        let leaves = (width + width / 8 + 2).div_ceil(LEAF).next_power_of_two().max(2);
+        let leaves = (width + 1).div_ceil(LEAF).next_power_of_two();
         Tree { leaves, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), may_take }
     }
 
@@ -558,8 +559,14 @@ mod tests {
 
     #[test]
     fn a_tree_that_grows_wider_keeps_its_rows_and_the_shapes_made_before() {
-        let mut tree = Tree::new(20, |_| true);
-        let rows: Vec<_> = (0..40).map(|seed| row(seed, 20 + seed as usize % 12)).collect();
+        for narrow in [true, false] {
+            grows_wider(narrow);
+        }
+    }
+
+    fn grows_wider(narrow: bool) {
+        let mut tree = Tree::new(if narrow { 3 } else { 20 }, |_| true);
+        let rows: Vec<_> = (0..40).map(|seed| if narrow { vec![seed; 1 + seed as usize % 3] } else { row(seed, 20 + seed as usize % 11) }).collect();
         let (kept, late) = rows.split_at(20);
         let roots: Vec<u32> = kept.iter().map(|r| { let shape = tree.shape(r, None).unwrap().0; tree.finish(shape).unwrap() }).collect();
         // One of a row that is kept, which has all its numbers, and one of a row that is new.

@@ -1429,11 +1429,13 @@ impl Witnessed {
     }
 }
 
-/// What a thread asks of each step: the invariants and the guards not yet seen of its state, and
-/// the refinements and transitions of both its states.
+/// What a thread asks of each step: the invariants, the guards not yet seen and the two sides of the
+/// liveness properties of its state, and the refinements and transitions of both its states.
 pub(crate) struct Ask<'a, S> {
     invariants: &'a [Invariant<S>],
     refinements: &'a [Box<dyn Refinement<S>>],
+    properties: &'a [LeadsTo<S>],
+    persistence: &'a [Invariant<S>],
     antecedents: &'a [Invariant<S>],
     witnessed: &'a Witnessed,
 }
@@ -1451,6 +1453,8 @@ impl<S> Copy for Ask<'_, S> {}
 #[derive(Clone, Copy)]
 pub(crate) struct Judged {
     allowed: bool,
+    /// What `sides` gives for a state that may be new.
+    sides: Option<u64>,
     holds: u64,
     answered: u64,
 }
@@ -1466,9 +1470,10 @@ impl Judged {
     }
 }
 
-fn judge<S>(claims: Ask<'_, S>, from: &S, state: &S) -> Judged {
+fn judge<S>(claims: Ask<'_, S>, from: &S, state: &S, may_be_new: bool) -> Judged {
     let allowed = claims.refinements.iter().all(|r| matches!(ask(r.noun(), r.name(), || r.check_step(from, state)), Ok(Ok(()))));
-    let mut judged = Judged { allowed, holds: 0, answered: 0 };
+    let sides = if may_be_new { sides(claims.properties, claims.persistence, state) } else { None };
+    let mut judged = Judged { allowed, sides, holds: 0, answered: 0 };
     for (k, invariant) in claims.invariants.iter().enumerate() {
         if let Ok(holds) = ask("invariant", &invariant.name, || (invariant.holds)(state)) {
             judged.answered |= 1 << k;
@@ -1476,6 +1481,22 @@ fn judge<S>(claims: Ask<'_, S>, from: &S, state: &S) -> Judged {
         }
     }
     judged
+}
+
+/// Whether both sides of every property fit a word, as [`sides`] writes them.
+fn sides_fit(properties: usize, persistence: usize) -> bool {
+    2 * properties + persistence <= 64
+}
+
+/// Both sides of each property in a state, and then what is to hold for ever, from the low bit up.
+/// None if one of them panics, or if there are too many.
+fn sides<S>(properties: &[LeadsTo<S>], persistence: &[Invariant<S>], state: &S) -> Option<u64> {
+    if !sides_fit(properties.len(), persistence.len()) {
+        return None;
+    }
+    let both = properties.iter().flat_map(|property| [(&property.name, &property.p), (&property.name, &property.q)]);
+    let all = both.chain(persistence.iter().map(|property| (&property.name, &property.holds)));
+    all.enumerate().try_fold(0, |bits, (k, (name, holds))| Some(bits | u64::from(ask("property", name, || holds(state)).ok()?) << k))
 }
 
 pub(crate) struct Event<S> {
@@ -1604,11 +1625,11 @@ fn ran<M: Model>(
             }
         }
     };
+    let may_be_new = !hand.whole || shape.as_ref().is_none_or(|shape| shape.root().is_none());
     let judged = claims.map(|claims| {
         claims.witnessed.note(claims.antecedents, &*next);
-        judge(claims, state, &next)
+        judge(claims, state, &next, may_be_new)
     });
-    let may_be_new = !hand.whole || shape.as_ref().is_none_or(|shape| shape.root().is_none());
     let next = (hand.states && may_be_new || judged.is_none() || shape.is_none()).then(|| Box::new(next.into_owned()));
     Ran { next, raw, judged, prints, shape, sender, spurious }
 }
@@ -1831,7 +1852,7 @@ impl<M: Model> Explorer<M> {
             symmetry: &self.symmetry,
             processes: self.processes,
             raw: !self.symmetry.is_none() && !self.refinements.is_empty(),
-            states: self.liveness.is_some(),
+            states: !sides_fit(self.properties.len(), self.persistence.len()),
             here: !self.constraints.is_empty() || !self.refinements.is_empty() && !self.judges(),
             whole: self.rows.as_ref().is_some_and(|kept| kept.roots.len() == self.history.len()),
         }
@@ -1876,18 +1897,19 @@ impl<M: Model> Explorer<M> {
         };
         if threads <= 1 || end - first < 2 * SHARE {
             let invariants = judges.then(M::invariants);
-            let ask = invariants.as_deref().map(|invariants| Ask { invariants, refinements: &self.refinements, antecedents: &self.antecedents, witnessed: &self.witnessed });
+            let ask = invariants.as_deref().map(|invariants| Ask { invariants, refinements: &self.refinements, properties: &self.properties, persistence: &self.persistence, antecedents: &self.antecedents, witnessed: &self.witnessed });
             return Ok((first..end).map(|id| one(id, ask)).collect());
         }
         // This thread takes a share too, so the pool has one thread fewer.
         let pool = self.pool.get_or_init(|| pool::Pool::new(threads - 1));
         let next = std::sync::atomic::AtomicUsize::new(first);
         let done: std::sync::Mutex<Vec<Shared<M::State>>> = std::sync::Mutex::new(Vec::new());
-        let witnessed = &self.witnessed;
+        let (witnessed, live) = (&self.witnessed, self.liveness.is_some());
         let share = || {
             let invariants = judges.then(M::invariants);
+            let (properties, persistence) = if judges && live { (M::properties(), M::persistence()) } else { Default::default() };
             let (refinements, antecedents) = if judges { (M::refinements(), M::antecedents()) } else { Default::default() };
-            let ask = invariants.as_deref().map(|invariants| Ask { invariants, refinements: &refinements, antecedents: &antecedents, witnessed });
+            let ask = invariants.as_deref().map(|invariants| Ask { invariants, refinements: &refinements, properties: &properties, persistence: &persistence, antecedents: &antecedents, witnessed });
             let mut mine = Vec::new();
             loop {
                 let from = next.fetch_add(SHARE, std::sync::atomic::Ordering::Relaxed);
@@ -1957,6 +1979,20 @@ impl<M: Model> Explorer<M> {
             live.persistent[k].push(ask("property", &property.name, || (property.holds)(state))?);
         }
         Ok(())
+    }
+
+    /// The same, from what a thread found with [`sides`].
+    fn record_sides(&mut self, sides: u64) {
+        let Some(live) = &mut self.liveness else { return };
+        let n = live.p.len();
+        let bit = |k: usize| sides >> k & 1 == 1;
+        for k in 0..n {
+            live.p[k].push(bit(2 * k));
+            live.q[k].push(bit(2 * k + 1));
+        }
+        for (k, flags) in live.persistent.iter_mut().enumerate() {
+            flags.push(bit(2 * n + k));
+        }
     }
 
     fn unanswered(&mut self, why: &Unanswered, at: usize, last: Option<LastStep>) -> io::Result<()> {
@@ -2410,10 +2446,13 @@ impl<M: Model> Explorer<M> {
                                 }
                                 let id = self.admit(fp, fp2, current, pid, choice)?;
                                 let clean = judged.is_some_and(|judged| judged.clean(&self.asked_invariants));
-                                if next.is_none() && (self.liveness.is_some() || !clean) {
+                                let sides = judged.and_then(|judged| judged.sides).filter(|_| self.liveness.is_some());
+                                if next.is_none() && (self.liveness.is_some() && sides.is_none() || !clean) {
                                     next = Some(self.stepped(current, pid, choice));
                                 }
-                                if let Some(next) = &next {
+                                if let Some(sides) = sides {
+                                    self.record_sides(sides);
+                                } else if let Some(next) = &next {
                                     if let Err(why) = self.record_properties(next) {
                                         self.unanswered(&why, id, None)?;
                                         return Ok(Verdict::Fail);

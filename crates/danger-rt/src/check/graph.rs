@@ -15,6 +15,8 @@ use std::rc::Rc;
 
 const PAGE: usize = 2048;
 const EDGE_BYTES: usize = 13;
+/// Pages read back that stay whatever their size.
+const FEWEST: usize = 8;
 
 // Truth values are dense in discovery order, independent of the number
 // of edges or of the maximum numeric value a state may contain.
@@ -240,6 +242,32 @@ impl Row {
     }
 }
 
+/// Pages read back from disk, the first read the first to go. A walk of the graph depth first comes
+/// back to a page many times, so they take as much memory as the pages that wait to be written.
+#[derive(Default)]
+struct Cache {
+    /// By the page's number, once any was read.
+    pages: Vec<Option<Rc<Page>>>,
+    order: VecDeque<usize>,
+    bytes: usize,
+    most: usize,
+}
+
+impl Cache {
+    fn keep(&mut self, index: usize, page: &Rc<Page>) {
+        if self.pages.len() <= index {
+            self.pages.resize(index + 1, None);
+        }
+        self.bytes += page.bytes();
+        while self.bytes > self.most && self.order.len() >= FEWEST {
+            let first = self.order.pop_front().expect("a page to forget");
+            self.bytes -= self.pages[first].take().map_or(0, |page| page.bytes());
+        }
+        self.pages[index] = Some(Rc::clone(page));
+        self.order.push_back(index);
+    }
+}
+
 /// A prefix of immutable pages on disk and a tail in memory. Only complete
 /// pages are written. No graph read occurs until the last state is expanded.
 #[derive(Default)]
@@ -254,7 +282,7 @@ pub(super) struct Graph {
     resident: usize,
     disk: Option<File>,
     index: Vec<(u64, usize)>,
-    cache: RefCell<VecDeque<(usize, Rc<Page>)>>,
+    cache: RefCell<Cache>,
 }
 
 impl Graph {
@@ -364,6 +392,7 @@ impl Graph {
             *off += start;
         }
         self.resident = 0;
+        self.cache.get_mut().most = history.snapshot_bytes() / 2;
         Ok(())
     }
 
@@ -371,8 +400,7 @@ impl Graph {
         if index >= self.index.len() {
             return self.hot.get(index - self.index.len()).cloned().ok_or_else(invalid);
         }
-        let mut cache = self.cache.borrow_mut();
-        if let Some((_, page)) = cache.iter().find(|(i, _)| *i == index) {
+        if let Some(Some(page)) = self.cache.borrow().pages.get(index) {
             return Ok(Rc::clone(page));
         }
         let (off, size) = self.index[index];
@@ -389,10 +417,7 @@ impl Graph {
                 return Err(invalid());
             }
         }
-        if cache.len() == 8 {
-            cache.pop_back();
-        }
-        cache.push_front((index, Rc::clone(&page)));
+        self.cache.borrow_mut().keep(index, &page);
         Ok(page)
     }
 
@@ -581,7 +606,7 @@ mod tests {
             assert_eq!(graph.row(i).unwrap().iter().collect::<Vec<_>>(), rows[i]);
         }
         graph.disk.as_ref().unwrap().set_len(0).unwrap();
-        graph.cache.borrow_mut().clear();
+        *graph.cache.borrow_mut() = Cache::default();
         assert!(graph.row(0).is_err());
         assert!(Components::new(&graph, &|_| true).next_cycle().is_err());
     }
