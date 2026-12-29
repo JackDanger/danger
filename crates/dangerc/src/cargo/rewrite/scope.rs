@@ -172,9 +172,7 @@ impl Scope {
 
     fn extend_direct_candidates(&self, kind: MacroKind, name: &str, found: &mut Vec<(usize, Found)>) {
         for (distance, package) in self.reach.values().flatten() {
-            if *distance == 0 {
-                self.push_package_candidates(package, 1, kind, name, found);
-            }
+            self.push_package_candidates(package, distance + 1, kind, name, found);
         }
     }
 
