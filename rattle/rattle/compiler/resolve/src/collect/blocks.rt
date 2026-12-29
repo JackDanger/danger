@@ -21,7 +21,10 @@ use crate::resolver::variables_near_items;
 use base::{ItemId, Span};
 use expansion::Origins;
 use std::collections::BTreeMap;
-use syntax::{Body, Expr, File, Generic, GenericKind, InnerItem, Item, ItemKind, ParsedFile};
+use syntax::{
+    Body, Bound, Expr, File, Generic, GenericArgument, GenericKind, InnerItem, Item, ItemKind,
+    ParsedFile, Path, Predicate, SegmentArguments, TypeKind,
+};
 use types::{FullName, Visibility};
 
 /// The blocks of one body that have items, in the order that they start.
@@ -197,6 +200,187 @@ pub(crate) fn parse_hoisted(
             Error::Syntax(error),
         )),
         None => Ok((file, Origins::after(offset))),
+    }
+}
+
+fn index_trait_arg<'a>(path: Path<'a>) -> Option<&'a str> {
+    let segments = path.segments();
+    if segments.is_empty() {
+        return None;
+    }
+    let last = segments.element(segments.len() - 1);
+    if last.name().as_str() != "Index" {
+        return None;
+    }
+    let SegmentArguments::Angle(args) = last.arguments() else {
+        return None;
+    };
+    if args.len() != 1 {
+        return None;
+    }
+    let GenericArgument::Type(arg_ty) = args.element(0) else {
+        return None;
+    };
+    let TypeKind::Path(arg_path) = arg_ty.kind() else {
+        return None;
+    };
+    if arg_path.qualifier().is_some() || arg_path.segments().len() != 1 {
+        return None;
+    }
+    let arg_seg = arg_path.segments().element(0);
+    if !matches!(arg_seg.arguments(), SegmentArguments::None) {
+        return None;
+    }
+    Some(arg_seg.name().as_str())
+}
+
+pub(crate) fn is_forwarding_index_impl(it: syntax::Impl<'_>) -> bool {
+    let Some(trait_path) = it.trait_path() else {
+        return false;
+    };
+    let Some(idx_param) = index_trait_arg(trait_path) else {
+        return false;
+    };
+    let mut is_generic_param = false;
+    for i in 0..it.generics().len() {
+        let g = it.generics().element(i);
+        if matches!(g.kind(), GenericKind::Type { .. }) && g.name().as_str() == idx_param {
+            is_generic_param = true;
+            break;
+        }
+    }
+    if !is_generic_param {
+        return false;
+    }
+    let mut has_pred = false;
+    for i in 0..it.predicates().len() {
+        if let Predicate::Bounded { bounds, .. } = it.predicates().element(i) {
+            for j in 0..bounds.len() {
+                if let Bound::Trait {
+                    is_optional: false,
+                    path,
+                    ..
+                } = bounds.element(j)
+                    && index_trait_arg(path) == Some(idx_param)
+                {
+                    has_pred = true;
+                }
+            }
+        }
+    }
+    if !has_pred {
+        return false;
+    }
+    let mut has_output = false;
+    let mut has_index_fn = false;
+    for i in 0..it.members().len() {
+        match it.members().element(i).kind() {
+            ItemKind::TypeAlias {
+                name,
+                ty: Some(ty),
+                ..
+            } if name.as_str() == "Output" => {
+                if let TypeKind::Path(p) = ty.kind()
+                    && let Some(qual) = p.qualifier()
+                    && let Some(as_trait) = qual.as_trait()
+                    && index_trait_arg(as_trait) == Some(idx_param)
+                    && p.segments().len() == 1
+                    && p.segments().element(0).name().as_str() == "Output"
+                {
+                    has_output = true;
+                }
+            }
+            ItemKind::Function(func) if func.name().as_str() == "index" && func.result().is_some() => {
+                has_index_fn = true;
+            }
+            _ => {}
+        }
+    }
+    has_output && has_index_fn
+}
+
+pub(crate) fn parse_index_slice_twin(item: Item<'_>) -> Outcome<(ParsedFile, Origins)> {
+    let start = item.span().start();
+    let ItemKind::Impl(it) = item.kind() else {
+        return Err((item.span(), Error::Internal));
+    };
+    let Some(trait_path) = it.trait_path() else {
+        return Err((item.span(), Error::Internal));
+    };
+    let Some(idx_param) = index_trait_arg(trait_path) else {
+        return Err((item.span(), Error::Internal));
+    };
+    let replacement_trait = format!("::core::ops::IndexSlice<{idx_param}>");
+    let mut edits: Vec<(Span, String)> = Vec::new();
+    edits.push((trait_path.span(), replacement_trait.clone()));
+    for i in 0..it.predicates().len() {
+        if let Predicate::Bounded { bounds, .. } = it.predicates().element(i) {
+            for j in 0..bounds.len() {
+                if let Bound::Trait {
+                    is_optional: false,
+                    path,
+                    ..
+                } = bounds.element(j)
+                    && index_trait_arg(path) == Some(idx_param)
+                {
+                    edits.push((path.span(), replacement_trait.clone()));
+                }
+            }
+        }
+    }
+    for i in 0..it.members().len() {
+        match it.members().element(i).kind() {
+            ItemKind::TypeAlias {
+                name,
+                ty: Some(ty),
+                ..
+            } if name.as_str() == "Output" => {
+                edits.push((name.span(), "Elem".to_string()));
+                if let TypeKind::Path(p) = ty.kind()
+                    && let Some(qual) = p.qualifier()
+                    && let Some(as_trait) = qual.as_trait()
+                    && index_trait_arg(as_trait) == Some(idx_param)
+                {
+                    edits.push((as_trait.span(), replacement_trait.clone()));
+                    edits.push((p.segments().element(0).name().span(), "Elem".to_string()));
+                }
+            }
+            ItemKind::Function(func) if func.name().as_str() == "index" => {
+                if let Some(res) = func.result() {
+                    edits.push((res.span(), "&[Self::Elem]".to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    edits.sort_by_key(|(s, _)| s.start());
+    let src = item.written().as_str();
+    let mut out = String::new();
+    let mut cursor: usize = 0;
+    for (span, repl) in edits {
+        let s = span.start().saturating_sub(start) as usize;
+        let e = span.start().saturating_add(span.len()).saturating_sub(start) as usize;
+        if s >= cursor && e <= src.len() {
+            out.push_str(&src[cursor..s]);
+            out.push_str(&repl);
+            cursor = e;
+        }
+    }
+    out.push_str(&src[cursor..]);
+    let copy = crate::error::at(
+        Span::new(start, 0),
+        expansion::taken_out(syntax::Input::source(&out)).map_err(Error::Macro),
+    )?;
+    let file = crate::error::at(
+        Span::new(start, 0),
+        syntax::parse_expansion(copy).map_err(Error::Syntax),
+    )?;
+    match file.file().errors().first().copied() {
+        Some((span, error)) => Err((
+            Span::new(start.saturating_add(span.start()), span.len()),
+            Error::Syntax(error),
+        )),
+        None => Ok((file, Origins::after(0))),
     }
 }
 
