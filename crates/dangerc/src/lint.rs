@@ -109,14 +109,14 @@ pub fn int_value(text: &str) -> Option<u64> {
 }
 
 /// A small evaluator of the constant expressions that sizes are written in.
-struct Eval<'a> {
+pub(crate) struct Eval<'a> {
     tokens: &'a [Token],
     at: usize,
     env: &'a BTreeMap<String, u64>,
 }
 
 impl Eval<'_> {
-    fn of(tokens: &[Token], env: &BTreeMap<String, u64>) -> Option<u64> {
+    pub(crate) fn of(tokens: &[Token], env: &BTreeMap<String, u64>) -> Option<u64> {
         let mut e = Eval { tokens, at: 0, env };
         let v = e.binary(0)?;
         (e.at == tokens.len()).then_some(v)
@@ -192,7 +192,7 @@ impl Eval<'_> {
 }
 
 /// `const NAME: T = EXPR;` items of a token stream, by name.
-fn consts(tokens: &[Token]) -> Vec<(String, Vec<Token>, u32)> {
+pub(crate) fn consts(tokens: &[Token]) -> Vec<(String, Vec<Token>, u32)> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     for (i, t) in tokens.iter().enumerate() {
@@ -213,7 +213,7 @@ fn consts(tokens: &[Token]) -> Vec<(String, Vec<Token>, u32)> {
 
 /// Every constant's value, evaluated in declaration order (and again until nothing changes, for
 /// one that names a later one), with `over` in place of the program's own values.
-fn values(items: &[(String, Vec<Token>, u32)], over: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+pub(crate) fn values(items: &[(String, Vec<Token>, u32)], over: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
     let mut env: BTreeMap<String, u64> = over.clone();
     for _ in 0..4 {
         let before = env.len();

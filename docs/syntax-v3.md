@@ -231,7 +231,12 @@ type are refused, so two loose constants can no longer share a value by accident
 `status: u3 of Rs` must hold every code in its bits, and `reply_pack` and `reply_set_status` break
 `panic` with ``"`Reply.status` is no `Rs` code"`` for any other value, in the checker, the prover and a
 native build alike. `danger emit --records` writes the codes too, with `rs_name(c)`, the name of each
-code, for the code outside Danger (`crates/dangerc/tests/records.rs`).
+code, for the code outside Danger (`crates/dangerc/tests/records.rs`). `danger emit --abi cpp|rust`
+writes them with the rest of what code outside Danger must agree on: each codes family as an
+`enum class` too, every integer constant and param with its value, each constant that a `shape`
+changes in a `model` and a `prod` namespace (`--prod FILE` gives other production values, as for
+`danger lint`), the names of the processes and functions, and the records
+(`crates/dangerc/tests/abi.rs`).
 
 **Modifiers**
 - `daemon`: may block forever, and does not count as unfinished.

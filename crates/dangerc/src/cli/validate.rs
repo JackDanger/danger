@@ -80,7 +80,7 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
         );
     }
     if inv.output.is_some() && !compile && !inv.functions && inv.records.is_none() {
-        return Err("--output applies only to build and run, and to `emit --functions` and `emit --records`".into());
+        return Err("--output applies only to build and run, and to `emit --functions`, `emit --records` and `emit --abi`".into());
     }
     if (inv.target.is_some() || inv.verdict.is_some() || inv.trust_deps || inv.target_cpu.is_some())
         && !compile

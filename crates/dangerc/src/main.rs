@@ -44,6 +44,7 @@ mod native;
 mod native_cache;
 mod reduction;
 mod records;
+mod abi;
 mod relaxed;
 mod rename;
 mod repeat_payload;
@@ -113,8 +114,12 @@ struct Invocation {
     functions: bool,
     /// `danger emit --records rust|cpp`: the layout of every `record`, for code outside Danger.
     records: Option<String>,
-    /// `--namespace NAME`: the C++ namespace of `emit --records cpp`.
+    /// `--namespace NAME`: the C++ namespace of `emit --records cpp` and `emit --abi cpp`.
     namespace: Option<String>,
+    /// `danger emit --abi rust|cpp`: `records` holds the language, and the file has every constant too.
+    abi: bool,
+    /// `--prod FILE` of `emit --abi`: the production values of the shape's constants.
+    prod: Option<PathBuf>,
 }
 
 impl Invocation {
@@ -217,6 +222,8 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         functions: false,
         records: None,
         namespace: None,
+        abi: false,
+        prod: None,
     };
     let mut only: Vec<String> = Vec::new();
     let mut functions = false;
@@ -233,8 +240,21 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
                 if !matches!(lang.as_str(), "rust" | "cpp") {
                     return Err(format!("--records takes rust or cpp, not `{lang}`"));
                 }
-                invocation.records = Some(lang);
+                if invocation.records.replace(lang).is_some() {
+                    return Err("give one of --records and --abi".into());
+                }
             }
+            "--abi" => {
+                let lang = args.next().ok_or("--abi takes rust or cpp")?;
+                if !matches!(lang.as_str(), "rust" | "cpp") {
+                    return Err(format!("--abi takes rust or cpp, not `{lang}`"));
+                }
+                if invocation.records.replace(lang).is_some() {
+                    return Err("give one of --records and --abi".into());
+                }
+                invocation.abi = true;
+            }
+            "--prod" => invocation.prod = Some(PathBuf::from(args.next().ok_or("--prod takes a file of the production values of the shape's constants")?)),
             "--namespace" => invocation.namespace = Some(args.next().ok_or("--namespace takes a C++ namespace")?),
             "--trace" => {
                 invocation.trace = Some(PathBuf::from(args.next().ok_or("--trace takes the path of an observed trace file")?))
@@ -312,10 +332,13 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         invocation.functions = true;
     }
     if (invocation.records.is_some() || invocation.namespace.is_some()) && (invocation.command != "emit" || functions) {
-        return Err("--records goes with `danger emit FILE.dg`, without --functions".into());
+        return Err("--records and --abi go with `danger emit FILE.dg`, without --functions".into());
     }
     if invocation.namespace.is_some() && invocation.records.as_deref() != Some("cpp") {
-        return Err("--namespace goes with `--records cpp`".into());
+        return Err("--namespace goes with `--records cpp` or `--abi cpp`".into());
+    }
+    if invocation.prod.is_some() && !invocation.abi {
+        return Err("--prod goes with `danger emit FILE.dg --abi rust|cpp` (and with `danger lint`)".into());
     }
     if !only.is_empty() {
         if invocation.command != "check" || !is_dg {
@@ -1254,10 +1277,26 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
     };
     if invocation.functions || invocation.records.is_some() {
         let records = &source.program.records;
-        if invocation.records.is_some() && records.is_empty() && source.program.codes.is_empty() {
+        if invocation.records.is_some() && !invocation.abi && records.is_empty() && source.program.codes.is_empty() {
             return Err(format!("{}: no `record NAME packs TYPE {{ .. }}` or `codes NAME: TYPE {{ .. }}` to emit", source.display));
         }
+        let prod = match &invocation.prod {
+            Some(p) => {
+                let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+                Some(lexer::lex(&text).map_err(|e| located(&p.display().to_string(), &text, e))?)
+            }
+            None => None,
+        };
+        let at = |e: diag::Error| located(&source.display, &source.text, e);
         let text = match invocation.records.as_deref() {
+            Some("rust") if invocation.abi => abi::rust(&source.program, prod.as_deref(), &source.display).map_err(at)?,
+            Some("cpp") if invocation.abi => {
+                let namespace = invocation.namespace.clone().unwrap_or_else(|| {
+                    let stem: String = source.stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                    format!("{stem}_abi")
+                });
+                abi::cpp(&source.program, prod.as_deref(), &source.display, &namespace).map_err(at)?
+            }
             Some("rust") => records::rust_file(records, &source.program.codes, &source.display),
             Some(_) => {
                 let namespace = invocation.namespace.clone().unwrap_or_else(|| {

@@ -337,10 +337,15 @@ Where one does not hold yet, the gap is a request below.
   plain variables. The places are the author's to list: one left out (a snapshot) hides the bug. Done
   when a pool can be a type, `Handle<Key>`, that the checker finds in every variable and message of
   the state on its own, and a `shared` atomic can be a place, read without a `load`.
-- **One ABI header.** `emit --records cpp` writes records and codes with the build's stamp. Done when
-  `danger emit --abi cpp|rust` also writes every integer constant of the program and the names of
-  its procs, so that a script such as gen_abi.py and the hand packing beside it are not needed, and
-  a constant it cannot evaluate is named, not skipped.
+- **Say that an ABI header is stale.** `danger emit --abi cpp|rust` writes the codes, constants,
+  shape, names and records of a program in one stamped file, but a gate that wants to know whether
+  a checked-in header still matches must emit it again and compare the files itself. Done when
+  `danger emit --abi cpp --check FILE` exits 1 and names the first line that differs, ignoring the
+  binary's digest on the stamp line when only the danger build changed.
+- **ABI enums from constant families.** A program whose ids are plain constants (`PROC_INSERT`,
+  `K_READ`, ..) gets them as constants in the ABI header, not as an `enum class` with a `_name`:
+  only a `codes` family is one. Done when the author can say which prefixes are families without
+  rewriting each as `codes`, or a lint names the families that should be.
 - **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
   slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
   builds its queue, where an env now hand-rolls one late slot in fixed words.

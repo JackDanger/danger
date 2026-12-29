@@ -1,0 +1,100 @@
+//! `danger emit --abi cpp|rust`: the codes, constants, shape, names and record layouts of a program,
+//! in one stamped file for an executor outside Danger.
+#[path = "support/start.rs"]
+mod start;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/abi").join(name)
+}
+
+fn run(args: &[&str]) -> (i32, String, String) {
+    let Output { status, stdout, stderr } = start::danger().args(args).output().expect("danger runs");
+    (status.code().unwrap_or(-1), String::from_utf8_lossy(&stdout).into_owned(), String::from_utf8_lossy(&stderr).into_owned())
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("abi").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn emit(lang: &str, extra: &[&str]) -> String {
+    let file = fixture("steps.dg");
+    let mut args = vec!["emit", file.to_str().unwrap(), "--abi", lang];
+    args.extend_from_slice(extra);
+    let (code, out, err) = run(&args);
+    assert_eq!(code, 0, "{out}{err}");
+    out
+}
+
+#[test]
+fn the_cpp_header_compiles_and_holds_the_values_the_model_ran() {
+    let header = emit("cpp", &[]);
+    let stamp = header.lines().nth(1).unwrap();
+    assert!(stamp.contains("binary sha256") && stamp.contains("semantic sha256"), "{header}");
+    // The constant that is no integer is named, not left out without a word.
+    assert!(header.contains("// NAMES: "), "{header}");
+    let Ok(_) = Command::new("c++").arg("--version").output() else {
+        eprintln!("no c++ compiler: the header is not compiled");
+        return;
+    };
+    let dir = scratch("cpp");
+    std::fs::write(dir.join("steps_abi.h"), &header).unwrap();
+    let main = dir.join("main.cpp");
+    std::fs::write(
+        &main,
+        r#"#include "steps_abi.h"
+using namespace steps_abi;
+static_assert(PROC_DROP == 4 && static_cast<std::uint64_t>(Proc::DROP) == PROC_DROP, "codes");
+static_assert(proc_known(1) && !proc_known(2), "known");
+static_assert(SLOT_WORDS == 3 && DET_KEEP == (UINT64_C(1) << 20) && ROUNDS == 2 && !TRACE, "constants");
+static_assert(model::SLOTS == 2 && prod::SLOTS == 64, "shape");
+static_assert(model::STATE_WORDS == 7 && prod::STATE_WORDS == 1 + 3 * 64, "derived from the shape");
+static_assert(procs.size() == 1 && procs[0] == "worker" && functions[0] == "insert_step", "names");
+int main() {
+    Reply r = reply_unpack(reply_pack(OUTCOME_DUP, 9));
+    bool refused = false;
+    try { (void) reply_pack(3, 0); } catch (const std::out_of_range &) { refused = true; }
+    return (r.status == OUTCOME_DUP && r.ver == 9 && refused && std::string_view(proc_name(PROC_MERGE)) == "MERGE") ? 0 : 1;
+}
+"#,
+    )
+    .unwrap();
+    let bin = dir.join("main");
+    let built = Command::new("c++").args(["-std=c++17", "-Wall", "-Werror", "-o"]).arg(&bin).arg(&main).output().unwrap();
+    assert!(built.status.success(), "{}\n{header}", String::from_utf8_lossy(&built.stderr));
+    assert!(Command::new(&bin).status().unwrap().success());
+}
+
+#[test]
+fn the_rust_file_compiles_and_a_prod_file_gives_the_shape_other_values() {
+    let prod = scratch("prod").join("shape_prod.dg");
+    std::fs::write(&prod, "const SLOT_WORDS: usize = 5;\n").unwrap();
+    let text = emit("rust", &["--prod", prod.to_str().unwrap()]);
+    let dir = scratch("rust");
+    let main = dir.join("main.rs");
+    std::fs::write(
+        &main,
+        format!(
+            "#![allow(dead_code)]\nmod abi {{\n{text}\n}}\nfn main() {{\n    assert_eq!((abi::model::SLOT_WORDS, abi::prod::SLOT_WORDS), (3, 5));\n    assert_eq!((abi::model::STATE_WORDS, abi::prod::STATE_WORDS), (7, 1 + 5 * 64));\n    assert_eq!(abi::PROC_DROP, 4);\n    assert_eq!(abi::proc_name(1), \"MERGE\");\n    assert_eq!(abi::reply_unpack(abi::reply_pack(1, 9)).ver, 9);\n    assert_eq!(abi::PROCS, [\"worker\"]);\n}}\n"
+        ),
+    )
+    .unwrap();
+    let bin = dir.join("main");
+    let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&bin).arg(&main).output().unwrap();
+    assert!(built.status.success(), "{}\n{text}", String::from_utf8_lossy(&built.stderr));
+    assert!(Command::new(&bin).status().unwrap().success());
+}
+
+#[test]
+fn prod_without_abi_is_refused() {
+    let file = fixture("steps.dg");
+    let (code, out, err) = run(&["emit", file.to_str().unwrap(), "--records", "cpp", "--prod", "x.dg"]);
+    assert_eq!(code, 4, "{out}{err}");
+    assert!(err.contains("--prod goes with"), "{err}");
+    let (code, _, err) = run(&["emit", file.to_str().unwrap(), "--records", "cpp", "--abi", "cpp"]);
+    assert_eq!(code, 4, "{err}");
+}
