@@ -258,7 +258,9 @@ fn carry(args: &[String]) -> Result<ExitCode, String> {
     // Every claim of FILE: a recorded claim that is gone is not carried. An input the front end
     // refuses is never carried. `then` is what each claim is compared with: the recorded digests,
     // or the folded slices of OLD for the claims whose recorded digest is OLD's.
-    let (now, then): (Vec<(crate::slice::Slice, String)>, Vec<(String, String)>);
+    type ClaimSlice = (crate::slice::Slice, String);
+    type ClaimDigest = (String, String);
+    let (now, then): (Vec<ClaimSlice>, Vec<ClaimDigest>);
     let mut moved_from: Option<Vec<(crate::slice::Slice, String)>> = None;
     if let Some(old) = &from {
         let binary = recorded_binary.clone().ok_or_else(|| format!("{sidecar} names no binary"))?;
