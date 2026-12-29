@@ -302,6 +302,135 @@ impl<'src> Checker<'src> {
         self.solve();
     }
 
+    pub(super) fn settle_late_as_ref_calls(&mut self)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if self.late_as_ref_calls.is_empty() {
+            return;
+        }
+        let ref_path = unsized_ids::ref_path();
+        let ref_os_str = unsized_ids::ref_os_str();
+        let entries = std::mem::take(&mut self.late_as_ref_calls);
+        for (expr, span, name_span, place, ty, res_ty) in entries {
+            self.head(res_ty);
+            if self.lang_of(res_ty) == Some(LangItem::RefStr)
+                && self.lang_of(ty) == Some(LangItem::RefStr)
+            {
+                self.cx.set_kind(expr, crate::ExprKind::Called(place));
+                self.cx.unify(res_ty, self.cx.ty(place));
+                continue;
+            }
+            if matches!(self.cx.as_slice(res_ty), Some((types::Access::Shared, _)))
+                && matches!(self.cx.as_slice(ty), Some((types::Access::Shared, _)))
+            {
+                self.cx.set_kind(expr, crate::ExprKind::Called(place));
+                self.cx.unify(res_ty, self.cx.ty(place));
+                continue;
+            }
+            let wide_helper = if self.cx.head(res_ty) == Head::Named(ref_path)
+                && self.lang_of(ty) == Some(LangItem::RefStr)
+            {
+                Some(unsized_ids::str_as_path())
+            } else if self.cx.head(res_ty) == Head::Named(ref_path)
+                && self.cx.head(ty) == Head::Named(ref_os_str)
+            {
+                Some(unsized_ids::os_str_as_path())
+            } else if self.cx.head(res_ty) == Head::Named(ref_os_str)
+                && self.lang_of(ty) == Some(LangItem::RefStr)
+            {
+                Some(unsized_ids::str_as_os_str())
+            } else if matches!(self.cx.as_slice(res_ty), Some((types::Access::Shared, _)))
+                && self.lang_of(ty) == Some(LangItem::RefStr)
+            {
+                Some(unsized_ids::str_as_bytes())
+            } else {
+                None
+            };
+            if let Some(helper) = wide_helper
+                && let Some(helper_item) = self.cx.items().find_known(helper)
+                && let ItemKind::Function(sig) = helper_item.kind()
+            {
+                let mut signature = SmallVec::new();
+                self.add_signature(span, helper_item, sig.ty(), &[], Some(place), &mut signature);
+                let ret_ty = self.cx.type_at(signature.as_slice(), 0);
+                let callee = crate::Callee::Item(helper, self.cx.add_types(&[]));
+                let operands = self.cx.add_exprs(&[place]);
+                self.cx
+                    .set_kind(expr, crate::ExprKind::Call(callee, operands));
+                self.cx.unify(res_ty, ret_ty);
+                continue;
+            }
+            let resolved: Option<(ItemId, Option<Ty>)> =
+                if self.lang_of(res_ty) == Some(LangItem::RefStr) {
+                    Some((unsized_ids::convert_ref_item("AsStr").child("as_ref"), None))
+                } else if let Some((types::Access::Shared, elem)) = self.cx.as_slice(res_ty) {
+                    Some((
+                        unsized_ids::convert_ref_item("AsSlice").child("as_ref"),
+                        Some(elem),
+                    ))
+                } else if self.cx.head(res_ty) == Head::Named(ref_path) {
+                    Some((
+                        ItemId::root("std")
+                            .child("fs")
+                            .child("arguments")
+                            .child("AsPath")
+                            .child("as_ref"),
+                        None,
+                    ))
+                } else if self.cx.head(res_ty) == Head::Named(ref_os_str) {
+                    Some((
+                        ItemId::root("std")
+                            .child("ffi")
+                            .child("views")
+                            .child("AsOsStr")
+                            .child("as_ref"),
+                        None,
+                    ))
+                } else if let Some((types::Access::Shared, inner)) = self.cx.as_reference(res_ty)
+                    && !matches!(self.head(inner), Head::Unknown(_))
+                {
+                    Some((unsized_ids::as_ref_trait().child("as_ref"), Some(inner)))
+                } else {
+                    None
+                };
+            if let Some((method, extra)) = resolved
+                && let Some(item) = self.cx.items().find_known(method)
+                && let ItemKind::Function(sig) = item.kind()
+            {
+                let mut terms = SmallVec::from_slice(&[ty]);
+                if let Some(e) = extra {
+                    terms.push(e);
+                }
+                while terms.len() < item.generics().parameters().len() {
+                    terms.push(self.cx.fresh(UnknownKind::Any));
+                }
+                let borrowed = self.borrow(types::Access::Shared, place);
+                let mut signature = SmallVec::new();
+                self.add_signature(
+                    span,
+                    item,
+                    sig.ty(),
+                    terms.as_slice(),
+                    Some(borrowed),
+                    &mut signature,
+                );
+                self.require_bounds(span, item, terms.as_slice());
+                let ret_ty = self.cx.type_at(signature.as_slice(), 0);
+                let callee = crate::Callee::Item(method, self.cx.add_types(terms.as_slice()));
+                let operands = self.cx.add_exprs(&[borrowed]);
+                self.cx
+                    .set_kind(expr, crate::ExprKind::Call(callee, operands));
+                self.cx.unify(res_ty, ret_ty);
+            } else {
+                self.reject_type(name_span, ty, Error::Unresolved(resolve::Error::AmbiguousName));
+                let err_ty = self.error_type();
+                self.cx.unify(res_ty, err_ty);
+            }
+        }
+        self.wake_goals();
+        self.solve();
+    }
+
     fn expected_iterator_item_for_fn(&self, fn_ty: Ty) -> Option<Ty>
         requires { HasTy self.now.cx fn_ty }
     {
