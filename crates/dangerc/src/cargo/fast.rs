@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const PLAN_VERSION: &str = "fast-plan-v5";
+const PLAN_VERSION: &str = "fast-plan-v6";
 
 struct FastPlan {
     // Only plans with a closed set of inputs may bypass Cargo next time.

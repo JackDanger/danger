@@ -76,6 +76,20 @@ impl Target {
             "x86_64" | "x86-64" => Ok(Target::X86_64),
             "aarch64" | "arm64" => Ok(Target::Aarch64),
             "riscv64" => Ok(Target::Riscv64),
+            other if other.contains('-') => {
+                let hint = if other.starts_with("aarch64-") || other.starts_with("arm64-") {
+                    " (for this architecture, pass `--target aarch64`)"
+                } else if other.starts_with("x86_64-") || other.starts_with("x86-64-") {
+                    " (for this architecture, pass `--target x86_64`)"
+                } else if other.starts_with("riscv64-") {
+                    " (for this architecture, pass `--target riscv64`)"
+                } else {
+                    ""
+                };
+                Err(format!(
+                    "no target {other}: `--target` takes an architecture name (`x86_64`, `aarch64`, or `riscv64`), not a target triple{hint}"
+                ))
+            }
             other => Err(format!("no target {other}: use x86_64, aarch64 or riscv64")),
         }
     }
@@ -248,15 +262,21 @@ impl Build<'_> {
                     .into(),
             );
         };
-        let (spec, _canonical, _stdlib_key) = self.build_local_rattle_spec(&tc, edition)?;
-        crate::daemon::run_watch(&spec, None, false, None)
+        let (spec, canonical, staged, _stdlib_key) = self.build_local_rattle_spec(&tc, edition)?;
+        let rewriter: Option<crate::daemon::OwnedStderrRewriter> = staged.map(|staged_path| {
+            let from = staged_path.to_string_lossy().into_owned();
+            let to = canonical.to_string_lossy().into_owned();
+            Box::new(move |buf: &mut Vec<u8>| rewrite_single_path(buf, &from, &to))
+                as crate::daemon::OwnedStderrRewriter
+        });
+        crate::daemon::run_watch(&spec, None, false, rewriter)
     }
 
     fn build_local_rattle_spec(
         &self,
         tc: &LocalToolchain,
         edition: &str,
-    ) -> Result<(crate::daemon::DirectRattleSpec, PathBuf, String), String> {
+    ) -> Result<(crate::daemon::DirectRattleSpec, PathBuf, Option<PathBuf>, String), String> {
         for variant in self.variants {
             validate_feature_name("variant", variant)?;
         }
@@ -264,6 +284,36 @@ impl Build<'_> {
             .source
             .canonicalize()
             .unwrap_or_else(|_| self.source.to_path_buf());
+        let mut staged = None;
+        let effective_source = if canonical.extension().and_then(|e| e.to_str()) == Some("dg") {
+            let text = std::fs::read_to_string(&canonical)
+                .map_err(|e| format!("cannot read {}: {e}", canonical.display()))?;
+            if let Some(stripped) = crate::claims::plain_native(&text) {
+                let home = crate::home::Home::find()?;
+                let dir = home.work.join("standalone-staged");
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+                let key = crate::cli::toolchain::sha256_bytes(
+                    canonical.to_string_lossy().as_bytes(),
+                )[..16]
+                    .to_string();
+                let file_name = canonical
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("main.dg");
+                let dest = dir.join(format!("{key}-{file_name}"));
+                if std::fs::read_to_string(&dest).ok().as_deref() != Some(stripped.as_str()) {
+                    std::fs::write(&dest, &stripped)
+                        .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                }
+                staged = Some(dest.clone());
+                dest
+            } else {
+                canonical.clone()
+            }
+        } else {
+            canonical.clone()
+        };
         let (stdlib_key, stdlib_specs) =
             crate::daemon::ensure_stdlib_built(tc, self.target, self.release)?;
         let mut extra_options = Vec::new();
@@ -282,7 +332,7 @@ impl Build<'_> {
         let user_specs = vec![format!(
             "{}={},core,std",
             self.crate_name,
-            canonical.display()
+            effective_source.display()
         )];
         let spec = crate::daemon::DirectRattleSpec {
             rattle: tc.rattle.clone(),
@@ -295,7 +345,7 @@ impl Build<'_> {
             extra_options,
             work_dir: None,
         };
-        Ok((spec, canonical, stdlib_key))
+        Ok((spec, canonical, staged, stdlib_key))
     }
 
     fn try_compile_local_rattle(&self, edition: &str) -> Result<bool, String> {
@@ -303,7 +353,7 @@ impl Build<'_> {
         let Some(tc) = host.local_toolchain() else {
             return Ok(false);
         };
-        let (spec, canonical, stdlib_key) = self.build_local_rattle_spec(&tc, edition)?;
+        let (spec, canonical, staged, stdlib_key) = self.build_local_rattle_spec(&tc, edition)?;
         let mut key_mat = format!(
             "standalone-v1\n{}\n{}\n{}\n{}\n{edition}\n{}\n",
             canonical.display(),
@@ -317,11 +367,24 @@ impl Build<'_> {
             key_mat.push('\n');
         }
         let daemon_key = crate::cli::toolchain::sha256_bytes(key_mat.as_bytes())[..24].to_string();
+        let rewrite_pair = staged.as_ref().map(|staged_path| {
+            (
+                staged_path.to_string_lossy().into_owned(),
+                canonical.to_string_lossy().into_owned(),
+            )
+        });
+        let rewrite_fn = move |buf: &mut Vec<u8>| {
+            if let Some((from, to)) = &rewrite_pair {
+                rewrite_single_path(buf, from, to);
+            }
+        };
+        let rewriter: Option<crate::daemon::StderrRewriter<'_>> =
+            staged.as_ref().map(|_| &rewrite_fn as crate::daemon::StderrRewriter<'_>);
         if self.backend == Backend::Rattle && crate::daemon::enabled() {
             let label = format!("file:{} ({})", self.crate_name, canonical.display());
-            crate::daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, None)?;
+            crate::daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, rewriter)?;
         } else {
-            crate::daemon::run_direct_once(&spec, None)?;
+            crate::daemon::run_direct_once(&spec, rewriter)?;
         }
         Ok(true)
     }
@@ -438,7 +501,7 @@ impl Build<'_> {
              cat > \"$dir/rattle-build.sh\" <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
              cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n"
         );
-        let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
+        let remote_source = stage_source(&mut script, self.source, self.project_root, name, true)?;
         let crate_dir_flag = if self.project_root.is_some() { " --crate-dir \"$dir/crate\"" } else { "" };
         let level = match self.backend {
             Backend::RattleO3 => " -O3".to_string(),
@@ -623,9 +686,24 @@ pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(137)
 }
 
+fn rewrite_single_path(buf: &mut Vec<u8>, from: &str, to: &str) {
+    let Ok(text) = std::str::from_utf8(buf) else {
+        return;
+    };
+    if text.contains(from) {
+        *buf = text.replace(from, to).into_bytes();
+    }
+}
+
 /// Write exact source bytes, even without a final newline. The returned shell
 /// word quotes the user-provided path separately from the host's scratch path.
-fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &str) -> Result<String, String> {
+fn stage_source(
+    script: &mut String,
+    source: &Path,
+    root: Option<&Path>,
+    name: &str,
+    native: bool,
+) -> Result<String, String> {
     let folder = root.or_else(|| source.parent());
     let mut files = Vec::new();
     if let Some(dir) = folder.filter(|_| matches!(source.extension().and_then(|e|e.to_str()), Some("rs" | "rt"))) {
@@ -663,10 +741,52 @@ fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &
                  tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"
             ));
         }
+        let mut dg_targets: Vec<PathBuf> = files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "dg"))
+            .cloned()
+            .collect();
+        let rel_path = PathBuf::from(rel);
+        if source.extension().is_some_and(|e| e == "dg") && !dg_targets.contains(&rel_path) {
+            dg_targets.push(rel_path);
+        }
+        for dg_rel in dg_targets {
+            let full = root.join(&dg_rel);
+            if let Ok(text) = std::fs::read_to_string(&full) {
+                let plain = if native {
+                    crate::claims::plain_native(&text)
+                } else {
+                    crate::claims::plain_model(&text)
+                };
+                if let Some(stripped) = plain {
+                    let dg_rel_str = dg_rel.to_string_lossy().replace('\\', "/");
+                    let parent_rel = Path::new(&dg_rel_str)
+                        .parent()
+                        .and_then(|p| (!p.as_os_str().is_empty()).then(|| p.to_string_lossy().into_owned()));
+                    if let Some(parent_rel) = parent_rel {
+                        script.push_str(&format!("mkdir -p \"$dir/crate/\"{}\n", shell_quote(&parent_rel)));
+                    }
+                    let encoded = base64_encode(stripped.as_bytes());
+                    script.push_str(&format!(
+                        "base64 -d > \"$dir/crate/\"{} <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n",
+                        shell_quote(&dg_rel_str)
+                    ));
+                }
+            }
+        }
         Ok(format!("\"$dir/crate/\"{}", shell_quote(rel)))
     } else {
         let input = std::fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-        let plain = std::str::from_utf8(&input).ok().filter(|_| source.extension().is_some_and(|e| e == "dg")).and_then(crate::claims::plain);
+        let plain = std::str::from_utf8(&input)
+            .ok()
+            .filter(|_| source.extension().is_some_and(|e| e == "dg"))
+            .and_then(|text| {
+                if native {
+                    crate::claims::plain_native(text)
+                } else {
+                    crate::claims::plain_model(text)
+                }
+            });
         let encoded = base64_encode(plain.as_deref().map_or(&input, str::as_bytes));
         let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("rs");
         let file = format!("\"$dir/{name}.{ext}\"");
@@ -773,7 +893,7 @@ impl Explore<'_> {
             script.push_str("if [[ $rattle_help == *--model-heap* ]]; then heap=('--model-heap'); fi\n");
         }
 
-        let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
+        let remote_source = stage_source(&mut script, self.source, self.project_root, name, !self.danger_model)?;
         let setup = script;
         let mut script = String::new();
         let mir_flags_str = mir_flags.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
@@ -930,5 +1050,16 @@ mod tests {
             // LLVM joined Rattle in defaulting to the host on local builds.
             assert_eq!(default_target(Backend::Llvm), Target::host());
         }
+    }
+
+    #[test]
+    fn target_parse_explains_arch_names_for_triples() {
+        assert_eq!(Target::parse("aarch64").unwrap(), Target::Aarch64);
+        assert_eq!(Target::parse("x86_64").unwrap(), Target::X86_64);
+        assert_eq!(Target::parse("riscv64").unwrap(), Target::Riscv64);
+        let mac = Target::parse("aarch64-apple-darwin").unwrap_err();
+        assert!(mac.contains("not a target triple") && mac.contains("--target aarch64"), "{mac}");
+        let linux = Target::parse("x86_64-unknown-linux-gnu").unwrap_err();
+        assert!(linux.contains("not a target triple") && linux.contains("--target x86_64"), "{linux}");
     }
 }

@@ -538,7 +538,7 @@ fn prepare_units(
                 let _ = std::fs::remove_dir_all(&copy);
             }
             let _ = std::fs::remove_file(keys_dir.join(&unit.name));
-            stage::package(&package.dir, &copy, &unit.target.root, work)?;
+            unit_rewrote_any |= stage::package(&package.dir, &copy, &unit.target.root, work, unit_model_check.is_none())?;
         }
 
         let (cache_key, cache_entry, seed) = if cache_enabled {
@@ -587,7 +587,7 @@ fn prepare_units(
                     let _ = std::fs::remove_dir_all(&copy);
                 }
                 let _ = std::fs::remove_file(keys_dir.join(&unit.name));
-                stage::package(&package.dir, &copy, &unit.target.root, work)?;
+                unit_rewrote_any |= stage::package(&package.dir, &copy, &unit.target.root, work, unit_model_check.is_none())?;
             }
             if let Some((original, out_copy)) = &scope.out_dir {
                 host::copy_package(original, out_copy)?;
@@ -601,7 +601,7 @@ fn prepare_units(
                 None => None,
             };
             if let Some(changed) = remembered {
-                unit_rewrote_any = changed;
+                unit_rewrote_any |= changed;
                 files.clear();
             } else {
                 order_by_mod_decls(&copy.join(&relative), &mut files);
@@ -984,6 +984,19 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
         });
     }
     let host = backend::BuildHost::choose()?;
+    if request.backend == Backend::Llvm
+        && backend::BuildHost::is_local()
+        && cfg!(target_os = "macos")
+        && !tool_on_path("ld.lld")
+    {
+        return Err(
+            "`--backend llvm` currently emits Linux ELF executables and requires `ld.lld` (and Linux cross-C toolchains) on PATH, \
+             which was not found on this macOS host.\n  \
+             For native macOS arm64 binaries, use `--backend rattle-o3` or `--backend rustc`.\n  \
+             For Linux LLVM builds, set `DANGER_BUILD_HOST` to a Linux build host."
+                .to_string(),
+        );
+    }
     // mir-llvm emits Linux ELF even when clang is running on a Mac.
     let native_local = request.backend != Backend::Llvm && backend::BuildHost::is_local();
     let platform = TargetPlatform::for_build(request.target, native_local);
@@ -1056,6 +1069,27 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
     }
     backend::write_executable(&output, &built)?;
     Ok(Product::Executable(output))
+}
+
+fn tool_on_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        let candidate = dir.join(name);
+        if !candidate.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            candidate.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
 }
 
 

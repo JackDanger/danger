@@ -126,7 +126,7 @@ impl Alone {
         if place == self.root && super::macro_use_crates(text) != self.scope.macro_use {
             return None;
         }
-        let plain = place.extension().filter(|e| *e == "dg" && !self.is_direct).and_then(|_| crate::claims::plain(text));
+        let plain = place.extension().filter(|e| *e == "dg").and_then(|_| crate::claims::plain_native(text));
         let text = plain.as_deref().unwrap_or(text);
         let (macros, mut expanders) = (HashMap::new(), HashMap::new());
         let mut rewriter = Rewriter { scope: &self.scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };

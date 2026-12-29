@@ -9,7 +9,7 @@ use super::metadata::Package;
 use super::rewrite::Scope;
 use super::{host, stage, Unit};
 
-const UNIT_CACHE_VERSION: &str = "v9";
+const UNIT_CACHE_VERSION: &str = "v10";
 static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct UnitHasher(u128);

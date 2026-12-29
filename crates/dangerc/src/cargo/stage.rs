@@ -57,6 +57,8 @@ struct Copy<'a> {
     /// None to find the files only.
     target: Option<&'a Path>,
     work: PathBuf,
+    native_strip: bool,
+    rewrote: bool,
     seen: HashSet<PathBuf>,
     found: Vec<(PathBuf, PathBuf)>,
     /// What an `include_str!` or `include_bytes!` reads by a path that may leave the package.
@@ -122,8 +124,16 @@ impl Copy<'_> {
             return Ok(());
         };
         if let Some(dest) = &dest {
-            if let Some(plain) = path.extension().filter(|e| *e == "dg").and_then(|_| crate::claims::plain(&text)) {
+            let stripped = path.extension().filter(|e| *e == "dg").and_then(|_| {
+                if self.native_strip {
+                    crate::claims::plain_native(&text)
+                } else {
+                    crate::claims::plain_model(&text)
+                }
+            });
+            if let Some(plain) = stripped {
                 fs::write(dest, plain).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                self.rewrote = true;
             }
         }
         let folder = path.parent().unwrap_or(&self.source).to_path_buf();
@@ -171,20 +181,32 @@ impl Copy<'_> {
     }
 }
 
-pub(super) fn package(dir: &Path, dest: &Path, entry: &Path, work: &Path) -> Result<(), String> {
-    walk(dir, Some(dest), entry, work).map(drop)
+pub(super) fn package(
+    dir: &Path,
+    dest: &Path,
+    entry: &Path,
+    work: &Path,
+    native_strip: bool,
+) -> Result<bool, String> {
+    walk(dir, Some(dest), entry, work, native_strip).map(|copier| copier.rewrote)
 }
 
 /// The files that decide what `package` stages and how it is rewritten, each by its place in the
 /// package, or as an `include_str!` says it, and by where it is.
 pub(super) fn files(dir: &Path, entry: &Path, work: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let copier = walk(dir, None, entry, work)?;
+    let copier = walk(dir, None, entry, work, true)?;
     let mut found = [copier.found, copier.read].concat();
     found.sort();
     Ok(found)
 }
 
-fn walk<'a>(dir: &Path, target: Option<&'a Path>, entry: &Path, work: &Path) -> Result<Copy<'a>, String> {
+fn walk<'a>(
+    dir: &Path,
+    target: Option<&'a Path>,
+    entry: &Path,
+    work: &Path,
+    native_strip: bool,
+) -> Result<Copy<'a>, String> {
     let source = dir
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
@@ -198,6 +220,8 @@ fn walk<'a>(dir: &Path, target: Option<&'a Path>, entry: &Path, work: &Path) -> 
         source: source.clone(),
         target,
         work,
+        native_strip,
+        rewrote: false,
         seen: HashSet::new(),
         found: Vec::new(),
         read: Vec::new(),
@@ -269,11 +293,12 @@ mod tests {
             std::os::unix::fs::symlink(project.join(".env"), project.join("src/link.rs")).unwrap();
             std::os::unix::fs::symlink(&project, project.join("loop")).unwrap();
         }
-        let seen = walk(&project, None, &project.join("src/main.rs"), &work).unwrap();
+        let seen = walk(&project, None, &project.join("src/main.rs"), &work, true).unwrap();
         assert!(seen.read.iter().any(|(_, file)| file.ends_with("assets/icon.bin")), "{:?}", seen.read);
         let found = seen.found;
         assert!(!target.exists());
-        package(&project, &target, &project.join("src/main.rs"), &work).unwrap();
+        let rewrote = package(&project, &target, &project.join("src/main.rs"), &work, true).unwrap();
+        assert!(!rewrote);
         assert!(found.len() == 6 && found.iter().all(|(place, _)| target.join(place).is_file()), "{found:?}");
         for file in [
             "src/main.rs",
@@ -300,6 +325,29 @@ mod tests {
         ] {
             assert!(!target.join(file).exists(), "{file}");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn package_reports_when_dg_claims_are_stripped() {
+        let root = std::env::temp_dir().join(format!("danger-stage-dg-{}", std::process::id()));
+        let project = root.join("project");
+        let work = root.join("work");
+        let target = work.join("units/program");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            project.join("src/model.dg"),
+            "pub fn f() -> u8 { 1 }\ninvariant ok: true;\nlemma l: true;\n",
+        )
+        .unwrap();
+        let rewrote = package(&project, &target, &project.join("src/main.rs"), &work, true).unwrap();
+        assert!(rewrote);
+        let staged = fs::read_to_string(target.join("src/model.dg")).unwrap();
+        assert!(staged.contains("pub fn f() -> u8 { 1 }"));
+        assert!(!staged.contains("invariant"));
+        assert!(!staged.contains("lemma"));
         fs::remove_dir_all(root).unwrap();
     }
 }

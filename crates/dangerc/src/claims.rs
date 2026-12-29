@@ -3,7 +3,7 @@
 //! The list comes from the source, never from an engine, so a claim that no engine answers stays
 //! in it as `unchecked`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use danger_rt::claims::{Answers, Claim, Claims, Growing, Kind, Outcome, Scope, Status};
 
@@ -14,46 +14,805 @@ use crate::lexer::Token;
 
 pub(crate) const BUILT_IN: [Kind; 4] = [Kind::Panic, Kind::Overflow, Kind::Deadlock, Kind::Leak];
 
-/// The source for a compiler that knows neither `accept` nor `expect .. => proved ..`, with each of
-/// them blanked out so that every other line and column stays where it was.
+/// The source for a compiler that knows neither `accept` nor `expect .. => proved ..`, with
+/// unsupported model items blanked or desugared in place so line numbers stay aligned.
+#[cfg(test)]
 pub(crate) fn plain(text: &str) -> Option<String> {
-    let tokens = crate::lexer::lex(text).ok()?;
-    let mut starts = Vec::new();
-    for (i, t) in tokens.iter().enumerate() {
-        let word = |k: usize, text: &str| tokens.get(i + k).is_some_and(|t| t.is(text));
-        let item = i == 0 || tokens[i - 1].is(";") || tokens[i - 1].is("}") || tokens[i - 1].is("]");
-        if item && t.is("accept") && word(2, ":") && tokens.get(i + 1).is_some_and(Token::is_ident) {
-            starts.push((t.line, "accept"));
-        } else if item && t.is("expect") && word(1, "[") {
-            let end = tokens[i..].iter().position(|t| t.is(";")).unwrap_or(0);
-            if tokens[i..i + end].windows(2).any(|w| w[0].is("=>") && w[1].is("proved")) {
-                starts.push((t.line, "expect"));
+    plain_model(text)
+}
+
+/// Strip every top-level model-only claim item that Rattle erases in native builds, replacing
+/// non-newline characters with ASCII spaces so every line and column number stays identical.
+pub(crate) fn plain_native(text: &str) -> Option<String> {
+    let s = Scanned::new(text);
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        i = skip_inner_attrs(&s, i)?;
+        if i >= s.len() {
+            break;
+        }
+        let (attr_start, next_i) = collect_outer_attrs(&s, i)?;
+        i = next_i;
+        if i >= s.len() {
+            break;
+        }
+        if s.is_punct(i, b';') {
+            i += 1;
+            continue;
+        }
+        let item_start = attr_start.unwrap_or(s.tokens[i].start);
+        if let Some((end_byte, after)) = match_native_claim(&s, i)? {
+            edits.push((
+                item_start,
+                end_byte,
+                blank_preserving_newlines(&text[item_start..end_byte]),
+            ));
+            i = after;
+        } else {
+            i = skip_non_claim_item(&s, i);
+        }
+    }
+    if edits.is_empty() {
+        None
+    } else {
+        Some(apply_edits(text, edits))
+    }
+}
+
+/// Strip or desugar top-level model items that Rattle's MIR explorer (`0.1.26`) does not parse
+/// (`lemma`, `accept`, `cover`, `expect => proved|unproved`, `expect [...] spec ...`,
+/// `[variant]` gates on `invariant`/`transition`, and unreferenced `(*mutex)` invariants).
+pub(crate) fn plain_model(text: &str) -> Option<String> {
+    let s = Scanned::new(text);
+    let (mutex_shareds, array_shareds, expected_claims) = collect_model_context(&s);
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        i = skip_inner_attrs(&s, i)?;
+        if i >= s.len() {
+            break;
+        }
+        let (attr_start, next_i) = collect_outer_attrs(&s, i)?;
+        i = next_i;
+        if i >= s.len() {
+            break;
+        }
+        if s.is_punct(i, b';') {
+            i += 1;
+            continue;
+        }
+        let item_start = attr_start.unwrap_or(s.tokens[i].start);
+        if s.is_word(i, "lemma") && s.is_ident(i + 1) {
+            let semi = s.find_semi(i + 2)?;
+            let end_byte = s.tokens[semi].end;
+            edits.push((item_start, end_byte, blank_preserving_newlines(&text[item_start..end_byte])));
+            i = semi + 1;
+        } else if s.is_word(i, "accept") && s.is_ident(i + 1) && s.is_punct(i + 2, b':') {
+            let semi = s.find_semi(i + 3)?;
+            let end_byte = s.tokens[semi].end;
+            edits.push((item_start, end_byte, blank_preserving_newlines(&text[item_start..end_byte])));
+            i = semi + 1;
+        } else if s.is_word(i, "cover") && s.is_ident(i + 1) {
+            let semi = s.find_semi(i + 2)?;
+            let end_byte = s.tokens[semi].end;
+            edits.push((item_start, end_byte, blank_preserving_newlines(&text[item_start..end_byte])));
+            i = semi + 1;
+        } else if s.is_word(i, "expect") && s.is_open(i + 1, b'[') {
+            let close_bracket = s.partner[i + 1]?;
+            let semi = s.find_semi(close_bracket + 1)?;
+            if expect_needs_blank_in_model(&s, close_bracket + 1, semi) {
+                let end_byte = s.tokens[semi].end;
+                edits.push((item_start, end_byte, blank_preserving_newlines(&text[item_start..end_byte])));
+            }
+            i = semi + 1;
+        } else if let Some((kw_idx, is_invariant)) = claim_keyword_at(&s, i) {
+            let semi = s.find_semi(kw_idx + 1)?;
+            let gated = s.is_open(kw_idx + 1, b'[');
+            let (name_idx, colon_idx) = if gated {
+                let close_bracket = s.partner[kw_idx + 1]?;
+                (close_bracket + 1, close_bracket + 2)
+            } else {
+                (kw_idx + 1, kw_idx + 2)
+            };
+            let unreferenced = s.is_ident(name_idx)
+                && s.is_punct(colon_idx, b':')
+                && !expected_claims.contains(s.slice(name_idx));
+            let blank_for_rattle_mir = unreferenced
+                && ((is_invariant
+                    && ((!mutex_shareds.is_empty() && derefs_mutex(&s, colon_idx + 1, semi, &mutex_shareds))
+                        || uses_rattle_unsupported_proc_method(&s, colon_idx + 1, semi)))
+                    || (!is_invariant
+                        && !array_shareds.is_empty()
+                        && mentions_any(&s, colon_idx + 1, semi, &array_shareds)));
+            if blank_for_rattle_mir {
+                let end_byte = s.tokens[semi].end;
+                edits.push((item_start, end_byte, blank_preserving_newlines(&text[item_start..end_byte])));
+            } else if gated && s.is_ident(name_idx) && s.is_punct(colon_idx, b':') && colon_idx + 1 < semi {
+                let close_bracket = s.partner[kw_idx + 1]?;
+                if let Some(unless) = parse_variant_gate(&s, kw_idx + 2, close_bracket) {
+                    let bracket_start = s.tokens[kw_idx + 1].start;
+                    let bracket_end = s.tokens[close_bracket].end;
+                    let preserved_newlines: String = text[bracket_start..bracket_end]
+                        .chars()
+                        .filter(|&c| c == '\n' || c == '\r')
+                        .collect();
+                    let preceded_by_ws = bracket_start > 0
+                        && matches!(text.as_bytes()[bracket_start - 1], b' ' | b'\t' | b'\n' | b'\r');
+                    let (remove_end, bracket_replacement) = if preceded_by_ws {
+                        let mut end = bracket_end;
+                        while end < text.len() && matches!(text.as_bytes()[end], b' ' | b'\t') {
+                            end += 1;
+                        }
+                        (end, preserved_newlines)
+                    } else {
+                        let mut repl = preserved_newlines;
+                        if repl.is_empty() {
+                            repl.push(' ');
+                        }
+                        (bracket_end, repl)
+                    };
+                    edits.push((bracket_start, remove_end, bracket_replacement));
+                    let expr_start = s.tokens[colon_idx + 1].start;
+                    let expr_end = s.tokens[semi - 1].end;
+                    edits.push((expr_start, expr_start, format!("{unless}(")));
+                    edits.push((expr_end, expr_end, ")".to_owned()));
+                }
+            }
+            i = semi + 1;
+        } else if s.is_word(i, "spec") && s.is_ident(i + 1) && s.is_open(i + 2, b'{') {
+            let close = s.partner[i + 2]?;
+            strip_spec_body_for_model(&s, text, i + 3, close, &mut edits)?;
+            i = close + 1;
+        } else {
+            i = skip_non_claim_item(&s, i);
+        }
+    }
+    if edits.is_empty() {
+        None
+    } else {
+        Some(apply_edits(text, edits))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScanKind {
+    Ident,
+    Literal,
+    Lifetime,
+    Open(u8),
+    Close(u8),
+    Punct(u8),
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScanToken {
+    kind: ScanKind,
+    start: usize,
+    end: usize,
+}
+
+struct Scanned<'a> {
+    text: &'a str,
+    tokens: Vec<ScanToken>,
+    partner: Vec<Option<usize>>,
+}
+
+struct Scanner<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Scanner<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.at..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn peek_nth(&self, n: usize) -> Option<char> {
+        self.rest().chars().nth(n)
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.at += c.len_utf8();
+        Some(c)
+    }
+}
+
+fn raw_string_prefix_len(rest: &str) -> Option<usize> {
+    for prefix in ["br", "cr", "r"] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            if after.trim_start_matches('#').starts_with('"') {
+                return Some(prefix.len());
             }
         }
     }
-    if starts.is_empty() {
+    None
+}
+
+impl<'a> Scanned<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut scanner = Scanner { text, at: 0 };
+        let mut tokens = Vec::new();
+        while let Some(c) = scanner.peek() {
+            if c.is_whitespace() {
+                scanner.bump();
+                continue;
+            }
+            if scanner.rest().starts_with("//") {
+                if let Some(nl) = scanner.rest().find('\n') {
+                    scanner.at += nl;
+                } else {
+                    scanner.at = text.len();
+                }
+                continue;
+            }
+            if scanner.rest().starts_with("/*") {
+                scanner.at += 2;
+                let mut depth = 1usize;
+                while depth > 0 && scanner.at < text.len() {
+                    if scanner.rest().starts_with("/*") {
+                        scanner.at += 2;
+                        depth += 1;
+                    } else if scanner.rest().starts_with("*/") {
+                        scanner.at += 2;
+                        depth -= 1;
+                    } else {
+                        scanner.bump();
+                    }
+                }
+                continue;
+            }
+            let start = scanner.at;
+            if let Some(prefix_len) = raw_string_prefix_len(scanner.rest()) {
+                scanner.at += prefix_len;
+                let mut hashes = 0usize;
+                while scanner.peek() == Some('#') {
+                    scanner.bump();
+                    hashes += 1;
+                }
+                scanner.bump(); // opening '"'
+                let mut close = String::with_capacity(1 + hashes);
+                close.push('"');
+                for _ in 0..hashes {
+                    close.push('#');
+                }
+                if let Some(off) = scanner.rest().find(&close) {
+                    scanner.at += off + close.len();
+                } else {
+                    scanner.at = text.len();
+                }
+                tokens.push(ScanToken { kind: ScanKind::Literal, start, end: scanner.at });
+                continue;
+            }
+            if c == '"' || ((c == 'b' || c == 'c') && scanner.peek_nth(1) == Some('"')) {
+                if c != '"' {
+                    scanner.bump();
+                }
+                scanner.bump(); // opening '"'
+                while let Some(ch) = scanner.bump() {
+                    if ch == '\\' {
+                        scanner.bump();
+                    } else if ch == '"' {
+                        break;
+                    }
+                }
+                tokens.push(ScanToken { kind: ScanKind::Literal, start, end: scanner.at });
+                continue;
+            }
+            if c == 'b' && scanner.peek_nth(1) == Some('\'') {
+                scanner.bump();
+                scanner.bump();
+                while let Some(ch) = scanner.bump() {
+                    if ch == '\\' {
+                        scanner.bump();
+                    } else if ch == '\'' || ch == '\n' {
+                        break;
+                    }
+                }
+                tokens.push(ScanToken { kind: ScanKind::Literal, start, end: scanner.at });
+                continue;
+            }
+            if c == '\'' {
+                let next1 = scanner.peek_nth(1);
+                let next2 = scanner.peek_nth(2);
+                let is_char = next1 == Some('\\')
+                    || (next1.is_some_and(|ch| ch != '\'' && ch != '\n') && next2 == Some('\''));
+                scanner.bump();
+                if is_char {
+                    while let Some(ch) = scanner.bump() {
+                        if ch == '\\' {
+                            scanner.bump();
+                        } else if ch == '\'' || ch == '\n' {
+                            break;
+                        }
+                    }
+                    tokens.push(ScanToken { kind: ScanKind::Literal, start, end: scanner.at });
+                } else {
+                    if scanner.rest().starts_with("r#") {
+                        scanner.at += 2;
+                    }
+                    while scanner.peek().is_some_and(|ch| ch == '_' || ch.is_alphanumeric()) {
+                        scanner.bump();
+                    }
+                    tokens.push(ScanToken { kind: ScanKind::Lifetime, start, end: scanner.at });
+                }
+                continue;
+            }
+            if scanner.rest().starts_with("r#")
+                && scanner.peek_nth(2).is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+            {
+                scanner.at += 2;
+                while scanner.peek().is_some_and(|ch| ch == '_' || ch.is_alphanumeric()) {
+                    scanner.bump();
+                }
+                tokens.push(ScanToken { kind: ScanKind::Ident, start, end: scanner.at });
+                continue;
+            }
+            if c == '_' || c.is_alphabetic() {
+                scanner.bump();
+                while scanner.peek().is_some_and(|ch| ch == '_' || ch.is_alphanumeric()) {
+                    scanner.bump();
+                }
+                tokens.push(ScanToken { kind: ScanKind::Ident, start, end: scanner.at });
+                continue;
+            }
+            if c.is_ascii_digit() {
+                scanner.bump();
+                while scanner.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+                    scanner.bump();
+                }
+                tokens.push(ScanToken { kind: ScanKind::Literal, start, end: scanner.at });
+                continue;
+            }
+            scanner.bump();
+            let kind = match c {
+                '(' | '[' | '{' => ScanKind::Open(c as u8),
+                ')' => ScanKind::Close(b'('),
+                ']' => ScanKind::Close(b'['),
+                '}' => ScanKind::Close(b'{'),
+                _ if c.is_ascii_punctuation() => ScanKind::Punct(c as u8),
+                _ => ScanKind::Other,
+            };
+            tokens.push(ScanToken { kind, start, end: scanner.at });
+        }
+        let mut partner = vec![None; tokens.len()];
+        let mut stack: Vec<(usize, u8)> = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            match tok.kind {
+                ScanKind::Open(b) => stack.push((idx, b)),
+                ScanKind::Close(b) => {
+                    if let Some(pos) = stack.iter().rposition(|&(_, open_b)| open_b == b) {
+                        let (open_idx, _) = stack.remove(pos);
+                        partner[open_idx] = Some(idx);
+                        partner[idx] = Some(open_idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { text, tokens, partner }
+    }
+
+    fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    fn kind(&self, i: usize) -> Option<ScanKind> {
+        self.tokens.get(i).map(|t| t.kind)
+    }
+
+    fn slice(&self, i: usize) -> &'a str {
+        self.tokens.get(i).map_or("", |t| &self.text[t.start..t.end])
+    }
+
+    fn is_ident(&self, i: usize) -> bool {
+        self.kind(i) == Some(ScanKind::Ident)
+    }
+
+    fn is_word(&self, i: usize, word: &str) -> bool {
+        self.is_ident(i) && self.slice(i) == word
+    }
+
+    fn is_punct(&self, i: usize, byte: u8) -> bool {
+        self.kind(i) == Some(ScanKind::Punct(byte))
+    }
+
+    fn is_open(&self, i: usize, byte: u8) -> bool {
+        self.kind(i) == Some(ScanKind::Open(byte))
+    }
+
+    fn is_fat_arrow(&self, i: usize) -> bool {
+        self.is_punct(i, b'=')
+            && self.is_punct(i + 1, b'>')
+            && self.tokens[i].end == self.tokens[i + 1].start
+    }
+
+    fn find_semi(&self, mut i: usize) -> Option<usize> {
+        while i < self.len() {
+            match self.kind(i)? {
+                ScanKind::Open(_) => i = self.partner[i]? + 1,
+                ScanKind::Close(_) => return None,
+                ScanKind::Punct(b';') => return Some(i),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+}
+
+fn blank_preserving_newlines(slice: &str) -> String {
+    slice
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' => c,
+            _ => ' ',
+        })
+        .collect()
+}
+
+fn apply_edits(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+    edits.sort_by_key(|(start, end, _)| (*start, *end));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        out.push_str(&text[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn skip_inner_attrs(s: &Scanned<'_>, mut i: usize) -> Option<usize> {
+    while s.is_punct(i, b'#') && s.is_punct(i + 1, b'!') && s.is_open(i + 2, b'[') {
+        i = s.partner[i + 2]? + 1;
+    }
+    Some(i)
+}
+
+fn collect_outer_attrs(s: &Scanned<'_>, mut i: usize) -> Option<(Option<usize>, usize)> {
+    let mut attr_start = None;
+    while s.is_punct(i, b'#') && s.is_open(i + 1, b'[') {
+        if attr_start.is_none() {
+            attr_start = Some(s.tokens[i].start);
+        }
+        i = s.partner[i + 1]? + 1;
+    }
+    Some((attr_start, i))
+}
+
+/// Returns `Some((kw_idx, is_invariant))` if `i` starts an `invariant`, `local invariant`,
+/// `assumed invariant`, or `transition` item.
+fn claim_keyword_at(s: &Scanned<'_>, i: usize) -> Option<(usize, bool)> {
+    if (s.is_word(i, "invariant") || s.is_word(i, "transition"))
+        && (s.is_ident(i + 1) || s.is_open(i + 1, b'['))
+    {
+        return Some((i, s.is_word(i, "invariant")));
+    }
+    if (s.is_word(i, "local") || s.is_word(i, "assumed"))
+        && s.is_word(i + 1, "invariant")
+        && (s.is_ident(i + 2) || s.is_open(i + 2, b'['))
+    {
+        return Some((i + 1, true));
+    }
+    None
+}
+
+/// If `i` starts a top-level model-only claim item that Rattle erases in native builds,
+/// returns `Ok(Some((end_byte, next_token_idx)))`. Returns `None` on malformed/unclosed input.
+fn match_native_claim(s: &Scanned<'_>, i: usize) -> Option<Option<(usize, usize)>> {
+    if (s.is_word(i, "lemma") || s.is_word(i, "property") || s.is_word(i, "cover")) && s.is_ident(i + 1) {
+        let semi = s.find_semi(i + 2)?;
+        return Some(Some((s.tokens[semi].end, semi + 1)));
+    }
+    if (s.is_word(i, "accept") || s.is_word(i, "requires") || s.is_word(i, "guarantees"))
+        && s.is_ident(i + 1)
+        && s.is_punct(i + 2, b':')
+    {
+        let semi = s.find_semi(i + 3)?;
+        return Some(Some((s.tokens[semi].end, semi + 1)));
+    }
+    if s.is_word(i, "binds") && s.kind(i + 1) == Some(ScanKind::Literal) {
+        let semi = s.find_semi(i + 2)?;
+        return Some(Some((s.tokens[semi].end, semi + 1)));
+    }
+    if s.is_word(i, "expect") && s.is_open(i + 1, b'[') {
+        let close_bracket = s.partner[i + 1]?;
+        let semi = s.find_semi(close_bracket + 1)?;
+        return Some(Some((s.tokens[semi].end, semi + 1)));
+    }
+    if let Some((kw_idx, _)) = claim_keyword_at(s, i) {
+        let semi = s.find_semi(kw_idx + 1)?;
+        return Some(Some((s.tokens[semi].end, semi + 1)));
+    }
+    if s.is_word(i, "fair") && (s.is_word(i + 1, "weak") || s.is_word(i + 1, "strong")) {
+        let semi = s.find_semi(i + 2)?;
+        return Some(Some((s.tokens[semi].end, semi + 1)));
+    }
+    if s.is_word(i, "recovery") {
+        if s.is_open(i + 1, b'{') {
+            let close = s.partner[i + 1]?;
+            return Some(Some((s.tokens[close].end, close + 1)));
+        }
+        if s.is_ident(i + 1) && s.is_punct(i + 2, b':') {
+            let semi = s.find_semi(i + 3)?;
+            return Some(Some((s.tokens[semi].end, semi + 1)));
+        }
+    }
+    if (s.is_word(i, "refines") || s.is_word(i, "spec")) && s.is_ident(i + 1) && s.is_open(i + 2, b'{') {
+        let close = s.partner[i + 2]?;
+        return Some(Some((s.tokens[close].end, close + 1)));
+    }
+    if s.is_word(i, "monitor") && s.is_ident(i + 1) && s.is_word(i + 2, "observes") {
+        let mut k = i + 3;
+        while k < s.len() {
+            if s.is_open(k, b'{') {
+                let close = s.partner[k]?;
+                return Some(Some((s.tokens[close].end, close + 1)));
+            }
+            match s.kind(k)? {
+                ScanKind::Open(_) => k = s.partner[k]? + 1,
+                ScanKind::Close(_) | ScanKind::Punct(b';') => return Some(None),
+                _ => k += 1,
+            }
+        }
         return None;
     }
-    let mut out: Vec<char> = text.chars().collect();
-    let lines: Vec<usize> = [0].into_iter().chain(out.iter().enumerate().filter(|(_, c)| **c == '\n').map(|(i, _)| i + 1)).collect();
-    for (line, word) in starts {
-        let from = *lines.get(line as usize - 1)?;
-        let word: Vec<char> = word.chars().collect();
-        let mut at = from + out[from..].windows(word.len()).position(|w| w == word)?;
-        let mut quoted = false;
-        while at < out.len() {
-            let c = out[at];
-            quoted ^= c == '"';
-            if c != '\n' {
-                out[at] = ' ';
-            }
-            if c == ';' && !quoted {
-                break;
-            }
-            at += 1;
+    if s.is_word(i, "model") {
+        if s.is_open(i + 1, b'{') {
+            let close = s.partner[i + 1]?;
+            return Some(Some((s.tokens[close].end, close + 1)));
+        }
+        if s.is_ident(i + 1) && s.is_open(i + 2, b'{') {
+            let close = s.partner[i + 2]?;
+            return Some(Some((s.tokens[close].end, close + 1)));
         }
     }
-    Some(out.into_iter().collect())
+    Some(None)
+}
+
+fn skip_non_claim_item(s: &Scanned<'_>, mut i: usize) -> usize {
+    let mut k = i;
+    if s.is_word(k, "pub") {
+        k += 1;
+        if s.is_open(k, b'(') {
+            if let Some(close) = s.partner[k] {
+                k = close + 1;
+            }
+        }
+    }
+    while s.is_word(k, "default") || s.is_word(k, "unsafe") || s.is_word(k, "async") {
+        k += 1;
+    }
+    let is_semi_item = s.is_word(k, "use")
+        || s.is_word(k, "static")
+        || s.is_word(k, "type")
+        || s.is_word(k, "shared")
+        || s.is_word(k, "aux")
+        || s.is_word(k, "param")
+        || s.is_word(k, "variant")
+        || s.is_word(k, "invariant")
+        || s.is_word(k, "transition")
+        || s.is_word(k, "lemma")
+        || s.is_word(k, "property")
+        || s.is_word(k, "fair")
+        || s.is_word(k, "cover")
+        || s.is_word(k, "accept")
+        || s.is_word(k, "expect")
+        || s.is_word(k, "requires")
+        || s.is_word(k, "guarantees")
+        || s.is_word(k, "binds")
+        || ((s.is_word(k, "local") || s.is_word(k, "assumed")) && s.is_word(k + 1, "invariant"))
+        || (s.is_word(k, "const")
+            && !s.is_word(k + 1, "fn")
+            && !s.is_word(k + 1, "unsafe")
+            && !s.is_word(k + 1, "extern"))
+        || (s.is_word(k, "extern") && s.is_word(k + 1, "crate"));
+
+    if is_semi_item {
+        return s.find_semi(i).map_or(s.len(), |semi| semi + 1);
+    }
+
+    while i < s.len() {
+        match s.kind(i) {
+            Some(ScanKind::Open(b'{')) => {
+                return s.partner[i].map_or(s.len(), |close| close + 1);
+            }
+            Some(ScanKind::Open(_)) => {
+                i = match s.partner[i] {
+                    Some(close) => close + 1,
+                    None => return s.len(),
+                };
+            }
+            Some(ScanKind::Punct(b';')) => return i + 1,
+            _ => i += 1,
+        }
+    }
+    s.len()
+}
+
+fn expect_needs_blank_in_model(s: &Scanned<'_>, after_bracket: usize, semi: usize) -> bool {
+    let mut k = after_bracket;
+    while k < semi {
+        if s.is_fat_arrow(k) {
+            return s.is_word(k + 2, "proved") || s.is_word(k + 2, "unproved");
+        }
+        if s.is_word(k, "spec") {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+fn collect_model_context<'a>(s: &Scanned<'a>) -> (HashSet<&'a str>, HashSet<&'a str>, HashSet<&'a str>) {
+    let mut mutex_shareds = HashSet::new();
+    let mut array_shareds = HashSet::new();
+    let mut expected_claims = HashSet::new();
+    let mut i = 0;
+    while i < s.len() {
+        let Some(next) = skip_inner_attrs(s, i) else { break };
+        i = next;
+        if i >= s.len() {
+            break;
+        }
+        let Some((_, next)) = collect_outer_attrs(s, i) else { break };
+        i = next;
+        if i >= s.len() {
+            break;
+        }
+        if s.is_punct(i, b';') {
+            i += 1;
+            continue;
+        }
+        if s.is_word(i, "shared") && s.is_ident(i + 1) && s.is_punct(i + 2, b':') {
+            if let Some(semi) = s.find_semi(i + 3) {
+                let ty = i + 3;
+                let is_mutex = s.is_word(ty, "Mutex")
+                    || (s.is_open(ty, b'[') && s.is_word(ty + 1, "Mutex"))
+                    || (ty..semi).take_while(|&k| !s.is_punct(k, b'=') && !s.is_punct(k, b'<')).any(|k| s.is_word(k, "Mutex"));
+                if is_mutex {
+                    mutex_shareds.insert(s.slice(i + 1));
+                } else if s.is_open(ty, b'[') {
+                    array_shareds.insert(s.slice(i + 1));
+                }
+                i = semi + 1;
+                continue;
+            }
+        }
+        if s.is_word(i, "expect") && s.is_open(i + 1, b'[') {
+            if let Some(close_bracket) = s.partner[i + 1] {
+                if let Some(semi) = s.find_semi(close_bracket + 1) {
+                    if !expect_needs_blank_in_model(s, close_bracket + 1, semi) {
+                        let mut k = close_bracket + 1;
+                        while k < semi {
+                            if s.is_fat_arrow(k) && s.is_word(k + 2, "violates") {
+                                let mut c = k + 3;
+                                while c < semi {
+                                    if s.is_ident(c) {
+                                        expected_claims.insert(s.slice(c));
+                                    }
+                                    c += 1;
+                                }
+                                break;
+                            }
+                            k += 1;
+                        }
+                    }
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        i = skip_non_claim_item(s, i);
+    }
+    (mutex_shareds, array_shareds, expected_claims)
+}
+
+fn mentions_any(s: &Scanned<'_>, from: usize, to: usize, names: &HashSet<&str>) -> bool {
+    (from..to).any(|k| s.is_ident(k) && names.contains(s.slice(k)))
+}
+
+fn uses_rattle_unsupported_proc_method(s: &Scanned<'_>, from: usize, to: usize) -> bool {
+    for k in from..to {
+        if !s.is_punct(k, b'.') {
+            continue;
+        }
+        if s.is_word(k + 1, "started") && s.is_open(k + 2, b'(') {
+            return true;
+        }
+        if s.is_word(k + 1, "at") && s.is_open(k + 2, b'(') && s.kind(k + 3) == Some(ScanKind::Literal) {
+            return true;
+        }
+    }
+    false
+}
+
+fn derefs_mutex(s: &Scanned<'_>, from: usize, to: usize, mutexes: &HashSet<&str>) -> bool {
+    for k in from..to {
+        if !s.is_punct(k, b'*') {
+            continue;
+        }
+        let is_binary_mul = k > from
+            && matches!(
+                s.kind(k - 1),
+                Some(ScanKind::Ident | ScanKind::Literal | ScanKind::Close(b'(') | ScanKind::Close(b'['))
+            );
+        if is_binary_mul {
+            continue;
+        }
+        let mut target = k + 1;
+        while target < to && s.is_open(target, b'(') {
+            target += 1;
+        }
+        if target < to && s.is_ident(target) && mutexes.contains(s.slice(target)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses `[VARIANT, !VARIANT]` between `open + 1` and `close`, returning the prefix
+/// `(!VARIANT || VARIANT || )` matching `parser.rs`.
+fn parse_variant_gate(s: &Scanned<'_>, mut i: usize, close: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    while i < close {
+        let negated = s.is_punct(i, b'!');
+        if negated {
+            i += 1;
+        }
+        if !s.is_ident(i) || i >= close {
+            return None;
+        }
+        let name = s.slice(i);
+        if !negated {
+            out.push('!');
+        }
+        out.push_str(name);
+        out.push_str(" || ");
+        count += 1;
+        i += 1;
+        if i < close {
+            if !s.is_punct(i, b',') {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    (count > 0).then_some(out)
+}
+
+fn strip_spec_body_for_model(
+    s: &Scanned<'_>,
+    text: &str,
+    mut i: usize,
+    close: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) -> Option<()> {
+    while i < close {
+        if (s.is_word(i, "lemma") || s.is_word(i, "cover")) && s.is_ident(i + 1) {
+            let semi = s.find_semi(i + 2)?;
+            if semi < close {
+                let start = s.tokens[i].start;
+                let end = s.tokens[semi].end;
+                edits.push((start, end, blank_preserving_newlines(&text[start..end])));
+                i = semi + 1;
+                continue;
+            }
+        }
+        match s.kind(i)? {
+            ScanKind::Open(_) => i = s.partner[i]? + 1,
+            _ => i += 1,
+        }
+    }
+    Some(())
 }
 
 const UNANSWERED: &str = "no engine answered it";
@@ -657,5 +1416,172 @@ mod tests {
         assert!(refusal(&format!("{model} invariant a: x <= 1; transition a: old.x <= x;")).contains("also the name"));
         assert!(refusal(&format!("{model} invariant a: x <= 1; invariant a: x <= 2;")).contains("also the name"));
         assert_eq!(refusal(&format!("{model} invariant a: x <= 1; transition b: old.x <= x;")), "");
+    }
+
+    #[test]
+    fn plain_native_blanks_all_model_claims_and_preserves_rust_and_line_counts() {
+        let text = concat!(
+            "use std::sync::Arc;\n",
+            "#[path = \"buckets.dg\"]\n",
+            "mod buckets;\n",
+            "pub use self::buckets::first_pending_task;\n",
+            "param N: usize = 2;\n",
+            "variant buggy;\n",
+            "variant other;\n",
+            "model {\n",
+            "    N = 2;\n",
+            "    constraint N >= 1;\n",
+            "}\n",
+            "model small {\n",
+            "    N = 1;\n",
+            "}\n",
+            "pub struct Helper<'a> {\n",
+            "    pub label: &'a str,\n",
+            "    pub sep: char,\n",
+            "}\n",
+            "impl<'a> Helper<'a> {\n",
+            "    pub fn new(label: &'a str) -> Self {\n",
+            "        // invariant inside fn must stay: /* nested /* comment */ */\n",
+            "        let _raw = r#\"lemma fake: true;\"#;\n",
+            "        Self { label, sep: ';' }\n",
+            "    }\n",
+            "}\n",
+            "shared lock: Mutex<u64> = 0;\n",
+            "aux seen: bool = false;\n",
+            "proc Worker[w in 0..N] {\n",
+            "    lock g = lock { *g += 1; }\n",
+            "}\n",
+            "spec Abstract {\n",
+            "    var count: u64 = 0;\n",
+            "    action step() { count += 1; }\n",
+            "    invariant ok: count <= N as u64;\n",
+            "}\n",
+            "monitor Watch observes Msg {\n",
+            "    start state Init {\n",
+            "        on _ => {}\n",
+            "    }\n",
+            "}\n",
+            "refines Abstract {\n",
+            "    count: (*lock),\n",
+            "}\n",
+            "lemma helper_lemma: forall i in 0..N {\n",
+            "    let _s = \"semi; inside\";\n",
+            "    i < N\n",
+            "};\n",
+            "#[inductive]\n",
+            "invariant [!buggy, !other] lock_ok:\n",
+            "    forall i in 0..N {\n",
+            "        (*lock) <= N as u64\n",
+            "    };\n",
+            "local invariant local_ok: seen || !seen;\n",
+            "assumed invariant assumed_ok: true;\n",
+            "transition [!buggy] mono: old.seen == seen || seen;\n",
+            "property done: always eventually Worker[0].done();\n",
+            "fair weak Worker;\n",
+            "cover hit: seen;\n",
+            "requires pre: N >= 1;\n",
+            "guarantees post: true;\n",
+            "binds \"foo::bar\";\n",
+            "recovery {\n",
+            "    seen = false;\n",
+            "}\n",
+            "accept overflow: \"bounded; safe\";\n",
+            "#[expect_local(deadlock)]\n",
+            "expect [buggy] => violates done;\n",
+            "pub fn kept_at_end() -> usize { 42 }\n",
+        );
+        let stripped = super::plain_native(text).unwrap();
+        assert_eq!(stripped.len(), text.len());
+        assert_eq!(stripped.lines().count(), text.lines().count());
+        assert!(stripped.contains("use std::sync::Arc;"));
+        assert!(stripped.contains("#[path = \"buckets.dg\"]\nmod buckets;"));
+        assert!(stripped.contains("pub struct Helper<'a>"));
+        assert!(stripped.contains("let _raw = r#\"lemma fake: true;\"#;"));
+        assert!(stripped.contains("Self { label, sep: ';' }"));
+        assert!(stripped.contains("shared lock: Mutex<u64> = 0;"));
+        assert!(stripped.contains("proc Worker[w in 0..N]"));
+        assert!(stripped.contains("pub fn kept_at_end() -> usize { 42 }"));
+        for forbidden in [
+            "model {",
+            "model small",
+            "spec Abstract",
+            "monitor Watch",
+            "refines Abstract",
+            "lemma helper_lemma",
+            "#[inductive]",
+            "invariant [!buggy",
+            "local_ok",
+            "assumed_ok",
+            "transition [!buggy]",
+            "property done",
+            "fair weak",
+            "cover hit",
+            "requires pre",
+            "guarantees post",
+            "binds \"foo::bar\"",
+            "recovery {",
+            "accept overflow",
+            "#[expect_local",
+            "expect [buggy]",
+        ] {
+            assert!(!stripped.contains(forbidden), "should have blanked `{forbidden}`:\n{stripped}");
+        }
+    }
+
+    #[test]
+    fn plain_native_returns_none_for_pure_rust_dg_file() {
+        let pure = "pub const X: usize = { let model = 1; model };\npub fn f<'a>(s: &'a str) -> char { ';' }\n";
+        assert_eq!(super::plain_native(pure), None);
+    }
+
+    #[test]
+    fn plain_model_desugars_variant_gates_and_blanks_unsupported_items() {
+        let text = concat!(
+            "variant a;\n",
+            "variant b;\n",
+            "shared x: u8 = 0;\n",
+            "shared lock: Mutex<u8> = 0;\n",
+            "lemma l1: x <= 10;\n",
+            "invariant [!a, b] bounded: x <= 10;\n",
+            "invariant [!a] multi:\n",
+            "    x <= 10 // trailing comment\n",
+            ";\n",
+            "transition [!a] mono: old.x <= x;\n",
+            "invariant mutex_only: (*lock) <= 1;\n",
+            "invariant mutex_expected: (*lock) <= 2;\n",
+            "spec S {\n",
+            "    var v: u8 = 0;\n",
+            "    lemma sl: v <= 1;\n",
+            "    cover sc: v == 1;\n",
+            "    action step() { v = 1; }\n",
+            "    invariant si: v <= 1;\n",
+            "}\n",
+            "accept overflow: \"ok\";\n",
+            "cover c1: x == 1;\n",
+            "expect [] => proved bounded;\n",
+            "expect [a] => unproved bounded;\n",
+            "expect [] spec S => pass;\n",
+            "#[expect_local(deadlock)]\n",
+            "expect [a] => violates mutex_expected;\n",
+            "expect [] => pass;\n",
+        );
+        let model = super::plain_model(text).unwrap();
+        assert_eq!(model.lines().count(), text.lines().count());
+        assert!(!model.contains("lemma l1"));
+        assert!(!model.contains("lemma sl"));
+        assert!(!model.contains("cover sc"));
+        assert!(!model.contains("cover c1"));
+        assert!(!model.contains("accept overflow"));
+        assert!(!model.contains("proved bounded"));
+        assert!(!model.contains("unproved bounded"));
+        assert!(!model.contains("spec S => pass"));
+        assert!(!model.contains("mutex_only"));
+        assert!(model.contains("invariant bounded: a || !b || (x <= 10);"));
+        assert!(model.contains("invariant multi:\n    a || (x <= 10) // trailing comment\n;"));
+        assert!(model.contains("transition mono: a || (old.x <= x);"));
+        assert!(model.contains("invariant mutex_expected: (*lock) <= 2;"));
+        assert!(model.contains("#[expect_local(deadlock)]\nexpect [a] => violates mutex_expected;"));
+        assert!(model.contains("invariant si: v <= 1;"));
+        assert!(model.contains("expect [] => pass;"));
     }
 }
