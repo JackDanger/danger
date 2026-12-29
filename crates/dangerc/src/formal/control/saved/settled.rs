@@ -31,15 +31,18 @@ const SURE: Duration = Duration::from_secs(600);
 /// share one take turns in it, and each knows its own by the whole key.
 const PLACES: usize = 4;
 
-/// Whether the program names files that its own text does not hold.
-fn reads_others(program: &Program) -> bool {
-    !program.bindings.is_empty() || program.rust_items.iter().any(|i| i.module_source.is_some() || i.attrs.iter().any(|t| t.is("path")))
+/// Whether more goes into an answer than the program's own text: files that it names, or a checker,
+/// which confirms each broken claim that it accepts.
+fn has_more(program: &Program) -> bool {
+    !program.acceptances.is_empty() || !program.bindings.is_empty() || program.rust_items.iter().any(|i| i.module_source.is_some() || i.attrs.iter().any(|t| t.is("path")))
 }
 
-fn with_facts(about: &str, facts: &Path) -> String {
+/// None if the facts are there and nobody can read them.
+fn with_facts(about: &str, facts: &Path) -> Option<String> {
     match std::fs::read(facts) {
-        Ok(text) => answers::key(&format!("{about} {}", crate::cli::toolchain::sha256_bytes(&text)), "facts"),
-        Err(_) => answers::key(about, "no facts"),
+        Ok(text) => Some(answers::key(&format!("{about} {}", crate::cli::toolchain::sha256_bytes(&text)), "facts")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !facts.is_symlink() => Some(answers::key(about, "no facts")),
+        Err(_) => None,
     }
 }
 
@@ -56,10 +59,10 @@ impl Settled {
     pub fn of(source: &crate::Source, options: &str, facts: PathBuf, program: &Program) -> Option<Settled> {
         let mut set: Vec<_> = std::env::vars_os().filter(|(name, _)| name.as_encoded_bytes().starts_with(b"DANGER_") && name != OWN).collect();
         set.sort();
-        if set.iter().any(|(name, _)| name.as_encoded_bytes().starts_with(b"DANGER_PROVE_")) || reads_others(&source.program) || reads_others(program) {
+        if set.iter().any(|(name, _)| name.as_encoded_bytes().starts_with(b"DANGER_PROVE_")) || has_more(&source.program) || has_more(program) {
             return None;
         }
-        let z3 = answers::name(&crate::formal::z3::program()?, &["settled".to_owned()])?;
+        let z3 = answers::name(&crate::formal::z3::prepare().ok()?, &["settled".to_owned()])?;
         let danger = crate::daemon::current_exe_stamp();
         if danger == "-" {
             return None;
@@ -70,7 +73,7 @@ impl Settled {
             &format!("{z3}\n{danger}\n{}\n{set:?}\n{place}", crate::home::RUNTIME_HASH),
             &format!("{}\n{:?}\n{program:?}", source.text, source.program),
         );
-        let key = with_facts(&about, &facts);
+        let key = with_facts(&about, &facts)?;
         let file = source.home.work.join("settled").join(&place[..PLACES]);
         let said = std::fs::read_to_string(&file).ok().and_then(|kept| whole(&kept, &key));
         Some(Settled { file, about, facts, key, said, since: Instant::now() })
@@ -78,12 +81,41 @@ impl Settled {
 
     /// Keeps what the command said, unless it changed the facts that it began with or was cut short.
     pub fn keep(&self, said: &str) {
-        if self.since.elapsed() >= SURE || super::super::solver::was_cut() || with_facts(&self.about, &self.facts) != self.key {
+        if self.since.elapsed() >= SURE || super::super::solver::was_cut() || with_facts(&self.about, &self.facts).as_ref() != Some(&self.key) {
             return;
         }
         if let Some(dir) = self.file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = super::write(&self.file, &format!("{}\n{}\n{said}", self.key, answers::key(&self.key, said)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_that_nobody_can_read_are_not_taken_for_none() {
+        let dir = std::env::temp_dir().join(format!("danger-settled-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let facts = dir.join("m.proof");
+        let none = with_facts("about", &facts);
+        std::fs::create_dir(&facts).unwrap();
+        let unread = with_facts("about", &facts);
+        std::fs::remove_dir(&facts).unwrap();
+        std::fs::write(&facts, "").unwrap();
+        let empty = with_facts("about", &facts);
+        std::fs::remove_file(&facts).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(none.is_some() && unread.is_none() && empty.is_some() && empty != none);
+    }
+
+    #[test]
+    fn damaged_words_are_not_given_again() {
+        let sum = answers::key("key", "proved\n");
+        assert_eq!(whole(&format!("key\n{sum}\nproved\n"), "key").as_deref(), Some("proved\n"));
+        assert_eq!(whole(&format!("key\n{sum}\nproved"), "key"), None);
+        assert_eq!(whole(&format!("key\n{sum}\nproved\n"), "other"), None);
     }
 }

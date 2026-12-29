@@ -178,6 +178,28 @@ fn an_answer_is_given_again_only_while_nothing_that_it_rests_on_changed() {
     assert_ne!(run(&[]).0, 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_answer_is_not_given_again_without_its_solver() {
+    let dir = Dir::new("again", "shared n: u32 = 0;\nproc p { store n = 1; store n = 2; }\ninvariant two: n <= 2;\n");
+    let z3 = dir.0.join("own-z3");
+    let real = String::from_utf8(std::process::Command::new("sh").args(["-c", "command -v \"$0\""]).arg(start::real_z3()).output().unwrap().stdout).unwrap();
+    let whole = || std::os::unix::fs::symlink(fs::canonicalize(real.trim()).unwrap(), &z3).unwrap();
+    let run = || {
+        let out = start::danger().env("DANGER_Z3", &z3).env("DANGER_TARGET_DIR", dir.0.join("target")).current_dir(&dir.0).args(["prove", "m.dg"]).output().unwrap();
+        (out.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let kept = || fs::read_dir(dir.0.join("target/settled")).into_iter().flatten().count();
+    whole();
+    let (first, second) = (run(), run());
+    assert!(first == second && first.0 == 0 && kept() == 1 && dir.proof().is_none(), "{first:?} {second:?}");
+    fs::remove_file(&z3).unwrap();
+    let without = run();
+    assert!(without.0 != 0 && without.1.contains("DANGER_Z3"), "{without:?}");
+    whole();
+    assert_eq!(run(), first);
+}
+
 #[test]
 fn a_saved_proof_names_the_solver_that_checked_it() {
     let dir = Dir::new("solver", &clear_bit());

@@ -407,6 +407,9 @@ fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answe
     }
     let known = book.as_ref().and_then(|b| b.select(&request.variants));
     if request.tries.is_empty() && program.transitions.is_empty() {
+        if let Err(why) = crate::formal::z3::prepare() {
+            return Ok(Answer { code: REFUSED, headline: Halt::Failed(why).to_string(), ..Answer::default() });
+        }
         let lowered = unbounded::lower_program_with_variants(program, &request.variants);
         let scalar = unbounded::analyze_with_smt(module, program, Some(&lowered), &request.variants);
         if scalar.iter().all(|f| f.severity != Severity::Error) && !relates_weak(program, lowered.is_ok()) {
