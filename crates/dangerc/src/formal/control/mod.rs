@@ -51,7 +51,8 @@ use crate::lexer::Token;
 
 /// In the units of [`Meter`], for every attempt together.
 const BUDGET: u64 = 1_000_000_000;
-/// What the first attempt may spend, which settles a small model fast.
+/// What the first attempt may spend, which settles a small model fast. It never takes more than a
+/// twelfth of what is left, so that the attempts after it can still search.
 const GUESSING: u64 = 16_000_000;
 /// What a proof from the declared lemmas alone may cost, which `danger audit` tries without each.
 const ABLATING: u64 = 24_000_000;
@@ -1083,7 +1084,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut refusals: Vec<String> = Vec::new();
         for (n, (pinned, plan)) in attempts.iter().enumerate() {
             let share = match plan.source {
-                Source::Plain if !self.job.program.procs.iter().any(|p| p.mailbox.is_some()) => self.left.min(GUESSING),
+                Source::Plain if !self.job.program.procs.iter().any(|p| p.mailbox.is_some()) => GUESSING.min(self.left / 12),
                 Source::Given(_) => self.left / 4,
                 Source::Outline { helped: true } => self.left / 4 * 3,
                 _ if n + 1 == attempts.len() => self.left,
