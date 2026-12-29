@@ -611,6 +611,56 @@ pub(crate) fn checked_model(
         }
     };
     let further = output.report.as_ref().map_or_else(Vec::new, |report| further(inv, explorer, &result, report));
+    if let Some(receipt_path) = &inv.receipt {
+        let mut claims = Vec::new();
+        let (mut settled, mut open, mut broken) = (0usize, 0usize, 0usize);
+        let mut scopes = std::collections::BTreeSet::new();
+        if let Some(report) = &output.report {
+            for row in report.rows() {
+                let c = &row.claim;
+                let scope_str = match &c.status {
+                    danger_rt::claims::Status::Proved { scope, .. }
+                    | danger_rt::claims::Status::Checked { scope } => scope.slug().to_owned(),
+                    _ => "none".to_owned(),
+                };
+                if scope_str != "none" {
+                    scopes.insert(scope_str.clone());
+                }
+                match row.outcome {
+                    danger_rt::claims::Outcome::Settled | danger_rt::claims::Outcome::Accepted => settled += 1,
+                    danger_rt::claims::Outcome::Undecided => open += 1,
+                    danger_rt::claims::Outcome::Broken => broken += 1,
+                }
+                claims.push(super::receipt::ClaimSummary {
+                    id: c.id.clone(),
+                    kind: c.kind.slug().to_owned(),
+                    status: c.status.slug().to_owned(),
+                    scope: scope_str,
+                });
+            }
+        }
+        let scope = if scopes.is_empty() {
+            "none".to_owned()
+        } else {
+            scopes.into_iter().collect::<Vec<_>>().join("+")
+        };
+        let r_input = super::receipt::ReceiptInput {
+            command: "check".into(),
+            input_path: inv.file.clone(),
+            second_solver: None,
+            antt_audit: super::receipt::AnttAudit { axioms: 0, proof_holes: 0, unproved: open + broken },
+            claims,
+            settled,
+            open,
+            broken,
+            scope,
+            exit_code: result.code,
+        };
+        if let Err(msg) = super::receipt::write(receipt_path, &r_input) {
+            error(&msg);
+            return ExitCode::from(INVALID);
+        }
+    }
     if inv.json {
         let commands: Vec<String> = further.into_iter().map(|(command, _)| command).collect();
         super::brief::emit(&format!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"trace\":{},\"fine\":{},\"options\":[{}],{}{details},\"next\":[{}] }}",
@@ -1140,6 +1190,28 @@ impl<'a> Report<'a> {
             println!("{summary}");
             if self.deferred > 0 {
                 println!("{}", unwind_notice(self.inv));
+            }
+        }
+        if let Some(receipt_path) = &self.inv.receipt {
+            let r_input = super::receipt::ReceiptInput {
+                command: "test".into(),
+                input_path: self.inv.file.clone(),
+                second_solver: None,
+                antt_audit: super::receipt::AnttAudit {
+                    axioms: 0,
+                    proof_holes: 0,
+                    unproved: self.failed + self.skipped + self.deferred,
+                },
+                claims: Vec::new(),
+                settled: passed,
+                open: self.skipped + self.deferred,
+                broken: self.failed,
+                scope: if complete { "all expectations".into() } else { "partial expectations".into() },
+                exit_code: self.exit,
+            };
+            if let Err(msg) = super::receipt::write(receipt_path, &r_input) {
+                error(&msg);
+                return ExitCode::from(INVALID);
             }
         }
         ExitCode::from(self.exit)

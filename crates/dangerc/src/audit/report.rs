@@ -104,6 +104,26 @@ pub fn print_all(package: &Path, models: &[Audited]) -> ExitCode {
     let told = |audited: &Result<Audit, String>| audited.as_ref().map_or(("error", 4), verdict);
     let verdicts = models.iter().map(|(_, audited)| told(audited));
     let (outcome, code) = verdicts.min_by_key(|(_, code)| FIRST.iter().position(|c| c == code)).unwrap_or(("error", 4));
+    if let Some(receipt_path) = models.first().and_then(|(req, _)| req.receipt.as_ref()) {
+        let passed = models.iter().filter(|(_, audited)| told(audited).1 == 0).count();
+        let failed = models.len().saturating_sub(passed);
+        let r_input = crate::cli::receipt::ReceiptInput {
+            command: "audit".into(),
+            input_path: package.to_path_buf(),
+            second_solver: None,
+            antt_audit: crate::cli::receipt::AnttAudit { axioms: 0, proof_holes: 0, unproved: failed },
+            claims: Vec::new(),
+            settled: passed,
+            open: failed,
+            broken: 0,
+            scope: "package audit".into(),
+            exit_code: code,
+        };
+        if let Err(why) = crate::cli::receipt::write(receipt_path, &r_input) {
+            error(models.first().is_some_and(|(r, _)| r.json), &why);
+            return ExitCode::from(4);
+        }
+    }
     if models.first().is_some_and(|(request, _)| request.json) {
         let each = models.iter().map(|(request, audited)| match audited {
             Ok(audit) => json(request, audit, verdict(audit).0, verdict(audit).1),
@@ -131,6 +151,40 @@ pub fn print_all(package: &Path, models: &[Audited]) -> ExitCode {
 
 pub fn print(request: &Request, audit: &Audit) -> ExitCode {
     let (outcome, code) = verdict(audit);
+    if let Some(receipt_path) = &request.receipt {
+        let settled = audit.findings.iter().filter(|f| !is_gap(f) && f.status != Status::Undecided).count()
+            + audit.lemmas.iter().filter(|l| l.status == LemmaStatus::LoadBearing).count();
+        let open = audit.findings.iter().filter(|f| is_gap(f) || (f.status == Status::Undecided && f.accepted.is_none())).count()
+            + audit.remarks.iter().filter(|r| r.accepted.is_none()).count()
+            + audit.lemmas.iter().filter(|l| l.status == LemmaStatus::Redundant && l.accepted.is_none()).count();
+        let broken = usize::from(matches!(audit.stopped.as_ref().map(|(h, _, _)| h.as_str()), Some("broken")));
+        let claims = audit
+            .lemmas
+            .iter()
+            .map(|l| crate::cli::receipt::ClaimSummary {
+                id: l.name.clone(),
+                kind: "lemma".into(),
+                status: l.status.as_str().into(),
+                scope: "ablation".into(),
+            })
+            .collect();
+        let r_input = crate::cli::receipt::ReceiptInput {
+            command: "audit".into(),
+            input_path: request.file.clone(),
+            second_solver: None,
+            antt_audit: crate::cli::receipt::AnttAudit { axioms: 0, proof_holes: 0, unproved: open + broken },
+            claims,
+            settled,
+            open,
+            broken,
+            scope: if audit.cut.is_none() { "complete audit".into() } else { "bounded audit".into() },
+            exit_code: code,
+        };
+        if let Err(why) = crate::cli::receipt::write(receipt_path, &r_input) {
+            error(request.json, &why);
+            return ExitCode::from(4);
+        }
+    }
     if request.json {
         crate::cli::brief::emit(&json(request, audit, outcome, code));
     } else {

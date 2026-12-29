@@ -79,6 +79,11 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     {
         return Err("--protect-specs applies to check, test, audit, and prove on .dg models or Cargo packages".into());
     }
+    if inv.receipt.is_some()
+        && (!checking || !(cargo || inv.file.extension().is_some_and(|e| e == "dg")))
+    {
+        return Err("--receipt applies to check, test, audit, and prove on .dg models or Cargo packages".into());
+    }
     if inv.edition.is_some() && !rust {
         return Err(
             "--edition is for standalone .rs files. Cargo uses the edition in Cargo.toml.".into(),

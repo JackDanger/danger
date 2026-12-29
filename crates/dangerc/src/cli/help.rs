@@ -82,6 +82,7 @@ it and the break does not.
   --protect-specs REF
                      Fail if claims, lemmas, expects or accepts were weakened
                      or removed relative to git REF
+  --receipt FILE     Emit a tamper-evident verification proof receipt JSON
   --json             Print the same facts as one JSON object
   --brief            The same, cut to what is left to do
   --sarif            Emit SARIF 2.1.0 for code scanning
@@ -132,6 +133,7 @@ a saved proof. With --check it means every saved proof.
   --protect-specs REF
                    Fail if claims, lemmas, expects or accepts were weakened
                    or removed relative to git REF
+  --receipt FILE   Emit a tamper-evident verification proof receipt JSON
   --json           Print one JSON object
   --brief          The same, cut to what is left to do
   --sarif          Emit SARIF 2.1.0 for code scanning
@@ -308,6 +310,7 @@ Model options
   --protect-specs REF
                     Fail if claims, lemmas, expects or accepts were weakened
                     or removed relative to git REF
+  --receipt FILE    Emit a tamper-evident verification proof receipt JSON
   --json            Emit one result for a model, Cargo or standalone type check
   --brief           The same, cut to what is left to do
   --sarif           Emit SARIF 2.1.0 for code scanning
@@ -380,6 +383,7 @@ Model options
   --protect-specs REF
                     Fail if claims, lemmas, expects or accepts were weakened
                     or removed relative to git REF
+  --receipt FILE    Emit a tamper-evident verification proof receipt JSON
   --json            Emit one JSON object with all results and counts
   --brief           The same, cut to the cases that do not match
   --sarif           Emit SARIF 2.1.0 for code scanning

@@ -20,7 +20,7 @@ use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--json | --brief | --sarif]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--json | --brief | --sarif]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -51,6 +51,7 @@ struct Request {
     only: Vec<String>,
     assume: Vec<String>,
     protect_specs: Option<String>,
+    receipt: Option<PathBuf>,
     json: bool,
     /// The work that may go into the suggested facts before the whole search starts from them.
     offering: u64,
@@ -127,6 +128,7 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             "--only" => out.only.push(value("a claim")?),
             "--assume" => out.assume.push(value("a lemma")?),
             "--protect-specs" => out.protect_specs = Some(value("a git ref")?),
+            "--receipt" => out.receipt = Some(PathBuf::from(value("a file path")?)),
             "--json" | "--brief" | "--sarif" => out.json = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option `{arg}`. {USAGE}")),
             _ if out.file.as_os_str().is_empty() => out.file = PathBuf::from(arg),
@@ -232,9 +234,13 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
         return Ok(package::run(&all));
     }
     let mut settled = None;
+    let mut receipt_ctx: Option<(PathBuf, PathBuf, Option<String>)> = None;
     let (json, answer) = match parse(args) {
         Err(why) => (args.iter().filter_map(|a| a.to_str()).any(brief::asks_for_json), Err(why)),
         Ok(request) => {
+            if let Some(rp) = &request.receipt {
+                receipt_ctx = Some((rp.clone(), request.file.clone(), request.solver.clone()));
+            }
             if let Some(git_ref) = &request.protect_specs {
                 match crate::protect_specs::check_file(&request.file, git_ref) {
                     Ok(rep) if !rep.is_ok() => {
@@ -256,6 +262,86 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let mut answer = answer.unwrap_or_else(|why| Answer { code: INVALID, headline: why, ..Answer::default() });
     if let Some(spec) = super::SPEC.get() {
         answer.in_words_of(spec);
+    }
+    if let Some((receipt_path, input_path, second_solver)) = receipt_ctx {
+        let mut claims = Vec::new();
+        let (mut settled_n, mut open_n, mut broken_n) = (0usize, 0usize, 0usize);
+        for f in &answer.findings {
+            let id = f
+                .subject
+                .as_ref()
+                .map(|s| s.id.clone())
+                .or_else(|| f.certificate.as_ref().map(|c| c.invariant.clone()));
+            let Some(id) = id else { continue };
+            let status = match f.severity {
+                Severity::Pass => {
+                    settled_n += 1;
+                    "proved"
+                }
+                Severity::Error => {
+                    if answer.code == BROKEN {
+                        broken_n += 1;
+                        "broken"
+                    } else {
+                        open_n += 1;
+                        "unproved"
+                    }
+                }
+                Severity::Warning => {
+                    open_n += 1;
+                    "unproved"
+                }
+                Severity::Info => continue,
+            };
+            claims.push(crate::cli::receipt::ClaimSummary {
+                id,
+                kind: f.analysis.to_owned(),
+                status: status.to_owned(),
+                scope: "all values".to_owned(),
+            });
+        }
+        for o in &answer.open {
+            if !claims.iter().any(|c| c.id == o.claim) {
+                open_n += 1;
+                claims.push(crate::cli::receipt::ClaimSummary {
+                    id: o.claim.clone(),
+                    kind: "claim".into(),
+                    status: "open".into(),
+                    scope: if o.given.is_empty() {
+                        "all values".into()
+                    } else {
+                        format!("given {}", o.given.join(", "))
+                    },
+                });
+            }
+        }
+        let scope = if answer.open.is_empty() && answer.code == SETTLED {
+            "all values".into()
+        } else if !answer.open.is_empty() {
+            "partial proof".into()
+        } else {
+            "unproved".into()
+        };
+        let r_input = crate::cli::receipt::ReceiptInput {
+            command: "prove".into(),
+            input_path,
+            second_solver,
+            antt_audit: crate::cli::receipt::AnttAudit {
+                axioms: 0,
+                proof_holes: 0,
+                unproved: open_n + broken_n,
+            },
+            claims,
+            settled: settled_n,
+            open: open_n,
+            broken: broken_n,
+            scope,
+            exit_code: answer.code,
+        };
+        if let Err(why) = crate::cli::receipt::write(&receipt_path, &r_input) {
+            eprintln!("danger: {why}");
+            return Ok(ExitCode::from(INVALID));
+        }
     }
     if !json && answer.code == INVALID {
         eprintln!("danger: {}", answer.headline);
@@ -294,7 +380,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         return Ok(Answer { code: UNDECIDED, headline: f.message.clone(), ..Answer::default() });
     }
     let program = if request.only.is_empty() { program } else { std::borrow::Cow::Owned(only(request, program.into_owned())?) };
-    let alone = request.only.is_empty() && request.assume.is_empty() && request.tries.is_empty() && request.solver.is_none() && !request.fresh;
+    let alone = request.only.is_empty() && request.assume.is_empty() && request.tries.is_empty() && request.solver.is_none() && !request.fresh && request.receipt.is_none();
     if alone && !searched(&request.file, &request.variants) {
         *settled = Settled::of(&source, options, beside(&request.file), &program);
         if settled.as_ref().is_some_and(|s| s.said.is_some()) {

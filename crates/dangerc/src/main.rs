@@ -117,6 +117,8 @@ struct Invocation {
     strict: bool,
     /// `--protect-specs <git-ref>`: fail if claims/specs were weakened relative to `<git-ref>`.
     protect_specs: Option<String>,
+    /// `--receipt <file.json>`: emit a tamper-evident verification proof receipt.
+    receipt: Option<PathBuf>,
     /// `danger emit --functions`: the program's own Rust items alone.
     functions: bool,
     /// `danger emit --records rust|cpp`: the layout of every `record`, for code outside Danger.
@@ -229,6 +231,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         prove: false,
         strict: false,
         protect_specs: None,
+        receipt: None,
         functions: false,
         records: None,
         namespace: None,
@@ -319,6 +322,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--strict" => invocation.strict = true,
             "--protect-specs" => {
                 invocation.protect_specs = Some(args.next().ok_or("--protect-specs takes a git ref")?);
+            }
+            "--receipt" => {
+                invocation.receipt = Some(PathBuf::from(args.next().ok_or("--receipt takes a file path")?));
             }
             "--" => invocation.passthrough.extend(args.by_ref()),
             other => {

@@ -169,6 +169,8 @@ pub struct Request {
     pub states: Option<usize>,
     /// `--protect-specs <git-ref>`: fail if claims/specs were weakened relative to `<git-ref>`.
     pub protect_specs: Option<String>,
+    /// `--receipt <file.json>`: emit a tamper-evident verification proof receipt.
+    pub receipt: Option<PathBuf>,
     /// For `danger test`: a quick audit or none, and no claims to add.
     pub quick: bool,
 }
@@ -194,6 +196,7 @@ fn request(args: &[OsString]) -> Result<Request, String> {
             "--variant" => request.variants.push(value("a name")?),
             "--model" => request.model = Some(value("a name")?),
             "--protect-specs" => request.protect_specs = Some(value("a git ref")?),
+            "--receipt" => request.receipt = Some(PathBuf::from(value("a file path")?)),
             "--max-states" => {
                 let n = value("a positive integer")?;
                 request.states = Some(n.replace('_', "").parse().ok().filter(|&n| n > 0).ok_or(format!("--max-states takes a positive integer, not `{n}`"))?);
@@ -348,7 +351,7 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
             confirm(source, &mut audit, claims, &options);
         }
     }
-    if !request.quick && audit.stopped.is_none() && !source.program.lemmas.is_empty() {
+    if !request.quick && audit.stopped.is_none() && lemmas::has_lemmas(&source.program) {
         audit.lemmas = lemmas::ablate(source, &audit.variants, audit.model.as_deref());
     }
     Ok(audit)

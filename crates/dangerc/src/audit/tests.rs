@@ -333,6 +333,36 @@ expect [] => pass;
 }
 
 #[test]
+fn spec_lemma_ablation_separates_load_bearing_from_redundant_lemmas() {
+    let dir = Dir::new("spec_lemma_ablation");
+    let model = r#"
+spec EvenCounter {
+    var y: u8 = 0;
+
+    action inc() when y < 254 {
+        y += 2;
+    }
+
+    lemma y_even: (y & 1) == 0;
+    lemma y_redundant: y <= 255;
+    invariant y_bounded: y <= 254;
+}
+"#;
+    let src = source(&dir.0, "spec_lemma_ablation", model);
+    assert!(lemmas::has_lemmas(&src.program));
+    let results = lemmas::ablate(&src, &[], None);
+    assert_eq!(results.len(), 2, "{results:?}");
+
+    let even = results.iter().find(|r| r.name == "EvenCounter.y_even").expect("EvenCounter.y_even result");
+    assert_eq!(even.status, lemmas::LemmaStatus::LoadBearing, "{even:?}");
+    assert!(even.dependents.iter().any(|d| d == "EvenCounter.y_bounded"), "{even:?}");
+
+    let redundant = results.iter().find(|r| r.name == "EvenCounter.y_redundant").expect("EvenCounter.y_redundant result");
+    assert_eq!(redundant.status, lemmas::LemmaStatus::Redundant, "{redundant:?}");
+    assert!(redundant.dependents.is_empty(), "{redundant:?}");
+}
+
+#[test]
 fn lemma_ablation_returns_empty_for_models_without_lemmas() {
     let dir = Dir::new("no_lemmas");
     let model = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant small: x <= 1;\nexpect [] => pass;\n";

@@ -148,3 +148,52 @@ expect [] => pass;
     assert!(stdout.contains("\"danger/redundant-lemma\""), "{stdout}");
     assert!(stdout.contains("y_redundant"), "{stdout}");
 }
+
+#[test]
+fn protect_specs_accepts_semantically_stronger_invariant_rewrite() {
+    let repo = Repo::new("strengthen");
+    repo.commit("m.dg", MODEL);
+
+    // Strengthening `x <= 10` to `x <= 5` is proved via Z3 (`x <= 5 => x <= 10`) and passes!
+    repo.write("m.dg", &MODEL.replace("invariant bounded: x <= 10;", "invariant bounded: x <= 5;"));
+    let (code, stdout, stderr) = repo.danger(&["check", "m.dg", "--protect-specs", "HEAD"]);
+    assert_eq!(code, 0, "expected semantic strengthening to pass:\nstdout: {stdout}\nstderr: {stderr}");
+}
+
+#[test]
+fn receipt_flag_emits_verifiable_receipts_across_check_test_audit_and_prove() {
+    let repo = Repo::new("receipts");
+    let strong_model = r#"
+variant bug;
+shared x: u8 = 0;
+proc p {
+    if bug { store x = 20; } else { store x = 1; }
+}
+invariant bounded: x <= 10;
+invariant reaches_one: !p[0].done() || x == 1;
+expect [] => pass;
+expect [bug] => violates bounded;
+"#;
+    repo.write("m.dg", strong_model);
+
+    for (cmd, receipt) in [
+        ("check", "check.receipt.json"),
+        ("test", "test.receipt.json"),
+        ("audit", "audit.receipt.json"),
+        ("prove", "prove.receipt.json"),
+    ] {
+        let (code, stdout, stderr) = repo.danger(&[cmd, "m.dg", "--receipt", receipt]);
+        assert_eq!(code, 0, "{cmd} --receipt failed:\nstdout: {stdout}\nstderr: {stderr}");
+        let body = std::fs::read_to_string(repo.0.join(receipt))
+            .unwrap_or_else(|e| panic!("{cmd}: receipt {receipt} not written: {e}"));
+        assert!(body.contains("\"schema\":\"danger-proof-receipt/v1\""), "{cmd}: {body}");
+        assert!(body.contains(&format!("\"command\":\"{cmd}\"")), "{cmd}: {body}");
+        assert!(body.contains("\"input_sha256\":"), "{cmd}: {body}");
+        assert!(body.contains("\"semantic_sha256\":"), "{cmd}: {body}");
+        assert!(body.contains("\"danger_binary_sha256\":"), "{cmd}: {body}");
+        assert!(body.contains("\"solvers\":{\"primary\":\"z3 "), "{cmd}: {body}");
+        assert!(body.contains("\"antt_audit\":{\"axioms\":0,\"proof_holes\":0,\"unproved\":0,\"clean\":true}"), "{cmd}: {body}");
+        assert!(body.contains("\"exit_code\":0"), "{cmd}: {body}");
+        assert!(body.contains("\"receipt_sha256\":"), "{cmd}: {body}");
+    }
+}
