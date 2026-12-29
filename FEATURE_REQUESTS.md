@@ -177,6 +177,12 @@ Where one does not hold yet, the gap is a request below.
   the tree, and one decides each step in order, which takes 0.35 s of paxos's 22 s of work. With a load
   of 12 to 15 on 8 cores, paxos takes 22.0 s on 1 thread and 5.0 on 8. Done when 8 threads are measured
   to run 6x faster than one with nothing else running, or what stops them is known.
+- **Tell what a long MIR exploration has run before it ends.** On dz-port's deltazippy.dg
+  `danger check --explorer mir` printed nothing for its first 12 minutes (peterson.dg: 130,000 states
+  in 5 minutes, and past 12 minutes with no result), and the explorer says nothing on stdout until it
+  hands over its report, so `check` names only the elapsed time on stderr every 30 s and the verdict
+  comes at the end or at `-- --max-states N` (INCOMPLETE). Done when the explorer streams its own
+  state counts, and the bounds it runs under, on a fixed cadence of its own.
 - **Spill the tree to disk.** `DANGER_STATE_MEMORY_MB` gives the tree half of its budget. When that is
   spent, or the machine runs short (`memory::has_room_for`: a quarter of it or of the control group must
   stay free), the tree stops growing; the log is then made whole again from the tree, and the search goes
