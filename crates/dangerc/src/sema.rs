@@ -322,6 +322,24 @@ fn check_predicates(program: &Program) -> Result<()> {
         let Some(spec) = program.specs.iter().find(|s| s.name == r.spec) else {
             return Err(Error::at(r.line, format!("`refines {}`: no spec of that name", r.spec)));
         };
+        let mut calls = BTreeSet::new();
+        for (proc, action) in &r.linearizable {
+            if !calls.insert(proc) {
+                return Err(Error::at(r.line, format!("two linearization points for `{proc}`")));
+            }
+            let Some(process) = program.procs.iter().find(|p| &p.name == proc) else {
+                return Err(Error::at(r.line, format!("no process named `{proc}` to linearize")));
+            };
+            if process.may_panic || process.dormant {
+                return Err(Error::at(r.line, "a linearized process must start active and may not declare `#[may_panic]`"));
+            }
+            let Some(operation) = spec.actions.iter().find(|a| &a.name == action) else {
+                return Err(Error::at(r.line, format!("spec `{}` has no action `{action}`", r.spec)));
+            };
+            if !operation.params.is_empty() {
+                return Err(Error::at(r.line, "a linearization point needs an action without parameters"));
+            }
+        }
         let mapped: Vec<&str> = r.fields.iter().map(|(f, _)| f.as_str()).collect();
         let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
         if let Some(missing) = vars.iter().find(|v| !mapped.contains(v)) {

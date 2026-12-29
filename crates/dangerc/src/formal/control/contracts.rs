@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use danger_rt::claims::Kind as ClaimKind;
 
+use super::eval::induction::Search;
 use super::eval::{ActiveContract, Eval, Function, Kind as SiteKind, State, Ty, Val};
 use super::solver::{self, number, Ask, Halt, Meter, Solver, Verdict};
 use super::steps::populate_world;
@@ -73,6 +74,7 @@ pub enum ContractVerdict {
         ensures: usize,
         decreases: usize,
         vacuous_requires: bool,
+        inferred: Vec<(u32, String)>,
         method: ContractProofMethod,
     },
     Broken {
@@ -191,7 +193,7 @@ fn record_verdict(
 ) {
     let id = claim_id(&name);
     match &verdict {
-        ContractVerdict::Proved { requires, ensures, decreases, vacuous_requires, method } => {
+        ContractVerdict::Proved { requires, ensures, decreases, vacuous_requires, inferred, method } => {
             report.proved.insert(name.clone());
             let mut clauses = Vec::new();
             if *requires > 0 {
@@ -203,6 +205,7 @@ fn record_verdict(
             if *decreases > 0 {
                 clauses.push(format!("{decreases} decreases"));
             }
+            clauses.extend(inferred.iter().map(|(line, fact)| format!("inferred {fact} at line {line}")));
             let summary = if clauses.is_empty() {
                 "0 clauses".to_owned()
             } else {
@@ -318,6 +321,7 @@ fn verify_antt_fallback(
             ensures: contract.ensures.len(),
             decreases: contract.decreases.len(),
             vacuous_requires: false,
+            inferred: Vec::new(),
             method: ContractProofMethod::AnTT {
                 file: file.display().to_string(),
                 theorem,
@@ -533,6 +537,38 @@ fn verify_fn(
     z3: &mut Solver,
     guard: Instant,
 ) -> ContractVerdict {
+    // Houdini: regenerate the VCs after each refuted candidate. This removes
+    // the candidate from *every* hypothesis, even at subsequent loops, before
+    // trusting any proof. All rounds share the function's original budget.
+    let meter = Meter::new(solver::scale(FN_WORK), guard);
+    let mut search = Search::default();
+    for _ in 0..=8 {
+        search.selected.clear();
+        let old = search.rejected.len();
+        let verdict = verify_attempt(world, f, name, fn_line, terms, z3, &meter, Some(&mut search));
+        if search.selected.is_empty() || matches!(verdict, ContractVerdict::Proved { .. }) {
+            return verdict;
+        }
+        if search.rejected.len() == old {
+            break;
+        }
+    }
+    // A witness against an inferred loop head may be unreachable. Use
+    // ordinary unrolling to distinguish a real bug from a weak invariant.
+    verify_attempt(world, f, name, fn_line, terms, z3, &meter, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_attempt(
+    world: &super::eval::World,
+    f: &Function,
+    name: &str,
+    fn_line: u32,
+    terms: &mut Terms,
+    z3: &mut Solver,
+    meter: &Meter,
+    search: Option<&mut Search>,
+) -> ContractVerdict {
     let mut eval = Eval::new(world, terms, State::default());
     let mut param_scope = BTreeMap::new();
     let mut param_leaves = Vec::new();
@@ -585,12 +621,14 @@ fn verify_fn(
     }
 
     // 3. Evaluate body under `pre`.
+    eval.search = search;
     eval.path.push(pre);
     let (ret_val, exit_scope, final_assumed) = match eval.eval_fn_body(f, param_scope.clone(), fn_line) {
         Ok(v) => v,
         Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
     };
     eval.active_contract = None;
+    let mut search = eval.search.take();
 
     let body_sites = std::mem::take(&mut eval.sites);
     let call_obligations = std::mem::take(&mut eval.call_obligations);
@@ -626,12 +664,10 @@ fn verify_fn(
     eval.old_scope = None;
     let ens_sites = std::mem::take(&mut eval.sites);
 
-    let meter = Meter::new(solver::scale(FN_WORK), guard);
-
     // Check if `#[requires]` is vacuously unsatisfiable.
     let vacuous_requires = if !f.contract.requires.is_empty() {
         matches!(
-            ask_sat(eval.terms, z3, &[pre], None, &param_leaves, &[], &meter),
+            ask_sat(eval.terms, z3, &[pre], None, &param_leaves, &[], meter),
             Ok(Verdict::Unsat)
         )
     } else {
@@ -651,9 +687,13 @@ fn verify_fn(
         }
         let mut all_leaves = param_leaves.clone();
         all_leaves.extend(extra_leaves.iter().cloned());
-        match ask_sat(eval.terms, z3, &base_assumptions, Some(ob.when), &all_leaves, &ret_leaves, &meter) {
+        match ask_sat(eval.terms, z3, &base_assumptions, Some(ob.when), &all_leaves, &ret_leaves, meter) {
             Ok(Verdict::Unsat) => {}
             Ok(Verdict::Sat) => {
+                if let (Some(id), Some(search)) = (&ob.candidate, &mut search) {
+                    search.rejected.insert(id.clone());
+                    return ContractVerdict::Undecided { reason: format!("discarded candidate {} at line {}", id.1, id.0) };
+                }
                 let cex = extract_counterexample(z3, eval.terms, &param_leaves, &extra_leaves, &[], None);
                 return ContractVerdict::Broken {
                     kind: ob.kind,
@@ -678,7 +718,7 @@ fn verify_fn(
             continue;
         }
         let check_when = eval.terms.and(&[pre, site.when]);
-        match ask_sat(eval.terms, z3, &base_assumptions, Some(check_when), &param_leaves, &ret_leaves, &meter) {
+        match ask_sat(eval.terms, z3, &base_assumptions, Some(check_when), &param_leaves, &ret_leaves, meter) {
             Ok(Verdict::Unsat) => {}
             Ok(Verdict::Sat) => {
                 let cex = extract_counterexample(z3, eval.terms, &param_leaves, &[], &[], None);
@@ -709,7 +749,7 @@ fn verify_fn(
     post_and_ret_leaves.extend(ret_leaves.iter().cloned());
     for (ens_line, ens_text, ens_t) in &ensures_terms {
         let violated = eval.terms.not(*ens_t);
-        match ask_sat(eval.terms, z3, &ens_assumptions, Some(violated), &param_leaves, &post_and_ret_leaves, &meter) {
+        match ask_sat(eval.terms, z3, &ens_assumptions, Some(violated), &param_leaves, &post_and_ret_leaves, meter) {
             Ok(Verdict::Unsat) => {}
             Ok(Verdict::Sat) => {
                 let cex = extract_counterexample(z3, eval.terms, &param_leaves, &[], &mut_exit_leaves, Some(&ret_leaves));
@@ -734,6 +774,7 @@ fn verify_fn(
         ensures: f.contract.ensures.len(),
         decreases: f.contract.decreases.len(),
         vacuous_requires,
+        inferred: search.map(|s| s.selected.clone()).unwrap_or_default(),
         method: ContractProofMethod::Smt,
     }
 }
@@ -1828,6 +1869,142 @@ fn count_loop(n: u64) -> u64 {
             assert!(replayed.asked > 0, "cvc5 should replay at least one query");
             assert!(replayed.against.is_empty(), "cvc5 disagreed: {:?}", replayed.against);
             assert!(replayed.open.is_empty(), "cvc5 left queries open: {:?}", replayed.open);
+        }
+    }
+
+    #[test]
+    fn inferred_loop_bounds_and_equalities_survive_houdini_and_replay() {
+        let prog = parse_prog(r#"
+#[ensures(|ret| ret == n)]
+fn count(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    let mut k: u64 = 0;
+    while i != n { i += 1; j += 1; k = 0; }
+    j
+}
+
+#[ensures(|ret| ret == 0)]
+fn drain(n: u64) -> u64 {
+    let mut left: u64 = n;
+    while left > 0 { left -= 1; }
+    left
+}
+"#);
+        let _guard = CVC5_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cvc5 = Second::find("/tmp/cvc5").ok();
+        if cvc5.is_some() {
+            second::record();
+        }
+        let report = verify("test", &prog, &[]);
+        assert_eq!(report.proved.len(), 2, "{:?}", report.results);
+        let count = report.results.iter().find(|r| r.name == "count").unwrap();
+        let ContractVerdict::Proved { inferred, .. } = &count.verdict else { unreachable!() };
+        // The opposite bound fails on entry and k == i fails on the back edge.
+        assert_eq!(inferred.len(), 2, "{inferred:?}");
+        assert!(inferred.iter().any(|(_, i)| i == "i <= n"));
+        assert!(inferred.iter().any(|(_, i)| i == "j == i"));
+        if let Some(second) = cvc5 {
+            let replayed = second.replay();
+            assert!(replayed.asked > 0);
+            assert!(replayed.against.is_empty(), "{:?}", replayed.against);
+            assert!(replayed.open.is_empty(), "{:?}", replayed.open);
+        }
+    }
+
+    #[test]
+    fn inferred_loop_never_assumes_preservation_safety_or_progress() {
+        let prog = parse_prog(r#"
+#[ensures(|ret| ret == 3)]
+fn overshoot() -> u8 {
+    let mut i: u8 = 0;
+    while i < 3 { i += 2; }
+    i
+}
+
+#[ensures(|ret| ret == n)]
+fn stalled(n: u8) -> u8 {
+    let mut i: u8 = 0;
+    while i < n { i += 0; }
+    i
+}
+
+#[ensures(|ret| ret == n)]
+fn overflow(n: u8) -> u8 {
+    let mut i: u8 = 0;
+    let mut x: u8 = 255;
+    while i < n { i += 1; x += 1; }
+    i
+}
+
+#[ensures(|ret| ret == 4)]
+fn bad_rank() -> u8 {
+    let mut i: u8 = 0;
+    #[decreases(i)]
+    while i < 4 { i += 1; }
+    i
+}
+"#);
+        let report = verify("test", &prog, &[]);
+        assert!(report.proved.is_empty(), "{:?}", report.results);
+        for (name, kind) in [("overshoot", "ensures"), ("bad_rank", "decreases")] {
+            let result = report.results.iter().find(|r| r.name == name).unwrap();
+            assert!(matches!(result.verdict, ContractVerdict::Broken { kind: k, .. } if k == kind), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn invariant_loops_check_returns_breaks_and_the_zero_iteration_exit() {
+        let src = r#"
+#[ensures(|r| r == n)]
+fn count(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i <= n)]
+    #[decreases(n - i)]
+    loop {
+        if i == n { return i; }
+        i += 1;
+    }
+}
+
+#[ensures(|r| r <= n)]
+fn stop(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i <= n)]
+    #[decreases(n - i)]
+    while i < n {
+        if i == 7 { return i; }
+        if i == 5 { break; }
+        i += 1;
+    }
+    i
+}
+
+#[ensures(|r| r == n)]
+fn bad_return(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i <= n)]
+    while i < n {
+        if i == 1 { return i; }
+        i += 1;
+    }
+    n
+}
+
+#[ensures(|r| r == n)]
+fn bad_tail(n: u64) -> u64 {
+    #[invariant(true)]
+    while n > 0 { return n; }
+    1
+}
+"#;
+        let report = verify("test", &parse_prog(src), &[]);
+        for name in ["count", "stop"] {
+            assert!(report.proved.contains(name), "{name}: {:?}", report.results);
+        }
+        for name in ["bad_return", "bad_tail"] {
+            let r = report.results.iter().find(|r| r.name == name).unwrap();
+            assert!(matches!(r.verdict, ContractVerdict::Broken { kind: "ensures", .. }), "{r:?}");
         }
     }
 

@@ -264,3 +264,39 @@ pub fn bad_loop(n: u64) -> u64 {
     assert!(out.contains("after: *x ="), "expected concrete post *x counterexample:\n{out}");
     assert!(out.contains("not preserved"), "expected loop invariant preservation failure:\n{out}");
 }
+
+#[test]
+fn inferred_loop_proof_rechecks_and_rejects_tampering() {
+    let path = write_temp(
+        "inferred.rs",
+        r#"
+#[ensures(|result| result == n)]
+fn count(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    while i != n { i += 1; j += 1; }
+    j
+}
+"#,
+    );
+    let p = path.to_str().unwrap();
+    let proof = path.with_added_extension("proof");
+    let _ = std::fs::remove_file(&proof);
+    let check = ["prove", p, "--check", "--json"];
+    assert_eq!(run(&check).0, 2);
+    assert!(!proof.exists());
+    let (code, out, err) = run(&["prove", p, "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let saved = std::fs::read_to_string(&proof).unwrap();
+    assert!(saved.contains("fact i <= n;") && saved.contains("fact j == i;"), "{saved}");
+    assert_eq!(run(&check).0, 0);
+    let tampered = saved.replace("i <= n", "i > n");
+    std::fs::write(&proof, &tampered).unwrap();
+    let (code, out, err) = run(&check);
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(out.contains("stale"), "{out}");
+    assert_eq!(std::fs::read_to_string(&proof).unwrap(), tampered);
+    let (code, out, err) = run(&["check", p, "--prove", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("inferred i <= n"), "{out}");
+}

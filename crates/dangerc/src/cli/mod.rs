@@ -1,10 +1,12 @@
 //! User-facing commands that do not need to compile an input project.
+mod alethe;
 pub(crate) mod bisect;
 pub(crate) mod brief;
 mod completions;
 mod doctor;
 pub(crate) mod examples;
 mod help;
+mod sim;
 pub(crate) mod lockfile;
 pub(crate) mod projects;
 pub(crate) mod receipt;
@@ -240,9 +242,20 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         "lint" => return crate::lint::run(options).map(Some),
         "coverage" => return crate::coverage::run(options).map(Some),
         "digest" => return crate::digest::run(options).map(Some),
+        "certificate" => return alethe::run(options).map(Some),
+        "verify-receipt" => {
+            let (file, input) = match options {
+                [file] => (file, None),
+                [file, input] => (file, Some(Path::new(input))),
+                _ => return Err("usage: danger verify-receipt FILE [INPUT]".into()),
+            };
+            receipt::verify_receipt(Path::new(file), input)?;
+            println!("Receipt and input digests match. Any embedded Boolean certificate was replayed.");
+        }
         "lock" => return lockfile::run(options).map(Some),
         "bisect" => return bisect::run(options).map(Some),
         "validate-arm64" => return crate::arm64_validate::run(options).map(Some),
+        "sim" => return sim::run(options).map(Some),
         "replay" => return crate::trace_replay::run(options).map(Some),
         "demo" => match options {
             [] => return crate::demo::run(false).map(Some),

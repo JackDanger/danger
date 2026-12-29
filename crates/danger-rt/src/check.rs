@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 mod again;
+pub mod sim;
 mod bounded;
 #[doc(hidden)]
 pub mod audit;
@@ -596,6 +597,33 @@ impl<S, A: PartialEq + Debug> Refinement<S> for RefinementOf<S, A> {
     }
 }
 
+/// A fixed linearization point must take the specified action even when its
+/// result equals the old state. Every other edge must leave the projection alone.
+pub struct Linearization<S, A> {
+    pub name: String,
+    pub map: fn(&S) -> A,
+    pub init: fn(&A) -> bool,
+    pub next: fn(&S, &S, &A, &A) -> Result<(), String>,
+}
+
+impl<S, A: Debug> Refinement<S> for Linearization<S, A> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn check_init(&self, s: &S) -> Result<(), String> {
+        let a = (self.map)(s);
+        if !(self.init)(&a) {
+            return Err(format!("the initial state maps to {a:?}, which the abstract Init rejects"));
+        }
+        Ok(())
+    }
+
+    fn check_step(&self, from: &S, to: &S) -> Result<(), String> {
+        (self.next)(from, to, &(self.map)(from), &(self.map)(to))
+    }
+}
+
 /// `transition NAME: EXPR;`: a predicate over the state before and after every step.
 pub struct Transition<S> {
     pub name: String,
@@ -765,6 +793,7 @@ pub struct Options {
     pub symmetry: bool,
     /// `--trace PATH`: replay one observed schedule instead of exploring.
     pub trace: Option<PathBuf>,
+    pub simulation: Option<sim::Config>,
     /// `--allow-slow-storage`: keep exploring once older states are gone from memory.
     pub allow_slow_storage: bool,
     /// Whether to stop, from the time spent on reading states back and when the search began.
@@ -795,6 +824,7 @@ impl Default for Options {
             check_liveness: true,
             symmetry: true,
             trace: None,
+            simulation: None,
             allow_slow_storage: false,
             slow_storage: reads_dominate,
             until: None,
@@ -896,6 +926,10 @@ impl Options {
                     options.until = Some(names.split(',').map(str::to_owned).collect());
                 }
                 "--fine" => FINE.store(true, std::sync::atomic::Ordering::Relaxed),
+                "--simulate" if std::env::var_os(ANSWERS).is_none() => {
+                    options.simulation = Some(sim::Config::parse(args).unwrap_or_else(|e| refuse_option(e)));
+                    break;
+                }
                 "--trace" => {
                     let value = args.next().unwrap_or_default();
                     let path = PathBuf::from(&value);
@@ -1100,6 +1134,9 @@ pub(crate) struct Successor<S> {
 
 pub fn check<M: Model>(name: &str, options: Options) {
     silence_panics();
+    if let Some(config) = options.simulation {
+        sim::run::<M>(name, config);
+    }
     let started = Instant::now();
     let (verdict, why) = match &options.trace {
         Some(path) => crate::trace::replay_trace::<M>(name, path, &options),

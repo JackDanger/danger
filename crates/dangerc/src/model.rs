@@ -325,7 +325,30 @@ pub fn generated(
         let fields: Vec<String> = r.fields.iter().map(|(f, e)| format!("{f}: {{ {} }}", render(e))).collect();
         writeln!(out, "fn refmap_{0}(__s: &__State) -> {0} {{\n{view}{0} {{ {1} }}\n}}", r.spec, fields.join(", ")).unwrap();
         writeln!(out, "fn refinit_{0}(a: &{0}) -> bool {{ *a == {0}::init() }}", r.spec).unwrap();
-        writeln!(out, "fn refnext_{0}(a: &{0}, b: &{0}) -> bool {{ a.successors().contains(b) }}\n", r.spec).unwrap();
+        if r.linearizable.is_empty() {
+            writeln!(out, "fn refnext_{0}(a: &{0}, b: &{0}) -> bool {{ a.successors().contains(b) }}\n", r.spec).unwrap();
+        } else {
+            writeln!(out, "fn refnext_{0}(old: &__State, new: &__State, a: &{0}, b: &{0}) -> Result<(), String> {{", r.spec).unwrap();
+            out.push_str("    let mut completed = false;\n");
+            for (proc, action) in &r.linearizable {
+                writeln!(out, r#"    for (before, after) in old.{proc}.iter().zip(&new.{proc}) {{
+        if before.done() && !after.done() {{ return Err("completed call {proc} restarted".into()); }}
+        if !before.done() && after.done() {{
+            if completed {{ return Err("multiple calls completed at one point".into()); }}
+            completed = true;
+            if !a.action_{action}().contains(b) {{
+                return Err(format!("completion of {proc} must take {action}, but mapped {{a:?}} -> {{b:?}}"));
+            }}
+        }}
+    }}"#).unwrap();
+            }
+            out.push_str(r#"    if !completed && a != b {
+        return Err(format!("abstract state changed outside a linearization point: {a:?} -> {b:?}"));
+    }
+    Ok(())
+}
+"#);
+        }
     }
     if let Some(audit) = audit {
         out.push_str(audit);
@@ -337,7 +360,7 @@ pub fn generated(
         out.push_str("    __dg_record(\"@ran\");\n");
     }
     if program.properties.iter().any(|p| matches!(p.formula, Temporal::Within { .. })) {
-        out.push_str("    if options.trace.is_none() {\n        danger_rt::check::count_steps();\n    }\n");
+        out.push_str("    if options.trace.is_none() && options.simulation.is_none() {\n        danger_rt::check::count_steps();\n    }\n");
     }
     out.push_str("    match std::env::var(\"DANGER_SPEC\").ok().as_deref() {\n        None => {\n");
     for r in &program.refinements {
@@ -1555,8 +1578,9 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     for r in &program.refinements {
         writeln!(
             out,
-            "            Box::new(__RefinementOf::<__State, {0}> {{ name: \"{0}\".to_string(), map: refmap_{0}, init: refinit_{0}, next: refnext_{0} }}),",
-            r.spec
+            "            Box::new({1}::<__State, {0}> {{ name: \"{0}\".to_string(), map: refmap_{0}, init: refinit_{0}, next: refnext_{0} }}),",
+            r.spec,
+            if r.linearizable.is_empty() { "__RefinementOf" } else { "danger_rt::check::Linearization" }
         )
         .unwrap();
     }

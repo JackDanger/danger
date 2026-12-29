@@ -548,6 +548,7 @@ impl Family {
                 Read::Op(op, a, b) => values[a].zip(values[b]).map(|(a, b)| match op {
                     Arith::Plus if a <= u64::from(u8::MAX) => a.wrapping_add(b) & u64::from(u8::MAX),
                     Arith::Plus => a.wrapping_add(b),
+                    Arith::Times => a.wrapping_mul(b),
                     Arith::Minus if a <= u64::from(u8::MAX) => a.wrapping_sub(b) & u64::from(u8::MAX),
                     Arith::Minus => a.wrapping_sub(b),
                     Arith::Rem => a.checked_rem(b).unwrap_or(a),
@@ -1360,6 +1361,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             Word::Global(name) => point.globals[self.view.globals.keys().position(|k| k == name)?],
             Word::Param(name) => point.globals[globals + self.search.system.params.iter().position(|p| p.0 == *name)?],
             Word::Op(Arith::Plus, a, b) => Some(self.number(a, point)?.wrapping_add(self.number(b, point)?)),
+            Word::Op(Arith::Times, a, b) => Some(self.number(a, point)?.wrapping_mul(self.number(b, point)?)),
             _ => None,
         }
     }

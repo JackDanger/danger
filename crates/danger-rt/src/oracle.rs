@@ -11,6 +11,7 @@ pub struct Oracle {
     arities: Vec<usize>,
     position: usize,
     fuel: u64,
+    sample: Option<Random>,
 }
 
 pub const STEP_FUEL: u64 = 1_000_000;
@@ -20,16 +21,24 @@ pub(crate) struct StepLimit;
 
 impl Oracle {
     pub fn new(prefix: Vec<usize>) -> Self {
-        Oracle { received_from: None, spurious: false, prefix, arities: Vec::new(), position: 0, fuel: STEP_FUEL }
+        Oracle { received_from: None, spurious: false, prefix, arities: Vec::new(), position: 0, fuel: STEP_FUEL, sample: None }
+    }
+
+    pub(crate) fn sampled(seed: u64) -> Self {
+        Self { sample: Some(Random(seed)), ..Self::new(Vec::new()) }
     }
 
     pub fn choose(&mut self, arity: usize) -> usize {
         assert!(arity > 0, "choose over an empty range");
         let choice = match self.prefix.get(self.position) {
-            Some(&c) => c,
+            Some(&c) if c < arity => c,
+            // A trace, or a deletion while shrinking it, may ask for an impossible
+            // choice. Never feed it back into the model, even for one instruction.
+            Some(_) => std::panic::resume_unwind(Box::new(InvalidChoice)),
             None => {
-                self.prefix.push(0);
-                0
+                let c = self.sample.as_mut().map_or(0, |rng| rng.index(arity));
+                self.prefix.push(c);
+                c
             }
         };
         self.arities.push(arity);
@@ -81,5 +90,24 @@ impl Oracle {
             next[i] += 1;
             next
         })
+    }
+}
+
+pub(crate) struct InvalidChoice;
+
+/// SplitMix64. Freeze the stream here so a seed replays without a host RNG.
+pub(crate) struct Random(pub(crate) u64);
+
+impl Random {
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    pub(crate) fn index(&mut self, n: usize) -> usize {
+        ((self.next() as u128 * n as u128) >> 64) as usize
     }
 }

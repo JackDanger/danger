@@ -9,15 +9,18 @@
 //! ends inconclusive on a partial trace: unobserved is not passed.
 //!
 //! Trace files are JSON — `{description, mode, steps}`, each step
-//! `{proc, from}` — where `proc` is an index or a name like `worker[0]`,
+//! `{proc, from, choices}` — where `proc` is an index or a name like `worker[0]`,
 //! `from` is the checker's own location text like
 //! `"line 31: ack the insert"`, and a recorded `mode` (`coarse`/`fine`)
 //! must equal the run's: the same step means something else in the other
 //! mode. Scanned ahead by a hand-rolled reader, because the format is
-//! smaller than a JSON library.
+//! smaller than a JSON library. Optional `choices` gives the indices taken
+//! at the step's choice points, in order, so replay can take a specific
+//! branch without listing all its siblings.
 
 use std::path::Path;
 
+use crate::check::sim::{self, Claims, Stop};
 use crate::check::{fine, Model, Options, Status, Verdict};
 use crate::check::{Step, StepError, Successor};
 
@@ -49,13 +52,10 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
     for (key, value) in M::describe(&init) {
         println!("    {key} = {value}");
     }
-    for invariant in M::invariants() {
-        if !(invariant.holds)(&init) {
-            println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", invariant.name);
-            println!("  The observed run starts in a state this model refuses, so its first transition");
-            println!("  cannot be replayed: fix the initial values or the invariant.");
-            return (Verdict::Fail, None);
-        }
+    let claims = Claims::of::<M>();
+    if let Err(Stop::Failure(why)) = claims.judge(None, &init) {
+        println!("\n{why} in the initial state");
+        return (Verdict::Fail, None);
     }
     let mut state = init.clone();
     let processes = M::processes(&state);
@@ -79,7 +79,13 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
         }
         let mut ran: Vec<Successor<M::State>> = Vec::new();
         let mut blocked = false;
-        for item in crate::check::successors::<M>(&state, pid) {
+        let selected = observed.choices.as_ref().map(|digits| {
+            sim::recorded::<M>(&state, pid, digits).unwrap_or_else(|| {
+                refuse(format!("observed transition {reported}: choices do not match this step"))
+            })
+        });
+        let all = selected.is_none().then(|| crate::check::successors::<M>(&state, pid));
+        for item in selected.into_iter().chain(all.into_iter().flatten()) {
             match item {
                 Ok(Step::Ran(successor)) => ran.push(successor),
                 Ok(Step::Stopped(status)) => {
@@ -163,28 +169,17 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
             );
         }
         let next = unique.into_iter().next().unwrap();
-        if !M::constraints().iter().all(|check| (check.holds)(&next.state)) {
+        let result = claims.judge(Some(&state), &next.state);
+        if matches!(result, Err(Stop::Outside)) {
             println!("\nINCONCLUSIVE: `trace_{reported}`: the observation leaves this model's declared bounds");
-            println!("  A `model {{ ... }}` constraint is false after the recorded transition, so the model does not judge it.");
             print_around(&before, Some(&M::describe(&next.state)));
-            return (
-                Verdict::Incomplete,
-                Some("This trace is inconclusive, not a pass: the observed run stepped outside the model's declared bounds.".into()),
-            );
+            return (Verdict::Incomplete, Some("The observed run stepped outside the model's declared bounds.".into()));
         }
         let after = M::describe(&next.state);
         crate::check::words::moved(reported, &M::process_name(pid), &from_here, &M::location(&next.state, pid), &before, &after);
-        for refinement in M::refinements() {
-            if let Err(why) = refinement.check_step(&state, &next.state) {
-                println!(
-                    "\n{} VIOLATED: `{}`: {why}",
-                    refinement.kind(),
-                    refinement.name()
-                );
-                println!("  The observed transition {reported} of {total} breaks it: {} moves from {}.", M::process_name(pid), from_here);
-                print_around(&before, Some(&M::describe(&next.state)));
-                return (Verdict::Fail, None);
-            }
+        if let Err(Stop::Failure(why)) = result {
+            println!("\n{why} at observed transition {reported} of {total}.");
+            return (Verdict::Fail, Some("The recorded schedule breaks a safety claim.".into()));
         }
         state = next.state.clone();
     }
@@ -267,6 +262,7 @@ enum ProcRef {
 struct Observed {
     proc: ProcRef,
     from: Option<String>,
+    choices: Option<Vec<usize>>,
 }
 
 struct Trace {
@@ -511,6 +507,7 @@ impl<'a> Scanner<'a> {
             self.expect(b'{', "each trace step must be a JSON object")?;
             let mut proc = None;
             let mut from = None;
+            let mut choices = None;
             self.skip_ws();
             if self.peek() == Some(b'}') {
                 self.pos += 1;
@@ -533,6 +530,27 @@ impl<'a> Scanner<'a> {
                                 Value::Number(index) => ProcRef::Index(index),
                             });
                         }
+                        "choices" => {
+                            if choices.is_some() {
+                                return Err(self.fail(at, "`choices` appears twice in one step"));
+                            }
+                            self.expect(b'[', "choices must be an array")?;
+                            let mut digits = Vec::new();
+                            self.skip_ws();
+                            if self.peek() != Some(b']') {
+                                loop {
+                                    let Value::Number(index) = self.value("a choice index")? else {
+                                        return Err(self.fail(at, "a choice is a nonnegative index"));
+                                    };
+                                    digits.push(index);
+                                    self.skip_ws();
+                                    if self.peek() != Some(b',') { break; }
+                                    self.pos += 1;
+                                }
+                            }
+                            self.expect(b']', "expected the end of choices")?;
+                            choices = Some(digits);
+                        }
                         "from" => {
                             if from.is_some() {
                                 return Err(self.fail(at, "`from` appears twice in one step"));
@@ -544,7 +562,7 @@ impl<'a> Scanner<'a> {
                             }
                         }
                         other => {
-                            return Err(self.fail(at, format!("unknown step key `{other}`: a step supports proc and from").as_str()))
+                            return Err(self.fail(at, format!("unknown step key `{other}`: a step supports proc, from and choices").as_str()))
                         }
                     }
                     self.skip_ws();
@@ -561,7 +579,7 @@ impl<'a> Scanner<'a> {
             let Some(proc) = proc else {
                 return Err(self.fail(self.pos, "a step must name the process that made the transition"));
             };
-            obsns.push(Observed { proc, from });
+            obsns.push(Observed { proc, from, choices });
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,

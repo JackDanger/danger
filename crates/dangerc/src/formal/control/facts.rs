@@ -73,6 +73,7 @@ pub type Keys = BTreeMap<String, Vec<Vec<T>>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Arith {
     Plus,
+    Times,
     Minus,
     Rem,
 }
@@ -525,6 +526,7 @@ impl Reader<'_> {
                 let (a, b, shape) = self.pair(terms, a, b, wanted)?;
                 let op = match op {
                     Arith::Plus => "bvadd",
+                    Arith::Times => "bvmul",
                     Arith::Minus => "bvsub",
                     Arith::Rem if matches!(shape, Shape::Int(_, true)) => "bvsrem",
                     Arith::Rem => "bvurem",

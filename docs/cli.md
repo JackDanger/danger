@@ -27,6 +27,16 @@ danger build math --lib --verdict
 danger build helpers.rs --lib --backend rattle
 ```
 
+On standalone contracted Rust files, `build --release --backend rustc` and `run --release --backend rustc`
+can remove a fixed-array bounds check. The contract must prove for all inputs without preconditions.
+For an immutable primitive array `a: &[T; N]`, the complete function body must be `a[K]` with
+`K < N`, `a[i % K]` or `if i < K { a[i] } else { 0 }` with `0 < K <= N`. The last two take
+`i: usize`. The pass checks the numeric bounds independently before emitting a slice
+`get_unchecked` and retains the guard. It skips files with other item kinds, attributes
+(including `forbid(unsafe_code)`), non-ASCII text, string or character literals.
+See `literal_index`, `guarded_index` and `remainder_index` in
+[ContractElision.antt](../proofs/src/ContractElision.antt).
+
 A Rattle library build checks the crate on the configured host. It does not produce an executable or a Rust `.rlib`. A library check has no schedule to explore. Use an executable that calls your library to check schedules. The optional `--verdict` requires matching proof tools and checks the library’s contracts, theorem and MIR typing. It gives no verdict about programs using the library. Standalone Rattle release builds on x86-64 request these proofs by default.
 
 The short commands `b`, `c`, `r` and `t` mean build, check, run and test. You can select a Rust toolchain with `danger +stable build` or `danger +nightly test`. This uses rustup for that invocation only. Common Cargo commands such as `danger fmt --check`, `danger clippy --all-targets` and `danger tree` pass through to Cargo.
@@ -158,6 +168,62 @@ prints the matrix as Markdown, or one object with `--json`, and exits 1 when a c
 `optional` is empty or a job gave no answer. `--spec`, `--variant` and the options after `--` go to
 each check.
 
+### Linearization at completion
+
+`#[linearizable(worker => increment)]` on a `refines Counter` mapping treats each
+`worker` instance as one call. The local checker requires its completion edge to
+perform the enabled `increment()` action. Every other edge must preserve the
+mapped state. Separate process names can use different actions in a comma-separated
+list. Only parameterless actions are accepted. Use a process that completes on
+the operation's last visible change.
+
+```sh
+danger test examples/linear_counter.dg --brief
+danger check examples/linear_counter.dg --variant skip
+danger check examples/linear_counter.dg --spec Counter
+```
+
+A plain refinement allows any abstract successor or a stutter. In the example
+the skipped increment is a stutter and a double increment matches another action.
+The annotated refinement catches both. The sequential spec can be checked on
+its own. [Linearization.antt](../proofs/src/Linearization.antt) proves that erasing
+internal steps preserves the completion order and endpoints of a projected trace.
+This is a safety check at the model's sizes. It says nothing about pending calls
+finishing, return values outside the mapping, or multiple calls per process.
+
+### Deterministic simulation
+
+`danger sim FILE.dg` takes a single seeded walk through the local checker's compiled
+model. It samples the schedule and the same choices that `check` explores, including
+loss and duplication on mailboxes that allow them. Use the same model, Danger
+version, options and seed to repeat the original walk. Seed 0 and 1,000 steps are
+the defaults. Rust code called by a model must be deterministic.
+
+```sh
+danger sim examples/alternating_bit.dg --seed 7 --steps 200 --variant ignore_bit --write-trace run.json
+danger check examples/alternating_bit.dg --variant ignore_bit --trace run.json
+```
+
+If a model declares a process or spec action named `crash`, `--fault 5:crash`
+reserves it for the fifth step. Repeat the option to request further steps of
+the same or other fault processes. An injection runs one normal model step.
+Its guards still apply. The walk stops if the requested step is blocked or no
+sampled process can move. A blocked sample leaves other choices unexplored.
+
+A panic, failed invariant, transition or refinement exits 1. The simulator
+tries deleting chunks of the schedule, keeping a deletion only when the
+remaining recorded choices reproduce the same failure from the initial state.
+It spends at most 100,000 replay steps on shrinking. Other sampled runs exit
+2, even at normal termination. Check deadlock, leaks, weak-memory robustness
+and liveness separately with `danger check`.
+
+`--write-trace FILE` creates a new JSON file with the reduced schedule on
+failure or the sampled schedule otherwise. Replay with the original `--fine`,
+`--model`, `--spec` and `--variant` settings. Each recorded `choices` array
+gives zero-based indices at the choice points within that step. Replay
+rejects indices outside the current domain and missing or extra digits.
+Omit the entire field for an observation that does not specify choices.
+
 ### Trace replay
 
 `danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--variant V].. [--json]` checks a trace that
@@ -259,6 +325,43 @@ and names each claim whose guard none made true in `untriggered`, with a line
 another. `--strict-vacuity` makes each such claim undecided (`outcome: "vacuous"`, exit 2). A
 guard that reads only variants, params and constants (`SCEN != 6 || ..`, `probe == false || ..`)
 turns the claim off on purpose and is never reported.
+
+### Boolean proof certificates
+
+Save this query as `contradiction.smt2`.
+
+```smt2
+(set-logic QF_UF)
+(declare-const p Bool)
+(declare-const q Bool)
+(assert (or p q))
+(assert (not p))
+(assert (not q))
+(check-sat)
+```
+
+```sh
+danger certificate contradiction.smt2 --export cvc5 --receipt receipt.json
+danger certificate contradiction.smt2
+danger verify-receipt receipt.json contradiction.smt2
+danger lock .
+danger lock . --check
+```
+
+Only the export needs cvc5. The checker represents the valuations of up to
+six Boolean constants as bits in a word. It matches assumptions to assertions
+by truth table and checks that each step follows from the named earlier
+premises for every valuation. It requires a final empty clause and rejects
+unknown rules, holes and unsupported syntax. The rule names select supported
+step shapes. The checker validates logical consequences instead of enforcing a
+specific pivot order. [BooleanCertificate.antt](../proofs/src/BooleanCertificate.antt)
+proves the per-valuation implication and empty-clause rules.
+
+The receipt embeds the checked proof. The lock records digests of each paired
+`.smt2` and `.smt2.alethe` file and replays those proofs on every scan. An ordinary
+`--receipt` checks digests only. A self-digest cannot authenticate a producer.
+This command establishes unsatisfiability of the supplied query. It does not
+establish that the query covers a particular Rust or Danger program.
 
 ### Digests
 

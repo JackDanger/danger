@@ -52,6 +52,7 @@ pub struct LoopClause {
 
 #[derive(Clone, Debug, Default)]
 pub struct LoopSpec {
+    pub inferred: bool,
     pub invariants: Vec<LoopClause>,
     pub decreases: Vec<LoopClause>,
 }

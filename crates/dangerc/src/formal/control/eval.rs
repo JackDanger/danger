@@ -3,6 +3,8 @@
 //! Integer arithmetic wraps, and every place it could overflow or panic is recorded as a
 //! [`Site`] with the condition that reaches it. A construct without a meaning here is refused.
 
+pub(super) mod induction;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::syntax::{expression, known_expression, known_statements, refuse, Block, Expr, ExprKind, Item, LoopSpec, Pattern, Refusal, Result, MUTABLY};
@@ -194,6 +196,7 @@ pub(super) struct ActiveContract {
 /// `#[decreases]`) or inductive loop (`#[invariant]`, `#[decreases]`).
 #[derive(Clone, Debug)]
 pub(super) struct CallObligation {
+    pub candidate: Option<(u32, String)>,
     pub kind: &'static str,
     pub when: T,
     pub line: u32,
@@ -387,6 +390,7 @@ pub struct Guard {
 }
 
 pub struct Eval<'w> {
+    pub(super) search: Option<&'w mut induction::Search>,
     pub world: &'w World,
     pub terms: &'w mut Terms,
     pub state: State,
@@ -573,6 +577,7 @@ impl<'w> Eval<'w> {
         let no = terms.bool(false);
         let yes = terms.bool(true);
         Eval {
+            search: None,
             world,
             terms,
             state,
@@ -2172,7 +2177,7 @@ impl<'w> Eval<'w> {
             }
             (ExprKind::Block(b), _) => self.block(b, Some(ty)),
             (ExprKind::Loop(body, spec), _) => {
-                if !spec.invariants.is_empty() {
+                if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
                     self.verify_loop(None, body, spec, e.line)?;
                 } else {
                     self.repeat(e.line, &mut |s| s.block(body, None).map(|_| ()))?;
@@ -2497,7 +2502,9 @@ impl<'w> Eval<'w> {
                 Ok(Val::Unit)
             }
             ExprKind::While(cond, body, spec) => {
-                if !spec.invariants.is_empty() {
+                let inferred = self.infer_while(cond, body, spec, line);
+                let spec = inferred.as_ref().unwrap_or(spec);
+                if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
                     self.verify_loop(Some(cond), body, spec, line)?;
                 } else {
                     self.repeat(line, &mut |s| {
@@ -2510,7 +2517,7 @@ impl<'w> Eval<'w> {
                 Ok(Val::Unit)
             }
             ExprKind::Loop(body, spec) => {
-                if !spec.invariants.is_empty() {
+                if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
                     self.verify_loop(None, body, spec, line)?;
                 } else {
                     self.repeat(line, &mut |s| s.block(body, None).map(|_| ()))?;
@@ -3347,6 +3354,7 @@ impl<'w> Eval<'w> {
                 all.push(fails);
                 let when = self.terms.and(&all);
                 self.call_obligations.push(CallObligation {
+                    candidate: None,
                     kind: "precondition",
                     when,
                     line,
@@ -3373,6 +3381,7 @@ impl<'w> Eval<'w> {
                 all.push(fails);
                 let when = self.terms.and(&all);
                 self.call_obligations.push(CallObligation {
+                    candidate: None,
                     kind: "decreases",
                     when,
                     line,
@@ -3760,6 +3769,7 @@ impl<'w> Eval<'w> {
             let fails = self.terms.not(holds);
             let when = self.terms.and(&[entry_active, fails]);
             self.call_obligations.push(CallObligation {
+                candidate: spec.inferred.then(|| (line, inv.text.clone())),
                 kind: "invariant",
                 when,
                 line: inv.line,
@@ -3833,12 +3843,16 @@ impl<'w> Eval<'w> {
         self.assumed = yes;
 
         self.block(body, None)?;
-        if self.terms.as_bool(self.returned) != Some(false) {
-            return refuse(line, "early `return` inside a loop with `#[invariant]` is not yet supported");
-        }
-        let body_stop = self.stop;
+        // Return and break leave the loop. Only a back edge (including continue)
+        // owes preservation and progress. Keep the value paired with this iteration's
+        // scopes so a mutable output and its return value cannot come from different exits.
+        let body_returned = self.returned;
+        let body_value = self.value.clone();
+        let body_exit = self.terms.or(&[self.stop, body_returned]);
         let body_assumed = self.assumed;
-        let continues = self.terms.not(body_stop);
+        let continues = self.terms.not(body_exit);
+        self.path.push(continues);
+        self.sure.push(continues);
 
         for inv in &spec.invariants {
             let v = self.eval_loop_expr(&inv.expr)?;
@@ -3846,6 +3860,7 @@ impl<'w> Eval<'w> {
             let fails = self.terms.not(holds);
             let when = self.terms.and(&[entry_active, inv_before, cond_t, body_assumed, continues, fails]);
             self.call_obligations.push(CallObligation {
+                candidate: spec.inferred.then(|| (line, inv.text.clone())),
                 kind: "invariant",
                 when,
                 line: inv.line,
@@ -3862,6 +3877,7 @@ impl<'w> Eval<'w> {
             let fails = self.terms.not(ok);
             let when = self.terms.and(&[entry_active, inv_before, cond_t, body_assumed, continues, fails]);
             self.call_obligations.push(CallObligation {
+                candidate: None,
                 kind: "decreases",
                 when,
                 line: dec.line,
@@ -3881,76 +3897,43 @@ impl<'w> Eval<'w> {
         self.path.truncate(saved_path_len);
         self.sure.truncate(saved_sure_len);
 
-        // 3. Exit: establish post-loop symbolic state and assumption `inv && !cond` (or break state).
-        match cond {
-            Some(c) if self.terms.as_bool(body_stop) == Some(false) => {
-                // Normal `while` loop without `break`.
-                for scope_idx in 0..self.scopes.len() {
-                    let names: Vec<String> = self.scopes[scope_idx].keys().filter(|k| modified.contains(*k)).cloned().collect();
-                    for name in names {
-                        let cur = self.scopes[scope_idx][&name].clone();
-                        let fresh = self.havoc_val(&cur, &format!("__exit_{name}"), line)?;
-                        self.scopes[scope_idx].insert(name, fresh);
-                    }
-                }
-                let mut inv_exit_terms = Vec::with_capacity(spec.invariants.len());
-                for inv in &spec.invariants {
-                    let v = self.eval_loop_expr(&inv.expr)?;
-                    inv_exit_terms.push(self.truth(v, inv.line)?);
-                }
-                let inv_exit = self.terms.and(&inv_exit_terms);
-                let sites_before = self.sites.len();
-                let cond_exit_v = self.expr(c)?;
-                let cond_exit = self.truth(cond_exit_v, c.line)?;
-                self.sites.truncate(sites_before);
-                let not_cond_exit = self.terms.not(cond_exit);
-                let exit_fact = self.terms.and(&[inv_exit, not_cond_exit]);
-                self.assumed = self.terms.and(&[self.assumed, exit_fact]);
-            }
-            None => {
-                // `loop { ... break; ... }` exits only via `break`.
-                if self.terms.as_bool(body_stop) == Some(false) {
-                    let no = self.terms.bool(false);
-                    self.assumed = no;
-                } else {
-                    self.scopes = body_scopes;
-                    let exit_fact = self.terms.and(&[inv_before, body_stop, body_assumed]);
-                    self.assumed = self.terms.and(&[self.assumed, exit_fact]);
+        // A while guard can fail at an arbitrary invariant state, including on
+        // entry. This must stay possible even if every body execution returns.
+        let from_body = if let Some(c) = cond {
+            for scope_idx in 0..self.scopes.len() {
+                let names: Vec<String> = self.scopes[scope_idx].keys().filter(|k| modified.contains(*k)).cloned().collect();
+                for name in names {
+                    let cur = self.scopes[scope_idx][&name].clone();
+                    let fresh = self.havoc_val(&cur, &format!("__exit_{name}"), line)?;
+                    self.scopes[scope_idx].insert(name, fresh);
                 }
             }
-            Some(c) => {
-                // `while` loop that can also `break`: merge break exit and normal `!cond` exit.
-                for scope_idx in 0..self.scopes.len() {
-                    let names: Vec<String> = self.scopes[scope_idx].keys().filter(|k| modified.contains(*k)).cloned().collect();
-                    for name in names {
-                        let cur = self.scopes[scope_idx][&name].clone();
-                        let fresh = self.havoc_val(&cur, &format!("__exit_{name}"), line)?;
-                        self.scopes[scope_idx].insert(name, fresh);
-                    }
-                }
-                let mut inv_exit_terms = Vec::with_capacity(spec.invariants.len());
-                for inv in &spec.invariants {
-                    let v = self.eval_loop_expr(&inv.expr)?;
-                    inv_exit_terms.push(self.truth(v, inv.line)?);
-                }
-                let inv_exit = self.terms.and(&inv_exit_terms);
-                let sites_before = self.sites.len();
-                let cond_exit_v = self.expr(c)?;
-                let cond_exit = self.truth(cond_exit_v, c.line)?;
-                self.sites.truncate(sites_before);
-                let not_cond_exit = self.terms.not(cond_exit);
-                let while_exit_fact = self.terms.and(&[inv_exit, not_cond_exit]);
-                let break_exit_fact = self.terms.and(&[inv_before, cond_t, body_stop, body_assumed]);
-                let broke = self.terms.fresh("__loop_broke", BOOL);
-                let exit_scopes = std::mem::take(&mut self.scopes);
-                for (a, b) in body_scopes.into_iter().zip(exit_scopes) {
-                    let merged = self.merge_map(broke, a, b, line)?;
-                    self.scopes.push(merged);
-                }
-                let exit_fact = self.terms.ite(broke, break_exit_fact, while_exit_fact);
-                self.assumed = self.terms.and(&[self.assumed, exit_fact]);
+            let mut inv_exit_terms = Vec::with_capacity(spec.invariants.len());
+            for inv in &spec.invariants {
+                let v = self.eval_loop_expr(&inv.expr)?;
+                inv_exit_terms.push(self.truth(v, inv.line)?);
             }
-        }
+            let inv_exit = self.terms.and(&inv_exit_terms);
+            let sites_before = self.sites.len();
+            let cond_exit_v = self.expr(c)?;
+            let cond_exit = self.truth(cond_exit_v, c.line)?;
+            self.sites.truncate(sites_before);
+            let not_cond_exit = self.terms.not(cond_exit);
+            let normal = self.terms.and(&[inv_exit, not_cond_exit]);
+            self.assumed = self.terms.and(&[saved_assumed, normal]);
+            if self.terms.as_bool(body_exit) == Some(false) {
+                return Ok(());
+            }
+            self.terms.fresh("__loop_body_exit", BOOL)
+        } else {
+            yes
+        };
+
+        // A body exit must have entered the loop and reached the break or return.
+        // Consume the break here. Propagate the return to the function boundary.
+        let exited = self.terms.and(&[saved_assumed, inv_before, cond_t, body_exit, body_assumed]);
+        let paused = (self.state.clone(), body_scopes, saved_stop, saved_skip, body_returned, exited, body_value);
+        self.rejoin(from_body, paused, line)?;
         Ok(())
     }
 

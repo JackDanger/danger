@@ -450,6 +450,8 @@ pub struct Spec {
 /// `refines SPEC { var: EXPR, .. }`: maps the program's state to each of the spec's variables.
 #[derive(Debug, Clone)]
 pub struct Refines {
+    /// One call per process instance, linearized at its completion.
+    pub linearizable: Vec<(String, String)>,
     pub spec: String,
     pub fields: Vec<(String, Tokens)>,
     pub line: u32,

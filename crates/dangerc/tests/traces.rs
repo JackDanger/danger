@@ -159,3 +159,67 @@ fn the_trace_is_reported_in_json_and_single_use_only() {
     assert_ne!(code, 0, "{err}");
     assert!(err.contains("--trace needs the path"), "{err}");
 }
+
+#[test]
+fn sim_shrinks_faults_and_replays_the_same_choice_without_enumerating_the_domain() {
+    let s = Suite::new("sim");
+    let dir = &s.0;
+    let file = dir.join("crash.dg");
+    fs::write(&file, r#"
+        shared tick: u64 = 0;
+        shared bad: u64 = 0;
+        proc clock { loop { fetch tick += 1; } }
+        proc crash { let n: u64 = choose(1u64..1000000000000u64); store bad = n; }
+        invariant safe: bad == 0;
+    "#).unwrap();
+    let file = file.to_str().unwrap();
+    let one = dir.join("one.json");
+    let two = dir.join("two.json");
+    for target in [&one, &two] {
+        let (code, out, err) = s.run(&[
+            "sim", file, "--fault", "8:crash", "--fault", "9:crash", "--seed", "7", "--write-trace", target.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 1, "{out}\n{err}");
+        assert!(out.contains("INVARIANT VIOLATED: `safe`"), "{out}");
+        assert!(out.contains("reduced to 2 steps"), "{out}");
+    }
+    assert_eq!(fs::read(&one).unwrap(), fs::read(&two).unwrap());
+    let (code, out, err) = s.run(&["check", file, "--trace", one.to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("INVARIANT VIOLATED: `safe`"), "{out}");
+    let (code, out, err) = s.run(&["sim", file, "--steps", "1", "--fault", "2:crash"]);
+    assert_eq!(code, 4, "{out}\n{err}");
+    assert!(err.contains("past --steps"), "{err}");
+}
+
+#[test]
+fn sim_replays_a_spec_and_rejects_wrong_choice_indices_or_counts() {
+    let s = Suite::new("sim_spec");
+    let file = s.0.join("spec.dg");
+    fs::write(&file, r#"
+        spec Crash {
+            var epoch: u64 = 0;
+            action tick() { epoch = epoch; }
+            action fail(n: u64 in 1..4u64) { epoch = n; }
+            invariant safe: epoch == 0;
+        }
+    "#).unwrap();
+    let file = file.to_str().unwrap();
+    let trace = s.0.join("trace.json");
+    let trace = trace.to_str().unwrap();
+    let (code, out, err) = s.run(&["sim", file, "--spec", "Crash", "--steps", "4", "--fault", "3:fail", "--write-trace", trace]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let replay = || s.run(&["check", file, "--spec", "Crash", "--trace", trace]);
+    let (code, out, err) = replay();
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("INVARIANT VIOLATED: `safe`"), "{out}");
+    for digits in ["[]", "[3]", "[1,0]"] {
+        fs::write(trace, format!(r#"{{"steps":[{{"proc":"fail","choices":{digits}}}]}}"#)).unwrap();
+        let (code, out, err) = replay();
+        assert_eq!(code, 4, "{out}\n{err}");
+        assert!(err.contains("choices do not match"), "{err}");
+    }
+    let (code, out, err) = s.run(&["sim", file, "--spec", "Crash", "--steps", "1", "--fault", "1:tick"]);
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(out.contains("INCONCLUSIVE") && !out.contains("PASS"), "{out}");
+}

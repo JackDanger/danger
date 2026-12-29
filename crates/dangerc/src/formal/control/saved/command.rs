@@ -578,7 +578,66 @@ fn answer_contracts_program(request: &Request, module: &str, program: &Program) 
     if let Some(second) = second.filter(|_| out.code == SETTLED) {
         agreed(&mut out, &second);
     }
+    if out.code == SETTLED && request.variants.is_empty() && request.only.is_empty() {
+        let mut facts = BTreeMap::<String, Vec<Fact>>::new();
+        for result in &report.results {
+            if let ContractVerdict::Proved { inferred, .. } = &result.verdict {
+                for (line, text) in inferred {
+                    let claim = format!("{}__loop_{line}", result.name);
+                    facts.entry(claim).or_default().push(Fact::parse(text)?);
+                }
+            }
+        }
+        loop_proof(request, &mut out, facts)?;
+    }
     Ok(out)
+}
+
+/// Contract-only files can share a stem with a model. Keep the extension so
+/// proving `foo.rs` can never replace the proof of `foo.dg`. Reproduce the
+/// complete proof before comparing it. No terms from disk enter the solver.
+fn loop_proof(request: &Request, out: &mut Answer, facts: BTreeMap<String, Vec<Fact>>) -> Result<(), String> {
+    const MARKER: &str = "// Danger loop invariants v1\n";
+    let file = request.file.with_added_extension("proof");
+    let exists = file.try_exists().map_err(|e| format!("cannot inspect {}: {e}", file.display()))?;
+    if facts.is_empty() && !exists {
+        return Ok(());
+    }
+    let mut book = Book::default();
+    for (claim, facts) in facts {
+        book.blocks.push(Block {
+            claim, facts, variants: Vec::new(), held: Vec::new(), given: Vec::new(),
+            open: None, solver: Some(super::solver()),
+        });
+    }
+    let text = format!("{MARKER}{}", book.text(&request.file));
+    let old = if exists {
+        let size = std::fs::metadata(&file).map_err(|e| format!("cannot inspect {}: {e}", file.display()))?.len();
+        if size > super::MOST_BYTES {
+            return Err(format!("{} exceeds the proof size limit", file.display()));
+        }
+        std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?
+    } else {
+        String::new()
+    };
+    if text.len() as u64 > super::MOST_BYTES {
+        return Err("the inferred loop proof exceeds the proof size limit".into());
+    }
+    if old == text {
+        out.saved = Some("current");
+    } else if request.check {
+        out.code = UNDECIDED;
+        out.saved = Some(if exists { "stale" } else { "missing" });
+        out.headline = format!("{} does not match the inferred loop invariants", file.display());
+        out.next = Some(again(&request.file, &request.variants));
+    } else if exists && !old.starts_with(MARKER) {
+        return Err(format!("{} is not a generated loop proof, refusing to overwrite it", file.display()));
+    } else {
+        write(&file, &text)?;
+        out.saved = Some("current");
+        out.wrote = Some(file);
+    }
+    Ok(())
 }
 
 /// Settles every claim by a search of all states of a copy whose loops may stop at any turn, or nothing

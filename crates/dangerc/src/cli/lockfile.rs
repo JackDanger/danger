@@ -251,6 +251,24 @@ pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
     let mut entries = Vec::new();
     for path in &files {
         let ext = path.extension().and_then(|e| e.to_str());
+        if ext == Some("smt2") {
+            let proof = path.with_extension("smt2.alethe");
+            if proof.is_file() {
+                let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+                let query = read(path)?;
+                let certificate = read(&proof)?;
+                super::alethe::verify(&query, &certificate).map_err(|e| format!("{}: {e}", proof.display()))?;
+                entries.push(LockEntry {
+                    file: posix_rel(&base_dir, path),
+                    input_sha256: sha256_bytes(query.as_bytes()),
+                    proof_file: Some(posix_rel(&base_dir, &proof)),
+                    proof_sha256: Some(sha256_bytes(certificate.as_bytes())),
+                    solver: "danger Boolean Alethe checker".into(),
+                    antt_clean,
+                    claims_count: 1,
+                });
+            }
+        }
         if !matches!(ext, Some("dg" | "rs")) {
             continue;
         }

@@ -401,9 +401,6 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         if invocation.explorer == Some(Explorer::Mir) {
             return Err("--trace replays a schedule with the local explorer; the MIR explorer takes --replay scripts".into());
         }
-        if invocation.spec.is_some() {
-            return Err("--trace replays the model's own transitions; a specification is a different program. Run them separately.".into());
-        }
     }
     cli::options(&invocation, is_cargo, rust)?;
     Ok(invocation)
@@ -1131,11 +1128,12 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
                                 &stripped,
                                 &program,
                                 &report,
+                                backend == Backend::Rustc,
                             );
                             if !elided.elided_fns.is_empty() {
                                 if invocation.verbose {
                                     eprintln!(
-                                        "danger: elided {} checked arithmetic op(s) in proved function(s): {}",
+                                        "danger: elided {} arithmetic or bounds check(s) in proved function(s): {}",
                                         elided.elided_ops,
                                         elided.elided_fns.join(", ")
                                     );
@@ -1265,11 +1263,12 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
     for r in &report.results {
         let id = contracts::claim_id(&r.name);
         match &r.verdict {
-            ContractVerdict::Proved { requires, ensures, decreases, method, .. } => {
+            ContractVerdict::Proved { requires, ensures, decreases, inferred, method, .. } => {
                 let mut parts = Vec::new();
                 if *requires > 0 { parts.push(format!("{requires} requires")); }
                 if *ensures > 0 { parts.push(format!("{ensures} ensures")); }
                 if *decreases > 0 { parts.push(format!("{decreases} decreases")); }
+                parts.extend(inferred.iter().map(|(line, fact)| format!("inferred {fact} at line {line}")));
                 let clause_summary = if parts.is_empty() { "0 clauses".to_owned() } else { parts.join(", ") };
                 let reason = match method {
                     ContractProofMethod::Smt => format!("proved for all inputs ({clause_summary})"),

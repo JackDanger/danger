@@ -207,9 +207,25 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                 program.specs.push(p.spec(line)?);
             }
             "refines" if next_is_ident => {
-                p.expect_attrs_empty(&attrs, "refines")?;
                 p.bump();
-                program.refinements.push(p.refines(line)?);
+                let mut mapping = p.refines(line)?;
+                for group in attribute_groups(&attrs) {
+                    let [_, _, attr, open, pairs @ .., close, _] = group.as_slice() else {
+                        return Err(Error::at(line, "expected `#[linearizable(process => action)]` on a refinement"));
+                    };
+                    if !attr.is("linearizable") || !open.is("(") || !close.is(")") || pairs.is_empty() {
+                        return Err(Error::at(line, "expected `#[linearizable(process => action)]` on a refinement"));
+                    }
+                    for pair in split_top(pairs, ",") {
+                        match pair.as_slice() {
+                            [proc, arrow, action] if proc.is_ident() && arrow.is("=>") && action.is_ident() => {
+                                mapping.linearizable.push((proc.text.clone(), action.text.clone()));
+                            }
+                            _ => return Err(Error::at(line, "a linearization point is `process => action`")),
+                        }
+                    }
+                }
+                program.refinements.push(mapping);
             }
             "monitor" if next_is_ident => {
                 p.expect_attrs_empty(&attrs, "monitor")?;
@@ -1487,7 +1503,7 @@ impl Parser {
             fields.push((field, quantify(&self.until(&[",", "}"])?)?));
             self.eat(",");
         }
-        Ok(Refines { spec, fields, line })
+        Ok(Refines { spec, fields, line, linearizable: Vec::new() })
     }
 
     fn monitor(&mut self, line: u32) -> Result<Monitor> {

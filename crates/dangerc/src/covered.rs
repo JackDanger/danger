@@ -179,7 +179,10 @@ fn uncovered(program: &Program) -> Option<String> {
                 })
             };
             let maps = |r: &Refines| {
-                let Refines { spec, fields, line: _ } = r;
+                let Refines { spec, fields, linearizable, line: _ } = r;
+                if !linearizable.is_empty() {
+                    return Some(format!("the linearization points of `{spec}`"));
+                }
                 let whole = |to: &Tokens| match to.as_slice() {
                     [one] => one.is_ident(),
                     [array, open, at, _] => array.is_ident() && open.is("[") && number(at),

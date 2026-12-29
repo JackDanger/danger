@@ -467,6 +467,18 @@ everything.
 kills it, to `DIR/CLAIM-KIND-PID-N.smt2`, with the commands tried and their
 work limits in comments at the top. `z3 -smt2 FILE` runs it again.
 
+## Finding parameter-dependent costs
+
+For a claim such as `reads <= C * acked`, the prover samples reachable states
+from short runs at several values of `C`. It tries the products of up to two
+varying unsigned 64-bit parameters in such claims with up to eight varying
+unsigned 64-bit shared or auxiliary words. Linear relations among those
+columns can express a cost per operation or a credit for buffered work.
+The search tries at most four new equations. Each goes through the usual
+induction checks before it can support a proof. A saved `C.wrapping_mul(acked)`
+is a fixed-width product. An equation involving it alone gives no guarantee
+that a cost cannot overflow.
+
 ## Specs
 
 `danger prove FILE.dg --spec NAME` proves each invariant of `spec NAME` by
@@ -604,6 +616,41 @@ of the spec at the model's values, which answers for the other claims.
 Beside `refines NAME`, the search checks that each step of the program is a step of the spec, and
 the proof covers the rest. The explorer runs the mapping and every action of the spec in each state,
 so `panic` and `overflow` are proved only if none of those can fail there.
+
+## Inferring loop invariants in function contracts
+
+Save this function in `count.rs` and run `danger check count.rs --prove --json`.
+
+```rust
+#[ensures(|result| result == n)]
+fn count(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    while i != n { i += 1; j += 1; }
+    j
+}
+```
+
+Danger infers `i <= n` and `j == i`. It tries both directions for `!=` and discards
+`i >= n` since it fails on entry when `n > 0`. Each time a candidate fails on
+entry or after an iteration, the prover removes it and checks the remaining
+ones together again (Houdini). The proof also checks overflow, the decrease of
+`n - i` on each turn, and the return value on exit. It covers every `u64` input.
+Run `danger prove count.rs --solver cvc5` to replay the solver obligations.
+On success, `danger prove` saves inferred facts for a contract-only file
+in `count.rs.proof`. Keeping the extension leaves `count.proof` available for
+a sibling model. `danger prove count.rs --check` reruns inference and proof,
+then compares the saved text byte for byte. A missing or changed file leaves
+the check undecided. The sidecar supplies no assumptions. Selecting individual
+claims or variants skips this file.
+
+Inference applies to `while` guards comparing integer variables or literals
+with `<`, `>` or `!=`, with a body of arithmetic assignments to typed integer
+variables. It tries up to eight candidates per loop and eight removals per
+function. Explicit `#[invariant]` clauses take precedence. A written
+`#[decreases]` replaces the inferred distance. If induction falls short,
+Danger tries ordinary unrolling, since an arbitrary loop head can be
+unreachable. For a more complex loop, write the invariant explicitly.
 
 ## Saved facts
 

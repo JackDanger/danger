@@ -383,6 +383,7 @@ impl Writer<'_, '_> {
                 let x = if matches!(**a, Word::Op(Arith::Rem, ..)) { format!("({x})") } else { x };
                 match op {
                     Arith::Plus => format!("{x}.wrapping_add({y})"),
+                    Arith::Times => format!("{x}.wrapping_mul({y})"),
                     Arith::Minus => format!("{x}.wrapping_sub({y})"),
                     Arith::Rem => format!("{x} % {}", if matches!(**b, Word::Op(..)) { format!("({y})") } else { y }),
                 }

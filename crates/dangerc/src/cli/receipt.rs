@@ -52,6 +52,7 @@ pub struct ReceiptInput {
 
 #[derive(Debug, Clone)]
 struct CanonicalReceipt {
+    alethe: Option<String>,
     schema: String,
     command: String,
     input_path: String,
@@ -88,7 +89,7 @@ impl CanonicalReceipt {
                 )
             })
             .collect();
-        format!(
+        let mut fields = format!(
             "\"schema\":{},\"command\":{},\"input_path\":{},\"input_sha256\":{},\"semantic_sha256\":{},\"danger_version\":{},\"danger_binary_sha256\":{},\"solvers\":{{\"primary\":{},\"secondary\":{}}},\"antt_audit\":{{\"axioms\":{},\"proof_holes\":{},\"unproved\":{},\"clean\":{}}},\"claims\":{{\"settled\":{},\"open\":{},\"broken\":{},\"scope\":{},\"items\":[{}]}},\"exit_code\":{}",
             quoted(&self.schema),
             quoted(&self.command),
@@ -109,7 +110,12 @@ impl CanonicalReceipt {
             quoted(&self.scope),
             items.join(","),
             self.exit_code,
-        )
+        );
+        if let Some(proof) = &self.alethe {
+            fields.push_str(",\"alethe\":");
+            fields.push_str(&quoted(proof));
+        }
+        fields
     }
 
     fn digest(&self) -> String {
@@ -143,6 +149,15 @@ fn semantic_hash_if_dg(path: &Path) -> Option<String> {
 
 /// Builds the tamper-evident JSON receipt string for `input`.
 pub fn build(input: &ReceiptInput) -> Result<String, String> {
+    render(input, None)
+}
+
+pub(super) fn write_certificate(path: &Path, input: &ReceiptInput, proof: &str) -> Result<(), String> {
+    let json = render(input, Some(proof.to_owned()))?;
+    std::fs::write(path, json).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn render(input: &ReceiptInput, alethe: Option<String>) -> Result<String, String> {
     let input_sha256 = hash_input_path(&input.input_path)?;
     let semantic_sha256 = semantic_hash_if_dg(&input.input_path);
     let danger_binary_sha256 = std::env::current_exe().ok().and_then(|p| sha256_file(&p).ok());
@@ -154,7 +169,12 @@ pub fn build(input: &ReceiptInput) -> Result<String, String> {
         semantic_sha256,
         danger_version: crate::version(),
         danger_binary_sha256,
-        solver_primary: format!("z3 {}", crate::formal::z3::Z3_REQUIRED_VERSION),
+        solver_primary: if alethe.is_some() {
+            "danger Boolean Alethe checker".into()
+        } else {
+            format!("z3 {}", crate::formal::z3::Z3_REQUIRED_VERSION)
+        },
+        alethe,
         solver_secondary: input.second_solver.clone(),
         antt_audit: input.antt_audit.clone(),
         settled: input.settled,
@@ -178,7 +198,6 @@ pub fn write(receipt_path: &Path, input: &ReceiptInput) -> Result<(), String> {
         .map_err(|e| format!("--receipt: cannot write {}: {e}", receipt_path.display()))
 }
 
-#[allow(dead_code)]
 fn json_usize(v: &Json, field: &str) -> Result<usize, String> {
     match v {
         Json::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Ok(*n as usize),
@@ -186,20 +205,17 @@ fn json_usize(v: &Json, field: &str) -> Result<usize, String> {
     }
 }
 
-#[allow(dead_code)]
 fn json_u8(v: &Json, field: &str) -> Result<u8, String> {
     let n = json_usize(v, field)?;
     u8::try_from(n).map_err(|_| format!("receipt field `{field}` out of u8 range"))
 }
 
-#[allow(dead_code)]
 fn json_str(v: &Json, field: &str) -> Result<String, String> {
     v.str()
         .map(str::to_owned)
         .ok_or_else(|| format!("receipt field `{field}` must be a string"))
 }
 
-#[allow(dead_code)]
 fn json_opt_str(v: &Json, field: &str) -> Result<Option<String>, String> {
     if v.is_null() {
         Ok(None)
@@ -213,7 +229,6 @@ fn json_opt_str(v: &Json, field: &str) -> Result<Option<String>, String> {
 /// Verifies a proof receipt's schema, self-digest (`receipt_sha256`), and input file digest(s).
 /// Returns `Ok(())` if the receipt is intact and matches the input file on disk; returns `Err`
 /// if the receipt was tampered with or the input file was modified.
-#[allow(dead_code)]
 pub fn verify_receipt(receipt_path: &Path, input_override: Option<&Path>) -> Result<(), String> {
     let text = std::fs::read_to_string(receipt_path)
         .map_err(|e| format!("cannot read receipt {}: {e}", receipt_path.display()))?;
@@ -242,6 +257,7 @@ pub fn verify_receipt(receipt_path: &Path, input_override: Option<&Path>) -> Res
 
     let canonical = CanonicalReceipt {
         schema,
+        alethe: json_opt_str(root.get("alethe"), "alethe")?,
         command: json_str(root.get("command"), "command")?,
         input_path: json_str(root.get("input_path"), "input_path")?,
         input_sha256: json_str(root.get("input_sha256"), "input_sha256")?,
@@ -284,6 +300,14 @@ pub fn verify_receipt(receipt_path: &Path, input_override: Option<&Path>) -> Res
         ));
     }
 
+    match (&canonical.alethe, canonical.command.as_str()) {
+        (Some(proof), "certificate") => {
+            let query = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
+            super::alethe::verify(&query, proof)?;
+        }
+        (Some(_), _) | (None, "certificate") => return Err("receipt command and certificate disagree".into()),
+        _ => {}
+    }
     if let Some(expected_sem) = &canonical.semantic_sha256 {
         let actual_sem = semantic_hash_if_dg(target)
             .ok_or_else(|| format!("cannot compute semantic digest for {}", target.display()))?;

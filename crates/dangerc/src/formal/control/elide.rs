@@ -11,7 +11,11 @@
 //!    - `f` is module-private (not `pub`) AND every caller of `f` in the program is also in
 //!      `report.proved` (so SMT verified `f`'s `#[requires]` at every call site).
 //!
-//! Whenever any contract or caller is unproved, `f` is **never** elided.
+//! For primitive array reads the rustc path additionally checks the complete signature
+//! and body against the closed set of proved rules in `bounds`. No caller precondition
+//! can authorize an unchecked read.
+
+mod bounds;
 
 use std::collections::BTreeSet;
 
@@ -102,11 +106,13 @@ fn is_public_fn(item: &RustItem) -> bool {
 /// proved-no-overflow functions to wrapping operations (`wrapping_add`, `wrapping_sub`,
 /// `wrapping_mul`) and annotates each rewritten function with `#[allow(arithmetic_overflow)]`.
 ///
+/// On rustc, also lower the complete array readers recognized by `bounds`.
 /// Expects `source` to already have contract attributes stripped (or strips none itself).
 pub fn elide_proved_checks(
     source: &str,
     program: &Program,
     report: &ContractReport,
+    rustc: bool,
 ) -> ElisionResult {
     let eligible = eligible_for_elision(program, report);
     if eligible.is_empty() {
@@ -131,20 +137,33 @@ pub fn elide_proved_checks(
     let mut elided_fns = Vec::new();
     let mut total_ops = 0usize;
 
+    let arrays = rustc && source.contains('[') && bounds::plain_module(source, program);
     for span in spans {
         let body_src = &source[span.body_open + 1..span.body_close];
-        let (rewritten_body, ops) = rewrite_body_arithmetic(body_src);
-        if ops == 0 {
-            continue;
+        let index = if arrays && body_src.contains('[') {
+            bounds::read(&source[span.fn_start..=span.body_close], &span.name, program)
+        } else {
+            None
+        };
+        if let Some(read) = index {
+            out.push_str(&source[cursor..=span.body_open]);
+            out.push_str(&read);
+            out.extend(body_src.chars().filter(|&c| c == '\n'));
+            total_ops += 1;
+        } else {
+            let (rewritten_body, ops) = rewrite_body_arithmetic(body_src);
+            if ops == 0 {
+                continue;
+            }
+            out.push_str(&source[cursor..span.fn_start]);
+            out.push_str("#[allow(arithmetic_overflow)] ");
+            out.push_str(&source[span.fn_start..=span.body_open]);
+            out.push_str(&rewritten_body);
+            total_ops += ops;
         }
-        out.push_str(&source[cursor..span.fn_start]);
-        out.push_str("#[allow(arithmetic_overflow)] ");
-        out.push_str(&source[span.fn_start..=span.body_open]);
-        out.push_str(&rewritten_body);
         out.push('}');
         cursor = span.body_close + 1;
         elided_fns.push(span.name);
-        total_ops += ops;
     }
     out.push_str(&source[cursor..]);
 
@@ -761,7 +780,7 @@ pub fn always_safe(x: u8) -> u16 {
         assert!(report.proved.contains("always_safe"), "{:?}", report.results);
 
         let stripped = contracts::strip_contract_attrs(src).expect("strip");
-        let res = elide_proved_checks(&stripped, &prog, &report);
+        let res = elide_proved_checks(&stripped, &prog, &report, true);
 
         assert!(res.elided_fns.contains(&"add_small".to_owned()), "{res:?}");
         assert!(res.elided_fns.contains(&"verified_caller".to_owned()), "{res:?}");
@@ -803,7 +822,7 @@ fn unverified_main(v: u8) -> u8 {
         assert!(!report.proved.contains("broken_overflow"));
 
         let stripped = contracts::strip_contract_attrs(src).expect("strip");
-        let res = elide_proved_checks(&stripped, &prog, &report);
+        let res = elide_proved_checks(&stripped, &prog, &report, true);
 
         // None of the three may be elided:
         // - `has_unproved_caller` is called by `unverified_main` (unproved caller!)
@@ -816,6 +835,85 @@ fn unverified_main(v: u8) -> u8 {
         );
         assert_eq!(res.elided_ops, 0);
         assert_eq!(res.source, stripped);
+    }
+
+    #[test]
+    fn reads_are_safe_for_all_callers_and_keep_the_guard() {
+        let src = r#"
+#[ensures(|r| r == a[2])]
+pub fn third(a: &[u64; 4]) -> u64 { a[2] }
+
+#[ensures(|r| r == a[i % 3])]
+pub fn ring(a: &[u64; 4], i: usize) -> u64 { a[i % 3] }
+
+#[ensures(|r| i >= 4 || r == a[i])]
+pub fn guarded(a: &[u64; 4], i: usize) -> u64 {
+    if i < 4 { a[i] } else { 0 }
+}
+"#;
+        let prog = parse_prog(src);
+        let report = contracts::verify("readers", &prog, &[]);
+        let stripped = contracts::strip_contract_attrs(src).unwrap();
+        let result = elide_proved_checks(&stripped, &prog, &report, true);
+        assert_eq!(result.elided_ops, 3, "{result:?} {:?}", report.results);
+        assert_eq!(result.source.matches("get_unchecked").count(), 3);
+        assert_eq!(result.source.lines().count(), stripped.lines().count());
+        assert_eq!(elide_proved_checks(&stripped, &prog, &report, false).source, stripped);
+        assert_eq!(elide_proved_checks(&stripped, &prog, &ContractReport::default(), true).source, stripped);
+
+        // A verified name alone never licenses a read in a different body or context.
+        for changed in [
+            stripped.replace("i % 3", "i % 5"),
+            stripped.replace("a[2]", "a[4]"),
+            stripped.replace("if i < 4", "if i <= 4"),
+            format!("#![forbid(unsafe_code)]\n{stripped}"),
+            format!("type usize = MyIndex;\n{stripped}"),
+        ] {
+            assert_eq!(elide_proved_checks(&changed, &prog, &report, true).source, changed);
+        }
+
+        let main = r#"
+fn main() {
+    let a = [17, 23, 42, 50];
+    assert_eq!(third(&a), 42);
+    for i in [0, 1, 2, 3, 4, 5, usize::MAX] {
+        assert_eq!(ring(&a, i), a[i % 3]);
+        assert_eq!(guarded(&a, i), a.get(i).copied().unwrap_or(0));
+    }
+}
+"#;
+        let file = std::env::temp_dir().join(format!("danger_readers_{}.rs", std::process::id()));
+        let exe = file.with_extension(std::env::consts::EXE_EXTENSION);
+        std::fs::write(&file, result.source + main).unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition=2021", "-O", "-o"]).arg(&exe).arg(&file).status().unwrap();
+        let passed = compiled.success() && std::process::Command::new(&exe).status().unwrap().success();
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(exe);
+        assert!(passed);
+    }
+
+    #[test]
+    fn unchecked_reads_need_a_local_bound_even_with_a_proved_name() {
+        for src in [
+            "fn f(a: &[u8; 4]) -> u8 { a[4] }",
+            "fn f(a: &[u8; 0]) -> u8 { a[0] }",
+            "fn f(a: &[u8; 4]) -> u8 { let a = [0u8]; a[1] }",
+            "fn f(a: &[u8; 4], i: usize) -> u8 { a[i] }",
+            "fn f(a: &[u8; 4], i: usize) -> u8 { a[i % 0] }",
+            "fn f(a: &[u8; 4], i: usize) -> u8 { a[i % 5] }",
+            "fn f(a: &[u8; 4], i: usize) -> u8 { if i < 5 { a[i] } else { 0 } }",
+            "fn f(a: &[u8; 4], i: usize) -> u8 { if i < 4 { a[j] } else { 0 } }",
+            "fn f(a: &[u8], i: usize) -> u8 { a[i % 2] }",
+            "fn f(a: &[u8; 4], i: MyIndex) -> u8 { a[i % 2] }",
+        ] {
+            let prog = parse_prog(&format!("#[ensures(|r| r == 0)]\n{src}"));
+            assert!(bounds::read(src, "f", &prog).is_none(), "{src}");
+        }
+        let proved = parse_prog("#[ensures(|r| r == a[0])] fn f(a: &[u8; 4]) -> u8 { a[0] }");
+        let changed = "unsafe fn f(a: &[u8; 4]) -> u8 { a[0] }";
+        assert!(bounds::read(changed, "f", &proved).is_none());
+        assert!(!bounds::plain_module(changed, &proved));
     }
 
     #[test]
@@ -841,7 +939,7 @@ pub fn bump(x: u8) -> u16 {
         assert!(report.proved.contains("bump"), "{:?}", report.results);
 
         let stripped = contracts::strip_contract_attrs(src).expect("strip");
-        let res = elide_proved_checks(&stripped, &prog, &report);
+        let res = elide_proved_checks(&stripped, &prog, &report, true);
         assert!(res.elided_fns.contains(&"calc".to_owned()));
         assert!(res.elided_fns.contains(&"bump".to_owned()));
 

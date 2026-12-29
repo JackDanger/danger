@@ -392,7 +392,7 @@ fn compare_refinements(
                     .iter()
                     .map(|(k, v)| (k.as_str(), norm_tokens(v)))
                     .collect();
-                let changed = b.fields.iter().any(|(k, v)| {
+                let changed = b.linearizable != c.linearizable || b.fields.iter().any(|(k, v)| {
                     curr_fields.get(k.as_str()).is_none_or(|cv| *cv != norm_tokens(v))
                 });
                 if changed {

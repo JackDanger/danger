@@ -196,18 +196,21 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
-- **Cargo crate-wide contract verification, bounds-check elision, and early `return` inside invariant loops.**
-  Automated SMT function contracts (`crates/dangerc/src/formal/control/contracts.rs`, `elide.rs`) now discharge
-  pure, recursive, `&mut` (with `old(...)` in `#[ensures]`), fixed-size array (`&[T; N]` / `&mut [T; N]`), and
-  inductive loop (`#[invariant]` / `#[decreases]` on `while`/`loop`) functions with Z3 + `cvc5` confirmation,
-  bridge `unsafe`/heap functions to zero-axiom AnTT proofs (`#[antt_proof("path/to/File.antt::theorem_name")]`),
-  extract concrete counterexamples, supply sound modular summaries to callers and `.dg` processes, and elide
-  checked arithmetic in `--release` builds for proved-no-overflow functions whose callers are verified
-  (`proofs/src/ContractElision.antt`). Remaining gaps: Cargo crate-wide contract verification/elision is not yet
-  wired into `danger check --prove` / `danger build --release` on `Cargo.toml`, unchecked-indexing (`get_unchecked`)
-  elision is not yet implemented, and early `return` inside an `#[invariant]` loop is refused. Done when
-  multi-file Cargo contract verification/elision, bounds-check elision, and early `return` inside invariant loops
-  work end-to-end.
+- **Infer affine loop invariants.** `danger check count.rs --prove` in
+  [the induction guide](docs/formal-induction.md#inferring-loop-invariants-in-function-contracts)
+  proves equal counters and their bounds with Houdini. Done when a second counter that advances
+  by two instead of one also proves `result == 2 * n` under `n <= u64::MAX / 2` without annotations.
+
+- **Prove Cargo contracts across crate boundaries.** Standalone contract loops now check
+  early returns. The rustc release path can elide checks in simple fixed-array readers
+  (`formal/control/elide/bounds.rs`). Done when a workspace's clients and trait implementations
+  prove every call and refinement obligation across crates and release builds use those proofs
+  for safe slice indexing and unwraps.
+
+- **Linearize calls inside long-running processes.** `examples/linear_counter.dg` checks
+  one parameterless action per completed process. Done when a queue can use an internal
+  point for each of many calls, match arguments and return values, and export a checked
+  sequential interface to a client.
 
 - **Auto-split on an action's parameters, not only state words (Track C, 2026-12-29).** newengine's TombRef
   (`action call(h in 0..64, k in 0..65, f in 0..3, m in 0..3)`, state only `bad`) at the production shape ends
@@ -286,9 +289,11 @@ Where one does not hold yet, the gap is a request below.
 - **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
   whole script sent again, though only one function changed. Not measured. Done when mutants share one
   session with `push`/`pop` and the terms of everything the change does not reach.
-- **Find the credit of an amortized budget.** `ios <= (C + 1) * acked` proves for every `C` once a lemma
-  says what is saved up, as `ios + C * *buf <= (C + 1) * acked`. Without it, `danger prove` suggests nothing
-  that helps. Done when it offers such a lemma, read off runs at two values of `C`.
+- **Turn a credit equation into a spending bound.** The reached-state miner in
+  `formal/control/infer/measured.rs` now tries `C * counter` at several prices and recovers
+  `ios + C * buffered == acked + C * acked` on sampled rows. Done when the prover derives
+  `ios <= (C + 1) * acked` without a manual lemma and proves that the credit calculation
+  cannot wrap. Full explorer-state import and unbounded costs remain open.
 - **Count in `aux` without a limit.** A budget over `aux` counters of `usize` is proved up to the first
   overflow of a counter that no build keeps. Done when an `aux` counter can be a number of any size, so that
   such a claim has no limit.
@@ -327,12 +332,11 @@ Where one does not hold yet, the gap is a request below.
   helper facts spent its work limit", after 6-17 s and 22 MB, and they name no site that stays
   open. Done when a spec's built-ins prove from its lemmas, or the report names the step and the
   site that are left.
-- **Verify proof receipts from the CLI and ablate `requires` preconditions.** `--receipt FILE` emits
+- **Ablate `requires` preconditions.** `--receipt FILE` emits
   tamper-evident `danger-proof-receipt/v1` JSON receipts across `check`, `test`, `audit`, and `prove`
   (`crates/dangerc/src/cli/receipt.rs`), with an in-crate `verify_receipt` helper; `danger audit`
   ablates top-level and `spec`-scoped `lemma`s, and `--protect-specs` accepts Z3-proved semantic
-  strengthenings (`new => old`). Done when `danger verify-receipt FILE` exposes verification on the
-  CLI, `danger audit` also ablates `requires` preconditions, and `--protect-specs` handles bitwise
+  strengthenings (`new => old`). Done when `danger audit` also ablates `requires` preconditions, and `--protect-specs` handles bitwise
   and array predicates in semantic strengthening.
 
 ### Records and lints
@@ -380,6 +384,10 @@ Where one does not hold yet, the gap is a request below.
   `K_READ`, ..) gets them as constants in the ABI header, not as an `enum class` with a `_name`:
   only a `codes` family is one. Done when the author can say which prefixes are families without
   rewriting each as `codes`, or a lint names the families that should be.
+- **Model storage and network faults directly.** `danger sim --fault 5:crash` runs a step of a
+  process or spec action written by the model author. The separate durability analysis handles
+  one straight-line writer. Done when simulation and exhaustive checking can both step through
+  fsync, crash epochs, Byzantine delivery and eventual synchrony and agree on safety failures.
 - **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
   slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
   builds its queue, where an env now hand-rolls one late slot in fixed words.
@@ -456,6 +464,11 @@ Where one does not hold yet, the gap is a request below.
   encoding read. A program with processes is not cut (its front end reads functions to lay out the steps).
 
 ### Proof lockfile, bisect & adversarial contract audit
+
+- **Carry all SMT obligations through a dependency build.** `danger certificate` checks
+  small Boolean Alethe refutations, with a receipt and lock entry. Done when `prove`
+  exports its actual bitvector and array obligations, each dependency replays a complete
+  proof against regenerated queries, and missing or unsupported steps prevent a pass.
 
 - **Verify proofs on `danger lock --verify`.** `danger lock` pins file and `.proof` SHA-256 digests, solver
   version, AnTT cleanliness, and claim counts in `danger.lock.json` (`danger-proof-lock/v1`), and
