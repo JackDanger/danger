@@ -40,7 +40,7 @@ pub fn reached<M: Model, A: Eq + Hash>(map: fn(&M::State) -> A) -> Reached<A> {
                     }
                     seen.insert(fingerprint_pair(&step.state));
                     out.states.insert(map(&step.state));
-                    next.push_back(step.state);
+                    next.push_back(*step.state);
                 }
             }
         }

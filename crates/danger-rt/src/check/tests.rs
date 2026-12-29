@@ -90,7 +90,7 @@ fn stopped_siblings_keep_their_ordinals_during_replay() {
         match step {
             Ok(Step::Ran(next)) => {
                 assert!(!next.spurious);
-                moves.push((choice, next.state));
+                moves.push((choice, *next.state));
             }
             Ok(Step::Stopped(_)) => {}
             Err(_) => panic!("unexpected step failure"),

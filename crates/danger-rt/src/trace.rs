@@ -187,7 +187,7 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
             println!("\n{why} at observed transition {reported} of {total}.");
             return (Verdict::Fail, Some("The recorded schedule breaks a safety claim.".into()));
         }
-        state = next.state.clone();
+        state = (*next.state).clone();
     }
     let unfinished: Vec<usize> = (0..processes)
         .filter(|&pid| !M::is_daemon(pid) && !M::is_done(&state, pid))

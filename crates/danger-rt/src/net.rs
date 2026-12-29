@@ -14,11 +14,23 @@ pub const MAX_MAILBOX: usize = 32;
 ///
 /// Unordered mailboxes model a network that reorders everything: they hold a sorted multiset, so
 /// two states with the same messages hash equal, and a receive may take any distinct message.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Net<M> {
     pub boxes: Vec<Vec<(usize, M)>>,
     /// What claims about past messages read. Most models make none.
     pub history: Option<Box<History<M>>>,
+}
+
+impl<M: Clone> Clone for Net<M> {
+    fn clone(&self) -> Self {
+        Net { boxes: self.boxes.clone(), history: self.history.clone() }
+    }
+
+    /// Keeps the room that the mailboxes have.
+    fn clone_from(&mut self, from: &Self) {
+        self.boxes.clone_from(&from.boxes);
+        self.history.clone_from(&from.history);
+    }
 }
 
 impl<M: Hash> Hash for Net<M> {

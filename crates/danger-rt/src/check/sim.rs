@@ -104,7 +104,7 @@ pub(crate) fn take<M: Model>(
     crate::hb::take();
     Some(match ran {
         Ok(Status::Ran) => Ok(Step::Ran(Successor {
-            state: next,
+            state: Box::new(next),
             sender: NO_SENDER,
             spurious: o.spurious,
         })),
@@ -197,7 +197,7 @@ fn advance<M: Model>(
     match result {
         Ok(Step::Ran(next)) => {
             claims.judge(Some(state), &next.state)?;
-            *state = next.state;
+            *state = *next.state;
             Ok(true)
         }
         Ok(Step::Stopped(_)) => Ok(false),

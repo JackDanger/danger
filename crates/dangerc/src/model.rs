@@ -291,7 +291,14 @@ pub fn generated(
     }
     out.extend(steps.iter().map(String::as_str));
 
-    out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct __State {\n    pub g: __Globals,\n");
+    // The explorer copies each state over one that it is done with, whose vectors then have the room already.
+    let fields: Vec<&str> = ["g"].into_iter().chain(program.procs.iter().map(|proc| proc.name.as_str())).chain(has_mail.then_some("net")).collect();
+    let each = |code: &dyn Fn(&str) -> String| fields.iter().map(|field| code(field)).collect::<Vec<_>>().join(" ");
+    writeln!(
+        out, "impl Clone for __State {{\n    fn clone(&self) -> Self {{ __State {{ {} }} }}\n    fn clone_from(&mut self, from: &Self) {{ {} }}\n}}\n",
+        each(&|field| format!("{field}: self.{field}.clone(),")), each(&|field| format!("self.{field}.clone_from(&from.{field});")),
+    ).unwrap();
+    out.push_str("#[derive(PartialEq, Eq, Hash, Debug)]\npub struct __State {\n    pub g: __Globals,\n");
     for proc in &program.procs {
         writeln!(out, "    pub {0}: Vec<__{0}Locals>,", proc.name).unwrap();
     }

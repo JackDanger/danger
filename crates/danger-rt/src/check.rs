@@ -1129,7 +1129,7 @@ pub(crate) enum Verdict {
 /// One successor of a step: the state, the sender it received from, and whether a `cas_weak`
 /// failed spuriously on the way.
 pub(crate) struct Successor<S> {
-    pub(crate) state: S,
+    pub(crate) state: Box<S>,
     sender: u16,
     spurious: bool,
 }
@@ -1396,6 +1396,8 @@ struct Successors<'a, M: Model + 'a> {
     state: &'a M::State,
     pid: usize,
     prefix: Option<Vec<usize>>,
+    /// A state that nothing needs any more, for the next step to be taken in.
+    spare: Option<Box<M::State>>,
 }
 
 impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
@@ -1403,7 +1405,13 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut oracle = Oracle::new(self.prefix.take()?);
-        let mut successor = self.state.clone();
+        let mut successor = match self.spare.take() {
+            Some(mut spare) => {
+                (*spare).clone_from(self.state);
+                spare
+            }
+            None => Box::new(self.state.clone()),
+        };
         let pid = self.pid;
         Some(match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
             Err(payload) if payload.is::<StepLimit>() => Err(StepError::StepLimit),
@@ -1425,6 +1433,7 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
                 // This leaf consumed a choice too. Keep its replay ordinal
                 // and try the next prefix from the original state.
                 self.prefix = oracle.next_prefix();
+                self.spare = Some(successor);
                 Ok(Step::Stopped(other))
             }
         })
@@ -1490,13 +1499,14 @@ pub(crate) struct Steps<S> {
     events: Vec<Option<Event<S>>>,
     /// The guards that some step made true, of those that the search had not seen.
     saw: Vec<usize>,
-    /// Room for the row of a step.
+    /// Room for the row of a step, and for its state.
     words: Vec<u64>,
+    spare: Option<Box<S>>,
 }
 
 impl<S> Default for Steps<S> {
     fn default() -> Self {
-        Steps { events: Vec::new(), saw: Vec::new(), words: Vec::new() }
+        Steps { events: Vec::new(), saw: Vec::new(), words: Vec::new(), spare: None }
     }
 }
 
@@ -1766,7 +1776,7 @@ fn expand<M: Model>(
     state: &M::State, from: Option<&tree::Read>, hand: &Hand<'_, M::State>, (claims, mut tree): (Option<Ask<'_, M::State>>, Option<&mut tree::Reading<'_>>),
     start: Option<Rest>, steps: &mut Steps<M::State>,
 ) -> Option<Rest> {
-    let Steps { events, saw, words } = steps;
+    let Steps { events, saw, words, spare } = steps;
     let wide = events.len() + WIDE;
     let (first, mut start) = match start {
         Some(Rest { pid, choice, prefix }) => (pid, Some((choice, prefix))),
@@ -1800,7 +1810,7 @@ fn expand<M: Model>(
                         return Some(Rest { pid, choice, prefix: Vec::new() });
                     }
                     let race = crate::hb::take();
-                    let what = What::Ran(ran::<M>(state, std::borrow::Cow::Borrowed(next), (sender, false), from, hand, claims, (words, tree.as_deref_mut(), saw)));
+                    let what = What::Ran(ran::<M>(state, Stepped::Lent(next), (sender, false), from, hand, claims, (words, tree.as_deref_mut(), saw)).0);
                     events.push(Some(Event { pid, choice, race, what }));
                     choice += 1;
                 }
@@ -1811,7 +1821,7 @@ fn expand<M: Model>(
                 }
             }
             Err(None) => {
-                let mut steps = Successors::<M> { state, pid, prefix: Some(prefix) };
+                let mut steps = Successors::<M> { state, pid, prefix: Some(prefix), spare: spare.take() };
                 loop {
                     if events.len() >= wide {
                         match steps.prefix.take() {
@@ -1823,7 +1833,9 @@ fn expand<M: Model>(
                     let race = crate::hb::take();
                     let what = match stepped {
                         Ok(Step::Ran(Successor { state: next, sender, spurious })) => {
-                            What::Ran(ran::<M>(state, std::borrow::Cow::Owned(next), (sender, spurious), from, hand, claims, (words, tree.as_deref_mut(), saw)))
+                            let (ran, done) = ran::<M>(state, Stepped::Own(next), (sender, spurious), from, hand, claims, (words, tree.as_deref_mut(), saw));
+                            steps.spare = done;
+                            What::Ran(ran)
                         }
                         Ok(Step::Stopped(status)) => What::Stopped(status),
                         Err(StepError::StepLimit) => What::StepLimit,
@@ -1832,20 +1844,46 @@ fn expand<M: Model>(
                     events.push(Some(Event { pid, choice, race, what }));
                     choice += 1;
                 }
+                *spare = steps.spare;
             }
         }
     }
     None
 }
 
+/// The state after a step. A spec keeps its own.
+enum Stepped<'a, S> {
+    Lent(&'a S),
+    Own(Box<S>),
+}
+
+impl<S> std::ops::Deref for Stepped<'_, S> {
+    type Target = S;
+    fn deref(&self) -> &S {
+        match self {
+            Stepped::Lent(state) => state,
+            Stepped::Own(state) => state,
+        }
+    }
+}
+
+impl<S: Clone> Stepped<'_, S> {
+    fn into_box(self) -> Box<S> {
+        match self {
+            Stepped::Lent(state) => Box::new(state.clone()),
+            Stepped::Own(state) => state,
+        }
+    }
+}
+
 /// What a step that ran hands on: its tree as far as the tree has it, its fingerprints, what the
-/// claims say of it, and its state only where the search will need it.
+/// claims say of it, and its state only where the search will need it. Else the state is given back.
 fn ran<M: Model>(
-    state: &M::State, next: std::borrow::Cow<'_, M::State>, (sender, spurious): (u16, bool), from: Option<&tree::Read>, hand: &Hand<'_, M::State>,
+    state: &M::State, next: Stepped<'_, M::State>, (sender, spurious): (u16, bool), from: Option<&tree::Read>, hand: &Hand<'_, M::State>,
     claims: Option<Ask<'_, M::State>>, (words, tree, saw): (&mut Vec<u64>, Option<&mut tree::Reading<'_>>, &mut Vec<usize>),
-) -> Ran<M::State> {
-    let raw = hand.raw.then(|| Box::new(next.clone().into_owned()));
-    let next = if hand.symmetry.is_none() { next } else { std::borrow::Cow::Owned(hand.symmetry.canonical::<M>(next.into_owned()).0) };
+) -> (Ran<M::State>, Option<Box<M::State>>) {
+    let raw = hand.raw.then(|| Box::new((*next).clone()));
+    let next = if hand.symmetry.is_none() { next } else { Stepped::Own(Box::new(hand.symmetry.canonical::<M>(*next.into_box()).0)) };
     let (root, known, prints) = match hand.rows {
         None => (None, None, Some(fingerprint_pair(&*next))),
         Some(rows) => {
@@ -1861,14 +1899,18 @@ fn ran<M: Model>(
         claims.witnessed.ask(claims.antecedents, &*next, saw);
         judge(claims, state, &next, known.is_none())
     });
-    let next = (hand.states && known.is_none() || judged.is_none() || root.is_none()).then(|| Box::new(next.into_owned()));
-    Ran { next, raw, judged, prints, root, known, sender, spurious }
+    let (next, done) = match next {
+        next if hand.states && known.is_none() || judged.is_none() || root.is_none() => (Some(next.into_box()), None),
+        Stepped::Own(next) => (None, Some(next)),
+        Stepped::Lent(_) => (None, None),
+    };
+    (Ran { next, raw, judged, prints, root, known, sender, spurious }, done)
 }
 
 pub(crate) fn successors<'a, M: Model + 'a>(
     state: &'a M::State, pid: usize,
 ) -> impl Iterator<Item = Result<Step<M::State>, StepError>> + 'a {
-    Successors::<M> { state, pid, prefix: Some(Vec::new()) }
+    Successors::<M> { state, pid, prefix: Some(Vec::new()), spare: None }
 }
 
 // Approximate the space for a full snapshot, including heap-backed data.
@@ -1886,7 +1928,7 @@ fn replay_choice<M: Model>(state: &M::State, pid: usize, choice: usize) -> M::St
     // Replay must not report a race on the next real edge.
     crate::hb::take();
     let Some(Ok(Step::Ran(next))) = step else { replay_diverged() };
-    next.state
+    *next.state
 }
 
 struct Explorer<M: Model> {
@@ -2954,7 +2996,7 @@ impl<M: Model> Explorer<M> {
         for successor in successors::<M>(state, pid) {
             crate::hb::take();
             if let Ok(Step::Ran(next)) = successor {
-                if next.state == *wanted { return Ok(next.state); }
+                if *next.state == *wanted { return Ok(*next.state); }
             }
         }
         replay_diverged()

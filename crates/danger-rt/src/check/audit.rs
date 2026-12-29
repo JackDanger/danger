@@ -1295,12 +1295,12 @@ impl<'a, M: Audited> Search<'a, M> {
                 };
                 let mut steps_of = self.claims.steps.iter();
                 let step = steps_of.find(|s| !matches!(quietly(|| s.check_step(&state, &after)), Ok(Ok(())))).map(|s| s.name().to_string());
-                path.push((after.clone(), pid));
+                path.push(((*after).clone(), pid));
                 let fails = |i: &&Invariant<M::State>| !matches!(quietly(|| (i.holds)(&after)), Ok(true));
                 if let Some(claim) = step.or_else(|| self.claims.invariants.iter().find(fails).map(|i| i.name.clone())) {
                     return noticed(&claim, &path, None);
                 }
-                state = after;
+                state = *after;
             }
         }
         None

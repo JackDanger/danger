@@ -317,7 +317,9 @@ impl Program {
                     let shown = of.as_deref() == Some("Debug") && target == "__Message";
                     // How the compiled checker writes a state as words: this one keeps its own values.
                     let rows = of.as_deref() == Some("Words");
-                    if shown || rows {
+                    // Field by field, as a copy of any value here is.
+                    let copied = of.as_deref() == Some("Clone") && target == "__State";
+                    if shown || rows || copied {
                         continue;
                     }
                     // The questions that a claim asks of the only process of a set.
