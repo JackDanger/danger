@@ -26,6 +26,7 @@ pub(crate) const Z3_REQUIRED_VERSION: &str = "5.5.0";
 /// The solver path this process settled on, and whether it resolved at all.
 pub(crate) fn prepare() -> Result<PathBuf, String> {
     static PREPARED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    super::control::remember_answers();
     PREPARED
         .get_or_init(|| match resolve() {
             Ok(path) => {

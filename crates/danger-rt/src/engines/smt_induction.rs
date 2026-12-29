@@ -22,6 +22,47 @@ pub fn z3_path() -> Option<&'static PathBuf> {
     Z3_BINARY.get()
 }
 
+/// Where a caller keeps what Z3 answered, for the same question. Only a decided reply of a clean run
+/// is given to `keep`, and what `find` gives is read as one.
+pub struct Kept {
+    pub find: fn(question: &str) -> Option<String>,
+    pub keep: fn(question: &str, reply: &str),
+}
+
+static KEPT: OnceLock<Kept> = OnceLock::new();
+
+/// Uses `kept` for every query of this process from now on. The first call wins.
+pub fn keep_answers(kept: Kept) {
+    let _ = KEPT.set(kept);
+}
+
+/// What `read` makes of the reply to `script` of Z3 with these options, if it decides anything. It
+/// is given whether Z3 ended well, its errors and its answers.
+fn ask<T>(options: &[&str], script: &str, read: impl Fn(bool, &[u8], &[u8]) -> Option<T>) -> Option<T> {
+    let question = || format!("{}\n{script}", options.join(" "));
+    if let Some(before) = KEPT.get().and_then(|kept| (kept.find)(&question())).and_then(|reply| read(true, b"", reply.as_bytes())) {
+        return Some(before);
+    }
+    let mut child = solver().args(options).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let _watched = crate::lifeline::watch(&child);
+    let mut input = child.stdin.take().expect("piped z3 stdin");
+    // Drain both streams while writing, even if Z3 rejects a large script.
+    let Output { status, stderr, stdout } = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || input.write_all(script.as_bytes()));
+        let result = child.wait_with_output();
+        writer.join().ok()?.ok()?;
+        result.ok()
+    })?;
+    let said = read(status.success(), &stderr, &stdout)?;
+    if let (Some(kept), Ok(reply)) = (KEPT.get(), std::str::from_utf8(&stdout)) {
+        // Time may have cut any other reply short.
+        if !reply.contains("unknown") && !reply.contains("timeout") {
+            (kept.keep)(&question(), reply);
+        }
+    }
+    Some(said)
+}
+
 fn solver() -> Command {
     match Z3_BINARY.get() {
         Some(path) => Command::new(path),
@@ -152,25 +193,7 @@ fn run_batch(obligations: usize, script: &str) -> Option<Vec<SmtResult>> {
     if !z3_available() {
         return None;
     }
-    let Ok(mut child) = solver()
-        .args(["-in", "-smt2", WORK, GUARD])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
-        return None;
-    };
-    let _watched = crate::lifeline::watch(&child);
-    let mut input = child.stdin.take().expect("piped z3 stdin");
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || input.write_all(script.as_bytes()));
-        let result = child.wait_with_output();
-        writer.join().ok()?.ok()?;
-        result.ok()
-    });
-    let Output { status, stderr, stdout } = output?;
-    stream_verdicts(status.success(), &stderr, &stdout, obligations)
+    ask(&["-in", "-smt2", WORK, GUARD], script, |ended, errors, said| stream_verdicts(ended, errors, said, obligations))
 }
 
 /// Parse exactly `2 x obligations` interleaved answer-marker pairs. Anything
@@ -282,28 +305,8 @@ pub fn run_z3(smt: &str) -> SmtResult {
     let Some(query) = prepare(smt) else {
         return SmtResult::Unavailable;
     };
-    let Ok(mut child) = solver()
-        .args(["-in", "-smt2", "-model", WORK, GUARD])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
-        return SmtResult::Unavailable;
-    };
-    let _watched = crate::lifeline::watch(&child);
-    let mut input = child.stdin.take().expect("piped z3 stdin");
-    // Drain both streams while writing, even if Z3 rejects a large script.
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || input.write_all(query.as_bytes()));
-        let result = child.wait_with_output();
-        writer.join().ok()?.ok()?;
-        result.ok()
-    });
-    let Some(output) = output else {
-        return SmtResult::Unavailable;
-    };
-    verdict(output.status.success(), &output.stderr, &output.stdout)
+    ask(&["-in", "-smt2", "-model", WORK, GUARD], &query, |ended, errors, said| Some(verdict(ended, errors, said)).filter(|v| *v != SmtResult::Unavailable))
+        .unwrap_or(SmtResult::Unavailable)
 }
 
 fn verdict(success: bool, stderr: &[u8], stdout: &[u8]) -> SmtResult {
@@ -332,6 +335,28 @@ fn verdict(success: bool, stderr: &[u8], stdout: &[u8]) -> SmtResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_is_kept_only_if_it_decides_and_is_given_back_for_the_same_question() {
+        use std::sync::Mutex;
+        static ALL: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        fn find(question: &str) -> Option<String> {
+            ALL.lock().unwrap().iter().find(|(q, _)| q == question).map(|(_, reply)| reply.clone())
+        }
+        if !z3_available() {
+            return;
+        }
+        keep_answers(Kept { find, keep: |q, r| ALL.lock().unwrap().push((q.to_owned(), r.to_owned())) });
+        let ask = |word: &str| run_z3(&format!("(declare-const kept Int)\n(assert {word})\n(check-sat)"));
+        let count = || ALL.lock().unwrap().iter().filter(|(q, _)| q.contains("declare-const kept ")).count();
+        let first = ask("(= kept 41)");
+        assert!(matches!(&first, SmtResult::Counterexample(m) if m.contains("41")), "{first:?}");
+        assert_eq!((ask("(= kept 41)"), count()), (first, 1));
+        assert_eq!((ask("(< kept kept)"), count()), (SmtResult::Proved, 2));
+        assert_eq!((ask("(= kept none)"), count()), (SmtResult::Unavailable, 2));
+        ALL.lock().unwrap().iter_mut().filter(|(q, _)| q.contains("(< kept kept)")).for_each(|(_, reply)| reply.truncate(5));
+        assert_eq!(ask("(< kept kept)"), SmtResult::Proved, "a damaged reply is asked for again");
+    }
 
     #[test]
     fn requires_a_complete_single_query_and_clean_solver_exit() {

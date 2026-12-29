@@ -44,6 +44,7 @@ pub(super) fn analyze_with_smt(
     lowered: Option<&Lowered<'_>>,
     variants: &[String],
 ) -> Vec<Finding> {
+    super::control::remember_answers();
     let Some(lowered) = lowered else {
         return program
             .invariants
