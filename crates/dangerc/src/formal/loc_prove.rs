@@ -90,6 +90,7 @@ struct ProcState {
     index: usize,
     pc: usize,
     label: Option<String>,
+    done: bool,
     locals: BTreeMap<String, Val>,
 }
 
@@ -110,6 +111,46 @@ enum Instr {
 
 struct CompiledProc {
     code: Vec<Instr>,
+}
+
+fn collect_default_locals(body: &[Stmt], locals: &mut BTreeMap<String, Val>) {
+    for stmt in body {
+        match &stmt.kind {
+            StmtKind::Let { name, ty, .. } if name != "_" => {
+                let default = if ty.as_deref().is_some_and(|t| t.len() == 1 && t[0].is("bool")) {
+                    Val::Bool(false)
+                } else {
+                    Val::Int(0)
+                };
+                locals.entry(name.clone()).or_insert(default);
+            }
+            StmtKind::Block(stmts) | StmtKind::Loop { body: stmts } => collect_default_locals(stmts, locals),
+            StmtKind::If { then, otherwise, .. } => {
+                collect_default_locals(then, locals);
+                if let Some(else_body) = otherwise {
+                    collect_default_locals(else_body, locals);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn advance_markers(code: &[Instr], ps: &mut ProcState) {
+    loop {
+        match &code[ps.pc] {
+            Instr::Label(lbl) => {
+                ps.label = Some(lbl.clone());
+                ps.pc += 1;
+            }
+            Instr::Done => {
+                ps.done = true;
+                ps.label = None;
+                break;
+            }
+            _ => break,
+        }
+    }
 }
 
 fn compile_proc_body(body: &[Stmt], code: &mut Vec<Instr>, break_targets: &mut Vec<Vec<usize>>, exit_pc: Option<usize>) -> Result<(), String> {
@@ -417,33 +458,43 @@ impl<'a> Parser<'a> {
             .map_err(|_| format!("invalid integer literal `{}`", tok.text))?;
             return Ok(Val::Int(n));
         }
-        // Check `proc[idx].at(label)` or desugared `proc[idx].at_<label>()`.
+        // Check `proc[idx].at(label)`, `proc[idx].done()`, or `proc[idx].local`.
         if self.peek_text() == Some("[") {
             self.bump();
             let idx = self.eval_or(state, locals, variants)?.as_int()? as usize;
             if !self.eat("]") || !self.eat(".") {
                 return Err(format!("unsupported subscript after `{}`", tok.text));
             }
-            let method = self.bump().ok_or("expected method after '.'")?.text.clone();
-            if !self.eat("(") {
-                return Err(format!("expected '(' after `.{method}`"));
-            }
-            let lbl = if method == "at" {
-                self.bump().ok_or("expected label name")?.text.clone()
-            } else if let Some(rest) = method.strip_prefix("at_") {
-                rest.to_owned()
-            } else {
-                return Err(format!("unsupported method `.{method}` after `{}[{idx}]`", tok.text));
-            };
-            if !self.eat(")") {
-                return Err("expected ')' after label name".into());
-            }
+            let member = self.bump().ok_or("expected field or method after '.'")?.text.clone();
             let proc = state
                 .procs
                 .iter()
                 .find(|p| p.name == tok.text && p.index == idx)
                 .ok_or_else(|| format!("unknown proc `{}[{idx}]`", tok.text))?;
-            return Ok(Val::Bool(proc.label.as_deref() == Some(lbl.as_str())));
+            if self.eat("(") {
+                if member == "done" {
+                    if !self.eat(")") {
+                        return Err("expected ')' after `.done(`".into());
+                    }
+                    return Ok(Val::Bool(proc.done));
+                }
+                let lbl = if member == "at" {
+                    self.bump().ok_or("expected label name")?.text.clone()
+                } else if let Some(rest) = member.strip_prefix("at_") {
+                    rest.to_owned()
+                } else {
+                    return Err(format!("unsupported method `.{member}` after `{}[{idx}]`", tok.text));
+                };
+                if !self.eat(")") {
+                    return Err("expected ')' after label name".into());
+                }
+                return Ok(Val::Bool(proc.label.as_deref() == Some(lbl.as_str())));
+            }
+            return proc
+                .locals
+                .get(&member)
+                .copied()
+                .ok_or_else(|| format!("unknown local `{member}` on `{}[{idx}]`", tok.text));
         }
         if variants.contains(&tok.text) {
             return Ok(Val::Bool(false));
@@ -607,17 +658,21 @@ pub(super) fn explore_and_prove(program: &Program) -> Result<Explored, String> {
             compile_proc_body(&p.body, &mut code, &mut breaks, None)?;
             code.push(Instr::Done);
             let mut locals = BTreeMap::new();
+            collect_default_locals(&p.body, &mut locals);
             if let Some(ref iv) = index_var {
                 locals.insert(iv.clone(), Val::Int(idx as i128));
             }
-            compiled.push(CompiledProc { code });
-            proc_states.push(ProcState {
+            let mut ps = ProcState {
                 name: p.name.clone(),
                 index: idx,
                 pc: 0,
                 label: None,
+                done: false,
                 locals,
-            });
+            };
+            advance_markers(&code, &mut ps);
+            compiled.push(CompiledProc { code });
+            proc_states.push(ps);
         }
     }
 
@@ -643,11 +698,16 @@ pub(super) fn explore_and_prove(program: &Program) -> Result<Explored, String> {
             loop {
                 let pc = next.procs[pidx].pc;
                 match &cp.code[pc] {
-                    Instr::Done => break,
+                    Instr::Done => {
+                        next.procs[pidx].done = true;
+                        next.procs[pidx].label = None;
+                        break;
+                    }
                     Instr::Jump(target) => {
                         next.procs[pidx].pc = *target;
                         if *target <= pc {
                             // Loop back-edge yields an interleaving boundary.
+                            advance_markers(&cp.code, &mut next.procs[pidx]);
                             stepped = true;
                             break;
                         }
@@ -731,7 +791,9 @@ pub(super) fn explore_and_prove(program: &Program) -> Result<Explored, String> {
                         if let Some(name) = target {
                             next.procs[pidx].locals.insert(name.clone(), result);
                         }
+                        next.procs[pidx].label = None;
                         next.procs[pidx].pc = pc + 1;
+                        advance_markers(&cp.code, &mut next.procs[pidx]);
                         stepped = true;
                         break;
                     }
@@ -888,6 +950,23 @@ invariant done_implies_one: !worker[0].at(finished) || (done && count == 1);
                     || findings[0].message.contains("z3 unavailable"),
                 "{findings:?}"
             );
+        }
+    }
+
+    #[test]
+    fn supports_proc_locals_and_done() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/stale_generation.dg");
+        let src = std::fs::read_to_string(path).unwrap();
+        let program = parser::parse(lexer::lex(&src).unwrap()).unwrap();
+        assert!(supports(&program));
+        let explored = explore_and_prove(&program).unwrap();
+        assert_eq!(explored.inv_results.len(), 4);
+        for (name, _, res) in &explored.inv_results {
+            if crate::formal::live_z3() {
+                assert!(res.is_ok(), "{name}: {res:?}");
+            } else {
+                assert!(res.is_ok() || res.as_ref().is_err_and(|e| e.contains("z3 unavailable")), "{name}: {res:?}");
+            }
         }
     }
 }

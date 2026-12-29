@@ -210,8 +210,6 @@ Where one does not hold yet, the gap is a request below.
   and 66 s, on a busy machine. Done when a query encodes only the messages that its step sends or reads.
 - **Name a removed place alike in `check` and `prove`.** `danger check` rejects `x.at("LOCATION")` in a lemma once its
   reduction removes that place, and `danger prove` accepts it. Done when both accept it.
-- **Take `.mine` in the AnTT half.** `danger check stale_generation.dg --prove` refuses the file, because the
-  AnTT translation cannot read a process's local through `.mine`. Done when it proves there too.
 - **Confirm `mpmc_queue` with cvc5.** `danger prove examples/mpmc_queue.dg --check --solver cvc5` confirms 325 of
   its 336 questions, and 11 of them, which divide by a param, get no answer in a minute. The other
   examples with a saved proof are confirmed whole.
