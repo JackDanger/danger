@@ -200,3 +200,16 @@ fn a_counter_is_capped_by_every_comparison_form() {
     assert_eq!(lines_found(&text), want, "{text}");
     assert!(text.contains("1 suppressed as not_shape"), "{text}");
 }
+
+#[test]
+fn a_strict_bound_names_the_constant_at_its_own_value() {
+    // `s > ONE` stops at 2 = NH: the message gives ONE's value (1), then the bound it stops at.
+    let file = written(
+        "strict_const.dg",
+        "shape NH: u64 = 2 prod 64;\nconst ONE: u64 = 1;\nfn f(s: u64) -> bool { s > ONE }\nfn g(s: u64) -> bool { s > 1 }\n",
+    );
+    let (_, text) = run(&["lint", file.to_str().unwrap()]);
+    assert!(text.contains("the bound `ONE` (1, so the comparison stops at 2)"), "{text}");
+    assert!(text.contains("the bound 1, so the comparison stops at 2"), "{text}");
+    assert!(!text.contains("`ONE` (2)"), "{text}");
+}

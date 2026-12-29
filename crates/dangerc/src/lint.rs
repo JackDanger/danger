@@ -520,9 +520,16 @@ impl Linter<'_> {
             }
             let const_val = |tok: &Token| literal(tok).or_else(|| self.plain.get(&tok.text).copied().filter(|_| tok.is_ident()));
             let Some((lit, op)) = compared(body, k, |tok| const_val(tok).is_some()) else { continue };
-            let Some(value) = const_val(&body[lit]).and_then(|raw| stops_at(op, raw)) else { continue };
+            let Some(raw) = const_val(&body[lit]) else { continue };
+            let Some(value) = stops_at(op, raw) else { continue };
             let lit = body[lit].clone();
-            let what = if lit.is_ident() { format!("the bound `{}` ({value}), a constant that is no shape parameter,", lit.text) } else { format!("the bound {}", lit.text) };
+            // The constant's own value, and the bound the comparison stops at when that differs (`s > C` stops at C + 1).
+            let stops = if value != raw { format!(", so the comparison stops at {value}") } else { String::new() };
+            let what = if lit.is_ident() {
+                format!("the bound `{}` ({raw}{stops}), a constant that is no shape parameter,", lit.text)
+            } else {
+                format!("the bound {}{stops}", lit.text)
+            };
             self.bound_at(&lit, &what, value, None);
         }
     }
