@@ -248,12 +248,44 @@ guarantee. Changing `y <= 200` to `y < 100` loses the input 100. Changing
 The rule is [`substitutable`](../proofs/src/BehavioralSubtyping.antt).
 The SMT encoding of Rust expressions remains part of the trusted code.
 
-This check covers explicit, top-level implementations of local traits with
-associated functions on `bool` and fixed-width integers through 64 bits.
-Use plain named arguments, an explicit result type and a single expression
-over those arguments and literals. Contract predicates must be defined for
-every input in their domain. Receivers, generics, calls and default bodies
-remain outside this check. The proof supplies no dynamic dispatch summary.
+Methods can read a local struct through `&self` or update it through `&mut self`.
+Run `danger check tick.rs --prove --json` on this file.
+
+```rust
+trait Tick {
+    #[requires(self.count < 100)]
+    #[ensures(|r| self.count == old(self.count) + 1 && r == self.count)]
+    fn tick(&mut self) -> u8;
+}
+
+struct Clock { count: u8 }
+impl Tick for Clock {
+    #[requires(self.count < 255)]
+    #[ensures(|r| r == old(self.count) + 1 && self.count == r)]
+    fn tick(&mut self) -> u8 {
+        self.count += 1;
+        self.count
+    }
+}
+```
+
+Danger checks each explicit implementation separately. A field in a trait
+contract refers to that implementation's concrete field. In a postcondition,
+`old(self.count)` denotes the entry value and `self.count` denotes the value
+after the call. For a mutable receiver the result in the subtyping rule is a
+pair of the returned value and the full receiver after the call. Delete
+`&& self.count == r` from the implementation guarantee and the checker finds a
+counterexample. The weaker guarantee would let an implementation return the
+right number without changing the clock. If the trait promises to preserve
+another field, the implementation contract must also imply that promise.
+
+This check covers explicit, top-level implementations of local traits.
+Arguments, return values and named struct fields must be `bool` or fixed-width
+integers through 64 bits. Use a scalar expression as the result. Mutable
+methods may first update receiver fields directly with `=`, `+=`, `-=` or
+`*=`. Contract predicates must be defined for every input in their domain.
+Aliases in the receiver layout, generics, calls and default bodies remain
+outside this check. The proof supplies no dynamic dispatch summary.
 
 ## Claims about params alone
 
@@ -773,6 +805,22 @@ keeps multiplication safe even when evaluating the candidate on an arbitrary
 loop head. Both halves must hold on entry and after each iteration. An
 incorrect starting value or an overflowing update can defeat the proof.
 Run `danger prove double.rs --check` to recheck the facts in `double.rs.proof`.
+
+A constant difference in the starting values also works. In `double.rs`,
+initialize `j` to `1`, change the postcondition to `result == 2 * n + 1` and
+keep the same precondition. Run `danger prove double.rs --solver cvc5` again.
+The new fact is `i <= 9223372036854775807 && j == i * 2 + 1`. Starting at
+`i = 3`, `j = 1` on `u8` instead suggests
+`i >= 3 && i <= 130 && j == (i - 3) * 2 + 1`. Subtracting before multiplying
+keeps the expression defined even at `i = 130`. The entire guard is proved
+on entry and after each iteration.
+
+A true relation can still be redundant. For example, add `let mut copy: u64 = 0;`
+before the loop and `copy = i;` after both increments. The prover can discard
+`copy == i` since nothing reads `copy`. After a successful proof it tries
+dropping up to four counter relations, one at a time. Each deletion requires
+a fresh proof of the entire function under the remaining facts. This bounded
+pass keeps the guard used to prove progress and can leave redundant facts.
 
 Inference applies to `while` guards comparing integer variables or literals
 with `<`, `>` or `!=`, with a body of arithmetic assignments to typed integer

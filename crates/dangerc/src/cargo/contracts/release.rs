@@ -198,7 +198,7 @@ fn replay(linked: &Linked) -> Result<usize, String> {
                 "missing locked Boolean contract certificate for {rel}"
             ));
         }
-        proved += 1;
+        proved += program.contracted_fns().count();
     }
     if proved == 0 {
         return Err("expected at least one certified contract".into());

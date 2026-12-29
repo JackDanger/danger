@@ -618,6 +618,9 @@ fn consts_of(pieces: &[Piece], sel: &Selection) -> Consts {
                 defined.insert("epoch".into(), 2);
                 defined.insert("recovering".into(), 2);
             }
+            if m.kind == "recovery" {
+                defined.insert("recovery_step".into(), 2);
+            }
             if m.kind == "durable" {
                 if let Some(name) = &m.name {
                     defined.insert(format!("disk_{name}"), 2);

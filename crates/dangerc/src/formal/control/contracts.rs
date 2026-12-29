@@ -549,9 +549,28 @@ fn verify_fn(
     let mut search = Search::default();
     for _ in 0..=8 {
         search.selected.clear();
+        search.relations.clear();
         let old = search.rejected.len();
-        let verdict = verify_attempt(world, f, name, fn_line, terms, z3, &meter, Some(&mut search));
-        if search.selected.is_empty() || matches!(verdict, ContractVerdict::Proved { .. }) {
+        let mut verdict = verify_attempt(world, f, name, fn_line, terms, z3, &meter, Some(&mut search));
+        if matches!(verdict, ContractVerdict::Proved { .. }) {
+            // Houdini also retains true but unnecessary relations. Try a
+            // bounded deletion pass under the same meter. Keep a deletion only
+            // after reproving the whole function with precisely the other facts.
+            for fact in search.relations.into_iter().take(4) {
+                let mut trial = Search { rejected: search.rejected.clone(), ..Search::default() };
+                trial.rejected.insert(fact.clone());
+                let smaller = verify_attempt(world, f, name, fn_line, terms, z3, &meter, Some(&mut trial));
+                if matches!(smaller, ContractVerdict::Proved { .. })
+                    && trial.selected.iter().eq(search.selected.iter().filter(|id| **id != fact))
+                {
+                    search.rejected = trial.rejected;
+                    search.selected = trial.selected;
+                    verdict = smaller;
+                }
+            }
+            return verdict;
+        }
+        if search.selected.is_empty() {
             return verdict;
         }
         if search.rejected.len() == old {
@@ -1930,6 +1949,51 @@ fn double(n: u64) -> u64 {
     }
 
     #[test]
+    fn inferred_loop_handles_offsets_and_prunes_unneeded_relations() {
+        let prog = parse_prog(r#"
+#[requires(n <= u64::MAX / 2)]
+#[ensures(|result| result == 2 * n + 1)]
+fn odd(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = 1;
+    let mut copy: u64 = 0;
+    while i < n { i += 1; j += 2; copy = i; }
+    j
+}
+
+#[requires(n >= 3 && n <= 130)]
+#[ensures(|r| r == (n - 3) * 2 + 1)]
+fn shifted(n: u8) -> u8 {
+    let mut i: u8 = 3;
+    let mut j: u8 = 1;
+    while i < n { i += 1; j += 2; }
+    j
+}
+
+#[requires(n <= 240)]
+#[ensures(|r| r == n + 15)]
+fn equal_strides(n: u8) -> u8 {
+    let mut i: u8 = 0;
+    let mut j: u8 = 15;
+    while i != n { i += 1; j += 1; }
+    j
+}
+"#);
+        let report = verify("offsets", &prog, &[]);
+        assert_eq!(report.proved.len(), 3, "{:?}", report.results);
+        for (name, relation) in [
+            ("odd", "i <= 9223372036854775807 && j == i * 2 + 1"),
+            ("shifted", "i >= 3 && i <= 130 && j == (i - 3) * 2 + 1"),
+            ("equal_strides", "i <= 240 && j == i + 15"),
+        ] {
+            let r = report.results.iter().find(|r| r.name == name).unwrap();
+            let ContractVerdict::Proved { inferred, .. } = &r.verdict else { unreachable!() };
+            assert_eq!(inferred.len(), 2, "{inferred:?}");
+            assert!(inferred.iter().any(|(_, fact)| fact == relation), "{inferred:?}");
+        }
+    }
+
+    #[test]
     fn inferred_loop_checks_the_stride_origin_and_overflow() {
         let prog = parse_prog(r#"
 #[ensures(|ret| ret == 8)]
@@ -1955,9 +2019,18 @@ fn too_far() -> u8 {
     while i < 2 { i += 1; j += 128; }
     0
 }
+
+#[ensures(|ret| ret == 0)]
+fn offset_overflow() -> u8 {
+    let mut i: u8 = 0;
+    let mut j: u8 = 254;
+    while i < 1 { i += 1; j += 2; }
+    0
+}
 "#);
         let report = verify("test", &prog, &[]);
-        for (name, expected) in [("wrong_stride", "ensures"), ("wrong_origin", "ensures"), ("too_far", "overflow")] {
+        for (name, expected) in [("wrong_stride", "ensures"), ("wrong_origin", "ensures"),
+            ("too_far", "overflow"), ("offset_overflow", "overflow")] {
             let r = report.results.iter().find(|r| r.name == name).unwrap();
             assert!(matches!(r.verdict, ContractVerdict::Broken { kind, .. } if kind == expected), "{r:?}");
         }

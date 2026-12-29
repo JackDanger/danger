@@ -953,6 +953,67 @@ fn main() {
         run_rewritten("unwraps", result.source, main);
     }
 
+    #[test]
+    fn early_exit_projections_keep_the_fallthrough_condition() {
+        let src = r#"
+#[ensures(|r| v.is_some() || r == d)]
+pub fn opt(v: Option<u8>, d: u8) -> u8 {
+    if v.is_none() { return d; }
+    v.unwrap()
+}
+#[ensures(|r| v.is_ok() || r == 0)]
+pub fn res(v: Result<u8, u16>) -> u8 {
+    if v.is_err() { return 0; }
+    v.unwrap()
+}
+#[ensures(|r| i >= 3 || r == a[i])]
+pub fn prefix(a: &[u8; 4], i: usize) -> u8 {
+    if i >= 3 { return 0; }
+    a[i]
+}
+#[ensures(|r| i >= 4 || r == a[i])]
+pub fn at(a: &[u8; 4], i: usize) -> u8 {
+    if i < 4 { return a[i]; }
+    0
+}
+"#;
+        let prog = parse_prog(src);
+        let report = contracts::verify("early", &prog, &[]);
+        let stripped = contracts::strip_contract_attrs(src).unwrap();
+        let result = elide_proved_checks(&stripped, &prog, &report, true);
+        assert_eq!(result.elided_ops, 4, "{result:?} {:?}", report.results);
+        assert_eq!(result.source.matches(".unwrap_or(").count(), 2);
+        assert_eq!(result.source.matches("get_unchecked").count(), 2);
+        assert_eq!(result.source.lines().count(), stripped.lines().count());
+        run_rewritten("early", result.source, r#"
+fn main() {
+    for x in 0..=u8::MAX {
+        assert_eq!(opt(Some(x), !x), x);
+        assert_eq!(opt(None, x), x);
+        assert_eq!(res(Ok(x)), x);
+        assert_eq!(res(Err(x.into())), 0);
+    }
+    let a = [1, 2, 3, 4];
+    for i in [0, 1, 2, 3, 4, usize::MAX] {
+        assert_eq!(prefix(&a, i), a[..3].get(i).copied().unwrap_or(0));
+        assert_eq!(at(&a, i), a.get(i).copied().unwrap_or(0));
+    }
+}
+"#);
+        for bad in [
+            "fn f(v: Option<u8>) -> u8 { if v.is_some() { return 0; } v.unwrap() }",
+            "fn f(mut v: Result<u8,u8>) -> u8 { if v.is_err() { return 0; } v = Err(1); v.unwrap() }",
+            "fn f(v: Option<u8>) -> u8 { if v.is_none() { return 0; } let v = None; v.unwrap() }",
+            "fn f(v: Result<u8,u8>) -> u8 { if v.is_err() { return v.unwrap(); } 0 }",
+            "fn f(a: &[u8; 4], i: usize) -> u8 { if i > 4 { return 0; } a[i] }",
+            "fn f(a: &[u8; 4], i: usize) -> u8 { if i >= 5 { return 0; } a[i] }",
+            "fn f(a: &[u8; 4], i: usize) -> u8 { if i >= 4 { return 0; } let i = 4; a[i] }",
+        ] {
+            let prog = parse_prog(&format!("#[ensures(|r| r == 0)] {bad}"));
+            assert!(projection(bad, "f", &prog, true).is_none(), "{bad}");
+        }
+    }
+
     fn run_rewritten(name: &str, source: String, main: &str) {
         let file = std::env::temp_dir().join(format!("danger_{name}_{}.rs", std::process::id()));
         let exe = file.with_extension(std::env::consts::EXE_EXTENSION);

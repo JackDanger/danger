@@ -30,9 +30,11 @@ pub(super) fn expression(words: &[&str]) -> Option<String> {
         return None;
     }
     let fallback = match branches {
-        [x, ".", "unwrap", "(", ")", "}", "else", "{", d, "}", "}"]
+        ["return", x, ".", "unwrap", "(", ")", ";", "}", d, "}"]
+        | [x, ".", "unwrap", "(", ")", "}", "else", "{", d, "}", "}"]
             if x == value && *guard == positive => d,
-        [d, "}", "else", "{", x, ".", "unwrap", "(", ")", "}", "}"]
+        ["return", d, ";", "}", x, ".", "unwrap", "(", ")", "}"]
+        | [d, "}", "else", "{", x, ".", "unwrap", "(", ")", "}", "}"]
             if x == value && *guard == negative => d,
         _ => return None,
     };

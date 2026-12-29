@@ -1,4 +1,4 @@
-//! Translate one total, side-effect-free Boolean function and its postcondition.
+//! Translate total, side-effect-free Boolean functions and their postconditions.
 //! Only a closed grammar is accepted. No identities or simplifications are
 //! assumed of the function, even if a solver supplies them in its proof.
 use crate::lexer::Token;
@@ -61,7 +61,7 @@ fn expression(tokens: &[Token], env: &Env<'_>, depth: u8) -> Option<String> {
     }
 }
 
-fn lower(tokens: &[Token]) -> Option<String> {
+fn lower(tokens: &[Token]) -> Option<super::Obligation> {
     let close = tokens.iter().position(|t| t.is("]"))?;
     let [hash, open, ensures, left, bar, ret, bar2, post @ .., right] = &tokens[..close] else {
         return None;
@@ -132,10 +132,13 @@ fn lower(tokens: &[Token]) -> Option<String> {
     }
     let ensures = expression(post, &env, 0)?;
     query += &format!("(assert (not {ensures}))\n(check-sat)");
-    Some(query)
+    Some(super::Obligation {
+        name: Some(name.text.clone()),
+        query,
+    })
 }
 
-pub(super) fn query(text: &str) -> Result<String, String> {
+pub(super) fn queries(text: &str) -> Result<Vec<super::Obligation>, String> {
     if text.len() > 65536 || !text.is_ascii() {
         return Err("expected a small ASCII Boolean contract".into());
     }
@@ -143,28 +146,50 @@ pub(super) fn query(text: &str) -> Result<String, String> {
     if tokens.len() > 512 {
         return Err("Boolean contract exceeds 512 tokens".into());
     }
-    lower(&tokens).ok_or_else(|| {
-        "expected one #[ensures(|r| ...)] Boolean function with a pure expression body".into()
-    })
+    // The closed expression grammar has no nested braces. Consume all
+    // tokens, including anything trailing the last function.
+    let mut names = std::collections::BTreeSet::new();
+    let mut result = Vec::new();
+    for item in tokens.split_inclusive(|t| t.is("}")) {
+        let obligation = lower(item)
+            .ok_or("expected #[ensures(|r| ...)] Boolean functions with pure expression bodies")?;
+        if !names.insert(obligation.name.clone()) {
+            return Err("duplicate certified function".into());
+        }
+        result.push(obligation);
+    }
+    if result.is_empty() {
+        return Err("expected at least one certified function".into());
+    }
+    Ok(result)
 }
 
 #[test]
 fn pure_expression_scope_and_precedence() {
     let f = "#[ensures(|r| r == (b && a))] pub fn both(a: bool,b: bool)->bool{ a && b }";
-    assert!(query(f)
-        .unwrap()
+    assert!(queries(f).unwrap()[0]
+        .query
         .contains("(not (= (and v0 v1) (and v1 v0)))"));
-    assert!(query(&f.replace("{ a && b }", "{ !a || a && b }"))
-        .unwrap()
-        .contains("(or (not v0) (and v0 v1))"));
+    assert!(
+        queries(&f.replace("{ a && b }", "{ !a || a && b }")).unwrap()[0]
+            .query
+            .contains("(or (not v0) (and v0 v1))")
+    );
     for bad in [
+        String::new(),
         format!("{f} {f}"),
+        format!("{f} fn unchecked() {{}}"),
+        format!("{f} trailing"),
+        format!(
+            "{f} {}",
+            f.replace("both", "other").replace("a && b", "panic!()")
+        ),
         f.replace("a && b", "a && foo()"),
         f.replace("a && b", "a && c"),
         f.replace("a: bool", "a: u8"),
         f.replace("|r|", "|a|"),
         f.replace("pub fn", "unsafe fn"),
     ] {
-        assert!(query(&bad).is_err(), "{bad}");
+        assert!(queries(&bad).is_err(), "{bad}");
     }
 }

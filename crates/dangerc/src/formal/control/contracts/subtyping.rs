@@ -1,7 +1,7 @@
-//! Behavioral subtyping for local, monomorphic associated functions.
+//! Behavioral subtyping for local, monomorphic methods and associated functions.
 //! Never register a trait proof as a summary of a free function.
 use super::super::eval::parse_ty;
-use super::super::syntax::{expression, Expr, ExprKind};
+use super::super::syntax::{expression, statements, Expr, ExprKind, Item};
 use super::*;
 use crate::ast::RustItem;
 use crate::lexer::Token;
@@ -58,7 +58,7 @@ pub(super) fn check(module: &str, program: &Program, selected: &[String], report
     for item in program.rust_items.iter().filter(|i| i.keyword == "impl") {
         let header: Vec<_> = item.body.iter().take_while(|t| !t.is("{")).map(|t| t.text.as_str()).collect();
         let line = item.body[0].line;
-        let unsupported = || undecided("expected a local impl Trait for Type with scalar associated functions");
+        let unsupported = || undecided("expected a local impl Trait for Type with scalar inputs and results");
         let decls: Vec<_> =
             program.rust_items.iter().filter(|t| t.keyword == "trait" && t.name.as_deref().is_some_and(|n| header.contains(&n))).collect();
         if !marked(item) && !decls.iter().any(|t| marked(t)) {
@@ -88,8 +88,8 @@ pub(super) fn check(module: &str, program: &Program, selected: &[String], report
                 continue;
             }
             let verdict = match &mut solver {
-                Ok(z3) => pair(&req, &got, z3, guard).unwrap_or_else(|| {
-                    undecided("subtyping supports scalar associated functions with pure expression bodies and predicates")
+                Ok(z3) => pair(program, ty, &req, &got, z3, guard).unwrap_or_else(|| {
+                    undecided("subtyping needs matching receivers, local scalar fields and arguments, and a scalar result expression")
                 }),
                 Err(halt) => undecided(&halt.to_string()),
             };
@@ -115,16 +115,68 @@ fn scalar(t: &Token) -> Option<Ty> {
     primitive(&t.text).then(|| parse_ty(&t.text))
 }
 
-fn pure(e: &Expr) -> bool {
+// The entire receiver state must be visible. No aliases, deref coercions,
+// interior mutability, conditional fields or attributes that can add fields.
+fn receiver_fields(program: &Program, ty: &str) -> Option<Vec<(String, Ty)>> {
+    let mut found = program.rust_items.iter().filter(|i| i.keyword == "struct" && i.name.as_deref() == Some(ty));
+    let item = found.next()?;
+    if found.next().is_some() || !item.attrs.is_empty() || item.only.is_some() {
+        return None;
+    }
+    let bare = |tokens: &[Token]| usize::from(tokens.first().is_some_and(|t| t.is("pub")));
+    let [keyword, name, tail @ ..] = &item.body[bare(&item.body)..] else { return None };
+    if !keyword.is("struct") || !name.is(ty) {
+        return None;
+    }
+    let mut fields = Vec::new();
+    match tail {
+        [semi] if semi.is(";") => Some(fields),
+        [open, inner @ .., close] if open.is("{") && close.is("}") => {
+            let mut names = BTreeSet::new();
+            for field in crate::sugar::split_top(inner, ",").iter().filter(|p| !p.is_empty()) {
+                let [name, colon, ty] = &field[bare(field)..] else { return None };
+                if !name.is_ident() || !colon.is(":") || !names.insert(name.text.clone()) {
+                    return None;
+                }
+                fields.push((name.text.clone(), scalar(ty)?));
+            }
+            Some(fields)
+        }
+        _ => None,
+    }
+}
+
+fn receiver_field(e: &Expr) -> bool {
+    matches!(&*e.kind, ExprKind::Field(base, _) if matches!(&*base.kind, ExprKind::Name(n) if n == "self"))
+}
+
+fn pure(e: &Expr, post: bool) -> bool {
     match &*e.kind {
-        ExprKind::Int(..) | ExprKind::Bool(_) | ExprKind::Name(_) => true,
-        ExprKind::Unary('!' | '-', a) => pure(a),
-        ExprKind::Binary(_, a, b) => pure(a) && pure(b),
+        ExprKind::Int(..) | ExprKind::Bool(_) => true,
+        ExprKind::Name(n) => n != "self",
+        ExprKind::Field(..) => receiver_field(e),
+        ExprKind::Call(name, args) if post && name == "old" => {
+            matches!(args.as_slice(), [arg] if receiver_field(arg))
+        }
+        ExprKind::Unary('!' | '-', a) => pure(a, post),
+        ExprKind::Binary(_, a, b) => pure(a, post) && pure(b, post),
         _ => false,
     }
 }
 
-fn function(item: &RustItem, declaration: bool) -> Option<Function> {
+fn supported_body(tokens: &[Token], line: u32, mutable: bool) -> Option<()> {
+    let body = statements(tokens, line).ok()?;
+    for stmt in &body.stmts {
+        let Item::Expr(e) = stmt else { return None };
+        let ExprKind::Assign(op, target, rhs) = &*e.kind else { return None };
+        if !mutable || !matches!(op.as_str(), "" | "+" | "-" | "*") || !receiver_field(target) || !pure(rhs, false) {
+            return None;
+        }
+    }
+    pure(body.value.as_ref()?, false).then_some(())
+}
+
+fn function(item: &RustItem, declaration: bool, receiver: &str) -> Option<Function> {
     if !item.attrs.is_empty() || item.only.is_some() || !item.contract.decreases.is_empty() || item.contract.antt_proof.is_some() {
         return None;
     }
@@ -135,9 +187,19 @@ fn function(item: &RustItem, declaration: bool) -> Option<Function> {
     let close = crate::sugar::matching_close(tokens, 2)?;
     let mut params = Vec::new();
     let mut names = BTreeSet::new();
+    let mut mutable = false;
     for part in crate::sugar::split_top(&tokens[3..close], ",").iter().filter(|p| !p.is_empty()) {
+        if params.is_empty() && part[0].is("&") {
+            mutable = match &part[1..] {
+                [s] if s.is("self") => false,
+                [m, s] if m.is("mut") && s.is("self") => true,
+                _ => return None,
+            };
+            params.push(("self".into(), mutable, Ty::Struct(receiver.into())));
+            continue;
+        }
         let [name, colon, ty] = part.as_slice() else { return None };
-        if !name.is_ident() || !colon.is(":") || !names.insert(name.text.clone()) {
+        if !name.is_ident() || name.is("self") || !colon.is(":") || !names.insert(name.text.clone()) {
             return None;
         }
         params.push((name.text.clone(), false, scalar(ty)?));
@@ -148,25 +210,39 @@ fn function(item: &RustItem, declaration: bool) -> Option<Function> {
     }
     let body = match tail {
         [end] if declaration && end.is(";") => Vec::new(),
-        [open, body @ .., end] if !declaration && open.is("{") && end.is("}") && pure(&expression(body, open.line).ok()?) => body.to_vec(),
+        [open, body @ .., end] if !declaration && open.is("{") && end.is("}") => {
+            supported_body(body, open.line, mutable)?;
+            body.to_vec()
+        }
         _ => return None,
     };
-    for clause in item.contract.requires.iter().map(|r| &r.expr).chain(item.contract.ensures.iter().map(|e| &e.expr)) {
-        if !pure(&expression(clause, ret.line).ok()?) {
+    for req in &item.contract.requires {
+        if !pure(&expression(&req.expr, ret.line).ok()?, false) {
+            return None;
+        }
+    }
+    for ens in &item.contract.ensures {
+        if ens.ret == "self" || !pure(&expression(&ens.expr, ret.line).ok()?, true) {
             return None;
         }
     }
     Some(Function { params, result: scalar(ret)?, body, module: None, contract: item.contract.clone(), proved_summary: false })
 }
 
-fn pair(req: &RustItem, got: &RustItem, z3: &mut Solver, guard: Instant) -> Option<ContractVerdict> {
-    let (a, b) = (function(req, true)?, function(got, false)?);
-    if a.result != b.result || !a.params.iter().map(|p| &p.2).eq(b.params.iter().map(|p| &p.2)) {
+fn pair(
+    program: &Program, receiver: &str, req: &RustItem, got: &RustItem, z3: &mut Solver, guard: Instant,
+) -> Option<ContractVerdict> {
+    let (a, b) = (function(req, true, receiver)?, function(got, false, receiver)?);
+    let signature = |p: &(String, bool, Ty)| (p.1, p.2.clone());
+    if a.result != b.result || !a.params.iter().map(signature).eq(b.params.iter().map(signature)) {
         return None;
     }
     let line = got.body[0].line;
     let mut terms = Terms::default();
-    let world = populate_world(&Program::default(), &[], &BTreeSet::new(), &mut terms);
+    let mut world = populate_world(&Program::default(), &[], &BTreeSet::new(), &mut terms);
+    if a.params.first().is_some_and(|p| p.0 == "self") {
+        world.structs.insert(receiver.into(), receiver_fields(program, receiver)?);
+    }
     let mut eval = Eval::new(&world, &mut terms, State::default());
     let mut leaves = Vec::new();
     let args: Vec<_> = a
@@ -180,6 +256,16 @@ fn pair(req: &RustItem, got: &RustItem, z3: &mut Solver, guard: Instant) -> Opti
         .collect();
     let result = eval.fresh(&a.result, "result");
     collect_leaves("result", &result, eval.terms, &mut leaves);
+    // A mutable method returns both a scalar and the new receiver. Quantify
+    // over the same arbitrary post-state in both guarantees, independently of
+    // the input and of what this particular implementation happens to do.
+    let after = if let Some((_, true, ty)) = a.params.first() {
+        let v = eval.fresh(ty, "after_self");
+        collect_leaves("after: self", &v, eval.terms, &mut leaves);
+        Some(v)
+    } else {
+        None
+    };
     let mut clauses = |f: &Function| {
         let scope: BTreeMap<_, _> = f.params.iter().map(|p| p.0.clone()).zip(args.clone()).collect();
         let mut pre = Vec::new();
@@ -189,11 +275,16 @@ fn pair(req: &RustItem, got: &RustItem, z3: &mut Solver, guard: Instant) -> Opti
         }
         let pre = eval.terms.and(&pre);
         eval.path.push(pre);
+        eval.old_scope = Some(scope.clone());
         for e in &f.contract.ensures {
             let mut scope = scope.clone();
+            if let Some(after) = &after {
+                scope.insert("self".into(), after.clone());
+            }
             scope.insert(e.ret.clone(), result.clone());
             post.push(eval.eval_clause_bool(&e.expr, scope, e.line).ok()?);
         }
+        eval.old_scope = None;
         eval.path.pop();
         Some((pre, eval.terms.and(&post)))
     };
@@ -244,10 +335,81 @@ mod tests {
         struct Fast;
         impl Limit for Fast {{ {implementation} }}"
         );
-        let program = crate::parser::parse(crate::lexer::lex(&text).unwrap()).unwrap();
+        verify_one_method(&text)
+    }
+
+    fn verify_one_method(text: &str) -> ContractVerdict {
+        let program = crate::parser::parse(crate::lexer::lex(text).unwrap()).unwrap();
         let report = verify("subtyping", &program, &[]);
         assert_eq!(report.results.len(), 1, "{:?}", report.results);
         report.results.into_iter().next().unwrap().verdict
+    }
+
+    const COUNTER: &str = r#"
+trait Step {
+    #[requires(self.value < 100)]
+    #[ensures(|r| self.value == old(self.value) + 1 && r == self.value && self.stamp == old(self.stamp))]
+    fn step(&mut self) -> u8;
+}
+pub struct Counter { pub value: u8, stamp: u16 }
+impl Step for Counter {
+    #[requires(self.value < 255)]
+    #[ensures(|r| r == old(self.value) + 1 && r == self.value && self.stamp == old(self.stamp))]
+    fn step(&mut self) -> u8 { self.value += 1; self.value }
+}
+"#;
+
+    #[test]
+    fn receiver_fields_and_renamed_parameters_share_the_same_inputs() {
+        let text = r#"
+trait Limit {
+    #[requires(x <= self.cap)]
+    #[ensures(|r| r >= x)]
+    fn apply(&self, x: u8) -> u8;
+}
+struct Fast { cap: u8 }
+impl Limit for Fast {
+    #[ensures(|r| r == self.cap)]
+    fn apply(&self, y: u8) -> u8 { self.cap }
+}
+"#;
+        let result = verify_one_method(text);
+        assert!(matches!(result, ContractVerdict::Proved { .. }), "{result:?}");
+        let rejects = text.replace("#[ensures(|r| r == self.cap)]", "#[requires(y < self.cap)]");
+        let result = verify_one_method(&rejects);
+        assert!(matches!(&result, ContractVerdict::Broken { kind: "subtyping", counterexample, .. }
+            if counterexample.contains("self.cap")), "{result:?}");
+    }
+
+    #[test]
+    fn mutable_receiver_must_prove_the_update_and_preserve_the_other_fields() {
+        let result = verify_one_method(COUNTER);
+        assert!(matches!(result, ContractVerdict::Proved { .. }), "{result:?}");
+        let bad_body = COUNTER.replace("self.value += 1;", "self.value += 1; self.stamp = 0;");
+        let result = verify_one_method(&bad_body);
+        assert!(matches!(result, ContractVerdict::Broken { kind: "ensures", .. }), "{result:?}");
+        // The real body preserves stamp. Its contract must guarantee that too.
+        let weak = COUNTER.replace("r == self.value && self.stamp == old(self.stamp))]\n    fn step(&mut self) -> u8 {",
+            "r == self.value)]\n    fn step(&mut self) -> u8 {");
+        let result = verify_one_method(&weak);
+        assert!(matches!(&result, ContractVerdict::Broken { kind: "subtyping", counterexample, .. }
+            if counterexample.contains("after: self.stamp")), "{result:?}");
+    }
+
+    #[test]
+    fn receivers_refuse_unknown_state_and_hidden_effects() {
+        for text in [
+            COUNTER.replace("pub struct Counter", "#[cfg(test)] pub struct Counter"),
+            COUNTER.replace("stamp: u16", "stamp: Cell<u16>"),
+            COUNTER.replace("stamp: u16", "stamp: Alias"),
+            COUNTER.replace("self.value += 1;", "self.bump();"),
+            COUNTER.replace("self.value += 1;", "let p = &mut self.value; *p += 1;"),
+            COUNTER.replace("fn step(&mut self) -> u8 {", "fn step(&self) -> u8 {"),
+            COUNTER.replace("&mut self", "&self"),
+        ] {
+            let result = verify_one_method(&text);
+            assert!(matches!(result, ContractVerdict::Undecided { .. }), "{result:?} {text}");
+        }
     }
 
     #[test]

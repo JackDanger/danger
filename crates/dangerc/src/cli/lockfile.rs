@@ -263,7 +263,8 @@ pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
                 let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
                 let query = read(path)?;
                 let certificate = read(&proof)?;
-                super::alethe::verify(&super::alethe::obligation(path, &query)?, &certificate).map_err(|e| format!("{}: {e}", proof.display()))?;
+                let obligations = super::alethe::obligations(path, &query)?;
+                super::alethe::replay(&obligations, &certificate).map_err(|e| format!("{}: {e}", proof.display()))?;
                 entries.push(LockEntry {
                     file: posix_rel(&base_dir, path),
                     input_sha256: sha256_bytes(query.as_bytes()),
@@ -271,7 +272,7 @@ pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
                     proof_sha256: Some(sha256_bytes(certificate.as_bytes())),
                     solver: "danger Boolean Alethe checker".into(),
                     antt_clean,
-                    claims_count: 1,
+                    claims_count: obligations.len(),
                 });
             }
         }

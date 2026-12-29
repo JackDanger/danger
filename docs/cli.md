@@ -31,10 +31,11 @@ On standalone contracted Rust files, `build --release --backend rustc` and `run 
 can remove a fixed-array bounds check. The contract must prove for all inputs without preconditions.
 For an immutable primitive array `a: &[T; N]`, the complete function body must be `a[K]` with
 `K < N`, `a[i % K]` or `if i < K { a[i] } else { 0 }` with `0 < K <= N`. The last two take
-`i: usize`. The pass checks the numeric bounds independently before emitting a slice
+`i: usize`. An explicit early return works in either direction, including
+`if i >= K { return 0; } a[i]`. The pass checks the numeric bounds independently before emitting a slice
 `get_unchecked` and retains the guard. It skips files with other item kinds, attributes
 (including `forbid(unsafe_code)`), non-ASCII text, string or character literals.
-See `literal_index`, `guarded_index` and `remainder_index` in
+See `literal_index`, `guarded_index`, `early_index` and `remainder_index` in
 [ContractElision.antt](../proofs/src/ContractElision.antt).
 
 The same rustc release path can also replace a guarded `unwrap()` with safe
@@ -54,7 +55,10 @@ payload and any `Result` error must be primitive integers up to 64 bits or boole
 The fallback is a second parameter of the payload type, or, for a single-argument
 function, `0`, `true` or `false` of that type. A fallback call could cause side
 effects if evaluated eagerly and stays guarded. The file restrictions above apply
-and the pass also skips files containing `!`. See `guarded_unwrap` and
+and the pass also skips files containing `!`. An early return may replace either
+branch, as in `if v.is_err() { return 0; } v.unwrap()`. The remaining expression
+must follow immediately, with no reassignment or shadowing.
+See `fallthrough_present`, `guarded_unwrap` and
 `inverted_guarded_unwrap` in [ContractElision.antt](../proofs/src/ContractElision.antt).
 
 A Rattle library build checks the crate on the configured host. It does not produce an executable or a Rust `.rlib`. A library check has no schedule to explore. Use an executable that calls your library to check schedules. The optional `--verdict` requires matching proof tools and checks the library’s contracts, theorem and MIR typing. It gives no verdict about programs using the library. Standalone Rattle release builds on x86-64 request these proofs by default.
@@ -188,28 +192,56 @@ prints the matrix as Markdown, or one object with `--json`, and exits 1 when a c
 `optional` is empty or a job gave no answer. `--spec`, `--variant` and the options after `--` go to
 each check.
 
-### Linearization at completion
+### Linearization points
 
-`#[linearizable(worker => increment)]` on a `refines Counter` mapping treats each
-`worker` instance as one call. The local checker requires its completion edge to
-perform the enabled `increment()` action. Every other edge must preserve the
-mapped state. Separate process names can use different actions in a comma-separated
-list. Only parameterless actions are accepted. Use a process that completes on
-the operation's last visible change.
+A linearizable mapping checks a concrete implementation against a sequential
+specification. Each process instance represents one operation. Choose the
+edge where its effect first becomes visible.
 
-```sh
-danger test examples/linear_counter.dg --brief
-danger check examples/linear_counter.dg --variant skip
-danger check examples/linear_counter.dg --spec Counter
+- `#[linearizable(worker => increment)]` requires `worker` to perform the
+  enabled `increment()` action at completion. In
+  [the counter](../examples/linear_counter.dg), a skipped increment
+  stutters and a double increment matches another action. Plain refinement
+  permits both, but the specified operation rejects them.
+- `#[linearizable(producer @ published => enqueue(i))]` selects the edge
+  **entering** `label published;`. Put the label immediately after the
+  operation, before any bookkeeping. The process's declared index `i` must
+  equal the sole `usize` parameter of the abstract action. The index includes
+  the process range's lower bound. The action must admit this argument in
+  its domain and enable it in the current abstract state.
+- A label and an argument are independently optional. List operations
+  separated by commas. All other edges must leave the mapped state unchanged.
+  The checker counts visits per process instance. A second entry fails
+  immediately. Completion without an entry fails even for an action that
+  leaves the abstract state unchanged.
+
+[The two-slot FIFO](../examples/linear_queue.dg) has two producers and two
+consumers. Producer IDs are the payloads. A consumer writes the value it
+removed into its own result slot. The mapping exposes both the queue and
+the two results, so the spec can distinguish returning the wrong item
+from correctly advancing the head. Calls can overlap after releasing the
+mutex and before updating the completion count.
+
+```dg
+#[linearizable(producer @ published => enqueue(i), consumer @ removed => dequeue(j))]
+refines Fifo { first: queue[0], second: queue[1], result: [queue[2], queue[3]] }
 ```
 
-A plain refinement allows any abstract successor or a stutter. In the example
-the skipped increment is a stutter and a double increment matches another action.
-The annotated refinement catches both. The sequential spec can be checked on
-its own. [Linearization.antt](../proofs/src/Linearization.antt) proves that erasing
-internal steps preserves the completion order and endpoints of a projected trace.
-This is a safety check at the model's sizes. It says nothing about pending calls
-finishing, return values outside the mapping, or multiple calls per process.
+```sh
+danger test examples/linear_queue.dg
+danger check examples/linear_queue.dg --variant wrong_item
+danger check examples/linear_queue.dg --variant wrong_result
+danger check examples/linear_queue.dg --spec Fifo
+```
+
+The last command checks the sequential model by itself.
+[Linearization.antt](../proofs/src/Linearization.antt) shows that erasing
+internal stutters preserves the order of marked operations and the endpoints.
+Its `visit_counter` theorem proves that saturating the visit count at two
+preserves the test for exactly one entry. The local checker checks safety
+at the model's sizes. Pending calls can remain pending. Results must be
+part of the mapping. Repeated calls by a single process and arbitrary
+argument expressions are outside this check.
 
 ### Deterministic simulation
 
@@ -450,13 +482,17 @@ establish that the query covers a particular Rust or Danger program.
 
 ### Replay a Rust dependency contract without an SMT solver
 
-A file can contain one plain function with at most six Boolean arguments,
-a Boolean return type and one postcondition. Save this as the library root
+A file can contain several plain functions. Each takes up to six Boolean
+arguments, returns a Boolean and has one postcondition. The entire file
+must fit within 512 tokens and 64 KiB of ASCII. Save this as the library root
 of a member in a [path-only workspace](formal-induction.md#rust-contracts-in-a-cargo-workspace).
 
 ```rust
 #[ensures(|r| r == (b && a))]
 pub fn both(a: bool, b: bool) -> bool { a && b }
+
+#[ensures(|r| r == (b || a))]
+pub fn either(a: bool, b: bool) -> bool { a || b }
 ```
 
 At the workspace root, replace `gate` with the member's directory.
@@ -469,6 +505,12 @@ danger build --release --contracts --certified
 ```
 
 Commit the source, `gate/src/lib.rs.alethe` and `danger.lock.json` together.
+The sidecar holds one complete Alethe proof per function in source order.
+Each has its own inputs and premises. Rust replay matches each assumption
+against the exact generated assertion, so a proof for a different formula
+fails even if both postconditions are tautologies. The combined limit is
+1 MiB. A failed export leaves the previous sidecar in place.
+
 The Rust translator substitutes the expression body for the result variable
 in the postcondition and asks whether the negation can hold. It accepts
 parentheses, Boolean literals, variables, `!`, `&&`, `||`, `==` and `!=`.

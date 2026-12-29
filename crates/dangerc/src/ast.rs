@@ -447,11 +447,21 @@ pub struct Spec {
     pub line: u32,
 }
 
+/// One call per process instance. A named point is the edge entering a label.
+/// Without a label the operation must take effect at process completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinearizationPoint {
+    pub proc: String,
+    pub label: Option<String>,
+    pub action: String,
+    /// The immutable identity of an indexed call, bound to a usize action parameter.
+    pub argument: Option<String>,
+}
+
 /// `refines SPEC { var: EXPR, .. }`: maps the program's state to each of the spec's variables.
 #[derive(Debug, Clone)]
 pub struct Refines {
-    /// One call per process instance, linearized at its completion.
-    pub linearizable: Vec<(String, String)>,
+    pub linearizable: Vec<LinearizationPoint>,
     pub spec: String,
     pub fields: Vec<(String, Tokens)>,
     pub line: u32,

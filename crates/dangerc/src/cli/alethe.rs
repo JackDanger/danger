@@ -155,12 +155,8 @@ impl<'a> Query<'a> {
         Ok(q)
     }
 
-    fn check(&self, proof: &str) -> Result<(), String> {
+    fn check(&self, lines: &[Expr<'_>], expected: Option<&Expr<'_>>) -> Result<(), String> {
         use Expr::*;
-        let parsed = parse(proof)?;
-        let [List(lines)] = parsed.as_slice() else {
-            return Err("expected one Alethe proof".into());
-        };
         let mut known = BTreeMap::new();
         let mut empty = false;
         for line in lines {
@@ -169,6 +165,11 @@ impl<'a> Query<'a> {
             }
             let (name, mask) = match line.list()? {
                 [Atom("assume"), Atom(id), formula] => {
+                    if expected.is_some_and(|term| term != formula) {
+                        return Err(format!(
+                            "assumption {id} does not match this Rust postcondition"
+                        ));
+                    }
                     let mask = self.formula(formula)?;
                     if !self.asserted.contains(&mask) {
                         return Err(format!("unjustified assumption {id}"));
@@ -229,16 +230,69 @@ impl<'a> Query<'a> {
     }
 }
 
-pub(super) fn obligation(path: &Path, text: &str) -> Result<String, String> {
+pub(super) struct Obligation {
+    name: Option<String>,
+    query: String,
+}
+
+pub(super) fn obligations(path: &Path, text: &str) -> Result<Vec<Obligation>, String> {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("rs") => rust::query(text),
-        Some("smt2") => Ok(text.to_owned()),
+        Some("rs") => rust::queries(text),
+        Some("smt2") => Ok(vec![Obligation {
+            name: None,
+            query: text.to_owned(),
+        }]),
         _ => Err("expected a .rs or .smt2 certificate input".into()),
     }
 }
 
-pub(super) fn verify(query: &str, proof: &str) -> Result<(), String> {
-    Query::read(query)?.check(proof)
+// Each top-level list is an independent Alethe refutation. Never share
+// premises or valuations between functions, even for identical signatures.
+pub(super) fn replay(queries: &[Obligation], proof: &str) -> Result<(), String> {
+    let parsed = parse(proof)?;
+    if queries.is_empty() || parsed.len() != queries.len() {
+        return Err(format!(
+            "expected {} Alethe proofs, got {}",
+            queries.len(),
+            parsed.len()
+        ));
+    }
+    for (obligation, lines) in queries.iter().zip(parsed) {
+        let query = Query::read(&obligation.query)?;
+        if let Some(name) = &obligation.name {
+            // Match the regenerated assertion structurally as well as semantically.
+            // Otherwise every proved postcondition has the same truth table.
+            let commands = parse(&obligation.query)?;
+            let [.., Expr::List(assertion), _] = commands.as_slice() else {
+                return Err("missing generated assertion".into());
+            };
+            let [Expr::Atom("assert"), term] = assertion.as_slice() else {
+                return Err("expected generated assertion".into());
+            };
+            query
+                .check(lines.list()?, Some(term))
+                .map_err(|e| format!("{name}: {e}"))?;
+        } else {
+            query.check(lines.list()?, None)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn claims(queries: &[Obligation], scope: &str) -> Vec<ClaimSummary> {
+    queries
+        .iter()
+        .map(|o| ClaimSummary {
+            id: if queries.len() == 1 {
+                "unsat".into()
+            } else {
+                o.name.clone().unwrap_or_default()
+            },
+            kind: "alethe".into(),
+            status: "proved".into(),
+            scope: scope.into(),
+        })
+        .collect()
 }
 
 fn export(cvc5: &OsString, text: &str) -> Result<String, String> {
@@ -289,12 +343,24 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         return Err(USAGE.into());
     }
     let text = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
-    let text = obligation(input, &text)?;
+    let queries = obligations(input, &text)?;
     let proof = match solver {
-        Some(exe) => export(exe, &text)?,
+        Some(exe) => {
+            let mut bundle = String::new();
+            for obligation in &queries {
+                let part = export(exe, &obligation.query)?;
+                replay(std::slice::from_ref(obligation), &part)?;
+                bundle.push_str(&part);
+                bundle.push('\n');
+                if bundle.len() > 1_048_576 {
+                    return Err("certificate exceeds 1 MiB".into());
+                }
+            }
+            bundle
+        }
         None => std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?,
     };
-    verify(&text, &proof)?;
+    replay(&queries, &proof)?;
     if solver.is_some() {
         std::fs::write(&path, &proof).map_err(|e| e.to_string())?;
     }
@@ -312,13 +378,8 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 input_path: input.into(),
                 second_solver: None,
                 antt_audit: AnttAudit::default(),
-                claims: vec![ClaimSummary {
-                    id: "unsat".into(),
-                    kind: "alethe".into(),
-                    status: "proved".into(),
-                    scope: scope.clone(),
-                }],
-                settled: 1,
+                claims: claims(&queries, &scope),
+                settled: queries.len(),
                 open: 0,
                 broken: 0,
                 scope,
@@ -334,6 +395,9 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn verify(query: &str, proof: &str) -> Result<(), String> {
+        replay(&obligations(Path::new("query.smt2"), query)?, proof)
+    }
     const QUERY: &str = "(set-logic QF_UF) (declare-const p Bool) (declare-const q Bool)
         (assert (or p q)) (assert (not p)) (assert (not q)) (check-sat)";
     const PROOF: &str = "(

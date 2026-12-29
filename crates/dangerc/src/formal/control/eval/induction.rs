@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(in super::super) struct Search {
     pub rejected: BTreeSet<(u32, String)>,
     pub selected: Vec<(u32, String)>,
+    pub relations: Vec<(u32, String)>,
 }
 
 fn clause(line: u32, op: &str, a: &Expr, b: &Expr) -> LoopClause {
@@ -50,25 +51,59 @@ fn stride(name: &str, op: &str, rhs: &Expr) -> Option<i128> {
     }
 }
 
-// The invariant must be safe to evaluate even on an arbitrary, unconstrained
-// loop head. Guard the multiplication with the exact largest input that fits.
-// The guard itself is part of the entry and preservation goals.
-fn scaled(line: u32, x: &Expr, y: &Expr, bits: u32, factor: i128) -> Option<LoopClause> {
+// Canonicalize the observed origin (x0, y0) by moving backwards in
+// steps of (1, factor) while both components stay nonnegative. This also
+// represents a negative intercept without an overflowing intermediate:
+// (3, 1) with factor 2 gives y == (x - 3) * 2 + 1, not y == x * 2 - 5.
+fn affine(
+    line: u32,
+    x: &Expr,
+    y: &Expr,
+    bits: u32,
+    factor: i128,
+    origin: Option<(u64, u64)>,
+) -> Option<LoopClause> {
     let (ExprKind::Name(i), ExprKind::Name(j)) = (&*x.kind, &*y.kind) else { return None };
     let max = (1_i128 << bits) - 1;
-    if !(2..=max).contains(&factor) {
+    if !(1..=max).contains(&factor) {
         return None;
     }
-    let bound = max / factor;
-    let literal = |n| Expr { line, kind: Box::new(ExprKind::Int(n, None)) };
-    let binary = |op: &str, a, b| Expr { line, kind: Box::new(ExprKind::Binary(op.into(), a, b)) };
-    let fits = binary("<=", x.clone(), literal(bound));
-    let product = binary("*", x.clone(), literal(factor));
-    Some(LoopClause {
-        line,
-        text: format!("{i} <= {bound} && {j} == {i} * {factor}"),
-        expr: binary("&&", fits, binary("==", y.clone(), product)),
-    })
+    let (x0, y0) = origin.unwrap_or((0, 0));
+    let steps = i128::from(x0).min(i128::from(y0) / factor);
+    let base = i128::from(x0) - steps;
+    let offset = i128::from(y0) - steps * factor;
+    if base == 0 && offset == 0 && factor == 1 {
+        return None;
+    }
+    // Each guard is part of the candidate, including entry and preservation.
+    // Short-circuiting keeps its arithmetic safe even at a havoced loop head.
+    let mut text = String::new();
+    if base != 0 {
+        text.push_str(&format!("{i} >= {base} && "));
+    }
+    let bound = base + (max - offset) / factor;
+    if bound < max {
+        text.push_str(&format!("{i} <= {bound} && "));
+    }
+    text.push_str(&format!("{j} == "));
+    if base == 0 {
+        text.push_str(i);
+    } else {
+        text.push_str(&format!("({i} - {base})"));
+    }
+    if factor != 1 {
+        text.push_str(&format!(" * {factor}"));
+    }
+    if offset != 0 {
+        text.push_str(&format!(" + {offset}"));
+    }
+    // Parse the exact displayed expression with the ordinary clause grammar.
+    let mut tokens = crate::lexer::lex(&text).ok()?;
+    for token in &mut tokens {
+        token.line = line;
+    }
+    let expr = super::super::syntax::expression(&tokens, line).ok()?;
+    Some(LoopClause { line, text, expr })
 }
 
 // Only accept assignments whose writes are evident from their left sides.
@@ -88,6 +123,11 @@ impl Eval<'_> {
             Val::Int { signed, t } => Some((self.terms.width(*t), *signed)),
             _ => None,
         }
+    }
+
+    fn initial_word(&self, name: &str) -> Option<u64> {
+        let Val::Int { t, .. } = self.scopes.iter().rev().find_map(|s| s.get(name))? else { return None };
+        self.terms.as_bv(*t)
     }
 
     pub(super) fn infer_while(&mut self, guard: &Expr, body: &Block, spec: &LoopSpec, line: u32) -> Option<LoopSpec> {
@@ -141,7 +181,8 @@ impl Eval<'_> {
             if other != counter && self.integer(other) == Some((bits, signed)) {
                 let relation = match (strides[counter], strides[other]) {
                     (Some(dx), Some(dy)) if !signed && dy.checked_rem(dx) == Some(0) => {
-                        scaled(line, var, value, bits, dy / dx)
+                        let origin = self.initial_word(counter).zip(self.initial_word(other));
+                        affine(line, var, value, bits, dy / dx, origin)
                     }
                     _ => None,
                 };
@@ -165,6 +206,13 @@ impl Eval<'_> {
         let mut decreases = spec.decreases.clone();
         if decreases.is_empty() {
             decreases.push(distance);
+        }
+        // Only non-guard facts may be dropped during minimization. The
+        // guard direction determines the ranking function for this loop.
+        for guess in &guesses {
+            if matches!(&*guess.expr.kind, ExprKind::Binary(op, ..) if op == "==" || op == "&&") {
+                search.relations.push(id(guess));
+            }
         }
         search.selected.extend(guesses.iter().map(id));
         Some(LoopSpec { invariants: guesses, decreases, inferred: true })

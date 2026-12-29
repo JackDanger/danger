@@ -362,7 +362,9 @@ fn certified_dependency_release_replays_the_locked_source_without_smt() {
     write("client/Cargo.toml","[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ngate={path='../gate'}\n");
     write("client/src/lib.rs","pub fn use_gate(a: bool) -> bool { gate::both(a, true) }");
     let source = "#[ensures(|r| r == (b && a))] pub fn both(a: bool,b: bool)->bool { a && b }";
-    write("gate/src/lib.rs",source);
+    let second = "#[ensures(|r| r == (a && b))] pub fn reverse(a: bool,b: bool)->bool { b && a }";
+    let source = format!("{source}\n{second}");
+    write("gate/src/lib.rs",&source);
     // Alethe output of cvc5 1.5.0 for the negated postcondition.
     let proof = r#"
 (
@@ -387,7 +389,10 @@ fn certified_dependency_release_replays_the_locked_source_without_smt() {
 (step t17 (cl) :rule resolution :premises (t1 t8 t13 t16))
 )
 "#;
-    write("gate/src/lib.rs.alethe",proof);
+    // Rename the two variables throughout the second refutation.
+    let reverse = proof.replace(" v0", " temp").replace(" v1", " v0").replace(" temp", " v1");
+    let bundle = format!("{proof}\n{reverse}");
+    write("gate/src/lib.rs.alethe",&bundle);
     let invoke = |args:&[&str]| start::danger().current_dir(&root).env("DANGER_Z3",root.join("no-solver")).args(args).output().unwrap();
     let build = || invoke(&["build","--release","--contracts","--certified"]);
     assert!(!build().status.success());
@@ -399,11 +404,24 @@ fn certified_dependency_release_replays_the_locked_source_without_smt() {
         let output=invoke(args);
         assert!(output.status.success(),"{output:?}");
     }
+    let lock = std::fs::read_to_string(root.join("danger.lock.json")).unwrap();
+    assert!(lock.contains(r#""claims_count":2"#), "{lock}");
     let output=build();
     assert!(output.status.success(),"{output:?}");
-    write("gate/src/lib.rs.alethe",&proof.replace(":rule and_pos",":rule hole"));
-    assert!(!build().status.success());
-    write("gate/src/lib.rs.alethe",proof);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Proved 2 function contracts"));
+    for bad in [
+        proof.to_owned(),
+        format!("{bundle}{proof}"),
+        format!("{reverse}{proof}"),
+        format!("{proof}{proof}"),
+        format!("{proof}{}", reverse.replace(":rule and_pos",":rule hole")),
+    ] {
+        write("gate/src/lib.rs.alethe",&bad);
+        assert!(!invoke(&["certificate","gate/src/lib.rs"]).status.success());
+        assert!(!invoke(&["lock","."]).status.success());
+        assert!(!build().status.success());
+    }
+    write("gate/src/lib.rs.alethe",&bundle);
     write("gate/src/lib.rs",&source.replace("{ a && b }","{ a || b }"));
     assert!(!build().status.success());
     assert!(!invoke(&["lock","."]).status.success());
@@ -448,4 +466,40 @@ fn proved_output_uses_the_checked_source_and_cannot_truncate_it() {
     assert_ne!(emit(&input).0,0);
     assert_eq!(std::fs::read_to_string(input).unwrap(),text);
     std::fs::remove_file(out).unwrap();
+}
+
+#[test]
+fn affine_offsets_replay_but_never_authorize_a_changed_counter() {
+    let path = write_temp(
+        "odd.rs",
+        r#"
+#[requires(n <= u64::MAX / 2)]
+#[ensures(|result| result == 2 * n + 1)]
+fn odd(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = 1;
+    while i < n { i += 1; j += 2; }
+    j
+}
+"#,
+    );
+    let p = path.to_str().unwrap();
+    let proof = path.with_added_extension("proof");
+    let (code, out, err) = run(&["prove", p, "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let saved = std::fs::read_to_string(&proof).unwrap();
+    assert!(saved.contains("fact i <= 9223372036854775807 && j == i * 2 + 1;"), "{saved}");
+    let mut check = vec!["prove", p, "--check", "--json"];
+    if Path::new("/tmp/cvc5").exists() {
+        check.extend(["--solver", "/tmp/cvc5"]);
+    }
+    let (code, out, err) = run(&check);
+    assert_eq!(code, 0, "{out}\n{err}");
+    std::fs::write(&proof, saved.replace("+ 1;", "+ 3;")).unwrap();
+    assert_eq!(run(&check).0, 2);
+    std::fs::write(&proof, &saved).unwrap();
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, source.replace("j: u64 = 1", "j: u64 = 0")).unwrap();
+    assert_ne!(run(&check).0, 0, "a valid old proof cannot certify a changed loop");
+    assert_eq!(std::fs::read_to_string(&proof).unwrap(), saved);
 }

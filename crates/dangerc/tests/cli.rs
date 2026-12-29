@@ -3059,3 +3059,81 @@ fn a_recorded_check_carries_through_a_scenario_it_never_runs() {
     p.file("other.dg", &related);
     assert!(!carries("a.calls", &related, Some("other.dg")));
 }
+
+#[test]
+fn linearization_matches_the_worker_identity_and_result_at_the_label() {
+    let p = Project::new("linear_queue");
+    p.file("queue.dg", include_str!("../../../examples/linear_queue.dg"));
+    stdout(p.run(&["test", "queue.dg", "--brief"]));
+    for (bug, message) in [
+        ("wrong_item", "producer at published must take enqueue"),
+        ("wrong_result", "consumer at removed must take dequeue"),
+    ] {
+        let run = p.run(&["check", "queue.dg", "--variant", bug]);
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(run.status.code(), Some(1), "{out}");
+        assert!(out.contains(message), "{out}");
+    }
+}
+
+#[test]
+fn linearization_rejects_missing_or_repeated_points_even_when_the_action_stutters() {
+    let p = Project::new("linear_visits");
+    p.file("visit.dg", r#"
+        variant skip;
+        variant repeat;
+        proc call {
+            if !skip {
+                let mut n: u64 = 0;
+                loop {
+                    label commit;
+                    n += 1;
+                    if !repeat || n == 2 { break; }
+                }
+            }
+        }
+        spec Unit {
+            var x: usize = 0;
+            action noop() {}
+        }
+        #[linearizable(call @ commit => noop)]
+        refines Unit { x: 0 }
+        expect [] => pass;
+        expect [skip] => violates Unit;
+        expect [repeat] => violates Unit;
+    "#);
+    stdout(p.run(&["test", "visit.dg"]));
+    for (bug, message) in [
+        ("skip", "completed without reaching commit"),
+        ("repeat", "reached commit twice"),
+    ] {
+        let run = p.run(&["check", "visit.dg", "--variant", bug]);
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(run.status.code(), Some(1), "{out}");
+        assert!(out.contains(message), "{out}");
+    }
+}
+
+#[test]
+fn linearization_rejects_ambiguous_labels_and_unbound_arguments() {
+    let p = Project::new("linear_invalid");
+    for (body, point, reason) in [
+        ("", "call @ commit => put(i)", "found 0"),
+        ("label commit; label commit;", "call @ commit => put(i)", "found 2"),
+        ("", "call => put(j)", "must be the index"),
+        ("", "call => put", "needs the process index"),
+        ("", "call => put(i + 1)", "process @ label"),
+    ] {
+        p.file("bad.dg", &format!(r#"
+            proc call[i in 0..2] {{ {body} }}
+            spec Counter {{
+                var x: usize = 0;
+                action put(v: usize in 0..2usize) {{ x = v; }}
+            }}
+            #[linearizable({point})]
+            refines Counter {{ x: 0 }}
+        "#));
+        let err = error(p.run(&["check", "bad.dg"]));
+        assert!(err.contains(reason), "{err}");
+    }
+}

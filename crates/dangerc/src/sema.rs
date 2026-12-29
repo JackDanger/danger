@@ -49,6 +49,7 @@ pub struct ProcInfo {
     pub hoisted: Vec<Hoisted>,
     pub aux_locals: BTreeSet<String>,
     pub real_locals: BTreeSet<String>,
+    pub linearization_labels: BTreeSet<String>,
 }
 
 pub const RESERVED: &[&str] = &["me", "pc"];
@@ -88,7 +89,9 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     }
     let mut infos = Vec::new();
     for proc in &program.procs {
-        let mut info = ProcInfo { hoisted: Vec::new(), aux_locals: BTreeSet::new(), real_locals: BTreeSet::new() };
+        let linearization_labels = program.refinements.iter().flat_map(|r| &r.linearizable)
+            .filter(|point| point.proc == proc.name).filter_map(|point| point.label.clone()).collect();
+        let mut info = ProcInfo { hoisted: Vec::new(), aux_locals: BTreeSet::new(), real_locals: BTreeSet::new(), linearization_labels };
         let mut types = BTreeMap::new();
         if let Some((var, _, _)) = &proc.index {
             info.hoisted.push(Hoisted { name: var.clone(), ty: "usize".into(), aux: false, line: proc.line });
@@ -323,7 +326,7 @@ fn check_predicates(program: &Program) -> Result<()> {
             return Err(Error::at(r.line, format!("`refines {}`: no spec of that name", r.spec)));
         };
         let mut calls = BTreeSet::new();
-        for (proc, action) in &r.linearizable {
+        for LinearizationPoint { proc, label, action, argument } in &r.linearizable {
             if !calls.insert(proc) {
                 return Err(Error::at(r.line, format!("two linearization points for `{proc}`")));
             }
@@ -336,8 +339,29 @@ fn check_predicates(program: &Program) -> Result<()> {
             let Some(operation) = spec.actions.iter().find(|a| &a.name == action) else {
                 return Err(Error::at(r.line, format!("spec `{}` has no action `{action}`", r.spec)));
             };
-            if !operation.params.is_empty() {
-                return Err(Error::at(r.line, "a linearization point needs an action without parameters"));
+            if let Some(label) = label {
+                let mut found = 0;
+                walk(&process.body, &mut |stmt| {
+                    if matches!(&stmt.kind, StmtKind::Label(name) if name == label) {
+                        found += 1;
+                    }
+                });
+                if found != 1 {
+                    return Err(Error::at(r.line, format!("expected exactly one `label {label};` in `{proc}`, found {found}")));
+                }
+            }
+            if let Some(argument) = argument {
+                if !matches!(&process.index, Some((index, _, _)) if index == argument) {
+                    return Err(Error::at(r.line, format!("linearization argument `{argument}` must be the index of `{proc}`")));
+                }
+                if !matches!(operation.types.as_slice(), [Some(ty)] if render(ty) == "usize") {
+                    return Err(Error::at(r.line, "an indexed linearization needs exactly one usize action parameter"));
+                }
+                if spec.vars.iter().any(|v| v.name == operation.params[0].0) {
+                    return Err(Error::at(r.line, "the linearization argument must not shadow a spec variable"));
+                }
+            } else if !operation.params.is_empty() {
+                return Err(Error::at(r.line, "a parameterized action needs the process index at its linearization point"));
             }
         }
         let mapped: Vec<&str> = r.fields.iter().map(|(f, _)| f.as_str()).collect();

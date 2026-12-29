@@ -80,9 +80,48 @@ word to its initializer. Ordinary `var` fields keep their values across
 crashes. Use them for state outside the failed server, such as what the
 client was told. Invariants apply immediately, including before recovery.
 A second crash can occur while recovering, up to the total bound. Ordinary
-actions pause until the weakly fair `recovery` action executes the optional
-`recovery { ... }` block and clears `recovering`. Recovery is one atomic
-step and may also end with `fsync();`.
+actions pause until recovery finishes. Omitting the block gives a single
+weakly fair `recovery` action that clears `recovering`.
+
+The plain `recovery { ... }` block runs atomically. To model power loss
+during repair, split the block into steps as in
+[the redo log](../examples/redo_log.dg).
+
+```dg
+recovery {
+    step { balance = if pending { 1 } else { balance }; fsync(); }
+    step { pending = false; fsync(); }
+}
+```
+
+Each step is a separate weakly fair action. They run in order as
+`recovery`, `recovery_2`, `recovery_3` and so on. An individual step can
+end with `fsync();`. Without a flush its writes can persist independently
+before the next step. With two or more steps, `recovery_step` counts how
+many steps have completed in the current attempt and the prefix
+`recovery_` is reserved. Only the final step clears `recovering`.
+Both completion and a new crash reset `recovery_step` to zero. Even
+mid-repair, a crash consumes one of the original `N` epochs and reloads
+the persisted words. Normal actions remain disabled until repair finishes.
+
+An interrupted credit illustrates the risk. If the repair adds one to the
+balance, a crash after the first flush leaves both the credit and its
+pending record on disk. Replaying it adds a second credit. The safe version
+restores the logged target value. Try both with
+
+```sh
+danger test examples/redo_log.dg
+danger sim examples/redo_log.dg --spec Ledger --variant add_twice \
+  --fault 1:request --fault 2:crash --fault 3:recovery \
+  --fault 4:crash --fault 5:recovery --write-trace twice.json
+danger check examples/redo_log.dg --spec Ledger --variant add_twice --trace twice.json
+```
+
+The `restart_safe` theorem in [CrashImages.antt](../proofs/src/CrashImages.antt)
+proves that repeatedly interrupting an idempotent redo before or after
+its payload flush preserves the final payload of one redo. This theorem
+assumes the redo record stays pending. Each model still needs claims about
+its own intermediate states, flush order and retirement of the record.
 
 Storage words use `bool`, `u8`, `u16`, `u32`, `u64` or `usize` with plain
 boolean or decimal literal initializers. The names `epoch`, `recovering`,

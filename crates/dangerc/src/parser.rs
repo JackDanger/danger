@@ -219,12 +219,24 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                         return Err(Error::at(line, "expected `#[linearizable(process => action)]` on a refinement"));
                     }
                     for pair in split_top(pairs, ",") {
-                        match pair.as_slice() {
-                            [proc, arrow, action] if proc.is_ident() && arrow.is("=>") && action.is_ident() => {
-                                mapping.linearizable.push((proc.text.clone(), action.text.clone()));
-                            }
-                            _ => return Err(Error::at(line, "a linearization point is `process => action`")),
+                        let invalid = || Error::at(line, "expected `process => action` or `process @ label => action(index)`");
+                        let [proc, rest @ ..] = pair.as_slice() else { return Err(invalid()) };
+                        let (label, rest) = match rest {
+                            [at, label, rest @ ..] if at.is("@") && label.is_ident() => (Some(label.text.clone()), rest),
+                            _ => (None, rest),
+                        };
+                        let [arrow, action, args @ ..] = rest else { return Err(invalid()) };
+                        if !proc.is_ident() || !arrow.is("=>") || !action.is_ident() {
+                            return Err(invalid());
                         }
+                        let argument = match args {
+                            [] => None,
+                            [l, id, r] if l.is("(") && id.is_ident() && r.is(")") => Some(id.text.clone()),
+                            _ => return Err(invalid()),
+                        };
+                        mapping.linearizable.push(LinearizationPoint {
+                            proc: proc.text.clone(), label, action: action.text.clone(), argument,
+                        });
                     }
                 }
                 program.refinements.push(mapping);
@@ -1442,7 +1454,18 @@ impl Parser {
                 }
                 "recovery" => {
                     self.bump();
-                    storage.recover(self.braced()?, at)?;
+                    let mut stages = Vec::new();
+                    if self.peek_is("{") && self.peek_at_is(1, "step") && self.peek_at_is(2, "{") {
+                        self.expect("{")?;
+                        while !self.eat("}") {
+                            let line = self.line();
+                            self.expect("step")?;
+                            stages.push((self.braced()?, line));
+                        }
+                    } else {
+                        stages.push((self.braced()?, at));
+                    }
+                    storage.recover(stages, at)?;
                 }
                 "var" => {
                     self.bump();

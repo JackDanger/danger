@@ -40,7 +40,9 @@ pub(super) fn expression(words: &[&str]) -> Option<String> {
         {
             read(&format!("{i} % {k}usize"))
         }
-        [",", i, ":", "usize", ")", "->", ret, "{", "if", tested, "<", limit, "{", receiver, "[", arg, "]", "}", "else", "{", "0", "}", "}"]
+        [",", i, ":", "usize", ")", "->", ret, "{", "if", tested, ">=", limit, "{", "return", "0", ";", "}", receiver, "[", arg, "]", "}"]
+        | [",", i, ":", "usize", ")", "->", ret, "{", "if", tested, "<", limit, "{", "return", receiver, "[", arg, "]", ";", "}", "0", "}"]
+        | [",", i, ":", "usize", ")", "->", ret, "{", "if", tested, "<", limit, "{", receiver, "[", arg, "]", "}", "else", "{", "0", "}", "}"]
             if ret == ty
                 && *ty != "bool"
                 && receiver == array

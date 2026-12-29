@@ -303,7 +303,19 @@ pub fn verify_receipt(receipt_path: &Path, input_override: Option<&Path>) -> Res
     match (&canonical.alethe, canonical.command.as_str()) {
         (Some(proof), "certificate") => {
             let query = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
-            super::alethe::verify(&super::alethe::obligation(target, &query)?, proof)?;
+            let obligations = super::alethe::obligations(target, &query)?;
+            super::alethe::replay(&obligations, proof)?;
+            let scope = if target.extension().is_some_and(|e| e == "rs") {
+                "Boolean Rust postcondition"
+            } else {
+                "Boolean QF_UF"
+            };
+            if canonical.scope != scope || canonical.settled != obligations.len()
+                || canonical.open != 0 || canonical.broken != 0 || canonical.exit_code != 0
+                || canonical.claims != super::alethe::claims(&obligations, scope)
+            {
+                return Err("receipt claims disagree with the replayed obligations".into());
+            }
         }
         (Some(_), _) | (None, "certificate") => return Err("receipt command and certificate disagree".into()),
         _ => {}

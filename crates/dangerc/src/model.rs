@@ -280,7 +280,7 @@ pub fn generated(
         out.push_str(&monitor_code(monitor));
     }
     for spec in &program.specs {
-        out.push_str(&spec_code(spec, program.refinements.iter().any(|r| r.spec == spec.name), &crate::vacuity::fixed_names(program), &names)?);
+        out.push_str(&spec_code(spec, &program.refinements, &crate::vacuity::fixed_names(program), &names)?);
     }
 
     let claimed = crate::scopes::claimed(program, constraints);
@@ -311,7 +311,10 @@ pub fn generated(
         out.push_str(&gen::view_struct(program, symbols));
     }
     out.push_str(&helpers);
-    let symmetry = if audit.is_some() { String::new() } else { crate::symmetry::code(program, symbols, infos, constraints, &steps) };
+    // A bound operation argument observes the process identity. Renaming it can
+    // turn the wrong argument into a matching one.
+    let indexed_calls = program.refinements.iter().flat_map(|r| &r.linearizable).any(|p| p.argument.is_some());
+    let symmetry = if audit.is_some() || indexed_calls { String::new() } else { crate::symmetry::code(program, symbols, infos, constraints, &steps) };
     let rows = rows_code(&out, &symbols.message_types, &names);
     let mut the_model = model_impl(program, symbols, infos, constraints, &symmetry, &remembered);
     if let Some(rows) = rows {
@@ -329,20 +332,36 @@ pub fn generated(
             writeln!(out, "fn refnext_{0}(a: &{0}, b: &{0}) -> bool {{ a.successors().contains(b) }}\n", r.spec).unwrap();
         } else {
             writeln!(out, "fn refnext_{0}(old: &__State, new: &__State, a: &{0}, b: &{0}) -> Result<(), String> {{", r.spec).unwrap();
-            out.push_str("    let mut completed = false;\n");
-            for (proc, action) in &r.linearizable {
-                writeln!(out, r#"    for (before, after) in old.{proc}.iter().zip(&new.{proc}) {{
-        if before.done() && !after.done() {{ return Err("completed call {proc} restarted".into()); }}
-        if !before.done() && after.done() {{
-            if completed {{ return Err("multiple calls completed at one point".into()); }}
-            completed = true;
-            if !a.action_{action}().contains(b) {{
-                return Err(format!("completion of {proc} must take {action}, but mapped {{a:?}} -> {{b:?}}"));
+            out.push_str("    let mut performed = false;\n");
+            for LinearizationPoint { proc, label, action, argument } in &r.linearizable {
+                let successors = if argument.is_some() {
+                    let process = program.procs.iter().find(|p| p.name == *proc).expect("checked process");
+                    let start = gen::index_start(process);
+                    format!("a.__bound_{action}(Some({start} + __instance))")
+                } else {
+                    format!("a.action_{action}()")
+                };
+                writeln!(out, r#"    for (__instance, (before, after)) in old.{proc}.iter().zip(&new.{proc}).enumerate() {{
+        if before.done() && !after.done() {{ return Err("completed call {proc} restarted".into()); }}"#).unwrap();
+                let at = if let Some(label) = label {
+                    writeln!(out, r#"        if after.__point_{label} > 1 {{ return Err("call {proc} reached {label} twice".into()); }}
+        if after.done() && after.__point_{label} == 0 {{ return Err("call {proc} completed without reaching {label}".into()); }}
+        let point = before.__point_{label} == 0 && after.__point_{label} == 1;"#).unwrap();
+                    format!("{proc} at {label}")
+                } else {
+                    out.push_str("        let point = !before.done() && after.done();\n");
+                    format!("completion of {proc}")
+                };
+                writeln!(out, r#"        if point {{
+            if performed {{ return Err("multiple calls linearized in one step".into()); }}
+            performed = true;
+            if !{successors}.contains(b) {{
+                return Err(format!("{at} must take {action}, but mapped {{a:?}} -> {{b:?}}"));
             }}
         }}
     }}"#).unwrap();
             }
-            out.push_str(r#"    if !completed && a != b {
+            out.push_str(r#"    if !performed && a != b {
         return Err(format!("abstract state changed outside a linearization point: {a:?} -> {b:?}"));
     }
     Ok(())
@@ -407,6 +426,9 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     let plain = info.hoisted.iter().all(|h| blank(&h.ty) == "Default::default()");
     let derived = if plain { ", Default" } else { "" };
     writeln!(out, "#[derive(Clone, PartialEq, Eq, Hash, Debug{derived})]\npub struct __{n}Locals {{\n    pub pc: u32,").unwrap();
+    for label in &info.linearization_labels {
+        writeln!(out, "    pub __point_{label}: u8,").unwrap();
+    }
     if has_mail {
         out.push_str("    pub __pending: Vec<danger_rt::Pending<__Message>>,\n");
     } else if has_locks {
@@ -423,12 +445,13 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     if !plain {
         let pending = if has_pending { "__pending: Vec::new(), " } else { "" };
         let waited = if symbols.weak_orderings() { "__waited: false, " } else { "" };
+        let markers: String = info.linearization_labels.iter().map(|label| format!("__point_{label}: 0, ")).collect();
         let fields: String = info
             .hoisted
             .iter()
             .map(|h| format!("{}: {}, ", h.name, if saved_type(&h.ty) == h.ty { blank(&h.ty) } else { "Default::default()".into() }))
             .collect();
-        writeln!(out, "impl Default for __{n}Locals {{\n    fn default() -> Self {{ Self {{ pc: 0, {pending}{waited}{fields}}} }}\n}}\n").unwrap();
+        writeln!(out, "impl Default for __{n}Locals {{\n    fn default() -> Self {{ Self {{ pc: 0, {pending}{waited}{markers}{fields}}} }}\n}}\n").unwrap();
     }
 
     writeln!(out, "impl __{n}Locals {{").unwrap();
@@ -549,6 +572,11 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     for (id, b) in lowerer.blocks.iter().enumerate() {
         writeln!(out, "            {id} => {{").unwrap();
         if b.boundary {
+            // Record entry, not departure. The next scheduled step starts at the
+            // same label, and deferred sends/unlocks must not count it again.
+            if let Some(label) = b.label.as_ref().filter(|l| info.linearization_labels.contains(*l)) {
+                writeln!(out, "                if !__first {{ __L.__point_{label} = (__L.__point_{label} + 1).min(2); }}").unwrap();
+            }
             out.push_str("                if !__first { break 'run __Status::Ran; }\n                __first = false;\n");
         }
         if !b.prologue.is_empty() {
@@ -1702,8 +1730,9 @@ fn monitor_code(m: &Monitor) -> String {
 /// A spec: its state struct, one successor function per action (each parameter ranges over its
 /// domain, evaluated in the state before the step), and a model with one process per action, so
 /// `danger check --spec NAME` explores it as TLC would and `fair` actions get their fairness.
-fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<String>, names: &types::Names) -> Result<String> {
+fn spec_code(spec: &Spec, refinements: &[Refines], fixed: &std::collections::BTreeSet<String>, names: &types::Names) -> Result<String> {
     let n = &spec.name;
+    let refined = refinements.iter().any(|r| r.spec == spec.name);
     let mut out = format!("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct {n} {{\n");
     for v in &spec.vars {
         writeln!(out, "    pub {}: {},", v.name, render(&v.ty)).unwrap();
@@ -1723,7 +1752,13 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
     writeln!(out, "impl {n} {{\n    pub fn init() -> Self {{ {n} {{ {} }} }}\n", inits.join(", ")).unwrap();
     let by_ref: String = spec.vars.iter().map(|v| format!("let {0} = &self.{0}; ", v.name)).collect();
     for a in &spec.actions {
-        writeln!(out, "    pub fn action_{}(&self) -> Vec<Self> {{\n        let mut __out = Vec::new();", a.name).unwrap();
+        let bound = refinements.iter().filter(|r| r.spec == spec.name).flat_map(|r| &r.linearizable)
+            .any(|p| p.action == a.name && p.argument.is_some());
+        writeln!(out, "    pub fn action_{}(&self) -> Vec<Self> {{", a.name).unwrap();
+        if bound {
+            writeln!(out, "        self.__bound_{0}(None)\n    }}\n    fn __bound_{0}(&self, __id: Option<usize>) -> Vec<Self> {{", a.name).unwrap();
+        }
+        out.push_str("        let mut __out = Vec::new();\n");
         for (k, (param, domain)) in a.params.iter().enumerate() {
             writeln!(
                 out,
@@ -1735,6 +1770,9 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
                 render(domain)
             )
             .unwrap();
+            if bound {
+                writeln!(out, "        if __id.is_some_and(|__i| __i != {param}) {{ continue; }}").unwrap();
+            }
         }
         if let Some(guard) = &a.guard {
             let mut deferred_clones = Vec::new();

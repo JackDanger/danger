@@ -227,10 +227,10 @@ Where one does not hold yet, the gap is a request below.
   [the proof track](docs/proof-track.md) keeps defined behavior and positive controls
   produce the justified attributes.
 
-- **Infer offsets between loop counters.** `danger prove double.rs` in
-  [the induction guide](docs/formal-induction.md#inferring-loop-invariants-in-function-contracts)
-  infers `j == i * 2` when both counters start at zero. Done when starting `j` at one
-  also proves `result == 2 * n + 1` under `n <= u64::MAX / 2` without annotations.
+- **Infer symbolic offsets between counters.** [The induction guide](docs/formal-induction.md#inferring-loop-invariants-in-function-contracts)
+  shows how `danger prove double.rs` handles `j` starting at one. Done when
+  `j` can start at a parameter `bias` and prove `result == 2 * n + bias` under
+  `n <= (u64::MAX - bias) / 2` without a manual invariant.
 
 - **Extend [Cargo contracts](docs/formal-induction.md#rust-contracts-in-a-cargo-workspace) to imports.**
   Path-only workspaces now support proof, audit and a checked `build --release --contracts`.
@@ -241,15 +241,15 @@ Where one does not hold yet, the gap is a request below.
   `examples/epoch_reclamation.dg` now binds `slot` through its argument only.
   Done when nested closures and destructuring in every raw Rust expression agree with rustc.
 
-- **Linearize calls inside long-running processes.** `examples/linear_counter.dg` checks
-  one parameterless action per completed process. Done when a queue can use an internal
-  point for each of many calls, match arguments and return values, and export a checked
-  sequential interface to a client.
+- **Linearize repeated calls.** `examples/linear_queue.dg` selects internal labels, binds
+  a process index to a sequential action and checks result slots. Each instance represents
+  one call. Done when a client can reuse a checked sequential interface over many calls per
+  process with separately recorded input arguments and responses.
 
-- **Verify traits with receivers.** `danger check limit.rs --prove` in the
-  [induction guide](docs/formal-induction.md#trait-contracts) checks scalar associated functions.
-  Done when `&self`, `&mut self`, generic impls and default methods have the same checks, and
-  callers through a trait use the verified trait summary across modules.
+- **Use verified trait summaries at call sites.** The [trait checks](docs/formal-induction.md#trait-contracts)
+  in `danger check tick.rs --prove` cover `&self` and `&mut self` on local scalar
+  records. Done when a generic caller can rely on the summary of a default or
+  implemented method across modules, including its receiver updates.
 
 - **Auto-split on an action's parameters, not only state words (Track C, 2026-12-29).** newengine's TombRef
   (`action call(h in 0..64, k in 0..65, f in 0..3, m in 0..3)`, state only `bad`) at the production shape ends
@@ -257,10 +257,10 @@ Where one does not hold yet, the gap is a request below.
   the auto-split looks only at state words, and there are none. Moving the parameters into state words set by a
   `pick` action and writing `split on ph in 0..64 | _, pf in 0..3 | _` proves it in 7 s (261 cases, 520 terms at
   most). Done when the split considers an action's parameters (with their domains) like state words.
-- **Elide unwraps after an early return.** The [release pass](docs/cli.md) handles
-  `if v.is_err() { 0 } else { v.unwrap() }` for scalar results. Done when it also
-  handles `if v.is_err() { return 0; } v.unwrap()` and a regression demonstrates
-  that reassigning `v` between the guard and the unwrap blocks this optimization.
+- **Elide checked reads from slices of runtime length.** The [release pass](docs/cli.md)
+  handles early returns guarding arrays and scalar unwraps. Extend it to
+  `if i >= a.len() { return 0; } a[i]` for `a: &[u8]`, with a proof that covers
+  the empty slice and rejects changes to either binding before the read.
 - **Read a long output array at a symbolic index.** A claim that reads `out[J]` of a `[u64; 529]` step
   result for a param `J` ends in z3 "gave up" (SharedMergeTree step functions), so the claim is unrolled
   over literal `j` by hand. Every literal index proves since `BIT_BLAST` expands selects of stores. Done
@@ -450,8 +450,9 @@ step and a `next`.
   `K_READ`, ..) gets them as constants in the ABI header, not as an `enum class` with a `_name`:
   only a `codes` family is one. Done when the author can say which prefixes are families without
   rewriting each as `codes`, or a lint names the families that should be.
-- **Crash during repair.** Storage specs cover independently persisted scalar words, `fsync();`,
-  bounded crash epochs and atomic recovery. Done when recovery can crash between repair steps.
+- **Partial and failing storage flushes.** `examples/redo_log.dg` checks interrupted recovery
+  between `step` blocks across bounded crash epochs. Each `fsync();` still succeeds and flushes
+  all words. Done when the model can expose a failed flush and separately flush data and metadata.
 - **Network disciplines for mailboxes.** `examples/gst_link.dg` and `examples/byzantine_multicast.dg`
   share guards for partial synchrony and a bounded set of corrupt identities. Done when a mailbox
   declaration can generate the pending packets, deadlines and authenticated delivery actions across
@@ -534,7 +535,7 @@ step and a `next`.
 ### Proof lockfile, bisect & adversarial contract audit
 
 - **Carry all SMT obligations through a dependency build.** `danger certificate` checks
-  Boolean Rust postconditions. [Certified Cargo builds](docs/cli.md#replay-a-rust-dependency-contract-without-an-smt-solver)
+  multiple independent Boolean Rust postconditions per file. [Certified Cargo builds](docs/cli.md#replay-a-rust-dependency-contract-without-an-smt-solver)
   replay them without a solver and keep distinct artifacts per source snapshot.
   Done when `prove`
   exports its actual bitvector and array obligations, each dependency replays a complete

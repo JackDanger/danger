@@ -297,6 +297,9 @@ fn storage_rejects_ambiguous_flushes_and_unguarded_metadata_writes() {
         ("crash epochs 2;", "fsync(); d = true;", "final standalone"),
         ("crash epochs 2;", "disk_d = true;", "cannot use"),
         ("crash epochs 2;", "epoch = 0;", "cannot use"),
+        ("crash epochs 2; recovery { step {} step {} }", "recovery_step = 1;", "cannot use"),
+        ("crash epochs 2; recovery { step {} step {} } var recovery_step: u64 = 0;", "", "reserved"),
+        ("crash epochs 2; recovery { step { fsync(); d = true; } step {} }", "", "final standalone"),
         ("crash epochs 2; var recovering: bool = false;", "", "reserved"),
         ("crash epochs 2; volatile d: u8 = 0;", "", "duplicate storage field"),
         ("crash epochs 2; volatile v: u8 = 256;", "", "literal initializer"),
@@ -339,5 +342,42 @@ fn network_safety_failures_replay_and_liveness_requires_exploration() {
             assert_eq!(code, 1, "{cmd:?}\n{out}\n{err}");
             assert!(out.contains(&format!("INVARIANT VIOLATED: `{claim}`")), "{out}");
         }
+    }
+}
+
+#[test]
+fn staged_recovery_restarts_after_a_second_power_loss() {
+    let s = Suite::new("redo");
+    let file = model("redo_log.dg");
+    let (code, out, err) = s.run(&["test", &file, "--brief"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = s.run(&["check", &file, "--spec", "Ledger"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.lines().any(|line| line == "COVERED: interrupted"), "{out}");
+    assert!(out.contains("liveness `resumes` holds"), "{out}");
+    let trace = s.0.join("redo.json");
+    let trace = trace.to_str().unwrap();
+    let (code, out, err) = s.run(&[
+        "sim", &file, "--spec", "Ledger", "--variant", "add_twice", "--fault", "1:request", "--fault", "2:crash",
+        "--fault", "3:recovery", "--fault", "4:crash", "--fault", "5:recovery", "--write-trace", trace,
+    ]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("reduced to 5 steps"), "{out}");
+    let (code, out, err) = s.run(&["check", &file, "--spec", "Ledger", "--variant", "add_twice", "--trace", trace]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("INVARIANT VIOLATED: `at_most_once`"), "{out}");
+    assert!(out.contains("recovery_step: 1 -> 0"), "{out}");
+
+    for (moves, bad) in [
+        (&["crash", "recovery_2"][..], 2),
+        (&["crash", "recovery", "request"], 3),
+        (&["crash", "recovery", "crash", "recovery_2"], 4),
+        (&["crash", "recovery", "crash", "recovery", "crash"], 5),
+    ] {
+        let steps = moves.iter().map(|name| format!(r#"{{"proc":"{name}","choices":[]}}"#)).collect::<Vec<_>>();
+        fs::write(trace, format!(r#"{{"steps":[{}]}}"#, steps.join(","))).unwrap();
+        let (code, out, err) = s.run(&["check", &file, "--spec", "Ledger", "--trace", trace]);
+        assert_eq!(code, 1, "{out}\n{err}");
+        assert!(out.contains(&format!("TRACE VIOLATED: `trace_{bad}`")), "{out}");
     }
 }
