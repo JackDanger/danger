@@ -193,7 +193,7 @@ fn every_model_of_a_package_is_audited() {
     write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     write("src/main.rs", "fn main() {}\n");
     let (code, text) = suite.run(&["audit", "app"]);
-    assert!(code == 4 && text.contains("app has no .dg models under src/"), "{text}");
+    assert!(code == 4 && text.contains("contains no .dg models or contracted Rust functions"), "{text}");
     write("src/exact.dg", &format!("{COUNTER}{EXACT}expect [] => pass;\n"));
     let (code, text) = suite.run(&["audit", "app"]);
     assert!(code == 0 && text.contains("PACKAGE: STRONG, 1 of 1 models have strong claims"), "{text}");

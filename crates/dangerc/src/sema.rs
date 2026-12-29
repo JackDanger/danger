@@ -762,27 +762,40 @@ struct Checker<'a> {
     scopes: Vec<HashSet<String>>,
 }
 
-/// Identifiers bound inline inside a raw Rust/aux token slice (`let x`, `for x in`, `|x|`).
+/// Identifiers bound inline inside a raw Rust/aux token slice (`let x`, `let (a, b)`, `for x in`, `|x|`, `|(a, _)|`).
 fn inline_bindings(tokens: &[Token]) -> HashSet<&str> {
     let mut out = HashSet::new();
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i].is("let") || tokens[i].is("for") {
             let mut j = i + 1;
-            if tokens.get(j).is_some_and(|t| t.is("mut")) {
+            let stop = if tokens[i].is("for") { "in" } else { "=" };
+            while j < tokens.len() && !tokens[j].is(stop) && !tokens[j].is(";") {
+                if tokens[j].is_ident()
+                    && !matches!(tokens[j].text.as_str(), "mut" | "ref")
+                    && !tokens.get(j - 1).is_some_and(|p| p.is(":"))
+                    && !tokens.get(j + 1).is_some_and(|n| n.is("::"))
+                {
+                    out.insert(tokens[j].text.as_str());
+                }
                 j += 1;
-            }
-            if let Some(t) = tokens.get(j).filter(|t| t.is_ident()) {
-                out.insert(t.text.as_str());
             }
         } else if tokens[i].is("|") {
             let mut j = i + 1;
             let mut valid = true;
             let mut found = Vec::new();
             while j < tokens.len() && !tokens[j].is("|") {
-                if tokens[j].is_ident() && !tokens.get(j - 1).is_some_and(|p| p.is(":")) {
+                if tokens[j].is_ident()
+                    && !matches!(tokens[j].text.as_str(), "mut" | "ref")
+                    && !tokens.get(j - 1).is_some_and(|p| p.is(":"))
+                    && !tokens.get(j + 1).is_some_and(|n| n.is("::"))
+                {
                     found.push(tokens[j].text.as_str());
-                } else if !matches!(tokens[j].text.as_str(), "," | ":" | "&" | "mut" | "_") && !tokens[j].is_ident() {
+                } else if !matches!(
+                    tokens[j].text.as_str(),
+                    "," | ":" | "&" | "mut" | "ref" | "_" | "(" | ")" | "[" | "]" | "{" | "}" | ".." | "::"
+                ) && !tokens[j].is_ident()
+                {
                     valid = false;
                     break;
                 }

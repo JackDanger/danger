@@ -163,7 +163,71 @@ impl Sources {
     }
 }
 
+/// Fast pre-check before spawning `cargo metadata`: true if any `.rs` file in `manifest`'s
+/// directory (or any relative `path = "..."` dependency referenced in `Cargo.toml`) mentions a
+/// Danger contract attribute. Keeps `danger check --prove` from invoking `cargo` on projects
+/// with neither `.dg` models nor Rust contracts.
+fn has_any_contract_source(manifest: &Path) -> bool {
+    let Some(root) = manifest.parent() else { return false };
+    let mut roots = vec![root.to_path_buf()];
+    if let Ok(toml) = std::fs::read_to_string(manifest) {
+        for line in toml.lines() {
+            if let Some((_, rest)) = line.split_once("path") {
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('=') {
+                    let rest = rest.trim_start();
+                    if let Some(rest) = rest.strip_prefix('"') {
+                        if let Some((rel, _)) = rest.split_once('"') {
+                            let dep = root.join(rel);
+                            if dep.is_dir() {
+                                roots.push(dep);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = roots;
+    while let Some(dir) = stack.pop() {
+        let Ok(canon) = dir.canonicalize() else { continue };
+        if !visited.insert(canon) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                continue;
+            }
+            if path.is_dir() {
+                if !matches!(entry.file_name().to_str(), Some("target" | ".git" | "node_modules")) {
+                    stack.push(path);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if text.contains("requires(")
+                        || text.contains("ensures(")
+                        || text.contains("decreases(")
+                        || text.contains("antt_proof(")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn load(manifest: &Path) -> Result<Linked, String> {
+    if !has_any_contract_source(manifest) {
+        return Err(format!(
+            "{} contains no .dg models or contracted Rust functions",
+            manifest.display()
+        ));
+    }
     let metadata = super::metadata::workspace(manifest)?;
     let mut sources = Sources::default();
     let mut libs = BTreeMap::new();

@@ -518,8 +518,21 @@ fn the_proofs_beside_the_examples_are_current() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut all: Vec<PathBuf> = fs::read_dir(examples).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "proof")).collect();
     assert!(!all.is_empty());
-    // Start the largest saved proofs first so no slow proof runs alone at the tail.
-    all.sort_by_key(|p| std::cmp::Reverse(p.metadata().map_or(0, |m| m.len())));
+    // Deterministic largest-first order so slow proofs start immediately and shards stay balanced.
+    all.sort_by(|a, b| {
+        let sa = a.metadata().map_or(0, |m| m.len());
+        let sb = b.metadata().map_or(0, |m| m.len());
+        sb.cmp(&sa).then_with(|| a.file_name().cmp(&b.file_name()))
+    });
+    if let Ok(shard) = std::env::var("DANGER_SAVED_EXAMPLES_SHARD") {
+        if let Some((idx, total)) = shard.split_once('/').and_then(|(i, t)| Some((i.parse::<usize>().ok()?, t.parse::<usize>().ok()?))) {
+            assert!(total > 0 && idx < total, "invalid DANGER_SAVED_EXAMPLES_SHARD={shard}");
+            all = all.into_iter().enumerate().filter(|(i, _)| i % total == idx).map(|(_, p)| p).collect();
+        }
+    }
+    if all.is_empty() {
+        return;
+    }
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4).min(all.len()));
     let failures: Vec<String> = std::thread::scope(|s| {
@@ -532,10 +545,26 @@ fn the_proofs_beside_the_examples_are_current() {
                         if i >= all.len() {
                             return bad;
                         }
-                        let model = all[i].with_extension("dg");
-                        let out = start::prover().arg("prove").arg(&model).arg("--check").output().unwrap();
+                        let mut model = all[i].with_extension("dg");
+                        let mut spec = None;
+                        if !model.exists() {
+                            if let Some((base, spec_name)) = all[i].file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit_once('.')) {
+                                let candidate = all[i].with_file_name(format!("{base}.dg"));
+                                if candidate.exists() {
+                                    model = candidate;
+                                    spec = Some(spec_name.to_owned());
+                                }
+                            }
+                        }
+                        let mut cmd = start::prover();
+                        cmd.arg("prove").arg(&model);
+                        if let Some(ref spec_name) = spec {
+                            cmd.arg("--spec").arg(spec_name);
+                        }
+                        let out = cmd.arg("--check").output().unwrap();
                         if !out.status.success() {
-                            bad.push(format!("run `danger prove {}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout)));
+                            let spec_flag = spec.as_deref().map_or(String::new(), |s| format!(" --spec {s}"));
+                            bad.push(format!("run `danger prove {}{spec_flag}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout)));
                         }
                     }
                 })

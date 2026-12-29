@@ -32,6 +32,8 @@ case ${1:-} in
     saved) cargo_test -p dangerc "${saved[@]/#/--test=}" ;;
     saved-unit) cargo_test -p dangerc "${saved[@]/#/--test=}" -- --skip=the_proofs_beside_the_examples_are_current ;;
     saved-examples) cargo_test -p dangerc "${saved[@]/#/--test=}" -- the_proofs_beside_the_examples_are_current ;;
+    saved-examples-a) DANGER_SAVED_EXAMPLES_SHARD=0/2 cargo_test -p dangerc "${saved[@]/#/--test=}" -- the_proofs_beside_the_examples_are_current ;;
+    saved-examples-b) DANGER_SAVED_EXAMPLES_SHARD=1/2 cargo_test -p dangerc "${saved[@]/#/--test=}" -- the_proofs_beside_the_examples_are_current ;;
     rest)
         tests=()
         for file in "$root"/crates/dangerc/tests/*.rs; do
@@ -43,5 +45,5 @@ case ${1:-} in
         cargo_test --workspace --exclude dangerc || code=$?
         exit "$code"
         ;;
-    *) echo "usage: scripts/test-part.sh prover|prover-a|prover-b|soundness|soundness-a|soundness-b|units|long|saved|saved-unit|saved-examples|rest" >&2; exit 2 ;;
+    *) echo "usage: scripts/test-part.sh prover|prover-a|prover-b|soundness|soundness-a|soundness-b|units|long|saved|saved-unit|saved-examples|saved-examples-a|saved-examples-b|rest" >&2; exit 2 ;;
 esac
