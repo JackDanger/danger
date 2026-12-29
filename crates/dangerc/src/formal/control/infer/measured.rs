@@ -5,10 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use super::super::eval::Val;
 use super::super::facts::{reads, view, watched, Arith, Atom, Cells, Fact, Order, Reader, Row, Shape, SlotView, Who, Word, OWN};
 use super::super::saved::written::{hidden, of_network};
 use super::super::solver::Halt;
-use super::super::term::{Memo, Value, T};
+use super::super::term::{signed, Memo, Value, T};
 use super::Search;
 
 /// The words of one context.
@@ -43,6 +44,7 @@ struct Column {
     word: Word,
     /// The width, or 1 for a flag.
     width: u32,
+    signed: bool,
     param: bool,
 }
 
@@ -151,7 +153,7 @@ impl Search<'_, '_> {
     /// The numbers that the claims and the steps speak of, and those beside them.
     fn numbers(&self) -> BTreeSet<u64> {
         let roots: Vec<T> = self.system.transitions.iter().flat_map(|s| s.when.iter().copied()).collect();
-        let stepped = self.terms.numbers(&roots).into_iter().map(|(_, n)| n);
+        let stepped = self.terms.numbers(&roots).into_iter().flat_map(|(w, n)| [n, signed(w, n).unsigned_abs()]);
         let claimed = self.goals.iter().flat_map(|g| g.expr).filter_map(|t| t.text.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
         stepped.chain(claimed).flat_map(|n: u64| [n.saturating_sub(1), n, n.saturating_add(1)]).chain(0..=PLAIN).collect()
     }
@@ -160,12 +162,19 @@ impl Search<'_, '_> {
         let system = self.system;
         let seen = watched(&mut self.terms, system, &system.state);
         let column = |word: Word, shape: Shape, param| match shape {
-            Shape::Bool => Some(Column { word, width: 1, param }),
-            Shape::Int(width, false) if width <= 64 => Some(Column { word, width, param }),
+            Shape::Bool => Some(Column { word, width: 1, signed: false, param }),
+            Shape::Int(width, signed) if width <= 64 => Some(Column { word, width, signed, param }),
             Shape::Int(..) => None,
         };
         let simple = |name: &str| !name.contains(".unwrap") && !name.contains(" variant");
-        let mut shared: Vec<Column> = system.params.iter().filter_map(|(name, t, _)| column(Word::Param(name.clone()), Shape::Int(self.terms.width(*t), false), true)).collect();
+        let mut shared: Vec<Column> = system
+            .params
+            .iter()
+            .filter_map(|(name, t, _)| {
+                let is_signed = matches!(system.world.constants.get(name), Some(Val::Int { signed: true, .. }));
+                column(Word::Param(name.clone()), Shape::Int(self.terms.width(*t), is_signed), true)
+            })
+            .collect();
         let globals = seen.globals.iter().filter(|(n, l)| simple(n) && !hidden(system, n) && !reads(&self.terms, l.0, &self.unknown));
         shared.extend(globals.filter_map(|(n, l)| column(Word::Global(n.clone()), l.1, false)));
         let divisors: Vec<Word> = self.divisors();
@@ -205,7 +214,7 @@ impl Search<'_, '_> {
                 for (array, row) in &own.arrays {
                     let array = format!("{OWN}{array}");
                     let mut beside: Vec<Column> = column(element(&array), row.shape, false).into_iter().collect();
-                    beside.push(Column { word: Word::Cell(0), width: 64, param: false });
+                    beside.push(Column { word: Word::Cell(0), width: 64, signed: false, param: false });
                     beside.extend(locals.iter().chain(&shared).cloned());
                     beside.truncate(BESIDE);
                     let ends = [None].into_iter().chain(indexes.iter().cloned().map(Some));
@@ -220,15 +229,15 @@ impl Search<'_, '_> {
                 let rests: Vec<Column> = columns.iter().filter(wide).map(|c| Column { word: Word::Op(Arith::Rem, Box::new(c.word.clone()), Box::new(divisor.clone())), ..c.clone() }).collect();
                 columns.extend(rests);
             }
-            let mut read = |slot: Option<usize>, word: &Word, width: u32, cell: &[T]| {
+            let mut read = |slot: Option<usize>, word: &Word, width: u32, is_signed: bool, cell: &[T]| {
                 let picked: Vec<usize> = slot.into_iter().collect();
-                let shape = if width == 1 { Shape::Bool } else { Shape::Int(width, false) };
+                let shape = if width == 1 { Shape::Bool } else { Shape::Int(width, is_signed) };
                 Reader { system, view: &seen, picked: &picked, cells: cell, told: None }.word(&mut self.terms, word, Some(shape)).filter(|(_, s)| *s == shape).map(|(t, _)| t)
             };
-            columns.retain(|c| slots.iter().all(|s| read(*s, &c.word, c.width, &[0]).is_some()));
+            columns.retain(|c| slots.iter().all(|s| read(*s, &c.word, c.width, c.signed, &[0]).is_some()));
             columns.truncate(COLUMNS);
             let Context::Cell(_, _, array, end) = &context else {
-                let parts = slots.iter().map(|s| Part { slot: *s, terms: columns.iter().filter_map(|c| read(*s, &c.word, c.width, &[])).collect(), cell: None }).collect();
+                let parts = slots.iter().map(|s| Part { slot: *s, terms: columns.iter().filter_map(|c| read(*s, &c.word, c.width, c.signed, &[])).collect(), cell: None }).collect();
                 out.push(Table { context, columns, parts, elements: BTreeSet::new(), flag: false, rows: Vec::new(), seen: HashSet::new() });
                 continue;
             };
@@ -314,15 +323,41 @@ fn inverse(a: u64) -> u64 {
     out
 }
 
+fn mask(width: u32, v: i64) -> u64 {
+    if width == 64 { v as u64 } else { (v as u64) & ((1u64 << width) - 1) }
+}
+
+fn min_signed(width: u32) -> i64 {
+    if width == 64 { i64::MIN } else { -(1i64 << (width - 1)) }
+}
+
+fn max_signed(width: u32) -> i64 {
+    if width == 64 { i64::MAX } else { (1i64 << (width - 1)) - 1 }
+}
+
+fn fits_signed(width: u32, v: i128) -> bool {
+    v >= i128::from(min_signed(width)) && v <= i128::from(max_signed(width))
+}
+
+fn field(c: &Column, raw: u64) -> u64 {
+    if c.signed {
+        let v = signed(c.width, raw);
+        if v >= 0 { (v as u64) % PRIME } else { (PRIME - (v.unsigned_abs() % PRIME)) % PRIME }
+    } else {
+        raw % PRIME
+    }
+}
+
 /// A basis of the linear relations that every row meets, each as a factor for every column.
-fn vanishing(columns: usize, rows: &[Vec<u64>]) -> Vec<Vec<u64>> {
+fn vanishing(columns: &[Column], rows: &[Vec<u64>]) -> Vec<Vec<u64>> {
     let Some(first) = rows.first() else { return Vec::new() };
+    let first: Vec<u64> = first.iter().enumerate().map(|(k, v)| field(&columns[k], *v)).collect();
     let mut basis: Vec<(usize, Vec<u64>)> = Vec::new();
     for row in &rows[1..] {
-        if basis.len() == columns {
+        if basis.len() == columns.len() {
             break;
         }
-        let mut row: Vec<u64> = row.iter().zip(first).map(|(a, b)| less(*a, *b)).collect();
+        let mut row: Vec<u64> = row.iter().enumerate().map(|(k, v)| less(field(&columns[k], *v), first[k])).collect();
         for (pivot, of) in &basis {
             let by = row[*pivot];
             if by != 0 {
@@ -340,9 +375,9 @@ fn vanishing(columns: usize, rows: &[Vec<u64>]) -> Vec<Vec<u64>> {
         }
         basis.push((pivot, row));
     }
-    let free = (0..columns).filter(|k| basis.iter().all(|(pivot, _)| pivot != k));
+    let free = (0..columns.len()).filter(|k| basis.iter().all(|(pivot, _)| pivot != k));
     free.map(|k| {
-        let mut out = vec![0; columns];
+        let mut out = vec![0; columns.len()];
         out[k] = 1;
         basis.iter().for_each(|(pivot, row)| out[*pivot] = less(0, row[k]));
         out
@@ -371,18 +406,39 @@ fn small(relation: &[u64]) -> Option<(Vec<usize>, Vec<usize>)> {
 fn relations(columns: &[Column], rows: &[Vec<u64>]) -> Vec<Atom> {
     let Some(first) = rows.first() else { return Vec::new() };
     let mut out = Vec::new();
-    for relation in vanishing(columns.len(), rows) {
-        let Some((more, away)) = small(&relation) else { continue };
-        let total = |of: &[usize]| of.iter().map(|k| u128::from(first[*k])).sum::<u128>();
-        let (mut more, mut away) = (more, away);
-        if more.is_empty() || total(&more) < total(&away) {
-            std::mem::swap(&mut more, &mut away);
-        }
-        let Ok(apart) = u64::try_from(total(&more).abs_diff(total(&away))) else { continue };
-        let every = more.iter().chain(&away).collect::<BTreeSet<_>>();
-        if every.iter().all(|k| columns[**k].param) || every.len() == 1 && columns[**every.first().unwrap()].width == 1 {
+    for relation in vanishing(columns, rows) {
+        let Some((mut more, mut away)) = small(&relation) else { continue };
+        let every: BTreeSet<usize> = more.iter().chain(&away).copied().collect();
+        if every.is_empty() || every.iter().all(|k| columns[*k].param) || every.len() == 1 && columns[*every.first().unwrap()].width == 1 {
             continue;
         }
+        let any_signed = every.iter().any(|k| columns[*k].signed);
+        let all_signed = every.iter().all(|k| columns[*k].signed);
+        if any_signed && !all_signed {
+            continue;
+        }
+        let apart = if all_signed {
+            let width = columns[*every.first().unwrap()].width;
+            if !every.iter().all(|k| columns[*k].width == width) {
+                continue;
+            }
+            let total = |of: &[usize]| of.iter().map(|k| i128::from(signed(width, first[*k]))).sum::<i128>();
+            if more.is_empty() || (!away.is_empty() && total(&more) < total(&away)) {
+                std::mem::swap(&mut more, &mut away);
+            }
+            let diff = total(&more) - total(&away);
+            if !fits_signed(width, diff) {
+                continue;
+            }
+            mask(width, diff as i64)
+        } else {
+            let total = |of: &[usize]| of.iter().map(|k| u128::from(first[*k])).sum::<u128>();
+            if more.is_empty() || total(&more) < total(&away) {
+                std::mem::swap(&mut more, &mut away);
+            }
+            let Ok(apart) = u64::try_from(total(&more).abs_diff(total(&away))) else { continue };
+            apart
+        };
         let atom = if away.is_empty() {
             let word = sum(columns, &more, &[]);
             Atom::Compare(Order::Eq, word, Word::Number(apart))
@@ -429,27 +485,72 @@ fn spread(values: impl Iterator<Item = u64> + Clone) -> Option<(u64, u64, u64, b
     Some((low, high, step, different.len() > 2))
 }
 
+fn spread_signed(values: &[i64]) -> Option<(i64, i64, u64, bool)> {
+    let first = *values.first()?;
+    let (mut low, mut high, mut step) = (first, first, 0u64);
+    let mut different = BTreeSet::new();
+    for &v in values {
+        (low, high) = (low.min(v), high.max(v));
+        step = divisor(step, v.abs_diff(first));
+        if different.len() < 3 {
+            different.insert(v);
+        }
+    }
+    Some((low, high, step, different.len() > 2))
+}
+
+fn say_signed(word: Word, width: u32, values: &[i64], numbers: Option<&BTreeSet<u64>>, out: &mut Vec<Atom>) {
+    let Some((low, high, step, several)) = spread_signed(values) else { return };
+    if low == high {
+        return;
+    }
+    if several && step > 1 && fits_signed(width, i128::from(step)) {
+        let step_i = step as i64;
+        let rem = values[0] % step_i;
+        if values.iter().all(|&v| v % step_i == rem) {
+            out.push(Atom::Compare(
+                Order::Eq,
+                Word::Op(Arith::Rem, Box::new(word.clone()), Box::new(Word::Number(mask(width, step_i)))),
+                Word::Number(mask(width, rem)),
+            ));
+        }
+    }
+    let Some(numbers) = numbers else { return };
+    if high < max_signed(width) && numbers.contains(&high.unsigned_abs()) {
+        out.push(Atom::Compare(Order::Le, word.clone(), Word::Number(mask(width, high))));
+    }
+    if low > min_signed(width) && numbers.contains(&low.unsigned_abs()) {
+        out.push(Atom::Compare(Order::Ge, word, Word::Number(mask(width, low))));
+    }
+}
+
+fn say_unsigned(word: Word, values: &[u64], known: bool, numbers: Option<&BTreeSet<u64>>, out: &mut Vec<Atom>) {
+    let Some((low, high, step, several)) = spread(values.iter().copied()) else { return };
+    if low == high {
+        return;
+    }
+    if several && step > 1 {
+        out.push(Atom::Compare(Order::Eq, Word::Op(Arith::Rem, Box::new(word.clone()), Box::new(Word::Number(step))), Word::Number(low % step)));
+    }
+    let Some(numbers) = numbers else { return };
+    if numbers.contains(&high) {
+        out.push(Atom::Compare(Order::Le, word.clone(), Word::Number(high)));
+    }
+    if low > u64::from(known) && numbers.contains(&low) {
+        out.push(Atom::Compare(Order::Ge, word, Word::Number(low)));
+    }
+}
+
 fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>) -> Vec<Atom> {
     let mut out = Vec::new();
-    let mut say = |word: Word, values: &[u64], known: bool| {
-        let Some((low, high, step, several)) = spread(values.iter().copied()) else { return };
-        if low == high {
-            return;
-        }
-        if several && step > 1 {
-            out.push(Atom::Compare(Order::Eq, Word::Op(Arith::Rem, Box::new(word.clone()), Box::new(Word::Number(step))), Word::Number(low % step)));
-        }
-        let Some(numbers) = numbers else { return };
-        if numbers.contains(&high) {
-            out.push(Atom::Compare(Order::Le, word.clone(), Word::Number(high)));
-        }
-        if low > u64::from(known) && numbers.contains(&low) {
-            out.push(Atom::Compare(Order::Ge, word.clone(), Word::Number(low)));
-        }
-    };
     let all = |k: usize| rows.iter().map(move |r| r[k]);
     for (k, c) in columns.iter().enumerate().filter(|(_, c)| c.width > 1 && !c.param) {
-        say(c.word.clone(), &all(k).collect::<Vec<_>>(), true);
+        if c.signed {
+            let values: Vec<i64> = all(k).map(|v| signed(c.width, v)).collect();
+            say_signed(c.word.clone(), c.width, &values, numbers, &mut out);
+        } else {
+            say_unsigned(c.word.clone(), &all(k).collect::<Vec<_>>(), true, numbers, &mut out);
+        }
     }
     let mut under: Vec<(Word, Vec<u64>)> = Vec::new();
     for (a, x) in columns.iter().enumerate() {
@@ -457,11 +558,32 @@ fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>
             if x.param && y.param {
                 continue;
             }
+            if x.signed && y.signed {
+                if x.width != y.width || x.width <= 1 {
+                    continue;
+                }
+                let fits = |v: &i64| *v >= min_signed(x.width) && *v <= max_signed(x.width);
+                let of = |op: fn(i64, i64) -> Option<i64>| {
+                    all(a).zip(all(b)).map(|(xv, yv)| op(signed(x.width, xv), signed(y.width, yv))).collect::<Option<Vec<i64>>>()
+                };
+                if let Some(values) = of(i64::checked_sub).filter(|all| all.iter().all(fits)) {
+                    say_signed(sum(columns, &[a], &[b]), x.width, &values, numbers, &mut out);
+                }
+                if a < b && !x.param && !y.param {
+                    if let Some(values) = of(i64::checked_add).filter(|all| all.iter().all(fits)) {
+                        say_signed(sum(columns, &[a, b], &[]), x.width, &values, numbers, &mut out);
+                    }
+                }
+                continue;
+            }
+            if x.signed || y.signed {
+                continue;
+            }
             let of = |op: fn(u64, u64) -> Option<u64>| all(a).zip(all(b)).map(|(x, y)| op(x, y)).collect::<Option<Vec<u64>>>();
             if x.width > 1 || y.width > 1 {
                 if let Some(values) = of(u64::checked_sub) {
                     let word = sum(columns, &[a], &[b]);
-                    say(word.clone(), &values, true);
+                    say_unsigned(word.clone(), &values, true, numbers, &mut out);
                     if !x.param && !y.param {
                         under.push((word, values));
                     }
@@ -471,13 +593,13 @@ fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>
                 let fits = |v: &u64| x.width != y.width || x.width == 1 || x.width == 64 || *v >> x.width == 0;
                 if let Some(values) = of(u64::checked_add).filter(|all| all.iter().all(fits)) {
                     let word = sum(columns, &[a, b], &[]);
-                    say(word.clone(), &values, true);
+                    say_unsigned(word.clone(), &values, true, numbers, &mut out);
                     under.push((word, values));
                 }
             }
         }
     }
-    for (p, param) in columns.iter().enumerate().filter(|(_, c)| numbers.is_some() && c.param && c.width == 64) {
+    for (p, param) in columns.iter().enumerate().filter(|(_, c)| numbers.is_some() && c.param && c.width == 64 && !c.signed) {
         for (word, values) in &under {
             let narrow = matches!(word, Word::Sum(more, _) if more.iter().any(|w| !matches!(w, Word::Wide(..)) && columns.iter().any(|c| c.word == *w && c.width != 64)));
             let within = values.iter().zip(all(p)).all(|(v, p)| *v <= p);
@@ -494,7 +616,27 @@ mod tests {
     use super::*;
 
     fn columns(names: &[(&str, u32)]) -> Vec<Column> {
-        names.iter().map(|(n, width)| Column { word: Word::Global((*n).into()), width: *width, param: false }).collect()
+        names.iter().map(|(n, width)| Column { word: Word::Global((*n).into()), width: *width, signed: false, param: false }).collect()
+    }
+
+    #[test]
+    fn finds_signed_remainders_relations_and_bounds() {
+        let all: Vec<Column> = [("n", 32), ("a", 32), ("b", 32)]
+            .iter()
+            .map(|(n, width)| Column { word: Word::Global((*n).into()), width: *width, signed: true, param: false })
+            .collect();
+        let rows: Vec<Vec<u64>> = [(-6, -4), (-4, -1), (-2, 2), (0, -3), (2, 0), (4, 6), (6, 3)]
+            .iter()
+            .map(|(n, a)| vec![mask(32, *n), mask(32, *a), mask(32, a - 3)])
+            .collect();
+        let word = |n: &str| Word::Global(n.into());
+        let found_rel = relations(&all, &rows);
+        assert!(found_rel.contains(&Atom::Compare(Order::Eq, word("a"), plus(word("b"), 3))), "{found_rel:?}");
+        let found_bounds = bounds(&all, &rows, Some(&BTreeSet::from([6, 12])));
+        let rest = Word::Op(Arith::Rem, Box::new(word("n")), Box::new(Word::Number(2)));
+        assert!(found_bounds.contains(&Atom::Compare(Order::Eq, rest, Word::Number(0))), "{found_bounds:?}");
+        assert!(found_bounds.contains(&Atom::Compare(Order::Ge, word("n"), Word::Number(mask(32, -6)))), "{found_bounds:?}");
+        assert!(found_bounds.contains(&Atom::Compare(Order::Le, word("n"), Word::Number(6))), "{found_bounds:?}");
     }
 
     #[test]

@@ -2369,3 +2369,24 @@ fn accesses_to_different_elements_do_not_race() {
     assert!(own.1 && !own.0.is_empty(), "{own:?}");
     assert!(!beyond_races(&of("i / 2"), "kept").1);
 }
+
+#[test]
+fn reads_signed_word_remainders_and_bounds_off_runs() {
+    if !live_z3() {
+        return;
+    }
+    let pos = "shared n: i32 = 0;
+        proc p { loop { let v: i32 = load n; if v < 100 { fetch n += 2; } } }
+        invariant not_fifteen: n != 15;";
+    let neg = "shared n: i32 = 0;
+        proc p { loop { let v: i32 = load n; if v > -100 { fetch n -= 2; } } }
+        invariant not_neg_fifteen: n != -15;";
+    for (source, claim) in [(pos, "not_fifteen"), (neg, "not_neg_fifteen")] {
+        let program = model(source);
+        let mut job = Job::new("test", &program, &[], BUDGET);
+        job.reduce = Some(BUDGET);
+        let report = prove(&job).unwrap();
+        assert!(report.proved, "{claim}: {:?}", report.findings);
+        assert!(report.findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == claim)), "{claim}: {:?}", report.findings);
+    }
+}

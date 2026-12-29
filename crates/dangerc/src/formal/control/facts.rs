@@ -524,15 +524,23 @@ impl Reader<'_> {
                 let (a, b, shape) = self.pair(terms, a, b, wanted)?;
                 let op = match op {
                     Arith::Plus => "bvadd",
+                    Arith::Rem if matches!(shape, Shape::Int(_, true)) => "bvsrem",
                     Arith::Rem => "bvurem",
                 };
                 (terms.bin(op, a, b), shape)
             }
             Word::Sum(more, less) => {
                 let mut sum = None;
+                let mut signed = None;
                 for (op, w) in more.iter().map(|w| ("bvadd", w)).chain(less.iter().map(|w| ("bvsub", w))) {
-                    let t = self.word(terms, w, None)?.0;
-                    let width = terms.width(t);
+                    let (t, shape) = self.word(terms, w, None)?;
+                    let Shape::Int(width, is_signed) = shape else {
+                        return None;
+                    };
+                    if signed.is_some_and(|s| s != is_signed) {
+                        return None;
+                    }
+                    signed = Some(is_signed);
                     let before = sum.unwrap_or_else(|| terms.bv(width, 0));
                     if terms.width(before) != width {
                         return None;
@@ -540,7 +548,7 @@ impl Reader<'_> {
                     sum = Some(terms.bin(op, before, t));
                 }
                 let sum = sum?;
-                (sum, Shape::Int(terms.width(sum), false))
+                (sum, Shape::Int(terms.width(sum), signed.unwrap_or(false)))
             }
             Word::Sized(w, width) => {
                 let t = self.word(terms, w, None)?.0;
