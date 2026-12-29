@@ -80,9 +80,70 @@ impl Near {
     }
 }
 
+/// How many numbers of a list are packed together.
+const FULL: usize = 1 << 14;
+
+/// A list of numbers of which any `FULL` that follow each other are close, in chunks that never move.
+#[derive(Default)]
+pub(super) struct List {
+    full: Vec<Near>,
+    last: Vec<u32>,
+    bytes: usize,
+}
+
+impl List {
+    pub fn len(&self) -> usize {
+        self.full.len() * FULL + self.last.len()
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<u32> {
+        match self.full.get(i / FULL) {
+            Some(near) => Some(near.get(i % FULL) as u32),
+            None => self.last.get(i - self.full.len() * FULL).copied(),
+        }
+    }
+
+    /// False if there is no room, and the list is then as it was.
+    pub fn push(&mut self, number: u32) -> bool {
+        if self.last.len() == FULL {
+            let (Ok(near), Ok(())) = (Near::of(self.last.iter().map(|&number| u64::from(number))), self.full.try_reserve(1)) else { return false };
+            self.bytes += near.bytes() + size_of::<Near>();
+            self.full.push(near);
+            self.last.clear();
+        }
+        if self.last.try_reserve(1).is_err() {
+            return false;
+        }
+        self.last.push(number);
+        true
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes + self.last.capacity() * 4
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_gives_back_what_was_pushed() {
+        let mut list = List::default();
+        assert_eq!((list.len(), list.get(0)), (0, None));
+        let number = |i: usize| (1u32 << 31) + (i as u32 ^ 5) + (i as u32 / 10_000) * 1_000_000;
+        for i in 0..2 * FULL + 1 {
+            assert!(list.push(number(i)));
+            assert_eq!((list.len(), list.get(i), list.get(i + 1), list.get(i / 2)), (i + 1, Some(number(i)), None, Some(number(i / 2))));
+        }
+        assert!(list.iter().eq((0..2 * FULL + 1).map(number)));
+        assert!(list.bytes() < 2 * FULL * 4 * 3 / 2, "{}", list.bytes());
+    }
 
     #[test]
     fn numbers_of_every_width_are_read_back() {

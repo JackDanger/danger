@@ -1570,7 +1570,7 @@ unsafe impl<T> Send for Sent<T> {}
 struct Kept<S> {
     rows: rows::Rows<S>,
     tree: Arc<tree::Shared>,
-    roots: Vec<u32>,
+    roots: bits::List,
     /// The state of each root.
     index: tree::Index,
 }
@@ -1995,7 +1995,7 @@ impl<M: Model> Explorer<M> {
                     }
                 };
                 let tree = tree::Tree::new(width, may_take);
-                Kept { rows, tree: Arc::new(tree::Shared::new(tree)), roots: Vec::new(), index: tree::Index::default() }
+                Kept { rows, tree: Arc::new(tree::Shared::new(tree)), roots: bits::List::default(), index: tree::Index::default() }
             }),
         }
     }
@@ -2030,8 +2030,7 @@ impl<M: Model> Explorer<M> {
     fn keep(&mut self, state: Option<Box<M::State>>, root: Option<u32>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
         if let (Some(kept), Some(root)) = (&mut self.rows, root) {
             let id = kept.roots.len();
-            if id + 1 == self.history.len() && kept.roots.try_reserve(1).is_ok() && kept.index.add(root, id, &kept.tree) {
-                kept.roots.push(root);
+            if id + 1 == self.history.len() && kept.index.add(root, id, &kept.tree) && kept.roots.push(root) {
                 return Ok(());
             }
         }
@@ -2059,7 +2058,7 @@ impl<M: Model> Explorer<M> {
                 return false;
             }
             Learning::Waits => {
-                let (tree, roots) = (Arc::clone(&kept.tree), kept.roots[..LEARN_FROM].to_vec());
+                let (tree, roots) = (Arc::clone(&kept.tree), kept.roots.iter().take(LEARN_FROM).collect::<Vec<_>>());
                 let learn = move || tree.better_order(&roots);
                 if threads > 1 {
                     *learning = std::thread::Builder::new().spawn(learn).map_or(Learning::Over, Learning::Runs);
@@ -2074,14 +2073,15 @@ impl<M: Model> Explorer<M> {
             Learning::Runs(thread) => thread.join().ok().flatten(),
             Learning::Over => return false,
         };
-        let Some((tree, roots)) = order.and_then(|order| kept.tree.reordered(order, &kept.roots, threads)) else { return false };
+        let Some((tree, roots)) = order.and_then(|order| kept.tree.reordered(order, &kept.roots.iter().collect::<Vec<_>>(), threads)) else { return false };
         let mut index = tree::Index::default();
-        if !roots.iter().enumerate().all(|(id, &root)| index.add(root, id, &tree)) {
+        let mut list = bits::List::default();
+        if !roots.into_iter().enumerate().all(|(id, root)| index.add(root, id, &tree) && list.push(root)) {
             return false;
         }
         let old = std::mem::replace(&mut kept.tree, Arc::new(tree));
         old.read().give_back();
-        (kept.roots, kept.index) = (roots, index);
+        (kept.roots, kept.index) = (list, index);
         true
     }
 
@@ -2112,7 +2112,7 @@ impl<M: Model> Explorer<M> {
     fn fatten(&mut self, last: Option<(u64, u64)>) -> io::Result<()> {
         let (Some(kept), true) = (&self.rows, self.history.is_lean()) else { return Ok(()) };
         self.history.fatten(|id| match kept.roots.get(id) {
-            Some(&root) => kept.tree.read().read(root).unwrap_or_else(|| replay_diverged()).prints(),
+            Some(root) => kept.tree.read().read(root).unwrap_or_else(|| replay_diverged()).prints(),
             None => last.expect("only the newest state has no tree"),
         })
     }
@@ -2175,7 +2175,7 @@ impl<M: Model> Explorer<M> {
         share.first = first;
         share.tree = Some(Arc::clone(&kept.tree));
         share.roots.clear();
-        share.roots.extend_from_slice(&kept.roots[first..first + count]);
+        share.roots.extend((first..first + count).filter_map(|id| kept.roots.get(id)));
         Ok(true)
     }
 
@@ -2184,7 +2184,7 @@ impl<M: Model> Explorer<M> {
     fn kept_bytes(&self) -> (usize, usize, usize) {
         let (tree, index) = self.rows.as_ref().map_or((0, 0), |kept| {
             let tree = kept.tree.read();
-            (tree.bytes(), tree.name_bytes() + kept.roots.capacity() * 4)
+            (tree.bytes(), tree.name_bytes() + kept.roots.bytes())
         });
         (self.history.bytes(), tree, index)
     }
@@ -2459,8 +2459,8 @@ impl<M: Model> Explorer<M> {
     }
 
     fn state(&self, id: usize) -> io::Result<Rc<M::State>> {
-        if let Some(kept) = self.rows.as_ref().filter(|kept| id < kept.roots.len()) {
-            let read = kept.tree.read().read(kept.roots[id]).unwrap_or_else(|| replay_diverged());
+        if let Some((kept, root)) = self.rows.as_ref().and_then(|kept| Some((kept, kept.roots.get(id)?))) {
+            let read = kept.tree.read().read(root).unwrap_or_else(|| replay_diverged());
             return Ok(Rc::new(kept.rows.decode(read.words()).unwrap_or_else(|| replay_diverged())));
         }
         let first = self.cached_end - self.recent.len();
@@ -2737,7 +2737,7 @@ impl<M: Model> Explorer<M> {
                         } else if let (Some(kept), Some(root)) = (whole, root) {
                             kept.index.find(root)
                         } else { self.history.find(fp, fp2, |id| {
-                            if let (Some(root), Some(&kept)) = (root, self.rows.as_ref().and_then(|kept| kept.roots.get(id))) {
+                            if let (Some(root), Some(kept)) = (root, self.rows.as_ref().and_then(|kept| kept.roots.get(id))) {
                                 return Ok(root == kept);
                             }
                             let next = match &next {
