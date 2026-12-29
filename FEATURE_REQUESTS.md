@@ -205,6 +205,12 @@ Where one does not hold yet, the gap is a request below.
   Done when `&mut` parameters (`old(x)` in `#[ensures]`), loop `#[invariant(...)]`, and multi-file Cargo
   contract verification work end-to-end.
 
+- **Auto-split on an action's parameters, not only state words (Track C, 2026-12-29).** newengine's TombRef
+  (`action call(h in 0..64, k in 0..65, f in 0..3, m in 0..3)`, state only `bad`) at the production shape ends
+  "z3 gave up ... across 1 step: `call`" after 1141 s with `--cases` (1 case, 848,328 terms, 8 jobs, work 16e9):
+  the auto-split looks only at state words, and there are none. Moving the parameters into state words set by a
+  `pick` action and writing `split on ph in 0..64 | _, pf in 0..3 | _` proves it in 7 s (261 cases, 520 terms at
+  most). Done when the split considers an action's parameters (with their domains) like state words.
 - **Read a long output array at a symbolic index.** A claim that reads `out[J]` of a `[u64; 529]` step
   result for a param `J` ends in z3 "gave up" (SharedMergeTree step functions), so the claim is unrolled
   over literal `j` by hand. Every literal index proves since `BIT_BLAST` expands selects of stores. Done
@@ -429,6 +435,12 @@ Where one does not hold yet, the gap is a request below.
   `ne_put(o, n, CREATE TOMBSTONE, 7, ...)`: a literal 7 = NX - 1 used as a *value* (a handle), not as a bound. It is
   a model-reserved position that is a real part handle at NX = 64. Done when lint reports a literal equal to a
   shape, or a shape - 1, passed as an argument or stored, not only literals that bound a range or a comparison.
+- **Lint message: a `>` bound prints the constant with the normalized value (Track C, 2026-12-29; a message bug).**
+  09099ab61 rewrites `s > C` as `s >= C + 1` and then prints C's name beside C + 1. newengine's
+  `input[4 + 3 * j] > RS_NONODE` is reported as "the bound `RS_NONODE` (2)" though `RS_NONODE` is 1 (emit
+  `--functions` writes `pub const RS_NONODE : u64 = 1`). Repro: `shape NH: u64 = 2 prod 64; const ONE: u64 = 1;
+  fn f(s: u64) -> u64 { if s > ONE { return 1; } 0 }` gives "the bound `ONE` (2)"; the literal form `s > 1` prints
+  "the bound 1". Done when the message shows the written value and the normalized one (`ONE` (1): `s > 1`, i.e. `s >= 2`).
 - **Lint: mark a file or a function as model-only (Track C, 2026-12-29).** On the full newengine module, 84 of 90
   findings are in the model's own environment (env.dg, model.dg), whose world layout is fixed at the model shape by
   design. Done when `shape` declarations can scope the lint to the shipped functions (for example `--only
