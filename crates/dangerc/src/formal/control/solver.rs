@@ -205,9 +205,9 @@ const FLAT: &str = "flat";
 const FLAT_SMT: &str = "flat smt";
 const PINNED: &str = "divisors pinned";
 const OWN: &str = "own";
-/// The most work on a question without z3, about 10 ms, since what takes longer seldom ends, and how
+/// The most work on a question without z3, about 20 ms, since what takes longer seldom ends, and how
 /// much of it counts as one unit of z3's.
-const MOST: u64 = 600_000;
+const MOST: u64 = 300_000;
 /// The most work on what a question rests on, which is asked of few and saves much.
 const CORE: u64 = 10_000_000;
 const SCALE: u64 = 50;
