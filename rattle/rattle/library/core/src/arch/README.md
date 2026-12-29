@@ -170,6 +170,8 @@ start already walks, or `is_aarch64_feature_detected!` answers false.
 | `vdupq_n_f64`, `vaddq_f64`, `vcltq_f64` | `neon` | Splat, `fadd` and ordered `fcmp olt` with sign extension |
 | `vminq_f64` | `neon` | `llvm.minimum.v2f64` propagates NaNs and selects negative zero when both operands are zero |
 | `vpmaxq_u8` | `neon` | `llvm.aarch64.neon.umaxp.v16i8` |
+| `vpaddq_u8` | `neon` | `llvm.aarch64.neon.addp.v16i8` |
+| `vaesdq_u8`, `vaesimcq_u8` | `aes` | `llvm.aarch64.crypto.aesd`, `llvm.aarch64.crypto.aesimc` |
 | `vqtbl1q_u8` | `neon` | `llvm.aarch64.neon.tbl1.v16i8`; an index of 16 or more gives 0 |
 | `vshrn_n_u16::<N>` | `neon` | IR: `lshr` by `N`, `trunc` to `<8 x i8>` |
 | `vshlq_n_u8/u64::<N>`, `vshrq_n_u8/u64::<N>` | `neon` | IR: `shl`, `lshr`; a right shift by the lane width gives 0 |

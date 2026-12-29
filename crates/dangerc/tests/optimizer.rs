@@ -342,3 +342,26 @@ fn a_build_that_relies_on_a_proof_prints_what_a_debug_build_prints() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "needs a Rattle toolchain on an AArch64 host, which runs the probe natively"]
+fn the_aarch64_intrinsics_print_the_same_from_each_back_end() {
+    #![allow(unreachable_code)]
+    if std::env::consts::ARCH != "aarch64" {
+        eprintln!("skipped: the probe's reference is the rustc build of this host, and this is not aarch64");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("danger-intrinsics-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/arch_probe.dg");
+    let debug = danger().args(["run", "--backend", "rustc"]).arg(&source).output().unwrap();
+    let stderr = String::from_utf8_lossy(&debug.stderr);
+    assert!(debug.status.success(), "rustc build: {stderr}");
+    let expected = String::from_utf8(debug.stdout).unwrap();
+    assert!(!expected.is_empty(), "the probe prints nothing to compare");
+    for (build, target) in builds() {
+        let answer = printed(&build, &source, &root.join("built"), target);
+        assert_eq!(answer, expected, "{build:?} at {target}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}

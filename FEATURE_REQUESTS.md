@@ -124,6 +124,13 @@ Where one does not hold yet, the gap is a request below.
   qemu) was started in a worktree at 48f2ad83c and left with a partial `build/aarch64-seed/tree` (1.7 GB),
   not installed. Done when the native toolchain is installed, the MIR explorer agrees with `--explorer
   local` on the examples, and the time `danger check` saves through it is measured.
+- **Toolchains lag main's library.** The released aarch64 toolchain (0.1.28) stops at `#[dst_form]` in
+  main's `library/core` — a `danger build --backend llvm/rattle` on a bare box rebuilds the library with
+  the toolchain's compiler and fails on the newer attribute. `dev/seed.sh` on x86-64 and `dev/aarch64-native.sh
+  --library` on ARM64 build a seed compiler from the toolchain over the toolchain's own library (the seed
+  for this took the stage-1 antt build plus the two compile stages). Done when the release flow ships a
+  toolchain whose compiler reads the library that the same release's sources ride, or the first LLVM build
+  after a checkout names that gap instead of the missing attribute.
 - **Finish RISC-V.** `--target riscv64` builds with the LLVM back end and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
@@ -149,6 +156,18 @@ Where one does not hold yet, the gap is a request below.
   `--target aarch64-linux`, and the workspace reach got past `vsimd` once the pair types landed.
   Done when each body maps to its instruction (or a small family), checked by comparing
   `qemu-aarch64` runs of `bench/` and the same program through the LLVM back end.
+- **Tell a release build where an intrinsic fell back to its body.** A call of an intrinsic
+  whose row names a feature the caller doesn't carry — the aarch64 AES rows need
+  `#[target_feature(enable = "aes")]` on the caller — compiles the portable body instead of the
+  instruction, twice to ten times the code and no slower proof to show for it. A `danger build
+  --release` that counted those at emit could print one line naming the call sites. Done when a
+  release build over a model with an unfeatured AES call says so, and none through the row's path.
+- **Run the back ends A/B on one box.** `scripts/backends.sh` compares every back end's build of a
+  model against rustc's, but only through a remote `DANGER_BUILD_HOST`. The three intrinsics that
+  lockzippy and jumpzippy reach for (`vpaddq_u8`, `vaesdq_u8`, `vaesimcq_u8`) landed with a
+  differential proof over the ecosystem models built by the rustc and llvm back ends, each checked
+  against the portable reference in the same run, plus FIPS-197 C.3. Done when the same script
+  runs on an aarch64 host without a build host: it stages its own binaries locally.
 
 ### Checker
 

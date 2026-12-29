@@ -233,8 +233,11 @@ static ROWS: &[Row] = &[
     arm("vzip2q_u32", "vv", &[]),
     arm("vget_high_u8", "v", &[]),
     arm("vextq_u8", "vvI", &[]),
+    arm("vpaddq_u8", "vv", &["neon"]),
     arm("vmull_p64", "qq", &["aes"]),
     arm("vmull_high_p64", "vv", &["aes"]),
+    arm("vaesdq_u8", "vv", &["aes"]),
+    arm("vaesimcq_u8", "v", &["aes"]),
     arm("__crc32b", "wb", &["crc"]),
     arm("__crc32h", "wh", &["crc"]),
     arm("__crc32w", "ww", &["crc"]),
@@ -863,6 +866,7 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             Out::Scalar(Ty::Int(IntTy::U16), c.call("i16", "llvm.vector.reduce.umax.v8i16", &[(W8, &a)]))
         }
         "vpmaxq_u8" => c.intrinsic("llvm.aarch64.neon.umaxp.v16i8", V16, V16, 2),
+        "vpaddq_u8" => c.intrinsic("llvm.aarch64.neon.addp.v16i8", V16, V16, 2),
         "vqtbl1q_u8" => c.intrinsic("llvm.aarch64.neon.tbl1.v16i8", V16, V16, 2),
         "vshrn_n_u16" => {
             let amount = c.imm;
@@ -918,6 +922,8 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             let bytes = c.call(V16, "llvm.aarch64.neon.pmull64", &[("i64", &a), ("i64", &b)]);
             Out::Scalar(Ty::Int(IntTy::U128), c.op(format!("bitcast {V16} {bytes} to i128")))
         }
+        "vaesdq_u8" => c.intrinsic("llvm.aarch64.crypto.aesd", V16, V16, 2),
+        "vaesimcq_u8" => c.intrinsic("llvm.aarch64.crypto.aesimc", V16, V16, 1),
         "__crc32b" | "__crc32h" | "__crc32w" | "__crc32cb" | "__crc32ch" | "__crc32cw" => {
             let castagnoli = name.starts_with("__crc32c");
             let size = name.chars().last().unwrap_or('b');
@@ -1220,5 +1226,23 @@ mod tests {
         let mut code = Code { prefix: "t".into(), next: 0, lines: Vec::new(), declares: Vec::new(), args: vec!["%a".into(), String::new()], imm: 16 };
         let Out::Vector(_, zero) = x86_body("_mm_srli_si128", &mut code).unwrap() else { panic!() };
         assert_eq!(zero, "zeroinitializer");
+    }
+
+    #[test]
+    fn a_pairwise_add_and_the_aes_rounds_name_their_instructions() {
+        for (name, instruction, arguments) in [
+            ("vpaddq_u8", "@llvm.aarch64.neon.addp.v16i8", 2),
+            ("vaesdq_u8", "@llvm.aarch64.crypto.aesd", 2),
+            ("vaesimcq_u8", "@llvm.aarch64.crypto.aesimc", 1),
+        ] {
+            let index = ROWS.iter().position(|row| row.name == name).unwrap();
+            let args = ROWS[index].params.chars().enumerate().map(|(at, _)| format!("%p{at}")).collect();
+            let mut code = Code { prefix: "t".into(), next: 0, lines: Vec::new(), declares: Vec::new(), args, imm: 0 };
+            let Out::Vector(_, _) = body(&ROWS[index], &mut code).unwrap() else { panic!("{name}") };
+            assert!(code.lines.iter().any(|line| line.contains(&format!("= call <16 x i8> {instruction}("))), "{name}: {:?}", code.lines);
+            assert_eq!(code.declares.len(), 1, "{name}: {:?}", code.declares);
+            assert!(code.declares[0].starts_with(&format!("declare <16 x i8> {instruction}(")), "{name}: {:?}", code.declares);
+            assert_eq!(code.declares[0].matches("<16 x i8>").count(), arguments + 1, "{name}: {}", code.declares[0]);
+        }
     }
 }
