@@ -1,5 +1,6 @@
 //! Hash-consed quantifier-free bit-vector and array terms with constant folding.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher as _};
@@ -115,28 +116,29 @@ fn shortened(width: u32, value: u64) -> u64 {
 }
 
 impl Terms {
-    fn sort_text(&self, sort: Sort) -> String {
+    fn sort_text(&self, sort: Sort) -> Cow<'static, str> {
         let width = |w: u32| if self.short { shorter(w) } else { w };
         let scalar = |s: Scalar| match s {
-            Scalar::Bool => "Bool".to_owned(),
-            Scalar::Bv(w) => format!("(_ BitVec {})", width(w)),
+            Scalar::Bool => Cow::Borrowed("Bool"),
+            Scalar::Bv(64) if !self.short => Cow::Borrowed("(_ BitVec 64)"),
+            Scalar::Bv(w) => Cow::Owned(format!("(_ BitVec {})", width(w))),
         };
         match sort {
             Sort::Scalar(s) => scalar(s),
-            Sort::Array(s) => format!("(Array (_ BitVec {}) {})", width(64), scalar(s)),
+            Sort::Array(s) => Cow::Owned(format!("(Array (_ BitVec {}) {})", width(64), scalar(s))),
             Sort::Map(_) => unreachable!("a map in a script"),
         }
     }
 
     /// An operation as a script writes it. None for a resize that changes nothing there.
-    fn op_text(&self, op: &str, args: &[T], sort: Sort) -> Option<String> {
-        let (true, Sort::Scalar(Scalar::Bv(to)), true) = (self.short, sort, op.starts_with("(_ ")) else { return Some(op.to_owned()) };
+    fn op_text<'o>(&self, op: &'o str, args: &[T], sort: Sort) -> Option<Cow<'o, str>> {
+        let (true, Sort::Scalar(Scalar::Bv(to)), true) = (self.short, sort, op.starts_with("(_ ")) else { return Some(Cow::Borrowed(op)) };
         let (from, to) = (shorter(self.width(args[0])), shorter(to));
         match from.cmp(&to) {
             std::cmp::Ordering::Equal => None,
-            std::cmp::Ordering::Greater => Some(format!("(_ extract {} 0)", to - 1)),
-            std::cmp::Ordering::Less if op.starts_with("(_ sign") => Some(format!("(_ sign_extend {})", to - from)),
-            std::cmp::Ordering::Less => Some(format!("(_ zero_extend {})", to - from)),
+            std::cmp::Ordering::Greater => Some(Cow::Owned(format!("(_ extract {} 0)", to - 1))),
+            std::cmp::Ordering::Less if op.starts_with("(_ sign") => Some(Cow::Owned(format!("(_ sign_extend {})", to - from))),
+            std::cmp::Ordering::Less => Some(Cow::Owned(format!("(_ zero_extend {})", to - from))),
         }
     }
 
@@ -900,12 +902,19 @@ impl Terms {
 
     /// How a script refers to `t` once `declare` has introduced it.
     pub fn text(&self, t: T) -> String {
+        let mut out = String::new();
+        self.write(t, &mut out);
+        out
+    }
+
+    /// Adds [`Terms::text`] to `out`.
+    fn write(&self, t: T, out: &mut String) {
         match &self.nodes[t as usize].0 {
-            Node::Bool(b) => b.to_string(),
-            Node::Bv(w, v) if self.short => format!("(_ bv{} {})", shortened(*w, *v), shorter(*w)),
-            Node::Bv(w, v) => format!("(_ bv{v} {w})"),
-            Node::Var(name) => name.clone(),
-            _ => format!("t{t}"),
+            Node::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Node::Bv(w, v) if self.short => write!(out, "(_ bv{} {})", shortened(*w, *v), shorter(*w)).unwrap(),
+            Node::Bv(w, v) => write!(out, "(_ bv{v} {w})").unwrap(),
+            Node::Var(name) => out.push_str(name),
+            _ => write!(out, "t{t}").unwrap(),
         }
     }
 
@@ -917,23 +926,25 @@ impl Terms {
                 continue;
             }
             let (node, sort) = &self.nodes[t as usize];
-            let below: Vec<T> = match node {
-                Node::App(op, args) if op == "get" => args[1..].to_vec(),
-                Node::App(_, args) => args.clone(),
-                Node::Constant(v) => vec![*v],
+            let free: Vec<T>;
+            let below: &[T] = match node {
+                Node::App(op, args) if op == "get" => &args[1..],
+                Node::App(_, args) => args,
+                Node::Constant(v) => std::slice::from_ref(v),
                 Node::Lambda(bound, body) => {
-                    let mut free = Set::default();
-                    self.variables(*body, &mut free);
-                    free.remove(bound);
-                    let mut free: Vec<T> = free.into_iter().collect();
-                    free.sort_unstable();
-                    free
+                    let mut all = Set::default();
+                    self.variables(*body, &mut all);
+                    all.remove(bound);
+                    let mut sorted: Vec<T> = all.into_iter().collect();
+                    sorted.sort_unstable();
+                    free = sorted;
+                    &free
                 }
-                _ => Vec::new(),
+                _ => &[],
             };
             if !ready && !below.is_empty() {
                 stack.push((t, true));
-                stack.extend(below.into_iter().map(|b| (b, false)));
+                stack.extend(below.iter().filter(|b| !declared.contains(b)).map(|b| (*b, false)));
                 continue;
             }
             if !declared.insert(t) {
@@ -948,9 +959,19 @@ impl Terms {
                 }
                 Node::Var(name) => writeln!(out, "(declare-const {name} {})", self.sort_text(*sort)).unwrap(),
                 Node::App(op, args) => {
-                    let texts: Vec<String> = args.iter().map(|&a| self.text(a)).collect();
-                    let value = self.op_text(op, args, *sort).map_or_else(|| texts[0].clone(), |op| format!("({op} {})", texts.join(" ")));
-                    writeln!(out, "(define-fun t{t} () {} {value})", self.sort_text(*sort)).unwrap();
+                    write!(out, "(define-fun t{t} () {} ", self.sort_text(*sort)).unwrap();
+                    if let Some(op) = self.op_text(op, args, *sort) {
+                        out.push('(');
+                        out.push_str(&op);
+                        for a in args {
+                            out.push(' ');
+                            self.write(*a, out);
+                        }
+                        out.push(')');
+                    } else {
+                        self.write(args[0], out);
+                    }
+                    out.push_str(")\n");
                 }
                 Node::Constant(_) | Node::Lambda(..) => {
                     writeln!(out, "(define-fun t{t} () {} {})", self.sort_text(*sort), self.inline(t)).unwrap();
