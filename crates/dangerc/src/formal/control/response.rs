@@ -133,12 +133,15 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> Vec<Findin
     }
     let seeds = job.seeds;
     let mut fine = job.program.clone();
-    crate::moments::defer(&mut fine);
+    if !fine.procs.iter().any(|p| p.mailbox.is_some()) {
+        crate::moments::defer(&mut fine);
+    }
     let job = Job { program: &fine, seeds: None, reduce: None, ..*job };
     let Ok(mut all) = Attempts::new(&job) else { return Vec::new() };
     all.helpers = facts.to_vec();
     let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
-    promises.iter().filter_map(|(property, promise)| at_last(&all, property, promise, seeds, &proved)).collect()
+    let unwrapped = findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.arithmetic != Arithmetic::Wraps);
+    promises.iter().filter_map(|(property, promise)| at_last(&all, property, promise, seeds, unwrapped, &proved)).collect()
 }
 
 /// The promises that together are `property`, each to one process: to an arbitrary one, or to every
@@ -184,13 +187,17 @@ fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[Str
     Some(vec![one])
 }
 
-fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, holds: &dyn Fn(&str) -> bool) -> Option<Finding> {
+fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unwrapped: bool, holds: &dyn Fn(&str) -> bool) -> Option<Finding> {
     let (program, sure) = (all.job.program, lex("true").ok()?);
     let mine = Goal { name: &property.name, line: promise.line, expr: &sure, step: false, lemma: false, helper: false, given: false };
     let goals: Vec<Goal<'_>> = all.goals.iter().filter(|g| (g.lemma || holds(g.name)) && !g.step).copied().chain([mine]).collect();
     let pins = all.pins.params.clone();
     let every: Vec<String> = program.params.iter().map(|p| p.name.clone()).collect();
-    let mut turns: Vec<(&[String], bool)> = vec![(&[], true), (&[], false)];
+    let mail = program.procs.iter().any(|p| p.mailbox.is_some());
+    let mut turns: Vec<(&[String], bool)> = Vec::new();
+    if !mail || pins.is_empty() {
+        turns.extend([(&[][..], true), (&[][..], false)]);
+    }
     if !pins.is_empty() {
         turns.extend([(pins.as_slice(), true), (pins.as_slice(), false)]);
     }
@@ -198,14 +205,18 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
         turns.push((&every, false));
     }
     let meter = Meter::new(5 * TRYING, all.guard);
+    let overflows = if unwrapped { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
     for (pinned, arbitrary) in turns {
         let Some(promises) = each(program, property, promise, pinned, arbitrary) else { continue };
-        for overflow in [Overflow::Wraps, Overflow::Excluded] {
-            let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, overflow, seeds, &meter)).collect();
-            match found {
-                Ok(found) => return together(found, property, program),
-                Err(Halt::Failed(_)) => {}
-                Err(Halt::Clock | Halt::Work) => return None,
+        for overflow in overflows {
+            let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
+            for &lean in modes {
+                let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, &meter)).collect();
+                match found {
+                    Ok(found) => return together(found, property, program),
+                    Err(Halt::Failed(_)) => {}
+                    Err(Halt::Clock | Halt::Work) => return None,
+                }
             }
         }
     }
@@ -214,11 +225,11 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
 
 /// What proves the last of `goals`, a promise. A claim that does not hold on its own steps says
 /// nothing, and is left out.
-fn shown(all: &Attempts<'_, '_>, goals: &[Goal<'_>], promise: &Promise, pinned: &[String], overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Finding, Halt> {
+fn shown(all: &Attempts<'_, '_>, goals: &[Goal<'_>], promise: &Promise, pinned: &[String], (overflow, lean): (Overflow, bool), seeds: Option<&Seeds>, meter: &Meter) -> Result<Finding, Halt> {
     let mut goals = goals.to_vec();
     loop {
         let own = all.promised(goals.clone(), promise);
-        let plan = Plan { source: Source::Eventual(own.helpers.clone()), reduce: None, say: Say::Names };
+        let plan = Plan { source: Source::Eventual { facts: own.helpers.clone(), lean }, reduce: None, say: Say::Names };
         let mut tried = own.once(pinned, &plan, overflow, seeds, meter)?;
         let last = goals.len() - 1;
         if tried.missed == 0 {

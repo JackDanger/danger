@@ -581,7 +581,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut terms = Terms::default();
         let (witnesses, most) = match plan.source {
             Source::Witnessed(_, most, _) => (true, most),
-            Source::Sifted | Source::Eventual(_) => (true, None),
+            Source::Sifted | Source::Eventual { .. } => (true, None),
             _ => (false, None),
         };
         let asked = self.asked(seeds);

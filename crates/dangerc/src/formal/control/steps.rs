@@ -665,7 +665,11 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
     witnesses.assemble(&world, terms, &mut init)?;
     let mut limit = None;
     if let Some(promise) = setup.promise {
-        let other = [promise.limit.is_some() && !world.weak.is_empty(), !program.recoveries.is_empty(), program.procs.iter().any(|p| p.mailbox.is_some())];
+        let other = [
+            promise.limit.is_some() && !world.weak.is_empty(),
+            !program.recoveries.is_empty(),
+            promise.limit.is_some() && program.procs.iter().any(|p| p.mailbox.is_some()),
+        ];
         if other.contains(&true) {
             return refuse(promise.line, "a promise, except between processes that share memory in one order");
         }

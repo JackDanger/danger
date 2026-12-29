@@ -2550,3 +2550,153 @@ fn proves_liveness_beside_relaxed_accesses() {
         "racy weak liveness must not be proved: {found:?}"
     );
 }
+
+#[test]
+fn proves_liveness_beside_mailboxes() {
+    if !live_z3() {
+        return;
+    }
+    let ping_pong = "enum Msg { Ping, Pong }
+        shared done: bool = false;
+        proc client mailbox<Msg> {
+            send to server: Msg::Ping;
+            receive {
+                Msg::Pong => { store done = true; }
+                Msg::Ping => {}
+            }
+        }
+        proc server mailbox<Msg> {
+            receive {
+                Msg::Ping => { send to client: Msg::Pong; }
+                Msg::Pong => {}
+            }
+        }
+        property finishes: eventually done;";
+    let mut prog = model(ping_pong);
+    crate::moments::place(&mut prog, crate::moments::Lemmas::Seen);
+    let (found, _) = super::settle("test", std::path::Path::new(""), &prog, &[], Vec::new(), true, false);
+    assert!(
+        found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "finishes" && c.kind == danger_rt::claims::Kind::LeadsTo)),
+        "expected mailbox liveness to prove: {found:?}"
+    );
+
+    // Soundness: if server drops Ping instead of replying Pong, `finishes` must NOT be proved.
+    let broken = "enum Msg { Ping, Pong }
+        shared done: bool = false;
+        proc client mailbox<Msg> {
+            send to server: Msg::Ping;
+            receive {
+                Msg::Pong => { store done = true; }
+                Msg::Ping => {}
+            }
+        }
+        proc server mailbox<Msg> {
+            receive {
+                Msg::Ping => {}
+                Msg::Pong => {}
+            }
+        }
+        property finishes: eventually done;";
+    let mut prog = model(broken);
+    crate::moments::place(&mut prog, crate::moments::Lemmas::Seen);
+    let (found, _) = super::settle("test", std::path::Path::new(""), &prog, &[], Vec::new(), true, false);
+    assert!(
+        !found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "finishes")),
+        "broken mailbox liveness must not be proved: {found:?}"
+    );
+}
+
+#[test]
+fn proves_liveness_beside_weak_rings() {
+    if !live_z3() {
+        return;
+    }
+    // Weak-ordering 2-slot SPSC ring buffer (relaxed slot payload, seqcst head/tail).
+    let spsc_ring = "param ITEMS: u64 = 4;
+        variant short_prod;
+        shared head: u64 = 0;
+        shared tail: u64 = 0;
+        shared slot: [u64; 2] = |_| 0;
+        proc producer {
+            let mut i: u64 = 0;
+            let limit: u64 = if short_prod { 2 } else { ITEMS };
+            while i < limit {
+                loop {
+                    let h = load head;
+                    if i < h + 2 { break; }
+                }
+                let k = (i & 1) as usize;
+                store@relaxed slot[k] = i + 1;
+                store tail = i + 1;
+                i += 1;
+            }
+        }
+        proc consumer {
+            let mut j: u64 = 0;
+            while j < ITEMS {
+                loop {
+                    let t = load tail;
+                    if j < t { break; }
+                }
+                let k = (j & 1) as usize;
+                let _v = load@relaxed slot[k];
+                store head = j + 1;
+                j += 1;
+            }
+        }
+        property consumer_finishes: always eventually consumer[0].done();";
+    let (found, _) = super::settle("spsc_ring", std::path::Path::new(""), &model(spsc_ring), &[], Vec::new(), true, false);
+    assert!(
+        found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "consumer_finishes" && c.kind == danger_rt::claims::Kind::LeadsTo)),
+        "expected weak-ordering ring liveness to prove: {found:?}"
+    );
+    let (found_bad, _) = super::settle("spsc_ring", std::path::Path::new(""), &model(spsc_ring), &["short_prod".to_owned()], Vec::new(), true, false);
+    assert!(
+        !found_bad.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "consumer_finishes")),
+        "broken weak-ordering ring must not be proved: {found_bad:?}"
+    );
+}
+
+#[test]
+fn proves_liveness_beside_mailbox_ring() {
+    if !live_z3() {
+        return;
+    }
+    // Multi-hop mailbox ring (N=3) with positive proof and broken variant.
+    let ring_mail = "enum Msg { Token }
+        shared done: bool = false;
+        variant drop_token;
+        proc n0 mailbox<Msg> {
+            send to n2: Msg::Token;
+            receive { Msg::Token => { store done = true; } }
+        }
+        proc n2 mailbox<Msg> {
+            receive { Msg::Token => { send to n1: Msg::Token; } }
+        }
+        proc n1 mailbox<Msg> {
+            receive {
+                Msg::Token => {
+                    if !drop_token {
+                        send to n0: Msg::Token;
+                    }
+                }
+            }
+        }
+        lemma hop1: !n0.started() || n2.at(\"send to n1 : Msg::Token\") || n2.done() || waiting(Msg::Token to n2) > 0;
+        lemma hop2: !n2.done() || n1.at(\"send to n0 : Msg::Token\") || n1.done() || waiting(Msg::Token to n1) > 0;
+        lemma hop3: drop_token || !n1.done() || n0.at(\"store done = true\") || n0.done() || waiting(Msg::Token to n0) > 0;
+        lemma done_when_n0_done: !n0.done() || done;
+        property finishes: eventually done;";
+    let mut prog = model(ring_mail);
+    crate::moments::place(&mut prog, crate::moments::Lemmas::Seen);
+    let (found, _) = super::settle("ring_mail", std::path::Path::new(""), &prog, &[], Vec::new(), true, false);
+    assert!(
+        found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "finishes" && c.kind == danger_rt::claims::Kind::LeadsTo)),
+        "expected 3-node mailbox ring liveness to prove: {found:?}"
+    );
+    let (found_bad, _) = super::settle("ring_mail", std::path::Path::new(""), &prog, &["drop_token".to_owned()], Vec::new(), true, false);
+    assert!(
+        !found_bad.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "finishes")),
+        "broken 3-node mailbox ring must not be proved: {found_bad:?}"
+    );
+}

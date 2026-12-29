@@ -548,7 +548,7 @@ pub enum Source {
     Timed(Vec<Fact>),
     /// These, plain ones, and what the witnesses say, for a promise with no bound. The attempt also looks
     /// for a measure of what is left to do.
-    Eventual(Vec<Fact>),
+    Eventual { facts: Vec<Fact>, lean: bool },
     /// These, plain ones, and what the witnesses in the system say. The attempt also decides the
     /// claims that every program makes, for at most this many processes in each set.
     /// Last come the plain guesses that a [`Source::Sifted`] attempt over the same model proved, if one did.
@@ -570,7 +570,7 @@ impl Source {
             Source::Timed(_) => "with a deadline",
             Source::Sifted => "at the guesses alone",
             Source::Witnessed(..) => "at the built-in claims",
-            Source::Eventual(_) => "at an answer",
+            Source::Eventual { .. } => "at an answer",
             Source::Measured { .. } => "with facts read off runs",
             Source::Search => "worked back from the claims",
         }
@@ -783,7 +783,7 @@ impl Search<'_, '_> {
                 self.sift(&mut pool, overflow, 0)?;
                 return Ok(Outcome { failures, helpers: pool, open: BTreeSet::new(), facts: None, builtins: Vec::new() });
             }
-            Source::Witnessed(facts, ..) | Source::Eventual(facts) => {
+            Source::Witnessed(facts, ..) | Source::Eventual { facts, lean: false } => {
                 let (most, sifted) = match &plan.source {
                     Source::Witnessed(_, most, sifted) => (*most, sifted.as_ref()),
                     _ => (None, None),
@@ -794,7 +794,7 @@ impl Search<'_, '_> {
                 more.extend(builtin::indexed(&self.terms, system));
                 more.extend(builtin::witnessed(&mut self.terms, system));
                 more.extend(builtin::answered(system));
-                if matches!(plan.source, Source::Eventual(_)) {
+                if matches!(plan.source, Source::Eventual { .. }) {
                     more.extend(builtin::queued(system));
                     more.extend(builtin::due(&self.terms, system));
                     if !mail {
@@ -833,6 +833,14 @@ impl Search<'_, '_> {
                 let all: Option<Vec<String>> = helpers.iter().map(|f| written::fact(&self.terms, system, &self.names, f)).collect();
                 let facts = all.map(|all| Written { all, ..Written::default() });
                 return Ok(Outcome { failures, helpers, open: BTreeSet::new(), facts, builtins: Vec::new() });
+            }
+            Source::Eventual { facts, lean: true } => {
+                let mut pool = builtin::due(&self.terms, system);
+                pool.retain(|g| builtin::telling(system, g, overflow));
+                self.walk(FEW, &mut failures)?;
+                self.unrefuted(&mut pool)?;
+                pool.extend(facts.iter().filter(|f| builtin::fits(system, f)).cloned());
+                pool
             }
             Source::Search => {
                 self.walk(MANY, &mut failures)?;
@@ -889,7 +897,7 @@ impl Search<'_, '_> {
             let reason = "nothing shows that some process can step before the answer".to_owned();
             failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None });
         }
-        if matches!(plan.source, Source::Eventual(_)) && !failures.keys().any(|g| !self.goals[*g].helper) {
+        if matches!(plan.source, Source::Eventual { .. }) && !failures.keys().any(|g| !self.goals[*g].helper) {
             if let Some(reason) = self.eventually(&builtin::Known { pool: &pool, alive: &alive, proving: &proving }, overflow)? {
                 let last = self.goals.iter().rposition(|g| !g.helper).unwrap_or(0);
                 failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None });

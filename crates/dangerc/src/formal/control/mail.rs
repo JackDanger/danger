@@ -378,7 +378,7 @@ impl Mail {
         }
     }
 
-    fn read(&self, world: &World, terms: &mut Terms, state: &State, k: usize, key: &[T]) -> T {
+    pub fn read(&self, world: &World, terms: &mut Terms, state: &State, k: usize, key: &[T]) -> T {
         match state.globals[&self.name(world, k)] {
             Val::Map(map) => {
                 let key: Vec<T> = self.tracked[k].keep.iter().map(|p| key[*p]).collect();
@@ -1789,6 +1789,31 @@ impl<'w> Eval<'w> {
             }
         }
         Ok(out)
+    }
+
+    /// Whether no message of `family` can match any pattern in `defers`.
+    pub fn never_deferred(&mut self, family: usize, defers: &[Tokens], line: u32) -> bool {
+        if defers.is_empty() {
+            return true;
+        }
+        let world = self.world;
+        let f = &world.mail.families[family];
+        let key: Vec<T> = sorts(world, f).into_iter().map(|s| self.terms.fresh("any message", Sort::Scalar(s))).collect();
+        let mut parts = key[HEADER..].iter().copied();
+        let mut values = Vec::new();
+        for (_, ty) in &f.fields {
+            let Ok(v) = self.unflatten(ty, &mut parts, line) else { return false };
+            values.push(v);
+        }
+        let message = self.message(f, values);
+        let mut deferred = Vec::new();
+        for defer in defers {
+            let Ok(pattern) = message_pattern(defer, line) else { return false };
+            let Ok(fits) = self.fits(&pattern, &message, &mut BTreeMap::new(), line) else { return false };
+            deferred.push(fits);
+        }
+        let deferred = self.terms.or(&deferred);
+        self.terms.as_bool(deferred) == Some(false)
     }
 
     fn message(&mut self, f: &Family, values: Vec<Val>) -> Val {

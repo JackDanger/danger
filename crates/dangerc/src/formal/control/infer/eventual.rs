@@ -12,8 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use super::super::eval::State;
-use super::super::facts::{reads, unknown, view, Shape, View};
+use super::super::facts::{view, Shape, View};
 use super::super::saved::run::leaves;
 use super::super::saved::written::hidden;
 use super::super::solver::{Halt, Verdict};
@@ -220,6 +219,11 @@ impl Search<'_, '_> {
                     Falls::Always => return Ok(None),
                     Falls::NoHelper => {
                         last = "nothing shows that some process can go on that brings the answer nearer".to_owned();
+                        for h in &helpers {
+                            if h.atoms.is_empty() && !groups[h.group].atoms.is_empty() {
+                                refuted.helpers.insert((h.group, Vec::new()));
+                            }
+                        }
                         break;
                     }
                     Falls::Lost { why, levels: grows, helpers: stops } => {
@@ -242,10 +246,16 @@ impl Search<'_, '_> {
         mine.extend(system.state.slots.iter().flat_map(|s| [s.index, s.exists]));
         let mut out = Vec::new();
         for slot in 0..system.state.slots.len() {
+            let set = system.state.slots[slot].set;
             let mut any = Vec::new();
             for stop in system.stops.iter().filter(|s| s.slot == slot) {
-                // What a step draws may differ from one moment to the next.
-                if self.terms.constants(&[stop.enabled]).iter().all(|t| mine.contains(t)) {
+                let location = &system.locations[set][stop.from];
+                if let Some((defers, timeout)) = location.receive() {
+                    let ready = self.receive_able(slot, defers, timeout, location.line);
+                    let parts: Vec<T> = stop.here.iter().copied().chain([ready]).collect();
+                    any.push(self.terms.and(&parts));
+                } else if self.terms.constants(&[stop.enabled]).iter().all(|t| mine.contains(t)) {
+                    // What a step draws may differ from one moment to the next.
                     let parts: Vec<T> = stop.here.iter().copied().chain([stop.enabled]).collect();
                     any.push(self.terms.and(&parts));
                 }
@@ -253,6 +263,38 @@ impl Search<'_, '_> {
             out.push(self.terms.or(&any));
         }
         out
+    }
+
+    /// Whether the process in `slot` can take a `receive` step in the current state: always when
+    /// it has a timeout, otherwise when a non-deferred message family has a waiting message for it.
+    fn receive_able(&mut self, slot: usize, defers: &[crate::ast::Tokens], timeout: bool, line: u32) -> T {
+        if timeout {
+            return self.terms.bool(true);
+        }
+        let system = self.system;
+        let (set, me) = (system.state.slots[slot].set, system.state.slots[slot].index);
+        let zero = self.terms.bv(64, 0);
+        let mut ready = Vec::new();
+        for (family, _) in system.world.mail.families.iter().enumerate().filter(|(_, f)| f.to == set) {
+            if !defers.is_empty() {
+                let mut e = super::super::eval::Eval::new(&system.world, &mut self.terms, system.state.clone());
+                if !e.never_deferred(family, defers, line) {
+                    continue;
+                }
+            }
+            let total = system
+                .world
+                .mail
+                .tracked
+                .iter()
+                .position(|t| (t.family, t.seen, t.keep.as_slice()) == (family, super::super::mail::Seen::Waiting, &[0]));
+            if let Some(total) = total {
+                let all = system.world.mail.read(&system.world, &mut self.terms, &system.state, total, &[me]);
+                let empty = self.terms.eq(all, zero);
+                ready.push(self.terms.not(empty));
+            }
+        }
+        self.terms.or(&ready)
     }
 
     /// The groups, with the comparisons that tell their processes apart, and the words that may count
@@ -275,6 +317,18 @@ impl Search<'_, '_> {
         let mut shared: Vec<(T, Shape)> = state.globals.iter().filter(|(n, _)| !hidden(system, n) && plain(n)).map(|(_, l)| *l).collect();
         let shaped = |terms: &super::Terms, t: T| (t, Shape::Int(terms.width(t), false));
         shared.extend(system.params.iter().filter(|(n, ..)| n != super::super::response::ME).map(|p| shaped(&self.terms, p.1)));
+        for family in 0..system.world.mail.families.len() {
+            let total = system
+                .world
+                .mail
+                .tracked
+                .iter()
+                .position(|t| (t.family, t.seen, t.keep.as_slice()) == (family, super::super::mail::Seen::Waiting, &[]));
+            if let Some(total) = total {
+                let count = system.world.mail.read(&system.world, &mut self.terms, &system.state, total, &[]);
+                shared.push((count, Shape::Int(64, false)));
+            }
+        }
         // The processes that there is one of say as much to the others as shared state does.
         let single: Vec<usize> = groups.iter().filter(|g| g.slots.len() == 1).map(|g| g.slots[0]).collect();
         let own: Vec<Vec<(T, Shape)>> = (0..state.slots.len()).map(|k| self.own(&state, k)).collect();
@@ -329,6 +383,28 @@ impl Search<'_, '_> {
                     }
                 }
             }
+            for (family, _) in system.world.mail.families.iter().enumerate().filter(|(_, f)| f.to == group.set) {
+                let total = system
+                    .world
+                    .mail
+                    .tracked
+                    .iter()
+                    .position(|t| (t.family, t.seen, t.keep.as_slice()) == (family, super::super::mail::Seen::Waiting, &[0]));
+                if let Some(total) = total {
+                    let zero = self.terms.bv(64, 0);
+                    let has: Vec<T> = group
+                        .slots
+                        .iter()
+                        .map(|k| {
+                            let me = system.state.slots[*k].index;
+                            let count = system.world.mail.read(&system.world, &mut self.terms, &system.state, total, &[me]);
+                            let empty = self.terms.eq(count, zero);
+                            self.terms.not(empty)
+                        })
+                        .collect();
+                    group.atoms.push(has);
+                }
+            }
         }
         (groups, words)
     }
@@ -337,7 +413,9 @@ impl Search<'_, '_> {
     /// name.
     fn own(&mut self, state: &View, k: usize) -> Vec<(T, Shape)> {
         let index = self.system.state.slots[k].index;
-        let locals = state.slots[k].locals.iter().filter(|(n, l)| !n.starts_with("__") && !n.contains(".unwrap") && l.0 != index);
+        let locals = state.slots[k].locals.iter().filter(|(n, l)| {
+            !n.starts_with("__") && (!n.contains(".unwrap") || l.1 == Shape::Bool) && l.0 != index
+        });
         let mut out: Vec<(T, Shape)> = locals.map(|(_, l)| *l).collect();
         let named = self.system.world.procs[self.system.state.slots[k].set].domain.is_some();
         let mut at: Vec<T> = out.iter().filter(|(_, s)| *s == Shape::Int(64, false)).map(|(t, _)| *t).collect();
@@ -360,14 +438,11 @@ impl Search<'_, '_> {
         let now = view(&self.terms, &system.state);
         let Some(due) = now.globals.get(LATE).map(|l| l.0) else { return Ok(None) };
         let every = || system.transitions.iter().chain(&system.mirrored);
-        let states: Vec<&State> = std::iter::once(&system.init).chain(every().map(|s| &s.next)).collect();
-        let unknown = unknown(&self.terms, &system.state, &states);
         let terms = &self.terms;
         let vars = leaves(&now, &now, &system.state);
         let first = leaves(&now, &view(terms, &system.init), &system.init);
         let steps: Vec<(&Transition, Vec<Option<T>>)> = every().map(|s| (s, leaves(&now, &view(terms, &s.next), &s.next))).collect();
-        let blind = steps.iter().any(|(s, _)| s.when.iter().any(|t| reads(terms, *t, &unknown))) || system.start_drawn;
-        if blind {
+        if system.start_drawn {
             return Ok(None);
         }
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -432,14 +507,19 @@ impl Search<'_, '_> {
             if system.start_sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut memo, &mut pick) == 1) {
                 continue;
             }
-            let start: Vec<Option<Value>> = first.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut pick))).collect();
+            let mut zero = |sort: Sort| match sort {
+                Sort::Scalar(_) => Value::Word(0),
+                Sort::Array(_) => Value::Words(Arc::default(), 0),
+                Sort::Map(_) => Value::Table(Arc::default(), 0),
+            };
+            let start: Vec<Option<Value>> = first.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut zero))).collect();
             let show = |state: &[Option<Value>], memo: &mut Memo| {
                 memo.clear();
                 fixed.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
                 vars.iter().zip(state).filter_map(|(var, v)| Some(((*var)?, v.clone()?))).for_each(|(t, v)| memo.put(t, v));
             };
             show(&start, &mut memo);
-            if system.shape.iter().any(|t| terms.word(*t, &mut memo, &mut pick) == 0) {
+            if system.shape.iter().any(|t| terms.word(*t, &mut memo, &mut zero) == 0) {
                 continue;
             }
             // The number of a state among those of the sample, if an answer is due there.
@@ -472,6 +552,36 @@ impl Search<'_, '_> {
                 show(&state, &mut memo);
                 let mark = memo.mark();
                 for (step, after) in &steps {
+                    if step.arrival.is_some() {
+                        let arrivals = super::messages::arrivals(step, system, &memo, terms);
+                        for arrival in arrivals {
+                            memo.back(mark);
+                            for (t, v) in arrival {
+                                memo.put(t, Value::Word(v));
+                            }
+                            let mut choose = |s: Sort| pick(s);
+                            let runs = step.when.iter().all(|t| terms.word(*t, &mut memo, &mut choose) == 1)
+                                && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut memo, &mut choose) == 1);
+                            if runs {
+                                let next: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut choose))).collect();
+                                let to = match seen.get(&next) {
+                                    Some(to) => *to,
+                                    None => {
+                                        let mut there = Memo::new(terms.len());
+                                        show(&next, &mut there);
+                                        let to = keep(&mut out, &mut there, &mut choose);
+                                        seen.insert(next.clone(), to);
+                                        queue.push_back(next);
+                                        to
+                                    }
+                                };
+                                if let (Some(from), Some(to)) = (from, to) {
+                                    out.edges.push(Edge { from, to, slot: step.slot });
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     for _ in 0..DRAWS {
                         memo.back(mark);
                         let mut drew = false;
@@ -628,8 +738,9 @@ impl Search<'_, '_> {
             pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
             wanted.retain(|(_, t)| self.terms.as_bool(*t) != Some(true));
             let roots: Vec<T> = given.iter().copied().chain(wanted.iter().map(|w| w.1)).collect();
-            given.extend(self.around(&system.state, None, known, &roots, overflow, &mut Keys::new())?);
-            given.extend(self.holds(&step.next, known, &roots)?);
+            let mover = system.stops.iter().find(|s| (s.slot, s.from) == (step.slot, step.from));
+            given.extend(self.around(&system.state, mover, known, &roots, overflow, &mut Keys::new())?);
+            given.extend(self.around(&step.next, None, known, &roots, overflow, &mut Keys::new())?);
             let (about, wanted): (Vec<About>, Vec<T>) = wanted.into_iter().unzip();
             let wanted: Vec<(usize, T)> = wanted.into_iter().enumerate().collect();
             let mut z3 = self.solver()?;
