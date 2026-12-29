@@ -139,10 +139,10 @@ pub struct Audit {
     long: bool,
 }
 
-/// How long an unoptimized checker may run, which is about as long as the optimizer takes. That is a
-/// few times as long as the build without it took, and never less than this.
+/// How long an unoptimized checker may run, which is about as long as the optimizer takes. That is
+/// eight times as long as the build without it took, and never less than this.
 const SOON: Duration = Duration::from_millis(1500);
-const OPTIMIZING: u32 = 3;
+const OPTIMIZING: u32 = 8;
 /// A quick audit is bounded by its states.
 const UNBOUNDED: Duration = Duration::from_secs(600);
 
@@ -519,7 +519,7 @@ fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -
     write_if_changed(&src.join("check.rs"), checker)?;
     let target = source.home.work.join("danger-build");
     let (runtime, shared, text) = (source.home.runtime(), source.home.shared(), src.join("check.rs"));
-    let made = if plain { quick::Made::Plain } else { quick::Made::Fast };
+    let made = if plain { quick::Made::Draft } else { quick::Made::Fast };
     let direct = quick::Quick { made, runtime: &runtime, shared: &shared, target: &target, source: &text, name: &bin, variants };
     if let quick::Built::Checker(binary, _) = direct.build() {
         return Ok(binary);

@@ -179,6 +179,10 @@ Where one does not hold yet, the gap is a request below.
   file. Done when a test holds every order of the model options and an unknown one is called unknown.
 - **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims
   does not finish in 2M states. Done when it finishes in minutes: the liveness benchmark beside the safety ones.
+- **Build an optimized audit checker only when it pays.** `danger audit` gives an unoptimized checker as
+  long as the optimizer would take, then stops it and starts over. The optimizer costs 7 to 18 s of
+  processor time, and saved 1 to 11 s on six of the examples. Done when an audit starts over only
+  if it ends sooner for it.
 
 ### Prover
 

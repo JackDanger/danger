@@ -9,12 +9,19 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use super::audit::{Audited, Cell};
 use super::{Invariant, LeadsTo, Model, Options, Refinement, Status};
 use crate::claims::Kind;
 use crate::Oracle;
 
 /// A state whose type only its model knows.
 pub struct State(Box<dyn Held>);
+
+/// SAFETY: only [`audit`] shares a state between threads, and it asks that the model's own state is
+/// `Send` and `Sync`.
+unsafe impl Send for State {}
+/// SAFETY: see above.
+unsafe impl Sync for State {}
 
 trait Held {
     fn copy(&self) -> Box<dyn Held>;
@@ -368,4 +375,156 @@ pub fn check<M: Model<State: 'static> + 'static>(name: &str, options: Options) {
 #[inline(never)]
 fn explore(name: &str, options: Options) {
     super::check::<Named>(name, options);
+}
+
+/// [`Audited`] as a table of functions.
+trait AuditTable: Sync {
+    fn breaks(&self) -> u32;
+    fn claim(&self, number: u32) -> Option<&'static str>;
+    fn weaker(&self, number: u32) -> Option<u64>;
+    fn view(&self, s: &State, pid: usize, h: &mut dyn Hasher) -> Option<()>;
+    fn place(&self, s: &State, pid: usize, h: &mut dyn Hasher);
+    fn retry(&self, s: &State, pid: usize) -> u32;
+    fn memory(&self, s: &State, h: &mut dyn Hasher);
+    fn mail(&self, s: &State, h: &mut dyn Hasher);
+    fn labels(&self, s: &State, pid: usize) -> u64;
+    fn bytes(&self, s: &State) -> usize;
+    fn label_names(&self, pid: usize) -> Vec<&'static str>;
+    fn cells(&self, s: &State) -> Vec<Cell>;
+    fn values(&self, s: &State, out: &mut Vec<i64>);
+    fn params(&self) -> Vec<(&'static str, &'static str, i64)>;
+}
+
+impl<M: Audited<State: 'static>> AuditTable for Of<M> {
+    fn breaks(&self) -> u32 {
+        M::breaks()
+    }
+
+    fn claim(&self, number: u32) -> Option<&'static str> {
+        M::claim(number)
+    }
+
+    fn weaker(&self, number: u32) -> Option<u64> {
+        M::weaker(number)
+    }
+
+    fn view(&self, s: &State, pid: usize, mut h: &mut dyn Hasher) -> Option<()> {
+        M::view(s.get(), pid, &mut h)
+    }
+
+    fn place(&self, s: &State, pid: usize, mut h: &mut dyn Hasher) {
+        M::place(s.get(), pid, &mut h);
+    }
+
+    fn retry(&self, s: &State, pid: usize) -> u32 {
+        M::retry(s.get(), pid)
+    }
+
+    fn memory(&self, s: &State, mut h: &mut dyn Hasher) {
+        M::memory(s.get(), &mut h);
+    }
+
+    fn mail(&self, s: &State, mut h: &mut dyn Hasher) {
+        M::mail(s.get(), &mut h);
+    }
+
+    fn labels(&self, s: &State, pid: usize) -> u64 {
+        M::labels(s.get(), pid)
+    }
+
+    fn bytes(&self, s: &State) -> usize {
+        M::bytes(s.get())
+    }
+
+    fn label_names(&self, pid: usize) -> Vec<&'static str> {
+        M::label_names(pid)
+    }
+
+    fn cells(&self, s: &State) -> Vec<Cell> {
+        M::cells(s.get())
+    }
+
+    fn values(&self, s: &State, out: &mut Vec<i64>) {
+        M::values(s.get(), out);
+    }
+
+    fn params(&self) -> Vec<(&'static str, &'static str, i64)> {
+        M::params()
+    }
+}
+
+static AUDIT: OnceLock<&'static dyn AuditTable> = OnceLock::new();
+
+fn audited() -> &'static dyn AuditTable {
+    *AUDIT.get().expect("`audit` names the model first")
+}
+
+impl Audited for Named {
+    fn breaks() -> u32 {
+        audited().breaks()
+    }
+
+    fn claim(number: u32) -> Option<&'static str> {
+        audited().claim(number)
+    }
+
+    fn weaker(number: u32) -> Option<u64> {
+        audited().weaker(number)
+    }
+
+    fn view<H: Hasher>(s: &State, pid: usize, h: &mut H) -> Option<()> {
+        audited().view(s, pid, h)
+    }
+
+    fn place<H: Hasher>(s: &State, pid: usize, h: &mut H) {
+        audited().place(s, pid, h);
+    }
+
+    fn retry(s: &State, pid: usize) -> u32 {
+        audited().retry(s, pid)
+    }
+
+    fn memory<H: Hasher>(s: &State, h: &mut H) {
+        audited().memory(s, h);
+    }
+
+    fn mail<H: Hasher>(s: &State, h: &mut H) {
+        audited().mail(s, h);
+    }
+
+    fn labels(s: &State, pid: usize) -> u64 {
+        audited().labels(s, pid)
+    }
+
+    fn bytes(s: &State) -> usize {
+        audited().bytes(s)
+    }
+
+    fn label_names(pid: usize) -> Vec<&'static str> {
+        audited().label_names(pid)
+    }
+
+    fn cells(s: &State) -> Vec<Cell> {
+        audited().cells(s)
+    }
+
+    fn values(s: &State, out: &mut Vec<i64>) {
+        audited().values(s, out);
+    }
+
+    fn params() -> Vec<(&'static str, &'static str, i64)> {
+        audited().params()
+    }
+}
+
+/// [`super::audit::run`] with the explorer that this crate already holds.
+pub fn audit<M: Audited<State: Send + Sync + 'static> + 'static>() {
+    let _ = TABLE.set(&Of::<M>(PhantomData));
+    let _ = AUDIT.set(&Of::<M>(PhantomData));
+    explore_breaks();
+}
+
+#[inline(never)]
+fn explore_breaks() {
+    super::audit::run::<Named>();
 }

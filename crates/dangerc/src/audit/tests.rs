@@ -72,7 +72,7 @@ fn agrees(name: &str, text: &str) -> Vec<Finding> {
             "{ static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); number == *ON.get_or_init(|| std::env::var(\"DANGER_BREAK\").unwrap().parse().unwrap()) }",
         )
         .replace("danger_rt::audit::turned(number)", "__danger_broken(number)")
-        .replace("danger_rt::audit::run::<__TheModel>();", &format!("danger_rt::check::<__TheModel>(\"{name}\", danger_rt::Options::from_args())"));
+        .replace("__audit::<__TheModel>();", &format!("__check::<__TheModel>(\"{name}\", danger_rt::Options::from_args())"));
     let dir = source.crate_dir.join("ordinary");
     std::fs::create_dir_all(&dir).unwrap();
     let ordinary = Source::load(&source.file).map(|s| Source { crate_dir: dir, stem: format!("{name}_ordinary"), ..s }).unwrap();

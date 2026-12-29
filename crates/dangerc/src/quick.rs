@@ -28,8 +28,6 @@ const SHARED: u64 = 1 << 30;
 pub(crate) enum Made {
     /// Unoptimized, with the explorer that the runtime holds.
     Draft,
-    /// Unoptimized, with an explorer of its own.
-    Plain,
     /// Optimized, with an explorer of its own. Takes several times longer to build.
     Fast,
 }
@@ -160,7 +158,6 @@ impl Quick<'_> {
     fn options(&self) -> &'static [&'static str] {
         match self.made {
             Made::Draft => &["--cfg", "danger_quick"],
-            Made::Plain => &[],
             Made::Fast => &["-C", "opt-level=3"],
         }
     }
