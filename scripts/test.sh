@@ -1,16 +1,53 @@
 #!/usr/bin/env bash
 # Runs every test that `cargo test` runs, with the parts of scripts/test-part.sh side by side.
 # Prints a line for each part, and the whole output of a part that fails.
+# A part that passed with exactly these files, tools and settings is not run again. `--again` runs all.
 set -euo pipefail
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
-cargo test --quiet --manifest-path "$root/Cargo.toml" --workspace --no-run
+again=${1:-}
+[[ -z $again || $again == --again ]] || { echo "usage: scripts/test.sh [--again]" >&2; exit 2; }
+parts=(prover soundness units long saved rest)
+passed=${CARGO_TARGET_DIR:-$root/target}/passed-parts
 out=$(mktemp -d)
-trap 'rm -f -- "$out"/*.txt; rmdir -- "$out"' EXIT
+trap 'rm -f -- "$out"/*; rmdir -- "$out"' EXIT
+
+# Prints a line for each part: its name, and a hash of all that its result may depend on.
+inputs() {
+    local all tools rattle top part of
+    mapfile -t top < <(git -C "$root" ls-tree --name-only HEAD | grep -vx rattle)
+    all=$(git -C "$root" ls-files -z -co --exclude-standard --deduplicate -- "${top[@]}" |
+        (command cd "$root" && xargs -0 sha256sum 2>&1) || true)
+    tools=$(rustc -vV; "${DANGER_Z3:-z3}" --version 2>&1 || true; go version 2>&1 || true
+        env | grep -E '^(DANGER_|RATTLE|RUST|CARGO_(PROFILE|BUILD|ENCODED))' | grep -v '^RUST_TEST_THREADS=' | sort || true)
+    rattle=$(git -C "$root" rev-parse HEAD:rattle; git -C "$root" diff HEAD -- rattle; git -C "$root" ls-files -o --exclude-standard -- rattle; ls -l "$root/rattle/rattle/build" 2>&1 || true)
+    for part in "${parts[@]}"; do
+        # A test file matters to the part that runs it, and what the compiler port holds to two parts.
+        of=$all
+        case $part in
+            prover | soundness | units) of=$(grep -vE '  crates/dangerc/tests/[a-z_]+\.rs$' <<<"$all") ;;
+            saved) of=$(grep -vE '  crates/dangerc/tests/[a-z_]+\.rs$' <<<"$all"; grep -E '/tests/saved\.rs$' <<<"$all") ;;
+        esac
+        case $part in units | rest) of+=$rattle ;; esac
+        echo "$part $(printf '%s\n' "$of" "$tools" | sha256sum | cut -d' ' -f1)"
+    done
+}
+
+inputs >"$out/before"
+run=()
+for part in "${parts[@]}"; do
+    if [[ -z $again && -f $passed ]] && grep -qxFf <(grep "^$part " "$out/before") "$passed"; then
+        echo "$part: ok, nothing that it depends on has changed since it passed"
+    else
+        run+=("$part")
+    fi
+done
+((${#run[@]})) || exit 0
+
+cargo test --quiet --manifest-path "$root/Cargo.toml" --workspace --no-run
 cores=$(getconf _NPROCESSORS_ONLN)
 export RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(((cores + 1) / 2))}
-parts=(prover soundness units long saved rest)
 pids=()
-for part in "${parts[@]}"; do
+for part in "${run[@]}"; do
     (
         SECONDS=0
         code=0
@@ -22,7 +59,15 @@ for part in "${parts[@]}"; do
     pids+=($!)
 done
 failed=0
+good=()
 for k in "${!pids[@]}"; do
-    wait "${pids[$k]}" || { failed=1; cat "$out/${parts[$k]}.txt"; }
+    if wait "${pids[$k]}"; then good+=("${run[$k]}"); else failed=1; cat "$out/${run[$k]}.txt"; fi
 done
+# What was edited while the tests ran may not be what they tested.
+inputs >"$out/after"
+touch "$passed"
+for part in "${good[@]}"; do
+    grep -xFf <(grep "^$part " "$out/before") "$out/after" >>"$passed" || true
+done
+tail -n 200 "$passed" >"$out/kept" && cp -- "$out/kept" "$passed"
 exit "$failed"

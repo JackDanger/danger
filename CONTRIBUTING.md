@@ -27,7 +27,8 @@ scripts/test.sh
 ```
 
 `scripts/test.sh` runs what `cargo test` runs, with its parts side by side, and prints only what
-fails. It needs `z3` and `go` on `PATH`. While you work on one thing, ask for less:
+fails. It needs `z3` and `go` on `PATH`. A part that already passed with the same files, tools and
+settings is not run again, unless you ask with `--again`. While you work on one thing, ask for less:
 
 | You changed | Run |
 |---|---|
