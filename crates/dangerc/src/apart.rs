@@ -1,7 +1,7 @@
 //! Warns of `aux` code behind a lock that a claim takes to be one step with the lock's block.
 use std::collections::BTreeSet;
 
-use crate::ast::{Program, Rhs, Stmt, StmtKind, Tokens};
+use crate::ast::{Program, Rhs, Stmt, StmtKind, Temporal, Tokens};
 use crate::lexer::Token;
 use crate::rename::group_end;
 
@@ -34,9 +34,52 @@ pub fn warnings(program: &Program) -> Vec<(u32, String)> {
     for p in &program.procs {
         finder.block(&p.body, Vec::new());
     }
+    vacuous_claims(program, &mut finder.found);
     finder.found.sort();
     finder.found.dedup();
     finder.found
+}
+
+fn unwrapped(mut tokens: &[Token]) -> &[Token] {
+    while tokens.len() >= 2 && tokens[0].is("(") && tokens[tokens.len() - 1].is(")") && group_end(tokens, 0) == tokens.len() {
+        tokens = &tokens[1..tokens.len() - 1];
+    }
+    tokens
+}
+
+fn is_trivially_true(tokens: &[Token]) -> bool {
+    let tokens = unwrapped(tokens);
+    matches!(tokens, [t] if t.is("true"))
+        || matches!(tokens, [a, eq, b] if eq.is("==") && a.is_ident() && b.is_ident() && a.text == b.text)
+}
+
+fn is_trivially_false(tokens: &[Token]) -> bool {
+    matches!(unwrapped(tokens), [t] if t.is("false"))
+}
+
+/// Warns on trivially true or vacuously satisfied claims (inspired by `apenugon/maraca`, Apache-2.0).
+fn vacuous_claims(program: &Program, out: &mut Vec<(u32, String)>) {
+    for c in program.invariants.iter().chain(&program.transitions).chain(&program.lemmas) {
+        if is_trivially_true(&c.expr) {
+            let line = c.expr.first().map_or(1, |t| t.line);
+            out.push((line, format!("`{}` is vacuously true: it holds of every state and tests nothing", c.name)));
+        }
+    }
+    for p in &program.properties {
+        let vacuous = match &p.formula {
+            Temporal::LeadsTo { p: lhs, q: rhs } => is_trivially_false(lhs) || is_trivially_true(rhs),
+            Temporal::Eventually { p: inner } | Temporal::AlwaysEventually { p: inner } | Temporal::EventuallyAlways { p: inner } => is_trivially_true(inner),
+            Temporal::Within { formula, .. } => match &**formula {
+                Temporal::LeadsTo { p: lhs, q: rhs } => is_trivially_false(lhs) || is_trivially_true(rhs),
+                Temporal::Eventually { p: inner } | Temporal::AlwaysEventually { p: inner } | Temporal::EventuallyAlways { p: inner } => is_trivially_true(inner),
+                _ => false,
+            },
+        };
+        if vacuous {
+            let line = p.formula.parts().first().and_then(|t| t.first()).map_or(1, |t| t.line);
+            out.push((line, format!("`{}` is vacuously true: it tests nothing", p.name)));
+        }
+    }
 }
 
 /// Whether the claim reads the global `name`, now or as `old.name`.
@@ -161,5 +204,14 @@ mod tests {
             assert!(warned(body, claim).is_empty(), "{body}");
         }
         assert!(warned("lock g = m { *g += 1; }\naux { ghost += 1; }", "invariant small: ghost < 9;").is_empty());
+    }
+
+    #[test]
+    fn vacuous_claims_are_warned() {
+        let found = warned("store x = 1;", "invariant always_ok: true;\ninvariant refl: x == x;\nproperty dead: false leads_to x == 1;\nproperty real: eventually x == 1;");
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().any(|(_, m)| m.contains("`always_ok` is vacuously true")), "{found:?}");
+        assert!(found.iter().any(|(_, m)| m.contains("`refl` is vacuously true")), "{found:?}");
+        assert!(found.iter().any(|(_, m)| m.contains("`dead` is vacuously true")), "{found:?}");
     }
 }

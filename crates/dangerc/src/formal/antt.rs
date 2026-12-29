@@ -49,6 +49,47 @@ impl Checks {
                 return findings;
             }
         };
+        if let Some(ref dir) = project {
+            if let Ok(audit) = audit_project(dir) {
+                if audit.clean() {
+                    findings.push(Finding::info(
+                        module,
+                        "antt-audit",
+                        None,
+                        format!(
+                            "AnTT static audit: {} file(s) under {}, 0 axioms, 0 proof holes, 0 unproved markers",
+                            audit.files,
+                            dir.display()
+                        ),
+                    ));
+                } else {
+                    for (file, line) in &audit.axioms {
+                        findings.push(Finding::error(
+                            module,
+                            "antt-audit",
+                            Some(*line),
+                            format!("AnTT static audit: admitted `axiom` in {}:{}", file.display(), line),
+                        ));
+                    }
+                    for (file, line) in &audit.holes {
+                        findings.push(Finding::error(
+                            module,
+                            "antt-audit",
+                            Some(*line),
+                            format!("AnTT static audit: `?` proof hole in {}:{}", file.display(), line),
+                        ));
+                    }
+                    for (file, line) in &audit.unproved {
+                        findings.push(Finding::error(
+                            module,
+                            "antt-audit",
+                            Some(*line),
+                            format!("AnTT static audit: unproved marker in {}:{}", file.display(), line),
+                        ));
+                    }
+                }
+            }
+        }
         self.selections.insert(path.to_owned(), project.clone());
         let checker = if let Some(ref c) = self.checker {
             c.clone()
@@ -392,5 +433,136 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Static zero-trust audit of `.antt` project files for admitted axioms, `?` proof holes,
+/// and `unproved` markers (adapted from `apenugon/maraca`, Apache-2.0).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StaticAudit {
+    pub files: usize,
+    pub axioms: Vec<(PathBuf, u32)>,
+    pub holes: Vec<(PathBuf, u32)>,
+    pub unproved: Vec<(PathBuf, u32)>,
+}
+
+impl StaticAudit {
+    pub(crate) fn clean(&self) -> bool {
+        self.axioms.is_empty() && self.holes.is_empty() && self.unproved.is_empty()
+    }
+}
+
+fn audit_project(dir: &Path) -> Result<StaticAudit, String> {
+    let project = Project::read(dir)?;
+    let mut audit = StaticAudit::default();
+    for (rel, bytes) in &project.files {
+        audit.files += 1;
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            audit_antt_text(rel, text, &mut audit);
+        }
+    }
+    Ok(audit)
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(word) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after = abs + wlen;
+        let after_ok = after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + wlen;
+    }
+    false
+}
+
+fn is_hole_line(stripped: &str) -> bool {
+    for (i, c) in stripped.char_indices() {
+        if c != '?' {
+            continue;
+        }
+        let before_ok = stripped[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ';' | '='));
+        let after_ok = stripped[i + c.len_utf8()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';'));
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn audit_antt_text(rel: &Path, text: &str, out: &mut StaticAudit) {
+    let mut block_depth = 0usize;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let mut stripped = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if block_depth == 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'-' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if block_depth > 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'}' {
+                block_depth -= 1;
+                i += 2;
+                continue;
+            }
+            if block_depth == 0 {
+                stripped.push(bytes[i] as char);
+            }
+            i += 1;
+        }
+        if has_word(&stripped, "axiom") {
+            out.axioms.push((rel.to_path_buf(), line_no));
+        }
+        if is_hole_line(&stripped) {
+            out.holes.push((rel.to_path_buf(), line_no));
+        }
+        if has_word(&stripped, "unproved") || stripped.contains("proved = False") {
+            out.unproved.push((rel.to_path_buf(), line_no));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_audit_detects_axioms_holes_and_unproved_ignoring_comments() {
+        let mut audit = StaticAudit::default();
+        let src = "\
+-- axiom in a comment should be ignored
+{- ? and unproved in a block comment -}
+pub axioms_count : Nat = 0
+axiom bad_assumption : Bool
+pub thm : Bool = ?
+-- proved = False in comment
+unproved
+";
+        audit_antt_text(Path::new("Test.antt"), src, &mut audit);
+        assert_eq!(audit.axioms, vec![(PathBuf::from("Test.antt"), 4)]);
+        assert_eq!(audit.holes, vec![(PathBuf::from("Test.antt"), 5)]);
+        assert_eq!(audit.unproved, vec![(PathBuf::from("Test.antt"), 7)]);
+        assert!(!audit.clean());
+
+        let mut clean = StaticAudit::default();
+        audit_antt_text(Path::new("Clean.antt"), "pub ok : Bool = true\n", &mut clean);
+        assert!(clean.clean());
     }
 }
