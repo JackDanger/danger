@@ -15,6 +15,7 @@ use super::super::facts::{choices, view, Arith, Atom, Cells, Fact, Leaves, Order
 use super::super::solver::{Alone, number, Halt, Solver, Verdict};
 use super::super::steps::System;
 use super::super::term::{Memo, Set, Terms, Value, T};
+use super::demands::Demand;
 use super::plain::spans;
 use super::relevance::{Kinds, Live};
 use super::rows::Rows;
@@ -315,6 +316,8 @@ struct Clause {
 enum Item {
     Goal(usize),
     Clause(usize),
+    /// That a question about one state is answered.
+    Need(usize),
 }
 
 struct Vocabulary<'v> {
@@ -325,6 +328,8 @@ struct Vocabulary<'v> {
     moduli: Vec<Word>,
     /// The width of each param.
     widths: Vec<u32>,
+    /// The program looks at how far apart two positions are.
+    apart: bool,
 }
 
 impl Family {
@@ -459,9 +464,35 @@ impl Family {
                 }
             }
         }
+        if vocabulary.apart && out.who.len() < 2 {
+            out.distances(own, plain);
+        }
         out.tests.truncate(MOST_ATOMS);
         out.costs.truncate(MOST_ATOMS);
         out
+    }
+
+    /// Compares how far apart two of the first `own` words are with each constant up to `plain`. This is
+    /// no sum, which could wrap where the constant may be any number.
+    fn distances(&mut self, own: usize, plain: usize) {
+        let long = Shape::Int(64, false);
+        for a in 0..own {
+            for b in (0..own).filter(|b| *b != a) {
+                let alike = self.kinds[a].is_some() && self.kinds[a] == self.kinds[b] && [a, b].iter().all(|k| self.words[*k].1 == long);
+                if !alike || [a, b].iter().any(|k| matches!(self.words[*k].0, Word::Cell(_))) {
+                    continue;
+                }
+                let kind = self.kinds[a];
+                let [x, y] = [a, b].map(|k| Box::new(self.words[k].0.clone()));
+                let far = self.word(Word::Op(Arith::Minus, x, y), long, kind, Read::Op(Arith::Minus, a, b));
+                for limit in own..plain {
+                    if self.words[limit].1 == long && self.kinds[limit] == kind && !matches!(self.words[limit].0, Word::Number(0)) {
+                        self.test(Test::Compare(Order::Lt, limit, far), [3; 2]);
+                        self.test(Test::Compare(Order::Lt, far, limit), [3; 2]);
+                    }
+                }
+            }
+        }
     }
 
     fn word(&mut self, word: Word, shape: Shape, kind: Option<usize>, read: Read) -> usize {
@@ -517,6 +548,8 @@ impl Family {
                 Read::Op(op, a, b) => values[a].zip(values[b]).map(|(a, b)| match op {
                     Arith::Plus if a <= u64::from(u8::MAX) => a.wrapping_add(b) & u64::from(u8::MAX),
                     Arith::Plus => a.wrapping_add(b),
+                    Arith::Minus if a <= u64::from(u8::MAX) => a.wrapping_sub(b) & u64::from(u8::MAX),
+                    Arith::Minus => a.wrapping_sub(b),
                     Arith::Rem => a.checked_rem(b).unwrap_or(a),
                 }),
             });
@@ -941,6 +974,10 @@ pub struct Directed<'d, 's, 'a> {
     claims: Vec<usize>,
     wanted: Vec<bool>,
     proving: Vec<bool>,
+    /// What each question about one state asks, whether it is still to be answered, and the case of the first.
+    needs: Vec<T>,
+    left: Vec<bool>,
+    first: usize,
     /// What is left to show, the last first: that an item holds after a step or at the start.
     pending: Vec<(Item, usize)>,
     /// What each that was shown rests on.
@@ -961,7 +998,7 @@ pub struct Directed<'d, 's, 'a> {
 }
 
 impl<'d, 's, 'a> Directed<'d, 's, 'a> {
-    pub fn new(search: &'d mut Search<'s, 'a>, start: Case, steps: Vec<Case>, proving: Vec<bool>) -> Result<Self, Halt> {
+    pub fn new(search: &'d mut Search<'s, 'a>, start: Case, steps: Vec<Case>, proving: Vec<bool>, demands: Vec<Demand>) -> Result<Self, Halt> {
         let system = search.system;
         let now = view(&search.terms, &system.state);
         let mut cases = vec![start];
@@ -981,7 +1018,17 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             let (before, after) = (layout(terms, system, &now, &pre, &case.at), layout(terms, system, &now, &post, &case.at));
             stages.push(Stage { before, after, pre, post });
         }
-        let claims: Vec<T> = cases.iter().flat_map(|c| c.known.iter().chain(&c.claims).flatten()).copied().collect();
+        let first = cases.len();
+        let mut needs = Vec::new();
+        for Demand { pre, case, shown } in demands {
+            let (pre, post) = (view(&search.terms, &pre), view(&search.terms, &pre));
+            let mut laid = || layout(&mut search.terms, system, &now, &pre, &case.at);
+            let (before, after) = (laid(), laid());
+            stages.push(Stage { before, after, pre, post });
+            cases.push(case);
+            needs.push(shown);
+        }
+        let claims: Vec<T> = cases.iter().flat_map(|c| c.known.iter().chain(&c.claims).flatten()).chain(&needs).copied().collect();
         let (kinds, mut live) = (Kinds::new(&search.terms, system, &claims), Live::new(&search.terms, system, &claims));
         let mut spans = spans(&search.terms, system);
         let base = spans.clone();
@@ -1006,7 +1053,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             .take(3)
             .collect();
         let widths = system.params.iter().map(|p| search.terms.width(p.1)).collect();
-        let vocabulary = Vocabulary { view: &now, kinds: &kinds, spans, moduli, widths };
+        let vocabulary = Vocabulary { view: &now, kinds: &kinds, spans, moduli, widths, apart: search.terms.subtracts() };
         let mut whos: Vec<Who> = Vec::new();
         for (k, slot) in system.state.slots.iter().enumerate() {
             let who = if system.world.procs[slot.set].symbolic { Who::Any(slot.set) } else { Who::Slot(k) };
@@ -1088,6 +1135,9 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         Ok(Directed {
             claims,
             wanted: proving.clone(),
+            left: vec![true; needs.len()],
+            needs,
+            first,
             search,
             cases,
             stages,
@@ -1430,7 +1480,12 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
     }
 
     fn query(&mut self, item: Item, case: usize) -> Option<Query> {
+        let own = if let Item::Need(k) = item { case == self.first + k } else { case < self.first };
+        if !own {
+            return None;
+        }
         let mut shown = match item {
+            Item::Need(k) => vec![self.needs[k]],
             Item::Goal(g) => self.cases[case].claims[g].into_iter().collect(),
             Item::Clause(k) => {
                 let before = if case > 0 { self.instances(case, k, false) } else { Vec::new() };
@@ -1464,7 +1519,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
     /// The claims, what they rest on, and what that rests on in turn.
     fn needed(&self) -> BTreeSet<Item> {
         let mut out = BTreeSet::new();
-        let mut left: Vec<Item> = self.claims.iter().map(|g| Item::Goal(*g)).filter(|i| self.matters(*i)).collect();
+        let mut left: Vec<Item> = self.asked().into_iter().filter(|i| self.matters(*i)).collect();
         while let Some(item) = left.pop() {
             if out.insert(item) {
                 left.extend((0..self.cases.len()).filter_map(|case| self.shown.get(&(item, case))).flatten().copied());
@@ -1474,8 +1529,14 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         out
     }
 
+    /// What the search is for.
+    fn asked(&self) -> Vec<Item> {
+        self.claims.iter().map(|g| Item::Goal(*g)).chain((0..self.needs.len()).map(Item::Need)).collect()
+    }
+
     fn matters(&self, item: Item) -> bool {
         match item {
+            Item::Need(k) => self.left[k],
             Item::Goal(g) => self.proving[g],
             Item::Clause(k) => self.clauses[k].alive,
         }
@@ -1586,7 +1647,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         for (n, bounds) in ROUNDS.into_iter().enumerate() {
             (self.most, self.deepest) = bounds;
             self.settle()?;
-            if self.claims.iter().all(|g| self.proving[*g]) || n + 1 == ROUNDS.len() {
+            if self.asked().into_iter().all(|i| self.matters(i)) || n + 1 == ROUNDS.len() {
                 break;
             }
             for family in &mut self.families {
@@ -1594,6 +1655,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                 family.telling.retain(|k| *k < family.reached);
             }
             self.proving.clone_from(&self.wanted);
+            self.left.fill(true);
             self.gone.clear();
             self.clauses.iter_mut().for_each(|c| (c.depth, c.failed) = (0, 0));
         }
@@ -1602,8 +1664,8 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
     }
 
     fn settle(&mut self) -> Result<(), Halt> {
-        for g in self.claims.clone().into_iter().rev() {
-            self.ask(Item::Goal(g));
+        for item in self.asked().into_iter().rev() {
+            self.ask(item);
         }
         loop {
             let mut queries = Vec::new();
@@ -1661,7 +1723,10 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                         }
                         if case > 0 && !self.excluded(&before) {
                             let spent = matches!(item, Item::Clause(k) if self.clauses[k].failed >= PATIENCE);
-                            let clause = if spent { None } else { self.clause(&cause, item)? };
+                            let mut clause = if spent { None } else { self.clause(&cause, item)? };
+                            if clause.is_none() && !spent {
+                                clause = self.clause(&before, item)?;
+                            }
                             match clause {
                                 Some(clause) => {
                                     self.clauses.push(clause);
@@ -1690,6 +1755,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
 
     fn give_up(&mut self, item: Item, after: Option<&Point>) {
         match (item, after) {
+            (Item::Need(k), _) => self.left[k] = false,
             (Item::Goal(g), _) => {
                 self.proving[g] = false;
             }

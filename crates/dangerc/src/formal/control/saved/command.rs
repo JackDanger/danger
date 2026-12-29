@@ -10,7 +10,7 @@ use danger_rt::claims::{Claims, Kind, Outcome, Status};
 
 use super::super::{alongside, entire, races, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::clause::general::{general, Reach, Set};
-use super::{beside, clause, package, searched, sorted, write, Block, Book, ByClaim, Fact, Seeds};
+use super::{BUILT_IN, beside, clause, package, searched, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
 use super::super::solver::second::{self, Replayed, Second};
 use crate::cli::brief;
@@ -527,12 +527,15 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     if !report.proved {
         return stale(format!("{} no longer proves every claim", file.display()), report.findings);
     }
+    if report.more {
+        return stale(format!("{} does not hold what `panic`, `overflow` and `deadlock` need", file.display()), report.findings);
+    }
     if let Some((fact, fate)) = report.fates.iter().find(|(_, fate)| !matches!(fate, Fate::Proved { .. })) {
         let why = if let Fate::Refused(why) = fate { format!(", since {why}") } else { String::new() };
         return stale(format!("{}:{}: this fact no longer holds: {}{why}", file.display(), fact.line, fact.text), Vec::new());
     }
     let names: Vec<&str> = stated(job.program).iter().map(|g| g.name).collect();
-    if let Some(gone) = seeds.claims.keys().find(|c| !names.contains(&c.as_str())) {
+    if let Some(gone) = seeds.claims.keys().find(|c| !names.contains(&c.as_str()) && !BUILT_IN.contains(&c.as_str())) {
         return stale(format!("{} has a proof of `{gone}`, which the program does not state", file.display()), Vec::new());
     }
     if report.held.iter().collect::<BTreeSet<_>>() != seeds.held.iter().collect() {
@@ -664,6 +667,11 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
         if !lemma || !mine.is_empty() {
             let given = on.get(goal.name).into_iter().flatten().cloned().collect();
             blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine, solver: Some(super::solver()) });
+        }
+    }
+    for name in BUILT_IN {
+        if let Some(mine) = facts.get(name) {
+            blocks.push(Block { variants: request.variants.clone(), claim: name.into(), held: report.held.clone(), given: Vec::new(), facts: mine.clone(), solver: Some(super::solver()) });
         }
     }
     let blocks = in_general(request, job, blocks);
@@ -975,9 +983,6 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     Ok(Answer { code: if settled { SETTLED } else if broken { BROKEN } else { UNDECIDED }, headline, findings, notes: outcome.notes, next, ..Answer::default() })
 }
 
-/// The claims that are built in, which `--only` may name.
-const BUILT_IN: [&str; 4] = ["panic", "overflow", "deadlock", "leak"];
-
 /// The name of the claim that stands in for the declared ones when `--only` names built-in claims
 /// alone, since a proof needs one.
 const ONLY_TRUE: &str = "__dg_only";
@@ -1011,6 +1016,11 @@ fn only(request: &Request, program: Program) -> Result<Program, String> {
     Ok(out)
 }
 
+/// Whether some finding is a proof of `claim`, and not of a claim that rests on it.
+fn proves(findings: &[Finding], claim: &str) -> bool {
+    findings.iter().any(|f| f.severity == Severity::Pass && f.message.contains(&format!("`{claim}`:")))
+}
+
 /// `out` with only what it says of the claims that `--only` and `--assume` name, and its verdict
 /// theirs.
 fn narrowed(request: &Request, mut out: Answer) -> Answer {
@@ -1027,8 +1037,13 @@ fn narrowed(request: &Request, mut out: Answer) -> Answer {
     }
     out.facts.retain(|(claim, _)| claim != ONLY_TRUE);
     let failing = out.findings.iter().any(|f| matches!(f.severity, Severity::Error | Severity::Warning));
+    let silent: Vec<String> = request.only.iter().filter(|c| !proves(&out.findings, c)).map(|c| format!("`{c}`")).collect();
     let listed = request.only.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" and ");
-    if !failing && out.open.is_empty() && out.code != INVALID && out.code != REFUSED {
+    if !failing && !silent.is_empty() && matches!(out.code, SETTLED | UNDECIDED) {
+        out.code = UNDECIDED;
+        let why = if out.headline.is_empty() || out.headline.starts_with("every ") { "this run gave no proof of it".into() } else { out.headline };
+        out.headline = format!("{}: not proved: {why}", silent.join(" and "));
+    } else if !failing && out.open.is_empty() && out.code != INVALID && out.code != REFUSED {
         out.code = SETTLED;
         out.headline = format!("{listed} {} proved", if request.only.len() == 1 { "is" } else { "are" });
         out.next = None;
@@ -1072,7 +1087,7 @@ impl Ledger {
         }
         let declared = program.invariants.iter().chain(&program.lemmas).map(|c| c.name.as_str()).filter(|n| *n != ONLY_TRUE);
         let proved: Vec<&str> = declared
-            .filter(|n| out.findings.iter().any(|f| f.severity == Severity::Pass && f.message.contains(&format!("`{n}`")) && f.message.contains("proved")))
+            .filter(|n| proves(&out.findings, n))
             .filter(|n| !out.findings.iter().any(|f| f.severity == Severity::Error && f.message.contains(&format!("`{n}`"))))
             .collect();
         if proved.is_empty() {
@@ -1092,6 +1107,23 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_claim_that_no_finding_proves_is_not_called_proved() {
+        let request = Request { only: vec!["a".into(), "b".into()], ..Request::default() };
+        let pass = |name: &str| Finding::pass("m", "unbounded", None, format!("lemma `{name}`: proved for runs of every length"));
+        let told = |findings: Vec<Finding>, code| {
+            let out = narrowed(&request, Answer { code, findings, headline: "the limit is spent".into(), ..Answer::default() });
+            (out.code, out.headline)
+        };
+        for code in [SETTLED, UNDECIDED] {
+            assert_eq!(told(vec![pass("a"), pass("b")], code), (SETTLED, "`a` and `b` are proved".into()));
+            assert_eq!(told(vec![pass("a")], code), (UNDECIDED, "`b`: not proved: the limit is spent".into()));
+            assert_eq!(told(Vec::new(), code), (UNDECIDED, "`a` and `b`: not proved: the limit is spent".into()));
+            let rests = Finding::pass("m", "induction", None, "`a`: proved, provided `b` holds".to_owned());
+            assert_eq!(told(vec![rests], code).0, UNDECIDED);
+        }
+    }
 
     #[test]
     fn facts_too_costly_to_try_by_themselves_start_the_whole_search() {

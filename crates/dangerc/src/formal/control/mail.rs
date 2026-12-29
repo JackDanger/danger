@@ -16,7 +16,7 @@ use super::eval::{Eval, Kind, Reading, State, Ty, Val, World};
 use super::facts::Keys;
 use super::syntax::{refuse, Expr, ExprKind, Parser, Pattern, Result};
 use super::term::{Scalar, Sort, Terms, BOOL, T};
-use crate::ast::{Program, ReceiveArm, Timeout, Tokens};
+use crate::ast::{Program, ReceiveArm, StmtKind, Timeout, Tokens};
 use crate::lexer::{render, Token};
 use crate::messages::{Asked, End, How};
 pub use crate::messages::{Seen, MACRO};
@@ -75,8 +75,18 @@ pub enum Side {
     Receiver,
 }
 
+/// An arm of a `receive`, for what its names stand for.
+#[derive(Debug)]
+struct Bound {
+    id: usize,
+    pattern: Tokens,
+    from: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct Mail {
+    /// The arms of each process set that bind a name.
+    binds: BTreeMap<(usize, String), Vec<Bound>>,
     pub families: Vec<Family>,
     pub tracked: Vec<Tracked>,
     pub behind: Vec<Behind>,
@@ -205,6 +215,17 @@ impl Mail {
                 (_, _, Some(fields)) => add(name.clone(), None, fields.clone()),
                 _ => add(name.clone(), None, vec![("0".into(), ty.clone())]),
             }
+        }
+        for (set, proc) in program.procs.iter().enumerate() {
+            crate::ast::walk(&proc.body, &mut |s| {
+                let StmtKind::Receive { id, arms, .. } = &s.kind else { return };
+                for arm in arms {
+                    let words = arm.pattern.iter().filter(|t| t.is_ident()).map(|t| t.text.clone());
+                    for name in words.chain(arm.from.clone()).collect::<BTreeSet<_>>() {
+                        out.binds.entry((set, name)).or_default().push(Bound { id: *id, pattern: arm.pattern.clone(), from: arm.from.clone() });
+                    }
+                }
+            });
         }
         for f in &out.families {
             for (field, ty) in &f.fields {
@@ -1325,6 +1346,41 @@ impl<'w> Eval<'w> {
             let when = self.terms.and(&[when, none]);
             self.line_up(k, key, when, no);
         }
+    }
+
+    /// What `name` stands for in the arm that the process in `slot` is in, or was in last: a part of the
+    /// message that the arm took, or the index of its sender. Only the prover keeps that message, so
+    /// only a lemma or a saved fact can ask.
+    pub fn of_message(&mut self, slot: usize, name: &str, line: u32) -> Result<Val> {
+        let world = self.world;
+        let set = self.state.slots[slot].set;
+        let unknown = || refuse(line, format!("the process local `{name}`"));
+        let Some(arms) = world.mail.binds.get(&(set, name.to_owned())) else { return unknown() };
+        let mut out: Option<Val> = None;
+        for arm in arms {
+            let Some(Val::Option { some, inner }) = self.state.slots[slot].locals.get(&format!("{KEPT}{}", arm.id)).cloned() else { continue };
+            let Val::Tuple(parts) = *inner else { continue };
+            let (fits, mut bound) = self.takes((&arm.pattern, arm.from.as_deref(), None), &parts[0], &parts[1], line)?;
+            let v = match bound.remove(name) {
+                Some(Val::Pid { index, .. }) => {
+                    let senders: BTreeSet<usize> = world.mail.families.iter().filter(|f| f.to == set).flat_map(|f| f.senders.iter().copied()).collect();
+                    if senders.len() != 1 {
+                        return refuse(line, format!("`{name}`, which may be a process of more than one set"));
+                    }
+                    Val::Int { signed: false, t: index }
+                }
+                Some(v) => v,
+                None => continue,
+            };
+            out = Some(match out {
+                Some(other) => {
+                    let here = self.terms.and(&[some, fits]);
+                    self.merge(here, v, other, line)?
+                }
+                None => v,
+            });
+        }
+        out.map_or_else(unknown, Ok)
     }
 
     /// Whether `arm` takes a message, with what it binds.

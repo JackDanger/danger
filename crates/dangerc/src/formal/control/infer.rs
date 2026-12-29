@@ -8,6 +8,7 @@
 mod ahead;
 mod ask;
 mod builtin;
+mod demands;
 mod directed;
 mod eventual;
 mod measured;
@@ -28,6 +29,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 pub use self::builtin::{breaks, Builtin, Gap, Id};
+use self::demands::Demand;
 use super::cover::{Cover, Implied, Stated};
 use super::eval::{Eval, Kind, Offered, Reached, Reading, Site, State, Val};
 use super::facts::{cell_choices, choices, view, watched, Atom, Cells, Fact, Keys, Order, Reader, Row, Told, View, Word, OWN};
@@ -205,6 +207,32 @@ pub struct Case {
     pub at: Vec<T>,
     /// Where evaluating a step obligation, given by its number, may overflow or panic.
     risky: Vec<(usize, Site)>,
+}
+
+impl Case {
+    /// A question about one state, with no step after it.
+    fn asking(goals: usize, given: Vec<T>, known: Vec<Option<T>>, at: Vec<T>) -> Case {
+        let none = || vec![None; goals];
+        Case {
+            own: given.len(),
+            given,
+            before: Vec::new(),
+            after: Vec::new(),
+            claims: none(),
+            counts: none(),
+            tallies: none(),
+            implied: (0..goals).map(|_| None).collect(),
+            known,
+            focus: (0..goals).map(|_| None).collect(),
+            chosen: Vec::new(),
+            network: Vec::new(),
+            keys: Keys::new(),
+            spilled: Vec::new(),
+            presumed: Vec::new(),
+            at,
+            risky: Vec::new(),
+        }
+    }
 }
 
 /// The arbitrary values at which a claim was read after a step, and whether it was read only at some
@@ -430,6 +458,9 @@ const HEARD: usize = 2;
 pub enum Source {
     /// Every plain fact that small runs do not refute.
     Plain,
+    /// Facts worked back from where one of these claims that every program makes may fail. Nothing
+    /// is proved here.
+    Demanded(BTreeSet<Id>),
     /// What a reader of a program with mailboxes takes for granted: what each process has not done
     /// yet at each place, and that a message is received once. The lemmas say the rest, and help to
     /// prove these facts only if told to.
@@ -536,7 +567,7 @@ pub fn offers(
     for short in [true, false] {
         search.terms.short = short;
         search.reached.clone_from(&reached);
-        found = directed::Directed::new(&mut search, start.clone(), steps.clone(), proving.clone())?.offers(target)?;
+        found = directed::Directed::new(&mut search, start.clone(), steps.clone(), proving.clone(), Vec::new())?.offers(target)?;
         if !found.is_empty() {
             break;
         }
@@ -690,13 +721,21 @@ impl Search<'_, '_> {
                 pool.extend(facts.iter().filter(|f| builtin::fits(system, f)).cloned());
                 pool
             }
+            Source::Demanded(ids) => {
+                self.walk(MANY, &mut failures)?;
+                let demands = self.demands(ids, overflow)?;
+                let helpers = if demands.is_empty() { Vec::new() } else { self.directed(overflow, &failures, demands)? };
+                let all: Option<Vec<String>> = helpers.iter().map(|f| written::fact(&self.terms, system, &self.names, f)).collect();
+                let facts = all.map(|all| Written { all, ..Written::default() });
+                return Ok(Outcome { failures, helpers, open: BTreeSet::new(), facts, builtins: Vec::new() });
+            }
             Source::Search => {
                 self.walk(MANY, &mut failures)?;
                 #[cfg(test)]
                 if super::is_blind() {
                     failures.clear();
                 }
-                if (0..self.goals.len()).any(|g| !self.goals[g].helper && !failures.contains_key(&g)) { self.directed(overflow, &failures)? } else { Vec::new() }
+                if (0..self.goals.len()).any(|g| !self.goals[g].helper && !failures.contains_key(&g)) { self.directed(overflow, &failures, Vec::new())? } else { Vec::new() }
             }
         };
         let alone = matches!(plan.source, Source::Outline { helped: false });
@@ -832,11 +871,11 @@ impl Search<'_, '_> {
         Ok(true)
     }
 
-    fn directed(&mut self, overflow: Overflow, failures: &BTreeMap<usize, Failure>) -> Result<Vec<Fact>, Halt> {
+    fn directed(&mut self, overflow: Overflow, failures: &BTreeMap<usize, Failure>, demands: Vec<Demand>) -> Result<Vec<Fact>, Halt> {
         let (start, steps) = (self.start(&[], overflow)?, self.cases(&[], overflow, false)?);
         let proving = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
         self.terms.short = true;
-        let found = directed::Directed::new(self, start, steps, proving).and_then(directed::Directed::facts);
+        let found = directed::Directed::new(self, start, steps, proving, demands).and_then(directed::Directed::facts);
         self.terms.short = false;
         found
     }

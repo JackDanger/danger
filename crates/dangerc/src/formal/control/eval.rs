@@ -2287,7 +2287,7 @@ impl<'w> Eval<'w> {
                     },
                     Val::Proc(k) => match self.state.slots[k].locals.get(field) {
                         Some(v) => Ok(v.clone()),
-                        None => refuse(line, format!("the process local `{field}`")),
+                        None => self.of_message(k, field, line),
                     },
                     Val::Procs(set) if self.world.procs[set].domain.is_some() => {
                         let name = &self.world.procs[set].name;

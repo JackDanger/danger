@@ -2,21 +2,20 @@
 //! and no leak. One induction proves them together with the declared claims, and starts from the
 //! facts that proved those.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use danger_rt::claims;
 
 use super::super::claims::Subject;
 use super::super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
 use super::eval::Kind;
-use super::facts::Fact;
 use super::infer::{self, Gap, Id, Overflow, Plan, Say, Source};
-use super::saved::Seeds;
+use super::saved::{Fact, Seeds};
 use super::solver::{Halt, Meter, SPENT};
 use super::steps::{self, Setup};
 use super::term::Terms;
 use super::pure::Decided;
-use super::{elsewhere, other_model, Attempts, Job};
+use super::{elsewhere, other_model, Attempts, Fate, Job};
 use crate::ast::Program;
 
 /// The share of the budget for these claims.
@@ -109,6 +108,12 @@ impl Answers {
 
     fn of(&self, id: Id) -> &[Answer] {
         self.0.get(&About::Every(id)).map_or(&[], Vec::as_slice)
+    }
+
+    /// The claims that no proof and no run settles.
+    fn wanting(&self) -> BTreeSet<Id> {
+        let open = |a: &Answer| a.proof.as_ref().is_err_and(|gap| !gap.real);
+        EVERY.into_iter().filter(|id| !self.of(*id).is_empty() && self.of(*id).iter().all(open)).collect()
     }
 
     /// Whether another attempt could add nothing worth its work. With `limited` counters no proof
@@ -209,8 +214,12 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     // Where the attempt up to an overflow comes first, it is often the only one.
     let shared = narrow.is_none() && program.procs.iter().any(|p| p.mailbox.is_some());
     let mut spent = false;
-    let mut sifted: Option<(&[String], Option<Vec<Fact>>)> = None;
+    let mut sifted: Option<(&[String], Option<Vec<super::facts::Fact>>)> = None;
     let mut last = Err(Halt::Failed(SPENT.into()));
+    // A proof that is to be saved first shows whether it needs them.
+    let given = seeds.filter(|s| all.job.reduce.is_none() && !s.beside.is_empty()).map(|s| s.with(&s.beside));
+    let seeds = given.as_ref().or(seeds);
+    let mut lost: BTreeSet<String> = given.iter().flat_map(|s| s.beside.values()).flatten().map(|f| f.text.clone()).collect();
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate() {
         if found.finished(narrow.is_some() && turn > 1) || (overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned)))) {
             continue;
@@ -240,6 +249,9 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         all.left -= meter.spent();
         match tried {
             Ok(tried) => {
+                for (fact, _) in tried.fates.iter().filter(|(_, fate)| matches!(fate, Fate::Proved { .. })) {
+                    lost.remove(&fact.text);
+                }
                 found.add(tried.answers);
                 if tried.limited {
                     found.add(unlimited(all, pinned, overflow, most, seeds)?);
@@ -250,7 +262,95 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
             Err(halt) => last = Err(halt),
         }
     }
+    all.lost = !lost.is_empty();
+    if !partial {
+        deeper(all, &mut found, most, seeds)?;
+    }
     if found.0.is_empty() { last } else { Ok(found) }
+}
+
+/// Another attempt at each claim that is open for want of a fact, with facts worked back from where
+/// it may fail. They are proved as the source writes them, so a file can keep them.
+fn deeper(all: &mut Attempts<'_, '_>, found: &mut Answers, most: Option<u64>, seeds: Option<&Seeds>) -> Result<(), Halt> {
+    let pins = all.pins.params.clone();
+    for pinned in if pins.is_empty() { vec![Vec::new()] } else { vec![Vec::new(), pins] } {
+        let ids = found.wanting();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Those of the last time are few already, and finding them takes longest.
+        let known: Vec<Fact> = seeds.filter(|_| all.job.reduce.is_some()).into_iter().flat_map(|s| s.beside.values()).flatten().cloned().collect();
+        for search in [false, true] {
+            let facts = if search { demanded(all, &pinned, &ids, found, seeds)? } else { known.clone() };
+            if !facts.is_empty() && settled(all, found, (&pinned, &ids), facts, most, seeds)? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Facts that rule out each state in which one of `ids` may fail, if the search ends.
+fn demanded(all: &mut Attempts<'_, '_>, pinned: &[String], ids: &BTreeSet<Id>, found: &Answers, seeds: Option<&Seeds>) -> Result<Vec<Fact>, Halt> {
+    let overflow = if found.overflows() { Overflow::Wraps } else { Overflow::Excluded };
+    let meter = Meter::new(all.left / 2, all.guard);
+    let tried = all.once(pinned, &Plan { source: Source::Demanded(ids.clone()), reduce: None, say: Say::Names }, overflow, seeds, &meter);
+    all.left -= meter.spent();
+    match tried {
+        Ok(tried) => Ok(tried.facts.all),
+        Err(Halt::Clock) => Err(Halt::Clock),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// Whether `facts` prove any of `ids`. A proof that is to be saved then keeps as few as it can.
+fn settled(all: &mut Attempts<'_, '_>, found: &mut Answers, (pinned, ids): (&[String], &BTreeSet<Id>), facts: Vec<Fact>, most: Option<u64>, seeds: Option<&Seeds>) -> Result<bool, Halt> {
+    let settles = |answers: &[Answer]| ids.iter().filter(|id| answers.iter().any(|a| a.about == About::Every(**id) && a.proof.is_ok())).count();
+    let mut few = facts;
+    let mut any = false;
+    for overflow in [Overflow::Wraps, Overflow::Excluded] {
+        if found.wanting().is_disjoint(ids) || (overflow == Overflow::Excluded && found.overflows()) {
+            break;
+        }
+        let Some(answers) = beyond(all, pinned, &few, overflow, most, seeds)? else { continue };
+        let good = settles(&answers);
+        found.add(answers);
+        if good == 0 {
+            continue;
+        }
+        any = true;
+        let mut size = if all.job.reduce.is_some() { few.len().div_ceil(2) } else { 0 };
+        while size > 0 {
+            let mut at = 0;
+            while at < few.len() {
+                let left: Vec<Fact> = few[..at].iter().chain(few.get(at + size..).unwrap_or_default()).cloned().collect();
+                match beyond(all, pinned, &left, overflow, most, seeds)? {
+                    Some(answers) if settles(&answers) == good => few = left,
+                    _ => at += size,
+                }
+            }
+            size = if size == 1 { 0 } else { size.div_ceil(2) };
+        }
+    }
+    if let Some(first) = ids.first().filter(|_| any) {
+        all.deeper.insert(kind(*first).slug().to_owned(), few);
+    }
+    Ok(any)
+}
+
+/// What the plain guesses prove of the claims that every program makes, with `facts` given as well.
+fn beyond(all: &mut Attempts<'_, '_>, pinned: &[String], facts: &[Fact], overflow: Overflow, most: Option<u64>, seeds: Option<&Seeds>) -> Result<Option<Vec<Answer>>, Halt> {
+    let mut given = seeds.cloned().unwrap_or_default();
+    given.add(facts);
+    let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), None);
+    let meter = Meter::new(all.left / 2, all.guard);
+    let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Steps }, overflow, Some(&given), &meter);
+    all.left -= meter.spent();
+    match tried {
+        Ok(tried) => Ok(Some(tried.answers)),
+        Err(Halt::Clock) => Err(Halt::Clock),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The claims that need none of the model's constraints on its params.

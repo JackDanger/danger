@@ -594,6 +594,16 @@ a step of its own. Where the proof needs something that no fact can say, such as
 who sent a message that waits in an `unordered` mailbox, `danger prove` saves
 nothing and names the claim and what it needs to know.
 
+A `lemma` or a saved fact can also name what the arm of a `receive` bound: `server[0].ballot`, where
+`server` stands in `Ask::Prepare { ballot } from client => { .. }`, is that ballot, and
+`server[0].client` is the index of the sender. Say at which place, since elsewhere it is the message of
+the last such arm, or 0. Only the prover keeps that message, so an `invariant` cannot name its parts.
+
+`proof panic { .. }`, or `overflow` or `deadlock`, holds what a built-in claim needs beyond the plain
+guesses that the prover makes by itself. Where a panic, an overflow or a stuck state is left open,
+the prover works back from it, as for a declared claim, to facts that rule it out. These facts are proved
+together with the plain guesses, and `--check` fails if they no longer hold or no longer suffice.
+
 `proof [torn] exclusion { .. }` is a proof of the variant `torn`. `hold CAP;`
 says that the proof keeps `CAP` at the model's value. `given overflow;` says
 that the proof stops at the first overflow. `solver "z3 5.5.0";` names the solver that checked the

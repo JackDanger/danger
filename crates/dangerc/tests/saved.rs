@@ -491,6 +491,86 @@ fn a_search_of_every_state_covers_every_number_of_turns_and_is_saved() {
     dir.prove(&["--check"], 2);
 }
 
+const BUFFER: &str = "param SIZE: usize = 4;
+shared head: Atomic<u64> = 0;
+shared tail: Atomic<u64> = 0;
+proc producer {
+    let mut mine: u64 = 0;
+    loop {
+        let t = load tail;
+        if mine - t < SIZE as u64 { mine += 1; store head = mine; }
+        if mine >= 9 { break; }
+    }
+}
+proc consumer {
+    let mut mine: u64 = 0;
+    loop {
+        let h = load head;
+        assert!(h - mine <= SIZE as u64);
+        if h != mine { mine += 1; store tail = mine; }
+        if mine >= 9 { break; }
+    }
+}
+invariant short: head <= 9;
+";
+
+/// The assertion holds because the producer is never more than SIZE ahead, which no claim says.
+#[test]
+fn what_a_built_in_claim_needs_is_found_from_where_it_may_fail_and_saved() {
+    let dir = Dir::new("buffer", BUFFER);
+    let (_, text) = dir.run("check", &["--prove", "--max-states", "2000"]);
+    assert!(text.contains("panic     proved, every value of the params"), "{text}");
+    dir.prove(&[], 0);
+    let proof = dir.proof().unwrap();
+    let panic = proof.split("proof panic {").nth(1).unwrap_or_default();
+    assert!(panic.contains("SIZE") && panic.contains("wrapping_sub"), "{proof}");
+    assert!(dir.prove(&["--check"], 0).contains("is current"));
+    dir.write("m.proof", &format!("{}proof panic {{\n    fact SIZE >= head;\n}}\n", proof.split("proof panic {").next().unwrap()));
+    assert!(dir.prove(&["--check"], 2).contains("does not hold what `panic`"));
+    dir.write("m.dg", &BUFFER.replace("h - mine <= SIZE", "h - mine < SIZE"));
+    let (_, text) = dir.run("prove", &[]);
+    assert!(!text.contains("`panic`: proved"), "{text}");
+}
+
+const ECHO: &str = "param N: usize = 2;
+enum Ask { Double { n: u8 } }
+enum Told { Twice { n: u16 } }
+proc server[s in 0..1] mailbox<Ask> {
+    let mut last: u8 = 0;
+    loop {
+        receive {
+            Ask::Double { n } from client => {
+                last = n;
+                send to client: Told::Twice { n: n as u16 * 2 };
+            }
+        }
+    }
+}
+proc client[c in 0..N] mailbox<Told> {
+    send to server[0]: Ask::Double { n: c as u8 + 1 };
+    receive { Told::Twice { n } => {} }
+}
+";
+
+/// Only the prover keeps the message that an arm took, so a lemma can name its parts and an invariant
+/// cannot.
+#[test]
+fn a_lemma_names_what_the_arm_of_a_receive_bound() {
+    let here = "server[0].at(\"send to client : Told::Twice { n : n as u16 * 2 }\")";
+    let with = |claim: &str| format!("{ECHO}{claim}\n");
+    let small = "invariant small: forall Told::Twice { n } in sent { n % 2 == 0 };";
+    let dir = Dir::new("arm", &with(&format!("lemma kept: !{here} || server[0].n == server[0].last;\n{small}")));
+    dir.prove(&["--only", "kept"], 0);
+    dir.write("m.dg", &with(&format!("lemma asked: !{here} || server[0].client < 2 && server[0].n as usize == server[0].client + 1;\n{small}")));
+    let text = dir.run("prove", &["--only", "asked"]).1;
+    assert!(!text.contains("the process local"), "{text}");
+    dir.write("m.dg", &with(&format!("lemma wrong: !{here} || server[0].n < 2;\n{small}")));
+    assert_ne!(dir.run("prove", &["--only", "wrong"]).0, 0);
+    dir.write("m.dg", &with(&format!("invariant arm: !{here} || server[0].n == server[0].last;")));
+    let (code, text) = dir.run("check", &[]);
+    assert!(code != 0 && text.contains("n"), "{text}");
+}
+
 const DEADLOCK: &str = "shared x: Mutex<u8> = 1;
 shared y: Mutex<u8> = 1;
 proc p { lock a = x { lock b = y { *a = 1; } } }

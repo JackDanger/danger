@@ -314,6 +314,8 @@ struct Report {
     /// Why the proof has no such facts.
     unsaved: Option<String>,
     held: Vec<String>,
+    /// The claims that every program makes needed facts beyond those given, or not all of those.
+    more: bool,
     /// Each fact that the last attempt started from.
     fates: Vec<(Fact, Fate)>,
     offer: Option<Offer>,
@@ -478,6 +480,10 @@ struct Attempts<'t, 'j> {
     refuted: BTreeMap<usize, infer::Failure>,
     /// What proved the declared claims, beyond the given facts.
     helpers: Vec<facts::Fact>,
+    /// What the claims that every program makes need beyond the plain guesses, as the source writes it.
+    deeper: ByClaim,
+    /// Such a fact that was given holds in no attempt.
+    lost: bool,
     /// Leave out the model's constraints on its params.
     unlimited: bool,
     /// Counts of the processes at each place, for facts that a claim does not lead to.
@@ -515,13 +521,13 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), lost: false, unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false })
     }
 
     /// The same, with these goals and with the steps of `promise` counted.
     fn promised(&self, goals: Vec<Goal<'j>>, promise: &response::Promise) -> Attempts<'t, 'j> {
         let (counts, promise) = (self.counts.clone(), Some(promise.clone()));
-        Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: self.helpers.clone(), counts, promise, ..*self }
+        Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: self.helpers.clone(), deeper: ByClaim::new(), lost: false, counts, promise, ..*self }
     }
 
     /// What the claims and `seeds` say.
@@ -550,7 +556,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// All that the outcome of an attempt depends on, apart from the programs that make it.
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
-        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _ } = self;
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _, deeper: _, lost: _ } = self;
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _, spec: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
         format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
@@ -903,7 +909,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn beside<'p>(&self, carried: &[Goal<'j>], next: &[Goal<'j>], attempts: &[(&'p [String], Plan)], seeds: Option<&Seeds>) -> VecDeque<Result<(Best<'p>, u64), Halt>> {
         let alone = |goal: Goal<'j>| {
             let goals = carried.iter().copied().chain([goal]).collect();
-            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), promise: None, ..*self };
+            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), lost: false, counts: self.counts.clone(), promise: None, ..*self };
             own.first(attempts, seeds).map(|(best, _)| (best, own.left))
         };
         if let [goal] = next {
@@ -997,7 +1003,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             let held = attempts.iter().map(|(pinned, _)| *pinned).find(|pinned| *holds != pinned.is_empty()).unwrap_or(&[]);
             let helpers = if few.values().all(Vec::is_empty) { tried.helpers.clone() } else { Vec::new() };
             let given = Plan { source: Source::Given(helpers), reduce: self.job.reduce, say: Say::Steps };
-            let mut own = Attempts { goals: beside, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), promise: None, ..*self };
+            let mut own = Attempts { goals: beside, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), lost: false, counts: self.counts.clone(), promise: None, ..*self };
             own.left = self.left / (open.len() as u64 + 1);
             let before = own.left;
             let best = match own.attempt(held, &given, Some(&known), before.min(self.job.most)) {
@@ -1175,7 +1181,13 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
         if kept.is_some() {
             all.helpers.clear();
         }
+        let kept = kept.map(|kept| Seeds { beside: job.seeds.map(|s| s.beside.clone()).unwrap_or_default(), ..kept });
         join(job.program, &mut report.findings, beside::settle(&mut all, kept.as_ref().or(job.seeds)));
+        let deeper = std::mem::take(&mut all.deeper);
+        report.more = !deeper.is_empty() || all.lost;
+        if let Some(facts) = report.facts.as_mut() {
+            facts.extend(deeper);
+        }
         let told = response::settle(&Job { seeds: kept.as_ref().or(job.seeds), ..*job }, &report.findings, &found);
         report.findings.extend(told);
     }
@@ -1198,7 +1210,7 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         return in_order(all);
     }
     let job = all.job;
-    let bare = || Report { findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), fates: Vec::new(), offer: None, next: None };
+    let bare = || Report { findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), more: false, fates: Vec::new(), offer: None, next: None };
     let mut report = if all.goals.is_empty() && job.seeds.is_none_or(|s| s.facts.is_empty()) {
         bare()
     } else {
@@ -1256,7 +1268,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             let Some((tried, held)) = all.recheck(seeds, &pins, job.reduce)? else { continue };
             let proved = tried.missed == 0;
             if proved || job.search == Effort::None {
-                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, unsaved: None, held, fates: tried.fates, offer: None, next: None };
+                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, unsaved: None, held, more: false, fates: tried.fates, offer: None, next: None };
                 if proved && job.reduce.is_some() {
                     match all.kept(&tried.facts, &report.held)? {
                         Ok((facts, _)) => report.facts = Some(facts),
@@ -1348,7 +1360,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     }
     let Some((mut tried, pinned)) = best else {
         return match fallback {
-            Some(tried) => Ok(Report { findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held: Vec::new(), fates: tried.fates, offer: None, next: None }),
+            Some(tried) => Ok(Report { findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held: Vec::new(), more: false, fates: tried.fates, offer: None, next: None }),
             None => Err(Halt::Failed(refusals.join("; "))),
         };
     };
@@ -1364,6 +1376,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         }
     }
     let mut report = Report {
+        more: false,
         next: (tried.missed > 0).then_some(line),
         offer,
         proved: tried.missed == 0,

@@ -690,6 +690,12 @@ impl Terms {
         out
     }
 
+    /// Whether the program takes one word of 64 bits from another.
+    pub fn subtracts(&self) -> bool {
+        let open = |t: &T| self.width(*t) == 64 && self.as_bv(*t).is_none();
+        self.nodes.iter().any(|(node, _)| matches!(node, Node::App(op, args) if op == "bvsub" && args.iter().all(open)))
+    }
+
     /// What the program takes remainders by.
     pub fn divisors(&self) -> Vec<T> {
         let mut out: Vec<T> = Vec::new();

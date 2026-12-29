@@ -291,7 +291,11 @@ impl Book {
             all.held.extend(block.held.iter().cloned());
             all.solvers.extend(block.solver.iter().cloned());
             all.claims.entry(block.claim.clone()).or_default().extend(block.given.iter().cloned());
-            all.add(&block.facts);
+            if BUILT_IN.contains(&block.claim.as_str()) {
+                all.beside.entry(block.claim.clone()).or_default().extend(block.facts.iter().cloned());
+            } else {
+                all.add(&block.facts);
+            }
         }
         seeds
     }
@@ -310,10 +314,16 @@ pub fn sorted(variants: &[String]) -> Vec<String> {
     variants.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect()
 }
 
+/// The claims that every program makes, by the names that a file gives them.
+pub const BUILT_IN: [&str; 4] = ["panic", "overflow", "deadlock", "leak"];
+
 /// What a proof starts from.
 #[derive(Clone, Debug, Default)]
 pub struct Seeds {
     pub facts: Vec<Fact>,
+    /// What the claims that every program makes need beyond the plain guesses, which prove these facts
+    /// together with them.
+    pub beside: ByClaim,
     pub held: BTreeSet<String>,
     /// Each claim that the file has a proof of, and what it says the proof rests on.
     pub claims: BTreeMap<String, BTreeSet<String>>,
@@ -322,6 +332,13 @@ pub struct Seeds {
 }
 
 impl Seeds {
+    /// These with the facts of `more`.
+    pub fn with(&self, more: &ByClaim) -> Seeds {
+        let mut out = self.clone();
+        more.values().for_each(|facts| out.add(facts));
+        out
+    }
+
     pub fn by_search(&self) -> bool {
         self.solvers.iter().eq([SEARCH])
     }
