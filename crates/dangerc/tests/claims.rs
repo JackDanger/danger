@@ -1184,3 +1184,21 @@ fn a_release_is_the_last_step_of_a_process() {
         assert_ne!(project.run(&source.replace("within 3", "within 2"), &[command]).code, 0, "{command}");
     }
 }
+
+#[test]
+fn aux_code_that_moves_a_real_local_into_aux_state_compiles_and_leaves_the_local() {
+    let p = Project::new("auxmove");
+    let source = "aux names: Vec<u64> = Vec::new();
+proc p {
+    let mut ns: Vec<u64> = Vec::new();
+    ns.push(1);
+    aux { names = ns; }
+    ns.push(2);
+    aux { names = ns; }
+}
+invariant kept: names.len() <= 2;
+invariant last: !p.done() || names.len() == 2;
+";
+    let run = p.run(source, &["check", "--json"]);
+    assert_eq!((run.code, run.claim("kept").as_str(), run.claim("last").as_str()), (0, "settled checked", "settled checked"));
+}

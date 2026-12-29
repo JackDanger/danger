@@ -1311,6 +1311,11 @@ impl Lowerer<'_> {
             } else if self.symbols.mutexes.contains_key(name) {
                 write!(bound, "let {name} = &__g.{name}; ").unwrap();
                 taken.push(name);
+            } else if self.hoisted.iter().any(|h| !h.aux && h.name == name) {
+                // Aux code reads a real local through a copy: a move into aux state (`names = ns`) must not
+                // take the value the program keeps (it is written back to the frame after the step).
+                write!(bound, "let {name} = {name}.clone(); ").unwrap();
+                taken.push(name);
             }
         }
         let restore: String = taken

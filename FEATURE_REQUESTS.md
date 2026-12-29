@@ -171,6 +171,10 @@ Where one does not hold yet, the gap is a request below.
 
 ### Checker
 
+- **Aux code copies a real local only when it moves it.** Today every hoisted real local an aux block
+  names is bound by `.clone()` in the model, so `aux { names = ns; }` compiles and leaves `ns` (test
+  `aux_code_that_moves_a_real_local_into_aux_state_compiles_and_leaves_the_local`). A read such as
+  `ns.len()` pays the clone too; not measured. Done: clone only a local used by value, borrow the rest.
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.
