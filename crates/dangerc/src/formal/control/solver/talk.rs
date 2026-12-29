@@ -7,7 +7,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use super::answers::{self, Use};
+use super::answers::{self, Shelf, Use, OF_Z3, SLOW};
 use super::{hang_guard, pairs, Halt};
 
 pub(super) struct Talk {
@@ -31,8 +31,9 @@ pub(super) struct Talk {
     owed: Vec<Answer>,
     /// Whether z3 had to be asked since nothing was kept.
     pub missed: bool,
-    /// Whether the last question went to the process.
+    /// Whether the last question went to the process, and when.
     put: bool,
+    since: Instant,
     /// Held while the process works on a question.
     turn: Option<Turn>,
 }
@@ -168,7 +169,7 @@ impl Talk {
         let named = crate::formal::z3::program().and_then(|z3| answers::name(&z3, &options));
         let process = if named.is_some() { None } else { Some(Process::start(&options)?) };
         let z3 = named.unwrap_or_default();
-        Ok(Talk { process, options, key: z3.clone(), z3, text: String::new(), sent: 0, asked: 0, known: VecDeque::new(), expected: None, heard: Vec::new(), owed: Vec::new(), missed: false, put: false, turn: None })
+        Ok(Talk { process, options, key: z3.clone(), z3, text: String::new(), sent: 0, asked: 0, known: VecDeque::new(), expected: None, heard: Vec::new(), owed: Vec::new(), missed: false, put: false, since: Instant::now(), turn: None })
     }
 
     /// Begins again with a process that answers as a new one does, so that no answer depends on what
@@ -215,7 +216,7 @@ impl Talk {
         self.known.clear();
         self.put = false;
         let used = if self.z3.is_empty() { Use::Off } else { answers::wanted() };
-        self.expected = if used == Use::Off { None } else { answers::find(&self.key) };
+        self.expected = if used == Use::Off { None } else { answers::find(&self.key, &OF_Z3) };
         if used == Use::On {
             if let Some(lines) = &self.expected {
                 self.owed.push(answer(lines.clone()));
@@ -229,6 +230,7 @@ impl Talk {
             none => none.insert(Process::take(&self.options, &self.text, guard)?),
         };
         self.turn = Some(Turn::take());
+        self.since = Instant::now();
         let rest = &self.text[self.sent..];
         process.idle = false;
         self.put = true;
@@ -316,7 +318,8 @@ impl Talk {
             Some(before) => differ(&before.join(" "), &self.heard.join(" ")),
             None => {
                 if answers::wanted() != Use::Off {
-                    answers::keep(&self.key, &self.heard);
+                    let shelf = if self.since.elapsed() < SLOW { Shelf::Usual } else { Shelf::Slow };
+                    answers::keep(&self.key, shelf, &self.heard);
                 }
                 Ok(())
             }

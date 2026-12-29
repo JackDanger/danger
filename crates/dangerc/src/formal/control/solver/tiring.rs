@@ -3,7 +3,7 @@
 //! Work is counted and not timed, so such an attempt ends the same way every time. A wrong entry
 //! could only lose a proof, never make one.
 
-use super::answers::{self, Use};
+use super::answers::{self, Shelf, Use, OF_Z3};
 
 /// Names an attempt by everything that its outcome depends on.
 pub struct Tiring(String);
@@ -28,7 +28,7 @@ impl Tiring {
     }
 
     fn kept(&self) -> bool {
-        answers::find(&self.0).is_some_and(|lines| lines == [SPENT])
+        answers::find(&self.0, &OF_Z3).is_some_and(|lines| lines == [SPENT])
     }
 
     pub fn is_known(&self) -> bool {
@@ -40,7 +40,7 @@ impl Tiring {
         if answers::wanted() == Use::Verify {
             assert!(spent || !self.kept(), "an attempt ended that spent all of its work before");
         } else if spent {
-            answers::keep(&self.0, &[SPENT.to_owned()]);
+            answers::keep(&self.0, Shelf::Slow, &[SPENT.to_owned()]);
         }
     }
 }

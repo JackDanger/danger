@@ -4,12 +4,19 @@
 //! counterexample, and what a question rests on, are kept when they are asked for. As before, nothing
 //! that is reported may rest on there being no counterexample.
 
-use super::answers::{self, Use};
+use super::answers::{self, Shelf, Use};
 
 /// Shorter questions are answered faster than they are looked up.
 const SHORTEST: usize = 1024;
 
 pub struct Before(String);
+
+/// Names all that an answer depends on but the question: the text of the solver. Another build of
+/// Danger with the same solver answers the same.
+fn solver() -> &'static str {
+    static SOLVER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SOLVER.get_or_init(|| answers::key(include_str!("own.rs"), concat!(include_str!("own/sat.rs"), include_str!("own/dag.rs"), include_str!("own/bits.rs"))))
+}
 
 /// Whether there is a counterexample, or None if that is not known, and the work it took to say so.
 pub type Said = (Option<bool>, u64);
@@ -20,8 +27,7 @@ impl Before {
         if script.len() < SHORTEST || answers::wanted() == Use::Off {
             return None;
         }
-        let danger = crate::daemon::current_exe_stamp();
-        (danger != "-").then(|| Before(answers::key(&format!("own {danger} {most}"), script)))
+        Some(Before(answers::key(&format!("own {} {most}", solver()), script)))
     }
 
     /// The same question, and `what` is asked about the answer.
@@ -35,7 +41,7 @@ impl Before {
 
     /// What was kept, unless it is only to be compared.
     pub fn lines(&self) -> Option<Vec<String>> {
-        if answers::wanted() == Use::On { answers::find(&self.0) } else { None }
+        if answers::wanted() == Use::On { answers::find(&self.0, &[Shelf::Quick]) } else { None }
     }
 
     pub fn learn(&self, (said, work): Said) {
@@ -49,9 +55,9 @@ impl Before {
 
     pub fn keep(&self, lines: &[String]) {
         if answers::wanted() == Use::Verify {
-            assert!(answers::find(&self.0).is_none_or(|before| before == lines), "a question without z3 ended in another way before");
+            assert!(answers::find(&self.0, &[Shelf::Quick]).is_none_or(|before| before == lines), "a question without z3 ended in another way before");
         }
-        answers::keep(&self.0, lines);
+        answers::keep(&self.0, Shelf::Quick, lines);
     }
 }
 

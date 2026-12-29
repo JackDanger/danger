@@ -13,7 +13,8 @@ use std::sync::OnceLock;
 
 use crate::cli::toolchain::sha256_bytes;
 
-/// The size at which a file forgets the older half of its answers. There are at most 4096 files.
+/// The size at which a file forgets the older half of its answers. There are at most 4096 files on
+/// each [`Shelf`].
 const FULL: u64 = 64 * 1024;
 /// An answer longer than this is not kept.
 const LONG: usize = 32 * 1024;
@@ -47,9 +48,29 @@ pub(super) fn key(before: &str, text: &str) -> String {
     sha256_bytes(format!("{before}\n{text}").as_bytes())
 }
 
-fn dir() -> Option<&'static Path> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| Some(crate::home::Home::find().ok()?.shared().join("answers"))).as_deref()
+/// Where answers are kept. A full shelf forgets its oldest, so what took long stands apart from the
+/// many that did not.
+#[derive(Clone, Copy)]
+pub(super) enum Shelf {
+    /// What Danger found without z3.
+    Quick,
+    Usual,
+    /// What took at least [`SLOW`].
+    Slow,
+}
+
+pub(super) const SLOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+impl Shelf {
+    fn dir(self) -> Option<PathBuf> {
+        static SHARED: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let shared = SHARED.get_or_init(|| Some(crate::home::Home::find().ok()?.shared())).as_deref()?;
+        Some(shared.join(match self {
+            Shelf::Quick => "answers-quick",
+            Shelf::Usual => "answers",
+            Shelf::Slow => "answers-slow",
+        }))
+    }
 }
 
 /// Writes each word without its leading zeros, since most words of a model are small: `#x00ff` is
@@ -93,10 +114,13 @@ fn sum(key: &str, lines: &str) -> String {
     sha256_bytes(format!("{key} {lines}").as_bytes())[..16].to_owned()
 }
 
-/// The lines of one answer, if it was kept and is whole.
-pub(super) fn find(key: &str) -> Option<Vec<String>> {
-    find_in(dir()?, key)
+/// The lines of one answer, if it was kept on one of these and is whole.
+pub(super) fn find(key: &str, shelves: &[Shelf]) -> Option<Vec<String>> {
+    shelves.iter().find_map(|s| find_in(&s.dir()?, key))
 }
+
+/// Where an answer of z3 may be.
+pub(super) const OF_Z3: [Shelf; 2] = [Shelf::Usual, Shelf::Slow];
 
 fn find_in(dir: &Path, key: &str) -> Option<Vec<String>> {
     let all = std::fs::read(dir.join(&key[..3])).ok()?;
@@ -107,9 +131,9 @@ fn find_in(dir: &Path, key: &str) -> Option<Vec<String>> {
 }
 
 /// Losing an answer costs time and nothing else, so nothing here is an error.
-pub(super) fn keep(key: &str, lines: &[String]) {
-    if let Some(dir) = dir() {
-        keep_in(dir, key, lines);
+pub(super) fn keep(key: &str, shelf: Shelf, lines: &[String]) {
+    if let Some(dir) = shelf.dir() {
+        keep_in(&dir, key, lines);
     }
 }
 
