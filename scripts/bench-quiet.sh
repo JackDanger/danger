@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage="usage: scripts/bench-quiet.sh --compare-dir HOST_DIR [--with-danger-o3] [--rounds N] [TASK...]
-       scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only] [BENCH.rs]...
+       scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only] [--verified] [BENCH.rs]...
        scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only]
            --bin NAME=PATH... --case NAME='ARGS <INPUT'...
 
@@ -27,6 +27,12 @@ physical core among CPUs 0-15. The time is the one
 the program reports, and every build has to print the same output, apart from its timing lines.
 The benchmarks default to bench/*.rs, built with scripts/rattle-build.sh and its defaults.
 
+With --verified, build the seven release benchmarks (or the named .rs files) with the
+release proof kit and mir-llvm on the host. Compare against rustc -O for x86-64-v3.
+Require an axiom-free verdict, identical stdout and a median no slower than rustc on each benchmark. Keep
+raw results and times.csv in target/bench-quiet/verified. Use the same names and
+round count with --report-only.
+
 With --bin, nothing is built. Each --bin names a binary already on the build host, and each
 --case a command line to run it with, and the file on the build host its stdin reads. Every
 binary runs every case each round, on all of CPUs 0-15, with stdout to /dev/null. The time is
@@ -35,13 +41,14 @@ each binary's median with the first --bin's.
 
 DANGER_BUILD_HOST is the build host's shell, as in \`danger build\`."
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-compare_dir= extra_backend= columns=3 rounds=11 quiet_deadline=1800 report_only=false benches=() bins=() cases=()
+compare_dir='' extra_backend='' columns=3 rounds=11 quiet_deadline=1800 report_only=false verified=false benches=() bins=() cases=()
 while [ $# -gt 0 ]; do
   case $1 in
     --compare-dir) compare_dir=$2; shift 2 ;;
     --with-danger-o3) extra_backend=--with-danger-o3; columns=4; shift ;;
     --rounds) rounds=$2; shift 2 ;;
     --quiet-deadline) quiet_deadline=$2; shift 2 ;;
+    --verified) verified=true; shift ;;
     --report-only) report_only=true; shift ;;
     --bin) bins+=("$2"); shift 2 ;;
     --case) cases+=("$2"); shift 2 ;;
@@ -53,12 +60,26 @@ if [[ -n $extra_backend && -z $compare_dir ]]; then
   echo "--with-danger-o3 needs --compare-dir" >&2
   exit 2
 fi
-source "$root/scripts/build-host.sh"
+if [[ $verified == true && ( -n $compare_dir || ${#bins[@]} -gt 0 || ${#cases[@]} -gt 0 ) ]]; then
+  echo "--verified takes only .rs benchmarks" >&2
+  exit 2
+fi
+[[ "$rounds" =~ ^[1-9][0-9]*$ && "$quiet_deadline" =~ ^[0-9]+$ ]] || exit 2
+if [[ $report_only == false ]]; then
+  source "$root/scripts/build-host.sh"
+else
+  remote_root=''
+fi
 work="$root/target/bench-quiet"
 
-if [ -n "$compare_dir" ]; then
+if [ "$verified" = true ]; then
+  mode=verified
+  work="$work/verified"
+  if [ ${#benches[@]} -eq 0 ]; then
+    benches=("$root"/bench/{collatz,collatz_wrapping,sieve_matmul,alias_kernel,mpmc_handwritten,word_frequency,generic_dispatch}.rs)
+  fi
+elif [ -n "$compare_dir" ]; then
   mode=compare
-  [[ "$rounds" =~ ^[1-9][0-9]*$ && "$quiet_deadline" =~ ^[0-9]+$ ]] || exit 2
   [ ${#bins[@]} -eq 0 ] && [ ${#cases[@]} -eq 0 ] && [ "$report_only" = false ] || exit 2
 elif [ ${#bins[@]} -gt 0 ] || [ ${#cases[@]} -gt 0 ]; then
   mode=bin
@@ -159,17 +180,29 @@ fi
 
 fetch_results() {
   mkdir -p "$work"
-  find "$work" -type f -delete
-  printf '%s\n' "$1" | timeout 5h sh -c "$host" > "$work/out.tar" && [ -s "$work/out.tar" ] \
-    && tar -C "$work" -xf "$work/out.tar" || { echo "the quiet runs failed" >&2; exit 1; }
+  if [ -d "$work/out" ]; then find "$work/out" -type f -delete; fi
+  if [ "$mode" = verified ]; then rm -f "$work/times.csv"; fi
+  if ! printf '%s\n' "$1" | timeout 5h sh -c "$host" > "$work/out.tar" ||
+      [ ! -s "$work/out.tar" ] || ! tar -C "$work" -xf "$work/out.tar"; then
+    echo "the quiet runs failed" >&2
+    exit 1
+  fi
 }
 
 names=()
-for bench in "${benches[@]}"; do names+=("$(basename "${bench%.rs}")"); done
+for bench in "${benches[@]}"; do
+  name=$(basename "${bench%.rs}")
+  [[ $name =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $bench == *.rs ]] || { echo "expected NAME.rs: $bench" >&2; exit 2; }
+  names+=("$name")
+done
 run_on_host() {
   staging=$(mktemp -d)
   trap 'find "$staging" -type f -delete; find "$staging" -depth -type d -empty -delete' EXIT
-  cp -- "${benches[@]}" "$root/scripts/rattle-build.sh" "$staging/"
+  cp -- "${benches[@]}" "$root/scripts/rattle-build.sh" "$root/scripts/rattle-verdict.sh" "$staging/"
+  if [ "$verified" = true ]; then
+    remote_dir=$(echo 'mktemp -d /tmp/danger-verified.XXXXXXXX' | sh -c "$host")
+    [[ $remote_dir =~ ^/tmp/danger-verified[.][a-zA-Z0-9]{8}$ ]] || exit 1
+  fi
   { printf 'set -e; mkdir -p %s/src; find %s -type f -delete; exec tar -C %s/src -x\n' \
       "$remote_dir" "$remote_dir" "$remote_dir"; tar -C "$staging" -c .; } \
     | timeout 600 sh -c "$host" || { echo "cannot send the benchmarks to the build host" >&2; exit 1; }
@@ -178,15 +211,30 @@ run_on_host() {
 set -uo pipefail
 export PATH=\$HOME/bin:\$HOME/.cargo/bin:\$PATH
 dir=$remote_dir
-builtin cd "\$dir"
+builtin cd "\$dir" || exit 1
+if [ "$verified" = true ]; then
+  trap 'find "\$dir" -depth -delete' EXIT
+  export RATTLE_VERDICTS=\$dir/verdicts
+fi
 mkdir -p bin out
 names="${names[*]}"
 builds="rattle-o3-release llvm-release llvm-release-noalias llvm-unwind-release llvm-checked rustc rustc-checked"
+if [ "$verified" = true ]; then builds="llvm-verified rustc"; fi
 quiet_deadline=$quiet_deadline
 build_all() {
   set -e
   for name in \$names; do
     source=src/\$name.rs
+    if [ "$verified" = true ]; then
+      # Give every build its own record, including two inputs that produce identical MIR.
+      records="\$RATTLE_VERDICTS/\$name"
+      RATTLE_VERDICTS="\$records" bash src/rattle-verdict.sh --llvm --release --target-cpu x86-64-v3 "\$source" "bin/\$name.llvm-verified"
+      cp "\$records"/*/provenance "out/\$name.provenance"
+      grep -qx 'axioms none' "out/\$name.provenance" || { echo "verdict for \$name uses axioms" >&2; exit 1; }
+      rustc -O -C target-cpu=x86-64-v3 --edition 2021 -o "bin/\$name.rustc" "\$source"
+      sha256sum "\$source" "bin/\$name.llvm-verified" "bin/\$name.rustc" >> out/SHA256SUMS
+      continue
+    fi
     bash src/rattle-build.sh --backend rattle-o3 --release --target-cpu x86-64-v3 \$source bin/\$name.rattle-o3-release
     bash src/rattle-build.sh --backend llvm --release --target-cpu x86-64-v3 \$source bin/\$name.llvm-release
     bash src/rattle-build.sh --backend llvm --target-cpu x86-64-v3 \$source bin/\$name.llvm-checked
@@ -314,6 +362,9 @@ if [ $mode = bin ]; then
 fi
 
 if [ "$report_only" = false ]; then run_on_host; fi
+if [ "$mode" = verified ]; then
+  exec python3 "$root/bench/verified.py" "$work" "$rounds" "${names[@]}"
+fi
 [ -d "$work/out" ] || { echo "no run in $work to report" >&2; exit 1; }
 
 milliseconds() {

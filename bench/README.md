@@ -3,6 +3,28 @@
 For real application timings, see [gzippy at one, four and eight workers](gzippy-2026-12-21/README.md).
 That experiment measures the scheduler changes and compares all three backends.
 
+## Compare verified LLVM release builds with rustc
+
+With a Linux x86-64 build host configured as in [CONTRIBUTING.md](../CONTRIBUTING.md),
+set `MIR_LLVM` on that host to the built backend under test. Run
+
+```sh
+scripts/bench-quiet.sh --verified
+scripts/bench-quiet.sh --verified --report-only
+```
+
+The first command builds the [seven release benchmarks](../docs/llvm-backend.md)
+through `rattle-verdict.sh --llvm --release` with the release proof kit and through
+`rustc -O`, both targeting x86-64-v3. It checks the kit reports no axioms. For
+a smaller run, pass one or more files such as `bench/generic_dispatch.rs`. The
+second command rereads local samples, with the same file list and round count.
+
+Each round measures the time the program reports. Any nonzero exit, missing
+sample, differing stdout or median slower than rustc fails the command.
+`target/bench-quiet/verified` holds the samples, build logs, provenance,
+source and binary hashes and `times.csv`. The [December 29 comparison](verified-2026-12-29/)
+also includes a third column for the prior backend.
+
 ## Check a gzippy build for regressions
 
 Build the same [gzippy port](../docs/gzippy-port.md#run-the-current-port)

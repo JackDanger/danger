@@ -80,6 +80,10 @@ Where one does not hold yet, the gap is a request below.
   before-allocation counterexample in `docs/proof-track.md`). Done when an AnTT witness identifies
   eligible projections and disjoint argument storage, and all seven release benchmarks meet
   `rustc -O` with and without a proof kit.
+- **Benchmark verified ARM64 release builds.** `scripts/bench-quiet.sh --verified` compares
+  seven x86-64-v3 programs on a quiet Linux host, including `generic_dispatch.rs`. Done when
+  the same verdict, output and median checks run on native ARM64 with a matching CPU target
+  and a measured quiet core set. ARM64 timings not measured here.
 
 - **Bound every recursion of the compiler.** Some passes of the front end recurse once for each level that
   the source nests, so a deep enough source ends the compiler for lack of stack. They are the last lines of
