@@ -9,7 +9,8 @@ export DANGER_SHARED_DIR=${DANGER_SHARED_DIR:-$root/target/shared}
 cargo_test() { cargo test --manifest-path "$root/Cargo.toml" "$@"; }
 case ${1:-} in
     prover) cargo_test -p dangerc --bins -- formal::control ;;
-    units) cargo_test -p dangerc --bins -- --skip formal::control ;;
+    soundness) cargo_test -p dangerc --bins -- formal::soundness ;;
+    units) cargo_test -p dangerc --bins -- --skip formal::control --skip formal::soundness ;;
     long) cargo_test -p dangerc "${long[@]/#/--test=}" ;;
     rest)
         tests=()
@@ -22,5 +23,5 @@ case ${1:-} in
         cargo_test --workspace --exclude dangerc || code=$?
         exit "$code"
         ;;
-    *) echo "usage: scripts/test-part.sh prover|units|long|rest" >&2; exit 2 ;;
+    *) echo "usage: scripts/test-part.sh prover|soundness|units|long|rest" >&2; exit 2 ;;
 esac

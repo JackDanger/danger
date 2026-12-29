@@ -46,6 +46,23 @@ fn split(source: &str) -> crate::ast::Program {
     program
 }
 
+/// Runs `f` once for each seed in `first..first + count`, across up to `max_workers` threads.
+fn for_each_seed(first: u64, count: u64, max_workers: usize, f: impl Fn(u64) + Sync) {
+    let next = AtomicU64::new(first);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(max_workers).max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= first + count {
+                    return;
+                }
+                f(seed);
+            });
+        }
+    });
+}
+
 /// Counts the proofs among `count` programs. `proves` says whether one covers runs whose
 /// arithmetic wraps.
 fn sweep(name: &str, count: u64, workers: usize, proves: impl Fn(&crate::ast::Program) -> Option<bool> + Sync) -> u64 {
@@ -54,30 +71,19 @@ fn sweep(name: &str, count: u64, workers: usize, proves: impl Fn(&crate::ast::Pr
         "install z3 and put it on PATH: without it this test checks nothing"
     );
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (next, accepted, unfinished) = (AtomicU64::new(first), AtomicU64::new(0), AtomicU64::new(0));
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(workers));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
-                        return;
-                    }
-                    let program = Program::random(&mut Rng::new(seed), name == "control");
-                    if !program.starts_true() {
-                        continue;
-                    }
-                    let source = program.source();
-                    let Some(wraps) = proves(&parse(&source)) else { continue };
-                    accepted.fetch_add(1, Ordering::Relaxed);
-                    match program.run(wraps, 60_000) {
-                        Outcome::Broken => panic!("{name}, seed {seed}: proved, and a run breaks it\n{source}"),
-                        Outcome::Unfinished => drop(unfinished.fetch_add(1, Ordering::Relaxed)),
-                        Outcome::Holds { .. } => {}
-                    }
-                }
-            });
+    let (accepted, unfinished) = (AtomicU64::new(0), AtomicU64::new(0));
+    for_each_seed(first, count, workers, |seed| {
+        let program = Program::random(&mut Rng::new(seed), name == "control");
+        if !program.starts_true() {
+            return;
+        }
+        let source = program.source();
+        let Some(wraps) = proves(&parse(&source)) else { return };
+        accepted.fetch_add(1, Ordering::Relaxed);
+        match program.run(wraps, 60_000) {
+            Outcome::Broken => panic!("{name}, seed {seed}: proved, and a run breaks it\n{source}"),
+            Outcome::Unfinished => drop(unfinished.fetch_add(1, Ordering::Relaxed)),
+            Outcome::Holds { .. } => {}
         }
     });
     let accepted = accepted.into_inner();
@@ -93,24 +99,25 @@ fn message_proofs_hold_in_every_run() {
     let count = setting("DANGER_SOUNDNESS_MESSAGES", 48);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 2_000_000);
-    let (mut broken, mut holding, mut accepted, mut fine) = (0, 0, 0, 0);
-    for seed in first..first + count {
+    let tally = [const { AtomicU64::new(0) }; 4];
+    for_each_seed(first, count, 4, |seed| {
         let program = messages::Program::random(&mut Rng::new(seed), seed % 8 != 0);
         if !program.starts_true() {
-            continue;
+            return;
         }
         let outcome = program.run(20_000);
         let source = program.source();
         if outcome == messages::Outcome::Broken {
-            broken += 1;
+            tally[0].fetch_add(1, Ordering::Relaxed);
             assert!(!control::proves_blind(&parse(&source), budget), "messages, seed {seed}: proved, and a run breaks it\n{source}");
             assert!(!control::proves_blind(&split(&source), budget), "messages, seed {seed}: proved with fine steps, and a run breaks it\n{source}");
         } else if seed % 8 == 0 {
-            holding += 1;
-            accepted += u64::from(control::proves(&parse(&source), budget).is_some());
-            fine += u64::from(control::proves(&split(&source), budget).is_some());
+            tally[1].fetch_add(1, Ordering::Relaxed);
+            tally[2].fetch_add(u64::from(control::proves(&parse(&source), budget).is_some()), Ordering::Relaxed);
+            tally[3].fetch_add(u64::from(control::proves(&split(&source), budget).is_some()), Ordering::Relaxed);
         }
-    }
+    });
+    let [broken, holding, accepted, fine] = tally.map(AtomicU64::into_inner);
     println!("messages: {count} programs, {broken} broken claims refused, {accepted} of {holding} others proved, {fine} with fine steps");
     assert!(broken * 3 > count && accepted * 10 > holding && fine * 10 > holding, "too few to mean anything: {broken} broken, {accepted} of {holding} proved");
 }
@@ -122,24 +129,25 @@ fn order_proofs_hold_in_every_run() {
     let count = setting("DANGER_SOUNDNESS_ORDERS", 6);
     let first = setting("DANGER_SOUNDNESS_SEED", 6000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 40_000_000);
-    let (mut broken, mut holding, mut accepted) = (0, 0, 0);
-    for seed in first..first + count {
+    let tally = [const { AtomicU64::new(0) }; 3];
+    for_each_seed(first, count, 4, |seed| {
         for program in messages::Program::lining_up(&mut Rng::new(seed)) {
             let source = program.source();
             match program.run(20_000) {
                 messages::Outcome::Broken => {
-                    broken += 1;
+                    tally[0].fetch_add(1, Ordering::Relaxed);
                     assert!(!control::proves_blind(&parse(&source), budget), "order, seed {seed}: proved, and a run breaks it\n{source}");
                     assert!(!control::proves_blind(&split(&source), budget), "order, seed {seed}: proved with fine steps, and a run breaks it\n{source}");
                 }
                 messages::Outcome::Holds { .. } => {
-                    holding += 1;
-                    accepted += u64::from(control::proves(&parse(&source), budget).is_some());
+                    tally[1].fetch_add(1, Ordering::Relaxed);
+                    tally[2].fetch_add(u64::from(control::proves(&parse(&source), budget).is_some()), Ordering::Relaxed);
                 }
                 messages::Outcome::Unfinished => {}
             }
         }
-    }
+    });
+    let [broken, holding, accepted] = tally.map(AtomicU64::into_inner);
     println!("order: {count} programs, {broken} broken claims refused, {accepted} of {holding} others proved");
     assert!(broken > count && accepted * 3 > holding, "too few to mean anything: {broken} broken, {accepted} of {holding} proved");
 }
@@ -263,25 +271,26 @@ fn facts_about_messages_prove_nothing_false() {
 fn counts_hold_for_every_number_of_processes() {
     let count = setting("DANGER_SOUNDNESS_COUNTS", 40);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (mut proved, mut false_claims, mut near) = (0, 0, 0);
-    for seed in first..first + count {
+    let tally = [const { AtomicU64::new(0) }; 3];
+    for_each_seed(first, count, 4, |seed| {
         let protocol = counting::Protocol::random(&mut Rng::new(seed));
         let source = protocol.source();
         let texts: Vec<String> = protocol.claims.iter().map(|c| c.0.clone()).collect();
         let blind = control::blind(seed % 4 != 0);
         let pinned = control::covers(&parse(&source), 20_000_000, &texts, seed % 2 == 0);
         drop(blind);
-        let Some(pinned) = pinned else { continue };
+        let Some(pinned) = pinned else { return };
         for ((text, claim), pinned) in protocol.claims.iter().zip(pinned) {
             let broken = |sizes: std::ops::RangeInclusive<usize>| sizes.into_iter().find(|n| !protocol.holds(*claim, *n, 20_000));
-            false_claims += u64::from(broken(1..=3).is_some());
+            tally[1].fetch_add(u64::from(broken(1..=3).is_some()), Ordering::Relaxed);
             let Some(pinned) = pinned else { continue };
-            proved += 1;
-            near += u64::from(protocol.near_the_end());
+            tally[0].fetch_add(1, Ordering::Relaxed);
+            tally[2].fetch_add(u64::from(protocol.near_the_end()), Ordering::Relaxed);
             let run = if pinned { broken(2..=2) } else { broken(1..=4) };
             assert!(run.is_none(), "seed {seed}: `{text}` is proved, and a run of {run:?} processes breaks it\n{source}");
         }
-    }
+    });
+    let [proved, false_claims, near] = tally.map(AtomicU64::into_inner);
     println!("counts: {count} programs, {proved} claims proved, {near} of them near the end of a word, {false_claims} are false");
     assert!(proved * 20 > count && false_claims > 0, "too few to mean anything: {proved}, {false_claims} of {count}");
 }
@@ -293,12 +302,13 @@ fn counts_hold_for_every_number_of_processes() {
 fn an_expression_means_the_same_in_every_place() {
     let count = setting("DANGER_SOUNDNESS_PLACES", 60);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let mut wrong = Vec::new();
-    let (mut proved, mut lies, mut refused) = (0, 0, std::collections::BTreeMap::<String, u64>::new());
-    for seed in first..first + count {
+    let wrong = std::sync::Mutex::new(Vec::new());
+    let refused = std::sync::Mutex::new(std::collections::BTreeMap::<String, u64>::new());
+    let tally = [const { AtomicU64::new(0) }; 2];
+    for_each_seed(first, count, 4, |seed| {
         let placed = placing::Placed::random(&mut Rng::new(seed));
         if !placed.starts() {
-            continue;
+            return;
         }
         let source = placed.source();
         let blind = control::blind(seed % 4 != 0);
@@ -307,19 +317,23 @@ fn an_expression_means_the_same_in_every_place() {
         let answers = match answers {
             Ok(answers) => answers,
             Err(why) => {
-                *refused.entry(why.split_once(": ").map_or(why.clone(), |(_, what)| what.split(';').next().unwrap_or(what).to_owned())).or_insert(0) += 1;
-                continue;
+                let key = why.split_once(": ").map_or(why.clone(), |(_, what)| what.split(';').next().unwrap_or(what).to_owned());
+                *refused.lock().unwrap().entry(key).or_insert(0) += 1;
+                return;
             }
         };
         let (here, anywhere) = (placed.broken(true), placed.broken(false));
-        lies += anywhere.iter().filter(|b| b.somehow()).count() as u64;
+        tally[1].fetch_add(anywhere.iter().filter(|b| b.somehow()).count() as u64, Ordering::Relaxed);
         for (k, limits) in answers.into_iter().enumerate().filter_map(|(k, a)| Some((k, a?))) {
-            proved += 1;
+            tally[0].fetch_add(1, Ordering::Relaxed);
             if (if limits.pinned { &here } else { &anywhere })[k].despite(limits.given) {
-                wrong.push(format!("seed {seed}: `c{k}` is proved but for {limits:?}, and a run breaks it\n{source}"));
+                wrong.lock().unwrap().push(format!("seed {seed}: `c{k}` is proved but for {limits:?}, and a run breaks it\n{source}"));
             }
         }
-    }
+    });
+    let [proved, lies] = tally.map(AtomicU64::into_inner);
+    let wrong = wrong.into_inner().unwrap();
+    let refused = refused.into_inner().unwrap();
     println!("places: {count} programs, {proved} claims proved, {lies} are false, refused: {refused:#?}");
     assert!(wrong.is_empty(), "{} of them are false\n{}", wrong.len(), wrong.join("\n"));
     assert!(proved * 20 > count && lies > 0, "too few to mean anything: {proved}, {lies} of {count}");
@@ -331,8 +345,8 @@ fn an_expression_means_the_same_in_every_place() {
 fn searches_of_unknown_ranges_prove_nothing_false() {
     let count = setting("DANGER_SOUNDNESS_SEARCHES", 150);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (mut proved, mut lies, mut refused, mut clean) = (0, 0, 0, 0);
-    for seed in first..first + count {
+    let tally = [const { AtomicU64::new(0) }; 4];
+    for_each_seed(first, count, 4, |seed| {
         let program = searches::Program::random(&mut Rng::new(seed));
         let source = program.source();
         let mut parsed = parse(&source);
@@ -344,20 +358,21 @@ fn searches_of_unknown_ranges_prove_nothing_false() {
                 Kind::Overflow => overflows,
                 _ => continue,
             };
-            clean += 1;
+            tally[3].fetch_add(1, Ordering::Relaxed);
             assert!(!broken, "seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
         }
         let blind = control::blind(seed % 4 != 0);
         let (settled, stopped) = control::proofs(&parse(&source), 4_000_000, "has to be exact");
         drop(blind);
-        refused += u64::from(stopped);
+        tally[2].fetch_add(u64::from(stopped), Ordering::Relaxed);
         for k in 0..program.claims.len() {
-            lies += u64::from(!program.holds(k, true));
+            tally[1].fetch_add(u64::from(!program.holds(k, true)), Ordering::Relaxed);
             let Some(wraps) = settled.get(&format!("c{k}")) else { continue };
-            proved += 1;
+            tally[0].fetch_add(1, Ordering::Relaxed);
             assert!(program.holds(k, *wraps), "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}");
         }
-    }
+    });
+    let [proved, lies, refused, clean] = tally.map(AtomicU64::into_inner);
     println!("searches: {count} programs, {refused} refused, {proved} claims proved, {lies} are false, {clean} times no panic or no overflow");
     assert!(proved * 20 > count && lies > 0 && refused * 20 <= count && clean * 20 > count, "too few to mean anything: {proved}, {lies}, {refused} of {count}");
 }
@@ -506,20 +521,8 @@ fn a_deep_run_is_repeated_by_its_own_steps() {
 fn settled_builtin_claims_hold_in_every_run() {
     let count = setting("DANGER_SOUNDNESS_FAULTS", 40);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 6]);
-    std::thread::scope(|scope| {
-        for _ in 0..2 {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
-                        return;
-                    }
-                    hold(seed, &tally);
-                }
-            });
-        }
-    });
+    let tally = [const { AtomicU64::new(0) }; 6];
+    for_each_seed(first, count, 2, |seed| hold(seed, &tally));
     let [panic, overflow, deadlock, invariant, whole, real] = tally.map(AtomicU64::into_inner);
     println!("faults: {count} programs, proved: {panic} panic, {overflow} overflow, {deadlock} deadlock, {invariant} invariant, {whole} of them outright; {real} shown to break");
     for proved in [panic, overflow, deadlock, invariant, real] {
@@ -532,9 +535,9 @@ fn settled_builtin_claims_hold_in_every_run() {
 fn builtin_claims_mean_the_same_in_every_place() {
     let count = setting("DANGER_SOUNDNESS_PLACES", 60);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 6]);
+    let tally = [const { AtomicU64::new(0) }; 6];
     let add = |slot: usize| _ = tally[slot].fetch_add(1, Ordering::Relaxed);
-    let check = |seed: u64| {
+    for_each_seed(first, count, 2, |seed| {
         let placed = placing::Placed::random(&mut Rng::new(seed));
         if !placed.starts() {
             return;
@@ -569,19 +572,6 @@ fn builtin_claims_mean_the_same_in_every_place() {
             }
         }
         add(4);
-    };
-    std::thread::scope(|scope| {
-        for _ in 0..2 {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
-                        return;
-                    }
-                    check(seed);
-                }
-            });
-        }
     });
     let [panic, overflow, invariant, real, ran, far] = tally.map(AtomicU64::into_inner);
     println!("places: {ran} programs, proved: {panic} panic, {overflow} overflow, {invariant} invariant; {real} shown to break, {far} said to at other values");
@@ -598,9 +588,10 @@ fn sets_and_messages_mean_the_same_in_every_place() {
     let count = setting("DANGER_SOUNDNESS_TELLING", 60);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 20_000_000);
-    let mut wrong = Vec::new();
-    let (mut proved, mut lies, mut refused) = (0, 0, std::collections::BTreeMap::<String, u64>::new());
-    for seed in first..first + count {
+    let wrong = std::sync::Mutex::new(Vec::new());
+    let refused = std::sync::Mutex::new(std::collections::BTreeMap::<String, u64>::new());
+    let tally = [const { AtomicU64::new(0) }; 2];
+    for_each_seed(first, count, 4, |seed| {
         let telling = telling::Telling::random(&mut Rng::new(seed));
         let source = telling.source();
         let blind = control::blind(seed % 4 != 0);
@@ -610,20 +601,23 @@ fn sets_and_messages_mean_the_same_in_every_place() {
             Ok(answers) => answers,
             Err(why) => {
                 let what = why.rsplit(" computes with ").next().unwrap_or(&why);
-                *refused.entry(what.split(';').next().unwrap_or(what).to_owned()).or_insert(0) += 1;
-                continue;
+                *refused.lock().unwrap().entry(what.split(';').next().unwrap_or(what).to_owned()).or_insert(0) += 1;
+                return;
             }
         };
-        let Some(here) = telling.broken(true, 100_000) else { continue };
+        let Some(here) = telling.broken(true, 100_000) else { return };
         let anywhere = telling.broken(false, 100_000).unwrap_or_else(|| here.clone());
-        lies += anywhere.iter().filter(|b| b.despite(true)).count() as u64;
+        tally[1].fetch_add(anywhere.iter().filter(|b| b.despite(true)).count() as u64, Ordering::Relaxed);
         for (k, limits) in answers.into_iter().enumerate().filter_map(|(k, a)| Some((k, a?))) {
-            proved += 1;
+            tally[0].fetch_add(1, Ordering::Relaxed);
             if (if limits.pinned { &here } else { &anywhere })[k].despite(limits.given[1]) {
-                wrong.push(format!("seed {seed}: `c{k}` is proved but for {limits:?}, and a run breaks it\n{source}"));
+                wrong.lock().unwrap().push(format!("seed {seed}: `c{k}` is proved but for {limits:?}, and a run breaks it\n{source}"));
             }
         }
-    }
+    });
+    let [proved, lies] = tally.map(AtomicU64::into_inner);
+    let wrong = wrong.into_inner().unwrap();
+    let refused = refused.into_inner().unwrap();
     println!("sets and messages: {count} programs, {proved} claims proved, {lies} are false, refused: {refused:#?}");
     assert!(wrong.is_empty(), "{} of them are false\n{}", wrong.len(), wrong.join("\n"));
     assert!(proved * 20 > count && lies > 0, "too few to mean anything: {proved}, {lies} of {count}");
@@ -645,27 +639,28 @@ fn right_after_a_release(written: fn(&regions::Program) -> String) {
     let count = setting("DANGER_SOUNDNESS_REGIONS", 80);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 3_000_000);
-    let (mut proved, mut fine, mut lies, mut hidden) = (0, 0, 0, 0);
-    for seed in first..first + count {
+    let tally = [const { AtomicU64::new(0) }; 4];
+    for_each_seed(first, count, 4, |seed| {
         let program = regions::Program::random(&mut Rng::new(seed));
         let source = written(&program);
-        let (Some(seen), Some(coarse)) = (program.run(true, 60_000), program.run(false, 60_000)) else { continue };
-        lies += seen.broken.iter().filter(|b| **b).count() as u64;
-        hidden += seen.broken.iter().zip(&coarse.broken).filter(|(fine, coarse)| **fine && !**coarse).count() as u64;
+        let (Some(seen), Some(coarse)) = (program.run(true, 60_000), program.run(false, 60_000)) else { return };
+        tally[2].fetch_add(seen.broken.iter().filter(|b| **b).count() as u64, Ordering::Relaxed);
+        tally[3].fetch_add(seen.broken.iter().zip(&coarse.broken).filter(|(fine, coarse)| **fine && !**coarse).count() as u64, Ordering::Relaxed);
         let blind = control::blind(seed % 4 != 0);
         let answers = [control::answered(&parse(&source), budget), control::answered(&split(&source), budget)];
         drop(blind);
-        for (answers, proved) in answers.into_iter().zip([&mut proved, &mut fine]) {
+        for (slot, answers) in answers.into_iter().enumerate() {
             let answers = answers.unwrap_or_else(|why| {
                 assert!(why.contains("work limit"), "seed {seed}: {why}\n{source}");
                 Vec::new()
             });
             for (k, _) in answers.iter().enumerate().filter(|(_, a)| a.is_some()) {
-                *proved += 1;
+                tally[slot].fetch_add(1, Ordering::Relaxed);
                 assert!(!seen.broken[k], "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}");
             }
         }
-    }
+    });
+    let [proved, fine, lies, hidden] = tally.map(AtomicU64::into_inner);
     println!("regions: {count} programs, {proved} claims proved, {fine} with fine steps, {lies} are false, {hidden} of them only right after a release");
     assert!(proved * 10 > count && fine * 10 > count && hidden * 20 > count, "too few to mean anything: {proved}, {hidden} of {count}");
 }
@@ -829,39 +824,29 @@ fn a_spec_is_proved_as_it_runs() {
 fn a_promise_that_is_proved_is_kept_in_every_fair_run() {
     let count = setting("DANGER_SOUNDNESS_PROMISES", 100);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 4]);
-    std::thread::scope(|scope| {
-        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
-                        return;
-                    }
-                    let made = waiting::Waiting::random(&mut Rng::new(seed));
-                    let blind = control::blind(seed % 4 != 0);
-                    let found = control::findings(&parse(&made.source), 4_000_000);
-                    drop(blind);
-                    let proof = found.into_iter().filter_map(|f| f.certificate).find(|c| c.kind == Kind::LeadsTo);
-                    let every = proof.as_ref().is_some_and(|p| p.params.iter().all(|(_, s)| *s == ParamScope::Every));
-                    let mut kept = true;
-                    for n in if made.sized && every { 1..=3 } else { 2..=2 } {
-                        let values = if made.sized { vec![("N".to_owned(), n)] } else { Vec::new() };
-                        let said = crate::audit::judged(&valued(&made.source, &values)).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", made.source));
-                        let broken = said.lines().any(|l| l.starts_with("original\tbroken\tp\t"));
-                        assert!(proof.is_none() || !broken, "seed {seed}: {proof:?} is proved, and a fair run of {n} breaks it\n{}", made.source);
-                        kept &= said.starts_with("original\tpass");
-                        tally[3].fetch_add(u64::from(broken), Ordering::Relaxed);
-                    }
-                    if kept && proof.is_none() {
-                        println!("seed {seed}: kept, and not proved\n{}", made.source);
-                    }
-                    tally[0].fetch_add(u64::from(proof.is_some()), Ordering::Relaxed);
-                    tally[1].fetch_add(u64::from(proof.is_some() && made.sized && every), Ordering::Relaxed);
-                    tally[2].fetch_add(u64::from(kept), Ordering::Relaxed);
-                }
-            });
+    let tally = [const { AtomicU64::new(0) }; 4];
+    for_each_seed(first, count, 4, |seed| {
+        let made = waiting::Waiting::random(&mut Rng::new(seed));
+        let blind = control::blind(seed % 4 != 0);
+        let found = control::findings(&parse(&made.source), 4_000_000);
+        drop(blind);
+        let proof = found.into_iter().filter_map(|f| f.certificate).find(|c| c.kind == Kind::LeadsTo);
+        let every = proof.as_ref().is_some_and(|p| p.params.iter().all(|(_, s)| *s == ParamScope::Every));
+        let mut kept = true;
+        for n in if made.sized && every { 1..=3 } else { 2..=2 } {
+            let values = if made.sized { vec![("N".to_owned(), n)] } else { Vec::new() };
+            let said = crate::audit::judged(&valued(&made.source, &values)).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", made.source));
+            let broken = said.lines().any(|l| l.starts_with("original\tbroken\tp\t"));
+            assert!(proof.is_none() || !broken, "seed {seed}: {proof:?} is proved, and a fair run of {n} breaks it\n{}", made.source);
+            kept &= said.starts_with("original\tpass");
+            tally[3].fetch_add(u64::from(broken), Ordering::Relaxed);
         }
+        if kept && proof.is_none() {
+            println!("seed {seed}: kept, and not proved\n{}", made.source);
+        }
+        tally[0].fetch_add(u64::from(proof.is_some()), Ordering::Relaxed);
+        tally[1].fetch_add(u64::from(proof.is_some() && made.sized && every), Ordering::Relaxed);
+        tally[2].fetch_add(u64::from(kept), Ordering::Relaxed);
     });
     let [proved, sized, kept, broken] = tally.map(AtomicU64::into_inner);
     println!("promises: {count} programs, {proved} proved, {sized} for every number of processes, {kept} kept, {broken} broken");
@@ -874,43 +859,33 @@ fn a_promise_that_is_proved_is_kept_in_every_fair_run() {
 fn locks_that_are_proved_free_of_deadlock_are_so_in_every_run() {
     let count = setting("DANGER_SOUNDNESS_LOCKS", 12);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 3]);
-    std::thread::scope(|scope| {
-        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
-                        return;
-                    }
-                    let made = locking::Locking::random(&mut Rng::new(seed));
-                    let blind = control::blind(seed % 4 != 0);
-                    let found = control::findings(&parse(&made.source), 1_000_000_000);
-                    drop(blind);
-                    let open: Vec<String> = found.iter().filter(|f| f.subject.as_ref().is_some_and(|s| s.id == "deadlock")).map(|f| f.message.clone()).collect();
-                    let proof = found.into_iter().filter_map(|f| f.certificate).find(|c| c.invariant == "deadlock" && c.given.is_empty());
-                    let every = |name: &str| proof.as_ref().is_some_and(|p| p.params.iter().all(|(n, s)| n != name || *s == ParamScope::Every));
-                    let mut free = true;
-                    for (n, l) in [(1, 2), (2, 2), (2, 3), (3, 2)] {
-                        if (n != 2 && !every("N")) || (made.long && l != 2 && !every("L")) || (!made.long && l == 3) {
-                            continue;
-                        }
-                        let mut values = vec![("N".to_owned(), n)];
-                        values.extend(made.long.then(|| ("L".to_owned(), l)));
-                        let said = crate::audit::judged(&valued(&made.source, &values)).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", made.source));
-                        let stuck = said.lines().any(|l| l.starts_with("original\tbroken\tdeadlock\t"));
-                        assert!(proof.is_none() || !stuck, "seed {seed}: {proof:?} is proved, and a run of {n} with {l} locks ends in a deadlock\n{}", made.source);
-                        free &= !stuck;
-                    }
-                    if free && proof.is_none() {
-                        println!("seed {seed}: free, and not proved: {open:?}\n{}", made.source);
-                    }
-                    tally[0].fetch_add(u64::from(proof.is_some()), Ordering::Relaxed);
-                    tally[1].fetch_add(u64::from(proof.is_some() && made.long && every("L")), Ordering::Relaxed);
-                    tally[2].fetch_add(u64::from(!free), Ordering::Relaxed);
-                }
-            });
+    let tally = [const { AtomicU64::new(0) }; 3];
+    for_each_seed(first, count, 4, |seed| {
+        let made = locking::Locking::random(&mut Rng::new(seed));
+        let blind = control::blind(seed % 4 != 0);
+        let found = control::findings(&parse(&made.source), 1_000_000_000);
+        drop(blind);
+        let open: Vec<String> = found.iter().filter(|f| f.subject.as_ref().is_some_and(|s| s.id == "deadlock")).map(|f| f.message.clone()).collect();
+        let proof = found.into_iter().filter_map(|f| f.certificate).find(|c| c.invariant == "deadlock" && c.given.is_empty());
+        let every = |name: &str| proof.as_ref().is_some_and(|p| p.params.iter().all(|(n, s)| n != name || *s == ParamScope::Every));
+        let mut free = true;
+        for (n, l) in [(1, 2), (2, 2), (2, 3), (3, 2)] {
+            if (n != 2 && !every("N")) || (made.long && l != 2 && !every("L")) || (!made.long && l == 3) {
+                continue;
+            }
+            let mut values = vec![("N".to_owned(), n)];
+            values.extend(made.long.then(|| ("L".to_owned(), l)));
+            let said = crate::audit::judged(&valued(&made.source, &values)).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", made.source));
+            let stuck = said.lines().any(|l| l.starts_with("original\tbroken\tdeadlock\t"));
+            assert!(proof.is_none() || !stuck, "seed {seed}: {proof:?} is proved, and a run of {n} with {l} locks ends in a deadlock\n{}", made.source);
+            free &= !stuck;
         }
+        if free && proof.is_none() {
+            println!("seed {seed}: free, and not proved: {open:?}\n{}", made.source);
+        }
+        tally[0].fetch_add(u64::from(proof.is_some()), Ordering::Relaxed);
+        tally[1].fetch_add(u64::from(proof.is_some() && made.long && every("L")), Ordering::Relaxed);
+        tally[2].fetch_add(u64::from(!free), Ordering::Relaxed);
     });
     let [proved, long, stuck] = tally.map(AtomicU64::into_inner);
     println!("locks: {count} programs, {proved} proved, {long} for every length of the array, {stuck} can deadlock");
@@ -926,34 +901,23 @@ fn accesses_that_are_proved_not_to_race_never_do() {
     }
     let count = setting("DANGER_SOUNDNESS_RACES", 24);
     let first = setting("DANGER_SOUNDNESS_SEED", 9000);
-    let next = AtomicU64::new(first);
     let found = [const { AtomicU64::new(0) }; 3];
-    std::thread::scope(|scope| {
-        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= first + count {
-                        return;
-                    }
-                    let program = racing::Racing::random(&mut Rng::new(seed));
-                    let source = program.source();
-                    let races: Vec<Option<bool>> = (1..=3).map(|n| program.races(n, 60_000)).collect();
-                    let Some(proofs) = control::calm(&parse(&source)) else { continue };
-                    let every = |c: &Certificate| c.params.iter().all(|(_, s)| *s == ParamScope::Every);
-                    let covered = |n: usize| !proofs.is_empty() && proofs.iter().all(|c| every(c) || n == 2);
-                    for (n, raced) in races.iter().enumerate() {
-                        assert!(!covered(n + 1) || *raced != Some(true), "seed {seed}: no race of {} processes is claimed, and an interleaving has one\n{source}\n{proofs:?}", n + 1);
-                    }
-                    let calm = !proofs.is_empty();
-                    let kind = if calm { 0 } else { usize::from(races.contains(&Some(true))) + 1 };
-                    if kind == 1 {
-                        println!("seed {seed}: not proved, and no run of up to 3 processes races: {races:?}\n{source}");
-                    }
-                    found[kind].fetch_add(1, Ordering::Relaxed);
-                }
-            });
+    for_each_seed(first, count, 4, |seed| {
+        let program = racing::Racing::random(&mut Rng::new(seed));
+        let source = program.source();
+        let races: Vec<Option<bool>> = (1..=3).map(|n| program.races(n, 60_000)).collect();
+        let Some(proofs) = control::calm(&parse(&source)) else { return };
+        let every = |c: &Certificate| c.params.iter().all(|(_, s)| *s == ParamScope::Every);
+        let covered = |n: usize| !proofs.is_empty() && proofs.iter().all(|c| every(c) || n == 2);
+        for (n, raced) in races.iter().enumerate() {
+            assert!(!covered(n + 1) || *raced != Some(true), "seed {seed}: no race of {} processes is claimed, and an interleaving has one\n{source}\n{proofs:?}", n + 1);
         }
+        let calm = !proofs.is_empty();
+        let kind = if calm { 0 } else { usize::from(races.contains(&Some(true))) + 1 };
+        if kind == 1 {
+            println!("seed {seed}: not proved, and no run of up to 3 processes races: {races:?}\n{source}");
+        }
+        found[kind].fetch_add(1, Ordering::Relaxed);
     });
     let [calm, open, racy] = found.map(AtomicU64::into_inner);
     println!("{count} programs: {calm} proved free of races, {open} open, {racy} with a race");
