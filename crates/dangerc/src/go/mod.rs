@@ -1710,6 +1710,8 @@ fn make_model_invocation(
         prove: false,
         strict: false,
         functions: false,
+        records: None,
+        namespace: None,
     }
 }
 

@@ -77,12 +77,14 @@ struct literal is not allowed.
 
 ```
 item        := shared | aux_item | param | variant | proc | machine | invariant | transition
-             | property | fair | spec | refines | monitor | model | expect | accept | rattle_item
+             | property | fair | spec | refines | monitor | model | expect | accept | record | rattle_item
 
 shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
 aux_item    := "aux" IDENT ":" type "=" expr ";"
 param       := "param" IDENT ":" type "=" expr ";"
 variant     := "variant" IDENT ";"
+record      := ["pub"] "record" IDENT "packs" ("u8" | "u16" | "u32" | "u64") "{" [rfield {"," rfield} [","]] "}"
+rfield      := (IDENT | "_") ":" ("u1" .. "u64" | "bool") ["at" INT]
 
 proc        := "proc" IDENT [index] {modifier} {clause} block
 index       := "[" IDENT "in" expr "]"
@@ -132,6 +134,7 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | `aux NAME: T = INIT;` | State that only the model runs. Erased from every native build. |
 | `param NAME: T = V;` | A constant in native builds. In a model build it is a value fixed before the first step, which a `model` block may override. It may not appear in a type or a const generic, except as the length of a `shared`, `aux` or local array declared with it. |
 | `variant NAME;` | A `bool` that is `false` unless selected (`danger run --variant NAME`, or an `expect` list). A constant in native builds, a start-up value in model builds. |
+| `record NAME packs u64 { a: u8, b: u24, f: bool at 40 }` | The layout of a packed word, declared once. See [Records](#records). |
 | `proc`, `machine` | A set of threads. A machine is a proc that loops over one `receive` per state. |
 | `invariant`, `transition`, `property` | As v2. `leads_to` replaces `~>`, and `eventually always` is added. |
 | `fair weak A;`, `fair strong A;` | Fairness on a named action. |
@@ -140,6 +143,38 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 `#[model]` and `#[native]` keep an item in one build. `#[inductive]` on an `invariant` asks for the
 proof obligations of [proved invariants](#beyond-the-bounds). `#[total]` applies to a `proc`,
 `machine` or handler.
+
+### Records
+
+A record names the fields of a word that the program packs by hand, so that every copy of the layout
+comes from one line:
+
+```rust
+record Inc packs u64 { n: u24, r: u32 }              // n in bits 0..24, r in bits 24..56
+record Slot packs u64 { op: u8, role: u8, _: u16, page: u16, det: bool at 48 }
+```
+
+Fields go up from bit 0, each after the one before it; `at BIT` places one, and `_: uN` leaves bits
+unused. A field is `uN` (1 to the width of the word) or `bool`. Danger refuses, at the field's line,
+a field that runs past the word, overlaps another, or repeats a name. Each record is ordinary Rust
+in the program, named after the record in snake case:
+
+| Item | Meaning |
+|---|---|
+| `inc_pack(n, r) -> u64` | The word with these fields, every other bit 0 |
+| `inc_n(w) -> u64`, `slot_det(w) -> bool` | A field of a word |
+| `inc_set_n(w, v) -> u64` | The word with one field replaced and every other bit kept |
+| `inc_fits(w) -> bool` | Whether no bit outside the fields is set |
+| `INC_N_SHIFT`, `INC_N_BITS`, `INC_N_MAX`, `INC_N_MASK`, `INC_MASK` | The layout as constants |
+
+A value too wide for its field never wraps into its neighbour: `inc_pack` and `inc_set_n` panic
+with ``"`Inc.n` does not fit in its 24 bits"``, so `danger check` breaks `panic` with that
+message and a run, `danger prove` does not prove `panic`, and a native build stops. A record adds
+nothing to a state: the state holds the same word as before, and a model that replaces its shifts
+and masks by a record has the same states (`crates/dangerc/tests/records.rs`).
+
+`danger emit FILE.dg --records rust` and `--records cpp` write the layout for the code that runs
+outside Danger, such as an executor, from the same declaration. See [cli.md](cli.md#locate-generated-files).
 
 **Modifiers**
 - `daemon`: may block forever, and does not count as unfinished.

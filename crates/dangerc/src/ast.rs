@@ -51,6 +51,8 @@ pub struct Program {
     pub recoveries: Vec<RecoveryBlock>,
     /// Explicit stratification of invariants (`local` vs `assumed`).
     pub invariant_scopes: Vec<(String, InvariantScope)>,
+    /// `record NAME packs TYPE { .. }` layouts. Their functions are among `rust_items` already.
+    pub records: Vec<crate::records::Record>,
 }
 
 impl Program {

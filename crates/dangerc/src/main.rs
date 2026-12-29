@@ -36,6 +36,7 @@ mod fold;
 mod native;
 mod native_cache;
 mod reduction;
+mod records;
 mod relaxed;
 mod rename;
 mod repeat_payload;
@@ -102,6 +103,10 @@ struct Invocation {
     strict: bool,
     /// `danger emit --functions`: the program's own Rust items alone.
     functions: bool,
+    /// `danger emit --records rust|cpp`: the layout of every `record`, for code outside Danger.
+    records: Option<String>,
+    /// `--namespace NAME`: the C++ namespace of `emit --records cpp`.
+    namespace: Option<String>,
 }
 
 impl Invocation {
@@ -202,6 +207,8 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         prove: false,
         strict: false,
         functions: false,
+        records: None,
+        namespace: None,
     };
     let mut only: Vec<String> = Vec::new();
     let mut functions = false;
@@ -213,6 +220,14 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
             "--only" => only.push(args.next().ok_or("--only takes the name of a claim")?),
             "--functions" => functions = true,
+            "--records" => {
+                let lang = args.next().ok_or("--records takes rust or cpp")?;
+                if !matches!(lang.as_str(), "rust" | "cpp") {
+                    return Err(format!("--records takes rust or cpp, not `{lang}`"));
+                }
+                invocation.records = Some(lang);
+            }
+            "--namespace" => invocation.namespace = Some(args.next().ok_or("--namespace takes a C++ namespace")?),
             "--trace" => {
                 invocation.trace = Some(PathBuf::from(args.next().ok_or("--trace takes the path of an observed trace file")?))
             }
@@ -287,6 +302,12 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             return Err("--functions goes with `danger emit FILE.dg`".into());
         }
         invocation.functions = true;
+    }
+    if (invocation.records.is_some() || invocation.namespace.is_some()) && (invocation.command != "emit" || functions) {
+        return Err("--records goes with `danger emit FILE.dg`, without --functions".into());
+    }
+    if invocation.namespace.is_some() && invocation.records.as_deref() != Some("cpp") {
+        return Err("--namespace goes with `--records cpp`".into());
     }
     if !only.is_empty() {
         if invocation.command != "check" || !is_dg {
@@ -1202,8 +1223,22 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
             format!("experimental unwind program. The local frontend cannot lower this source.\n{message}")
         } else { message }
     };
-    if invocation.functions {
-        let text = gen::functions(&source.program).map_err(|why| format!("{}: {why}", source.display))?;
+    if invocation.functions || invocation.records.is_some() {
+        let records = &source.program.records;
+        if invocation.records.is_some() && records.is_empty() {
+            return Err(format!("{}: no `record NAME packs TYPE {{ .. }}` to emit", source.display));
+        }
+        let text = match invocation.records.as_deref() {
+            Some("rust") => records::rust_file(records, &source.display),
+            Some(_) => {
+                let namespace = invocation.namespace.clone().unwrap_or_else(|| {
+                    let stem: String = source.stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                    format!("{stem}_records")
+                });
+                records::cpp_header(records, &source.display, &namespace)
+            }
+            None => gen::functions(&source.program).map_err(|why| format!("{}: {why}", source.display))?,
+        };
         match &invocation.output {
             Some(path) => {
                 std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;

@@ -297,3 +297,14 @@ Where one does not hold yet, the gap is a request below.
   helper facts spent its work limit", after 6-17 s and 22 MB, and they name no site that stays
   open. Done when a spec's built-ins prove from its lemmas, or the report names the step and the
   site that are left.
+
+### Records and lints
+
+- **Drop a record's range check where the prover settles `panic`.** `inc_pack` and `inc_set_n`
+  compare each value with its field in every build, a branch that `--release` keeps, so that a field
+  never wraps. Done when a native build leaves out the checks of a program whose `panic` is proved,
+  as it does for overflow checks with a checked proof.
+- **Nest a record in a field, and give a field an enum type.** A slot's `aux: u24` holds a sub-layout
+  (a 16-bit version and a flag at bit 16) that is still decoded by hand, and a status is a `u8` whose
+  three values a reader must keep apart. Done when `aux: Aux` packs a record of 24 bits, and
+  `status: enum Status` reads as a Rust enum that `match` must cover.
