@@ -174,7 +174,7 @@ const STEP: [(&str, u64); 14] = [
 const BRIEF: usize = 8;
 /// The same for a question that the process has just answered with fewer hypotheses. The plain command
 /// goes on from what it learned then, and any other starts over.
-const AGAIN: [(&str, u64); 5] = [("(check-sat)", 300_000), (FREED, 1_000_000), (SMT, 1_000_000), (EXPANDED, 1_000_000), (INTEGERS, 1_000_000)];
+const AGAIN: [(&str, u64); 6] = [("(check-sat)", 300_000), (FREED, 1_000_000), (SMT, 1_000_000), (EXPANDED, 1_000_000), (INTEGERS, 1_000_000), (BIT_BLAST, 3_000_000)];
 /// The work limit of a rung that may take all the work that the claim has left.
 const REST: u64 = u64::MAX;
 /// The same for whether many guesses hold at once.
@@ -205,9 +205,9 @@ const FLAT: &str = "flat";
 const FLAT_SMT: &str = "flat smt";
 const PINNED: &str = "divisors pinned";
 const OWN: &str = "own";
-/// The most work on a question without z3, about 20 ms, since what takes longer seldom ends, and how
+/// The most work on a question without z3, about 10 ms, since what takes longer seldom ends, and how
 /// much of it counts as one unit of z3's.
-const MOST: u64 = 300_000;
+const MOST: u64 = 600_000;
 /// The most work on what a question rests on, which is asked of few and saves much.
 const CORE: u64 = 10_000_000;
 const SCALE: u64 = 50;
@@ -658,7 +658,10 @@ impl Solver {
         meter.charge(work / SCALE)?;
         let verdict = match found {
             Some(true) if self.alone != Alone::None => Verdict::Sat,
-            Some(false) if self.alone != Alone::Shown => Verdict::Unsat,
+            Some(false) if self.alone != Alone::None => {
+                second::note(&self.script);
+                Verdict::Unsat
+            }
             _ => return Ok(None),
         };
         self.answered = OWN;

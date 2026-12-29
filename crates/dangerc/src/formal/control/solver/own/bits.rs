@@ -18,6 +18,8 @@ pub struct Bits<'d> {
     xors: Map<(Lit, Lit), Lit>,
     /// The index and the value of each read, by array.
     pub reads: Map<u128, Vec<(N, N)>>,
+    /// For a variable `n`, `(known_mask, known_val)` of bits provably constant from top-level assertions.
+    fixed: Map<N, (u128, u128)>,
 }
 
 impl<'d> Bits<'d> {
@@ -25,7 +27,108 @@ impl<'d> Bits<'d> {
         let mut sat = Sat::new();
         let yes = sat.var();
         sat.add(&[yes]);
-        Bits { dag, sat, at: vec![None; dag.len()], bits: Vec::new(), ands: Map::default(), xors: Map::default(), reads: Map::default() }
+        Bits { dag, sat, at: vec![None; dag.len()], bits: Vec::new(), ands: Map::default(), xors: Map::default(), reads: Map::default(), fixed: Map::default() }
+    }
+
+    /// Learns provably constant bits of word variables from unconditional top-level assertions
+    /// (upper bounds `v < C`, `v <= C`, and finite enumerations `v = C1 \/ ... \/ v = Ck`),
+    /// collapsing wide bitvector circuits before bit-blasting.
+    pub fn bound(&mut self, assertions: &[N]) {
+        let mut pin = |v: N, km: u128, kv: u128| -> bool {
+            let entry = self.fixed.entry(v).or_insert((0, 0));
+            let conflict = (entry.0 & km) & (entry.1 ^ kv);
+            if conflict != 0 {
+                return false;
+            }
+            entry.0 |= km;
+            entry.1 |= kv & km;
+            true
+        };
+        for &a in assertions {
+            let node = self.dag.at(a);
+            match (node.op, &node.args[..]) {
+                // v < C  =>  v <= C - 1
+                (Op::Less, &[v, c]) if self.dag.at(v).op == Op::Var => {
+                    if let Some(val) = self.dag.num(c) {
+                        if val == 0 {
+                            self.sat.add(&[]);
+                            return;
+                        }
+                        let km = upper_zero_mask(val - 1, self.dag.width(v));
+                        if km != 0 && !pin(v, km, 0) {
+                            self.sat.add(&[]);
+                            return;
+                        }
+                    }
+                }
+                (Op::Not, &[inner]) => {
+                    let inner_node = self.dag.at(inner);
+                    match (inner_node.op, &inner_node.args[..]) {
+                        // !(C < v)  =>  v <= C
+                        (Op::Less, &[c, v]) if self.dag.at(v).op == Op::Var => {
+                            if let Some(val) = self.dag.num(c) {
+                                let km = upper_zero_mask(val, self.dag.width(v));
+                                if km != 0 && !pin(v, km, 0) {
+                                    self.sat.add(&[]);
+                                    return;
+                                }
+                            }
+                        }
+                        // !(and !(v == C1) !(v == C2) ...)  =>  v in {C1, C2, ...}
+                        (Op::And, args) if !args.is_empty() => {
+                            let mut target: Option<N> = None;
+                            let mut or_all: u128 = 0;
+                            let mut and_all: u128 = u128::MAX;
+                            let mut ok = true;
+                            for &arg in args {
+                                let an = self.dag.at(arg);
+                                if an.op != Op::Not {
+                                    ok = false;
+                                    break;
+                                }
+                                let eq = self.dag.at(an.args[0]);
+                                if eq.op != Op::Eq || eq.args.len() != 2 {
+                                    ok = false;
+                                    break;
+                                }
+                                let (p, q) = (eq.args[0], eq.args[1]);
+                                let pair = if self.dag.at(p).op == Op::Var && self.dag.width(p) > 0 {
+                                    self.dag.num(q).map(|val| (p, val))
+                                } else if self.dag.at(q).op == Op::Var && self.dag.width(q) > 0 {
+                                    self.dag.num(p).map(|val| (q, val))
+                                } else {
+                                    None
+                                };
+                                match pair {
+                                    Some((v, val)) if target.is_none() || target == Some(v) => {
+                                        target = Some(v);
+                                        or_all |= val;
+                                        and_all &= val;
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                if let Some(v) = target {
+                                    let w = self.dag.width(v);
+                                    let wmask = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+                                    let km = ((!or_all) | and_all) & wmask;
+                                    if km != 0 && !pin(v, km, and_all & wmask) {
+                                        self.sat.add(&[]);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The bits of a term, if they were made.
@@ -58,6 +161,9 @@ impl<'d> Bits<'d> {
                 for (j, w) in &reads[..k] {
                     let (i, j, v, w) = (self.of(*i), self.of(*j), self.of(*v), self.of(*w));
                     let same = self.same(&i, &j);
+                    if same == NO {
+                        continue;
+                    }
                     for (&v, &w) in v.iter().zip(&w) {
                         self.sat.add(&[same ^ 1, v ^ 1, w]);
                         self.sat.add(&[same ^ 1, v, w ^ 1]);
@@ -96,7 +202,18 @@ impl<'d> Bits<'d> {
         let pairs = || args[0].iter().copied().zip(args[1].iter().copied());
         let out: Vec<Lit> = match node.op {
             Op::Const => (0..width).map(|k| if (node.num >> k) & 1 == 1 { YES } else { NO }).collect(),
-            Op::Var => (0..width).map(|_| self.sat.var()).collect(),
+            Op::Var => {
+                let (km, kv) = self.fixed.get(&n).copied().unwrap_or((0, 0));
+                (0..width)
+                    .map(|k| {
+                        if (km >> k) & 1 == 1 {
+                            if (kv >> k) & 1 == 1 { YES } else { NO }
+                        } else {
+                            self.sat.var()
+                        }
+                    })
+                    .collect()
+            }
             Op::Read => {
                 self.reads.entry(node.num).or_default().push((node.args[0], n));
                 (0..width).map(|_| self.sat.var()).collect()
@@ -280,4 +397,11 @@ impl<'d> Bits<'d> {
         left.pop();
         (out, left)
     }
+}
+
+fn upper_zero_mask(max_val: u128, width: u32) -> u128 {
+    let used = 128 - max_val.leading_zeros();
+    let low = if used >= 128 { u128::MAX } else { (1u128 << used) - 1 };
+    let wmask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+    (!low) & wmask
 }

@@ -53,7 +53,7 @@ fn tried(script: &str) -> bool {
     own.listen(script);
     assert!(own.lost.is_none(), "{script}");
     let asked: Vec<N> = own.scopes.iter().flatten().map(|s| s.0).collect();
-    let array = own.arrays["m"].0;
+    let ArrayExpr::Var { id: array, .. } = own.arrays["m"] else { panic!("expected array var") };
     (0..1u128 << 8).any(|all| {
         (0..12u128).any(|shape| {
             let mut model = Model::default();
@@ -149,7 +149,11 @@ fn what_cannot_be_read_is_left_to_z3_while_it_is_asserted() {
     assert_eq!(own.told(&["a".to_owned(), "(= a (_ bv4 8))".to_owned()]), Some(vec!["#x03".to_owned(), "false".to_owned()]));
     assert_eq!(own.told(&["(bvadd a #xf0)".to_owned(), "(= #b00000011 a)".to_owned()]), Some(vec!["#xf3".to_owned(), "true".to_owned()]));
     assert_eq!(own.told(&["f".to_owned()]), None);
-    let more = format!("{start}(push)\n(assert (select f a))\n");
+    let with_select = format!("{start}(assert (select (store f (_ bv3 8) false) a))\n");
+    assert_eq!(own.check(&with_select, u64::MAX), Some(false));
+    let mut own = Own::new();
+    assert_eq!(own.check(start, u64::MAX), Some(true));
+    let more = format!("{start}(push)\n(assert (forall ((x (_ BitVec 8))) (= x a)))\n");
     assert_eq!(own.check(&more, u64::MAX), None);
     assert_eq!(own.check(&format!("{more}(pop)\n"), u64::MAX), Some(true));
 }

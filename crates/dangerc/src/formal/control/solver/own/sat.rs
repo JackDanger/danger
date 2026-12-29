@@ -21,6 +21,10 @@ struct Watch {
 pub struct Sat {
     /// Each clause: its length, how many levels it spans, and its literals. The first two are watched.
     clauses: Vec<u32>,
+    /// Original clauses as added, length-prefixed, for independent RUP verification of UNSAT.
+    orig: Vec<u32>,
+    /// Learned clauses in derivation order, length-prefixed, for independent RUP verification.
+    proof: Vec<u32>,
     learned: Vec<u32>,
     watches: Vec<Vec<Watch>>,
     /// Of each literal: 1 if true, -1 if false, 0 if open.
@@ -74,12 +78,23 @@ impl Sat {
 
     pub fn add(&mut self, lits: &[Lit]) {
         self.back(0);
-        let mut clause: Vec<Lit> = Vec::with_capacity(lits.len());
+        let mut raw: Vec<Lit> = Vec::with_capacity(lits.len());
         for &l in lits {
-            if self.value[l as usize] == 1 || clause.contains(&(l ^ 1)) {
+            if raw.contains(&(l ^ 1)) {
                 return;
             }
-            if self.value[l as usize] == 0 && !clause.contains(&l) {
+            if !raw.contains(&l) {
+                raw.push(l);
+            }
+        }
+        self.orig.push(raw.len() as u32);
+        self.orig.extend_from_slice(&raw);
+        let mut clause: Vec<Lit> = Vec::with_capacity(raw.len());
+        for &l in &raw {
+            if self.value[l as usize] == 1 {
+                return;
+            }
+            if self.value[l as usize] == 0 {
                 clause.push(l);
             }
         }
@@ -123,6 +138,8 @@ impl Sat {
                 }
                 since += 1;
                 let (clause, back, levels) = self.learn(conflict);
+                self.proof.push(clause.len() as u32);
+                self.proof.extend_from_slice(&clause);
                 self.back(back);
                 if clause.len() == 1 {
                     self.set(clause[0], NONE);
@@ -393,6 +410,154 @@ impl Sat {
         }
         self.put(at, v);
     }
+
+    /// Independently checks that the original clauses imply a contradiction via Reverse Unit
+    /// Propagation (RUP) over the recorded learned clauses.
+    pub fn verify_unsat(&self) -> bool {
+        verify_rup(self.vars(), &self.orig, &self.proof)
+    }
+}
+
+/// Standalone 2-watched-literal RUP verifier. Returns true only when `orig` + `proof` derives
+/// the empty clause purely by unit propagation.
+fn verify_rup(vars: usize, orig: &[u32], proof: &[u32]) -> bool {
+    struct Rup {
+        clauses: Vec<u32>,
+        watches: Vec<Vec<u32>>,
+        val: Vec<i8>,
+        trail: Vec<Lit>,
+        head: usize,
+    }
+    impl Rup {
+        fn set(&mut self, l: Lit) -> bool {
+            match self.val[l as usize] {
+                1 => true,
+                -1 => false,
+                _ => {
+                    self.val[l as usize] = 1;
+                    self.val[(l ^ 1) as usize] = -1;
+                    self.trail.push(l);
+                    true
+                }
+            }
+        }
+        fn undo(&mut self, mark: usize) {
+            for l in self.trail.split_off(mark) {
+                self.val[l as usize] = 0;
+                self.val[(l ^ 1) as usize] = 0;
+            }
+            self.head = mark;
+        }
+        fn propagate(&mut self) -> bool {
+            while self.head < self.trail.len() {
+                let gone = self.trail[self.head] ^ 1;
+                self.head += 1;
+                let mut all = std::mem::take(&mut self.watches[gone as usize]);
+                let (mut from, mut to, mut conflict) = (0, 0, false);
+                'next: while from < all.len() {
+                    let c = all[from];
+                    from += 1;
+                    all[to] = c;
+                    to += 1;
+                    if conflict {
+                        continue;
+                    }
+                    let at = c as usize;
+                    let len = self.clauses[at] as usize;
+                    let start = at + 1;
+                    if self.clauses[start] == gone {
+                        self.clauses.swap(start, start + 1);
+                    }
+                    let first = self.clauses[start];
+                    if self.val[first as usize] == 1 {
+                        continue;
+                    }
+                    for k in start + 2..start + len {
+                        let l = self.clauses[k];
+                        if self.val[l as usize] != -1 {
+                            self.clauses.swap(start + 1, k);
+                            self.watches[l as usize].push(c);
+                            to -= 1;
+                            continue 'next;
+                        }
+                    }
+                    if !self.set(first) {
+                        conflict = true;
+                    }
+                }
+                all.truncate(to);
+                self.watches[gone as usize] = all;
+                if conflict {
+                    return false;
+                }
+            }
+            true
+        }
+        /// Adds a clause already known to hold at level 0. Returns false on level-0 conflict.
+        fn add_verified(&mut self, lits: &[Lit]) -> bool {
+            let mut open = Vec::with_capacity(lits.len());
+            for &l in lits {
+                if self.val[l as usize] == 1 {
+                    return true;
+                }
+                if self.val[l as usize] == 0 && !open.contains(&l) {
+                    open.push(l);
+                }
+            }
+            match open[..] {
+                [] => false,
+                [l] => self.set(l) && self.propagate(),
+                _ => {
+                    let at = self.clauses.len() as u32;
+                    self.clauses.push(open.len() as u32);
+                    self.clauses.extend_from_slice(&open);
+                    self.watches[open[0] as usize].push(at);
+                    self.watches[open[1] as usize].push(at);
+                    true
+                }
+            }
+        }
+    }
+
+    let mut rup = Rup { clauses: Vec::new(), watches: vec![Vec::new(); 2 * vars], val: vec![0; 2 * vars], trail: Vec::new(), head: 0 };
+    let mut i = 0;
+    while i < orig.len() {
+        let len = orig[i] as usize;
+        let lits = &orig[i + 1..i + 1 + len];
+        i += 1 + len;
+        if !rup.add_verified(lits) {
+            return true;
+        }
+    }
+    let mut j = 0;
+    while j < proof.len() {
+        let len = proof[j] as usize;
+        let lits = &proof[j + 1..j + 1 + len];
+        j += 1 + len;
+        if lits.iter().any(|&l| rup.val[l as usize] == 1) {
+            continue;
+        }
+        let mark = rup.trail.len();
+        let mut ok = true;
+        for &l in lits {
+            if !rup.set(l ^ 1) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            ok = rup.propagate();
+        }
+        rup.undo(mark);
+        if ok {
+            // Negating `lits` did not derive a conflict: not a valid RUP step.
+            return false;
+        }
+        if !rup.add_verified(lits) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 1, 1, 2, 1, 1, 2, 4, 1, 1, 2, …
@@ -451,5 +616,39 @@ mod tests {
             }
         }
         assert!(yes > 500 && no > 500, "{yes} {no}");
+    }
+
+    #[test]
+    fn unsat_proofs_are_verified_by_rup_and_tampered_ones_rejected() {
+        let mut seed = 42u64;
+        let mut draw = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut verified = 0;
+        for round in 0..400 {
+            let vars = 5 + round % 6;
+            let mut sat = Sat::new();
+            for _ in 0..vars {
+                sat.var();
+            }
+            for _ in 0..vars * 5 {
+                let c: Vec<Lit> = (0..1 + draw(3)).map(|_| draw(2 * vars) as Lit).collect();
+                sat.add(&c);
+            }
+            if let Some(Err(_)) = sat.solve(&[], u64::MAX) {
+                assert!(sat.verify_unsat(), "valid UNSAT failed RUP verification");
+                verified += 1;
+            }
+        }
+        assert!(verified > 100, "expected many UNSAT instances, got {verified}");
+
+        // A satisfiable formula with a fabricated proof clause must be rejected.
+        let mut sat = Sat::new();
+        let a = sat.var();
+        let b = sat.var();
+        sat.add(&[a, b]);
+        sat.proof = vec![1, a ^ 1, 1, b ^ 1];
+        assert!(!sat.verify_unsat());
     }
 }

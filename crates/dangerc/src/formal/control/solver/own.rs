@@ -25,13 +25,29 @@ const DEEP: usize = 100;
 /// The longest word.
 const WIDE: u32 = 128;
 
-/// What an array is named by, and the sizes of its indexes and its elements.
-type Array = (u128, u32, u32);
+/// An array expression tracked symbolically by read-over-write.
+#[derive(Clone)]
+enum ArrayExpr {
+    Var { id: u128, index: u32, elem: u32 },
+    Const { index: u32, elem: u32, val: N },
+    Store { base: Box<ArrayExpr>, idx: N, val: N },
+    Ite { cond: N, then_arr: Box<ArrayExpr>, else_arr: Box<ArrayExpr> },
+}
+
+impl ArrayExpr {
+    fn dims(&self) -> (u32, u32) {
+        match self {
+            ArrayExpr::Var { index, elem, .. } | ArrayExpr::Const { index, elem, .. } => (*index, *elem),
+            ArrayExpr::Store { base, .. } => base.dims(),
+            ArrayExpr::Ite { then_arr, .. } => then_arr.dims(),
+        }
+    }
+}
 
 pub(super) struct Own {
     dag: Dag,
     names: Map<String, N>,
-    arrays: Map<String, Array>,
+    arrays: Map<String, ArrayExpr>,
     /// How many unknowns there are.
     unknown: u128,
     /// What each scope asserts, and the number `n` of an assertion named `h{n}`.
@@ -103,9 +119,19 @@ impl Own {
                 self.arrays.remove(name);
                 reader.expect("(")?;
                 reader.expect(")")?;
-                reader.width()?;
-                let term = reader.term(self, 0)?;
-                self.names.insert(name.to_owned(), term);
+                let from = reader.at;
+                if reader.width().is_ok() {
+                    let term = reader.term(self, 0)?;
+                    self.names.insert(name.to_owned(), term);
+                } else {
+                    reader.at = from;
+                    let expected = reader.array_sort()?;
+                    let arr = reader.array(self, 0)?;
+                    if arr.dims() != expected {
+                        return Err(Lost);
+                    }
+                    self.arrays.insert(name.to_owned(), arr);
+                }
             }
             "declare-const" => {
                 let name = reader.word()?;
@@ -118,11 +144,8 @@ impl Own {
                     self.names.insert(name.to_owned(), var);
                 } else {
                     reader.at = from;
-                    reader.expect("(")?;
-                    reader.expect("Array")?;
-                    let (index, element) = (reader.width()?, reader.width()?);
-                    reader.expect(")")?;
-                    self.arrays.insert(name.to_owned(), (self.unknown, index, element));
+                    let (index, elem) = reader.array_sort()?;
+                    self.arrays.insert(name.to_owned(), ArrayExpr::Var { id: self.unknown, index, elem });
                 }
             }
             "push" => self.scopes.push(Vec::new()),
@@ -169,12 +192,15 @@ impl Own {
             return None;
         }
         let mut bits = Bits::new(&self.dag);
+        bits.bound(&left);
         left.iter().for_each(|n| bits.assert(*n));
         bits.agree();
         let answer = bits.sat.solve(&[], most);
         self.work += bits.sat.work + bits.sat.vars() as u64;
         if answer?.is_err() {
-            return Some(None);
+            let verified = bits.sat.verify_unsat();
+            debug_assert!(verified, "RUP verification failed on UNSAT answer");
+            return if verified { Some(None) } else { None };
         }
         let read = |n: N| bits.found(n).map(|all| all.iter().enumerate().map(|(k, l)| u128::from(bits.sat.is_true(*l)) << k).sum::<u128>());
         let mut model = Model::default();
@@ -206,6 +232,7 @@ impl Own {
         let len = self.dag.len();
         let left = settled(&mut self.dag, plain, &mut named, &mut Vec::new());
         let mut bits = Bits::new(&self.dag);
+        bits.bound(&left);
         left.iter().for_each(|n| bits.assert(*n));
         let each: Vec<Lit> = named.iter().map(|n| bits.truth(*n)).collect();
         bits.agree();
@@ -296,19 +323,65 @@ impl Own {
             ("bvmul", [_, _]) if same => dag.other(Op::Mul, width, 0, args),
             ("bvudiv", [_, _]) if same => dag.other(Op::Div, width, 0, args),
             ("bvurem", [_, _]) if same => dag.other(Op::Rem, width, 0, args),
-            ("bvand", [_, _]) if same => dag.other(Op::Both, width, 0, args),
-            ("bvxor", [_, _]) if same => dag.other(Op::Xor, width, 0, args),
-            ("bvor", [a, b]) if same => {
-                let none = [dag.other(Op::Flip, width, 0, &[*a]), dag.other(Op::Flip, width, 0, &[*b])];
+            ("bvand", [first, rest @ ..]) if same && !rest.is_empty() => rest.iter().fold(*first, |acc, b| dag.other(Op::Both, width, 0, &[acc, *b])),
+            ("bvxor", [first, rest @ ..]) if same && !rest.is_empty() => rest.iter().fold(*first, |acc, b| dag.other(Op::Xor, width, 0, &[acc, *b])),
+            ("bvor", [first, rest @ ..]) if same && !rest.is_empty() => rest.iter().fold(*first, |acc, b| {
+                let none = [dag.other(Op::Flip, width, 0, &[acc]), dag.other(Op::Flip, width, 0, &[*b])];
                 let none = dag.other(Op::Both, width, 0, &none);
                 dag.other(Op::Flip, width, 0, &[none])
-            }
+            }),
             ("concat", [_, b]) if width + dag.width(*b) <= WIDE => dag.other(Op::Concat, width + dag.width(*b), 0, args),
             _ => match (op, at, args) {
                 ("zero_extend", [more], [_]) if width.saturating_add(*more) <= WIDE => dag.other(Op::Widen, width + more, 0, args),
+                ("sign_extend", [more], [a]) if width.saturating_add(*more) <= WIDE => {
+                    if *more == 0 {
+                        *a
+                    } else {
+                        let sign = dag.other(Op::Extract, 1, u128::from(width - 1), &[*a]);
+                        let one = dag.word(1, 1);
+                        let is_neg = dag.eq(sign, one);
+                        let ones = dag.word(*more, u128::MAX);
+                        let zeros = dag.word(*more, 0);
+                        let ext = dag.ite(is_neg, ones, zeros);
+                        dag.other(Op::Concat, width + more, 0, &[ext, *a])
+                    }
+                }
                 ("extract", [high, low], [_]) if low <= high && *high < width => dag.other(Op::Extract, high - low + 1, u128::from(*low), args),
                 _ => return Err(Lost),
             },
+        })
+    }
+
+    fn select(&mut self, arr: &ArrayExpr, place: N) -> Result<N, Lost> {
+        let (index, elem) = arr.dims();
+        if self.dag.width(place) != index {
+            return Err(Lost);
+        }
+        Ok(match arr {
+            ArrayExpr::Var { id, .. } => self.dag.other(Op::Read, elem, *id, &[place]),
+            ArrayExpr::Const { val, .. } => *val,
+            ArrayExpr::Store { base, idx, val } => {
+                let eq = self.dag.eq(*idx, place);
+                if eq == TRUE {
+                    *val
+                } else if eq == FALSE {
+                    self.select(base, place)?
+                } else {
+                    let rest = self.select(base, place)?;
+                    self.dag.ite(eq, *val, rest)
+                }
+            }
+            ArrayExpr::Ite { cond, then_arr, else_arr } => {
+                if *cond == TRUE {
+                    self.select(then_arr, place)?
+                } else if *cond == FALSE {
+                    self.select(else_arr, place)?
+                } else {
+                    let a = self.select(then_arr, place)?;
+                    let b = self.select(else_arr, place)?;
+                    self.dag.ite(*cond, a, b)
+                }
+            }
         })
     }
 }
@@ -489,6 +562,65 @@ impl<'a> Reader<'a> {
         if (1..=WIDE).contains(&width) { Ok(width) } else { Err(Lost) }
     }
 
+    /// The `(index_width, elem_width)` of an `(Array K V)` sort.
+    fn array_sort(&mut self) -> Result<(u32, u32), Lost> {
+        self.expect("(")?;
+        self.expect("Array")?;
+        let index = self.width()?;
+        let elem = self.width()?;
+        self.expect(")")?;
+        if index > 0 { Ok((index, elem)) } else { Err(Lost) }
+    }
+
+    fn array(&mut self, own: &mut Own, depth: usize) -> Result<ArrayExpr, Lost> {
+        let token = self.word()?;
+        if token != "(" {
+            return own.arrays.get(token).cloned().ok_or(Lost);
+        }
+        if depth >= DEEP {
+            return Err(Lost);
+        }
+        match self.word()? {
+            "store" => {
+                let base = self.array(own, depth + 1)?;
+                let idx = self.term(own, depth + 1)?;
+                let val = self.term(own, depth + 1)?;
+                self.expect(")")?;
+                let (index, elem) = base.dims();
+                if own.dag.width(idx) == index && own.dag.width(val) == elem {
+                    Ok(ArrayExpr::Store { base: Box::new(base), idx, val })
+                } else {
+                    Err(Lost)
+                }
+            }
+            "ite" => {
+                let cond = self.term(own, depth + 1)?;
+                let then_arr = self.array(own, depth + 1)?;
+                let else_arr = self.array(own, depth + 1)?;
+                self.expect(")")?;
+                if own.dag.width(cond) == 0 && then_arr.dims() == else_arr.dims() {
+                    Ok(ArrayExpr::Ite { cond, then_arr: Box::new(then_arr), else_arr: Box::new(else_arr) })
+                } else {
+                    Err(Lost)
+                }
+            }
+            "(" => {
+                self.expect("as")?;
+                self.expect("const")?;
+                let (index, elem) = self.array_sort()?;
+                self.expect(")")?;
+                let val = self.term(own, depth + 1)?;
+                self.expect(")")?;
+                if own.dag.width(val) == elem {
+                    Ok(ArrayExpr::Const { index, elem, val })
+                } else {
+                    Err(Lost)
+                }
+            }
+            _ => Err(Lost),
+        }
+    }
+
     fn assertion(&mut self, own: &mut Own) -> Result<(N, Option<usize>), Lost> {
         let from = self.at;
         let mut name = None;
@@ -529,10 +661,10 @@ impl<'a> Reader<'a> {
                 return if (1..=WIDE).contains(&width) { Ok(own.dag.word(width, value)) } else { Err(Lost) };
             }
             "select" => {
-                let (array, index, element) = *own.arrays.get(self.word()?).ok_or(Lost)?;
+                let arr = self.array(own, depth + 1)?;
                 let place = self.term(own, depth + 1)?;
                 self.expect(")")?;
-                return if own.dag.width(place) == index && element > 0 { Ok(own.dag.other(Op::Read, element, array, &[place])) } else { Err(Lost) };
+                return own.select(&arr, place);
             }
             "(" => {
                 self.expect("_")?;

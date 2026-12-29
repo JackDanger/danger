@@ -239,7 +239,6 @@ impl Search<'_, '_> {
             solvers: Mutex::default(),
             covers: self.covers.clone(),
             seeks: self.seeks,
-            rechecks: self.rechecks,
             reached: Default::default(),
             generic: Default::default(),
             unknown: Set::default(),
