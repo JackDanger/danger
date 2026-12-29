@@ -382,6 +382,28 @@ Where one does not hold yet, the gap is a request below.
   is capped at z3's `u32::MAX`, so a rung above 4.29G units runs at the cap (`solver::sent`); not
   measured whether any query needs more.
 
+### Prover reads more of the .rs/Cargo-like shapes ecosystems need (dz-port, 2026-12-29)
+
+`danger check` settles all seven dz-port .dg ports (dz-port STATUS.md records check PASS for
+bzippy2, deltazippy, jumpzippy, lazippy, lockzippy, ppmd7 and xzippy), but `danger prove` reads
+none of them: each is refused (exit 3) or left `not proved` (deltazippy) by the prover's front end,
+naming the shape it could not read. The four shapes below carry the refusal text this Danger
+(2812a8c3f) prints on them, re-measured here per shape. Done when `danger prove` answers
+every one of the seven files as `danger check` does, or reads past the named shape with a `stuck`
+step and a `next`.
+
+- **`Vec::with_capacity(..)`** and every growth shape after it (`vec!`, `push`, `extend_from_slice`,
+  `resize`, `truncate`): refusal `the call \`Vec::with_capacity(..)\`` (lockzippy.dg:40,
+  lazippy.dg:4863, ppmd7.dg:1784), `the macro \`vec!\`` (bzippy2.dg:762), and three `not proved`
+  claims at deltazippy.dg:165 that all ride it.
+- **A struct constructor call** that allocates a field (`BitWriter::new(cap)` at bzippy2.dg:760 makes
+  `out: vec![0u8; cap.max(64)]`): the refusal lands on the constructor's `vec!`, so no encode-side
+  proof of bzippy2 can start. A constructor of plain fields proves today.
+- **A string literal as pin-table data:** refusal `a string here` (jumpzippy.dg:783; deltazippy.dg's
+  fresh-oracle hex pins are written the same way).
+- **A const-name read of a `const` that is an array:** refusal `the name \`DIST_SPECIAL_END\``
+  (xzippy.dg:6279; the same tables live at lazippy.dg:1587 and are read at lazippy.dg:1978).
+
 ### Records and lints
 
 - **Drop a record's range check where the prover settles `panic`.** `inc_pack` and `inc_set_n`
