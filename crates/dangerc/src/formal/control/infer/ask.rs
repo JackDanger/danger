@@ -114,6 +114,9 @@ impl Search<'_, '_> {
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
                 Verdict::Unknown => {}
             }
+            if left.is_empty() {
+                return Ok((Verdict::Unknown, None));
+            }
             let all: Vec<T> = known.iter().chain(others).copied().collect();
             let verdict = self.follow(z3, &all, &[part], Ask::Full)?;
             if verdict != Verdict::Unsat {
@@ -223,17 +226,27 @@ impl Search<'_, '_> {
     /// The cases of `skolems` that can take only a few values, such as the index of a process.
     fn split(&mut self, z3: &mut Solver, hypotheses: &[T], skolems: &[T]) -> Result<Vec<Vec<T>>, Halt> {
         let mut cases = vec![Vec::new()];
-        for s in skolems {
-            if self.terms.sort(*s) != Sort::Scalar(Scalar::Bv(64)) {
-                continue;
+        let words: Vec<T> = skolems.iter().copied().filter(|s| self.terms.sort(*s) == Sort::Scalar(Scalar::Bv(64))).collect();
+        if words.is_empty() {
+            return Ok(cases);
+        }
+        z3.reset()?;
+        let mut declared = Set::default();
+        self.assume(z3, hypotheses, &mut declared)?;
+        for s in words {
+            if cases.len() as u64 * FEW_VALUES > MOST_CASES {
+                break;
             }
             let most = self.terms.bv(64, FEW_VALUES);
-            let few = self.terms.cmp("bvult", *s, most);
-            if cases.len() as u64 * FEW_VALUES > MOST_CASES || self.follow(z3, hypotheses, &[few], Ask::Glance)? != Verdict::Unsat {
+            let few = self.terms.cmp("bvult", s, most);
+            self.doubt(z3, &[few], &mut declared)?;
+            let verdict = z3.check_once(self.meter)?;
+            z3.send("(pop)\n")?;
+            if verdict != Verdict::Unsat {
                 continue;
             }
             let values: Vec<T> = (0..FEW_VALUES).map(|n| self.terms.bv(64, n)).collect();
-            let each: Vec<T> = values.into_iter().map(|n| self.terms.eq(*s, n)).collect();
+            let each: Vec<T> = values.into_iter().map(|n| self.terms.eq(s, n)).collect();
             cases = cases.iter().flat_map(|case| each.iter().map(move |is| [case.as_slice(), &[*is]].concat())).collect();
         }
         Ok(cases)

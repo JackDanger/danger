@@ -138,24 +138,25 @@ fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
 /// The same for a question put to z3 by itself, for which it simplifies the whole problem first.
 /// The first [`SHORT`] are cheap. [`SPLIT`] comes after the others: it settles few questions that
 /// they do not, and takes the longest by far to give up.
-const ALONE: [(&str, u64); 13] = [
+const ALONE: [(&str, u64); 14] = [
     ("(check-sat)", 100_000),
     (SOLVED, 1_000_000),
     ("(check-sat)", 3_000_000),
     (EXPANDED, 1_000_000),
     (INTEGERS, 1_000_000),
     (BIT_BLAST, 3_000_000),
-    (SPLIT, 1_000_000),
     (EXPANDED, 3_000_000),
     ("(check-sat)", 12_000_000),
-    (SPLIT, 6_000_000),
     (BIT_BLAST, 12_000_000),
     (EXPANDED, 12_000_000),
+    (SPLIT, 1_000_000),
+    (SPLIT, 6_000_000),
+    (BIT_BLAST, 250_000_000),
     (BIT_BLAST, REST),
 ];
 /// The same for one step of a proof, which has many hypotheses, and mostly some that do not matter.
 /// The first [`BRIEF`] are cheap.
-const STEP: [(&str, u64); 14] = [
+const STEP: [(&str, u64); 15] = [
     (FREED, 100_000),
     (SMT, 1_000_000),
     ("(check-sat)", 1_000_000),
@@ -163,23 +164,39 @@ const STEP: [(&str, u64); 14] = [
     (EXPANDED, 1_000_000),
     (INTEGERS, 1_000_000),
     (BIT_BLAST, 3_000_000),
-    (SPLIT, 1_000_000),
     (EXPANDED, 3_000_000),
     ("(check-sat)", 12_000_000),
-    (SPLIT, 6_000_000),
     (BIT_BLAST, 12_000_000),
     (EXPANDED, 12_000_000),
+    (SPLIT, 1_000_000),
+    (SPLIT, 6_000_000),
+    (BIT_BLAST, 250_000_000),
     (BIT_BLAST, REST),
 ];
-const BRIEF: usize = 8;
+const BRIEF: usize = 7;
+/// Like [`STEP`] for a large pure bit-vector question, where bit-blasting settles in a fraction of
+/// the time that the general SMT rungs take to give up.
+const STEP_BV: [(&str, u64); 8] = [
+    (FREED, 100_000),
+    (BV_BLAST, 3_000_000),
+    ("(check-sat)", 3_000_000),
+    (BV_BLAST, 12_000_000),
+    ("(check-sat)", 12_000_000),
+    (INTEGERS, 1_000_000),
+    (BV_BLAST, 250_000_000),
+    (BV_BLAST, REST),
+];
+const BRIEF_BV: usize = 4;
 /// The same for a question that the process has just answered with fewer hypotheses. The plain command
 /// goes on from what it learned then, and any other starts over.
 const AGAIN: [(&str, u64); 5] = [("(check-sat)", 300_000), (FREED, 1_000_000), (SMT, 1_000_000), (EXPANDED, 1_000_000), (INTEGERS, 1_000_000)];
+/// Like [`AGAIN`] for a large pure bit-vector question.
+const AGAIN_BV: [(&str, u64); 4] = [("(check-sat)", 300_000), (FREED, 1_000_000), (BV_BLAST, 8_000_000), (INTEGERS, 1_000_000)];
 /// The work limit of a rung that may take all the work that the claim has left.
 const REST: u64 = u64::MAX;
 /// The same for whether many guesses hold at once.
 const MANY: [(&str, u64); 2] = [(SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
-const SHORT: usize = 7;
+const SHORT: usize = 6;
 /// Puts what equalities say in place first. Of 60 questions that the first rung left open it settled 36,
 /// at half the time of any other, and the plain solver 22 of the rest.
 const SOLVED: &str = "(check-sat-using (then simplify propagate-values solve-eqs smt))";
@@ -197,6 +214,11 @@ const EXPANDED: &str = "(check-sat-using (then (using-params simplify :expand_se
 /// step function over long fixed arrays unrolls into exactly those, and without the expansion z3
 /// blasts every whole array.
 const BIT_BLAST: &str = "(check-sat-using (then (using-params simplify :expand_select_store true :expand_select_ite true) propagate-values solve-eqs (using-params simplify :expand_select_store true :expand_select_ite true) bit-blast sat))";
+/// Like [`BIT_BLAST`] for a pure bit-vector question with no arrays, dropping unconstrained words
+/// before blasting.
+const BV_BLAST: &str = "(check-sat-using (then simplify propagate-values solve-eqs elim-uncnstr simplify bit-blast sat))";
+/// Size above which [`SPLIT`] blows up and pure bit-vector questions use [`STEP_BV`] / [`AGAIN_BV`].
+const LARGE_SCRIPT: usize = 32 * 1024;
 const INTEGERS: &str = "integers";
 /// The same questions to a process that is told all of them in one scope. At a `(push)` z3 turns
 /// everything before it into bits as it stands, so into a circuit for each division, which takes far
@@ -555,9 +577,12 @@ impl Solver {
     /// The same for a step of a proof, one of several questions that are much alike. What settled the last one, `from`, is
     /// tried first, since what gave up on that one mostly gives up on this one too.
     pub fn check_step(&mut self, effort: Ask, from: &mut usize, meter: &Meter) -> Result<Verdict, Halt> {
+        let bv = self.script.len() >= LARGE_SCRIPT && pure_bv(&self.script);
         let ladder: &[(&'static str, u64)] = match effort {
             Ask::Glance => &STEP[..1],
+            Ask::Short if bv => &STEP_BV[..BRIEF_BV],
             Ask::Short => &STEP[..BRIEF],
+            Ask::Full if bv => &STEP_BV,
             Ask::Full => &STEP,
             Ask::Many => &MANY,
             Ask::Most => &MANY[..1],
@@ -572,7 +597,8 @@ impl Solver {
 
     /// The same after a few more hypotheses, where nothing was reset.
     pub fn check_again(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
-        self.climb(&AGAIN, meter)
+        let ladder: &[(&'static str, u64)] = if self.script.len() >= LARGE_SCRIPT && pure_bv(&self.script) { &AGAIN_BV } else { &AGAIN };
+        self.climb(ladder, meter)
     }
 
     fn climb(&mut self, ladder: &[(&'static str, u64)], meter: &Meter) -> Result<Verdict, Halt> {
@@ -580,10 +606,19 @@ impl Solver {
         if let Some(verdict) = self.by_itself(meter)? {
             return Ok(verdict);
         }
+        let has_select = self.script.contains("(select ");
+        let large = self.script.len() >= LARGE_SCRIPT;
+        let is_blast = |c: &str| c == BIT_BLAST || c == BV_BLAST;
         // Bits that z3 cannot make of the question give up far below the limit, and do so with any other.
         let mut barren = false;
         for (k, &(command, most)) in ladder.iter().enumerate() {
-            if barren && command == BIT_BLAST {
+            if barren && is_blast(command) {
+                continue;
+            }
+            if command == EXPANDED && !has_select {
+                continue;
+            }
+            if command == SPLIT && large {
                 continue;
             }
             let before = meter.spent();
@@ -620,7 +655,7 @@ impl Solver {
                 (self.answered, self.rung) = (command, k);
                 return Ok(verdict);
             }
-            barren |= command == BIT_BLAST && meter.spent() - before < scale(most) / 2;
+            barren |= is_blast(command) && meter.spent() - before < scale(most) / 2;
         }
         dump(&self.script, ladder, "unknown after every command");
         self.send("(set-option :rlimit 0)\n")?;
@@ -807,6 +842,19 @@ impl Solver {
         self.write(&format!("(get-value ({}))\n(echo \"end\")\n", terms.join(" ")))?;
         self.talk.values(self.guard, terms.len())
     }
+}
+
+/// Whether `script` is pure quantifier-free bit-vectors without arrays or division, where
+/// [`BV_BLAST`] applies directly and `:expand_select_*` is a no-op.
+fn pure_bv(script: &str) -> bool {
+    !script.contains("(Array ")
+        && !script.contains("(select ")
+        && !script.contains("(bvudiv ")
+        && !script.contains("(bvurem ")
+        && !script.contains("(bvsdiv ")
+        && !script.contains("(bvsrem ")
+        && !script.contains("(forall ")
+        && !script.contains("(exists ")
 }
 
 /// `text` with `value` in place of the word `name` wherever `by` divides by it.
