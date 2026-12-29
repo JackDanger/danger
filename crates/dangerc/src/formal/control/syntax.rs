@@ -586,7 +586,8 @@ impl<'a> Parser<'a> {
             let args = self.list(")")?;
             return Ok(self.make(line, ExprKind::Call(name, args)));
         }
-        if structs && self.peek() == "{" && name.chars().next().is_some_and(char::is_uppercase) {
+        let last = name.rsplit("::").next().unwrap_or(&name);
+        if structs && self.peek() == "{" && last.chars().next().is_some_and(char::is_uppercase) {
             self.at += 1;
             let mut fields = Vec::new();
             while !self.eat("}") {

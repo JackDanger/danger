@@ -281,7 +281,8 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         crate::spec_proof::enter(&mut source, &name)?;
     }
     let locate = |e| crate::located(&source.display, &source.text, e);
-    let mut program = source.program.for_build(Only::Model);
+    let with_sources = crate::helpers::with_sources(&source.program, &source.file).map_err(locate)?;
+    let mut program = with_sources.for_build(Only::Model);
     program.apply_model(request.model.as_deref()).map_err(locate)?;
     crate::sema::analyze(&program).map_err(locate)?;
     source.shows_its_state()?;

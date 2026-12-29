@@ -32,7 +32,29 @@ fn within(tokens: Tokens, file: &Path, around: &mut Vec<PathBuf>) -> Result<Toke
     while at < tokens.len() {
         let t = &tokens[at];
         depth += i32::from(matches!(t.text.as_str(), "{" | "(" | "[")) - i32::from(matches!(t.text.as_str(), "}" | ")" | "]"));
-        let Some(this) = (depth == 0 && t.is("use") && (at == 0 || matches!(tokens[at - 1].text.as_str(), ";" | "}"))).then(|| asked(&tokens, at, file, &modules)).transpose()?.flatten() else {
+        let use_at = if depth == 0 && (at == 0 || matches!(tokens[at - 1].text.as_str(), ";" | "}")) {
+            if t.is("use") {
+                Some(at)
+            } else if t.is("pub") {
+                let mut next = at + 1;
+                if tokens.get(next).is_some_and(|t| t.is("(")) {
+                    let mut d = 0i32;
+                    while let Some(tok) = tokens.get(next) {
+                        d += i32::from(tok.is("(")) - i32::from(tok.is(")"));
+                        next += 1;
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                }
+                tokens.get(next).is_some_and(|t| t.is("use")).then_some(next)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(this) = use_at.map(|u| asked(&tokens, u, file, &modules)).transpose()?.flatten() else {
             out.push(t.clone());
             at += 1;
             continue;
@@ -110,7 +132,7 @@ fn items(this: &Use, line: u32, around: &mut Vec<PathBuf>) -> Result<Vec<RustIte
         wanted.push(named(name).ok_or_else(|| Error::at(line, format!("{shown} declares no function, constant or type `{name}`")))?);
     }
     if this.names.is_empty() {
-        wanted.extend((0..all.len()).filter(|k| all[*k].keyword == "fn"));
+        wanted.extend((0..all.len()).filter(|k| matches!(all[*k].keyword.as_str(), "fn" | "const" | "struct" | "enum")));
     }
     let mut kept: BTreeSet<usize> = BTreeSet::new();
     while let Some(k) = wanted.pop() {

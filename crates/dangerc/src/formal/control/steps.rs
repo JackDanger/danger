@@ -11,13 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use self::late::{Effect, Late, Left, Lists};
 use self::witness::{Graph, Witnesses};
-use super::eval::{Guard, parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, MISTYPED, UNWRITTEN};
+use super::eval::{Guard, MonitorDef, parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, MISTYPED, UNWRITTEN};
 use super::mail::{Arrival, Mail};
 use super::saved::written::standing;
 use super::sets::{By, Placed, Sets};
 use super::syntax::{refuse, Expr, ExprKind, Refusal, Result};
 use super::term::{Env, Scalar, Sort, Terms, Value, T};
-use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind, Timeout, Tokens};
+use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, RustItem, SharedKind, Stmt, StmtKind, Timeout, Tokens};
 use crate::lexer::{render, Token};
 use crate::sugar::split_top;
 
@@ -481,9 +481,9 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
     let mut world = World { weak: weak.iter().chain(&symbols.havoc).cloned().collect(), ..World::default() };
     world.auxes = program.auxes.iter().map(|a| a.name.clone()).collect();
     mark_weak(program, &mut world);
-    items(program, &mut world);
+    let collected = items(program, &mut world);
     let (mut constraints, mut opening) = (Vec::new(), Vec::new());
-    let params = constants(setup, &mut world, terms, &mut constraints, &mut opening)?;
+    let params = constants(setup, &collected, &mut world, terms, &mut constraints, &mut opening)?;
     let (mut shape, mut assumed, mut bounds) = (Vec::new(), Vec::new(), Vec::new());
     for (holds, text) in constraints {
         shape.push(holds);
@@ -836,9 +836,12 @@ fn refinement(r: &crate::ast::Refines) -> String {
 }
 
 fn unread(program: &Program) -> Vec<String> {
-    let refused = program.refinements.iter().filter(|r| crate::spec_proof::evaluated(program, r).is_err());
-    let refinements = refused.map(refinement);
-    refinements.chain(program.monitors.iter().map(|m| format!("the monitor `{}`", m.name))).collect()
+    program
+        .refinements
+        .iter()
+        .filter(|r| crate::spec_proof::evaluated(program, r).is_err())
+        .map(refinement)
+        .collect()
 }
 
 /// The names that `tokens` reads, without the types it converts to.
@@ -955,27 +958,701 @@ fn linked(program: &Program) -> Vec<BTreeSet<String>> {
     program.procs.iter().map(of).collect()
 }
 
-fn items(program: &Program, world: &mut World) {
+struct ConstDecl {
+    name: String,
+    module: Option<String>,
+    ty: Ty,
+    value: Tokens,
+    line: u32,
+}
+
+type ScopedUses = (Option<String>, Vec<(String, Option<String>)>);
+
+#[derive(Default)]
+struct Collected {
+    consts: Vec<ConstDecl>,
+    uses: Vec<ScopedUses>,
+}
+
+fn items(program: &Program, world: &mut World) -> Collected {
     let refined: Vec<_> = program.refinements.iter().filter_map(|r| crate::spec_proof::evaluated(program, r).ok()).flat_map(|(items, _)| items).collect();
-    for item in program.rust_items.iter().chain(&refined) {
+    let all: Vec<&RustItem> = program.rust_items.iter().chain(&refined).collect();
+    let mut collected = Collected::default();
+    register_items(&all, None, world, &mut collected);
+    for (scope, entries) in &collected.uses {
+        apply_uses_items(scope.as_deref(), entries, world);
+    }
+    for m in &program.monitors {
+        let state_enum = format!("__{}State", m.name);
+        let struct_name = format!("__{}Monitor", m.name);
+        let variants: Vec<Variant> = m.states.iter().map(|s| (s.name.clone(), Vec::new())).collect();
+        world.enums.insert(state_enum.clone(), variants);
+        let mut fields = vec![("state".to_owned(), Ty::Struct(state_enum.clone()))];
+        let mut vars = Vec::new();
+        for v in &m.vars {
+            let ty = parse_ty(&render(&v.ty));
+            fields.push((v.name.clone(), ty.clone()));
+            vars.push((v.name.clone(), ty, v.init.clone()));
+        }
+        world.structs.insert(struct_name.clone(), fields);
+        world.monitors.insert(
+            struct_name,
+            MonitorDef {
+                state_enum,
+                observes: parse_ty(&render(&m.observes)),
+                start: m.start,
+                vars,
+                states: m.states.clone(),
+            },
+        );
+    }
+    collected
+}
+
+fn is_cfg_test(attrs: &[Token]) -> bool {
+    attrs.windows(7).any(|w| {
+        w[0].is("#") && w[1].is("[") && w[2].is("cfg") && w[3].is("(") && w[4].is("test") && w[5].is(")") && w[6].is("]")
+    })
+}
+
+fn strip_inner_attrs(tokens: Vec<Token>) -> Vec<Token> {
+    let mut i = 0;
+    while tokens.get(i).is_some_and(|t| t.is("#"))
+        && tokens.get(i + 1).is_some_and(|t| t.is("!"))
+        && tokens.get(i + 2).is_some_and(|t| t.is("["))
+    {
+        i += 2;
+        let mut depth = 0i32;
+        while let Some(t) = tokens.get(i) {
+            depth += i32::from(t.is("[")) - i32::from(t.is("]"));
+            i += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    tokens.into_iter().skip(i).collect()
+}
+
+fn mod_items(item: &RustItem) -> Vec<RustItem> {
+    let tokens = if let Some(src) = &item.module_source {
+        let Ok(tokens) = crate::lexer::lex(src) else { return Vec::new() };
+        strip_inner_attrs(tokens)
+    } else {
+        let Some(open) = item.body.iter().position(|t| t.is("{")) else { return Vec::new() };
+        let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { return Vec::new() };
+        strip_inner_attrs(item.body[open + 1..close].to_vec())
+    };
+    match crate::parser::parse(tokens.clone()) {
+        Ok(p) => p.rust_items,
+        Err(_) => split_impl_items(&tokens)
+            .into_iter()
+            .map(|(attrs, keyword, name, body)| RustItem {
+                module_source: None,
+                attrs,
+                body,
+                only: None,
+                keyword,
+                name,
+                inlined: false,
+            })
+            .collect(),
+    }
+}
+
+fn qualify_name(prefix: Option<&str>, name: &str) -> String {
+    match prefix {
+        Some(p) => format!("{p}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
+fn qualify_ty(ty: Ty, prefix: Option<&str>, local_types: &BTreeSet<String>) -> Ty {
+    let Some(p) = prefix else { return ty };
+    match ty {
+        Ty::Struct(s) if !s.contains("::") && local_types.contains(&s) => Ty::Struct(format!("{p}::{s}")),
+        Ty::Array(elem, len) => Ty::Array(Box::new(qualify_ty(*elem, prefix, local_types)), len),
+        Ty::Option(inner) => Ty::Option(Box::new(qualify_ty(*inner, prefix, local_types))),
+        Ty::Result(good, bad) => Ty::Result(
+            Box::new(qualify_ty(*good, prefix, local_types)),
+            Box::new(qualify_ty(*bad, prefix, local_types)),
+        ),
+        Ty::Tuple(parts) => Ty::Tuple(parts.into_iter().map(|t| qualify_ty(t, prefix, local_types)).collect()),
+        Ty::Set(key) => Ty::Set(Box::new(qualify_ty(*key, prefix, local_types))),
+        other => other,
+    }
+}
+
+fn register_items(items: &[&RustItem], prefix: Option<&str>, world: &mut World, collected: &mut Collected) {
+    let local_types: BTreeSet<String> = items
+        .iter()
+        .filter(|i| !is_cfg_test(&i.attrs) && i.only != Some(crate::ast::Only::Native))
+        .filter(|i| matches!(i.keyword.as_str(), "struct" | "enum"))
+        .filter_map(|i| i.name.clone())
+        .collect();
+    for item in items {
+        if is_cfg_test(&item.attrs) || item.only == Some(crate::ast::Only::Native) {
+            continue;
+        }
         let name = item.name.clone().unwrap_or_default();
         match item.keyword.as_str() {
             "enum" => {
-                if let Some(variants) = variants(&item.body) {
-                    world.enums.insert(name, variants);
+                if let Some(mut vs) = variants(&item.body) {
+                    for (_, fields) in &mut vs {
+                        for (_, ty) in fields {
+                            *ty = qualify_ty(ty.clone(), prefix, &local_types);
+                        }
+                    }
+                    world.enums.insert(qualify_name(prefix, &name), vs);
                 }
             }
             "struct" => {
                 let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
                 let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { continue };
-                world.structs.insert(name, typed(crate::messages::named_fields(&item.body[open + 1..close])));
+                let fields: Vec<(String, Ty)> = typed(crate::messages::named_fields(&item.body[open + 1..close]))
+                    .into_iter()
+                    .map(|(f, ty)| (f, qualify_ty(ty, prefix, &local_types)))
+                    .collect();
+                world.structs.insert(qualify_name(prefix, &name), fields);
             }
             "fn" => {
-                if let Some(f) = function(&item.body) {
-                    world.functions.insert(name, f);
+                if let Some(mut f) = method_fn(&item.body, None, prefix.map(str::to_owned)) {
+                    for (_, _, ty) in &mut f.params {
+                        *ty = qualify_ty(ty.clone(), prefix, &local_types);
+                    }
+                    f.result = qualify_ty(f.result, prefix, &local_types);
+                    world.functions.insert(qualify_name(prefix, &name), f);
                 }
             }
+            "const" => {
+                let line = item.body.first().map_or(0, |t| t.line);
+                let parts = (item.body.iter().position(|t| t.is(":")), item.body.iter().position(|t| t.is("=")));
+                let (Some(colon), Some(equals)) = parts else { continue };
+                let ty = qualify_ty(parse_ty(&render(&item.body[colon + 1..equals])), prefix, &local_types);
+                let end = item.body.iter().rposition(|t| t.is(";")).unwrap_or(item.body.len());
+                collected.consts.push(ConstDecl {
+                    name: qualify_name(prefix, &name),
+                    module: prefix.map(str::to_owned),
+                    ty,
+                    value: item.body[equals + 1..end].to_vec(),
+                    line,
+                });
+            }
+            "impl" => register_impl(item, prefix, &local_types, world, collected),
+            "mod" => {
+                if name.is_empty() {
+                    continue;
+                }
+                let sub_prefix = qualify_name(prefix, &name);
+                let sub_items = mod_items(item);
+                let sub_refs: Vec<&RustItem> = sub_items.iter().collect();
+                register_items(&sub_refs, Some(&sub_prefix), world, collected);
+            }
             _ => {}
+        }
+    }
+    let mut scope_uses = Vec::new();
+    for item in items {
+        if !is_cfg_test(&item.attrs) && item.only != Some(crate::ast::Only::Native) && item.keyword == "use" {
+            scope_uses.extend(parse_use_entries(&item.body));
+        }
+    }
+    if !scope_uses.is_empty() {
+        apply_uses_items(prefix, &scope_uses, world);
+        collected.uses.push((prefix.map(str::to_owned), scope_uses));
+    }
+}
+
+fn path_tokens(path: &str) -> Vec<(crate::lexer::Kind, String)> {
+    let mut out = Vec::new();
+    for (i, seg) in path.split("::").enumerate() {
+        if i > 0 {
+            out.push((crate::lexer::Kind::Punct, "::".to_owned()));
+        }
+        out.push((crate::lexer::Kind::Ident, seg.to_owned()));
+    }
+    out
+}
+
+fn substitute_self(tokens: &[Token], replacement: &[(crate::lexer::Kind, String)]) -> Tokens {
+    let mut out = Vec::with_capacity(tokens.len());
+    for (i, t) in tokens.iter().enumerate() {
+        let after_dot = i > 0 && tokens[i - 1].is(".");
+        if !after_dot && t.is_ident() && t.text == "Self" {
+            for (kind, text) in replacement {
+                out.push(Token { kind: *kind, text: text.clone(), line: t.line });
+            }
+        } else {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+fn split_impl_items(tokens: &[Token]) -> Vec<(Tokens, String, Option<String>, Tokens)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut attrs = Vec::new();
+        while tokens.get(i).is_some_and(|t| t.is("#")) && tokens.get(i + 1).is_some_and(|t| t.is("[")) {
+            attrs.push(tokens[i].clone());
+            i += 1;
+            let mut depth = 0i32;
+            while let Some(t) = tokens.get(i) {
+                depth += i32::from(t.is("[")) - i32::from(t.is("]"));
+                attrs.push(t.clone());
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if i >= tokens.len() {
+            break;
+        }
+        let start = i;
+        let mut kw_pos = i;
+        if tokens.get(kw_pos).is_some_and(|t| t.is("pub")) {
+            kw_pos += 1;
+            if tokens.get(kw_pos).is_some_and(|t| t.is("(")) {
+                let mut depth = 0i32;
+                while let Some(t) = tokens.get(kw_pos) {
+                    depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+                    kw_pos += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        while let Some(t) = tokens.get(kw_pos) {
+            if matches!(t.text.as_str(), "const" | "unsafe" | "async")
+                && tokens.get(kw_pos + 1).is_some_and(|n| matches!(n.text.as_str(), "fn" | "unsafe" | "async" | "extern"))
+            {
+                kw_pos += 1;
+            } else if t.is("extern") {
+                kw_pos += 1;
+                if tokens.get(kw_pos).is_some_and(|n| n.kind == crate::lexer::Kind::Literal) {
+                    kw_pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let kw = tokens.get(kw_pos).map(|t| t.text.clone()).unwrap_or_default();
+        let name = tokens.get(kw_pos + 1).filter(|t| t.is_ident()).map(|t| t.text.clone());
+        let ends_at_semi_only = matches!(kw.as_str(), "use" | "const" | "static" | "type");
+        let mut depth = 0i32;
+        let mut j = kw_pos;
+        while let Some(t) = tokens.get(j) {
+            if t.kind != crate::lexer::Kind::Literal {
+                if matches!(t.text.as_str(), "(" | "[" | "{") {
+                    depth += 1;
+                } else if matches!(t.text.as_str(), ")" | "]" | "}") {
+                    depth -= 1;
+                    if depth == 0 && t.is("}") && !ends_at_semi_only {
+                        j += 1;
+                        break;
+                    }
+                } else if depth == 0 && t.is(";") {
+                    j += 1;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if j <= start {
+            i += 1;
+            continue;
+        }
+        out.push((attrs, kw, name, tokens[start..j].to_vec()));
+        i = j;
+    }
+    out
+}
+
+fn register_impl(
+    item: &RustItem,
+    prefix: Option<&str>,
+    local_types: &BTreeSet<String>,
+    world: &mut World,
+    collected: &mut Collected,
+) {
+    let Some(open) = item.body.iter().position(|t| t.is("{")) else { return };
+    let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { return };
+    let header = &item.body[..open];
+    let Some(impl_pos) = header.iter().position(|t| t.is("impl")) else { return };
+    if header[impl_pos..].iter().any(|t| t.is("<") || t.is("where")) {
+        return;
+    }
+    let ty_tokens = if let Some(for_pos) = header.iter().position(|t| t.is("for")) {
+        let trait_tokens = &header[impl_pos + 1..for_pos];
+        if !trait_tokens.last().is_some_and(|t| t.is("Default")) {
+            return;
+        }
+        &header[for_pos + 1..]
+    } else {
+        &header[impl_pos + 1..]
+    };
+    if ty_tokens.is_empty()
+        || ty_tokens.len() % 2 == 0
+        || !ty_tokens.iter().enumerate().all(|(i, t)| if i % 2 == 0 { t.is_ident() } else { t.is("::") })
+    {
+        return;
+    }
+    let mut raw_ty: String = ty_tokens.iter().map(|t| t.text.as_str()).collect();
+    while let Some(rest) = raw_ty.strip_prefix("self::").or_else(|| raw_ty.strip_prefix("crate::")) {
+        raw_ty = rest.to_owned();
+    }
+    let full_ty = if !raw_ty.contains("::") {
+        qualify_name(prefix, &raw_ty)
+    } else {
+        raw_ty
+    };
+    let self_replacement = path_tokens(&full_ty);
+    let inner = &item.body[open + 1..close];
+    for (attrs, kw, name, body) in split_impl_items(inner) {
+        if is_cfg_test(&attrs) {
+            continue;
+        }
+        let body = substitute_self(&body, &self_replacement);
+        match kw.as_str() {
+            "fn" => {
+                let Some(fn_name) = name else { continue };
+                if let Some(mut f) = method_fn(&body, Some(&full_ty), prefix.map(str::to_owned)) {
+                    for (_, _, ty) in &mut f.params {
+                        *ty = qualify_ty(ty.clone(), prefix, local_types);
+                    }
+                    f.result = qualify_ty(f.result, prefix, local_types);
+                    world.functions.insert(format!("{full_ty}::{fn_name}"), f);
+                }
+            }
+            "const" => {
+                let Some(const_name) = name else { continue };
+                let line = body.first().map_or(0, |t| t.line);
+                let parts = (body.iter().position(|t| t.is(":")), body.iter().position(|t| t.is("=")));
+                let (Some(colon), Some(equals)) = parts else { continue };
+                let ty = qualify_ty(parse_ty(&render(&body[colon + 1..equals])), prefix, local_types);
+                let end = body.iter().rposition(|t| t.is(";")).unwrap_or(body.len());
+                collected.consts.push(ConstDecl {
+                    name: format!("{full_ty}::{const_name}"),
+                    module: prefix.map(str::to_owned),
+                    ty,
+                    value: body[equals + 1..end].to_vec(),
+                    line,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_use_entries(body: &[Token]) -> Vec<(String, Option<String>)> {
+    let mut i = 0;
+    if body.get(i).is_some_and(|t| t.is("pub")) {
+        i += 1;
+        if body.get(i).is_some_and(|t| t.is("(")) {
+            let mut depth = 0i32;
+            while let Some(t) = body.get(i) {
+                depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    if !body.get(i).is_some_and(|t| t.is("use")) {
+        return Vec::new();
+    }
+    i += 1;
+    let mut end = body.len();
+    if end > i && body[end - 1].is(";") {
+        end -= 1;
+    }
+    let mut out = Vec::new();
+    expand_use_tree("", &body[i..end], &mut out);
+    out
+}
+
+fn join_use_path(prefix: &str, tail: &str) -> String {
+    match (prefix.is_empty(), tail.is_empty()) {
+        (true, _) => tail.to_owned(),
+        (_, true) => prefix.to_owned(),
+        (false, false) => format!("{prefix}::{tail}"),
+    }
+}
+
+fn expand_use_tree(prefix: &str, tokens: &[Token], out: &mut Vec<(String, Option<String>)>) {
+    let mut slice = tokens;
+    while slice.first().is_some_and(|t| t.is("::")) {
+        slice = &slice[1..];
+    }
+    if slice.is_empty() {
+        return;
+    }
+    let mut depth = 0i32;
+    let open = slice.iter().position(|t| {
+        if t.is("{") && depth == 0 {
+            return true;
+        }
+        depth += i32::from(matches!(t.text.as_str(), "(" | "[" | "{"))
+            - i32::from(matches!(t.text.as_str(), ")" | "]" | "}"));
+        false
+    });
+    if let Some(open) = open {
+        let Some(close) = slice.iter().rposition(|t| t.is("}")) else { return };
+        let mut head_toks = &slice[..open];
+        while head_toks.last().is_some_and(|t| t.is("::")) {
+            head_toks = &head_toks[..head_toks.len() - 1];
+        }
+        let head: String = head_toks.iter().map(|t| t.text.as_str()).collect();
+        let base = join_use_path(prefix, &head);
+        for part in split_top(&slice[open + 1..close], ",") {
+            if !part.is_empty() {
+                expand_use_tree(&base, &part, out);
+            }
+        }
+        return;
+    }
+    if slice.len() >= 3 && slice[slice.len() - 2].is("as") && slice[slice.len() - 1].is_ident() {
+        let tail: String = slice[..slice.len() - 2].iter().map(|t| t.text.as_str()).collect();
+        let full = if tail == "self" { prefix.to_owned() } else { join_use_path(prefix, &tail) };
+        out.push((full, Some(slice[slice.len() - 1].text.clone())));
+        return;
+    }
+    let tail: String = slice.iter().map(|t| t.text.as_str()).collect();
+    if tail == "self" {
+        if !prefix.is_empty() {
+            out.push((prefix.to_owned(), None));
+        }
+        return;
+    }
+    out.push((join_use_path(prefix, &tail), None));
+}
+
+fn resolve_use_targets(scope: Option<&str>, raw: &str) -> Vec<String> {
+    if let Some(rest) = raw.strip_prefix("crate::") {
+        return vec![rest.to_owned()];
+    }
+    if let Some(rest) = raw.strip_prefix("self::") {
+        return match scope {
+            Some(p) => vec![format!("{p}::{rest}")],
+            None => vec![rest.to_owned()],
+        };
+    }
+    if raw.starts_with("super::") {
+        let mut rest = raw;
+        let mut cur = scope;
+        while let Some(next) = rest.strip_prefix("super::") {
+            rest = next;
+            cur = cur.and_then(|m| m.rsplit_once("::").map(|(parent, _)| parent));
+        }
+        return match cur {
+            Some(p) => vec![format!("{p}::{rest}")],
+            None => vec![rest.to_owned()],
+        };
+    }
+    match scope {
+        Some(p) => vec![format!("{p}::{raw}"), raw.to_owned()],
+        None => vec![raw.to_owned()],
+    }
+}
+
+fn copy_assoc_methods(world: &mut World, from_ty: &str, to_ty: &str) {
+    let prefix = format!("{from_ty}::");
+    let assoc: Vec<(String, Function)> = world
+        .functions
+        .iter()
+        .filter_map(|(k, f)| {
+            let suffix = k.strip_prefix(&prefix)?;
+            (!suffix.contains("::")).then(|| (format!("{to_ty}::{suffix}"), f.clone()))
+        })
+        .collect();
+    for (k, f) in assoc {
+        world.functions.entry(k).or_insert(f);
+    }
+}
+
+fn apply_uses_items(scope: Option<&str>, entries: &[(String, Option<String>)], world: &mut World) {
+    for (raw, alias) in entries {
+        for target in resolve_use_targets(scope, raw) {
+            if apply_one_use_item(world, scope, &target, alias.as_deref()) {
+                break;
+            }
+        }
+    }
+}
+
+fn apply_one_use_item(world: &mut World, scope: Option<&str>, target: &str, alias: Option<&str>) -> bool {
+    if let Some(mod_path) = target.strip_suffix("::*") {
+        let mod_dot = format!("{mod_path}::");
+        let mut matched = false;
+        let structs: Vec<(String, String)> = world
+            .structs
+            .keys()
+            .filter_map(|k| {
+                let rem = k.strip_prefix(&mod_dot)?;
+                (!rem.contains("::")).then(|| (k.clone(), rem.to_owned()))
+            })
+            .collect();
+        for (src, rem) in structs {
+            let dest = qualify_name(scope, &rem);
+            if dest != src {
+                let fields = world.structs[&src].clone();
+                world.structs.entry(dest.clone()).or_insert(fields);
+                let canon = world.canonical(&src).to_owned();
+                world.aliases.entry(dest.clone()).or_insert(canon);
+                copy_assoc_methods(world, &src, &dest);
+            }
+            matched = true;
+        }
+        let enums: Vec<(String, String)> = world
+            .enums
+            .keys()
+            .filter_map(|k| {
+                let rem = k.strip_prefix(&mod_dot)?;
+                (!rem.contains("::")).then(|| (k.clone(), rem.to_owned()))
+            })
+            .collect();
+        for (src, rem) in enums {
+            let dest = qualify_name(scope, &rem);
+            if dest != src {
+                let vs = world.enums[&src].clone();
+                world.enums.entry(dest.clone()).or_insert(vs);
+                let canon = world.canonical(&src).to_owned();
+                world.aliases.entry(dest.clone()).or_insert(canon);
+                copy_assoc_methods(world, &src, &dest);
+            }
+            matched = true;
+        }
+        let fns: Vec<(String, String)> = world
+            .functions
+            .keys()
+            .filter_map(|k| {
+                let rem = k.strip_prefix(&mod_dot)?;
+                (!rem.contains("::")).then(|| (k.clone(), rem.to_owned()))
+            })
+            .collect();
+        for (src, rem) in fns {
+            let dest = qualify_name(scope, &rem);
+            if dest != src {
+                let f = world.functions[&src].clone();
+                world.functions.entry(dest).or_insert(f);
+            }
+            matched = true;
+        }
+        return matched;
+    }
+    let short = alias.unwrap_or_else(|| target.rsplit("::").next().unwrap_or(target));
+    if short.is_empty() || short == "_" || short == "self" {
+        return false;
+    }
+    let dest = qualify_name(scope, short);
+    if dest == target {
+        return world.structs.contains_key(target) || world.enums.contains_key(target) || world.functions.contains_key(target);
+    }
+    let mut matched = false;
+    if let Some(fields) = world.structs.get(target).cloned() {
+        world.structs.entry(dest.clone()).or_insert(fields);
+        let canon = world.canonical(target).to_owned();
+        world.aliases.entry(dest.clone()).or_insert(canon);
+        copy_assoc_methods(world, target, &dest);
+        matched = true;
+    }
+    if let Some(vs) = world.enums.get(target).cloned() {
+        world.enums.entry(dest.clone()).or_insert(vs);
+        let canon = world.canonical(target).to_owned();
+        world.aliases.entry(dest.clone()).or_insert(canon);
+        copy_assoc_methods(world, target, &dest);
+        matched = true;
+    }
+    if let Some(f) = world.functions.get(target).cloned() {
+        world.functions.entry(dest).or_insert(f);
+        matched = true;
+    }
+    matched
+}
+
+fn copy_assoc_consts(world: &mut World, from_ty: &str, to_ty: &str) {
+    let prefix = format!("{from_ty}::");
+    let assoc: Vec<(String, Val)> = world
+        .constants
+        .iter()
+        .filter_map(|(k, v)| {
+            let suffix = k.strip_prefix(&prefix)?;
+            (!suffix.contains("::")).then(|| (format!("{to_ty}::{suffix}"), v.clone()))
+        })
+        .collect();
+    for (k, v) in assoc {
+        world.constants.entry(k).or_insert(v);
+    }
+}
+
+fn apply_uses_consts(uses: &[ScopedUses], world: &mut World) {
+    for (scope, entries) in uses {
+        let scope = scope.as_deref();
+        for (raw, alias) in entries {
+            for target in resolve_use_targets(scope, raw) {
+                if let Some(mod_path) = target.strip_suffix("::*") {
+                    let mod_dot = format!("{mod_path}::");
+                    let mut matched = false;
+                    let consts: Vec<(String, String)> = world
+                        .constants
+                        .keys()
+                        .filter_map(|k| {
+                            let rem = k.strip_prefix(&mod_dot)?;
+                            (!rem.contains("::")).then(|| (k.clone(), rem.to_owned()))
+                        })
+                        .collect();
+                    for (src, rem) in consts {
+                        let dest = qualify_name(scope, &rem);
+                        if dest != src {
+                            let v = world.constants[&src].clone();
+                            world.constants.entry(dest).or_insert(v);
+                        }
+                        matched = true;
+                    }
+                    let types: Vec<(String, String)> = world
+                        .structs
+                        .keys()
+                        .chain(world.enums.keys())
+                        .filter_map(|k| {
+                            let rem = k.strip_prefix(&mod_dot)?;
+                            (!rem.contains("::")).then(|| (k.clone(), rem.to_owned()))
+                        })
+                        .collect();
+                    for (src, rem) in types {
+                        let dest = qualify_name(scope, &rem);
+                        if dest != src {
+                            copy_assoc_consts(world, &src, &dest);
+                        }
+                    }
+                    if matched {
+                        break;
+                    }
+                    continue;
+                }
+                let short = alias.as_deref().unwrap_or_else(|| target.rsplit("::").next().unwrap_or(&target));
+                if short.is_empty() || short == "_" || short == "self" {
+                    continue;
+                }
+                let dest = qualify_name(scope, short);
+                let mut matched = false;
+                if dest != target {
+                    if let Some(v) = world.constants.get(&target).cloned() {
+                        world.constants.entry(dest.clone()).or_insert(v);
+                        matched = true;
+                    }
+                    if world.structs.contains_key(&target) || world.enums.contains_key(&target) {
+                        copy_assoc_consts(world, &target, &dest);
+                        matched = true;
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1000,9 +1677,10 @@ fn genuine(world: &World, terms: &mut Terms, state: &State) -> Vec<T> {
     out
 }
 
-fn function(body: &[Token]) -> Option<Function> {
-    let open = body.iter().position(|t| t.is("("))?;
-    if body[..open].iter().any(|t| t.is("<")) {
+fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> Option<Function> {
+    let fn_pos = body.iter().position(|t| t.is("fn"))?;
+    let open = fn_pos + body[fn_pos..].iter().position(|t| t.is("("))?;
+    if body[fn_pos..open].iter().any(|t| t.is("<")) {
         return None;
     }
     let mut depth = 0;
@@ -1014,36 +1692,79 @@ fn function(body: &[Token]) -> Option<Function> {
     let brace = close + body[close..].iter().position(|t| t.is("{"))?;
     let mut params = Vec::new();
     for p in split_top(&body[open + 1..close], ",").iter().filter(|p| !p.is_empty()) {
-        let colon = p.iter().position(|t| t.is(":"))?;
-        let mut ty = &p[colon + 1..];
-        let by_ref = ty.len() > 1 && ty[0].is("&") && ty[1].is("mut");
-        while ty.first().is_some_and(|t| t.is("&") || t.is("mut")) {
-            ty = &ty[1..];
+        if let Some(colon) = p.iter().position(|t| t.is(":")) {
+            if colon == 0 {
+                return None;
+            }
+            let mut ty = &p[colon + 1..];
+            let mut by_ref = false;
+            while let Some(first) = ty.first() {
+                if first.is("&") {
+                    ty = &ty[1..];
+                    if ty.first().is_some_and(|t| t.kind == crate::lexer::Kind::Lifetime) {
+                        ty = &ty[1..];
+                    }
+                    if ty.first().is_some_and(|t| t.is("mut")) {
+                        by_ref = true;
+                        ty = &ty[1..];
+                    }
+                } else if first.is("mut") {
+                    ty = &ty[1..];
+                } else {
+                    break;
+                }
+            }
+            params.push((p[colon - 1].text.clone(), by_ref, parse_ty(&render(ty))));
+        } else {
+            let self_ty = self_ty?;
+            if p.last().is_some_and(|t| t.is("self")) {
+                let has_ref = p.iter().any(|t| t.is("&"));
+                let has_mut = p.iter().any(|t| t.is("mut"));
+                let by_ref = has_ref && has_mut;
+                params.push(("self".to_owned(), by_ref, Ty::Struct(self_ty.to_owned())));
+            } else {
+                return None;
+            }
         }
-        params.push((p[colon - 1].text.clone(), by_ref, parse_ty(&render(ty))));
     }
     let result = match body[close + 1..brace].split_first() {
         Some((arrow, ty)) if arrow.is("->") => parse_ty(&render(ty)),
         _ => Ty::Unit,
     };
-    Some(Function { params, result, body: body[brace + 1..body.len() - 1].to_vec() })
+    Some(Function { params, result, body: body[brace + 1..body.len() - 1].to_vec(), module })
 }
 
-fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &mut Vec<(T, String)>, opening: &mut Vec<Site>) -> Result<Vec<(String, T, Option<u64>)>> {
+fn constants(
+    setup: &Setup<'_>,
+    collected: &Collected,
+    world: &mut World,
+    terms: &mut Terms,
+    stated: &mut Vec<(T, String)>,
+    opening: &mut Vec<Site>,
+) -> Result<Vec<(String, T, Option<u64>)>> {
     let program = setup.program;
     for v in &program.variants {
         let on = terms.bool(setup.selected.contains(&v.name));
         world.constants.insert(v.name.clone(), Val::Bool(on));
     }
-    for item in program.rust_items.iter().filter(|i| i.keyword == "const") {
-        let line = item.body.first().map_or(0, |t| t.line);
-        let parts = (item.body.iter().position(|t| t.is(":")), item.body.iter().position(|t| t.is("=")));
-        let (Some(colon), Some(equals)) = parts else { continue };
-        let ty = parse_ty(&render(&item.body[colon + 1..equals]));
-        let end = item.body.iter().rposition(|t| t.is(";")).unwrap_or(item.body.len());
-        let v = Eval::new(world, terms, State::default()).typed_tokens(&item.body[equals + 1..end], &ty, line);
-        if let Ok(v) = v {
-            world.constants.insert(item.name.clone().unwrap_or_default(), v);
+    for _ in 0..2 {
+        let mut added = false;
+        for decl in &collected.consts {
+            if world.constants.contains_key(&decl.name) {
+                continue;
+            }
+            let mut e = Eval::new(world, terms, State::default());
+            if decl.module.is_some() {
+                e.modules.push(decl.module.clone());
+            }
+            if let Ok(v) = e.typed_tokens(&decl.value, &decl.ty, decl.line) {
+                world.constants.insert(decl.name.clone(), v);
+                added = true;
+            }
+        }
+        apply_uses_consts(&collected.uses, world);
+        if !added {
+            break;
         }
     }
     let mut symbolic = Vec::new();
@@ -1226,7 +1947,11 @@ fn initial(
     world.mail.open(world, e.terms, &mut e.state);
     for a in program.auxes.iter().filter(|a| !world.sets.derived.contains_key(&a.name)) {
         let ty = parse_ty(&render(&a.ty));
-        let mut v = e.typed_tokens(&a.init, &ty, a.line).unwrap_or_else(|r| {
+        let init_res = match &ty {
+            Ty::Struct(s) if world.monitors.contains_key(s) => e.init_monitor(s, &world.monitors[s], a.line),
+            _ => e.typed_tokens(&a.init, &ty, a.line),
+        };
+        let mut v = init_res.unwrap_or_else(|r| {
             let yes = e.terms.bool(true);
             e.unread(yes, a.line);
             Val::Opaque(format!("`{}`, which starts as {}", a.name, r.what))

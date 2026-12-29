@@ -172,10 +172,12 @@ pub struct State {
     pub slots: Vec<Slot>,
 }
 
+#[derive(Clone)]
 pub struct Function {
     pub params: Vec<(String, bool, Ty)>,
     pub result: Ty,
     pub body: Vec<Token>,
+    pub module: Option<String>,
 }
 
 pub struct ProcShape {
@@ -204,6 +206,16 @@ pub struct Place {
 /// A variant of an enum, and its fields.
 pub type Variant = (String, Vec<(String, Ty)>);
 
+/// A `monitor NAME observes TYPE { .. }` specification machine.
+#[derive(Clone, Debug)]
+pub struct MonitorDef {
+    pub state_enum: String,
+    pub observes: Ty,
+    pub start: usize,
+    pub vars: Vec<(String, Ty, Tokens)>,
+    pub states: Vec<crate::ast::MonitorState>,
+}
+
 #[derive(Default)]
 pub struct World {
     pub structs: BTreeMap<String, Vec<(String, Ty)>>,
@@ -212,6 +224,10 @@ pub struct World {
     pub mail: super::mail::Mail,
     pub sets: super::sets::Sets,
     pub functions: BTreeMap<String, Function>,
+    /// Monitors lowered from `monitor NAME observes TYPE { .. }`, keyed by `__<Name>Monitor`.
+    pub monitors: BTreeMap<String, MonitorDef>,
+    /// Imported type aliases mapping short or re-exported names to their canonical qualified name.
+    pub aliases: BTreeMap<String, String>,
     /// Params, variants and constants.
     pub constants: BTreeMap<String, Val>,
     /// An arbitrary process that a promise speaks of, and the sets of which it is the last slot.
@@ -228,6 +244,23 @@ pub struct World {
     pub counted: Vec<Kept>,
     /// Why there is no such word for another filter.
     pub uncounted: BTreeMap<String, String>,
+}
+
+impl World {
+    pub fn canonical<'a>(&'a self, name: &'a str) -> &'a str {
+        let mut cur = name;
+        for _ in 0..16 {
+            match self.aliases.get(cur) {
+                Some(next) if next != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        cur
+    }
+
+    pub fn same_type(&self, a: &str, b: &str) -> bool {
+        a == b || self.canonical(a) == self.canonical(b)
+    }
 }
 
 /// A count of the processes of `set` that pass a filter.
@@ -372,6 +405,8 @@ pub struct Eval<'w> {
     /// How many `while` and `loop` it is in, whose end the limits of the params may decide.
     repeating: usize,
     pub(super) in_function: usize,
+    /// Module prefix of each active function or constant evaluation, innermost last.
+    pub modules: Vec<Option<String>>,
     /// The `&mut` parameters of each function being followed, the innermost last.
     borrowed: Vec<BTreeSet<String>>,
     /// Whether the expression read next stands where a mutable reference is used and not renamed.
@@ -484,8 +519,15 @@ fn read_ty(text: &str) -> Ty {
             }
         }
     }
-    if tokens.len() == 1 && tokens[0].is_ident() {
-        return Ty::Struct(text.into());
+    if !tokens.is_empty()
+        && tokens.len() % 2 == 1
+        && tokens.iter().enumerate().all(|(i, t)| if i % 2 == 0 { t.is_ident() } else { t.is("::") })
+    {
+        let mut path: String = tokens.iter().map(|t| t.text.as_str()).collect();
+        while let Some(rest) = path.strip_prefix("self::").or_else(|| path.strip_prefix("crate::")) {
+            path = rest.to_owned();
+        }
+        return Ty::Struct(path);
     }
     Ty::Unknown(text.into())
 }
@@ -524,6 +566,7 @@ impl<'w> Eval<'w> {
             reached: None,
             repeating: 0,
             in_function: 0,
+            modules: Vec::new(),
             borrowed: Vec::new(),
             direct: false,
             results: Vec::new(),
@@ -622,25 +665,32 @@ impl<'w> Eval<'w> {
                 let map = self.terms.fresh(name, Sort::Map(Scalar::Bool));
                 Val::Set { name: name.to_owned(), key: (**key).clone(), map }
             }
-            Ty::Struct(s) if self.world.enums.contains_key(s) => {
-                let world = self.world;
-                let tag = self.terms.fresh(&format!("{name} variant"), Sort::Scalar(Scalar::Bv(8)));
-                let cases = world.enums[s].iter().map(|(v, fields)| {
-                    let field = |s: &mut Self, (f, ty): &(String, Ty)| s.fresh(ty, &format!("{name}.{v}.{f}"));
-                    Val::Tuple(fields.iter().map(|f| field(self, f)).collect())
-                });
-                Val::Enum { name: s.clone(), cases: cases.collect(), tag }
+            Ty::Struct(s) => {
+                let resolved = self
+                    .resolve_candidates(s)
+                    .into_iter()
+                    .find(|c| self.world.enums.contains_key(c) || self.world.structs.contains_key(c))
+                    .unwrap_or_else(|| s.clone());
+                if self.world.enums.contains_key(&resolved) {
+                    let world = self.world;
+                    let tag = self.terms.fresh(&format!("{name} variant"), Sort::Scalar(Scalar::Bv(8)));
+                    let cases = world.enums[&resolved].iter().map(|(v, fields)| {
+                        let field = |s: &mut Self, (f, ty): &(String, Ty)| s.fresh(ty, &format!("{name}.{v}.{f}"));
+                        Val::Tuple(fields.iter().map(|f| field(self, f)).collect())
+                    });
+                    Val::Enum { name: resolved, cases: cases.collect(), tag }
+                } else if let Some(fields) = self.world.structs.get(&resolved) {
+                    Val::Struct(
+                        resolved,
+                        fields.clone().iter().map(|(f, ty)| (f.clone(), self.fresh(ty, &format!("{name}.{f}")))).collect(),
+                    )
+                } else {
+                    Val::Opaque(format!("the type `{s}` of `{name}`"))
+                }
             }
             Ty::Unit => Val::Unit,
             Ty::Bool => Val::Bool(self.terms.fresh(name, BOOL)),
             Ty::Int(w, signed) => Val::Int { signed: *signed, t: self.terms.fresh(name, Sort::Scalar(Scalar::Bv(*w))) },
-            Ty::Struct(s) => match self.world.structs.get(s) {
-                Some(fields) => Val::Struct(
-                    s.clone(),
-                    fields.clone().iter().map(|(f, ty)| (f.clone(), self.fresh(ty, &format!("{name}.{f}")))).collect(),
-                ),
-                None => Val::Opaque(format!("the type `{s}` of `{name}`")),
-            },
             Ty::Array(elem, len) => match self.array_len(len) {
                 Ok(Err(count)) if count <= 16 => {
                     Val::Array((0..count).map(|k| self.fresh(elem, &format!("{name}[{k}]"))).collect())
@@ -688,11 +738,27 @@ impl<'w> Eval<'w> {
                 let no = self.terms.bool(false);
                 Val::Set { name: name.to_owned(), key: (**key).clone(), map: self.terms.constant_map(no) }
             }
-            Ty::Struct(s) if self.world.enums.contains_key(s) => {
-                let world = self.world;
-                let case = |e: &mut Self, fields: &Vec<(String, Ty)>| Val::Tuple(fields.iter().map(|(_, ty)| e.zero(ty, name)).collect());
-                let cases = world.enums[s].iter().map(|(_, fields)| case(self, fields)).collect();
-                Val::Enum { name: s.clone(), tag: self.terms.bv(8, 0), cases }
+            Ty::Struct(s) => {
+                let resolved = self
+                    .resolve_candidates(s)
+                    .into_iter()
+                    .find(|c| self.world.enums.contains_key(c) || self.world.structs.contains_key(c))
+                    .unwrap_or_else(|| s.clone());
+                if self.world.enums.contains_key(&resolved) {
+                    let world = self.world;
+                    let case = |e: &mut Self, fields: &Vec<(String, Ty)>| Val::Tuple(fields.iter().map(|(_, ty)| e.zero(ty, name)).collect());
+                    let cases = world.enums[&resolved].iter().map(|(_, fields)| case(self, fields)).collect();
+                    Val::Enum { name: resolved, tag: self.terms.bv(8, 0), cases }
+                } else if let Some(fields) = self.world.structs.get(&resolved) {
+                    let fields = fields.clone();
+                    let values = fields
+                        .iter()
+                        .map(|(f, fty)| (f.clone(), self.zero(fty, &format!("{name}.{f}"))))
+                        .collect();
+                    Val::Struct(resolved, values)
+                } else {
+                    self.fresh(ty, name)
+                }
             }
             Ty::Array(elem, len) => match (self.array_len(len), &**elem) {
                 (Ok(Err(count)), _) if count <= 16 => Val::Array((0..count).map(|_| self.zero(elem, name)).collect()),
@@ -825,10 +891,10 @@ impl<'w> Eval<'w> {
                 refuse(line, "mismatched types: expected a value, found `()`")
             }
             (Val::Unit, Ty::Tuple(tys)) if !tys.is_empty() => refuse(line, "mismatched types: expected a tuple, found `()`"),
-            (Val::Struct(name, _), Ty::Struct(expected)) if name != *expected => {
+            (Val::Struct(name, _), Ty::Struct(expected)) if !self.world.same_type(&name, expected) => {
                 refuse(line, format!("mismatched types: expected `{expected}`, found `{name}`"))
             }
-            (Val::Enum { name, .. }, Ty::Struct(expected)) if name != *expected => {
+            (Val::Enum { name, .. }, Ty::Struct(expected)) if !self.world.same_type(&name, expected) => {
                 refuse(line, format!("mismatched types: expected `{expected}`, found `{name}`"))
             }
             (v, _) => Ok(v),
@@ -1125,10 +1191,12 @@ impl<'w> Eval<'w> {
                 return Ok(Val::Procs(k));
             }
         }
-        match self.world.constants.get(name) {
-            Some(v) => Ok(v.clone()),
-            None => refuse(line, format!("the name `{name}`")),
+        for cand in self.resolve_candidates(name) {
+            if let Some(v) = self.world.constants.get(&cand) {
+                return Ok(v.clone());
+            }
         }
+        refuse(line, format!("the name `{name}`"))
     }
 
     fn is_locked(&mut self, lock: &str, at: Option<&Expr>, line: u32) -> Result<Val> {
@@ -1853,7 +1921,7 @@ impl<'w> Eval<'w> {
                 let inside = self.terms.implies(some, inside);
                 self.terms.and(&[alike, inside])
             }
-            (Val::Struct(name, a), Val::Struct(other, b)) if name == other && a.len() == b.len() => {
+            (Val::Struct(name, a), Val::Struct(other, b)) if self.world.same_type(&name, &other) && a.len() == b.len() => {
                 let parts = a.into_values().zip(b.into_values()).map(|(a, b)| self.equal(a, b, line)).collect::<Result<Vec<_>>>()?;
                 self.terms.and(&parts)
             }
@@ -1950,9 +2018,31 @@ impl<'w> Eval<'w> {
 
     pub(super) fn typed(&mut self, e: &Expr, ty: &Ty) -> Result<Val> {
         match (&*e.kind, ty) {
-            (ExprKind::Call(name, args), Ty::Set(key)) if args.is_empty() && matches!(name.as_str(), "BTreeSet::new" | "HashSet::new" | "Default::default") => {
+            (ExprKind::Call(name, args), Ty::Set(key)) if args.is_empty() && matches!(name.as_str(), "BTreeSet::new" | "HashSet::new") => {
                 let no = self.terms.bool(false);
                 Ok(Val::Set { name: String::new(), key: (**key).clone(), map: self.terms.constant_map(no) })
+            }
+            (ExprKind::Call(name, args), ty)
+                if args.is_empty()
+                    && matches!(name.as_str(), "Default::default" | "std::default::Default::default" | "core::default::Default::default") =>
+            {
+                let resolved = self.resolve_ty(ty);
+                if let Ty::Struct(s) = &resolved {
+                    if let Some(f) = self.lookup_method_fn(s, "default") {
+                        return self.invoke(f, None, &[], &format!("the call `{name}(..)`"), e.line);
+                    }
+                    let world = self.world;
+                    if let Some(mon) = world.monitors.get(s) {
+                        return self.init_monitor(s, mon, e.line);
+                    }
+                }
+                if self.is_known_ty(&resolved) {
+                    let v = self.zero(&resolved, "");
+                    if !matches!(v, Val::Opaque(_)) {
+                        return Ok(v);
+                    }
+                }
+                refuse(e.line, format!("the call `{name}(..)`"))
             }
             (ExprKind::Repeat(item, count), Ty::Array(elem, len)) => {
                 let item = self.typed(item, elem)?;
@@ -2036,7 +2126,8 @@ impl<'w> Eval<'w> {
             }
             (ExprKind::If(cond, then, otherwise), _) => self.conditional(cond, then, otherwise.as_ref(), Some(ty), e.line),
             (ExprKind::Match(on, arms), _) => {
-                let on = self.unsigned(|s| s.expr(on))?;
+                let wants_value = arms.iter().any(|a| !matches!(a.0, Pattern::Any | Pattern::Bind(_)));
+                let on = self.unsigned(|s| if wants_value { s.used(on) } else { s.expr(on) })?;
                 self.arms(&on, arms, Some(ty), e.line)
             }
             (ExprKind::Block(b), _) => self.block(b, Some(ty)),
@@ -2311,7 +2402,8 @@ impl<'w> Eval<'w> {
             }
             ExprKind::If(cond, then, otherwise) => self.conditional(cond, then, otherwise.as_ref(), None, line),
             ExprKind::Match(on, arms) => {
-                let on = self.unsigned(|s| s.expr(on))?;
+                let wants_value = arms.iter().any(|a| !matches!(a.0, Pattern::Any | Pattern::Bind(_)));
+                let on = self.unsigned(|s| if wants_value { s.used(on) } else { s.expr(on) })?;
                 self.arms(&on, arms, None, line)
             }
             ExprKind::Block(b) => self.block(b, None),
@@ -2338,7 +2430,9 @@ impl<'w> Eval<'w> {
                 self.enumerated(&ty, k, values, line)
             }
             ExprKind::Struct(name, fields) => {
-                let Some(types) = self.world.structs.get(name) else { return refuse(line, format!("the type `{name}`")) };
+                let found = self.resolve_candidates(name).into_iter().find(|cand| self.world.structs.contains_key(cand));
+                let Some(struct_name) = found else { return refuse(line, format!("the type `{name}`")) };
+                let types = self.world.structs[&struct_name].clone();
                 let mut out = BTreeMap::new();
                 for (f, e) in fields {
                     let Some((_, ty)) = types.iter().find(|(n, _)| n == f) else { return refuse(line, format!("the field `{f}`")) };
@@ -2347,7 +2441,7 @@ impl<'w> Eval<'w> {
                 if out.len() != types.len() {
                     return refuse(line, format!("a partial `{name}` literal"));
                 }
-                Ok(Val::Struct(name.clone(), out))
+                Ok(Val::Struct(struct_name, out))
             }
             ExprKind::Range(lo, hi, inclusive) => {
                 Ok(Val::Range(Box::new(self.expr(lo)?), Box::new(self.expr(hi)?), *inclusive))
@@ -2525,8 +2619,12 @@ impl<'w> Eval<'w> {
     /// The number of a variant written `Enum::Variant`, and its enum.
     pub fn variant(&self, path: &str) -> Option<(String, usize)> {
         let (ty, variant) = path.rsplit_once("::")?;
-        let k = self.world.enums.get(ty)?.iter().position(|(v, _)| v == variant)?;
-        Some((ty.to_owned(), k))
+        for cand in self.resolve_candidates(ty) {
+            if let Some(k) = self.world.enums.get(&cand).and_then(|vs| vs.iter().position(|(v, _)| v == variant)) {
+                return Some((cand, k));
+            }
+        }
+        None
     }
 
     pub fn enumerated(&mut self, ty: &str, k: usize, values: Vec<Val>, line: u32) -> Result<Val> {
@@ -2542,7 +2640,9 @@ impl<'w> Eval<'w> {
     pub fn fits(&mut self, p: &Pattern, v: &Val, bound: &mut BTreeMap<String, Val>, line: u32) -> Result<T> {
         Ok(match (p, v) {
             (Pattern::Path(path, fields), Val::Enum { name, tag, cases }) => {
-                let Some((_, k)) = self.variant(path).filter(|(ty, _)| ty == name) else { return refuse(line, format!("the pattern `{path}`")) };
+                let Some((_, k)) = self.variant(path).filter(|(ty, _)| self.world.same_type(ty, name)) else {
+                    return refuse(line, format!("the pattern `{path}`"));
+                };
                 let number = self.terms.bv(8, k as u64);
                 let here = self.terms.eq(*tag, number);
                 let world = self.world;
@@ -2559,7 +2659,9 @@ impl<'w> Eval<'w> {
                 }
                 self.terms.and(&parts)
             }
-            (Pattern::Path(path, fields), Val::Struct(name, values)) if path == name => {
+            (Pattern::Path(path, fields), Val::Struct(name, values))
+                if self.resolve_candidates(path).iter().any(|c| self.world.same_type(c, name)) =>
+            {
                 let mut parts = Vec::new();
                 for (f, p) in fields {
                     let Some(v) = values.get(f) else { return refuse(line, format!("the field `{f}` of `{path}`")) };
@@ -2857,7 +2959,7 @@ impl<'w> Eval<'w> {
             });
             let done = self.when_active(line, &mut |s| s.unsigned(|s| match item {
                 Item::Let { name, ty, value, .. } => {
-                    let ty = ty.as_ref().map(|t| parse_ty(&render(t)));
+                    let ty = ty.as_ref().map(|t| s.resolve_ty(&parse_ty(&render(t))));
                     let v = match (value, &ty) {
                         (Some(e), Some(ty)) => s.typed(e, ty)?,
                         (Some(e), None) => s.expr(e)?,
@@ -2887,7 +2989,7 @@ impl<'w> Eval<'w> {
     /// `let PATTERN: TYPE = VALUE;` in the innermost scope.
     fn unpack(&mut self, pattern: &Pattern, ty: Option<&[Token]>, value: &Expr, line: u32) -> Result<()> {
         let v = match ty {
-            Some(ty) => self.typed(value, &parse_ty(&render(ty)))?,
+            Some(ty) => self.typed(value, &self.resolve_ty(&parse_ty(&render(ty))))?,
             None => self.expr(value)?,
         };
         let mut bound = BTreeMap::new();
@@ -2897,6 +2999,329 @@ impl<'w> Eval<'w> {
             None => return refuse(line, "a `let` with a pattern here"),
         }
         Ok(())
+    }
+
+    fn current_module(&self) -> Option<&str> {
+        self.modules.last().and_then(|m| m.as_deref())
+    }
+
+    fn resolve_candidates(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(rest) = name.strip_prefix("crate::") {
+            out.push(rest.to_owned());
+            return out;
+        }
+        if let Some(rest) = name.strip_prefix("self::") {
+            if let Some(m) = self.current_module() {
+                out.push(format!("{m}::{rest}"));
+            }
+            out.push(rest.to_owned());
+            return out;
+        }
+        if name.starts_with("super::") {
+            let mut rest = name;
+            let mut cur: Option<&str> = self.current_module();
+            while let Some(next) = rest.strip_prefix("super::") {
+                rest = next;
+                cur = cur.and_then(|m| m.rsplit_once("::").map(|(parent, _)| parent));
+            }
+            if let Some(m) = cur {
+                out.push(format!("{m}::{rest}"));
+            }
+            out.push(rest.to_owned());
+            return out;
+        }
+        if let Some(m) = self.current_module() {
+            out.push(format!("{m}::{name}"));
+        }
+        out.push(name.to_owned());
+        out
+    }
+
+    fn resolve_ty(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Struct(s) => {
+                for cand in self.resolve_candidates(s) {
+                    if self.world.structs.contains_key(&cand) || self.world.enums.contains_key(&cand) {
+                        return Ty::Struct(cand);
+                    }
+                }
+                Ty::Struct(s.clone())
+            }
+            Ty::Array(elem, len) => Ty::Array(Box::new(self.resolve_ty(elem)), len.clone()),
+            Ty::Option(inner) => Ty::Option(Box::new(self.resolve_ty(inner))),
+            Ty::Result(good, bad) => Ty::Result(Box::new(self.resolve_ty(good)), Box::new(self.resolve_ty(bad))),
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|t| self.resolve_ty(t)).collect()),
+            Ty::Set(key) => Ty::Set(Box::new(self.resolve_ty(key))),
+            _ => ty.clone(),
+        }
+    }
+
+    fn is_known_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Unit | Ty::Bool | Ty::Int(..) | Ty::Pid => true,
+            Ty::Struct(s) => self.world.structs.contains_key(s) || self.world.enums.contains_key(s),
+            Ty::Array(elem, _) => self.is_known_ty(elem),
+            Ty::Option(inner) => self.is_known_ty(inner),
+            Ty::Result(good, bad) => self.is_known_ty(good) && self.is_known_ty(bad),
+            Ty::Tuple(parts) => parts.iter().all(|t| self.is_known_ty(t)),
+            Ty::Set(key) => self.is_known_ty(key),
+            Ty::Unknown(_) => false,
+        }
+    }
+
+    fn lookup_function(&self, name: &str) -> Option<&'w Function> {
+        let world = self.world;
+        for cand in self.resolve_candidates(name) {
+            if let Some(f) = world.functions.get(&cand) {
+                return Some(f);
+            }
+            if let Some((ty, method)) = cand.rsplit_once("::") {
+                let canon = world.canonical(ty);
+                if canon != ty {
+                    if let Some(f) = world.functions.get(&format!("{canon}::{method}")) {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn lookup_method_fn(&self, ty_name: &str, method: &str) -> Option<&'w Function> {
+        let world = self.world;
+        if let Some(f) = world.functions.get(&format!("{ty_name}::{method}")) {
+            return Some(f);
+        }
+        let canon = world.canonical(ty_name);
+        if canon != ty_name {
+            if let Some(f) = world.functions.get(&format!("{canon}::{method}")) {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    pub fn init_monitor(&mut self, struct_name: &str, mon: &MonitorDef, line: u32) -> Result<Val> {
+        let mut fields = BTreeMap::new();
+        let state = self.enumerated(&mon.state_enum, mon.start, Vec::new(), line)?;
+        fields.insert("state".to_owned(), state);
+        for (name, ty, init) in &mon.vars {
+            let mut v = self.typed_tokens(init, ty, line)?;
+            if let Val::Set { name: set_name, .. } = &mut v {
+                set_name.clone_from(name);
+            }
+            fields.insert(name.clone(), v);
+        }
+        Ok(Val::Struct(struct_name.to_owned(), fields))
+    }
+
+    fn val_matches_ty(&self, val: &Val, ty: &Ty) -> bool {
+        match (val, ty) {
+            (Val::Unit, Ty::Unit) => true,
+            (Val::Bool(_), Ty::Bool) => true,
+            (Val::Int { signed, t }, Ty::Int(w, s)) => *signed == *s && self.terms.width(*t) == *w,
+            (Val::Lit(n, need), Ty::Int(w, s)) => fits(*n, *w, *s) && need.holds(*w, *s),
+            (Val::Lits(all, need), Ty::Int(w, s)) => all.iter().all(|(_, n)| fits(*n, *w, *s)) && need.holds(*w, *s),
+            (Val::Struct(name, _), Ty::Struct(expected)) | (Val::Enum { name, .. }, Ty::Struct(expected)) => {
+                self.world.same_type(name, expected)
+            }
+            (Val::Pid { .. }, Ty::Pid) => true,
+            (Val::Option { inner, .. }, Ty::Option(ety)) => matches!(&**inner, Val::Never) || self.val_matches_ty(inner, ety),
+            (Val::Tuple(parts), Ty::Tuple(tys)) => {
+                parts.len() == tys.len() && parts.iter().zip(tys).all(|(v, t)| self.val_matches_ty(v, t))
+            }
+            (Val::Array(parts), Ty::Array(elem, _)) => parts.first().is_none_or(|p| self.val_matches_ty(p, elem)),
+            (Val::Words { elem, .. }, Ty::Array(expected, _)) => elem == &**expected,
+            (Val::Set { key, .. }, Ty::Set(expected)) => key == &**expected,
+            _ => false,
+        }
+    }
+
+    fn dispatch_monitor(
+        &mut self,
+        tag: T,
+        states: &[crate::ast::MonitorState],
+        k: usize,
+        event_val: &Val,
+        line: u32,
+    ) -> Result<Val> {
+        if k >= states.len() {
+            return Ok(Val::Unit);
+        }
+        let state = &states[k];
+        let num = self.terms.bv(8, k as u64);
+        let here = self.terms.eq(tag, num);
+        self.branch(
+            here,
+            line,
+            |s| {
+                let mut arms = Vec::with_capacity(state.handlers.len() + 1);
+                for h in &state.handlers {
+                    let hline = h.pattern.first().map_or(line, |t| t.line);
+                    let mut parser = super::syntax::Parser::new(&h.pattern, hline);
+                    let pattern = parser.message_pattern()?;
+                    let guard = h.guard.as_ref().map(|g| expression(g, hline)).transpose()?;
+                    let body = super::syntax::statements(&h.body, hline)?;
+                    arms.push((pattern, guard, Expr { line: hline, kind: Box::new(ExprKind::Block(body)) }));
+                }
+                arms.push((
+                    Pattern::Any,
+                    None,
+                    Expr { line, kind: Box::new(ExprKind::Block(Block { stmts: Vec::new(), value: None })) },
+                ));
+                s.arms(event_val, &arms, Some(&Ty::Unit), line)
+            },
+            |s| s.dispatch_monitor(tag, states, k + 1, event_val, line),
+        )
+    }
+
+    fn observe_monitor(
+        &mut self,
+        base: &Expr,
+        struct_name: String,
+        mut fields: BTreeMap<String, Val>,
+        mon: &'w MonitorDef,
+        arg: &Expr,
+        line: u32,
+    ) -> Result<Val> {
+        let event_val = self.unsigned(|s| s.used(arg))?;
+        if matches!(event_val, Val::Never) {
+            return Ok(Val::Unit);
+        }
+        if let Val::Opaque(what) = event_val {
+            return refuse(line, what);
+        }
+        if !self.val_matches_ty(&event_val, &mon.observes) {
+            return Ok(Val::Unit);
+        }
+        let event_val = self.coerce(event_val, &mon.observes, line)?;
+        let Some(Val::Enum { tag, .. }) = fields.get("state").cloned() else {
+            return refuse(line, "the monitor's state");
+        };
+        let mut scope = BTreeMap::new();
+        for (var_name, _, _) in &mon.vars {
+            if let Some(v) = fields.get(var_name) {
+                scope.insert(var_name.clone(), v.clone());
+            }
+        }
+        let no = self.terms.bool(false);
+        scope.insert("__goto".to_owned(), Val::Option { some: no, inner: Box::new(Val::Never) });
+        let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
+        let flags = (
+            std::mem::replace(&mut self.stop, no),
+            std::mem::replace(&mut self.skip, no),
+            std::mem::replace(&mut self.returned, no),
+            std::mem::replace(&mut self.value, Val::Never),
+            self.positive.take(),
+        );
+        self.in_function += 1;
+        self.modules.push(None);
+        self.results.push(Ty::Unit);
+        self.borrowed.push(BTreeSet::new());
+        let ran = self.dispatch_monitor(tag, &mon.states, 0, &event_val, line);
+        self.borrowed.pop();
+        self.results.pop();
+        self.modules.pop();
+        self.in_function -= 1;
+        let inner = std::mem::replace(&mut self.scopes, scopes);
+        let _ = std::mem::replace(&mut self.value, flags.3);
+        (self.stop, self.skip, self.returned, self.positive) = (flags.0, flags.1, flags.2, flags.4);
+        ran?;
+        for (var_name, _, _) in &mon.vars {
+            if let Some(v) = inner[0].get(var_name) {
+                fields.insert(var_name.clone(), v.clone());
+            }
+        }
+        if let Some(Val::Option { some, inner: next_state }) = inner[0].get("__goto").cloned() {
+            let old_state = fields["state"].clone();
+            let merged_state = self.merge(some, *next_state, old_state, line)?;
+            fields.insert("state".to_owned(), merged_state);
+        }
+        self.assign(base, Val::Struct(struct_name, fields))?;
+        Ok(Val::Unit)
+    }
+
+    fn invoke(
+        &mut self,
+        f: &'w Function,
+        receiver: Option<(&Expr, Val)>,
+        args: &[Expr],
+        call_desc: &str,
+        line: u32,
+    ) -> Result<Val> {
+        let expected_args = f.params.len().checked_sub(usize::from(receiver.is_some()));
+        if self.in_function >= 16 || expected_args != Some(args.len()) {
+            return refuse(line, call_desc.to_owned());
+        }
+        let mut scope = BTreeMap::new();
+        let (recv_base, rest_params) = if let Some((base, recv_val)) = receiver {
+            let (param, _, ty) = &f.params[0];
+            if refers(&recv_val) {
+                return refuse(line, ESCAPES);
+            }
+            let recv_val = self.coerce(recv_val, ty, line)?;
+            scope.insert(param.clone(), recv_val);
+            (Some(base), &f.params[1..])
+        } else {
+            (None, &f.params[..])
+        };
+        for ((param, _, ty), arg) in rest_params.iter().zip(args) {
+            let read = if let ExprKind::Unary(MUTABLY, place) = &*arg.kind { place } else { arg };
+            let v = self.unsigned(|s| {
+                s.direct = matches!(&*read.kind, ExprKind::Name(_));
+                s.typed(read, ty)
+            })?;
+            if refers(&v) {
+                return refuse(line, ESCAPES);
+            }
+            scope.insert(param.clone(), v);
+        }
+        let body = known_statements(&f.body, line)?;
+        let no = self.terms.bool(false);
+        let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
+        let flags = (
+            std::mem::replace(&mut self.stop, no),
+            std::mem::replace(&mut self.skip, no),
+            std::mem::replace(&mut self.returned, no),
+            std::mem::replace(&mut self.value, Val::Never),
+            self.positive.take(),
+        );
+        self.in_function += 1;
+        self.modules.push(f.module.clone());
+        self.results.push(f.result.clone());
+        self.borrowed.push(f.params.iter().filter(|(_, by_ref, _)| *by_ref).map(|(param, ..)| param.clone()).collect());
+        let tail = self.block(&body, Some(&f.result));
+        self.borrowed.pop();
+        self.results.pop();
+        self.modules.pop();
+        self.in_function -= 1;
+        let inner = std::mem::replace(&mut self.scopes, scopes);
+        let (returned, value) = (self.returned, std::mem::replace(&mut self.value, flags.3));
+        (self.stop, self.skip, self.returned, self.positive) = (flags.0, flags.1, flags.2, flags.4);
+        let tail = tail?;
+        // A body whose type is not `()` cannot fall off its end: Rust requires that its last
+        // statement diverges, so a unit tail is unreachable. Merging it with the returned value
+        // used to collapse the call to `()`, and `() == ()` then proved any equality of two calls.
+        let tail = if matches!(tail, Val::Unit) && !matches!(f.result, Ty::Unit) { Val::Never } else { tail };
+        if let Some(base) = recv_base {
+            let (param, by_ref, _) = &f.params[0];
+            if *by_ref {
+                let v = inner[0][param].clone();
+                self.assign(base, v)?;
+            }
+        }
+        for ((param, by_ref, _), arg) in rest_params.iter().zip(args) {
+            if *by_ref {
+                let v = inner[0][param].clone();
+                self.assign(arg, v)?;
+            }
+        }
+        let out = self.merge(returned, value, tail, line)?;
+        if refers(&out) {
+            return refuse(line, ESCAPES);
+        }
+        self.coerce(out, &f.result, line)
     }
 
     fn call(&mut self, name: &str, args: &[Expr], line: u32) -> Result<Val> {
@@ -2920,81 +3345,50 @@ impl<'w> Eval<'w> {
             }
             _ => {}
         }
-        let world = self.world;
-        let Some(f) = world.functions.get(name) else {
-            return match (name, args.iter().map(|a| &*a.kind).collect::<Vec<_>>().as_slice()) {
-                ("locked", [ExprKind::Name(lock)]) => self.is_locked(lock, None, line),
-                ("locked", [ExprKind::Index(array, at)]) => match &*array.kind {
-                    ExprKind::Name(lock) => self.is_locked(lock, Some(at), line),
-                    _ => refuse(line, "`locked(..)` of something other than a lock"),
-                },
-                ("total", [ExprKind::Name(word)]) => self.total(word, line),
-                _ => refuse(line, format!("the call `{name}(..)`")),
-            };
-        };
-        if self.in_function >= 16 || f.params.len() != args.len() {
-            return refuse(line, format!("the call `{name}(..)`"));
+        if let Some(f) = self.lookup_function(name) {
+            return self.invoke(f, None, args, &format!("the call `{name}(..)`"), line);
         }
-        let mut scope = BTreeMap::new();
-        for ((param, _, ty), arg) in f.params.iter().zip(args) {
-            let read = if let ExprKind::Unary(MUTABLY, place) = &*arg.kind { place } else { arg };
-            let v = self.unsigned(|s| {
-                s.direct = matches!(&*read.kind, ExprKind::Name(_));
-                s.typed(read, ty)
-            })?;
-            if refers(&v) {
-                return refuse(line, ESCAPES);
-            }
-            scope.insert(param.clone(), v);
-        }
-        let body = known_statements(&f.body, line)?;
-        let no = self.terms.bool(false);
-        let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
-        let flags = (
-            std::mem::replace(&mut self.stop, no),
-            std::mem::replace(&mut self.skip, no),
-            std::mem::replace(&mut self.returned, no),
-            std::mem::replace(&mut self.value, Val::Never),
-            self.positive.take(),
-        );
-        self.in_function += 1;
-        self.results.push(f.result.clone());
-        self.borrowed.push(f.params.iter().filter(|(_, by_ref, _)| *by_ref).map(|(param, ..)| param.clone()).collect());
-        let tail = self.block(&body, Some(&f.result));
-        self.borrowed.pop();
-        self.results.pop();
-        self.in_function -= 1;
-        let inner = std::mem::replace(&mut self.scopes, scopes);
-        let (returned, value) = (self.returned, std::mem::replace(&mut self.value, flags.3));
-        (self.stop, self.skip, self.returned, self.positive) = (flags.0, flags.1, flags.2, flags.4);
-        let tail = tail?;
-        // A body whose type is not `()` cannot fall off its end: Rust requires that its last
-        // statement diverges, so a unit tail is unreachable. Merging it with the returned value
-        // used to collapse the call to `()`, and `() == ()` then proved any equality of two calls.
-        let tail = if matches!(tail, Val::Unit) && !matches!(f.result, Ty::Unit) { Val::Never } else { tail };
-        for ((param, by_ref, _), arg) in f.params.iter().zip(args) {
-            if *by_ref {
-                let v = inner[0][param].clone();
-                self.assign(arg, v)?;
+        if args.is_empty() {
+            if let Some(ty_name) = name.strip_suffix("::default") {
+                let ty = self.resolve_ty(&parse_ty(ty_name));
+                if let Ty::Struct(s) = &ty {
+                    if let Some(f) = self.lookup_method_fn(s, "default") {
+                        return self.invoke(f, None, &[], &format!("the call `{name}(..)`"), line);
+                    }
+                    let world = self.world;
+                    if let Some(mon) = world.monitors.get(s) {
+                        return self.init_monitor(s, mon, line);
+                    }
+                }
+                if self.is_known_ty(&ty) {
+                    let v = self.zero(&ty, "");
+                    if !matches!(v, Val::Opaque(_)) {
+                        return Ok(v);
+                    }
+                }
             }
         }
-        let out = self.merge(returned, value, tail, line)?;
-        if refers(&out) {
-            return refuse(line, ESCAPES);
+        match (name, args.iter().map(|a| &*a.kind).collect::<Vec<_>>().as_slice()) {
+            ("locked", [ExprKind::Name(lock)]) => self.is_locked(lock, None, line),
+            ("locked", [ExprKind::Index(array, at)]) => match &*array.kind {
+                ExprKind::Name(lock) => self.is_locked(lock, Some(at), line),
+                _ => refuse(line, "`locked(..)` of something other than a lock"),
+            },
+            ("total", [ExprKind::Name(word)]) => self.total(word, line),
+            _ => refuse(line, format!("the call `{name}(..)`")),
         }
-        self.coerce(out, &f.result, line)
     }
 
     fn method(&mut self, base: &Expr, name: &str, args: &[Expr], line: u32) -> Result<Val> {
-        if let ("take", []) | ("insert", [_]) = (name, args) {
-            return self.mutate(base, name, args, line);
-        }
         if let (ExprKind::Name(of), "into_iter") = (&*base.kind, name) {
             if self.refers(of) || self.alias(of).is_some() {
                 return refuse(line, format!("`{of}.into_iter()`, which hands out references into `{of}`"));
             }
         }
-        let on = self.unsigned(|s| s.used(base))?;
+        let mut on = self.unsigned(|s| s.used(base))?;
+        if matches!((&on, name, args), (Val::Option { .. }, "take", []) | (Val::Set { .. }, "insert", [_])) {
+            return self.mutate(base, name, args, line);
+        }
         if let (Val::Procs(set), Some(label)) = (&on, name.strip_prefix("at_").or(matches!(name, "started" | "done").then_some(name))) {
             let _ = label;
             let set = *set;
@@ -3006,6 +3400,45 @@ impl<'w> Eval<'w> {
         }
         if let "at" | "added" = name {
             return self.stands(&on, name, args, line);
+        }
+        if let Val::Struct(struct_name, fields) = on {
+            let world = self.world;
+            if let Some(mon) = world.monitors.get(&struct_name) {
+                if name == "hot" && args.is_empty() {
+                    let Some(Val::Enum { tag, .. }) = fields.get("state") else {
+                        return refuse(line, "the monitor's state");
+                    };
+                    let parts: Vec<T> = mon
+                        .states
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.hot)
+                        .map(|(k, _)| {
+                            let k = self.terms.bv(8, k as u64);
+                            self.terms.eq(*tag, k)
+                        })
+                        .collect();
+                    return Ok(Val::Bool(self.terms.or(&parts)));
+                }
+                if name == "observe" {
+                    if let [arg] = args {
+                        return self.observe_monitor(base, struct_name, fields, mon, arg, line);
+                    }
+                }
+            }
+            if let Some(f) = self.lookup_method_fn(&struct_name, name) {
+                if f.params.first().is_some_and(|(p, ..)| p == "self") {
+                    return self.invoke(f, Some((base, Val::Struct(struct_name, fields))), args, &format!("the method `{name}`"), line);
+                }
+            }
+            on = Val::Struct(struct_name, fields);
+        } else if let Val::Enum { name: ty_name, tag, cases } = on {
+            if let Some(f) = self.lookup_method_fn(&ty_name, name) {
+                if f.params.first().is_some_and(|(p, ..)| p == "self") {
+                    return self.invoke(f, Some((base, Val::Enum { name: ty_name, tag, cases })), args, &format!("the method `{name}`"), line);
+                }
+            }
+            on = Val::Enum { name: ty_name, tag, cases };
         }
         match (on, name, args) {
             (Val::Opaque(what), ..) => refuse(line, what),

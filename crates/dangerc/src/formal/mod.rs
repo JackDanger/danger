@@ -412,7 +412,8 @@ impl Analysis {
             };
             let locate = |err| crate::located(&source.display, &source.text, err);
             let split = inv.prove && inv.fine && inv.spec.is_none();
-            let mut program = if split { source.program.for_search() } else { source.program.for_build(crate::ast::Only::Model) };
+            let with_sources = crate::helpers::with_sources(&source.program, &source.file).map_err(locate)?;
+            let mut program = if split { with_sources.for_search() } else { with_sources.for_build(crate::ast::Only::Model) };
             if split {
                 crate::moments::defer(&mut program);
             }
