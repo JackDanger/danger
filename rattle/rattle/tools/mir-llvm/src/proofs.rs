@@ -43,7 +43,16 @@ pub struct ProofFacts {
 impl ProofFacts {
     pub fn read_file(&mut self, path: &str) -> Result<(), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        self.add(path, &text)
+        // Untrusted format 1 files are only summaries. They can name a
+        // different function with the same short name, or assert an
+        // arbitrary ordering without a memory-model proof. Never install
+        // these entries, even if the MIR itself has a valid verdict.
+        let mut candidate = Self::default();
+        candidate.add(path, &text)?;
+        if !candidate.by_id.is_empty() || !candidate.by_name.is_empty() {
+            return Err(format!("{path}: format 1 proof facts are not bound to a checked MIR derivation"));
+        }
+        Ok(())
     }
 
     /// Format:
@@ -182,4 +191,23 @@ mod tests {
         let f3 = facts.lookup(888, "registry::danger_wal_find_frame").unwrap();
         assert_eq!(f3.atomic_order, Some(ProvedAtomicOrder::Monotonic));
     }
+}
+
+#[test]
+fn external_facts_cannot_change_codegen_by_name_or_id() {
+    let path = std::env::temp_dir().join(format!("danger-facts-{}.txt", std::process::id()));
+    let mut facts = ProofFacts::default();
+    for line in [
+        "atomic_order queue::publish relaxed",
+        "no_overflow 0x123",
+        "unreachable_trap read",
+        "param_nonzero read 0",
+        "ret_range read 1 2 u",
+    ] {
+        std::fs::write(&path, format!("format 1\n{line}\n")).unwrap();
+        let why = facts.read_file(path.to_str().unwrap()).unwrap_err();
+        assert!(why.contains("not bound"), "{why}");
+        assert!(facts.by_id.is_empty() && facts.by_name.is_empty());
+    }
+    std::fs::remove_file(path).unwrap();
 }

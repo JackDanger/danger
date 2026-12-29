@@ -177,35 +177,22 @@ pub fn elide_proved_checks(
     report: &ContractReport,
     rustc: bool,
 ) -> ElisionResult {
-    lower(source, program, &eligible_for_elision(program, report), rustc, true, true)
+    lower(source, program, &eligible_for_elision(program, report), rustc, true)
 }
 
-/// Lowers proved slice bounds checks for the Rattle + `mir-llvm` backend while
-/// preserving raw `+`/`-`/`*` operators so `mir-llvm --proof-facts` can emit
-/// `add`/`sub`/`mul nsw/nuw` directly (instead of discarding no-overflow proofs
-/// via `.wrapping_*` helper calls).
-pub fn elide_proved_for_mir_llvm(
-    source: &str,
-    program: &Program,
-    report: &ContractReport,
-) -> ElisionResult {
-    lower(source, program, &eligible_for_elision(program, report), false, true, false)
+/// Keep ordinary arithmetic and checked indexing in the MIR input.
+/// Format 1 has no per-operation proof that can authorize either change.
+pub fn elide_proved_for_mir_llvm(source: &str) -> ElisionResult {
+    ElisionResult { source: source.to_owned(), elided_fns: Vec::new(), elided_ops: 0 }
 }
 
 /// The workspace linker proved names in a different namespace. Only the
 /// closed, precondition-free projection rules can cross that boundary.
 pub(crate) fn project_workspace(source: &str, program: &Program, eligible: &BTreeSet<String>) -> ElisionResult {
-    lower(source, program, eligible, true, false, false)
+    lower(source, program, eligible, true, false)
 }
 
-fn lower(
-    source: &str,
-    program: &Program,
-    eligible: &BTreeSet<String>,
-    rustc: bool,
-    arithmetic: bool,
-    rewrite_wrapping: bool,
-) -> ElisionResult {
+fn lower(source: &str, program: &Program, eligible: &BTreeSet<String>, rustc: bool, arithmetic: bool) -> ElisionResult {
     if eligible.is_empty() {
         return ElisionResult {
             source: source.to_owned(),
@@ -247,18 +234,10 @@ fn lower(
             if !arithmetic {
                 continue;
             }
-            let slice_params = extract_slice_params(&source[span.fn_start..span.body_open]);
-            let (indexed_body, idx_ops) = if !slice_params.is_empty() && body_src.contains('[') {
-                rewrite_body_slice_indexing(body_src, &slice_params, rustc)
-            } else {
-                (body_src.to_owned(), 0)
-            };
-            let (rewritten_body, arith_ops) = if rewrite_wrapping {
-                rewrite_body_arithmetic(&indexed_body)
-            } else {
-                (indexed_body, 0)
-            };
-            let ops = idx_ops + arith_ops;
+            // A function-level verdict is not an index witness. In particular
+            // the same spelling can denote a shadowed local or a macro argument.
+            // Only the exact-token projections above authorize unsafe reads.
+            let (rewritten_body, ops) = rewrite_body_arithmetic(body_src);
             if ops == 0 {
                 continue;
             }
@@ -281,163 +260,9 @@ fn lower(
     }
 }
 
-/// Extracts parameter names whose signature type is an unsized slice (`&[T]`, `&mut [T]`).
-/// Fixed-size arrays (`[T; N]`) are handled separately by `bounds::expression` on rustc.
-fn extract_slice_params(sig: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let Some(lparen) = sig.find('(') else { return out };
-    let Some(rparen) = sig[lparen + 1..].find(')').map(|i| lparen + 1 + i) else {
-        return out;
-    };
-    let params = &sig[lparen + 1..rparen];
-    for param in params.split(',') {
-        let Some((lhs, rhs)) = param.split_once(':') else { continue };
-        if rhs.contains('[') && !rhs.contains(';') {
-            if let Some(name) = lhs.split_whitespace().last() {
-                if !name.is_empty() {
-                    out.insert(name.to_owned());
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Lowers SMT-proved in-bounds `p[idx]` reads and `p[idx] = rhs;` writes on slice/array
-/// parameters `p` inside an eligible proved function to unchecked pointer/slice indexing.
-fn rewrite_body_slice_indexing(
-    body: &str,
-    slice_params: &BTreeSet<String>,
-    rustc: bool,
-) -> (String, usize) {
-    let bytes = body.as_bytes();
-    let mut out = String::with_capacity(body.len() + 64);
-    let mut i = 0usize;
-    let mut ops = 0usize;
-
-    while i < bytes.len() {
-        if let Some(next) = skip_comment_or_string(bytes, i) {
-            out.push_str(&body[i..next]);
-            i = next;
-            continue;
-        }
-        if is_ident_start(bytes[i]) {
-            let end = scan_ident(bytes, i);
-            let ident = &body[i..end];
-            if slice_params.contains(ident) {
-                let mut j = end;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'[' {
-                    if let Some(close) = find_matching_bracket(bytes, j) {
-                        let idx_raw = body[j + 1..close].trim();
-                        // Recursively rewrite any nested slice indexing inside the index expression.
-                        let (idx_expr, sub_ops) = rewrite_body_slice_indexing(idx_raw, slice_params, rustc);
-                        ops += sub_ops;
-                        let mut k = close + 1;
-                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        if k < bytes.len()
-                            && bytes[k] == b'='
-                            && (k + 1 >= bytes.len() || bytes[k + 1] != b'=')
-                        {
-                            // Assignment: `ident[idx] = rhs;` -> find matching `;` at depth 0.
-                            let rhs_start = k + 1;
-                            if let Some(semi) = find_stmt_end(bytes, rhs_start) {
-                                let rhs_raw = body[rhs_start..semi].trim();
-                                let (rhs_expr, rhs_ops) =
-                                    rewrite_body_slice_indexing(rhs_raw, slice_params, rustc);
-                                ops += rhs_ops + 1;
-                                if rustc {
-                                    out.push_str(&format!(
-                                        "unsafe {{ *({ident}).get_unchecked_mut(({idx_expr}) as usize) = {rhs_expr} }};"
-                                    ));
-                                } else {
-                                    out.push_str(&format!(
-                                        "unsafe {{ *({ident}).as_mut_ptr().add(({idx_expr}) as usize) = {rhs_expr} }};"
-                                    ));
-                                }
-                                i = semi + 1;
-                                continue;
-                            }
-                        } else {
-                            ops += 1;
-                            if rustc {
-                                out.push_str(&format!(
-                                    "unsafe {{ *({ident}).get_unchecked(({idx_expr}) as usize) }}"
-                                ));
-                            } else {
-                                out.push_str(&format!(
-                                    "unsafe {{ *({ident}).as_ptr().add(({idx_expr}) as usize) }}"
-                                ));
-                            }
-                            i = close + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-            out.push_str(ident);
-            i = end;
-            continue;
-        }
-        let ch = body[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    (out, ops)
-}
-
-fn find_matching_bracket(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = open;
-    while i < bytes.len() {
-        if let Some(next) = skip_comment_or_string(bytes, i) {
-            i = next;
-            continue;
-        }
-        if bytes[i] == b'[' {
-            depth += 1;
-        } else if bytes[i] == b']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_stmt_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = start;
-    while i < bytes.len() {
-        if let Some(next) = skip_comment_or_string(bytes, i) {
-            i = next;
-            continue;
-        }
-        match bytes[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                if depth == 0 {
-                    return None;
-                }
-                depth -= 1;
-            }
-            b';' if depth == 0 => return Some(i),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Emits a `format 1` proof-facts sidecar for `mir-llvm --proof-facts`, carrying
-/// SMT/AnTT-proved `no_overflow`, `unreachable_trap`, return `ret_range`, and
-/// parameter `param_range` / `param_nonzero` / `param_pow2` facts.
+/// Format 1 is a diagnostic summary. It carries neither a verified MIR
+/// identity nor a derivation for a particular operation. The emitter must
+/// not use it to remove traps or change LLVM semantics.
 pub fn emit_proof_facts(program: &Program, report: &ContractReport) -> String {
     let eligible = eligible_for_elision(program, report);
     let mut out = String::from("format 1\n");
@@ -1432,6 +1257,28 @@ fn main() {
     }
 }
 "#);
+    }
+
+    #[test]
+    fn a_function_verdict_does_not_license_unrelated_slice_reads() {
+        let src = "#[ensures(|r| i >= a.len() || r == a[i])] fn f(a: &[u8], i: usize) -> u8 { if i >= a.len() { return 0; } a[i] }";
+        let prog = parse_prog(src);
+        let report = contracts::verify("closed", &prog, &[]);
+        assert!(report.proved.contains("f"));
+        let stripped = contracts::strip_contract_attrs(src).unwrap();
+        for changed in [
+            stripped.replace("i >=", "i >"),
+            stripped.replace("a[i]", "let a: &[u8] = &[]; a[i]"),
+            stripped.replace("a[i]", "let i = a.len(); a[i]"),
+            stripped.replace("a[i]", "consume!(a[i])"),
+            format!("#![forbid(unsafe_code)]\n{stripped}"),
+        ] {
+            for rustc in [false, true] {
+                let result = elide_proved_checks(&changed, &prog, &report, rustc);
+                assert_eq!(result.source, changed);
+                assert_eq!(result.elided_ops, 0);
+            }
+        }
     }
 
     fn run_rewritten(name: &str, source: String, main: &str) {

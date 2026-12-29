@@ -1205,6 +1205,31 @@ impl Answer {
             REFUSED => "refused",
             _ => "invalid",
         };
+        // Keep restrictions even when --brief drops the individual findings.
+        // Use the certificates themselves, never a substring of a translated message.
+        let limits = self.findings.iter().filter_map(|f| f.certificate.as_ref())
+            .filter(|c| !super::super::whole(c))
+            .map(|c| {
+                use crate::formal::{Arithmetic, ParamScope};
+                let fixed = c.params.iter().filter_map(|(name, scope)| match scope {
+                    ParamScope::Only(value) => Some(format!("{}:{}", quoted(name), quoted(value))),
+                    ParamScope::Every => None,
+                }).collect::<Vec<_>>().join(",");
+                let arithmetic = match c.arithmetic {
+                    Arithmetic::Wraps => "wrapping",
+                    Arithmetic::UntilOverflow => "until_overflow",
+                    Arithmetic::Unbounded => "unbounded",
+                };
+                format!(
+                    "{{\"claim\":{},\"fixed\":{{{fixed}}},\"arithmetic\":{},\"outlives_panics\":{},\"given\":{},\"assumptions\":{},\"bounds\":{}}}",
+                    quoted(&c.invariant), quoted(arithmetic), c.outlives_panics,
+                    list(&c.given), list(&c.assumptions), list(&c.bounds),
+                )
+            }).collect::<Vec<_>>();
+        let mut headline = self.headline.clone();
+        if !limits.is_empty() && self.code == SETTLED && headline.starts_with("every ") {
+            headline.push_str(" within the listed proof limits");
+        }
         let findings = self.findings.iter().map(|f| {
             let subject = f.subject.as_ref();
             let field = |v: Option<&String>| v.map_or_else(|| "null".into(), |v| quoted(v));
@@ -1240,13 +1265,14 @@ impl Answer {
             format!("{{\"claim\":{},\"reason\":{}}}", id.map_or_else(|| "null".into(), quoted), quoted(&format!("{short}{more}")))
         });
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]}}",
+            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]}}",
             quoted(status),
             self.code,
-            quoted(&self.headline),
+            quoted(&headline),
             self.saved.map_or_else(|| "null".into(), quoted),
             open.collect::<Vec<_>>().join(","),
             tries.collect::<Vec<_>>().join(","),
+            limits.join(","),
             findings.collect::<Vec<_>>().join(","),
             facts.collect::<Vec<_>>().join(","),
             self.wrote.as_ref().map_or_else(|| "null".into(), |f| quoted(&f.display().to_string())),

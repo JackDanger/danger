@@ -54,8 +54,12 @@ VALUE=43 build unchanged hit --target-cpu x86-64 --no-lto "${args[@]}"
 # A verdict always compiles its verified MIR again, including x86-64-v3 O3
 # builds. It must neither read nor replace the ordinary executable cache.
 build ordinary_v3 miss --target-cpu x86-64-v3 "${args[@]}"
-build proved_v3 miss --target-cpu x86-64-v3 --verified verdict --sha256 unused
-build proved_again miss --target-cpu x86-64-v3 --verified verdict --sha256 unused
+DANGER_JOBS=1 build proved_v3 miss --target-cpu x86-64-v3 --verified verdict --sha256 unused
+DANGER_JOBS=4 build proved_again miss --target-cpu x86-64-v3 --verified verdict --sha256 unused
+cmp proved_v3/bin proved_again/bin
+cmp proved_v3/bin.runtime.o proved_again/bin.runtime.o
+cmp proved_v3/bin.empty.o proved_again/bin.empty.o
+cmp proved_v3/bin.musl-empty.o proved_again/bin.musl-empty.o
 build ordinary_again hit --target-cpu x86-64-v3 "${args[@]}"
 build opt_changed miss --target-cpu x86-64-v3 --opt 2 "${args[@]}"
 build opt_repeated hit --target-cpu x86-64-v3 --opt 2 "${args[@]}"
@@ -145,3 +149,5 @@ check_passes mixed packed,ordinary "${proof[@]}"
 # pass compiles with the normal pre-link flags.
 sed -i '/^declare/,$d' fixture.ll
 check_passes no_reduction packed,ordinary "${proof[@]}"
+
+/bin/bash "$root/scripts/test-llvm-runtime.sh"

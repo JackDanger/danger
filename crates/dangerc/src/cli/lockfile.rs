@@ -20,7 +20,7 @@ use crate::formal::antt::{audit_antt_text, StaticAudit};
 pub const SCHEMA: &str = "danger-proof-lock/v1";
 pub const DEFAULT_LOCKFILE: &str = "danger.lock.json";
 
-const USAGE: &str = "usage: danger lock [FOLDER] [--check] [--output FILE] [--json]";
+const USAGE: &str = "usage: danger lock [FOLDER] [--check | --embed] [--output FILE] [--json]";
 
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".danger", "rattle"];
 
@@ -30,6 +30,8 @@ pub struct LockEntry {
     pub input_sha256: String,
     pub proof_file: Option<String>,
     pub proof_sha256: Option<String>,
+    /// Only present in opt-in portable locks. Omission keeps the original v1 digest.
+    alethe: Option<String>,
     pub solver: String,
     pub antt_clean: bool,
     pub claims_count: usize,
@@ -50,8 +52,11 @@ impl ProofLock {
             .entries
             .iter()
             .map(|e| {
+                let inline = e.alethe.as_deref()
+                    .map(|proof| format!(r#","alethe":{}"#, quoted(proof)))
+                    .unwrap_or_default();
                 format!(
-                    "{{\"file\":{},\"input_sha256\":{},\"proof_file\":{},\"proof_sha256\":{},\"solver\":{},\"antt_clean\":{},\"claims_count\":{}}}",
+                    "{{\"file\":{},\"input_sha256\":{},\"proof_file\":{},\"proof_sha256\":{},\"solver\":{},\"antt_clean\":{},\"claims_count\":{}{inline}}}",
                     quoted(&e.file),
                     quoted(&e.input_sha256),
                     opt(&e.proof_file),
@@ -208,6 +213,35 @@ fn matching_proofs(model_path: &Path, all_proofs: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Scans `target` (a folder or single file) and builds a deterministic [`ProofLock`].
 pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
+    scan(target, Certificates::Files)
+}
+
+enum Certificates<'a> {
+    Files,
+    Embed,
+    Replay(&'a ProofLock),
+}
+
+/// Source paths always come from the filesystem scan. A lock cannot
+/// instruct the scanner to read an arbitrary path or to skip a sidecar.
+pub(crate) fn rescan(target: &Path, lock: &ProofLock) -> Result<ProofLock, String> {
+    scan(target, Certificates::Replay(lock))
+}
+
+fn scan(target: &Path, mode: Certificates<'_>) -> Result<ProofLock, String> {
+    let mut embedded = BTreeMap::new();
+    if let Certificates::Replay(lock) = &mode {
+        for entry in &lock.entries {
+            if let Some(proof) = &entry.alethe {
+                if entry.proof_file.as_deref() != Some(&format!("{}.alethe", entry.file))
+                    || entry.proof_sha256.as_deref() != Some(&sha256_bytes(proof.as_bytes()))
+                    || embedded.insert(entry.file.as_str(), proof.as_str()).is_some()
+                {
+                    return Err(format!("invalid embedded certificate for {}", entry.file));
+                }
+            }
+        }
+    }
     if !target.exists() {
         return Err(format!("path `{}` does not exist", target.display()));
     }
@@ -254,34 +288,49 @@ pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
     let mut entries = Vec::new();
     for path in &files {
         let ext = path.extension().and_then(|e| e.to_str());
+        let mut certified = false;
         if matches!(ext, Some("smt2" | "rs")) {
             let proof = path.with_added_extension("alethe");
-            if proof.is_symlink() {
-                return Err(format!("expected a regular proof file at {}", proof.display()));
-            }
-            if proof.is_file() {
-                let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-                let query = read(path)?;
-                let certificate = read(&proof)?;
+            let source = posix_rel(&base_dir, path);
+            let inline = embedded.get(source.as_str()).copied();
+            let certificate = match std::fs::symlink_metadata(&proof) {
+                Ok(meta) if !meta.is_file() => return Err(format!("expected a regular proof file at {}", proof.display())),
+                Ok(_) => {
+                    let text = std::fs::read_to_string(&proof).map_err(|e| format!("{}: {e}", proof.display()))?;
+                    if inline.is_some_and(|saved| saved != text) {
+                        return Err(format!("{} disagrees with the embedded proof", proof.display()));
+                    }
+                    Some(text)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => inline.map(str::to_owned),
+                Err(e) => return Err(format!("{}: {e}", proof.display())),
+            };
+            if let Some(certificate) = certificate {
+                let query = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let obligations = super::alethe::obligations(path, &query)?;
                 super::alethe::replay(&obligations, &certificate).map_err(|e| format!("{}: {e}", proof.display()))?;
                 entries.push(LockEntry {
-                    file: posix_rel(&base_dir, path),
+                    file: source,
                     input_sha256: sha256_bytes(query.as_bytes()),
                     proof_file: Some(posix_rel(&base_dir, &proof)),
                     proof_sha256: Some(sha256_bytes(certificate.as_bytes())),
+                    alethe: (matches!(mode, Certificates::Embed) || inline.is_some()).then_some(certificate),
                     solver: "danger Boolean Alethe checker".into(),
                     antt_clean,
                     claims_count: obligations.len(),
                 });
+                certified = true;
             }
         }
         if !matches!(ext, Some("dg" | "rs")) {
             continue;
         }
+        let proofs = matching_proofs(path, &all_proofs);
+        if certified && proofs.is_empty() {
+            continue;
+        }
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let proofs = matching_proofs(path, &all_proofs);
         if ext == Some("rs") && !has_contract_attr(&text) && proofs.is_empty() {
             continue;
         }
@@ -289,15 +338,13 @@ pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
         let input_sha256 = sha256_file(path)?;
         let claims_count = count_claims(path, &text);
 
-        if proofs.is_empty() && ext == Some("rs") && path.with_added_extension("alethe").is_file() {
-            continue;
-        }
         if proofs.is_empty() {
             entries.push(LockEntry {
                 file: rel_file,
                 input_sha256,
                 proof_file: None,
                 proof_sha256: None,
+                alethe: None,
                 solver: solver.clone(),
                 antt_clean,
                 claims_count,
@@ -312,6 +359,7 @@ pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
                     input_sha256: input_sha256.clone(),
                     proof_file: Some(proof_rel),
                     proof_sha256: Some(proof_sha),
+                    alethe: None,
                     solver: solver.clone(),
                     antt_clean,
                     claims_count,
@@ -333,6 +381,7 @@ pub fn scan_workspace(target: &Path) -> Result<ProofLock, String> {
                 input_sha256: sha.clone(),
                 proof_file: Some(rel),
                 proof_sha256: Some(sha),
+                alethe: None,
                 solver: solver.clone(),
                 antt_clean,
                 claims_count: 0,
@@ -403,6 +452,7 @@ pub fn parse_lockfile(lock_path: &Path) -> Result<(ProofLock, String), String> {
             input_sha256: json_str(item.get("input_sha256"), "entries[].input_sha256")?,
             proof_file: json_opt_str(item.get("proof_file"), "entries[].proof_file")?,
             proof_sha256: json_opt_str(item.get("proof_sha256"), "entries[].proof_sha256")?,
+            alethe: json_opt_str(item.get("alethe"), "entries[].alethe")?,
             solver: json_str(item.get("solver"), "entries[].solver")?,
             antt_clean: json_bool(item.get("antt_clean"), "entries[].antt_clean")?,
             claims_count: json_usize(item.get("claims_count"), "entries[].claims_count")?,
@@ -430,7 +480,7 @@ pub fn check_lock(target: &Path, lock_path: &Path) -> Result<LockCheckReport, St
         )
     });
 
-    let current = scan_workspace(target)?;
+    let current = rescan(target, &locked)?;
     let key = |e: &LockEntry| (e.file.clone(), e.proof_file.clone());
     let locked_map: BTreeMap<(String, Option<String>), &LockEntry> =
         locked.entries.iter().map(|e| (key(e), e)).collect();
@@ -489,6 +539,10 @@ pub fn check_lock(target: &Path, lock_path: &Path) -> Result<LockCheckReport, St
         }
     }
 
+    let tampered = tampered.or_else(|| {
+        (drifted.is_empty() && missing.is_empty() && added.is_empty() && computed_sha != current.digest())
+            .then(|| "lock metadata disagrees with the workspace".to_owned())
+    });
     Ok(LockCheckReport {
         lock_path: lock_path.to_string_lossy().into_owned(),
         tampered,
@@ -500,8 +554,16 @@ pub fn check_lock(target: &Path, lock_path: &Path) -> Result<LockCheckReport, St
     })
 }
 
-pub fn write_lock(target: &Path, output: &Path) -> Result<ProofLock, String> {
-    let lock = scan_workspace(target)?;
+fn write_lock(target: &Path, output: &Path, embed: bool) -> Result<ProofLock, String> {
+    let lock = if embed {
+        let lock = scan(target, Certificates::Embed)?;
+        if !lock.entries.iter().any(|entry| entry.alethe.is_some()) {
+            return Err("--embed requires at least one checked .alethe sidecar".into());
+        }
+        lock
+    } else {
+        scan_workspace(target)?
+    };
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -526,6 +588,7 @@ fn default_output(target: &Path) -> PathBuf {
 pub(crate) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let mut folder: Option<PathBuf> = None;
     let mut check = false;
+    let mut embed = false;
     let mut output: Option<PathBuf> = None;
     let mut json = false;
 
@@ -534,6 +597,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         let arg = raw.to_str().ok_or("`danger lock` arguments must be UTF-8")?;
         match arg {
             "--check" => check = true,
+            "--embed" => embed = true,
             "--json" => json = true,
             "--output" | "-o" => {
                 let val = iter
@@ -554,6 +618,9 @@ pub(crate) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         }
     }
 
+    if check && embed {
+        return Err("--check already replays embedded certificates. Use --embed only when writing a lock".into());
+    }
     let target = folder.unwrap_or_else(|| PathBuf::from("."));
     let lock_path = output.unwrap_or_else(|| default_output(&target));
 
@@ -620,7 +687,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(code));
     }
 
-    let lock = write_lock(&target, &lock_path)?;
+    let lock = write_lock(&target, &lock_path, embed)?;
     let digest = lock.digest();
     if json {
         print!("{}", lock.render());
@@ -654,6 +721,30 @@ mod tests {
     }
 
     #[test]
+    fn rehashed_embedded_proof_needs_a_valid_derivation() {
+        let dir = temp_dir("portable");
+        let source = dir.join("impossible.smt2");
+        let proof = source.with_added_extension("alethe");
+        let output = dir.join(DEFAULT_LOCKFILE);
+        std::fs::write(&source, "(set-logic QF_UF) (assert false) (check-sat)").unwrap();
+        let text = "((assume a false) (step t (cl) :rule resolution :premises (a)))";
+        std::fs::write(&proof, text).unwrap();
+        let mut locked = write_lock(&dir, &output, true).unwrap();
+        std::fs::remove_file(&proof).unwrap();
+        assert!(check_lock(&dir, &output).unwrap().ok());
+
+        // A producer can recompute both digests. Replaying the actual
+        // inference must still reject an unsupported step.
+        let forged = text.replace("resolution", "hole");
+        locked.entries[0].proof_sha256 = Some(sha256_bytes(forged.as_bytes()));
+        locked.entries[0].alethe = Some(forged);
+        std::fs::write(&output, locked.render()).unwrap();
+        let error = check_lock(&dir, &output).unwrap_err();
+        assert!(error.contains("unsupported Alethe inference hole"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn generates_and_verifies_workspace_lockfile_and_detects_all_drift_kinds() {
         let dir = temp_dir("full");
         let dg = dir.join("counter.dg");
@@ -676,7 +767,7 @@ mod tests {
         std::fs::write(&antt, "pub ok : Bool = true\n").unwrap();
 
         // 1. Generate lockfile.
-        let lock = write_lock(&dir, &lock_path).expect("write_lock");
+        let lock = write_lock(&dir, &lock_path, false).expect("write_lock");
         assert_eq!(lock.schema, SCHEMA);
         assert_eq!(lock.solver, format!("z3 {}", crate::formal::z3::Z3_REQUIRED_VERSION));
         assert!(lock.antt_clean);

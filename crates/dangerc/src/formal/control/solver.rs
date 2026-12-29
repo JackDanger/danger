@@ -346,7 +346,7 @@ pub struct Solver {
 /// What counts without z3's word for it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Alone {
-    /// Only a counterexample, since it was tried on the question.
+    /// A checked counterexample or refutation for a proof obligation.
     Shown,
     /// Any answer: it only chooses what a search looks at next.
     Any,
@@ -658,7 +658,10 @@ impl Solver {
         meter.charge(work / SCALE)?;
         let verdict = match found {
             Some(true) if self.alone != Alone::None => Verdict::Sat,
-            Some(false) if self.alone != Alone::None => {
+            // Directed search needs Z3's choice of counterexample, but
+            // an internal refutation has no counterexample to choose.
+            // Asking twice also charges both solvers to the search.
+            Some(false) => {
                 second::note(&self.script);
                 Verdict::Unsat
             }
@@ -911,6 +914,18 @@ pub fn number(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directed_search_keeps_refutations_but_gets_its_models_from_z3() {
+        let meter = Meter::new(1_000_000, Instant::now() + GUARD);
+        let Ok(mut solver) = Solver::start(meter.guard()) else { return };
+        solver.off = false;
+        solver.alone = Alone::None;
+        solver.send("(declare-const x (_ BitVec 8))\n(assert (= x #x02))\n").unwrap();
+        assert_eq!(solver.by_itself(&meter).unwrap(), None);
+        solver.send("(assert (= x #x03))\n").unwrap();
+        assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Unsat));
+    }
 
     #[test]
     fn values_are_read_from_nested_answers() {

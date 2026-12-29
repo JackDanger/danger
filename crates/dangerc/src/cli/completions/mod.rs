@@ -74,7 +74,7 @@ fn flags(cmd: &str) -> String {
         "lint" => "--prod --json --brief".into(),
         "coverage" => "--coverage --jobs --results --spec --variant --fresh --json --brief".into(),
         "digest" => "--json --brief".into(),
-        "lock" => "--check --output --json".into(),
+        "lock" => "--check --embed --output --json".into(),
         "certificate" => "--export --receipt".into(),
         "bisect" => "--prove --check --bad --variant --model --spec --json".into(),
         "sim" => "--seed --seeds --steps --fine --model --spec --variant --fault --write-trace".into(),

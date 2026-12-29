@@ -2706,12 +2706,12 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         let width = bits_of(ty);
         let overflow_name = |name: &str| format!("{}{name}", if signed { "s" } else { "u" });
         let no_overflow_fn = self.proof_facts.as_ref().is_some_and(|f| f.no_overflow);
-        let ovf_flag = |mode: Mode| -> &'static str {
-            if mode == Mode::Strict || no_overflow_fn {
-                if signed { " nsw" } else { " nuw" }
-            } else {
-                ""
-            }
+        // Strict arithmetic alone does not witness that an operation
+        // cannot overflow. LLVM poison flags need that additional fact.
+        let ovf_flag = match (no_overflow_fn, signed) {
+            (true, true) => " nsw",
+            (true, false) => " nuw",
+            (false, _) => "",
         };
         match op {
             BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating) => {
@@ -2719,8 +2719,8 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 self.module.declare(&format!("declare {t} @llvm.{name}.{t}({t}, {t})"));
                 self.line(&format!("{result} = call {t} @llvm.{name}.{t}({t} {a}, {t} {b})"));
             }
-            BinaryOp::Add(mode) => self.line(&format!("{result} = add{} {t} {a}, {b}", ovf_flag(mode))),
-            BinaryOp::Sub(mode) => self.line(&format!("{result} = sub{} {t} {a}, {b}", ovf_flag(mode))),
+            BinaryOp::Add(_) => self.line(&format!("{result} = add{ovf_flag} {t} {a}, {b}")),
+            BinaryOp::Sub(_) => self.line(&format!("{result} = sub{ovf_flag} {t} {a}, {b}")),
             BinaryOp::Mul(Mode::Saturating) => {
                 let name = overflow_name("mul.with.overflow");
                 self.module.declare(&format!("declare {{{t}, i1}} @llvm.{name}.{t}({t}, {t})"));
@@ -2742,7 +2742,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 };
                 self.line(&format!("{result} = select i1 {overflowed}, {t} {limit}, {t} {product}"));
             }
-            BinaryOp::Mul(mode) => self.line(&format!("{result} = mul{} {t} {a}, {b}", ovf_flag(mode))),
+            BinaryOp::Mul(_) => self.line(&format!("{result} = mul{ovf_flag} {t} {a}, {b}")),
             BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
                 let is_div = matches!(op, BinaryOp::Div(_));
                 if !signed || mode == Mode::Strict || no_overflow_fn {

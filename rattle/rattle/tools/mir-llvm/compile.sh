@@ -22,6 +22,10 @@ memcpy, memset, exit and threads serve it. --shims FILE names the file of extern
 The libm functions that LLVM calls on a core without the instruction, such as floor and fma on
 x86-64 before v3, are musl's (runtime/musl), with roundeven in runtime.c.
 
+Freestanding links compile up to four runtime objects concurrently.
+DANGER_JOBS, PARALLEL, CARGO_BUILD_JOBS and NUM_JOBS can lower the cap.
+Set DANGER_JOBS=1 for a serial runtime build.
+
 The program runs on any core of its target's baseline, as rustc's x86_64- and
 aarch64-unknown-linux-gnu builds do: on AArch64 that is v8.0 with outline atomics, which call
 compiler-rt's helpers (runtime/outline_atomics.sh) that use LSE when the core has it. Unless --target-cpu or --target-feature say otherwise, as
@@ -223,18 +227,54 @@ if [ "$unwind" = true ]; then
   unwinder=("$cache/unwind.o" "$cache/libunwind.a")
   link_flags=(-Wl,--eh-frame-hdr)
 fi
-"$clang" "${runtime_flags[@]}" -c "$here/runtime/runtime.c" -o "$output.runtime.o"
+# Keep the original link order regardless of completion order. Use bounded
+# batches so Bash 3.2 can wait for each status without wait -n.
+runtime_jobs=4
+for limit in "${DANGER_JOBS:-}" "${PARALLEL:-}" "${CARGO_BUILD_JOBS:-}" "${NUM_JOBS:-}" \
+    "$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"; do
+  case $limit in
+    1|2|3) if (( limit < runtime_jobs )); then runtime_jobs=$limit; fi ;;
+    0*|*[!0-9]*) runtime_jobs=1 ;;
+  esac
+done
+runtime_pids=()
+wait_runtime() {
+  local pid
+  for pid in ${runtime_pids[@]+"${runtime_pids[@]}"}; do wait "$pid"; done
+  runtime_pids=()
+}
+runtime_object() {
+  if (( runtime_jobs == 1 )); then
+    "$clang" "${runtime_flags[@]}" "$@"
+  else
+    "$clang" "${runtime_flags[@]}" "$@" &
+    runtime_pids+=("$!")
+    if (( ${#runtime_pids[@]} == runtime_jobs )); then wait_runtime; fi
+  fi
+}
+# On failure or interruption, drain the current batch before the caller
+# can remove its staging directory. A bare wait also covers a signal
+# arriving between starting a compiler and recording its PID.
+trap 'trap "" HUP INT TERM; wait' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+runtime_object -c "$here/runtime/runtime.c" -o "$output.runtime.o"
 builtins=()
 for source in "$here"/runtime/compiler-rt/*.c; do
-  object="$output.$(basename "${source%.c}").o"
-  "$clang" "${runtime_flags[@]}" -c "$source" -o "$object"
+  name=${source##*/}
+  object="$output.${name%.c}.o"
+  runtime_object -c "$source" -o "$object"
   builtins+=("$object")
 done
 for source in "$here"/runtime/musl/*.c; do
-  object="$output.musl-$(basename "${source%.c}").o"
-  "$clang" "${runtime_flags[@]}" -I"$here/runtime/musl/include" -c "$source" -o "$object"
+  name=${source##*/}
+  object="$output.musl-${name%.c}.o"
+  runtime_object -I"$here/runtime/musl/include" -c "$source" -o "$object"
   builtins+=("$object")
 done
+wait_runtime
+trap - EXIT HUP INT TERM
 link=(-static -nostdlib -fuse-ld=lld ${link_flags[@]+"${link_flags[@]}"})
 objects=("$output.runtime.o" ${builtins[@]+"${builtins[@]}"} ${unwinder[@]+"${unwinder[@]}"} ${atomics[@]+"${atomics[@]}"})
 

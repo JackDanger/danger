@@ -283,13 +283,11 @@ impl VerifyReport {
             .chain(self.cross_module_findings.iter())
     }
 
-    /// Emit `mir-llvm --proof-facts` lines (`format 1`) from concurrency weak-memory
-    /// ordering synthesis. Any procedure whose synthesized weakest sound orderings
-    /// are all `Relaxed` under the verified memory model is emitted as
-    /// `atomic_order <proc> monotonic` (backed by `ContractElision.antt::atomic_weakening_sound`).
+    /// Diagnostic candidates only. Equal observed values do not establish
+    /// that removing synchronization preserves the executions of a program.
     pub fn emit_proof_facts(&self) -> String {
         let mut out = String::from(
-            "# Danger concurrency weak-memory proof facts (mir-llvm --proof-facts)\nformat 1\n",
+            "# Danger weak-memory candidates for inspection only\nformat 1\n",
         );
         let mut by_proc: std::collections::BTreeMap<String, Vec<&str>> =
             std::collections::BTreeMap::new();

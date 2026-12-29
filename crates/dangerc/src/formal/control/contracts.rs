@@ -1808,6 +1808,24 @@ fn bad_caller(x: &mut u64) {
     }
 
     #[test]
+    fn mutable_slice_writes_require_the_destination_length() {
+        let program = parse_prog(r#"
+#[requires(i < a.len())]
+#[ensures(a[i] == v)]
+#[ensures(i == 0 || a[0] == old(a[0]))]
+fn put(a: &mut [u64], i: usize, v: u64) { a[i] = v; }
+
+#[requires(i <= a.len())]
+#[ensures(a[i] == v)]
+fn past(a: &mut [u64], i: usize, v: u64) { a[i] = v; }
+"#);
+        let report = verify("slice", &program, &[]);
+        assert!(report.proved.contains("put"), "{:?}", report.results);
+        assert!(report.results.iter().any(|r| r.name == "past" &&
+            matches!(r.verdict, ContractVerdict::Broken { kind: "panic", .. })), "{:?}", report.results);
+    }
+
+    #[test]
     fn mut_array_and_shared_array_contracts_prove_and_catch_oob() {
         let src = r#"
 #[requires(i < 4)]

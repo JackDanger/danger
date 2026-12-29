@@ -357,16 +357,19 @@ fn branchy(extra: &str, claim: &str) -> String {
 
 #[test]
 fn a_case_that_z3_gives_up_on_is_split_and_its_cells_proved() {
+    // Use the same budget as the broken-cell controls below. At 100k
+    // the pinned solver now proves the whole step before splitting.
+    const WORK: u64 = 30_000;
     let dir = Dir::new("autosplit", &branchy("", "ran: true"));
-    let text = dir.prove_at(100_000, &["--cases", "--no-split"], 2);
+    let text = dir.prove_at(WORK, &["--cases", "--no-split"], 2);
     assert!(text.contains("`overflow` is not proved: z3 gave up on it across 1 step: `go`"), "the whole step is too much: {text}");
-    let text = dir.prove_at(100_000, &["--cases"], 0);
+    let text = dir.prove_at(WORK, &["--cases"], 0);
     assert!(text.contains("`overflow`: no step overflows, for runs of every length, by cases"), "{text}");
     assert!(text.contains("z3 gave up, so the cases were split: `go` on st[0] in 0..6"), "{text}");
     assert!(text.contains("give its action `split on st[0] in 0..6 | _`"), "the split to pin: {text}");
     // Pinned, the split is the same proof, with nothing left to split.
     let pinned = Dir::new("autosplit-pinned", &branchy("", "ran: true").replace("action go() {", "action go() split on st[0] in 0..6 | _ {"));
-    let text = pinned.prove_at(100_000, &["--no-split"], 0);
+    let text = pinned.prove_at(WORK, &["--no-split"], 0);
     assert!(text.contains("`overflow`: no step overflows"), "{text}");
     assert!(!text.contains("the cases were split"), "{text}");
 }

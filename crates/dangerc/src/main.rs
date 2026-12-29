@@ -1381,7 +1381,7 @@ fn prove_program_contracts(
             let elided = if invocation.backend == Some(Backend::Rustc) {
                 formal::control::elide::elide_proved_checks(&stripped, program, &report, true)
             } else {
-                formal::control::elide::elide_proved_for_mir_llvm(&stripped, program, &report)
+                formal::control::elide::elide_proved_for_mir_llvm(&stripped)
             };
             if let Some(parent) = out_path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -1392,12 +1392,17 @@ fn prove_program_contracts(
             // Never truncate the verified input, including via a link to it.
             let mut output = std::fs::File::create_new(out_path)
                 .map_err(|e| format!("cannot create {}: {e}", out_path.display()))?;
+            let pfacts_path = out_path.with_added_extension("pfacts");
+            let mut facts = std::fs::File::create_new(&pfacts_path).map_err(|e| {
+                // Roll back our empty reservation so a retry can use the same path.
+                let _ = std::fs::remove_file(out_path);
+                format!("cannot create {}: {e}", pfacts_path.display())
+            })?;
+            let pfacts = formal::control::elide::emit_proof_facts(program, &report);
+            std::io::Write::write_all(&mut facts, pfacts.as_bytes())
+                .map_err(|e| format!("cannot write {}: {e}", pfacts_path.display()))?;
             std::io::Write::write_all(&mut output, elided.source.as_bytes())
                 .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
-            let pfacts = formal::control::elide::emit_proof_facts(program, &report);
-            let pfacts_path = PathBuf::from(format!("{}.pfacts", out_path.display()));
-            std::fs::write(&pfacts_path, &pfacts)
-                .map_err(|e| format!("cannot write {}: {e}", pfacts_path.display()))?;
             eprintln!(
                 "danger: proved {}/{} contracts; elided {} check(s) in {} function(s): {} (facts: {})",
                 report.proved.len(),

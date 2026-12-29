@@ -170,10 +170,10 @@ fn stage(linked: &Linked) -> Result<(PathBuf, std::fs::File), String> {
 /// the independent Boolean checker before comparing its complete manifest.
 /// Certified mode does not import any SMT summary or authorize elision.
 fn replay(linked: &Linked) -> Result<usize, String> {
-    use crate::cli::lockfile::{parse_lockfile, scan_workspace, DEFAULT_LOCKFILE};
+    use crate::cli::lockfile::{parse_lockfile, rescan, DEFAULT_LOCKFILE};
     let root = Path::new(linked.metadata.get("workspace_root").text());
     let (lock, digest) = parse_lockfile(&root.join(DEFAULT_LOCKFILE))?;
-    if lock.digest() != digest || scan_workspace(root)?.digest() != digest || !lock.antt_clean {
+    if lock.digest() != digest || rescan(root, &lock)?.digest() != digest || !lock.antt_clean {
         return Err("proof lock has drifted or is not clean".into());
     }
     let mut proved = 0;

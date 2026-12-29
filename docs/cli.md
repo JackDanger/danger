@@ -27,6 +27,12 @@ danger build math --lib --verdict
 danger build helpers.rs --lib --backend rattle
 ```
 
+For one contracted Rust source, `danger check FILE.rs --prove --output OUT.rs`
+writes the lowered source and `OUT.rs.pfacts` only after a successful proof.
+Both paths must be new. Format 1 lists candidate facts for inspection. It lacks
+a derivation tied to each MIR operation. The LLVM emitter refuses nonempty
+format 1 files passed to `--proof-facts`, including requests to relax atomics.
+
 On standalone contracted Rust files, `build --release --backend rustc` and `run --release --backend rustc`
 can remove a fixed-array bounds check. The contract must prove for all inputs without preconditions.
 For an immutable primitive array `a: &[T; N]`, the complete function body must be `a[K]` with
@@ -467,6 +473,8 @@ Compiler locations from a Rattle host refer to local files. If preprocessing cha
 
 `check`, `test`, `audit` and `prove` also take `--brief`: the same JSON object cut to what is left to do. `settled` counts the claims that need nothing more. `open` lists the others, `cases` the expected verdicts that did not match, `breaks` what the claims miss, and `unproved` what has no proof. `full` is the command that prints the whole report, with its traces.
 
+For `prove`, both JSON forms keep `limits` for restricted proof certificates. Keep all entries for each claim. For example, one proof may cover every worker count until overflow and another may allow wrapping at two workers. Each entry names the claim, the parameter values held `fixed`, the arithmetic model, whether the proof survives panics, and its dependencies and bounds. A fixed `N` limits the proof to that size. With `until_overflow`, the proof stops at the first overflow. Check the scope of the separate `overflow` claim before applying it to a larger model.
+
 For model commands `version: 1` identifies the report format. `next` lists the commands that test a pass further, and `not_checked` names the lemmas, which only `danger prove` reads. `warnings` lists faults in how the model is written, each with a `line` and a `text`, such as `aux` code that is not one step with the lock before it. A `replay` array is a complete argument vector for `danger check`. Pass it directly to a subprocess from the same directory. To request JSON as well, insert `--json` before the first `--` separator or at the end if there is none. For example, this replays the first deliberately broken counter case.
 
 ```python
@@ -553,7 +561,18 @@ danger lock .
 danger build --release --contracts --certified
 ```
 
-Commit the source, `gate/src/lib.rs.alethe` and `danger.lock.json` together.
+By default, commit the source, `gate/src/lib.rs.alethe` and `danger.lock.json` together.
+For a portable lock, run `danger lock . --embed` while the checked sidecars
+are still present. This copies their proof text into the lock. Downstream
+users can then run `danger lock . --check` and
+`danger build --release --contracts --certified` with just the workspace
+sources and lock, without copying the sidecars or installing either solver.
+Regenerating a portable lock requires the sidecars again.
+
+Both commands regenerate each obligation from source and check the embedded
+proof even when all digests match. Any sidecar still on disk must agree
+byte for byte. This applies to Alethe certificates only. Ordinary `.proof`
+files still need to travel with the source for digest checks.
 The sidecar holds one complete Alethe proof per function in source order.
 Each has its own inputs and premises. Rust replay matches each assumption
 against the exact generated assertion, so a proof for a different formula

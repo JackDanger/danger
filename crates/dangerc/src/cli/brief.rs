@@ -45,7 +45,7 @@ fn open(all: &Json) -> Fields {
             out.copy(all, &[name]);
         }
     }
-    out.copy(all, &["error", "message", "wrote", "vacuous", "untriggered", "not_checked", "notes", "stale_acceptances", "original", "protect_specs"]);
+    out.copy(all, &["error", "message", "wrote", "limits", "vacuous", "untriggered", "not_checked", "notes", "stale_acceptances", "original", "protect_specs"]);
     out.some("models", all.get("models").array().iter().map(|model| open(model).object()).collect());
     out.claims(all);
     let cases = all.get("results").array();

@@ -556,8 +556,11 @@ pub(crate) fn start_analysis(
     if inv.optimize && failure.is_none() {
         if let Some(out_path) = &inv.output {
             let pfacts = analysis.report.emit_proof_facts();
-            if let Err(e) = std::fs::write(out_path, &pfacts) {
-                eprintln!("danger: cannot write {}: {e}", out_path.display());
+            let result = std::fs::File::create_new(out_path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, pfacts.as_bytes()));
+            if let Err(e) = result {
+                error(&format!("cannot write {}: {e}", out_path.display()));
+                return Some(ExitCode::from(INVALID));
             }
         }
     }

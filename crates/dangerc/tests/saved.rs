@@ -608,6 +608,11 @@ fn a_search_of_every_state_covers_every_number_of_turns_and_is_saved() {
     dir.write("m.proof", "solver \"every state\";\nproof low {\n    hold STEP;\n}\n");
     let text = dir.prove(&["--check"], 0);
     assert!(text.contains("states of a copy whose loops may stop at any turn, for every value of ROUNDS") && text.contains("is current"), "{text}");
+    for format in ["--json", "--brief"] {
+        let report = dir.prove(&["--check", format], 0);
+        assert!(report.contains(r#""limits":["#) && report.contains(r#""claim":"low","fixed":{"STEP":"1"}"#), "{report}");
+        assert!(!report.contains(r#""ROUNDS":"2""#), "{report}");
+    }
     let (_, text) = dir.run("check", &["--prove"]);
     assert!(text.contains("low       checked, every value of ROUNDS"), "{text}");
     dir.write("m.proof", "solver \"every state\";\nproof low {\n}\n");

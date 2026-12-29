@@ -409,6 +409,31 @@ fn certified_dependency_release_replays_the_locked_source_without_smt() {
     let output=build();
     assert!(output.status.success(),"{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Proved 2 function contracts"));
+    let sidecar = root.join("gate/src/lib.rs.alethe");
+    let check = || invoke(&["lock", ".", "--check"]);
+    std::fs::remove_file(&sidecar).unwrap();
+    assert!(!check().status.success());
+    assert!(!build().status.success());
+    write("gate/src/lib.rs.alethe", &bundle);
+    assert!(invoke(&["lock", ".", "--embed"]).status.success());
+    let portable = std::fs::read_to_string(root.join("danger.lock.json")).unwrap();
+    assert!(portable.contains(r#""alethe":"#));
+    std::fs::remove_file(&sidecar).unwrap();
+    assert!(check().status.success());
+    let output = build();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!sidecar.exists());
+    assert!(!invoke(&["lock", ".", "--embed", "--check"]).status.success());
+    assert!(!invoke(&["lock", ".", "--embed"]).status.success());
+    assert_eq!(std::fs::read_to_string(root.join("danger.lock.json")).unwrap(), portable);
+    write("danger.lock.json", &portable.replace(":rule and_pos", ":rule hole"));
+    assert!(!check().status.success());
+    assert!(!build().status.success());
+    write("danger.lock.json", &portable);
+    write("gate/src/lib.rs", &source.replace("{ b && a }", "{ b || a }"));
+    assert!(!check().status.success());
+    assert!(!build().status.success());
+    write("gate/src/lib.rs", &source);
     for bad in [
         proof.to_owned(),
         format!("{bundle}{proof}"),
@@ -464,8 +489,15 @@ fn proved_output_uses_the_checked_source_and_cannot_truncate_it() {
     let built=std::fs::read_to_string(&out).unwrap();
     assert!(built.contains("pub fn identity") && !built.contains("ensures"));
     assert_ne!(emit(&input).0,0);
-    assert_eq!(std::fs::read_to_string(input).unwrap(),text);
-    std::fs::remove_file(out).unwrap();
+    let facts = out.with_added_extension("pfacts");
+    assert!(std::fs::read_to_string(&facts).unwrap().starts_with("format 1\n"));
+    std::fs::remove_file(&out).unwrap();
+    std::fs::remove_file(&facts).unwrap();
+    std::fs::hard_link(&input, &facts).unwrap();
+    assert_ne!(emit(&out).0, 0);
+    assert!(!out.exists());
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), text);
+    std::fs::remove_file(facts).unwrap();
 }
 
 #[test]

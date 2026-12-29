@@ -75,6 +75,22 @@ Where one does not hold yet, the gap is a request below.
 
 ### Every architecture
 
+- **Report proof limits at the point of use.** `prove --brief` now preserves
+  fixed parameter values and arithmetic limits from each restricted certificate.
+  Done when a consumer can ask whether two proofs cover the same sizes, arithmetic
+  and assumptions before composing them, with a diagnostic for each mismatch.
+
+- **Bind optimization proofs to each MIR operation.** Format 1 summaries cannot
+  identify a particular access or justify weakening an atomic. Done when the emitter
+  independently replays each derivation for the exact body, operands, width and target,
+  refuses stale proofs after a change of binding or control flow, and preserves
+  synchronization in a message-passing test with a relaxed-order counterexample.
+
+- **Reuse unchanged runtime objects.** The freestanding LLVM driver builds 31 C objects
+  before looking up its executable cache. Four workers cut a local AMD replay of that
+  step from 1,641 to 417 ms. Done when repeated builds skip Clang for unchanged runtime
+  inputs and invalidate the objects on compiler, flag, target, header or source changes.
+
 - **Select byte reductions per loop.** The verified x86-64-v3 driver cuts the AMD sieve median
   from 91.30 to 87.05 ms in [96 triples](bench/verified-2026-12-29/packed-epyc.csv). A 16-byte
   tail or a separate word reduction makes it repeat the normal pre-link compile. Done when
@@ -332,6 +348,10 @@ Where one does not hold yet, the gap is a request below.
 - **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too
   much, go four at a time. The attempts before that still take all claims at once and share one
   budget. Done when claims over disjoint state never share an attempt.
+- **Account for repeated solver work in directed search.** The search can reuse
+  a checked local refutation and still ask Z3 to choose counterexamples. Done
+  when a trace reports time and work units separately for local hits, misses
+  and the remaining Z3 calls, including unsatisfiable cores.
 - **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
   whole script sent again, though only one function changed. Not measured. Done when mutants share one
   session with `push`/`pop` and the terms of everything the change does not reach.
@@ -549,7 +569,8 @@ step and a `next`.
 - **Carry all SMT obligations through a dependency build.** `danger certificate` checks
   multiple independent Boolean Rust postconditions per file. [Certified Cargo builds](docs/cli.md#replay-a-rust-dependency-contract-without-an-smt-solver)
   replay them without a solver and keep distinct artifacts per source snapshot.
-  Done when `prove`
+  `danger lock --embed` includes the Alethe certificates for downstream builds
+  that receive no sidecars. Done when `prove`
   exports its actual bitvector and array obligations, each dependency replays a complete
   proof against regenerated queries, and missing or unsupported steps prevent a pass.
 

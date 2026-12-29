@@ -217,3 +217,25 @@ below 0.2%. A lead in these samples gives no guarantee on another run.
 | `mpmc_handwritten` | 569.001 | 589.442 | 964.397 | 982.220 |
 
 The prior `sieve_matmul` medians were 61.029 ms on Intel and 91.303 ms on AMD.
+
+## Compiling the freestanding runtime
+
+[Driver timings on the AMD EPYC 7282](runtime-epyc.csv) compare the
+serial driver at `cff3c9db3` with four runtime compiler jobs. We used
+Clang and LLD 19.1.1 on a shared Linux host. For each program we replayed
+the same axiom-free verified MIR listed in [the manifest](PACKED-SHA256SUMS).
+With a fixed output path the executable, LLVM IR, bitcode and all 31
+runtime objects matched byte for byte. The CSV hashes the executable.
+
+To repeat, build the release verdicts above. Save the `compile.sh --verified`
+invocation and its reference and feature sidecars before the verdict
+driver removes its temporary files. Replay that command with each driver,
+`CPU=x86-64-v3 CLANG=clang-19 DANGER_JOBS=4`, the same release emitter and
+a fixed output path. Time the replay including MIR hash validation, compilation,
+linking and output inspection. Exclude proof generation and program execution.
+
+We alternated order over four pairs for three programs. Median milliseconds
+fell from 4,687 to 3,578 for `sieve_matmul`, 5,063 to 3,684 for
+`generic_dispatch` and 5,187 to 4,177 for `mpmc_handwritten`. The remaining
+four programs have one pair each for output checks. Use `DANGER_JOBS=1` to
+run the new driver serially.
