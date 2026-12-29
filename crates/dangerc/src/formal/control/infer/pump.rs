@@ -352,6 +352,7 @@ impl Search<'_, '_> {
             kind: Some(Kind::Overflow),
             real: true,
             pumped: true,
+            sure: false,
             reason: format!(
                 "after {prefix} steps, {who} lines {} {times} times overflows here. No run was taken that far: the solver shows that each round leads to the next, and the first and last rounds were worked out exactly",
                 lines.join(", ")

@@ -132,7 +132,7 @@ pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> (Ve
 /// What to say of each `property` with no bound, if weak fairness is enough for it. A check does not look
 /// again for what a file says is open.
 fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> (Vec<Finding>, BTreeSet<String>) {
-    let open = |p: &&Property| job.reduce.is_none() && job.seeds.is_some_and(|s| s.open.contains(&p.name));
+    let open = |p: &&Property| job.reduce.is_none() && job.seeds.is_some_and(|s| s.open.contains_key(&p.name));
     let line = |p: &Property| p.formula.parts().first().and_then(|p| p.first()).map_or(1, |t| t.line);
     let promises: Vec<_> = job.program.properties.iter().filter(|p| !open(p)).filter_map(|p| Some((p, promise(&p.formula, None, line(p))?))).collect();
     // A process that may panic and stop there promises nothing.

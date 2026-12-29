@@ -356,7 +356,7 @@ fn concluded<'j>(job: &Job<'j>, asker: &Asker<'_, '_>, q: &Question, goal: Goal<
         };
         let example = (!values.is_empty()).then(|| shown(&values));
         let elsewhere = real && elsewhere(asker.system, &values);
-        let gap = Gap { line: Some(line), kind: Some(*kind), real, pumped: false, reason, example, values };
+        let gap = Gap { line: Some(line), kind: Some(*kind), real, pumped: false, sure: false, reason, example, values };
         gaps.extend([Id::Panic, Id::Overflow].into_iter().filter(|id| breaks(*kind, *id)).map(|id| (id, gap.clone(), elsewhere)));
     }
     let (overflow, whole) = (if open.is_empty() { Overflow::Wraps } else { Overflow::Excluded }, open.is_empty());

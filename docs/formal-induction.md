@@ -645,6 +645,7 @@ Where the plain guesses took long to find, the few that count are saved here too
 
 `open;` in the block of such a claim, or of a `property`, says that a long search found no proof of it. A
 check does not search again once all that it cannot prove from the file is marked so. `danger prove lock.dg` does.
+`open unless CAP;` says the same of a proof for every `CAP`: the only one found holds `CAP` at the model's value.
 
 `proof [torn] exclusion { .. }` is a proof of the variant `torn`. `hold CAP;`
 says that the proof keeps `CAP` at the model's value. `given overflow;` says

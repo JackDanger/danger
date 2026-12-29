@@ -16,7 +16,7 @@ use super::steps::{self, Setup};
 use super::term::Terms;
 use super::pure::Decided;
 use super::saved::{command, ByClaim};
-use super::{elsewhere, other_model, Attempts, Fate, Job};
+use super::{elsewhere, other_model, Attempts, Fate, Job, UPGRADE};
 use crate::ast::Program;
 
 /// The share of the budget for these claims.
@@ -131,8 +131,29 @@ impl Answers {
 
     /// The claims that no proof and no run settles.
     fn wanting(&self) -> BTreeSet<Id> {
-        let open = |a: &Answer| a.proof.as_ref().is_err_and(|gap| !gap.real);
+        let open = |a: &Answer| a.proof.as_ref().is_err_and(|gap| !gap.real && !gap.sure);
         EVERY.into_iter().filter(|id| !self.of(*id).is_empty() && self.of(*id).iter().all(open)).collect()
+    }
+
+    /// The claims without a proof that holds no param but `pinned`, each with those that a proof of it
+    /// holds, or none if there is no proof.
+    fn short(&self, pinned: &[String]) -> Vec<(Id, Vec<String>)> {
+        let mut out = Vec::new();
+        for id in EVERY {
+            let known = self.of(id);
+            let proofs = || known.iter().filter_map(|a| a.proof.as_ref().ok());
+            if known.is_empty() || known.iter().any(|a| a.proof.as_ref().is_err_and(|gap| gap.real || gap.sure)) || proofs().any(|c| c.held.iter().all(|p| pinned.contains(p))) {
+                continue;
+            }
+            out.push((id, proofs().map(|c| c.held.clone()).min_by_key(Vec::len).unwrap_or_default()));
+        }
+        out
+    }
+
+    /// Whether all that no proof settles is what the prover cannot read, where another attempt from the same
+    /// facts finds no more.
+    fn unread(&self) -> bool {
+        !self.0.is_empty() && self.wanting().into_iter().all(|id| self.of(id).iter().all(|a| a.proof.as_ref().is_err_and(|gap| gap.kind == Some(Kind::Unread))))
     }
 
     /// Whether another attempt could add nothing worth its work. With `limited` counters no proof
@@ -151,7 +172,7 @@ impl Answers {
                         && covers.given.is_empty()
                         && (limited || (covers.assumed.is_empty() && covers.bounds.is_empty()))
                 }
-                Err(gap) => gap.real,
+                Err(gap) => gap.real || gap.sure,
             })
         })
     }
@@ -306,8 +327,15 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
             {
                 continue;
             }
+            if overflow == Overflow::Wraps && until.contains(&pinned) && found.unread() {
+                continue;
+            }
             let meter = Meter::new(all.left / 4, all.guard);
-            let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), BTreeSet::from(EVERY));
+            // Another turn proves what the file says to hold only there.
+            let there = |unless: &Vec<String>, c: &[String]| unless.iter().all(|p| c.contains(p));
+            let later = seeds.filter(|_| all.job.reduce.is_none()).and_then(|s| s.open.get(kind(Id::Deadlock).slug())).is_some_and(|u| !there(u, pinned) && contexts.iter().any(|c| there(u, c)));
+            let asked = EVERY.into_iter().filter(|id| !(later && *id == Id::Deadlock)).collect();
+            let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), asked);
             let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
             all.left -= meter.spent();
             match tried {
@@ -326,12 +354,19 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
             }
         }
     }
+    let sure = |id: Id| found.of(id).iter().any(|a| a.proof.as_ref().is_err_and(|gap| gap.sure));
+    if has_known && found.wanting().is_empty() && sure(Id::Overflow) {
+        // A search could only drop a limit of a proof, and what cannot be read leaves one in any case.
+        all.lost = !lost.is_empty();
+        return Ok(found);
+    }
     let before = all.left;
     // What the facts of a file give, once they are all there. A search that gave no more left the rest open,
     // and the file says so.
     let mut quick = found.clone();
-    let left = quick.wanting();
-    if all.job.reduce.is_none() && !left.is_empty() && seeds.is_some_and(|s| left.iter().all(|id| s.open.contains(kind(*id).slug()))) {
+    let left = quick.short(contexts[0]);
+    let told = |(id, held): &(Id, Vec<String>)| seeds.and_then(|s| s.open.get(kind(*id).slug())).is_some_and(|unless| held == unless);
+    if all.job.reduce.is_none() && !left.is_empty() && left.iter().all(told) {
         all.lost = !lost.is_empty();
         return Ok(found);
     }
@@ -393,7 +428,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     let same = quick.same(&found);
     deeper(all, &mut found, most, seeds, &sifted, &witnessed)?;
     if all.job.reduce.is_some() && same && before - all.left > scale(COSTLY) {
-        all.unproved = found.wanting().into_iter().map(|id| kind(id).slug().to_owned()).collect();
+        all.unproved = found.short(contexts[0]).into_iter().map(|(id, held)| (kind(id).slug().to_owned(), held)).collect();
     }
     if found.0.is_empty() { last } else { Ok(found) }
 }
@@ -595,7 +630,7 @@ fn assuming(all: &mut Attempts<'_, '_>, pinned: &[String], plan: &Plan, overflow
 
 /// The claims that need none of the model's constraints on its params.
 fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, most: Option<u64>, seeds: Option<&Seeds>, witnessed: bool) -> Result<Vec<Answer>, Halt> {
-    let meter = Meter::new(all.left / 4, all.guard);
+    let meter = Meter::new((all.left / 4).min(UPGRADE), all.guard);
     let most = most.filter(|_| overflow == Overflow::Wraps);
     let source = if witnessed {
         Source::Witnessed(all.helpers.clone(), most, None)

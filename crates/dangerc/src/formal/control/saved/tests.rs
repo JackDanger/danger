@@ -41,7 +41,9 @@ const TWICE: &str = "shared n: u32 = 0; proc p[i in 0..2] { fetch n += 1; label 
 #[test]
 fn a_book_reads_back_as_it_was_written() {
     let text = "proof [slow, bug] one { hold CAP; given overflow; fact x<=1; fact forall a in 0..N{!(w[a].at( \"store x = \\\"1\\\"\" ,2)||w[a].done())||s[a as usize].wrapping_sub(1)==-1}; }
-        proof two { }";
+        proof two { }
+        proof deadlock { open unless CAP,N; }
+        proof leak { open; }";
     let book = Book::parse(text);
     assert!(book.problems.is_empty(), "{:?}", book.problems);
     assert_eq!((book.blocks[0].variants.clone(), book.blocks[0].held.clone()), (vec!["bug".into(), "slow".into()], vec!["CAP".into()]));
@@ -49,6 +51,9 @@ fn a_book_reads_back_as_it_was_written() {
     let out = book.text(Path::new("dir/lock.dg"));
     assert_eq!(Book::parse(&out).text(Path::new("lock.dg")), out);
     assert!(out.contains("    fact x <= 1;\n"), "{out}");
+    let open = |claim: &str| book.blocks.iter().find(|b| b.claim == claim).unwrap().open.clone();
+    assert_eq!((open("one"), open("leak"), open("deadlock")), (None, Some(vec![]), Some(vec!["CAP".into(), "N".into()])));
+    assert!(out.contains("    open unless CAP, N;\n") && Book::parse("proof a { open unless CAP N; }").problems.len() == 1, "{out}");
     assert!(book.select(&["bug".into()]).is_none());
     assert!(book.select(&["bug".into(), "slow".into()]).is_some());
     assert!(book.select(&[]).is_some_and(|s| s.facts.is_empty()), "a claim without facts still needs no search");

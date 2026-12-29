@@ -662,6 +662,20 @@ fn what_a_built_in_claim_needs_beside_mailboxes_is_found_and_saved() {
     assert!(!text.contains("`panic`: proved"), "{text}");
 }
 
+/// Every run starts at a value that the prover cannot read, so no helper fact proves the absence of an
+/// overflow, and the prover looks for none.
+#[test]
+fn nothing_is_searched_for_what_the_prover_cannot_read() {
+    let source = "param N: usize = 2;\nshared next: u64 = 0;\nshared held: u64 = 0;\naux room: Vec<u64> = vec![0; N];\n\
+                  proc p[i in 0..N] {\n    let mine: u64 = fetch next += 1;\n    fetch held += mine;\n    aux { room.push(mine); }\n}\n\
+                  lemma taken: next >= 0;\ninvariant ahead: forall a in 0..N { !p[a].done() || p[a].mine < next };\n";
+    let dir = Dir::new("unread_start", source);
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let (text, trace) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("`overflow` is not proved") && trace.contains("attempt at the built-in claims with given facts"), "{text}{trace}");
+    assert!(!trace.contains("attempt at the built-in claims, overflow"), "{text}{trace}");
+}
+
 const ECHO: &str = "param N: usize = 2;
 enum Ask { Double { n: u8 } }
 enum Told { Twice { n: u16 } }

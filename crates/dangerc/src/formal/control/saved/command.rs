@@ -596,7 +596,7 @@ fn by_search(request: &Request, source: &crate::Source, run: &crate::Invocation,
     concluded(request, &mut out, program, findings);
     let blocks: Vec<Block> = goals
         .iter()
-        .map(|g| Block { variants: super::sorted(&request.variants), claim: (*g).clone(), held: held.clone(), given: Vec::new(), facts: Vec::new(), open: false, solver: Some(super::SEARCH.into()) })
+        .map(|g| Block { variants: super::sorted(&request.variants), claim: (*g).clone(), held: held.clone(), given: Vec::new(), facts: Vec::new(), open: None, solver: Some(super::SEARCH.into()) })
         .collect();
     let book = Book::load(&request.file).unwrap_or_default();
     if !request.check {
@@ -947,13 +947,13 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
         let lemma = program.lemmas.iter().any(|l| l.name == goal.name);
         if !lemma || !mine.is_empty() {
             let given = on.get(goal.name).into_iter().flatten().cloned().collect();
-            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine, open: false, solver: Some(super::solver()) });
+            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine, open: None, solver: Some(super::solver()) });
         }
     }
     let none = Vec::new();
     for name in program.properties.iter().map(|p| p.name.as_str()).chain(BUILT_IN) {
-        let open = report.open.contains(name);
-        if let Some(mine) = facts.get(name).or_else(|| open.then_some(&none)) {
+        let open = report.open.get(name).cloned();
+        if let Some(mine) = facts.get(name).or_else(|| open.as_ref().map(|_| &none)) {
             blocks.push(Block { variants: request.variants.clone(), claim: name.into(), held: report.held.clone(), given: Vec::new(), facts: mine.clone(), open, solver: Some(super::solver()) });
         }
     }

@@ -564,7 +564,13 @@ impl Solver {
         if let Some(verdict) = self.by_itself(meter)? {
             return Ok(verdict);
         }
+        // Bits that z3 cannot make of the question give up far below the limit, and do so with any other.
+        let mut barren = false;
         for (k, &(command, most)) in ladder.iter().enumerate() {
+            if barren && command == BIT_BLAST {
+                continue;
+            }
+            let before = meter.spent();
             let asked = match command {
                 INTEGERS => self.integers(meter, most),
                 PINNED => self.pinned(meter, most),
@@ -598,6 +604,7 @@ impl Solver {
                 (self.answered, self.rung) = (command, k);
                 return Ok(verdict);
             }
+            barren |= command == BIT_BLAST && meter.spent() - before < scale(most) / 2;
         }
         dump(&self.script, ladder, "unknown after every command");
         self.send("(set-option :rlimit 0)\n")?;

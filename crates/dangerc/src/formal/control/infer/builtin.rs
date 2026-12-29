@@ -45,6 +45,8 @@ pub struct Gap {
     pub real: bool,
     /// That run is far too long to explore.
     pub pumped: bool,
+    /// The prover cannot read what is there, and a run gets there, so no fact closes it.
+    pub sure: bool,
     pub reason: String,
     pub example: Option<String>,
     /// The values of the params in that run.
@@ -528,9 +530,18 @@ pub(super) fn shown(terms: &mut Terms, system: &System<'_>, state: &State, point
     out
 }
 
-/// Whether the line of `site` is known to be open. A report names it once.
-fn told(gaps: &[Gap], site: &Site) -> bool {
-    gaps.iter().any(|g| (g.line, g.kind) == (Some(site.line), Some(site.kind)))
+/// Whether something of the kind of `site` is known to be open. The claim is open then, whatever else is
+/// shown, and a report names the first place only. The line of `site` counts as open too.
+fn told(gaps: &mut Vec<Gap>, site: &Site) -> bool {
+    let told = gaps.iter().any(|g| g.kind == Some(site.kind));
+    if told && !gaps.iter().any(|g| (g.line, g.kind) == (Some(site.line), Some(site.kind))) {
+        gaps.push(gap(site, None));
+    }
+    told
+}
+
+fn gap(site: &Site, example: Option<String>) -> Gap {
+    Gap { line: Some(site.line), kind: Some(site.kind), real: false, pumped: false, sure: false, reason: what(site.kind).into(), example, values: Vec::new() }
 }
 
 impl Search<'_, '_> {
@@ -692,8 +703,7 @@ impl Search<'_, '_> {
             };
             z3.send("(pop)\n")?;
             if let Some(example) = example {
-                let kind = Some(site.kind);
-                gaps.push(Gap { line: Some(site.line), kind, real: false, pumped: false, reason: what(site.kind).into(), example, values: Vec::new() });
+                gaps.push(gap(site, example));
             }
             if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
                 self.assume(&mut z3, &[safe], &mut declared)?;
@@ -715,7 +725,7 @@ impl Search<'_, '_> {
         deadlock: bool,
     ) -> Result<Vec<Builtin>, Halt> {
         let system = self.system;
-        let reached = self.walked();
+        let (reached, unread) = self.walked();
         let known = Known { pool, alive, proving };
         let mut gaps: Vec<Gap> = Vec::new();
         let mut opening = system.shape.clone();
@@ -742,6 +752,11 @@ impl Search<'_, '_> {
             mine.extend(gaps.iter().filter(|g| g.kind.is_none_or(|k| breaks(k, id))).cloned());
             let mut seen = BTreeSet::new();
             mine.retain(|g| seen.insert((g.line, g.kind)));
+            for gap in mine.iter_mut().filter(|g| g.kind == Some(Kind::Unread)) {
+                gap.sure = gap.line.is_some_and(|line| unread.contains(&line));
+            }
+            // The first one speaks for all.
+            mine.sort_by_key(|g| !g.real && !g.sure);
             let sites = system.start_sites.iter().chain(system.stops.iter().flat_map(|s| &s.sites));
             let trivial = mine.is_empty() && !sites.into_iter().map(|s| &s.kind).chain(&evaluated).any(|k| breaks(*k, id));
             out.push(Builtin { id, gaps: mine, trivial });
@@ -782,12 +797,12 @@ impl Search<'_, '_> {
                 Ok(c) => sites.extend(c.panics.into_iter().chain(c.overflows)),
                 Err(refusal) => {
                     let reason = format!("`{name}` is only explored: {}", refusal.what);
-                    gaps.push(Gap { line: Some(goal.line), kind: None, real: false, pumped: false, reason, example: None, values: Vec::new() });
+                    gaps.push(Gap { line: Some(goal.line), kind: None, real: false, pumped: false, sure: false, reason, example: None, values: Vec::new() });
                 }
             }
         }
         for name in &system.unread {
-            gaps.push(Gap { line: None, kind: None, real: false, pumped: false, reason: format!("{name} is only explored"), example: None, values: Vec::new() });
+            gaps.push(Gap { line: None, kind: None, real: false, pumped: false, sure: false, reason: format!("{name} is only explored"), example: None, values: Vec::new() });
         }
         evaluated.extend(sites.iter().map(|s| s.kind));
         if !sites.is_empty() {
@@ -799,7 +814,7 @@ impl Search<'_, '_> {
         }
         for site in cases.iter().flat_map(|c| &c.presumed) {
             let reason = format!("{}, and only some of the messages or members that the claim here speaks of are tried", what(site.kind));
-            gaps.push(Gap { line: Some(site.line), kind: Some(site.kind), real: false, pumped: false, reason, example: None, values: Vec::new() });
+            gaps.push(Gap { line: Some(site.line), kind: Some(site.kind), real: false, pumped: false, sure: false, reason, example: None, values: Vec::new() });
         }
         let steps = system.transitions.iter().map(|s| s.when.as_slice());
         for (case, when) in std::iter::once(start).chain(cases).zip(std::iter::once(system.starts.as_slice()).chain(steps)) {
@@ -900,7 +915,7 @@ impl Search<'_, '_> {
             }
             if !free {
                 let reason = format!("nothing shows that some process can step while a `{}` waits", system.world.procs[set].name);
-                gaps.push(Gap { line: None, kind: None, real: false, pumped: false, reason, example, values: Vec::new() });
+                gaps.push(Gap { line: None, kind: None, real: false, pumped: false, sure: false, reason, example, values: Vec::new() });
             }
         }
         self.solvers.lock().unwrap().push(z3);
@@ -1046,15 +1061,19 @@ impl Search<'_, '_> {
         out
     }
 
-    /// The claims that a state of a small real run breaks.
-    fn walked(&self) -> BTreeMap<Id, Gap> {
+    /// The claims that a state of a small real run breaks, and the lines that such a run gets to and the
+    /// prover cannot read.
+    fn walked(&self) -> (BTreeMap<Id, Gap>, BTreeSet<u32>) {
         let (system, mut reached) = (self.system, BTreeMap::new());
+        // Every run starts there.
+        let certain = system.start_sites.iter().take_while(|s| self.terms.as_bool(s.when) == Some(true) || !s.kind.ends());
+        let mut unread: BTreeSet<u32> = certain.filter(|s| s.kind == Kind::Unread && self.terms.as_bool(s.when) == Some(true)).map(|s| s.line).collect();
         #[cfg(test)]
         if super::super::is_blind() {
-            return reached;
+            return (reached, unread);
         }
         if !system.world.weak.is_empty() || system.partial() {
-            return reached;
+            return (reached, unread);
         }
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut pick = |sort: Sort| {
@@ -1076,9 +1095,9 @@ impl Search<'_, '_> {
                 let shown = system.state.slots.iter().filter(|s| s.set == set).count() as u64;
                 end(shape.hi).saturating_sub(end(shape.lo)) <= shown
             });
-            self.fails(&env, whole, &mut reached, &mut pick);
+            self.fails(&env, whole, (&mut reached, &mut unread), &mut pick);
         }
-        reached
+        (reached, unread)
     }
 
     /// Whether a walk knows too little to say what `t` is.
@@ -1087,7 +1106,7 @@ impl Search<'_, '_> {
     }
 
     /// Records the claims that a reached state breaks. `whole` says that it shows every process.
-    fn fails(&self, env: &Env, whole: bool, reached: &mut BTreeMap<Id, Gap>, pick: &mut dyn FnMut(Sort) -> Value) {
+    fn fails(&self, env: &Env, whole: bool, (reached, unread): (&mut BTreeMap<Id, Gap>, &mut BTreeSet<u32>), pick: &mut dyn FnMut(Sort) -> Value) {
         let system = self.system;
         let mut env = env.clone();
         let (mut moves, mut waits) = (false, false);
@@ -1104,13 +1123,18 @@ impl Search<'_, '_> {
             if stop.drawn || stop.facts.iter().any(|t| self.guesses(*t)) || !stop.facts.iter().all(|t| self.terms.word(*t, &mut drawn, pick) == 1) {
                 continue;
             }
-            let hit = stop.sites.iter().find(|s| s.kind.ends() && !self.guesses(s.when) && self.terms.word(s.when, &mut drawn, pick) == 1);
+            let hit = stop.sites.iter().find(|s| (s.kind.ends() || s.kind == Kind::Unread) && !self.guesses(s.when) && self.terms.word(s.when, &mut drawn, pick) == 1);
             let Some(site) = hit else { continue };
+            if site.kind == Kind::Unread {
+                unread.insert(site.line);
+                continue;
+            }
             reached.entry(if site.kind == Kind::Overflow { Id::Overflow } else { Id::Panic }).or_insert_with(|| Gap {
                 line: Some(site.line),
                 kind: Some(site.kind),
                 real: true,
                 pumped: false,
+                sure: false,
                 reason: match site.kind {
                     Kind::Overflow => "a run reaches an overflow".into(),
                     _ => "a run reaches a panic".into(),
@@ -1121,7 +1145,7 @@ impl Search<'_, '_> {
         }
         if whole && waits && !moves {
             let reason = "a run reaches a state in which no process can step".to_owned();
-            reached.entry(Id::Deadlock).or_insert_with(|| Gap { line: None, kind: None, real: true, pumped: false, reason, example: Some(self.shown(&env)), values: values() });
+            reached.entry(Id::Deadlock).or_insert_with(|| Gap { line: None, kind: None, real: true, pumped: false, sure: false, reason, example: Some(self.shown(&env)), values: values() });
         }
     }
 }
