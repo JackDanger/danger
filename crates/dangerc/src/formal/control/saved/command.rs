@@ -247,10 +247,9 @@ fn answer(request: &Request) -> Result<Answer, String> {
         let proved = ledger.read();
         if let Some(missing) = request.assume.iter().find(|a| !proved.contains(*a)) {
             return Err(format!(
-                "--assume {missing}: no run of {} as it is now proved `{missing}`. Run `danger prove {}{} --only {missing}` first: a lemma is assumed only once it is proved",
+                "--assume {missing}: no run of {} as it is now proved `{missing}`. Run `{} --only {missing}` first: a lemma is assumed only once it is proved",
                 request.file.display(),
-                request.file.display(),
-                spec_flag()
+                try_line(&request.file, &request.variants, request.model.as_deref(), &[]),
             ));
         }
         let _ = super::ASSUMED.set(request.assume.clone());
@@ -895,7 +894,7 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     }
     // Overflows are a claim of their own, which `--only` may leave out.
     let overflows = request.only.is_empty() || request.only.iter().any(|o| o == "overflow");
-    let outcome = super::super::cases::prove(program, plan, spec, overflows)?;
+    let outcome = super::super::cases::prove(program, &request.variants, plan, spec, overflows)?;
     let mut findings = Vec::new();
     let analysis = "z3-cases";
     let covered = outcome.covers.is_empty();
@@ -1051,7 +1050,9 @@ struct Ledger {
 impl Ledger {
     fn of(source: &crate::Source, request: &Request) -> Ledger {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        let said = format!("{}\0{:?}\0{:?}\0{:?}\0{}", source.text, request.variants, request.model, request.spec, crate::home::RUNTIME_HASH);
+        // The binary too: a lemma is assumed only once this prover proved it, so a fixed prover
+        // never takes the word of the one it replaces.
+        let said = format!("{}\0{:?}\0{:?}\0{:?}\0{}\0{}", source.text, request.variants, request.model, request.spec, crate::home::RUNTIME_HASH, crate::daemon::current_exe_stamp());
         for b in said.bytes() {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);

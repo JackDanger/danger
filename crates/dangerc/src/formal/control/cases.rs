@@ -152,9 +152,9 @@ struct Answers {
     millis: u128,
 }
 
-/// Proves the claims of `program` by the cases of `plan`, and that no step panics, and with
-/// `overflows` that none overflows either.
-pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str, overflows: bool) -> Result<Outcome, String> {
+/// Proves the claims of `program` with the variants `selected` on by the cases of `plan`, and that no
+/// step panics, and with `overflows` that none overflows either.
+pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &str, overflows: bool) -> Result<Outcome, String> {
     let given = super::saved::ASSUMED.get().cloned().unwrap_or_default();
     let (extra, goals): (Vec<Goal<'_>>, Vec<Goal<'_>>) = super::stated(program).into_iter().partition(|g| given.iter().any(|n| n == g.name));
     let _ = EXTRA.set(extra.iter().map(|g| (g.name.to_owned(), g.line, g.expr.clone())).collect());
@@ -171,7 +171,7 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str, overflows: bool)
     // The start.
     {
         let mut terms = Terms::default();
-        let system = built(&base, &mut terms)?;
+        let system = built(&base, selected, &mut terms)?;
         let mut z3 = Solver::start(deadline()).map_err(|h| h.to_string())?;
         let mut given = system.starts.clone();
         for site in system.start_sites.iter().filter(|s| s.kind == Kind::Panic) {
@@ -216,7 +216,7 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str, overflows: bool)
         covers.clear();
         {
             let mut terms = Terms::default();
-            let system = built(&base, &mut terms)?;
+            let system = built(&base, selected, &mut terms)?;
             let mut z3 = Solver::start(deadline()).map_err(|h| h.to_string())?;
             let given = assumed(&system, &mut terms, &system.state, &goals, &alive)?;
             for cover in &plan.covers {
@@ -259,7 +259,7 @@ pub(crate) fn prove(program: &Program, plan: &Plan, spec: &str, overflows: bool)
                         let k = order[k];
                         let a = action_of[k];
                         let caps = (&found[a * goals.len()..(a + 1) * goals.len()], &panicked[a], &overflowed[a]);
-                        match case(program, &base, plan, k, enabled[k].as_deref(), &goals, &alive, caps, spec, &mut z3) {
+                        match case(program, selected, &base, plan, k, enabled[k].as_deref(), &goals, &alive, caps, spec, &mut z3) {
                             Ok(answers) => {
                                 if solver::tracing() {
                                     eprintln!(
@@ -396,8 +396,9 @@ fn jobs() -> usize {
     std::env::var("DANGER_PROVE_JOBS").ok().and_then(|s| s.trim().parse().ok()).filter(|n: &usize| *n > 0).unwrap_or(2)
 }
 
-fn built<'p>(program: &'p Program, terms: &mut Terms) -> Result<System<'p>, String> {
-    let setup = Setup { program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new(), promise: None, ordered: false };
+/// The steps of `program` with the variants `selected` on, and every other one off.
+fn built<'p>(program: &'p Program, selected: &'p [String], terms: &mut Terms) -> Result<System<'p>, String> {
+    let setup = Setup { program, selected, unlimited: false, pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new(), promise: None, ordered: false };
     steps::build(&setup, terms).map_err(|r| format!("line {}: {}", r.line, r.what))
 }
 
@@ -452,7 +453,7 @@ enum Want {
 
 /// One case in one round.
 #[allow(clippy::too_many_arguments)]
-fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Option<&[Token]>, goals: &[Goal<'_>], alive: &[bool], (found, panicked, overflowed): (&[AtomicUsize], &AtomicUsize, &AtomicUsize), spec: &str, z3: &mut Solver) -> Result<Answers, String> {
+fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: usize, enabled: Option<&[Token]>, goals: &[Goal<'_>], alive: &[bool], (found, panicked, overflowed): (&[AtomicUsize], &AtomicUsize, &AtomicUsize), spec: &str, z3: &mut Solver) -> Result<Answers, String> {
     let started = Instant::now();
     let mut out = Answers::default();
     let label = format!("case {}", plan.cases[k].shown);
@@ -462,7 +463,7 @@ fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Optio
     }
     if let Some(tokens) = enabled {
         let mut terms = Terms::default();
-        let system = built(base, &mut terms)?;
+        let system = built(base, selected, &mut terms)?;
         let given = assumed(&system, &mut terms, &system.state, goals, alive)?;
         let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false };
         let c = infer::claim(&system, &mut terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
@@ -481,7 +482,7 @@ fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Optio
     };
     one.procs = vec![process.clone()];
     let mut terms = Terms::default();
-    let system = built(&one, &mut terms)?;
+    let system = built(&one, selected, &mut terms)?;
     let shown_case = &plan.cases[k].shown;
     for t in &system.transitions {
         let mut given = assumed(&system, &mut terms, &system.state, goals, alive)?;
