@@ -153,3 +153,10 @@ fn a_file_without_contracts_is_never_called_proved() {
         assert!(code == 4 && format!("{out}{err}").contains("no function with a contract"), "{args:?}: {code}\n{out}\n{err}");
     }
 }
+
+#[test]
+fn an_audit_of_contracts_that_are_not_proved_says_so() {
+    let path = write_temp("open.rs", "#[ensures(result > x)]\npub fn same(x: u8) -> u8 { x }\npub fn main() {}\n");
+    let (code, out, err) = run(&["audit", path.to_str().unwrap()]);
+    assert!(code == 4 && format!("{out}{err}").contains("is proved, so there is none to audit"), "{code}\n{out}\n{err}");
+}

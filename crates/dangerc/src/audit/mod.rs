@@ -261,9 +261,13 @@ fn of_file(request: &Request) -> Result<Audit, String> {
         let locate = |e| crate::located(&display, &text, e);
         let tokens = crate::lexer::lex(&text).map_err(locate)?;
         let program = crate::parser::parse(tokens).map_err(locate)?;
+        if !crate::formal::control::contracts::has_contracts(&program) {
+            return Err(crate::formal::control::contracts::none_in(&display));
+        }
+        crate::formal::z3::prepare()?;
         let contracts = crate::formal::control::contracts::audit(&program, &request.variants);
         if contracts.is_empty() {
-            return Err(crate::formal::control::contracts::none_in(&display));
+            return Err(format!("no contract of {display} is proved, so there is none to audit. Run `danger prove {display}` first"));
         }
         return Ok(Audit {
             variants: request.variants.clone(),
