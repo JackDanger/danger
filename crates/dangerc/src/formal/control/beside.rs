@@ -264,7 +264,8 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     // Where the attempt up to an overflow comes first, it is often the only one.
     let shared = narrow.is_none() && program.procs.iter().any(|p| p.mailbox.is_some());
     let mut spent = false;
-    let mut sifted: Option<(&[String], Option<Vec<super::facts::Fact>>)> = None;
+    let mut sifted: BTreeMap<Vec<String>, Option<Vec<super::facts::Fact>>> = BTreeMap::new();
+    let mut witnessed: BTreeMap<(Vec<String>, bool), Vec<super::facts::Fact>> = BTreeMap::new();
     let mut last = Err(Halt::Failed(SPENT.into()));
     // A proof that is to be saved first shows whether it needs them.
     let given = seeds.filter(|s| all.job.reduce.is_none() && !s.beside.is_empty()).map(|s| s.with(&s.beside));
@@ -301,31 +302,33 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         }
     }
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate() {
+        let skip_excluded = overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned) && !found.wanting().contains(&Id::Panic)));
         if found.covered(pinned, narrow.is_some() && turn > 1)
             || found.finished(narrow.is_some() && turn > 1)
-            || (overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned))))
+            || skip_excluded
         {
             continue;
         }
-        if shared && sifted.as_ref().is_none_or(|(of, _)| *of != pinned) {
+        if shared && !sifted.contains_key(pinned) {
             spent = false;
             let meter = Meter::new(all.left / 2, all.guard);
             let tried = all.once(pinned, &Plan { source: Source::Sifted, reduce: None, say: Say::Names }, Overflow::Wraps, seeds, &meter);
             all.left -= meter.spent();
-            sifted = Some((pinned, match tried {
+            let found = match tried {
                 Ok(tried) => Some(tried.helpers),
                 Err(Halt::Clock) => return Err(Halt::Clock),
                 Err(halt) => {
                     spent = matches!(halt, Halt::Work);
                     None
                 }
-            }));
+            };
+            sifted.insert(pinned.to_vec(), found);
         }
         // It would run out of work over the same guesses.
         if spent && overflow == Overflow::Wraps {
             continue;
         }
-        let known = sifted.as_ref().and_then(|(_, known)| known.clone());
+        let known = sifted.get(pinned).and_then(|known| known.clone());
         let meter = Meter::new(all.left / 2, all.guard);
         let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), known);
         let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
@@ -336,6 +339,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
                     lost.remove(&fact.text);
                 }
                 found.add(tried.answers);
+                witnessed.insert((pinned.to_vec(), overflow == Overflow::Excluded), tried.helpers);
                 if tried.limited {
                     found.add(unlimited(all, pinned, overflow, most, seeds, true)?);
                 }
@@ -346,15 +350,20 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         }
     }
     all.lost = !lost.is_empty();
-    if !partial {
-        deeper(all, &mut found, most, seeds)?;
-    }
+    deeper(all, &mut found, most, seeds, &sifted, &witnessed)?;
     if found.0.is_empty() { last } else { Ok(found) }
 }
 
 /// Another attempt at each claim that is open for want of a fact, with facts worked back from where
 /// it may fail. They are proved as the source writes them, so a file can keep them.
-fn deeper(all: &mut Attempts<'_, '_>, found: &mut Answers, most: Option<u64>, seeds: Option<&Seeds>) -> Result<(), Halt> {
+fn deeper(
+    all: &mut Attempts<'_, '_>,
+    found: &mut Answers,
+    most: Option<u64>,
+    seeds: Option<&Seeds>,
+    sifted: &BTreeMap<Vec<String>, Option<Vec<super::facts::Fact>>>,
+    witnessed: &BTreeMap<(Vec<String>, bool), Vec<super::facts::Fact>>,
+) -> Result<(), Halt> {
     let pins = all.pins.params.clone();
     let held: Vec<String> = seeds
         .into_iter()
@@ -371,12 +380,22 @@ fn deeper(all: &mut Attempts<'_, '_>, found: &mut Answers, most: Option<u64>, se
         if ids.is_empty() {
             return Ok(());
         }
-        // Those of the last time are few already, and finding them takes longest.
-        let known: Vec<Fact> = seeds.filter(|_| all.job.reduce.is_some()).into_iter().flat_map(|s| s.beside.values()).flatten().cloned().collect();
-        for search in [false, true] {
-            let facts = if search { demanded(all, &pinned, &ids, found, seeds)? } else { known.clone() };
-            if !facts.is_empty() && settled(all, found, (&pinned, &ids), facts, most, seeds)? {
-                break;
+        let sifted = sifted.get(&pinned).and_then(|known| known.as_deref());
+        let overflow = if found.overflows() { Overflow::Wraps } else { Overflow::Excluded };
+        let proved = witnessed
+            .get(&(pinned.clone(), overflow == Overflow::Excluded))
+            .or_else(|| witnessed.get(&(pinned.clone(), false)))
+            .map(Vec::as_slice)
+            .or(sifted);
+        for id in ids {
+            let one = BTreeSet::from([id]);
+            // Those of the last time are few already, and finding them takes longest.
+            let known: Vec<Fact> = seeds.filter(|_| all.job.reduce.is_some()).into_iter().flat_map(|s| s.beside.get(kind(id).slug())).flatten().cloned().collect();
+            for search in [false, true] {
+                let facts = if search { demanded(all, &pinned, &one, found, seeds, proved)? } else { known.clone() };
+                if !facts.is_empty() && settled(all, found, (&pinned, &one), facts, most, seeds, sifted)? {
+                    break;
+                }
             }
         }
     }
@@ -384,10 +403,18 @@ fn deeper(all: &mut Attempts<'_, '_>, found: &mut Answers, most: Option<u64>, se
 }
 
 /// Facts that rule out each state in which one of `ids` may fail, if the search ends.
-fn demanded(all: &mut Attempts<'_, '_>, pinned: &[String], ids: &BTreeSet<Id>, found: &Answers, seeds: Option<&Seeds>) -> Result<Vec<Fact>, Halt> {
+fn demanded(
+    all: &mut Attempts<'_, '_>,
+    pinned: &[String],
+    ids: &BTreeSet<Id>,
+    found: &Answers,
+    seeds: Option<&Seeds>,
+    sifted: Option<&[super::facts::Fact]>,
+) -> Result<Vec<Fact>, Halt> {
     let overflow = if found.overflows() { Overflow::Wraps } else { Overflow::Excluded };
     let meter = Meter::new(all.left / 2, all.guard);
-    let tried = all.once(pinned, &Plan { source: Source::Demanded(ids.clone()), reduce: None, say: Say::Names }, overflow, seeds, &meter);
+    let source = Source::Demanded(ids.clone(), sifted.unwrap_or_default().to_vec());
+    let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
     all.left -= meter.spent();
     match tried {
         Ok(tried) => Ok(tried.facts.all),
@@ -397,7 +424,15 @@ fn demanded(all: &mut Attempts<'_, '_>, pinned: &[String], ids: &BTreeSet<Id>, f
 }
 
 /// Whether `facts` prove any of `ids`. A proof that is to be saved then keeps as few as it can.
-fn settled(all: &mut Attempts<'_, '_>, found: &mut Answers, (pinned, ids): (&[String], &BTreeSet<Id>), facts: Vec<Fact>, most: Option<u64>, seeds: Option<&Seeds>) -> Result<bool, Halt> {
+fn settled(
+    all: &mut Attempts<'_, '_>,
+    found: &mut Answers,
+    (pinned, ids): (&[String], &BTreeSet<Id>),
+    facts: Vec<Fact>,
+    most: Option<u64>,
+    seeds: Option<&Seeds>,
+    sifted: Option<&[super::facts::Fact]>,
+) -> Result<bool, Halt> {
     let settles = |answers: &[Answer]| ids.iter().filter(|id| answers.iter().any(|a| a.about == About::Every(**id) && a.proof.is_ok())).count();
     let mut few = facts;
     let mut any = false;
@@ -405,7 +440,7 @@ fn settled(all: &mut Attempts<'_, '_>, found: &mut Answers, (pinned, ids): (&[St
         if found.wanting().is_disjoint(ids) || (overflow == Overflow::Excluded && found.overflows()) {
             break;
         }
-        let Some(answers) = beyond(all, pinned, &few, overflow, most, seeds)? else { continue };
+        let Some(answers) = beyond(all, pinned, &few, overflow, most, seeds, sifted)? else { continue };
         let good = settles(&answers);
         found.add(answers);
         if good == 0 {
@@ -417,7 +452,7 @@ fn settled(all: &mut Attempts<'_, '_>, found: &mut Answers, (pinned, ids): (&[St
             let mut at = 0;
             while at < few.len() {
                 let left: Vec<Fact> = few[..at].iter().chain(few.get(at + size..).unwrap_or_default()).cloned().collect();
-                match beyond(all, pinned, &left, overflow, most, seeds)? {
+                match beyond(all, pinned, &left, overflow, most, seeds, sifted)? {
                     Some(answers) if settles(&answers) == good => few = left,
                     _ => at += size,
                 }
@@ -432,10 +467,18 @@ fn settled(all: &mut Attempts<'_, '_>, found: &mut Answers, (pinned, ids): (&[St
 }
 
 /// What the plain guesses prove of the claims that every program makes, with `facts` given as well.
-fn beyond(all: &mut Attempts<'_, '_>, pinned: &[String], facts: &[Fact], overflow: Overflow, most: Option<u64>, seeds: Option<&Seeds>) -> Result<Option<Vec<Answer>>, Halt> {
+fn beyond(
+    all: &mut Attempts<'_, '_>,
+    pinned: &[String],
+    facts: &[Fact],
+    overflow: Overflow,
+    most: Option<u64>,
+    seeds: Option<&Seeds>,
+    sifted: Option<&[super::facts::Fact]>,
+) -> Result<Option<Vec<Answer>>, Halt> {
     let mut given = seeds.cloned().unwrap_or_default();
     given.add(facts);
-    let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), None);
+    let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), sifted.map(ToOwned::to_owned));
     let meter = Meter::new(all.left / 2, all.guard);
     let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, Some(&given), &meter);
     all.left -= meter.spent();

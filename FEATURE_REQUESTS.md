@@ -230,10 +230,6 @@ Where one does not hold yet, the gap is a request below.
 - **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
   number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
   of `mutex` is 4.4 s of it. Done when the first run takes 2 s.
-- **Work back from an open built-in claim beside mailboxes.** Where a `panic`, `overflow` or `deadlock` is
-  open, the prover works back from it to the facts that rule it out (`infer/demands.rs`), but not in a
-  program with a mailbox, where only the plain guesses and the lemmas help. Done when an assertion about
-  how far a sender is ahead of its receiver proves without a lemma.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.
@@ -243,11 +239,15 @@ Where one does not hold yet, the gap is a request below.
   that can repeat without an interleaving point": after the `store` the proof no longer knows that
   `i` is 9. A function that loops up to a param without a limit is refused too.
   Done when both prove, or a fact about the loop does.
-- **Prove Paxos.** `examples/paxos.dg` with 23 lemmas about its messages spends the work limit at
-  three acceptors and two proposers. It is stuck at the acceptor's handlers: the solver does not settle
-  that `votes.iter().all(|(b, _, a)| *b <= acceptor[*a].promised)`, and that another value voted for at a
-  lower ballot can no longer win, survive them, and spends two thirds of the limit there. Done when
-  agreement is proved for every number of ballots, and the example has the lemmas.
+- **Prove Paxos.** With topological `focus()` (and mutual-induction fallback), 22 of the inductive
+  lemmas of `examples/paxos.dg` (ballot ownership/uniqueness, `votes.iter().all(|(b, _, a)|
+  !acceptor[*a].at("start") && *b <= acceptor[*a].promised)`, `accepted_valid`, `votes_le_accepted`,
+  `promise_ballot`, `promise_no_votes`, `promise_once`, `promise_unique`, `proposer_one_promise`,
+  `proposer_two_promises`, `proposer_highest`, `accept_quorum`) now prove for unbounded
+  `ROUNDS_FIRST`/`ROUNDS_REST` at `ACCEPTORS = 3, PROPOSERS = 2`. Only the final safety lemma
+  (`safe_sent` / `safe_votes`: a lower-ballot value cannot win, with nested `forall Request::Accept`
+  and `votes.iter().all` over a majority) still spends the work limit (147 KB query reaching Z3
+  `Unknown`). Done when agreement is proved for every number of ballots, and the example has the lemmas.
 - **Prove what depends on the order of messages of one kind.** A proof keeps the order of two kinds of
   message from one sender, and lets two of one kind overtake each other. After `send Msg::Data { n: 1 };
   send Msg::Data { n: 2 }` to a default mailbox, `check` settles that 2 is not received first, and

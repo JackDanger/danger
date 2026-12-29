@@ -943,7 +943,7 @@ fn linked(program: &Program) -> Vec<BTreeSet<String>> {
                     found.insert(t.text.clone());
                 }
             }
-            if s.op().is_some() || matches!(s.kind, StmtKind::Send { .. }) || names.iter().any(|n| outside.contains(n) || guards.contains(*n)) {
+            if s.op().is_some() || matches!(s.kind, StmtKind::Send { .. } | StmtKind::Receive { .. }) || names.iter().any(|n| outside.contains(n) || guards.contains(*n)) {
                 found.extend(names.iter().map(|n| (*n).to_owned()));
                 match &s.kind {
                     StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => {

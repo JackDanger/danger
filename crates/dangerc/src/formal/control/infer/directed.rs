@@ -464,7 +464,7 @@ impl Family {
                 }
             }
         }
-        if vocabulary.apart && out.who.len() < 2 {
+        if vocabulary.apart && (out.who.len() < 2 || out.who.iter().all(|w| matches!(w, Who::Slot(_)))) {
             out.distances(own, plain);
         }
         out.tests.truncate(MOST_ATOMS);
@@ -1235,7 +1235,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                 let state: Set = stage.before.asked.iter().map(|a| a.0).collect();
                 // Not what a `lambda` binds: Z3 refuses the whole question if it names one.
                 let mut drawn = search.terms.constants(&query.given.iter().chain(&query.shown).copied().collect::<Vec<T>>());
-                drawn.retain(|t| !state.contains(t) && !search.terms.is_array(*t));
+                drawn.retain(|t| declared.contains(t) && !state.contains(t) && !search.terms.is_array(*t));
                 let asked = stage.before.asked.iter().chain(&stage.after.asked).map(|(t, _)| t).chain(&drawn);
                 let names: Vec<String> = asked.map(|t| search.terms.text(*t)).collect();
                 let texts = z3.values(&names)?;

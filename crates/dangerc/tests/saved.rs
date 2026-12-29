@@ -605,6 +605,58 @@ fn what_a_built_in_claim_needs_is_found_from_where_it_may_fail_and_saved() {
     assert!(!text.contains("`panic`: proved"), "{text}");
 }
 
+const MAILBOX_WINDOW: &str = "param WINDOW: usize = 4;
+enum Msg { Item { seq: u64 } }
+enum Ack { Done { got: u64 } }
+proc sender mailbox<Ack> {
+    let mut sent: u64 = 0;
+    let mut acked: u64 = 0;
+    loop {
+        if sent - acked < WINDOW as u64 {
+            sent += 1;
+            send to receiver: Msg::Item { seq: sent };
+        } else {
+            receive { Ack::Done { got } => { if got > acked { acked = got; } } }
+        }
+        if sent >= 9 { break; }
+    }
+}
+proc receiver mailbox<Msg> {
+    let mut got: u64 = 0;
+    loop {
+        receive {
+            Msg::Item { seq } => {
+                if seq > got {
+                    assert!(seq - got <= WINDOW as u64);
+                    got = seq;
+                    send to sender: Ack::Done { got };
+                }
+            }
+        }
+        if got >= 9 { break; }
+    }
+}
+invariant short: sender.sent <= 9;
+";
+
+/// The assertion holds because the sender is never more than WINDOW ahead of the receiver, even
+/// beside mailboxes and without a hand-written lemma.
+#[test]
+fn what_a_built_in_claim_needs_beside_mailboxes_is_found_and_saved() {
+    let dir = Dir::new("mailbox_window", MAILBOX_WINDOW);
+    let (_, text) = dir.run("prove", &[]);
+    assert!(text.contains("`panic`: proved"), "{text}");
+    let proof = dir.proof().unwrap();
+    let panic = proof.split("proof panic {").nth(1).unwrap_or_default();
+    assert!(panic.contains("WINDOW") && panic.contains("wrapping_sub"), "{proof}");
+    assert!(dir.prove(&["--check"], 0).contains("is current"));
+    dir.write("m.proof", &format!("{}proof panic {{\n    fact WINDOW >= 0;\n}}\n", proof.split("proof panic {").next().unwrap()));
+    assert!(dir.prove(&["--check"], 2).contains("does not hold what `panic`"));
+    dir.write("m.dg", &MAILBOX_WINDOW.replace("seq - got <= WINDOW", "seq - got < WINDOW"));
+    let (_, text) = dir.run("prove", &[]);
+    assert!(!text.contains("`panic`: proved"), "{text}");
+}
+
 const ECHO: &str = "param N: usize = 2;
 enum Ask { Double { n: u8 } }
 enum Told { Twice { n: u16 } }

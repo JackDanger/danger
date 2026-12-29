@@ -542,9 +542,9 @@ const HEARD: usize = 2;
 pub enum Source {
     /// Every plain fact that small runs do not refute.
     Plain,
-    /// Facts worked back from where one of these claims that every program makes may fail. Nothing
-    /// is proved here.
-    Demanded(BTreeSet<Id>),
+    /// Facts worked back from where one of these claims that every program makes may fail, given
+    /// the plain facts already proved. Nothing is proved here.
+    Demanded(BTreeSet<Id>, Vec<Fact>),
     /// What a reader of a program with mailboxes takes for granted: what each process has not done
     /// yet at each place, and that a message is received once. The lemmas say the rest, and help to
     /// prove these facts only if told to.
@@ -580,7 +580,7 @@ impl Source {
     pub fn name(&self) -> &'static str {
         match self {
             Source::Plain => "with plain guesses",
-            Source::Demanded(_) => "worked back from a built-in claim",
+            Source::Demanded(..) => "worked back from a built-in claim",
             Source::Outline { .. } => "with an outline",
             Source::Given(_) => "with given facts",
             Source::Timed(_) => "with a deadline",
@@ -848,10 +848,10 @@ impl Search<'_, '_> {
                 pool.extend(facts.iter().filter(|f| builtin::fits(system, f)).cloned());
                 pool
             }
-            Source::Demanded(ids) => {
+            Source::Demanded(ids, known) => {
                 self.walk(MANY, &mut failures)?;
-                let demands = self.demands(ids, overflow)?;
-                let helpers = if demands.is_empty() { Vec::new() } else { self.directed(overflow, &failures, demands)? };
+                let demands = self.demands(ids, overflow, known)?;
+                let helpers = if demands.is_empty() { Vec::new() } else { self.directed(overflow, &failures, demands, known)? };
                 let all: Option<Vec<String>> = helpers.iter().map(|f| written::fact(&self.terms, system, &self.names, f)).collect();
                 let facts = all.map(|all| Written { all, ..Written::default() });
                 return Ok(Outcome { failures, helpers, open: BTreeSet::new(), facts, builtins: Vec::new() });
@@ -870,7 +870,7 @@ impl Search<'_, '_> {
                 if super::is_blind() {
                     failures.clear();
                 }
-                if (0..self.goals.len()).any(|g| !self.goals[g].helper && !failures.contains_key(&g)) { self.directed(overflow, &failures, Vec::new())? } else { Vec::new() }
+                if (0..self.goals.len()).any(|g| !self.goals[g].helper && !failures.contains_key(&g)) { self.directed(overflow, &failures, Vec::new(), &[])? } else { Vec::new() }
             }
         };
         let alone = matches!(plan.source, Source::Outline { helped: false });
@@ -900,7 +900,7 @@ impl Search<'_, '_> {
             }
             phase.ends("focusing");
             let names = std::mem::take(&mut self.names);
-            let broken = self.broken(&start, &cases, &alive, &proving, (plan.say != Say::Names).then_some((&names, plan.say == Say::Steps)));
+            let broken = self.broken(&start, &mut cases, (&pool, &alive, &proving), overflow, (plan.say != Say::Names).then_some((&names, plan.say == Say::Steps)));
             self.names = names;
             phase.ends("checking the claims");
             let broken = broken?;
@@ -1019,11 +1019,15 @@ impl Search<'_, '_> {
         Ok(true)
     }
 
-    fn directed(&mut self, overflow: Overflow, failures: &BTreeMap<usize, Failure>, demands: Vec<Demand>) -> Result<Vec<Fact>, Halt> {
-        let (start, mut steps) = (self.start(&[], overflow)?, self.cases(&[], overflow, false)?);
+    fn directed(&mut self, overflow: Overflow, failures: &BTreeMap<usize, Failure>, demands: Vec<Demand>, given: &[Fact]) -> Result<Vec<Fact>, Halt> {
+        let (mut start, mut steps) = (self.start(given, overflow)?, self.cases(given, overflow, false)?);
         let proving: Vec<bool> = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
-        self.discharge_flips(&mut steps, &[], &proving)?;
-        for case in &mut steps {
+        let alive = vec![true; given.len()];
+        self.discharge_flips(&mut steps, &alive, &proving)?;
+        for case in std::iter::once(&mut start).chain(&mut steps) {
+            let known: Vec<T> = case.before.iter().chain(&case.after).flatten().flatten().copied().collect();
+            case.given.extend(known);
+            case.given.extend(&case.network);
             case.given.extend(&case.flip_bounds);
         }
         self.terms.short = true;
@@ -1273,6 +1277,12 @@ impl Search<'_, '_> {
     /// The claims and the network at `pre`, read at the messages in `keys` and at those that they
     /// name in turn.
     fn assumed(&mut self, pre: &State, roots: &[T], keys: &mut Keys, at: &[T], overflow: Overflow) -> Result<Assumed, Halt> {
+        self.assumed_up_to(pre, roots, keys, at, overflow, None)
+    }
+
+    /// Like [`Search::assumed`], optionally skipping `lemma`s after `upto` so earlier lemmas do
+    /// not pay for or instantiate witnesses from later ones.
+    fn assumed_up_to(&mut self, pre: &State, roots: &[T], keys: &mut Keys, at: &[T], overflow: Overflow, upto: Option<usize>) -> Result<Assumed, Halt> {
         let system = self.system;
         let groups = system.world.mail.groups(&system.state);
         let mut known: Vec<Option<T>> = Vec::new();
@@ -1285,7 +1295,7 @@ impl Search<'_, '_> {
             members.clear();
             spilled.clear();
             for (g, goal) in self.goals.iter().enumerate() {
-                known.push(if goal.step {
+                known.push(if goal.step || upto.is_some_and(|u| g > u && goal.lemma) {
                     None
                 } else {
                     match self.heard(pre, g, at, keys, overflow) {
@@ -1326,66 +1336,79 @@ impl Search<'_, '_> {
     /// Finds for each claim what the step's hypotheses say of the messages it speaks of.
     fn focus(&mut self, cases: &mut [Case], pool: &[Fact], alive: &[bool], proving: &[bool], overflow: Overflow) -> Result<(), Halt> {
         let system = self.system;
-        let groups = system.world.mail.groups(&system.state);
         for (step, case) in system.transitions.iter().zip(cases) {
             let built = self.terms.len();
-            let mut pre = system.state.clone();
-            pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
-            let (before, after) = (watched(&mut self.terms, system, &pre), watched(&mut self.terms, system, &step.next));
             for (g, goal) in self.goals.iter().enumerate() {
-                let Chosen { skolems, partial, sought } = case.chosen[g].clone();
-                let plain = goal.helper && skolems.is_empty() && !partial && !sought;
-                let Some(says) = case.claims[g].filter(|t| !plain && proving[g] && self.terms.as_bool(*t) != Some(true)) else {
-                    case.focus.push(None);
-                    continue;
-                };
-                let mut keys = Keys::new();
-                for choice in step.arrival.iter().flat_map(|a| &a.choices) {
-                    keys.entry(group(choice.family)).or_default().push(choice.key.clone());
-                }
-                let kept = self.working_on(&pre, step.slot, &mut keys)?;
-                let mut roots = vec![says];
-                roots.extend(&step.when);
-                named(&self.terms, &groups, &roots, &mut keys);
-                let asked = keys.clone();
-                let at = self.places(&roots, &skolems);
-                let Assumed { known, members, mut network, spilled } = self.assumed(&pre, &roots, &mut keys, &at, overflow)?;
-                network.extend(kept);
-                if overflow == Overflow::Excluded {
-                    network.extend(spilled.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
-                    let partial = |g: &usize| case.chosen[*g].partial;
-                    case.presumed.extend(spilled.into_iter().filter(|(g, _)| partial(g)).map(|(_, s)| s));
-                }
-                let mut says = says;
-                if partial || sought {
-                    let mut among = self.terms.indexes(&known.iter().flatten().copied().collect::<Vec<T>>());
-                    among.extend(at.iter().chain(&members));
-                    among.sort_unstable();
-                    among.dedup();
-                    let old = (!goal.helper).then_some(&pre);
-                    let c = claim(system, &mut self.terms, (&step.next, old), goal, Reading::Claim(among), overflow, (&keys, &skolems))?;
-                    says = self.exact(c, overflow, goal, &mut case.given, &mut case.spilled);
-                }
-                let mut stated = Vec::new();
-                for (e, earlier) in self.goals[..g].iter().enumerate() {
-                    stated.push(if earlier.lemma {
-                        Some(self.heard(&step.next, e, &at, &keys, overflow)?.holds)
-                    } else {
-                        None
-                    });
-                }
-                let mut said = Vec::new();
-                for (k, fact) in pool.iter().enumerate().filter(|(k, f)| alive[*k] && f.said.is_some()) {
-                    let terms = &mut self.terms;
-                    let mut all = instances(terms, system, (&before, &pre), fact, &at, &keys).unwrap_or_default();
-                    all.extend(instances(terms, system, (&after, &step.next), fact, &at, &asked).unwrap_or_default());
-                    said.push((k, all));
-                }
-                case.focus.push(Some(Lens { keys, claim: Some(says), known, stated, said, network }));
+                let lens = if proving[g] { self.focus_one((step, case), g, (pool, alive), overflow, goal.lemma.then_some(g))? } else { None };
+                case.focus.push(lens);
             }
             self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
         }
         Ok(())
+    }
+
+    fn focus_one(
+        &mut self,
+        (step, case): (&Transition, &mut Case),
+        g: usize,
+        (pool, alive): (&[Fact], &[bool]),
+        overflow: Overflow,
+        upto: Option<usize>,
+    ) -> Result<Option<Lens>, Halt> {
+        let system = self.system;
+        let goal = &self.goals[g];
+        let Chosen { skolems, partial, sought } = case.chosen[g].clone();
+        let plain = goal.helper && skolems.is_empty() && !partial && !sought;
+        let Some(says) = case.claims[g].filter(|t| !plain && self.terms.as_bool(*t) != Some(true)) else {
+            return Ok(None);
+        };
+        let groups = system.world.mail.groups(&system.state);
+        let mut pre = system.state.clone();
+        pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
+        let (before, after) = (watched(&mut self.terms, system, &pre), watched(&mut self.terms, system, &step.next));
+        let mut keys = Keys::new();
+        for choice in step.arrival.iter().flat_map(|a| &a.choices) {
+            keys.entry(group(choice.family)).or_default().push(choice.key.clone());
+        }
+        let kept = self.working_on(&pre, step.slot, &mut keys)?;
+        let mut roots = vec![says];
+        roots.extend(&step.when);
+        named(&self.terms, &groups, &roots, &mut keys);
+        let asked = keys.clone();
+        let at = self.places(&roots, &skolems);
+        let Assumed { known, members, mut network, spilled } = self.assumed_up_to(&pre, &roots, &mut keys, &at, overflow, upto)?;
+        network.extend(kept);
+        if overflow == Overflow::Excluded {
+            network.extend(spilled.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
+            let partial = |g: &usize| case.chosen[*g].partial;
+            case.presumed.extend(spilled.into_iter().filter(|(g, _)| partial(g)).map(|(_, s)| s));
+        }
+        let mut says = says;
+        if partial || sought {
+            let mut among = self.terms.indexes(&known.iter().flatten().copied().collect::<Vec<T>>());
+            among.extend(at.iter().chain(&members));
+            among.sort_unstable();
+            among.dedup();
+            let old = (!goal.helper).then_some(&pre);
+            let c = claim(system, &mut self.terms, (&step.next, old), goal, Reading::Claim(among), overflow, (&keys, &skolems))?;
+            says = self.exact(c, overflow, goal, &mut case.given, &mut case.spilled);
+        }
+        let mut stated = Vec::new();
+        for (e, earlier) in self.goals[..g].iter().enumerate() {
+            stated.push(if earlier.lemma {
+                Some(self.heard(&step.next, e, &at, &keys, overflow)?.holds)
+            } else {
+                None
+            });
+        }
+        let mut said = Vec::new();
+        for (k, fact) in pool.iter().enumerate().filter(|(k, f)| alive[*k] && f.said.is_some()) {
+            let terms = &mut self.terms;
+            let mut all = instances(terms, system, (&before, &pre), fact, &at, &keys).unwrap_or_default();
+            all.extend(instances(terms, system, (&after, &step.next), fact, &at, &asked).unwrap_or_default());
+            said.push((k, all));
+        }
+        Ok(Some(Lens { keys, claim: Some(says), known, stated, said, network }))
     }
 
     /// What claim `g` is judged against: everything that holds before the step, the guesses after
@@ -1817,34 +1840,35 @@ impl Search<'_, '_> {
     pub fn broken(
         &mut self,
         start: &Case,
-        cases: &[Case],
-        alive: &[bool],
-        proving: &[bool],
+        cases: &mut [Case],
+        (pool, alive, proving): (&[Fact], &[bool], &[bool]),
+        overflow: Overflow,
         names: Option<(&Names, bool)>,
     ) -> Result<Vec<(usize, Failure)>, Halt> {
         let mut out: BTreeMap<usize, Failure> = BTreeMap::new();
         let mut at: BTreeMap<usize, usize> = BTreeMap::new();
         let ends: Vec<T> = self.system.start_sites.iter().filter(|s| s.kind.ends()).map(|s| s.when).collect();
         let mut z3 = self.solver()?;
-        let all: Vec<&Case> = [start].into_iter().chain(cases).collect();
         let mut asked_ahead = false;
         let first = matches!(names, Some((_, false)));
-        'all: for (n, case) in all.iter().copied().enumerate() {
+        'all: for n in 0..=cases.len() {
             if !asked_ahead && z3.missed() {
                 self.terms.settle();
+                let all: Vec<&Case> = [start].into_iter().chain(cases.iter()).collect();
                 self.ask_ahead(&ahead::Checked { all: &all, alive, proving, first }, n);
                 asked_ahead = true;
             }
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
             let mut declared = Set::default();
             let mut ready = false;
-            let settled = self.after(case, alive, proving, true);
+            let settled = self.after(if n == 0 { start } else { &cases[n - 1] }, alive, proving, true);
             let mut told = false;
-            let order = self.order(case);
+            let order = self.order(if n == 0 { start } else { &cases[n - 1] });
             // The claims that were asked about at once, and those of them that hold.
             let (mut grouped, mut sure) = (BTreeSet::new(), BTreeSet::new());
             for &g in &order {
                 let goal = &self.goals[g];
+                let case = if n == 0 { start } else { &cases[n - 1] };
                 let Some(t) = case.claims[g] else { continue };
                 if !proving[g] || goal.given || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
                     continue;
@@ -1854,9 +1878,22 @@ impl Search<'_, '_> {
                 let mut unfound = false;
                 let verdict = if case.lens(g).is_some() {
                     (ready, told) = (false, false);
-                    let lost = out.keys().copied().collect();
+                    let lost: BTreeSet<usize> = out.keys().copied().collect();
                     let others = self.against(case, g, alive, proving, &lost);
-                    let (verdict, used) = self.focused(&mut z3, case, g, &others)?;
+                    let (mut verdict, mut used) = self.focused(&mut z3, case, g, &others)?;
+                    // A lemma focused only on earlier lemmas falls back to mutual induction if needed.
+                    if verdict != Verdict::Unsat && goal.lemma && self.goals[g + 1..].iter().any(|h| h.lemma) {
+                        if let Some(step) = step {
+                            let built = self.terms.len();
+                            if let Some(wide) = self.focus_one((step, &mut cases[n - 1]), g, (pool, alive), overflow, None)? {
+                                self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
+                                cases[n - 1].focus[g] = Some(wide);
+                                let case = &cases[n - 1];
+                                let others = self.against(case, g, alive, proving, &lost);
+                                (verdict, used) = self.focused(&mut z3, case, g, &others)?;
+                            }
+                        }
+                    }
                     drop(self.rested.remove(&(n, g)));
                     self.rested.extend(used.map(|used| ((n, g), used)));
                     verdict
