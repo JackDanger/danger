@@ -357,9 +357,7 @@ fn branchy(extra: &str, claim: &str) -> String {
 
 #[test]
 fn a_case_that_z3_gives_up_on_is_split_and_its_cells_proved() {
-    // Use the same budget as the broken-cell controls below. At 100k
-    // the pinned solver now proves the whole step before splitting.
-    const WORK: u64 = 30_000;
+    const WORK: u64 = 100_000;
     let dir = Dir::new("autosplit", &branchy("", "ran: true"));
     let text = dir.prove_at(WORK, &["--cases", "--no-split"], 2);
     assert!(text.contains("`overflow` is not proved: z3 gave up on it across 1 step: `go`"), "the whole step is too much: {text}");
