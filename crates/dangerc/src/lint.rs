@@ -1,0 +1,562 @@
+//! `danger lint FILE.dg [--prod SHAPE.dg]`: the places where a program that declares a production
+//! shape still has the model's shape written into it.
+//!
+//! A model checks a protocol at small sizes (3 replicas, 8 names, 6 slots), and runs at large ones
+//! (64 replicas, 64 names, 95 slots). Each size is a shape parameter: a constant with a model value
+//! and a production bound. It is declared `shape NAME: TYPE = MODEL prod PROD;`, or given by a file
+//! of `const`s with the production values (`--prod shape_prod.dg`): a constant of the program that
+//! the file sets to another value is a shape parameter, and so is each constant computed from one.
+//! The lint then reads every `fn` that is not `#[model]` (a model's own helpers may assume its sizes)
+//! and reports:
+//!
+//! - `literal-bound`: a loop range, or a comparison with a literal, whose bound or count is the model
+//!   value of a shape parameter (or one less): `for r in 0..3` where the program says `NR` is 3 and
+//!   64 in production. A constant that is no shape parameter but has a shape's model value counts too.
+//! - `literal-cap`: a counter of a loop over a shape parameter, capped by or reduced to a literal that
+//!   is below the parameter's production bound: `k < 4` and `k & 3` in a loop over `NX`.
+//! - `sentinel`: a variable that starts at `u64::MAX` (or `!0`) and is lowered only under a
+//!   condition, then bounds a comparison: where every read it waits for fails, the bound admits
+//!   everything, as a failed listing taken for "no floor".
+//!
+//! What the lint cannot see is a status read with the wrong meaning: `status != 0` for "absent",
+//! where an error is a third value. That needs the status's values in a type (see FEATURE_REQUESTS).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::ExitCode;
+
+use crate::ast::{Only, Program};
+use crate::diag::{Error, Result};
+use crate::lexer::{Kind, Token};
+
+/// A shape parameter: its model value and its production bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shape {
+    pub name: String,
+    pub model: u64,
+    pub prod: u64,
+    /// Declared with `shape`, or given by the production file; not computed from another.
+    pub declared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub line: u32,
+    pub function: String,
+    pub rule: &'static str,
+    pub message: String,
+}
+
+/// `shape NAME: TYPE = MODEL prod PROD;` becomes `const NAME: TYPE = MODEL;`, and the production
+/// bound is kept. Returns the tokens and each name with the tokens of its bound.
+pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<(String, Vec<Token>)>)> {
+    if !tokens.iter().any(|t| t.is("shape")) {
+        return Ok((tokens, Vec::new()));
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut shapes = Vec::new();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let starts = depth == 0 && t.is("shape") && tokens.get(i + 1).is_some_and(Token::is_ident) && tokens.get(i + 2).is_some_and(|n| n.is(":"));
+        if !starts {
+            match t.text.as_str() {
+                "{" | "(" | "[" if t.kind == Kind::Punct => depth += 1,
+                "}" | ")" | "]" if t.kind == Kind::Punct => depth -= 1,
+                _ => {}
+            }
+            out.push(t.clone());
+            i += 1;
+            continue;
+        }
+        let line = t.line;
+        let name = tokens[i + 1].text.clone();
+        let end = (i..tokens.len()).find(|&k| tokens[k].is(";")).ok_or_else(|| Error::at(line, format!("`shape {name}` needs a `;`")))?;
+        let prod_at = (i..end).find(|&k| tokens[k].is("prod")).ok_or_else(|| {
+            Error::at(line, format!("`shape {name}: T = MODEL prod PROD;` gives the production bound after `prod`"))
+        })?;
+        if prod_at + 1 >= end {
+            return Err(Error::at(line, format!("`shape {name}` needs a bound after `prod`")));
+        }
+        out.push(Token { kind: Kind::Ident, text: "const".into(), line });
+        out.extend(tokens[i + 1..prod_at].iter().cloned());
+        out.push(tokens[end].clone());
+        shapes.push((name, tokens[prod_at + 1..end].to_vec()));
+        i = end + 1;
+    }
+    Ok((out, shapes))
+}
+
+/// The value of an integer literal: `3`, `4usize`, `0x1f`, `1_000_u64`.
+pub fn int_value(text: &str) -> Option<u64> {
+    let t = text.replace('_', "");
+    let (digits, radix) = match t.get(..2) {
+        Some("0x") => (&t[2..], 16),
+        Some("0b") => (&t[2..], 2),
+        Some("0o") => (&t[2..], 8),
+        _ => (&t[..], 10),
+    };
+    let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
+    let suffix = &digits[end..];
+    if !(suffix.is_empty() || ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "isize"].contains(&suffix)) {
+        return None;
+    }
+    u64::from_str_radix(&digits[..end], radix).ok()
+}
+
+/// A small evaluator of the constant expressions that sizes are written in.
+struct Eval<'a> {
+    tokens: &'a [Token],
+    at: usize,
+    env: &'a BTreeMap<String, u64>,
+}
+
+impl Eval<'_> {
+    fn of(tokens: &[Token], env: &BTreeMap<String, u64>) -> Option<u64> {
+        let mut e = Eval { tokens, at: 0, env };
+        let v = e.binary(0)?;
+        (e.at == tokens.len()).then_some(v)
+    }
+
+    fn peek(&self) -> Option<&str> {
+        self.tokens.get(self.at).map(|t| t.text.as_str())
+    }
+
+    fn binary(&mut self, level: usize) -> Option<u64> {
+        const LEVELS: &[&[&str]] = &[&["|"], &["^"], &["&"], &["<<", ">>"], &["+", "-"], &["*", "/", "%"]];
+        if level == LEVELS.len() {
+            return self.unary();
+        }
+        let mut left = self.binary(level + 1)?;
+        while let Some(op) = self.peek().filter(|op| LEVELS[level].contains(op)).map(str::to_owned) {
+            self.at += 1;
+            let right = self.binary(level + 1)?;
+            left = match op.as_str() {
+                "|" => left | right,
+                "^" => left ^ right,
+                "&" => left & right,
+                "<<" => left.checked_shl(right as u32)?,
+                ">>" => left.checked_shr(right as u32)?,
+                "+" => left.checked_add(right)?,
+                "-" => left.checked_sub(right)?,
+                "*" => left.checked_mul(right)?,
+                "/" => left.checked_div(right)?,
+                _ => left.checked_rem(right)?,
+            };
+        }
+        Some(left)
+    }
+
+    fn unary(&mut self) -> Option<u64> {
+        let t = self.tokens.get(self.at)?.clone();
+        self.at += 1;
+        let mut v = if t.is("(") {
+            let v = self.binary(0)?;
+            if self.peek() != Some(")") {
+                return None;
+            }
+            self.at += 1;
+            v
+        } else if t.is("!") {
+            !self.unary()?
+        } else if t.kind == Kind::Literal {
+            int_value(&t.text)?
+        } else if t.is_ident() && self.peek() == Some("::") {
+            self.at += 1;
+            let what = self.tokens.get(self.at)?.text.clone();
+            self.at += 1;
+            match (t.text.as_str(), what.as_str()) {
+                ("u64" | "usize", "MAX") => u64::MAX,
+                ("u32", "MAX") => u32::MAX as u64,
+                ("u16", "MAX") => u16::MAX as u64,
+                ("u8", "MAX") => u8::MAX as u64,
+                _ => return None,
+            }
+        } else if t.is_ident() {
+            *self.env.get(&t.text)?
+        } else {
+            return None;
+        };
+        while self.peek() == Some("as") {
+            self.at += 2;
+            if self.tokens.get(self.at - 1).is_some_and(|t| t.is("u32")) {
+                v &= u32::MAX as u64;
+            }
+        }
+        Some(v)
+    }
+}
+
+/// `const NAME: T = EXPR;` items of a token stream, by name.
+fn consts(tokens: &[Token]) -> Vec<(String, Vec<Token>, u32)> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    for (i, t) in tokens.iter().enumerate() {
+        match t.text.as_str() {
+            "{" | "(" | "[" if t.kind == Kind::Punct => depth += 1,
+            "}" | ")" | "]" if t.kind == Kind::Punct => depth -= 1,
+            _ => {}
+        }
+        if depth != 0 || !t.is("const") || !tokens.get(i + 1).is_some_and(Token::is_ident) || !tokens.get(i + 2).is_some_and(|c| c.is(":")) {
+            continue;
+        }
+        let Some(eq) = (i..tokens.len()).take_while(|&k| !tokens[k].is(";")).find(|&k| tokens[k].is("=")) else { continue };
+        let Some(end) = (eq..tokens.len()).find(|&k| tokens[k].is(";")) else { continue };
+        out.push((tokens[i + 1].text.clone(), tokens[eq + 1..end].to_vec(), t.line));
+    }
+    out
+}
+
+/// Every constant's value, evaluated in declaration order (and again until nothing changes, for
+/// one that names a later one), with `over` in place of the program's own values.
+fn values(items: &[(String, Vec<Token>, u32)], over: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+    let mut env: BTreeMap<String, u64> = over.clone();
+    for _ in 0..4 {
+        let before = env.len();
+        for (name, expr, _) in items {
+            if over.contains_key(name) || env.contains_key(name) {
+                continue;
+            }
+            if let Some(v) = Eval::of(expr, &env) {
+                env.insert(name.clone(), v);
+            }
+        }
+        if env.len() == before {
+            break;
+        }
+    }
+    env
+}
+
+/// The shape parameters of a program: its `shape` items, the constants that `prod` (a file of
+/// `const`s) gives other values, and every constant computed from one.
+pub fn shapes(program: &Program, tokens: &[Token], prod: Option<&[Token]>) -> Result<Vec<Shape>> {
+    let items = consts(tokens);
+    let model = values(&items, &BTreeMap::new());
+    let mut over: BTreeMap<String, u64> = BTreeMap::new();
+    let mut declared: BTreeSet<String> = BTreeSet::new();
+    for (name, bound) in &program.shapes {
+        let v = Eval::of(bound, &model).ok_or_else(|| Error::at(bound.first().map_or(0, |t| t.line), format!("`shape {name}`: its `prod` bound is no constant")))?;
+        over.insert(name.clone(), v);
+        declared.insert(name.clone());
+    }
+    if let Some(prod) = prod {
+        let theirs = consts(prod);
+        let values_there = values(&theirs, &BTreeMap::new());
+        for (name, _, _) in &theirs {
+            if let (Some(&p), Some(&m)) = (values_there.get(name), model.get(name)) {
+                if p != m && !over.contains_key(name) {
+                    over.insert(name.clone(), p);
+                    declared.insert(name.clone());
+                }
+            }
+        }
+    }
+    let prod_values = values(&items, &over);
+    let mut out: Vec<Shape> = Vec::new();
+    for (name, _, _) in &items {
+        if let (Some(&m), Some(&p)) = (model.get(name), prod_values.get(name)) {
+            if m != p {
+                out.push(Shape { name: name.clone(), model: m, prod: p, declared: declared.contains(name) });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn literal(t: &Token) -> Option<u64> {
+    (t.kind == Kind::Literal).then(|| int_value(&t.text)).flatten()
+}
+
+/// The matching closing bracket of the opening bracket at `open`.
+fn close_of(tokens: &[Token], open: usize) -> usize {
+    crate::sugar::matching_close(tokens, open).unwrap_or(tokens.len() - 1)
+}
+
+struct Linter<'a> {
+    shapes: &'a [Shape],
+    plain: BTreeMap<String, u64>,
+    function: String,
+    found: Vec<Finding>,
+}
+
+impl Linter<'_> {
+    fn report(&mut self, line: u32, rule: &'static str, message: String) {
+        if !self.found.iter().any(|f| f.line == line && f.rule == rule && f.function == self.function) {
+            self.found.push(Finding { line, function: self.function.clone(), rule, message });
+        }
+    }
+
+    /// The shapes whose model value is `v`, or one more than `v`, and that grow in production. Sizes
+    /// of 64 and more are left out: there a literal is far more often a word's width than a size.
+    fn like(&self, v: u64) -> Vec<String> {
+        if v < 2 {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self
+            .shapes
+            .iter()
+            // A model size of 64 or more reads as a word's width or an offset, which literals are.
+            .filter(|s| s.prod > s.model && s.model < 64 && (s.model == v || (s.model == v + 1 && v >= 2)))
+            .map(|s| if s.model == v { format!("`{}` ({} here, {} in production)", s.name, s.model, s.prod) } else { format!("`{} - 1` ({} here)", s.name, v) })
+            .collect();
+        names.dedup();
+        names
+    }
+
+    fn bound(&mut self, line: u32, what: &str, value: u64, count: Option<u64>) {
+        let like = self.like(value);
+        let steps = count.filter(|&c| c != value).map(|c| (c, self.like(c))).filter(|(_, l)| !l.is_empty());
+        let mut says = Vec::new();
+        if !like.is_empty() {
+            says.push(format!("{what} is the model's shape: {}", like.join(" or ")));
+        }
+        if let Some((c, steps)) = steps {
+            says.push(format!("{} its {c} steps are {}", if says.is_empty() { format!("{what} is a literal, and") } else { ";".to_string() }, steps.join(" or ")));
+        }
+        if !says.is_empty() {
+            self.report(line, "literal-bound", format!("{}. Write the shape parameter, which production makes larger", says.concat()));
+        }
+    }
+
+    /// The largest production bound of the shape parameters that `tokens` name.
+    fn grows(&self, tokens: &[Token]) -> Option<&Shape> {
+        tokens.iter().filter_map(|t| self.shapes.iter().find(|s| s.name == t.text && s.prod > s.model)).max_by_key(|s| s.prod)
+    }
+
+    fn function(&mut self, body: &[Token]) {
+        self.bounds(body);
+        self.loops(body);
+        self.sentinels(body);
+    }
+
+    /// `literal-bound`: ranges and comparisons with a literal, or a plain constant, at a shape's size.
+    fn bounds(&mut self, body: &[Token]) {
+        for (k, t) in body.iter().enumerate() {
+            if t.is("..") || t.is("..=") {
+                let inclusive = t.is("..=");
+                let Some(end) = body.get(k + 1) else { continue };
+                let start = k.checked_sub(1).and_then(|j| literal(&body[j])).filter(|_| k >= 2 && !body[k - 2].is(".")).unwrap_or(0);
+                let start = if k >= 1 && literal(&body[k - 1]).is_none() { None } else { Some(start) };
+                let value = literal(end).or_else(|| self.plain.get(&end.text).copied().filter(|_| end.is_ident()));
+                let Some(value) = value else { continue };
+                let value = value + u64::from(inclusive);
+                let count = start.and_then(|s| value.checked_sub(s));
+                let what = if end.is_ident() { format!("the range's end `{}` ({value}), a constant that is no shape parameter,", end.text) } else { format!("the range's end {value}") };
+                self.bound(end.line, &what, value, count);
+            }
+            if matches!(t.text.as_str(), "<" | "<=" | ">" | ">=") && t.kind == Kind::Punct {
+                let (lit, other) = if matches!(t.text.as_str(), "<" | "<=") { (body.get(k + 1), k.checked_sub(1).map(|j| &body[j])) } else { (k.checked_sub(1).map(|j| &body[j]), body.get(k + 1)) };
+                let (Some(lit), Some(other)) = (lit, other) else { continue };
+                // `x < 5` alone, not `x < 5 + k` or a generic `Vec<u8>`.
+                let next = if matches!(t.text.as_str(), "<" | "<=") { body.get(k + 2) } else { k.checked_sub(2).map(|j| &body[j]) };
+                if next.is_some_and(|n| matches!(n.text.as_str(), "+" | "-" | "*" | "/" | "<<" | "as" | "." | "(" | "::")) {
+                    continue;
+                }
+                if !(other.is_ident() || other.is(")") || other.is("]")) || other.is("as") {
+                    continue;
+                }
+                let value = literal(lit).or_else(|| self.plain.get(&lit.text).copied().filter(|_| lit.is_ident()));
+                let Some(value) = value else { continue };
+                let value = value + u64::from(t.is("<=") || t.is(">="));
+                let what = if lit.is_ident() { format!("the bound `{}` ({value}), a constant that is no shape parameter,", lit.text) } else { format!("the bound {}", lit.text) };
+                self.bound(lit.line, &what, value, None);
+            }
+        }
+    }
+
+    /// `literal-cap`: counters and indices of a loop over a shape parameter, capped or wrapped by a
+    /// literal below its production bound.
+    fn loops(&mut self, body: &[Token]) {
+        for (k, t) in body.iter().enumerate() {
+            if !t.is("for") {
+                continue;
+            }
+            let Some(var) = body.get(k + 1).filter(|v| v.is_ident()) else { continue };
+            let Some(open) = (k..body.len()).find(|&j| body[j].is("{")) else { continue };
+            let Some(shape) = self.grows(&body[k..open]).cloned() else { continue };
+            let close = close_of(body, open);
+            let inner = &body[open..=close];
+            let mut counters: BTreeSet<String> = BTreeSet::new();
+            counters.insert(var.text.clone());
+            for (j, c) in inner.iter().enumerate() {
+                let next = |d: usize| inner.get(j + d);
+                let increments = c.is_ident()
+                    && (next(1).is_some_and(|n| n.is("+="))
+                        || (next(1).is_some_and(|n| n.is("=")) && inner[j + 2..].iter().take_while(|n| !n.is(";")).any(|n| n.is("+"))
+                            && inner[j + 2..].iter().take_while(|n| !n.is(";")).any(|n| n.text == c.text)));
+                if increments {
+                    counters.insert(c.text.clone());
+                }
+            }
+            for (j, c) in inner.iter().enumerate() {
+                if !c.is_ident() || !counters.contains(&c.text) {
+                    continue;
+                }
+                let (Some(op), Some(lit)) = (inner.get(j + 1), inner.get(j + 2)) else { continue };
+                let Some(value) = literal(lit) else { continue };
+                let how = match op.text.as_str() {
+                    "<" => Some(("is capped at", value)),
+                    "<=" => Some(("is capped at", value + 1)),
+                    "&" if (value + 1).is_power_of_two() => Some(("wraps at", value + 1)),
+                    "%" => Some(("wraps at", value)),
+                    _ => None,
+                };
+                let Some((how, at)) = how else { continue };
+                // `n & 255` and `n < 256` hold every production size.
+                if at >= 2 && at < shape.prod && !(c.text == var.text && op.is("<")) {
+                    self.report(
+                        lit.line,
+                        "literal-cap",
+                        format!(
+                            "`{}`, which counts in a loop over `{}` ({} here, {} in production), {how} {at}: past {at} a production run loses or overwrites what the model keeps",
+                            c.text, shape.name, shape.model, shape.prod
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// `sentinel`: a bound that starts at the maximum and is lowered only under a condition.
+    fn sentinels(&mut self, body: &[Token]) {
+        let max_at = |j: usize| {
+            let t = &body[j];
+            (t.is_ident() && body.get(j + 1).is_some_and(|n| n.is("::")) && body.get(j + 2).is_some_and(|n| n.is("MAX")))
+                || (t.is("!") && body.get(j + 1).is_some_and(|n| literal(n) == Some(0)))
+        };
+        for (k, t) in body.iter().enumerate() {
+            // `let mut X: T = MAX;` or `X = MAX;`
+            if !t.is("=") || !body.get(k + 1).is_some() || !max_at(k + 1) {
+                continue;
+            }
+            // `let mut X: u64 = ..`, else `X = ..`
+            let typed = (k >= 3 && body[k - 2].is(":")).then(|| &body[k - 3]).filter(|n| n.is_ident());
+            let Some(name) = typed.or_else(|| k.checked_sub(1).map(|j| &body[j]).filter(|n| n.is_ident())) else {
+                continue;
+            };
+            let depth_at = |at: usize| body[..at].iter().filter(|t| t.is("{")).count() as i64 - body[..at].iter().filter(|t| t.is("}")).count() as i64;
+            let here = depth_at(k);
+            let later = &body[k + 1..];
+            let assigned: Vec<usize> = (0..later.len()).filter(|&j| later[j].text == name.text && later.get(j + 1).is_some_and(|n| n.is("="))).map(|j| k + 1 + j).collect();
+            let bounds = (0..later.len()).any(|j| later[j].text == name.text && j > 0 && (later[j - 1].is("<") || later[j - 1].is("<=")));
+            let guarded = !assigned.is_empty() && assigned.iter().all(|&a| depth_at(a) > here && (k..a).any(|b| body[b].is("if")));
+            if bounds && guarded {
+                self.report(
+                    name.line,
+                    "sentinel",
+                    format!(
+                        "`{}` starts at the maximum and is lowered only under a condition, then bounds a comparison: where no read it waits for succeeds (an error, an empty listing), it stays the maximum and the bound admits everything. Start from the value that is safe when nothing is known",
+                        name.text
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Every finding of the lint in a program, with the shapes it read.
+pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>) -> Result<(Vec<Shape>, Vec<Finding>)> {
+    let shapes = shapes(program, tokens, prod)?;
+    if shapes.is_empty() {
+        return Ok((shapes, Vec::new()));
+    }
+    let values = values(&consts(tokens), &BTreeMap::new());
+    let shape_names: BTreeSet<&String> = shapes.iter().map(|s| &s.name).collect();
+    let plain = values.into_iter().filter(|(name, _)| !shape_names.contains(name)).collect();
+    let mut linter = Linter { shapes: &shapes, plain, function: String::new(), found: Vec::new() };
+    for item in &program.rust_items {
+        if item.keyword != "fn" || item.only == Some(Only::Model) {
+            continue;
+        }
+        linter.function = item.name.clone().unwrap_or_default();
+        linter.function(&item.body);
+    }
+    let mut found = linter.found;
+    found.sort_by_key(|f| f.line);
+    Ok((shapes, found))
+}
+
+pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCode, String> {
+    let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let mut file = None;
+    let mut prod = None;
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--prod" => prod = Some(it.next().ok_or("--prod takes a file of the production values of the shape's constants")?.clone()),
+            "--json" | "--brief" => json = true,
+            a if a.starts_with('-') => return Err(format!("unknown option `{a}`. See `danger help lint`.")),
+            a => {
+                if file.replace(a.to_owned()).is_some() {
+                    return Err("danger lint takes one .dg file".into());
+                }
+            }
+        }
+    }
+    let file = file.ok_or("usage: danger lint FILE.dg [--prod SHAPE.dg] [--json]")?;
+    let path = Path::new(&file);
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let at = |e: Error| crate::located(&file, &text, e);
+    let tokens = crate::imports::resolve(crate::lexer::lex(&text).map_err(at)?, path).map_err(at)?;
+    let program = crate::parser::parse(tokens.clone()).map_err(at)?;
+    let (tokens, _) = expand(crate::records::expand(tokens).map_err(at)?.0).map_err(at)?;
+    let prod_tokens = match &prod {
+        Some(p) => Some(crate::lexer::lex(&std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?).map_err(|e| format!("{p}: {e}"))?),
+        None => None,
+    };
+    let (shapes, found) = lint(&program, &tokens, prod_tokens.as_deref()).map_err(at)?;
+    if shapes.is_empty() {
+        return Err(format!("{file} declares no shape parameter: write `shape NAME: u64 = MODEL prod PROD;`, or give the production values with --prod FILE"));
+    }
+    let q = crate::cli::quoted;
+    if json {
+        let shapes_json: Vec<String> = shapes.iter().map(|s| format!("{{\"name\":{},\"model\":{},\"prod\":{},\"declared\":{}}}", q(&s.name), s.model, s.prod, s.declared)).collect();
+        let found_json: Vec<String> = found
+            .iter()
+            .map(|f| format!("{{\"line\":{},\"function\":{},\"rule\":{},\"message\":{}}}", f.line, q(&f.function), q(f.rule), q(&f.message)))
+            .collect();
+        println!(
+            "{{\"version\":1,\"command\":\"lint\",\"input\":{},\"exit_code\":{},\"shapes\":[{}],\"findings\":[{}]}}",
+            q(&file),
+            u8::from(!found.is_empty()),
+            shapes_json.join(","),
+            found_json.join(",")
+        );
+    } else {
+        let declared: Vec<String> = shapes.iter().filter(|s| s.declared).map(|s| format!("{} {} (prod {})", s.name, s.model, s.prod)).collect();
+        println!("shape: {}; {} constants follow from it", declared.join(", "), shapes.iter().filter(|s| !s.declared).count());
+        for f in &found {
+            println!("{file}:{}: {} in `{}`: {}", f.line, f.rule, f.function, f.message);
+        }
+        println!("{} finding{}", found.len(), if found.len() == 1 { "" } else { "s" });
+    }
+    Ok(if found.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literals_read_as_rust_reads_them() {
+        assert_eq!(int_value("4usize"), Some(4));
+        assert_eq!(int_value("0x1f_u64"), Some(31));
+        assert_eq!(int_value("1_000"), Some(1000));
+        assert_eq!(int_value("3.5"), None);
+    }
+
+    #[test]
+    fn constants_computed_from_a_shape_are_shapes_too() {
+        let source = "const SL: usize = 6;\nconst NX: u64 = 8;\nconst OW: usize = 1 + 16 + 4 * SL;\nconst K: u64 = 3;\nfn f() {}";
+        let prod = crate::lexer::lex("const SL: usize = 95;\nconst NX: u64 = 64;").unwrap();
+        let tokens = crate::lexer::lex(source).unwrap();
+        let program = crate::parser::parse(tokens.clone()).unwrap();
+        let shapes = shapes(&program, &tokens, Some(&prod)).unwrap();
+        let ow = shapes.iter().find(|s| s.name == "OW").unwrap();
+        assert_eq!((ow.model, ow.prod, ow.declared), (41, 397, false));
+        assert!(shapes.iter().all(|s| s.name != "K"));
+    }
+}

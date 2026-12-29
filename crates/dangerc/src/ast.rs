@@ -53,6 +53,9 @@ pub struct Program {
     pub invariant_scopes: Vec<(String, InvariantScope)>,
     /// `record NAME packs TYPE { .. }` layouts. Their functions are among `rust_items` already.
     pub records: Vec<crate::records::Record>,
+    /// `shape NAME: T = MODEL prod PROD;`: each name, with the tokens of its production bound. The
+    /// constant itself is among `rust_items`.
+    pub shapes: Vec<(String, Tokens)>,
 }
 
 impl Program {

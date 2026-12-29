@@ -33,6 +33,7 @@ Work on a project
   prove      Prove a .dg model for runs of every length and save the facts it needs
   test, t    Run Rust/Go tests or compare model results with expect lines
   audit      Break a .dg model on purpose and show what its claims miss
+  lint       Find bounds a .dg model wrote at its own small size, not its shape
   emit       Write the Rust or Go (--go) generated from a .dg model
   cargo      Pass commands and options directly to Cargo
 
@@ -468,6 +469,7 @@ rustc, tree and update. Use danger help build for compiler selection.",
         "prove" => PROVE,
         "test" => TEST,
         "audit" => AUDIT,
+        "lint" => "Find the bounds a model wrote at its own small size instead of naming its shape.\n\nUsage: danger lint FILE.dg [--prod SHAPE.dg] [--json]\n\nA model runs at a small shape and production at a large one. A literal that\nhappens to equal the model's size passes every check and is wrong in\nproduction. Declare the shape:\n\n  shape NR: u64 = 3 prod 64;   // a const NR = 3 that production makes 64\n\nor give a file of the same constants with production values (--prod), and\nthe lint reports, in every function a model does not run:\n\n  literal-bound  a range's end, a count or a comparison that is a literal (or\n                 a constant that is no shape) equal to a shape, or a shape - 1\n  literal-cap    a counter or index of a loop over a shape that production\n                 grows, capped (< N) or wrapped (& N-1, % N) below production\n  sentinel       a bound that starts at MAX, is lowered only under a\n                 condition, then bounds a comparison: a failed read leaves it\n                 MAX, and the bound admits everything\n\nIt exits 1 on any finding. It cannot see what a value means: that an error\nstatus reads as absence, or that two shapes are equal only by chance.\n\n  danger lint protocol.dg --prod shape_prod.dg",
         "backends" => BACKENDS,
         "language" | "syntax" => LANGUAGE.trim_end(),
         "agents" | "agent" => &AGENTS,

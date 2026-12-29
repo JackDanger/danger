@@ -77,7 +77,7 @@ struct literal is not allowed.
 
 ```
 item        := shared | aux_item | param | variant | proc | machine | invariant | transition
-             | property | fair | spec | refines | monitor | model | expect | accept | record | rattle_item
+             | property | fair | spec | refines | monitor | model | expect | accept | record | shape | rattle_item
 
 shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
 aux_item    := "aux" IDENT ":" type "=" expr ";"
@@ -85,6 +85,7 @@ param       := "param" IDENT ":" type "=" expr ";"
 variant     := "variant" IDENT ";"
 record      := ["pub"] "record" IDENT "packs" ("u8" | "u16" | "u32" | "u64") "{" [rfield {"," rfield} [","]] "}"
 rfield      := (IDENT | "_") ":" ("u1" .. "u64" | "bool") ["at" INT]
+shape       := ["pub"] "shape" IDENT ":" type "=" expr "prod" expr ";"
 
 proc        := "proc" IDENT [index] {modifier} {clause} block
 index       := "[" IDENT "in" expr "]"
@@ -137,6 +138,7 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | `param NAME: T = V;` | A constant in native builds. In a model build it is a value fixed before the first step, which a `model` block may override. It may not appear in a type or a const generic, except as the length of a `shared`, `aux` or local array declared with it. |
 | `variant NAME;` | A `bool` that is `false` unless selected (`danger run --variant NAME`, or an `expect` list). A constant in native builds, a start-up value in model builds. |
 | `record NAME packs u64 { a: u8, b: u24, f: bool at 40 }` | The layout of a packed word, declared once. See [Records](#records). |
+| `shape NAME: T = MODEL prod PROD;` | `const NAME: T = MODEL;`, and the size production runs at, for `danger lint`. See [cli.md](cli.md#shape-lint). |
 | `proc`, `machine` | A set of threads. A machine is a proc that loops over one `receive` per state. |
 | `invariant`, `transition`, `property` | As v2. `leads_to` replaces `~>`, and `eventually always` is added. |
 | `fair weak A;`, `fair strong A;` | Fairness on a named action. |

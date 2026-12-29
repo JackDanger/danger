@@ -51,12 +51,14 @@ struct Clause {
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     let (tokens, records) = crate::records::expand(tokens)?;
+    let (tokens, shapes) = crate::lint::expand(tokens)?;
     let shared = crate::statics::as_shared(&tokens).and_then(|tokens| written(tokens).ok());
     let mut program = match shared.filter(crate::statics::stands) {
         Some(program) => program,
         None => written(tokens)?,
     };
     program.records = records;
+    program.shapes = shapes;
     Ok(program)
 }
 

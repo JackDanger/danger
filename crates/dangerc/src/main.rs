@@ -25,6 +25,7 @@ mod inline;
 mod interleave;
 mod interpret;
 mod lexer;
+mod lint;
 mod messages;
 mod model;
 mod moments;

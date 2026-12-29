@@ -313,3 +313,12 @@ Where one does not hold yet, the gap is a request below.
 - **Run variant gates side by side.** `check --gates` runs one gate after another; newengine has 55
   variants, each a separate checker run of minutes. Done when gates share one checker build and run
   on `DANGER_JOBS` lanes, with the memory of each capped.
+- **Lint what a status means.** `danger lint` finds a bound written at the model's size, but not an
+  insert that reads every failed status as "the node is absent" (`!= RS_OK` where `== RS_NONODE` is
+  meant), because no declaration says which values a status has. Done when a status is a typed enum
+  field of a record (see above) and the lint reports a comparison that folds an error into another
+  value.
+- **Tell a shape from a coincidence.** The lint matches a literal against every shape of the same
+  model size, so with `NH = CMAX = AMAX = 2` each `< 2` names all three, and sizes of 64 and up are
+  left out because they read as word widths. Done when a model can mark which shape bounds an
+  array (`[u64; NX]` read with a literal index) and the lint follows types, not values.

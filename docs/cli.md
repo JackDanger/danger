@@ -110,6 +110,26 @@ A proof gives up after 15 minutes of wall-clock time and reports the claim undec
 
 What Z3 answered is kept beside the builds, under the exact Z3 program and the exact question, so a proof after an edit asks only what the edit changed. It also keeps which attempts at a proof spent all of their work, for this `danger`, this Z3 and this program, and does not repeat them. `DANGER_PROVE_ANSWERS=off` asks everything, and `verify` asks everything and fails if an answer or such an attempt ends differently from the kept one. Several target directories can share what is kept with `DANGER_SHARED_DIR=DIR`.
 
+### Shape lint
+
+A model runs at a small shape, such as 3 replicas and 8 names, and production runs at a large one. A
+bound that was written as the model's size passes every check and fails in production. `danger lint
+FILE.dg` finds such bounds. It needs the shape: write `shape NR: u64 = 3 prod 64;`, which is
+`const NR: u64 = 3;` with the production size beside it, or pass `--prod SHAPE.dg`, a file of the same
+constants with their production values (a constant that follows from them, such as `4 + 3 * SL`, is
+worked out at both sizes). In every function that a model does not run, it reports:
+
+| Rule | Finds |
+|---|---|
+| `literal-bound` | a range's end, the count of a range, or a comparison that is a literal, or a constant that is no shape, equal to a shape's size or that size minus one |
+| `literal-cap` | a counter or the index of a loop over a shape that grows, capped (`< 5`, `<= 4`) or wrapped (`& 3`, `% 4`) below the production size |
+| `sentinel` | a bound that starts at `u64::MAX` or `!0`, is lowered only under a condition and then bounds a comparison: where no read succeeds, it admits everything |
+
+It exits 1 on any finding, 0 on none, and `--json` prints `shapes` and `findings`. Sizes of 64 and
+more are not matched, since such a literal is more often a word's width. It cannot see what a value
+means: that a failed status is read as absence, or that two shapes are equal only by chance. The six
+bugs in `crates/dangerc/tests/fixtures/shape/bugs.dg` show what it finds and what it does not.
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.
