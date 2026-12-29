@@ -68,6 +68,9 @@ impl Checker<'_> {
         if let Some(wide) = self.widen(plain, to) {
             return wide;
         }
+        if let Some(copied) = self.coerce_option_wide_ref(plain, to) {
+            return copied;
+        }
         if self.cx.unify(from, to) {
             expr
         } else if self.cx.settings().unsized_syntax
@@ -511,6 +514,38 @@ impl Checker<'_> {
             }
             return Some(inner);
         }
+        if self.cx.settings().unsized_syntax
+            && let Some((Access::Shared, from_pointee)) = self.cx.as_reference(from)
+            && self.lang_of(self.cx.resolve(from_pointee)) == Some(LangItem::RefStr)
+            && let Some((Access::Shared, to_pointee)) = self.as_reference(to)
+            && self.lang_of(self.cx.resolve(to_pointee)) == Some(LangItem::RefStr)
+        {
+            return self.call_core_ptr(span, "__str_ref_borrow", &[], expr, to);
+        }
+        if self.cx.settings().unsized_syntax
+            && let Some((Access::Shared, from_pointee)) = self.cx.as_reference(from)
+            && let Some((false, from_dst, from_elem)) =
+                self.cx.as_custom_dst_ref(self.cx.resolve(from_pointee))
+            && let Some((Access::Shared, to_pointee)) = self.as_reference(to)
+            && let Some((false, to_dst, to_elem)) =
+                self.cx.as_custom_dst_ref(self.cx.resolve(to_pointee))
+            && self.cx.may_unify(from_dst, to_dst)
+            && self.cx.may_unify(from_elem, to_elem)
+        {
+            self.expect(span, from_dst, to_dst);
+            self.expect(span, from_elem, to_elem);
+            return self.call_core_ptr(span, "__dst_ref_borrow", &[to_dst, to_elem], expr, to);
+        }
+        if let Some((false, from_dst, from_elem)) = self.cx.as_custom_dst_ref(from)
+            && let Some((Access::Shared, to_pointee)) = self.as_reference(to)
+            && let Some((false, to_dst, to_elem)) = self.cx.as_custom_dst_ref(self.cx.resolve(to_pointee))
+            && self.cx.may_unify(from_dst, to_dst)
+            && self.cx.may_unify(from_elem, to_elem)
+        {
+            self.expect(span, from_dst, to_dst);
+            self.expect(span, from_elem, to_elem);
+            return self.call_core_ptr(span, "__dst_ref_as_ref", &[to_dst, to_elem], expr, to);
+        }
         let (to_mut, to_dst, to_elem) = self.cx.as_custom_dst_ref(to)?;
         if let Some((from_mut, from_dst, from_elem)) = self.cx.as_custom_dst_ref(from) {
             if !from_mut && to_mut {
@@ -565,6 +600,35 @@ impl Checker<'_> {
             return Some(self.pointee(expr, pointee));
         }
         None
+    }
+
+    fn coerce_option_wide_ref(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if !self.cx.settings().unsized_syntax {
+            return None;
+        }
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        if self.lang_of(from) != Some(LangItem::Option)
+            || self.lang_of(to) != Some(LangItem::Option)
+        {
+            return None;
+        }
+        let from_inner = *self.cx.children(from).first()?;
+        let to_inner = *self.cx.children(to).first()?;
+        let (Access::Shared, pointee) = self.as_reference(from_inner)? else {
+            return None;
+        };
+        let is_copy_wide = matches!(
+            self.lang_of(pointee),
+            Some(LangItem::RefStr | LangItem::RefSlice)
+        ) || matches!(self.cx.as_custom_dst_ref(pointee), Some((false, _, _)));
+        if !is_copy_wide || !self.cx.may_unify(pointee, to_inner) {
+            return None;
+        }
+        self.expect(span, pointee, to_inner);
+        self.call_core_ptr(span, "__option_copy_wide", &[pointee, to_inner], expr, to)
     }
 
     /// Coercions to wide raw pointers (`*const [T]`, `*mut [T]`, `*const str`, `*const/mut dyn D`).

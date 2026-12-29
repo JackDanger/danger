@@ -11,8 +11,6 @@ use super::metadata::Package;
 /// Every patched package, with the versions whose source its patches match.
 const PATCHED: &[(&str, &[&str])] = &[
     ("half", &["2.7.1"]),
-    ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
-    ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
     ("zerovec", &["0.11.5", "0.11.6", "0.11.8", "0.11.9"]),
 ];
@@ -91,73 +89,6 @@ fn rewrite_half_zerocopy(text: String) -> String {
 
 fn patch_blocks(package: &str, mut out: String) -> String {
     match package {
-        "icu_collections" => {
-            if out.contains(" # [ repr ( C , packed ) ] # [ doc = \"[`VarULE`](zerovec::ule::VarULE) type for [`CodePointInversionList") {
-                out = out
-                    .lines()
-                    .map(|line| {
-                        if line.starts_with(" # [ repr ( C , packed ) ] # [ doc = \"[`VarULE`](zerovec::ule::VarULE) type for [`CodePointInversionListAndStringList`]") {
-                            "#[derive(Debug)] pub struct CodePointInversionListAndStringListULE;"
-                        } else if line.starts_with(" # [ repr ( C , packed ) ] # [ doc = \"[`VarULE`](zerovec::ule::VarULE) type for [`CodePointInversionList`]") {
-                            "#[derive(Debug)] pub struct CodePointInversionListULE;"
-                        } else {
-                            line
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-            if out.contains("self.str_list.binary_search(s).is_ok()") {
-                out = out.replace(
-                    "self.str_list.binary_search(s).is_ok()",
-                    "self.str_list.binary_search_by(|x| (*x).cmp(s)).is_ok()",
-                );
-            }
-        }
-        "icu_properties" => {
-            if out.contains("pub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}") {
-                out = out.replace(
-                    "#[derive(Copy, Clone, Debug, Eq, PartialEq)]\npub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}",
-                    "#[derive(Copy, Clone, Debug)]\npub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}\nimpl PartialEq for ScriptExtensionsSet<'_> {\n    fn eq(&self, other: &Self) -> bool {\n        self.values.as_ule_slice() == other.values.as_ule_slice()\n    }\n}\nimpl Eq for ScriptExtensionsSet<'_> {}",
-                );
-            }
-            if out.contains("pub extensions: VarZeroVec<'data, ZeroSlice<Script>>,") {
-                out = out
-                    .replace(
-                        "pub extensions: VarZeroVec<'data, ZeroSlice<Script>>,",
-                        "pub extensions: VarZeroVec<'data, &'static [u8]>,",
-                    )
-                    .replace(
-                        "ZeroFrom < 'zf , VarZeroVec < 'zf_inner , ZeroSlice < Script > > >> :: zero_from",
-                        "ZeroFrom < 'zf , VarZeroVec < 'zf_inner , &'static [u8] > >> :: zero_from",
-                    )
-                    .replace(
-                        "VarZeroVec < 'zf , ZeroSlice < Script > > as zerofrom ::",
-                        "VarZeroVec < 'zf , &'static [u8] > as zerofrom ::",
-                    );
-            }
-            if out.contains("self.map.get(usize::try_from(prop).ok()?)") {
-                out = out.replace(
-                    "self.map.get(usize::try_from(prop).ok()?)",
-                    "self.map.get(usize::try_from(prop).ok()?).copied()",
-                );
-            }
-            if out.contains("ZeroSlice::binary_search(self.values, x).is_ok()") {
-                out = out
-                    .replace(
-                        "let scx_first_sc = scx_val.and_then(|scx| scx.get(0));",
-                        "let scx_first_sc = scx_val.and_then(|b| unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }.first().copied().map(Script::from_unaligned));",
-                    )
-                    .replace(
-                        "            let scx_slice = ext_subarray\n                .and_then(|zslice| zslice.as_ule_slice().get(1..))\n                .unwrap_or_default();\n            ZeroSlice::from_ule_slice(scx_slice)",
-                        "            let scx_slice = ext_subarray\n                .and_then(|b| unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }.get(1..))\n                .unwrap_or_default();\n            core::slice::CustomDstRef(scx_slice, core::marker::PhantomData)",
-                    )
-                    .replace(
-                        "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            scx_val.unwrap_or_default()",
-                        "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            match scx_val {\n                Some(b) => core::slice::CustomDstRef(unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }, core::marker::PhantomData),\n                None => core::slice::CustomDstRef(&[], core::marker::PhantomData),\n            }",
-                    );
-            }
-        }
         "zerocopy" => {
             if out.contains("Zerocopy makes zero-cost memory manipulation effortless.")
                 && out.contains("pub unsafe trait FromBytes") {
@@ -497,8 +428,8 @@ mod tests {
 
     #[test]
     fn a_patch_runs_only_on_the_package_it_names() {
-        let text = "self.str_list.binary_search(s).is_ok()";
-        assert_ne!(apply("icu_collections", text), text);
+        let text = "pub struct f16(u16);";
+        assert_ne!(apply("half", text), text);
         assert_eq!(apply("serde", text), text);
     }
 
