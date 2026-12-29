@@ -5,6 +5,7 @@ mod start;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 struct Dir(PathBuf);
 
@@ -17,7 +18,16 @@ impl Dir {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String) {
-        let out = start::danger().current_dir(&self.0).env("DANGER_TARGET_DIR", self.0.join("cache")).env_remove("DANGER_SHARED_DIR").args(args).output().unwrap();
+        self.ran(&mut start::danger(), args)
+    }
+
+    /// With a runtime library of its own.
+    fn run_apart(&self, args: &[&str]) -> (i32, String) {
+        self.ran(start::danger().env("DANGER_SHARED_DIR", self.0.join("cache/shared")), args)
+    }
+
+    fn ran(&self, danger: &mut Command, args: &[&str]) -> (i32, String) {
+        let out = danger.current_dir(&self.0).env("DANGER_TARGET_DIR", self.0.join("cache")).args(args).output().unwrap();
         (out.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
@@ -126,12 +136,12 @@ fn a_checker_follows_its_source_there_and_back() {
 #[test]
 fn a_damaged_runtime_library_is_built_again() {
     let dir = Dir::new("damaged", &counters(3));
-    assert_eq!(dir.run(&["check", "m.dg"]).0, 0);
+    assert_eq!(dir.run_apart(&["check", "m.dg"]).0, 0);
     let quick = dir.0.join("cache/shared");
     let runtime = fs::read_dir(&quick).unwrap().flatten().find(|d| d.file_name().to_string_lossy().starts_with("runtime-")).unwrap();
     fs::write(runtime.path().join("libdanger_rt.rlib"), "not a library").unwrap();
     fs::write(dir.0.join("m.dg"), counters(4)).unwrap();
-    let (code, text) = dir.run(&["check", "m.dg"]);
+    let (code, text) = dir.run_apart(&["check", "m.dg"]);
     assert!(code == 0 && dir.built("quick") && !dir.built("fast"), "{text}");
 }
 
