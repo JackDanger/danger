@@ -85,7 +85,7 @@ impl Search<'_, '_> {
         }
         let broken: Vec<String> = claims.iter().map(|t| format!("(not {})", self.terms.text(*t))).collect();
         z3.send(&format!("{text}(assert (or false {}))\n", broken.join(" ")))?;
-        Ok((z3.check_alone_from(effort, from, self.meter)?, declared))
+        Ok((z3.check_step(effort, from, self.meter)?, declared))
     }
 
     /// Whether the claim follows from what is `known` and from `others`. It starts from `known`
@@ -154,7 +154,7 @@ impl Search<'_, '_> {
             let verdict = match news.take() {
                 Some(known) => {
                     self.assume(z3, &used[known..], &mut declared)?;
-                    if skolems.is_none() { z3.check_alone(effort, self.meter)? } else { z3.check_again(self.meter)? }
+                    if skolems.is_none() { z3.check_step(effort, &mut 0, self.meter)? } else { z3.check_again(self.meter)? }
                 }
                 None => {
                     let verdict;
