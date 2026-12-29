@@ -50,6 +50,7 @@ struct Clause {
 }
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
+    let (tokens, _) = crate::fresh::expand(tokens)?;
     let (tokens, codes) = crate::codes::expand(tokens)?;
     let (tokens, records) = crate::records::expand(tokens, &codes)?;
     let (tokens, shapes) = crate::lint::expand(tokens)?;

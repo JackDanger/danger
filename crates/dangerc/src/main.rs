@@ -30,6 +30,7 @@ mod coverage;
 mod verdict;
 mod codes;
 mod digest;
+mod fresh;
 mod messages;
 mod model;
 mod moments;

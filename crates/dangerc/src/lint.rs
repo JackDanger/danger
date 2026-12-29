@@ -505,6 +505,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
     let at = |e: Error| crate::located(&file, &text, e);
     let tokens = crate::imports::resolve(crate::lexer::lex(&text).map_err(at)?, path).map_err(at)?;
     let program = crate::parser::parse(tokens.clone()).map_err(at)?;
+    let (tokens, _) = crate::fresh::expand(tokens).map_err(at)?;
     let (tokens, codes) = crate::codes::expand(tokens).map_err(at)?;
     let (tokens, _) = expand(crate::records::expand(tokens, &codes).map_err(at)?.0).map_err(at)?;
     let prod_tokens = match &prod {
