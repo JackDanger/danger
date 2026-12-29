@@ -52,6 +52,7 @@ struct Clause {
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     let (tokens, records) = crate::records::expand(tokens)?;
     let (tokens, shapes) = crate::lint::expand(tokens)?;
+    let (tokens, coverages) = crate::coverage::expand(tokens)?;
     let shared = crate::statics::as_shared(&tokens).and_then(|tokens| written(tokens).ok());
     let mut program = match shared.filter(crate::statics::stands) {
         Some(program) => program,
@@ -59,6 +60,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     };
     program.records = records;
     program.shapes = shapes;
+    program.coverages = coverages;
     Ok(program)
 }
 
@@ -112,6 +114,11 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                 proc.total = total;
                 proc.may_panic = may_panic;
                 program.procs.push(proc);
+            }
+            "cover" if next_is_ident => {
+                p.expect_attrs_empty(&attrs, "cover")?;
+                p.bump();
+                program.covers.extend(p.cover()?);
             }
             "lemma" if next_is_ident => {
                 p.expect_attrs_empty(&attrs, "lemma")?;
@@ -1116,6 +1123,34 @@ impl Parser {
         Ok((arms, defers, timeout))
     }
 
+    /// `cover NAME: EXPR;`, or `cover NAME[p in A..B]: EXPR;` for one goal `NAME[k]` per `k`.
+    fn cover(&mut self) -> Result<Vec<Invariant>> {
+        let line = self.line();
+        let name = self.ident()?;
+        let mut over: Option<(String, Vec<u64>)> = None;
+        if self.eat("[") {
+            let var = self.ident()?;
+            self.expect("in")?;
+            let range = self.until(&["]"])?;
+            self.expect("]")?;
+            let values = crate::coverage::range(&range).ok_or_else(|| Error::at(line, format!("`cover {name}[{var} in ..]` takes a range of integer literals, such as `1..23`")))?;
+            over = Some((var, values));
+        }
+        self.expect(":")?;
+        let expr = quantify(&self.until(&[";"])?)?;
+        self.expect(";")?;
+        Ok(match over {
+            None => vec![Invariant { name, expr, when: Vec::new() }],
+            Some((var, values)) => values
+                .into_iter()
+                .map(|k| {
+                    let expr = expr.iter().map(|t| if t.is_ident() && t.text == var { Token { kind: Kind::Literal, text: k.to_string(), line: t.line } } else { t.clone() }).collect();
+                    Invariant { name: format!("{name}[{k}]"), expr, when: Vec::new() }
+                })
+                .collect(),
+        })
+    }
+
     fn named_predicate(&mut self) -> Result<Invariant> {
         let name = self.ident()?;
         self.expect(":")?;
@@ -1230,7 +1265,7 @@ impl Parser {
     fn spec(&mut self, line: u32) -> Result<Spec> {
         let name = self.ident()?;
         self.expect("{")?;
-        let mut spec = Spec { name, vars: Vec::new(), actions: Vec::new(), invariants: Vec::new(), lemmas: Vec::new(), properties: Vec::new(), line };
+        let mut spec = Spec { name, vars: Vec::new(), actions: Vec::new(), invariants: Vec::new(), lemmas: Vec::new(), properties: Vec::new(), covers: Vec::new(), line };
         while !self.eat("}") {
             let at = self.line();
             match self.peek_text().as_str() {
@@ -1245,6 +1280,10 @@ impl Parser {
                 "lemma" => {
                     self.bump();
                     spec.lemmas.push(self.named_predicate()?);
+                }
+                "cover" if self.tokens.get(self.at + 1).is_some_and(|t| t.is_ident()) => {
+                    self.bump();
+                    spec.covers.extend(self.cover()?);
                 }
                 "property" => {
                     self.bump();

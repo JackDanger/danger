@@ -322,3 +322,9 @@ Where one does not hold yet, the gap is a request below.
   model size, so with `NH = CMAX = AMAX = 2` each `< 2` names all three, and sizes of 64 and up are
   left out because they read as word widths. Done when a model can mark which shape bounds an
   array (`[u64; NX]` read with a literal index) and the lint follows types, not values.
+- **Run coverage jobs side by side.** `danger coverage --jobs` checks one model after another. Done
+  when jobs run on `DANGER_JOBS` lanes under a memory cap, as `ck.sh` lanes do, and a job can be
+  given its own `--max-states`.
+- **Cover goals of the prover and the MIR explorer.** `cover` goals are asked by the explorer of
+  `danger check`; the MIR explorer and `danger audit` do not ask them, and `danger prove` cannot say
+  that a goal is unreachable. Done when each answers for goals as it does for claims.

@@ -1404,7 +1404,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
         .unwrap();
     }
     out.push_str("        ]\n    }\n\n");
-    out.push_str(&antecedents_code(&program.invariants, &crate::vacuity::fixed_names(program), &view, "__State"));
+    out.push_str(&antecedents_code(&program.invariants, &program.covers, &crate::vacuity::fixed_names(program), &view, "__State"));
     out.push_str("    fn constraints() -> Vec<__Invariant<__State>> {\n        vec![\n");
     for (k, c) in constraints.iter().enumerate() {
         writeln!(out, "            __Invariant {{ name: \"constraint {k}\".to_string(), holds: Box::new(|__s: &__State| {{ {view} {} }}) }},", render(c)).unwrap();
@@ -1660,7 +1660,7 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
         .unwrap();
     }
     out.push_str("        ]\n    }\n");
-    out.push_str(&antecedents_code(&spec.invariants, fixed, &view, n));
+    out.push_str(&antecedents_code(&spec.invariants, &spec.covers, fixed, &view, n));
     out.push_str("    fn properties() -> Vec<__LeadsTo<Self::State>> {\n        let mut all = Vec::new();\n");
     let props = properties_code(&spec.properties, &view, n).replace("__is_initial(__s)", &format!("*__s == {n}::init()"));
     out.push_str(&props);
@@ -1679,8 +1679,13 @@ fn spec_code(spec: &Spec, refined: bool, fixed: &std::collections::BTreeSet<Stri
     Ok(out)
 }
 
-/// `Model::antecedents`: the guard of each claim that is an implication (see [`crate::vacuity`]).
-fn antecedents_code(claims: &[Invariant], fixed: &std::collections::BTreeSet<String>, view: &str, state: &str) -> String {
+/// `Model::antecedents`: the guard of each claim that is an implication (see [`crate::vacuity`]),
+/// and each `cover` goal, whose name starts with `\u{1e}`.
+fn antecedents_code(claims: &[Invariant], covers: &[Invariant], fixed: &std::collections::BTreeSet<String>, view: &str, state: &str) -> String {
+    let goals = covers.iter().map(|goal| {
+        let name = format!("\u{1e}{}", goal.name);
+        format!("            __Invariant {{ name: {name:?}.to_string(), holds: Box::new(|__s: &{state}| {{ {view} {} }}) }},\n", render(&goal.expr))
+    });
     let guards: Vec<String> = claims
         .iter()
         .filter_map(|claim| {
@@ -1688,6 +1693,7 @@ fn antecedents_code(claims: &[Invariant], fixed: &std::collections::BTreeSet<Str
             let name = format!("{}\u{1f}{}", claim.name, text);
             Some(format!("            __Invariant {{ name: {name:?}.to_string(), holds: Box::new(|__s: &{state}| {{ {view} {} }}) }},\n", render(&rust)))
         })
+        .chain(goals)
         .collect();
     if guards.is_empty() {
         return String::new();

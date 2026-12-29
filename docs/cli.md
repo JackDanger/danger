@@ -130,6 +130,34 @@ more are not matched, since such a literal is more often a word's width. It cann
 means: that a failed status is read as absence, or that two shapes are equal only by chance. The six
 bugs in `crates/dangerc/tests/fixtures/shape/bugs.dg` show what it finds and what it does not.
 
+### Coverage matrix
+
+A claim that holds says nothing of the steps no run took. `cover NAME: EXPR;` names a state that a
+run should reach, and `cover run[p in 1..23]: EXPR;` one goal `run[p]` for each `p`. `danger check`
+asks each goal of every state it reaches, which adds no state, and prints `COVERED: run[3]` or
+`UNCOVERED: run[3]`, and `covered` and `uncovered` in its JSON. One state is enough: a check that
+stopped early, or broke a claim, still shows what it reached, and an `UNCOVERED` goal of a search
+that did not finish may yet be reached.
+
+A `coverage` says which goals each kind of model must reach:
+
+```
+coverage faults for p in 1..23 {
+    column "0 faults": run[p] when FAULTS == 0;
+    column "1 fault": flt[p] when FAULTS >= 1;
+    names "insert", "cover (merge)", "sync";
+    optional p in [9, 10] because "not in the first release";
+    optional "0 faults" p in [7, 8] because "only after a session loss";
+}
+```
+
+`danger coverage FILE.dg --jobs JOBS [--results DIR]` checks each job, a line `MODEL` or `FILE MODEL`,
+and `--results DIR` alone reads the `danger check --json` answers kept in `DIR`. A cell holds each
+model whose `model` values make the column's `when` true and whose check reached the cell's goal. It
+prints the matrix as Markdown, or one object with `--json`, and exits 1 when a cell that is not
+`optional` is empty or a job gave no answer. `--spec`, `--variant` and the options after `--` go to
+each check.
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.

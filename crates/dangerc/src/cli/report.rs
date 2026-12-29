@@ -167,6 +167,9 @@ pub(crate) struct Outcome {
     vacuous: Vec<String>,
     /// Claims whose guard no explored state made true (`UNTRIGGERED:` lines).
     untriggered: Vec<String>,
+    /// `cover` goals that a state reached, and those none did (`COVERED: `, `UNCOVERED: `).
+    covered: Vec<String>,
+    uncovered: Vec<String>,
     /// The process exit code this run asks for.
     code: u8,
     /// `"overall":..,"claims":[..]` when the run answered for its claims.
@@ -303,6 +306,8 @@ impl Outcome {
             .lines()
             .filter_map(|line| line.strip_prefix("UNTRIGGERED: ").map(str::to_owned))
             .collect();
+        let goals = |prefix: &str| output.stdout.lines().filter_map(|line| line.strip_prefix(prefix).map(str::to_owned)).collect::<Vec<_>>();
+        let (covered, uncovered) = (goals("COVERED: "), goals("UNCOVERED: "));
         let code = match status {
             "pass" | "replayed" => 0,
             "fail" => 1,
@@ -319,6 +324,8 @@ impl Outcome {
             cut_states,
             vacuous,
             untriggered,
+            covered,
+            uncovered,
             code,
             claims: None,
         }
@@ -343,6 +350,9 @@ impl Outcome {
         }
         if !self.untriggered.is_empty() {
             json.push_str(&format!(",\"untriggered\":[{}]", list(&self.untriggered)));
+        }
+        if !self.covered.is_empty() || !self.uncovered.is_empty() {
+            json.push_str(&format!(",\"covered\":[{}],\"uncovered\":[{}]", list(&self.covered), list(&self.uncovered)));
         }
         if let Some(reason) = interrupted(output.exit_code) {
             json.push_str(&format!(",\"error\":{}", quoted(reason)));

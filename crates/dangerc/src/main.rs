@@ -26,6 +26,7 @@ mod interleave;
 mod interpret;
 mod lexer;
 mod lint;
+mod coverage;
 mod messages;
 mod model;
 mod moments;

@@ -241,7 +241,7 @@ pub fn members(program: &mut Program) {
     if single.is_empty() {
         return;
     }
-    let claims = program.invariants.iter_mut().chain(&mut program.lemmas).map(|c| &mut c.expr);
+    let claims = program.invariants.iter_mut().chain(&mut program.lemmas).chain(&mut program.covers).map(|c| &mut c.expr);
     let fields = program.refinements.iter_mut().flat_map(|r| &mut r.fields).map(|(_, e)| e);
     let formulas = program.properties.iter_mut().flat_map(|p| p.formula.parts_mut());
     for expr in claims.chain(fields).chain(formulas) {

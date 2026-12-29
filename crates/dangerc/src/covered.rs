@@ -113,7 +113,7 @@ pub(crate) fn covers(program: &Program) -> bool {
 fn uncovered(program: &Program) -> Option<String> {
     let Program {
         rust_items, not_inlined, shared, auxes, params, variants, procs, invariants, transitions, lemmas, properties, fairness, specs, refinements, monitors,
-        models, expectations: _, acceptances: _, unwinds, placed: _, fine: _, in_order: _, contracts, bindings, recoveries, invariant_scopes, records: _, shapes: _,
+        models, expectations: _, acceptances: _, unwinds, placed: _, fine: _, in_order: _, contracts, bindings, recoveries, invariant_scopes, records: _, shapes: _, covers: _, coverages: _,
     } = &program.for_model();
     let named = |found: bool, what: &str| found.then(|| what.to_owned());
     named(*unwinds, "`#![panic(unwind)]`")

@@ -169,6 +169,21 @@ pub(crate) mod words {
         }
     }
 
+    /// Each `cover` goal (named with a leading `\u{1e}`), and whether a state reached it.
+    #[inline(never)]
+    pub fn goals(goals: &[(String, String, bool)], states: usize, finished: bool) {
+        if goals.is_empty() {
+            return;
+        }
+        let reached = goals.iter().filter(|(_, _, seen)| *seen).count();
+        say!("");
+        for (goal, _, seen) in goals {
+            say!("{}: {}", if *seen { "COVERED" } else { "UNCOVERED" }, &goal['\u{1e}'.len_utf8()..]);
+        }
+        let scope = if finished { format!("all {states} states") } else { format!("the {states} states explored, not all of them") };
+        say!("cover: {reached} of {} goals reached in {scope}", goals.len());
+    }
+
     #[inline(never)]
     pub fn covered(states: usize, transitions: u64, failed: bool, cut: u64) {
         if failed {
@@ -1046,8 +1061,10 @@ pub fn check<M: Model>(name: &str, options: Options) {
                         };
                     }
                     let mut found = explorer.found.take();
-                    found.untriggered = explorer.witnessed.unseen(&explorer.antecedents).collect();
+                    let (goals, guards): (Vec<_>, Vec<_>) = explorer.witnessed.all(&explorer.antecedents).partition(|(name, _, _)| name.starts_with('\u{1e}'));
+                    found.untriggered = guards.into_iter().filter(|(_, _, seen)| !seen).map(|(claim, guard, _)| (claim, guard)).collect();
                     words::untriggered(&found.untriggered, explorer.history.len(), found.finished, options.strict_vacuity);
+                    words::goals(&goals, explorer.history.len(), found.finished);
                     (verdict, found, explorer.history.len())
                 }
             };
@@ -1400,10 +1417,11 @@ impl Witnessed {
         }
     }
 
-    fn unseen<'a, S>(&'a self, antecedents: &'a [Invariant<S>]) -> impl Iterator<Item = (String, String)> + 'a {
-        antecedents.iter().zip(&self.seen).filter(|(_, seen)| !seen.load(std::sync::atomic::Ordering::Relaxed)).map(|(guard, _)| {
+    /// Each guard or goal: the claim's name, the guard's text, and whether a state made it true.
+    fn all<'a, S>(&'a self, antecedents: &'a [Invariant<S>]) -> impl Iterator<Item = (String, String, bool)> + 'a {
+        antecedents.iter().zip(&self.seen).map(|(guard, seen)| {
             let (claim, text) = guard.name.split_once('\u{1f}').unwrap_or((&guard.name, ""));
-            (claim.to_owned(), text.to_owned())
+            (claim.to_owned(), text.to_owned(), seen.load(std::sync::atomic::Ordering::Relaxed))
         })
     }
 }

@@ -419,7 +419,7 @@ pub fn check(program: &Program) -> Result<()> {
 /// The model program with each predicate about messages as the Rust that the explorer runs.
 pub fn expand(program: &Program) -> Program {
     let mut out = program.clone();
-    for inv in out.invariants.iter_mut().chain(&mut out.lemmas) {
+    for inv in out.invariants.iter_mut().chain(&mut out.lemmas).chain(&mut out.covers) {
         inv.expr = expanded(program, &inv.expr);
     }
     for p in &mut out.properties {

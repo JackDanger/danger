@@ -56,6 +56,10 @@ pub struct Program {
     /// `shape NAME: T = MODEL prod PROD;`: each name, with the tokens of its production bound. The
     /// constant itself is among `rust_items`.
     pub shapes: Vec<(String, Tokens)>,
+    /// `cover NAME: EXPR;`: states that some run should reach. A check reports which it reached.
+    pub covers: Vec<Invariant>,
+    /// `coverage NAME for p in A..B { .. }`: which `cover` goals each kind of model must reach.
+    pub coverages: Vec<crate::coverage::Matrix>,
 }
 
 impl Program {
@@ -376,6 +380,8 @@ pub struct Spec {
     /// Helper invariants for `danger prove --spec`, which proves them with the invariants.
     pub lemmas: Vec<Invariant>,
     pub properties: Vec<Property>,
+    /// `cover NAME: EXPR;` in the spec. See [`Program::covers`].
+    pub covers: Vec<Invariant>,
     pub line: u32,
 }
 

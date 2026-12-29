@@ -77,7 +77,7 @@ struct literal is not allowed.
 
 ```
 item        := shared | aux_item | param | variant | proc | machine | invariant | transition
-             | property | fair | spec | refines | monitor | model | expect | accept | record | shape | rattle_item
+             | property | fair | spec | refines | monitor | model | expect | accept | record | shape | cover | coverage | rattle_item
 
 shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
 aux_item    := "aux" IDENT ":" type "=" expr ";"
@@ -86,6 +86,12 @@ variant     := "variant" IDENT ";"
 record      := ["pub"] "record" IDENT "packs" ("u8" | "u16" | "u32" | "u64") "{" [rfield {"," rfield} [","]] "}"
 rfield      := (IDENT | "_") ":" ("u1" .. "u64" | "bool") ["at" INT]
 shape       := ["pub"] "shape" IDENT ":" type "=" expr "prod" expr ";"
+cover       := "cover" IDENT ["[" IDENT "in" INT (".." | "..=") INT "]"] ":" expr ";"     (also in a spec)
+coverage    := "coverage" IDENT "for" IDENT "in" rows "{" {cline} "}"
+rows        := INT (".." | "..=") INT | "[" INT {"," INT} "]"
+cline       := "column" STRING ":" IDENT "[" IDENT "]" ["when" IDENT cmp INT {"&&" IDENT cmp INT}] ";"
+             | "names" STRING {"," STRING} ";"
+             | "optional" [STRING] IDENT "in" rows ["because" STRING] ";"
 
 proc        := "proc" IDENT [index] {modifier} {clause} block
 index       := "[" IDENT "in" expr "]"
@@ -139,6 +145,8 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | `variant NAME;` | A `bool` that is `false` unless selected (`danger run --variant NAME`, or an `expect` list). A constant in native builds, a start-up value in model builds. |
 | `record NAME packs u64 { a: u8, b: u24, f: bool at 40 }` | The layout of a packed word, declared once. See [Records](#records). |
 | `shape NAME: T = MODEL prod PROD;` | `const NAME: T = MODEL;`, and the size production runs at, for `danger lint`. See [cli.md](cli.md#shape-lint). |
+| `cover NAME: EXPR;`, `cover NAME[p in A..B]: EXPR;` | A state that some run should reach. `danger check` prints `COVERED` or `UNCOVERED` for each goal, and never fails on one. See [cli.md](cli.md#coverage-matrix). |
+| `coverage NAME for p in A..B { .. }` | Which goals each kind of model must reach, for `danger coverage`. |
 | `proc`, `machine` | A set of threads. A machine is a proc that loops over one `receive` per state. |
 | `invariant`, `transition`, `property` | As v2. `leads_to` replaces `~>`, and `eventually always` is added. |
 | `fair weak A;`, `fair strong A;` | Fairness on a named action. |
