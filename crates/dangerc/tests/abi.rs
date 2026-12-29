@@ -53,6 +53,7 @@ static_assert(proc_known(1) && !proc_known(2), "known");
 static_assert(SLOT_WORDS == 3 && DET_KEEP == (UINT64_C(1) << 20) && ROUNDS == 2 && !TRACE, "constants");
 static_assert(model::SLOTS == 2 && prod::SLOTS == 64, "shape");
 static_assert(model::STATE_WORDS == 7 && prod::STATE_WORDS == 1 + 3 * 64, "derived from the shape");
+static_assert(CONT_REPLICA_IDS == 2 && CONT_COUNT == table_containers.size() && table_containers[CONT_BLOCKS] == "blocks" && table_containers[2] == "replica ids", "names");
 static_assert(procs.size() == 1 && procs[0] == "worker" && functions[0] == "insert_step", "names");
 int main() {
     Reply r = reply_unpack(reply_pack(OUTCOME_DUP, 9));
@@ -79,7 +80,7 @@ fn the_rust_file_compiles_and_a_prod_file_gives_the_shape_other_values() {
     std::fs::write(
         &main,
         format!(
-            "#![allow(dead_code)]\nmod abi {{\n{text}\n}}\nfn main() {{\n    assert_eq!((abi::model::SLOT_WORDS, abi::prod::SLOT_WORDS), (3, 5));\n    assert_eq!((abi::model::STATE_WORDS, abi::prod::STATE_WORDS), (7, 1 + 5 * 64));\n    assert_eq!(abi::PROC_DROP, 4);\n    assert_eq!(abi::proc_name(1), \"MERGE\");\n    assert_eq!(abi::reply_unpack(abi::reply_pack(1, 9)).ver, 9);\n    assert_eq!(abi::PROCS, [\"worker\"]);\n}}\n"
+            "#![allow(dead_code)]\nmod abi {{\n{text}\n}}\nfn main() {{\n    assert_eq!((abi::model::SLOT_WORDS, abi::prod::SLOT_WORDS), (3, 5));\n    assert_eq!((abi::model::STATE_WORDS, abi::prod::STATE_WORDS), (7, 1 + 5 * 64));\n    assert_eq!(abi::PROC_DROP, 4);\n    assert_eq!(abi::proc_name(1), \"MERGE\");\n    assert_eq!(abi::reply_unpack(abi::reply_pack(1, 9)).ver, 9);\n    assert_eq!(abi::PROCS, [\"worker\"]);\n    assert_eq!(abi::TABLE_CONTAINERS[abi::CONT_REPLICA_IDS as usize], \"replica ids\");\n    assert_eq!(abi::CONT_COUNT, 3);\n}}\n"
         ),
     )
     .unwrap();

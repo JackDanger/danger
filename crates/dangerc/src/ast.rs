@@ -55,6 +55,8 @@ pub struct Program {
     pub records: Vec<crate::records::Record>,
     /// `codes NAME: TYPE { A = 0, .. }`: families of unique integer codes.
     pub codes: Vec<crate::codes::Codes>,
+    /// `names NAME: TYPE as PREFIX { a, b }`: ordered string tables. Their constants are among `rust_items`.
+    pub names: Vec<crate::names::Names>,
     /// `shape NAME: T = MODEL prod PROD;`: each name, with the tokens of its production bound. The
     /// constant itself is among `rust_items`.
     pub shapes: Vec<(String, Tokens)>,

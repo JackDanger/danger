@@ -507,6 +507,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
     let program = crate::parser::parse(tokens.clone()).map_err(at)?;
     let (tokens, _) = crate::fresh::expand(tokens).map_err(at)?;
     let (tokens, codes) = crate::codes::expand(tokens).map_err(at)?;
+    let (tokens, _) = crate::names::expand(tokens).map_err(at)?;
     let (tokens, _) = expand(crate::records::expand(tokens, &codes).map_err(at)?.0).map_err(at)?;
     let prod_tokens = match &prod {
         Some(p) => Some(crate::lexer::lex(&std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?).map_err(|e| format!("{p}: {e}"))?),

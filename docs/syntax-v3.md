@@ -77,7 +77,7 @@ struct literal is not allowed.
 
 ```
 item        := shared | aux_item | param | variant | proc | machine | invariant | transition
-             | property | fair | spec | refines | monitor | model | expect | accept | record | codes | fresh | shape | cover | coverage | rattle_item
+             | property | fair | spec | refines | monitor | model | expect | accept | record | codes | names | fresh | shape | cover | coverage | rattle_item
 
 shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
 aux_item    := "aux" IDENT ":" type "=" expr ";"
@@ -87,6 +87,8 @@ record      := ["pub"] "record" IDENT "packs" ("u8" | "u16" | "u32" | "u64") "{"
 rfield      := (IDENT | "_") ":" ("u1" .. "u64" ["of" IDENT] | "bool") ["at" INT]
 fresh       := "fresh" IDENT ":" type "in" (IDENT {"," IDENT} | "|" IDENT "|" expr) ["except" expr] ";"   (also in a spec; used as `fresh!(IDENT, expr)`)
 codes       := ["pub"] "codes" IDENT ":" ("u8" | "u16" | "u32" | "u64") "{" IDENT "=" INT {"," IDENT "=" INT} [","] "}"
+names       := ["pub"] "names" IDENT ":" ("u8" | "u16" | "u32" | "u64" | "usize") ["as" IDENT] "{" entry {"," entry} [","] "}"
+entry       := IDENT | STRING "as" IDENT
 shape       := ["pub"] "shape" IDENT ":" type "=" expr "prod" expr ";"
 cover       := "cover" IDENT ["[" IDENT "in" INT (".." | "..=") INT "]"] ":" expr ";"     (also in a spec)
 coverage    := "coverage" IDENT "for" IDENT "in" rows "{" {cline} "}"
@@ -148,6 +150,7 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | `record NAME packs u64 { a: u8, b: u24, f: bool at 40 }` | The layout of a packed word, declared once. See [Records](#records). |
 | `fresh Key: u64 in objs, snap except 0;` | A pool of handles: `fresh!(Key, v)` is `v`, and breaks `panic` if a place of the pool holds `v`. See [Fresh handles](#fresh-handles). |
 | `codes Rs: u64 { OK = 0, NONODE = 1, ERR = 6 }` | Named integer codes, each its own value. See [Codes](#codes). |
+| `names containers: u64 as CONT { parts, blocks }` | An ordered table of names: `CONT_PARTS = 0`, .., `CONT_COUNT`. See [Names](#names). |
 | `shape NAME: T = MODEL prod PROD;` | `const NAME: T = MODEL;`, and the size production runs at, for `danger lint`. See [cli.md](cli.md#shape-lint). |
 | `cover NAME: EXPR;`, `cover NAME[p in A..B]: EXPR;` | A state that some run should reach. `danger check` prints `COVERED` or `UNCOVERED` for each goal, and never fails on one. See [cli.md](cli.md#coverage-matrix). |
 | `coverage NAME for p in A..B { .. }` | Which goals each kind of model must reach, for `danger coverage`. |
@@ -235,8 +238,24 @@ code, for the code outside Danger (`crates/dangerc/tests/records.rs`). `danger e
 writes them with the rest of what code outside Danger must agree on: each codes family as an
 `enum class` too, every integer constant and param with its value, each constant that a `shape`
 changes in a `model` and a `prod` namespace (`--prod FILE` gives other production values, as for
-`danger lint`), the names of the processes and functions, and the records
-(`crates/dangerc/tests/abi.rs`).
+`danger lint`), the names of the processes and functions, the tables of [names](#names), and the
+records (`crates/dangerc/tests/abi.rs`).
+
+### Names
+
+A table of names in order, such as the containers of a codec, is indexed by constant in the program
+and read by string outside it. `names` declares the order once:
+
+```text
+names table_containers: u64 as CONT { parts, blocks, "replica ids" as REPLICA_IDS }
+```
+
+It stands for `const CONT_PARTS: u64 = 0;`, `CONT_BLOCKS = 1`, `CONT_REPLICA_IDS = 2` and
+`CONT_COUNT = 3`, and `danger emit --abi cpp` writes the strings beside them in the same order,
+`std::array<std::string_view, 3> table_containers = {"parts", "blocks", "replica ids"}` (in Rust,
+`TABLE_CONTAINERS: [&str; 3]`). An entry is a name, which is also its string, or a string with
+the name of its constant. Without `as PREFIX` the prefix is the table's name in upper case. A
+repeated name or string, and an entry named `count`, are refused.
 
 **Modifiers**
 - `daemon`: may block forever, and does not count as unfinished.
