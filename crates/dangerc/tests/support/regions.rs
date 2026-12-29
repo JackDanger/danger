@@ -685,7 +685,7 @@ impl State {
         match atom {
             Atom::Is(c) => self.holds(0, *c),
             Atom::Sent(said) => self.sent == *said,
-            Atom::At(p, said) => matches!(codes[*p].get(self.at[*p]), Some(Code::Here)) == *said,
+            Atom::At(p, said) => self.stands(*p, &codes[*p]) == *said,
         }
     }
 
@@ -712,6 +712,22 @@ impl State {
         }
         self.at[me] += 1;
         true
+    }
+
+    /// Whether process `p` is at its label. What a region did last belongs to the step of its release, so
+    /// from there on the process stands at whatever comes next.
+    fn stands(&self, p: usize, code: &[Code]) -> bool {
+        let mut at = self.at[p];
+        if matches!(code.get(at), Some(Code::Unlock(_) | Code::After)) {
+            for _ in code {
+                match code.get(at) {
+                    Some(Code::Unlock(_) | Code::After) => at += 1,
+                    Some(Code::Jump(to)) => at = *to,
+                    _ => break,
+                }
+            }
+        }
+        matches!(code.get(at), Some(Code::Here))
     }
 
     /// Runs up to the next step, once for each value of each choice, and adds where that `ends`.
