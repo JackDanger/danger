@@ -14,6 +14,14 @@ that reports the pinned version, and otherwise downloads the pinned
 archive from that release, checks its `.sha256` sidecar, and unpacks it
 there.
 
+When the release packages no archive for this platform and the fetch
+fails, the refusal names a recipe on its own: install z3 5.5.0, or build
+it from source — fetch
+<https://github.com/Z3Prover/z3/archive/refs/tags/z3-5.5.0.tar.gz>,
+unpack it, and run `cmake ../z3 -DCMAKE_BUILD_TYPE=Release && make -j4`
+with `../z3` the unpacked source, then point `DANGER_Z3` at a z3 5.5.0
+binary, and rerun.
+
 ```rust
 shared seq: u8 = 0;
 proc worker[i in 0..2] { fetch seq += 2; }

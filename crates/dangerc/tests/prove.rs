@@ -213,7 +213,9 @@ fn a_failed_induction_leaves_the_claim_to_the_search() {
     let text = String::from_utf8(refused.stdout).unwrap();
     assert!(refused.status.code() == Some(3) && text.contains("induction step") && !text.contains(r#""outcome":"settled""#), "{text}");
     let bare = p.cmd().env("PATH", "").args(["check", "--prove", "even.dg", "--json", "--explorer=mir"]).output().unwrap();
-    assert!(result(bare, false).contains("--prove needs z3 on PATH"));
+    let bare_text = result(bare, false);
+    assert!(bare_text.contains("--prove needs z3 on PATH"));
+    assert!(bare_text.contains("build it from source") && bare_text.contains("cmake"), "{bare_text}");
 }
 
 #[test]

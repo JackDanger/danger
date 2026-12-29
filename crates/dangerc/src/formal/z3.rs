@@ -11,6 +11,10 @@
 //!    page of this Danger version, verified against its `.sha256` sidecar,
 //!    and installed under the cache dir.
 //!
+//! When nothing ships the pinned release for this platform and the fetch
+//! fails, the refusal names how to build one from source (the Z3Prover
+//! tarball and a two-line cmake/make) and point `DANGER_Z3` at it.
+//!
 //! A run without a matching solver never ends in a panic and never falls
 //! back to a different Z3: refusing leaves the proof undone with the pin,
 //! every found version and `DANGER_Z3` named.
@@ -113,8 +117,10 @@ fn find(
     download().map_err(|why| {
         format!(
             "--prove needs z3 on PATH. Danger pins Z3 {Z3_REQUIRED_VERSION}: {}. The pinned archive \
-             could not be fetched instead: {why}. Install z3 {Z3_REQUIRED_VERSION} locally, or point \
-             DANGER_Z3 at a z3 {Z3_REQUIRED_VERSION} binary, and rerun.",
+             could not be fetched instead: {why}. Install z3 {Z3_REQUIRED_VERSION}, or build it from \
+             source: fetch https://github.com/Z3Prover/z3/archive/refs/tags/z3-{Z3_REQUIRED_VERSION}.tar.gz, \
+             unpack it, and run `cmake ../z3 -DCMAKE_BUILD_TYPE=Release && make -j4` with ../z3 the \
+             unpacked source, then point DANGER_Z3 at a z3 {Z3_REQUIRED_VERSION} binary, and rerun.",
             finds.join("; ")
         )
     })
@@ -388,6 +394,7 @@ mod tests {
         assert!(err.contains("--prove needs z3 on PATH"), "{err}");
         assert!(err.contains(Z3_REQUIRED_VERSION) && err.contains("4.12.1"), "{err}");
         assert!(err.contains("DANGER_Z3"), "{err}");
+        assert!(err.contains("build it from source") && err.contains("cmake"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -408,6 +415,11 @@ mod tests {
         assert!(err.contains(Z3_REQUIRED_VERSION), "{err}");
         assert!(err.contains("DANGER_Z3"), "{err}");
         assert!(err.contains("cannot run curl"), "{err}");
+        // The recipe a platform without a pinned artifact needs on its own.
+        assert!(
+            err.contains("https://github.com/Z3Prover/z3/archive/refs/tags/") && err.contains("cmake"),
+            "{err}"
+        );
     }
 
     #[test]
