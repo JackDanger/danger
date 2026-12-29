@@ -81,7 +81,7 @@ fn words(row: &Row) -> Option<T> {
 }
 
 /// Collects every term inside `v`.
-fn val_terms(v: &Val, out: &mut Vec<T>) {
+pub(super) fn val_terms(v: &Val, out: &mut Vec<T>) {
     match v {
         Val::Bool(t) | Val::Int { t, .. } | Val::Map(t) => out.push(*t),
         Val::Words { len, words, .. } | Val::Slice { len, words, .. } => out.extend([*len, *words]),
@@ -375,7 +375,7 @@ pub struct Claim {
     /// Those that a proof must rule out or assume away.
     pub overflows: Vec<Site>,
     /// Those after which it already says nothing.
-    spared: Vec<Site>,
+    pub spared: Vec<Site>,
     /// The arbitrary values of its quantifiers, and whether it says that something exists in a
     /// range. Those of an assumption are the ones that it says exist.
     pub skolems: Vec<T>,

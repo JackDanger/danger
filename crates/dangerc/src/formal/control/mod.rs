@@ -4,6 +4,7 @@
 //! model is a transition system ([`steps`]) and the solver certifies an inductive strengthening of
 //! the claims ([`infer`]). A construct without an exact meaning is refused by line.
 
+mod apart;
 mod beside;
 pub(super) mod cases;
 pub(crate) mod contracts;
@@ -200,6 +201,25 @@ fn both<A, B: Send>(here: impl FnOnce() -> A, there: impl FnOnce() -> B + Send) 
     })
 }
 
+/// What `each` says of all of `jobs`, one thread for each.
+fn side_by_side<J: Sync, O: Send>(jobs: &[J], each: impl Fn(&J) -> O + Sync) -> Vec<O> {
+    let proved = contracts::proved();
+    #[cfg(test)]
+    let is_blind = is_blind();
+    std::thread::scope(|scope| {
+        let (each, proved) = (&each, &proved);
+        let run = |job| {
+            scope.spawn(move || {
+                #[cfg(test)]
+                let _blind = blind(is_blind);
+                contracts::with_proved(proved, || each(job))
+            })
+        };
+        let all: Vec<_> = jobs.iter().map(run).collect();
+        all.into_iter().map(|t| t.join().unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
+    })
+}
+
 /// Whether the proof covers every run of the program.
 fn whole(c: &Certificate) -> bool {
     let free = c.params.iter().all(|(_, s)| *s == ParamScope::Every) && c.assumptions.is_empty() && c.bounds.is_empty();
@@ -359,6 +379,7 @@ enum Turn {
     Refutes(usize, String, Vec<(String, u64)>),
 }
 
+#[derive(Default)]
 struct Report {
     findings: Vec<Finding>,
     proved: bool,
@@ -369,6 +390,8 @@ struct Report {
     /// Why the proof has no such facts.
     unsaved: Option<String>,
     held: Vec<String>,
+    /// What each claim holds of these, where claims were proved apart.
+    holds: BTreeMap<String, Vec<String>>,
     /// The claims that every program makes needed facts beyond those given, or not all of those.
     more: bool,
     /// The built-in claims that a file says are open.
@@ -685,6 +708,11 @@ impl<'t, 'j> Attempts<'t, 'j> {
             !decided.iter().any(|d| d.place + 1 == place)
         });
         Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false })
+    }
+
+    /// The same for some of the goals of `all`.
+    fn with(job: &'t Job<'j>, goals: Vec<Goal<'j>>, all: &Attempts<'_, '_>) -> Self {
+        Attempts { job, goals, decided: Arc::default(), offsets: all.offsets.clone(), guard: all.guard, left: job.budget, pins: all.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false }
     }
 
     /// The same, with these goals and with the steps of `promise` counted.
@@ -1460,7 +1488,7 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         return in_order(all);
     }
     let job = all.job;
-    let bare = || Report { findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: Vec::new(), offer: None, next: None };
+    let bare = || Report { findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: Vec::new(), offer: None, next: None };
     let mut report = if all.goals.is_empty() && job.seeds.is_none_or(|s| s.facts.is_empty()) {
         bare()
     } else {
@@ -1480,9 +1508,17 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     Ok(report)
 }
 
-/// Proves the claims that take an induction: without the order of messages, which most proofs do not
-/// need, and with it if some claim is left.
+/// Proves the claims that take an induction, those that share no state apart from each other.
 fn in_order(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
+    match apart::search(all, whichever_order) {
+        Some(report) => report,
+        None => whichever_order(all),
+    }
+}
+
+/// Proves the claims without the order of messages, which most proofs do not need, and with it if
+/// some claim is left.
+fn whichever_order(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     let first = induct(all);
     let left = match &first {
         Ok(report) => !report.proved && !report.broken,
@@ -1540,7 +1576,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 }
             }
             if proved || job.search == Effort::None {
-                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, unsaved: None, held, more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None };
+                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, unsaved: None, held, holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None };
                 if proved && job.reduce.is_some() {
                     match all.kept(&tried.facts, &report.held)? {
                         Ok((facts, _)) => report.facts = Some(facts),
@@ -1702,7 +1738,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     }
     let Some((mut tried, pinned)) = best else {
         return match fallback {
-            Some(tried) => Ok(Report { findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held: Vec::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None }),
+            Some(tried) => Ok(Report { findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held: Vec::new(), holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None }),
             None => Err(Halt::Failed(refusals.join("; "))),
         };
     };
@@ -1727,6 +1763,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         facts: None,
         unsaved: None,
         held: pinned.clone(),
+        holds: BTreeMap::new(),
         fates: tried.fates,
     };
     if report.proved && job.reduce.is_some() {

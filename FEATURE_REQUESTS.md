@@ -371,9 +371,6 @@ Where one does not hold yet, the gap is a request below.
   first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
   facts between claims, and each recheck from scratch then takes a twentieth longer. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
-- **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too
-  much, go four at a time. The attempts before that still take all claims at once and share one
-  budget. Done when claims over disjoint state never share an attempt.
 - **Account for repeated solver work in directed search.** The search can reuse
   a checked local refutation and still ask Z3 to choose counterexamples. Done
   when a trace reports time and work units separately for local hits, misses

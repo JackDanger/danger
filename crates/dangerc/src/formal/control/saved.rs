@@ -299,6 +299,7 @@ impl Book {
         for block in self.blocks.iter().filter(|b| b.variants == wanted) {
             let all = seeds.get_or_insert_with(Seeds::default);
             all.held.extend(block.held.iter().cloned());
+            all.apart.entry(block.claim.clone()).or_default().extend(block.held.iter().cloned());
             all.solvers.extend(block.solver.iter().cloned());
             all.open.extend(block.open.iter().map(|held| (block.claim.clone(), held.clone())));
             all.claims.entry(block.claim.clone()).or_default().extend(block.given.iter().cloned());
@@ -342,6 +343,8 @@ pub struct Seeds {
     /// Those of them, and the properties, that the last search left open.
     pub open: Open,
     pub held: BTreeSet<String>,
+    /// What each claim holds of these.
+    pub apart: BTreeMap<String, BTreeSet<String>>,
     /// Each claim that the file has a proof of, and what it says the proof rests on.
     pub claims: BTreeMap<String, BTreeSet<String>>,
     /// The solvers that the file says checked them.

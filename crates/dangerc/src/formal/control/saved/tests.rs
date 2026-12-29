@@ -60,6 +60,14 @@ fn a_book_reads_back_as_it_was_written() {
 }
 
 /// A clause over two processes and one array cell is the widest shape that the search guesses.
+/// Claims proved apart each say what they hold, and a check holds no more than that for each.
+#[test]
+fn a_file_says_what_each_claim_holds() {
+    let seeds = Book::parse("proof first { }\nproof second { hold N; }").select(&[]).unwrap();
+    assert!(seeds.apart["first"].is_empty());
+    assert_eq!(seeds.apart["second"], seeds.held);
+}
+
 #[test]
 fn a_disjunction_over_processes_and_a_cell_survives_writing_and_proves() {
     let clause = "forall a in 0..2 { forall i in 0..4 { !(p[a].at(up) || p[a].at(\"fetch n += 1\") || p[a].done()) || i != a || cells[i] == 1 || cells[i] == 3 } }";

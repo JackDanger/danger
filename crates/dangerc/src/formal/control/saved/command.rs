@@ -1023,7 +1023,7 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
         let lemma = program.lemmas.iter().any(|l| l.name == goal.name);
         if !lemma || !mine.is_empty() {
             let given = on.get(goal.name).into_iter().flatten().cloned().collect();
-            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine, open: None, solver: Some(super::solver()) });
+            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.holds.get(goal.name).unwrap_or(&report.held).clone(), given, facts: mine, open: None, solver: Some(super::solver()) });
         }
     }
     let none = Vec::new();

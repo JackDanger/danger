@@ -1645,6 +1645,30 @@ fn two_majorities_share_a_member_whatever_the_size() {
     }
 }
 
+/// Two locks that never meet, and `more`.
+fn strangers(more: &str) -> String {
+    let lock = |word: &str, proc: &str| format!("shared {word}: u8 = 0;\nproc {proc}[i in 0..N] {{ loop {{ let got = swap {word} = 1; if got == 0 {{ label cs; store {word} = 0; }} }} }}\n");
+    let alone = |name: &str, proc: &str| format!("invariant {name}: forall i in 0..N {{ forall j in 0..N {{ i == j || !({proc}[i].at(cs) && {proc}[j].at(cs)) }} }};\n");
+    format!("{FREE}\n{}{}{}{}{more}", lock("a", "p"), lock("b", "q"), alone("first", "p"), alone("second", "q"))
+}
+
+#[test]
+fn claims_that_share_no_state_are_proved_apart() {
+    if !live_z3() {
+        return;
+    }
+    let apart = |more: &str| super::apart::names(&Job::new("test", &model(&strangers(more)), &[], BUDGET));
+    assert_eq!(apart(""), [["first"], ["second"]]);
+    assert_eq!(apart("invariant small: a <= 1;"), [vec!["first", "small"], vec!["second"]]);
+    assert!(apart("invariant both: a <= 1 && b <= 1;").is_empty(), "a claim about both");
+    assert!(apart("proc r { load a until |v| v == 1; store b = 0; }").is_empty(), "a process carries one into the other");
+    assert!(apart("invariant third: q[0].at(cs) || true by first, second;").is_empty(), "a claim names both");
+    let report = attempt(&strangers("invariant never: b == 0;"), &[]).unwrap();
+    let said: Vec<_> = report.findings.iter().take(3).map(|f| f.severity).collect();
+    assert_eq!(said, [super::super::Severity::Pass, super::super::Severity::Pass, super::super::Severity::Error], "{:?}", report.findings);
+    assert!(report.broken && !report.proved);
+}
+
 /// Voters that each send one vote, to one of two candidates that wait for a majority.
 fn ballots(body: &str, claims: &str) -> String {
     let candidate = |name: &str| format!("proc {name} mailbox<Rep> {{\n    let mut votes: usize = 0;\n    while votes <= N / 2 {{ receive {{ Rep::Yes => {{ votes += 1; }} }} }}\n    label won;\n}}\n");

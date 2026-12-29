@@ -410,6 +410,10 @@ The filter may ask where a process is, what its locals hold, and what shared wor
 say of it, such as `voted[*i]`. With a filter that asks about another process, the claim is proved
 only for a range with literal bounds. `count()` is a `usize` of 64 bits, so `as u64` keeps every value.
 
+Claims that share no state are proved apart, several at a time, each with a budget of its own. Two
+claims share state if both read a word, or if some step carries what one reads into what the other
+does. `DANGER_PROVE_TRACE=1` lists the groups.
+
 Where two filters count the same set, each step asks whether any process can pass both, or only one of
 them. If none can pass both, the two counts fit in the set together: so no two majorities are apart.
 State that no process votes twice, and that each tally is a count, and this holds for every `N`:
