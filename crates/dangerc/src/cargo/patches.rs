@@ -87,11 +87,11 @@ fn rewrite_half_zerocopy(text: String) -> String {
 }
 
 fn patch_blocks(package: &str, mut out: String) -> String {
-    match package {
-        "zerocopy" => {
-            if out.contains("Zerocopy makes zero-cost memory manipulation effortless.")
-                && out.contains("pub unsafe trait FromBytes") {
-                out = r##"#![no_std]
+    if package == "zerocopy"
+        && out.contains("Zerocopy makes zero-cost memory manipulation effortless.")
+        && out.contains("pub unsafe trait FromBytes")
+    {
+        out = r##"#![no_std]
         use core::mem;
 
         pub mod invariant {
@@ -264,10 +264,8 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 unsafe impl $(<$($tyvar),*>)? $crate::IntoBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::IntoBytes,)* {}
             };
         }
-        "##.to_string();
-            }
-        }
-        _ => {}
+        "##
+        .to_string();
     }
 
     out
