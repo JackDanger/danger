@@ -24,6 +24,7 @@ struct Wrapper {
     /// Type parameter name (`T`).
     type_param: String,
     extra_type_params: Vec<String>,
+    extra_type_params_stripped: Vec<String>,
     extra_type_param_names: Vec<String>,
     /// Lifetime bounds on `T` (e.g. `['de]` or `['static]`).
     type_lifetime_bounds: Vec<String>,
@@ -221,6 +222,8 @@ fn parse_wrapper(tokens: &Tokens, start: usize, limit: usize) -> Option<(Wrapper
         }
     }
 
+    let extra_type_params_stripped = parsed.extra_type_params_stripped?;
+
     Some((
         Wrapper {
             name,
@@ -228,6 +231,7 @@ fn parse_wrapper(tokens: &Tokens, start: usize, limit: usize) -> Option<(Wrapper
             lifetimes: parsed.lifetimes,
             type_param: parsed.type_param,
             extra_type_params: parsed.extra_type_params,
+            extra_type_params_stripped,
             extra_type_param_names: parsed.extra_type_param_names,
             type_lifetime_bounds: parsed.type_lt_bounds,
             other_where,
@@ -351,7 +355,7 @@ fn render_wrapper(text: &str, wrapper: &Wrapper) -> String {
 
     let type_params: Vec<String> = (0..wrapper.fields.len()).map(|i| format!("__DgP{i}")).collect();
     let mut item_params = type_params.clone();
-    item_params.extend(wrapper.extra_type_params.iter().cloned());
+    item_params.extend(wrapper.extra_type_params_stripped.iter().cloned());
 
     let mut inner_edits: Vec<(usize, usize, String)> = Vec::new();
     inner_edits.push((
@@ -1037,8 +1041,9 @@ fn try_rewrite_wrapper_inherent_impl(
     }
     body_out.push_str(&tokens.text[cursor..body_end]);
 
+    let extra_type_params_stripped = parsed.extra_type_params_stripped?;
     let mut new_gens = vec!["__DgP0".to_string()];
-    new_gens.extend(parsed.extra_type_params.iter().cloned());
+    new_gens.extend(extra_type_params_stripped.iter().cloned());
     let mut new_args = vec!["__DgP0".to_string()];
     new_args.extend(parsed.extra_type_param_names.iter().cloned());
     let where_str = if kept_where.is_empty() {

@@ -549,3 +549,54 @@ impl<I: DoubleEndedFallibleIterator + ?Sized> DoubleEndedFallibleIterator for Bo
     assert!(!out.contains("DoubleEndedFallibleIterator::Item"), "{out}");
     assert!(!out.contains("for Box<dyn DoubleEndedFallibleIterator"), "{out}");
 }
+
+#[test]
+fn strips_dropped_lifetime_bounds_on_extra_wrapper_type_params() {
+    let input = r#"
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+pub struct IndexedSamples<'a, S: ?Sized + 'a, T: 'a> {
+    slice: &'a S,
+    _phantom: core::marker::PhantomData<T>,
+    indices: index::IndexVecIntoIter,
+}
+
+pub struct BoundExtra<'a, S: ?Sized + 'a, T: 'a + Clone> {
+    slice: &'a S,
+    extra: T,
+}
+
+pub struct TraitLifetimeExtra<'a, S: ?Sized + 'a, T: Foo<'a>> {
+    slice: &'a S,
+    extra: T,
+}
+"#;
+    let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
+    assert!(out.contains("pub struct IndexedSamples<__DgP0, T>"), "{out}");
+    assert!(
+        out.contains("pub type __DgStr_IndexedSamples<'a, T: 'a> = IndexedSamples<&'a str, T>;"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "pub type __DgSlice_IndexedSamples<'a, __DgE: 'a, T: 'a> = IndexedSamples<&'a [__DgE], T>;"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "pub type __DgSized_IndexedSamples<'a, S: 'a, T: 'a> = IndexedSamples<&'a S, T>;"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("pub struct BoundExtra<__DgP0, T: Clone>"), "{out}");
+    assert!(
+        out.contains("pub type __DgStr_BoundExtra<'a, T: 'a + Clone> = BoundExtra<&'a str, T>;"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub struct TraitLifetimeExtra<'a, S: ?Sized + 'a, T: Foo<'a>>"),
+        "{out}"
+    );
+    assert!(!out.contains("__DgStr_TraitLifetimeExtra"), "{out}");
+}

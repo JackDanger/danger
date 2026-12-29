@@ -313,6 +313,7 @@ pub(super) struct ParsedGenerics {
     pub(super) lifetime_names: Vec<String>,
     pub(super) type_param: String,
     pub(super) extra_type_params: Vec<String>,
+    pub(super) extra_type_params_stripped: Option<Vec<String>>,
     pub(super) extra_type_param_names: Vec<String>,
     pub(super) type_lt_bounds: Vec<String>,
     pub(super) has_maybe_sized: bool,
@@ -323,6 +324,7 @@ fn parse_generics(tokens: &Tokens, from: usize, to: usize) -> Option<ParsedGener
     let mut lifetime_names = Vec::new();
     let mut type_param: Option<String> = None;
     let mut extra_type_params = Vec::new();
+    let mut extra_type_params_stripped = Some(Vec::new());
     let mut extra_type_param_names = Vec::new();
     let mut type_lt_bounds = Vec::new();
     let mut has_maybe_sized = false;
@@ -354,6 +356,12 @@ fn parse_generics(tokens: &Tokens, from: usize, to: usize) -> Option<ParsedGener
                 if raw.contains("?Sized") || raw.contains('=') {
                     return None;
                 }
+                if let Some(stripped) = &mut extra_type_params_stripped {
+                    match strip_lifetime_bounds(tokens, seg_start, seg_end, &lifetime_names) {
+                        Some(clean) => stripped.push(clean),
+                        None => extra_type_params_stripped = None,
+                    }
+                }
                 extra_type_param_names.push(tokens.spelling(seg_start).to_string());
                 extra_type_params.push(raw);
             }
@@ -366,10 +374,51 @@ fn parse_generics(tokens: &Tokens, from: usize, to: usize) -> Option<ParsedGener
         lifetime_names,
         type_param: type_param?,
         extra_type_params,
+        extra_type_params_stripped,
         extra_type_param_names,
         type_lt_bounds,
         has_maybe_sized,
     })
+}
+
+fn strip_lifetime_bounds(
+    tokens: &Tokens,
+    seg_start: usize,
+    seg_end: usize,
+    dropped_lifetimes: &[String],
+) -> Option<String> {
+    let name = tokens.spelling(seg_start);
+    if seg_start + 1 >= seg_end {
+        return Some(name.to_string());
+    }
+    if !tokens.is_punct(seg_start + 1, b':') {
+        return None;
+    }
+    let mut kept = Vec::new();
+    for (b_start, b_end) in split_top_level(tokens, seg_start + 2, seg_end, b'+') {
+        if b_start >= b_end {
+            continue;
+        }
+        if b_end == b_start + 1
+            && tokens.kind(b_start) == Some(Kind::Lifetime)
+            && dropped_lifetimes.iter().any(|lt| lt == tokens.spelling(b_start))
+        {
+            continue;
+        }
+        for idx in b_start..b_end {
+            if tokens.kind(idx) == Some(Kind::Lifetime)
+                && dropped_lifetimes.iter().any(|lt| lt == tokens.spelling(idx))
+            {
+                return None;
+            }
+        }
+        kept.push(tokens.slice(b_start, b_end - 1).trim().to_string());
+    }
+    if kept.is_empty() {
+        Some(name.to_string())
+    } else {
+        Some(format!("{name}: {}", kept.join(" + ")))
+    }
 }
 
 fn parse_where_clause(
