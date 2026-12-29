@@ -158,11 +158,11 @@ Where one does not hold yet, the gap is a request below.
   (70 B), and pl.dg `--model insert` at 270 MB for 3M (90 B; tree 39-58 B, index 20-27 B). The index
   is an open table of 8 B slots kept under 5/8 full. Done when a state costs under 48 B, as LTSmin's
   compact tree does with 8 B leaves and root numbers that are the index themselves.
-- **Expand while the search commits.** The threads expand a round of 256 states each, then wait while
-  this thread decides each step in order (`Explorer::search`). newengine merge to 2M states takes 34.9 s
-  on 1 thread, 18.8 on 2 and 12.4 on 4 (load 9 to 17 on 8 cores). Done when the next round is expanded
-  while this one is decided (the tree's tables read by the threads as it grows, which a stale read
-  survives, as `finish` looks again), and 8 threads run 6x faster than one on a quiet machine.
+- **Decide steps on more than one thread.** The threads expand states ahead of the search while it decides
+  each step in order (`Explorer::decide`), and it is now what a wide search waits for: paxos takes 25.6 s
+  on 1 thread, 9.8 on 4 and 10.0 on 8 (load 11 to 15 on 8 cores), and most of the search thread's time
+  goes to adding leaves and nodes to the tree and to looking up roots. Done when the threads do that too,
+  with the same state numbers, and 8 threads run 6x faster than one on a quiet machine.
 - **Pass a state's array by reference to a helper that only reads it.** A spec's helpers take
   `w: [u64; WN]` by value, so each call copies the state (4.4 KB on newengine): `can_turn` copies it
   for `running`, `up` and `can_fault` for every candidate step, and `memcpy` is a third of the time.
@@ -176,10 +176,10 @@ Where one does not hold yet, the gap is a request below.
   newengine drop went from about 20,000 states a second to under 1,000. Done when the tree spills to disk
   as the log does, and the threads go on reading it.
 - **Expand states on every thread without the tree.** The threads only share states that the tree keeps
-  (`Explorer::expand_from`), so a model whose state has no fixed word form (`M::rows()` is `None`: a
+  (`Explorer::share`), so a model whose state has no fixed word form (`M::rows()` is `None`: a
   `String`, a `BTreeMap`, a generic type or one of a `mod`), `DANGER_STATE_ROWS=0`, or a tree that is
   full, searches in one thread at 100% of a core. Done when a `Send` state read back by the search thread
-  is expanded by the pool too, with the same state numbers.
+  is expanded by them too, with the same state numbers.
 - **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
 - **Take `--model` after the other options.** Reported: `--model` after `--no-liveness` or `--max-states`

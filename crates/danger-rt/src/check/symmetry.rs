@@ -10,6 +10,7 @@
 use super::Model;
 use std::ops::Range;
 
+#[derive(Clone)]
 pub(super) struct Symmetry {
     pub groups: Vec<Range<usize>>,
     processes: usize,

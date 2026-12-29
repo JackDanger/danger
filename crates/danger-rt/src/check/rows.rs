@@ -307,6 +307,12 @@ pub struct Rows<S> {
     decode: fn(&[u64]) -> Option<S>,
 }
 
+impl<S> Clone for Rows<S> {
+    fn clone(&self) -> Self {
+        Rows { encode: self.encode, decode: self.decode }
+    }
+}
+
 thread_local! {
     /// Room to pack a row in, kept from one to the next.
     static PACKED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };

@@ -181,7 +181,7 @@ When every type in a model's state has a fixed word form (integers, `bool`, `cha
 tuples, `Vec`, `Option`, `Box`, `BTreeSet`, messages, and the program's own structs, enums and aliases
 of those), the generated program also writes each state as a row of 64-bit words, most of them packed
 into a byte each (`check/rows.rs`), and keeps it in a tree (`check/tree.rs`). A row is cut into 4-word
-leaves under a complete binary tree, which grows wider when a state's row outgrows it. Equal leaves and
+leaves under a tree whose nodes have four children (the root of some has two), which grows wider when a state's row outgrows it. Equal leaves and
 equal nodes are stored once, so two states are equal exactly when their roots are, and a step that
 changes a few words adds a few nodes. The fingerprint is a sum over the leaves that are not all zeros, so a step's is the
 parent's with its changed leaves taken out and put back. A table from root to state number answers
@@ -189,9 +189,10 @@ parent's with its changed leaves taken out and put back. A table from root to st
 of replayed. The log then keeps 16 bytes a state, the parent, process and choice, in chunks that never
 move, and the tree keeps its leaves and nodes in 8 MiB chunks and its tables in 64 parts, so nothing
 asks for twice its size at once. If the tree runs out of room, the log gets each state's
-fingerprints back from its tree and the search goes on as below. Threads (`DANGER_CHECK_THREADS`, one per core by default) take 256 states each per
-round. They step them, cut the rows and check the invariants, transitions and refinements, and this thread then decides each step
-in breadth-first order, so state numbers, counts and traces are the same for any number of threads.
+fingerprints back from its tree and the search goes on as below. Threads (`DANGER_CHECK_THREADS`, one per core by default) work
+ahead of the search, on up to 256 states each (`check/flow.rs`). They step them, cut the rows and check the
+invariants, transitions and refinements, and read the tree while the search thread adds to it. That thread
+decides each step in breadth-first order, and expands states itself when the next is not ready, so state numbers, counts and traces are the same for any number of threads.
 A spec's action makes all of its steps at once (`Model::steps`), so the
 threads take them from one call instead of one call each. A state with more than 4,096 steps goes on in this thread, so a search still stops at its bound or
 first failure inside one wide `choose`. `DANGER_STATE_MEMORY_MB` gives the tree half of its budget, as
