@@ -48,6 +48,7 @@ pub(crate) fn render(report: &str) -> String {
         ("danger/redundant-lemma", "Redundant lemma", "A declared lemma is not load-bearing for any proved claim."),
         ("danger/redundant-precondition", "Redundant precondition", "A function #[requires] precondition is not load-bearing for its contract proof."),
         ("danger/weak-postcondition", "Weak postcondition", "A function #[ensures] postcondition is tautological regardless of the function body."),
+        ("danger/cheat-accepted", "Weak contract accepts trivial cheat body", "A trivial constant or identity return body satisfies the function's #[requires] => #[ensures] contract."),
         ("danger/spec-drift", "Protected specification weakened", "A protected claim, lemma, expect, or accept was weakened or removed relative to the git baseline."),
         ("danger/model-warning", "Model warning", "A model-level soundness or vacuity warning."),
         ("danger/proof-error", "Proof or audit error", "A proof obligation or static AnTT proof audit failed."),
@@ -209,6 +210,20 @@ fn collect(node: &Json, fallback_file: Option<&str>, out: &mut Summary) {
                 message: format!("contract `{fn_name}` ({expr}): {reason}"),
                 file: file.map(str::to_owned),
                 line: line_of(contract.get("line")),
+            });
+        }
+    }
+
+    for ch in node.get("cheats").array() {
+        if ch.get("status").str() == Some("cheat_accepted") && ch.get("accepted").is_null() {
+            let fn_name = ch.get("function").str().unwrap_or("fn");
+            let reason = ch.get("reason").str().unwrap_or("trivial cheat body satisfies contract");
+            out.results.push(ResultItem {
+                rule: "danger/cheat-accepted",
+                level: "warning",
+                message: format!("weak contract `{fn_name}` (cheat_accepted): {reason}"),
+                file: file.map(str::to_owned),
+                line: line_of(ch.get("line")),
             });
         }
     }

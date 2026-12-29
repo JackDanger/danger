@@ -887,6 +887,231 @@ fn is_tautological_ensures(
     matches!(ask_sat(eval.terms, z3, &[pre], Some(violated), &param_leaves, &[], &meter), Ok(Verdict::Unsat)).then_some(true)
 }
 
+/// Result of probing trivial adversarial "cheat" bodies against a contracted function.
+#[derive(Debug, Clone)]
+pub(crate) struct CheatProbeResult {
+    pub fn_name: String,
+    pub line: u32,
+    pub ensures_exprs: Vec<String>,
+    /// Trivial cheat bodies (e.g. `"return 0"`, `"return x"`) that satisfy `#[requires] => #[ensures]`
+    /// while being semantically distinct from the actual function body.
+    pub accepted_cheats: Vec<String>,
+    pub tested_candidates: usize,
+}
+
+fn val_eq(terms: &mut Terms, a: &Val, b: &Val) -> Option<T> {
+    match (a, b) {
+        (Val::Bool(x), Val::Bool(y)) => Some(terms.eq(*x, *y)),
+        (Val::Int { t: x, .. }, Val::Int { t: y, .. }) => Some(terms.eq(*x, *y)),
+        (
+            Val::Option { some: sa, inner: ia },
+            Val::Option { some: sb, inner: ib },
+        ) => {
+            let same_tag = terms.eq(*sa, *sb);
+            let inner_eq = val_eq(terms, ia, ib)?;
+            let not_sa = terms.not(*sa);
+            let both_none_or_inner = terms.or(&[not_sa, inner_eq]);
+            Some(terms.and(&[same_tag, both_none_or_inner]))
+        }
+        _ => None,
+    }
+}
+
+fn body_is_trivial_literal(program: &Program, fn_name: &str, cheat_expr: &str) -> bool {
+    let Some(item) = program
+        .rust_items
+        .iter()
+        .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(fn_name))
+    else {
+        return false;
+    };
+    let Some(open) = item.body.iter().position(|t| t.is("{")) else {
+        return false;
+    };
+    let inner = &item.body[open + 1..item.body.len().saturating_sub(1)];
+    let rendered = render(inner);
+    let trimmed = rendered.trim().trim_end_matches(';').trim();
+    trimmed == cheat_expr || trimmed == format!("return {cheat_expr}")
+}
+
+/// Probes trivial constant and identity "cheat" return bodies against every contracted function's
+/// `#[requires] => #[ensures]` specification in Z3.
+pub(crate) fn probe_cheats(program: &Program, selected: &[String]) -> Vec<CheatProbeResult> {
+    let contracted = ordered_contracted_fns(program);
+    if contracted.is_empty() {
+        return Vec::new();
+    }
+    let guard = Instant::now() + solver::hang_guard();
+    let Ok(mut z3) = Solver::start(guard) else {
+        return Vec::new();
+    };
+    let proved = BTreeSet::new();
+    let mut out = Vec::new();
+
+    for (fn_name, fn_line) in contracted {
+        let mut terms = Terms::default();
+        let world = populate_world(program, selected, &proved, &mut terms);
+        let Some(f) = world.functions.get(&fn_name) else {
+            continue;
+        };
+        if f.contract.ensures.is_empty() {
+            continue;
+        }
+        let ensures_exprs: Vec<String> = f.contract.ensures.iter().map(|e| render(&e.expr)).collect();
+
+        let mut eval = Eval::new(&world, &mut terms, State::default());
+        let mut param_scope = BTreeMap::new();
+        let mut param_leaves = Vec::new();
+        let mut supported = true;
+        for (p, by_ref, ty) in &f.params {
+            if *by_ref || matches!(ty, Ty::Unknown(_)) {
+                supported = false;
+                break;
+            }
+            let val = eval.fresh(ty, p);
+            collect_leaves(p, &val, eval.terms, &mut param_leaves);
+            param_scope.insert(p.clone(), val);
+        }
+        if !supported {
+            continue;
+        }
+
+        let mut req_terms = Vec::new();
+        for r in &f.contract.requires {
+            let Ok(t) = eval.eval_clause_bool(&r.expr, param_scope.clone(), r.line) else {
+                supported = false;
+                break;
+            };
+            req_terms.push(t);
+        }
+        if !supported {
+            continue;
+        }
+        let pre = if req_terms.is_empty() {
+            eval.terms.bool(true)
+        } else {
+            eval.terms.and(&req_terms)
+        };
+        let _ = std::mem::take(&mut eval.sites);
+
+        let meter = Meter::new(solver::scale(FN_WORK / 4), guard);
+        // Skip functions with unsatisfiable preconditions (already flagged as vacuous).
+        if !matches!(ask_sat(eval.terms, &mut z3, &[pre], None, &param_leaves, &[], &meter), Ok(Verdict::Sat)) {
+            continue;
+        }
+
+        // Try evaluating the real body so we can filter out cheats that are semantically identical to it.
+        eval.active_contract = Some(ActiveContract {
+            name: fn_name.clone(),
+            entry_measures: Vec::new(),
+        });
+        eval.path.push(pre);
+        let actual_ret = eval.eval_fn_body(f, param_scope.clone(), fn_line).ok();
+        let body_facts = std::mem::take(&mut eval.facts);
+        eval.active_contract = None;
+        eval.path.clear();
+        eval.sites.clear();
+        eval.call_obligations.clear();
+
+        let mut body_assumptions = vec![pre];
+        body_assumptions.extend(body_facts);
+
+        // Build candidate trivial cheat bodies matching `f.result`.
+        let mut candidates: Vec<(String, String, Val)> = Vec::new();
+        match &f.result {
+            Ty::Int(width, is_signed) => {
+                candidates.push(("return 0".into(), "0".into(), Val::Int { signed: *is_signed, t: eval.terms.bv(*width, 0) }));
+                candidates.push(("return 1".into(), "1".into(), Val::Int { signed: *is_signed, t: eval.terms.bv(*width, 1) }));
+                if *is_signed {
+                    candidates.push(("return -1".into(), "-1".into(), Val::Int { signed: true, t: eval.terms.bv(*width, u64::MAX) }));
+                }
+            }
+            Ty::Bool => {
+                candidates.push(("return false".into(), "false".into(), Val::Bool(eval.terms.bool(false))));
+                candidates.push(("return true".into(), "true".into(), Val::Bool(eval.terms.bool(true))));
+            }
+            Ty::Option(inner_ty) => {
+                let inner = eval.fresh(inner_ty, "__cheat_none");
+                candidates.push((
+                    "return None".into(),
+                    "None".into(),
+                    Val::Option {
+                        some: eval.terms.bool(false),
+                        inner: Box::new(inner),
+                    },
+                ));
+            }
+            _ => {}
+        }
+        for (p_name, by_ref, p_ty) in &f.params {
+            if !by_ref && p_ty == &f.result {
+                if let Some(p_val) = param_scope.get(p_name).cloned() {
+                    candidates.push((format!("return {p_name}"), p_name.clone(), p_val));
+                }
+            }
+        }
+
+        let tested_candidates = candidates.len();
+        let mut accepted_cheats = Vec::new();
+
+        for (label, raw_expr, cheat_val) in candidates {
+            let mut ens_terms = Vec::new();
+            let mut ok_eval = true;
+            for ens in &f.contract.ensures {
+                let mut ens_scope = param_scope.clone();
+                ens_scope.insert(ens.ret.clone(), cheat_val.clone());
+                match eval.eval_clause_bool(&ens.expr, ens_scope, ens.line) {
+                    Ok(t) => ens_terms.push(t),
+                    Err(_) => {
+                        ok_eval = false;
+                        break;
+                    }
+                }
+            }
+            if !ok_eval || ens_terms.is_empty() {
+                continue;
+            }
+            let all_ens = eval.terms.and(&ens_terms);
+            let violated = eval.terms.not(all_ens);
+            // Does `pre => all_ens(cheat_val)` hold for all inputs?
+            if !matches!(
+                ask_sat(eval.terms, &mut z3, &[pre], Some(violated), &param_leaves, &[], &meter),
+                Ok(Verdict::Unsat)
+            ) {
+                continue;
+            }
+
+            // Confirm the cheat body is semantically distinct from the actual function body.
+            let is_distinct = match &actual_ret {
+                Some(act) => match val_eq(eval.terms, act, &cheat_val) {
+                    Some(eq_t) => {
+                        let diff = eval.terms.not(eq_t);
+                        matches!(
+                            ask_sat(eval.terms, &mut z3, &body_assumptions, Some(diff), &param_leaves, &[], &meter),
+                            Ok(Verdict::Sat)
+                        )
+                    }
+                    None => !body_is_trivial_literal(program, &fn_name, &raw_expr),
+                },
+                None => !body_is_trivial_literal(program, &fn_name, &raw_expr),
+            };
+            if is_distinct {
+                accepted_cheats.push(label);
+            }
+        }
+
+        out.push(CheatProbeResult {
+            fn_name,
+            line: fn_line,
+            ensures_exprs,
+            accepted_cheats,
+            tested_candidates,
+        });
+    }
+
+    out
+}
+
 /// Blanks out `#[requires(...)]`, `#[ensures(...)]`, `#[decreases(...)]`, and `#[antt_proof(...)]`
 /// attributes from raw Rust source text while preserving exact line numbers. Returns `None` if no
 /// such attributes exist.

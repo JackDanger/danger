@@ -1,9 +1,11 @@
 //! User-facing commands that do not need to compile an input project.
+pub(crate) mod bisect;
 pub(crate) mod brief;
 mod completions;
 mod doctor;
 pub(crate) mod examples;
 mod help;
+pub(crate) mod lockfile;
 pub(crate) mod projects;
 pub(crate) mod receipt;
 pub(crate) mod sarif;
@@ -238,6 +240,8 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         "lint" => return crate::lint::run(options).map(Some),
         "coverage" => return crate::coverage::run(options).map(Some),
         "digest" => return crate::digest::run(options).map(Some),
+        "lock" => return lockfile::run(options).map(Some),
+        "bisect" => return bisect::run(options).map(Some),
         "validate-arm64" => return crate::arm64_validate::run(options).map(Some),
         "replay" => return crate::trace_replay::run(options).map(Some),
         "demo" => match options {

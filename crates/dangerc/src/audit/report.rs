@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+use super::cheat::CheatStatus;
 use super::lemmas::LemmaStatus;
 use super::{Audit, Audited, Finding, Request, Status, Suggestion, Taken};
 use crate::cli::quoted;
@@ -28,6 +29,7 @@ fn verdict(audit: &Audit) -> (&'static str, u8) {
         || audit.remarks.iter().any(|r| r.accepted.is_none())
         || audit.lemmas.iter().any(|l| l.status == LemmaStatus::Redundant && l.accepted.is_none())
         || audit.contracts.iter().any(|c| matches!(c.status, ContractAuditStatus::Redundant | ContractAuditStatus::Tautological))
+        || audit.cheats.iter().any(|c| c.status == CheatStatus::CheatAccepted && c.accepted.is_none())
     {
         ("weak", 2)
     } else if open(Status::Undecided) {
@@ -155,10 +157,12 @@ pub fn print(request: &Request, audit: &Audit) -> ExitCode {
     let (outcome, code) = verdict(audit);
     if let Some(receipt_path) = &request.receipt {
         let settled = audit.findings.iter().filter(|f| !is_gap(f) && f.status != Status::Undecided).count()
-            + audit.lemmas.iter().filter(|l| l.status == LemmaStatus::LoadBearing).count();
+            + audit.lemmas.iter().filter(|l| l.status == LemmaStatus::LoadBearing).count()
+            + audit.cheats.iter().filter(|c| c.status == CheatStatus::Rejected).count();
         let open = audit.findings.iter().filter(|f| is_gap(f) || (f.status == Status::Undecided && f.accepted.is_none())).count()
             + audit.remarks.iter().filter(|r| r.accepted.is_none()).count()
-            + audit.lemmas.iter().filter(|l| l.status == LemmaStatus::Redundant && l.accepted.is_none()).count();
+            + audit.lemmas.iter().filter(|l| l.status == LemmaStatus::Redundant && l.accepted.is_none()).count()
+            + audit.cheats.iter().filter(|c| c.status == CheatStatus::CheatAccepted && c.accepted.is_none()).count();
         let broken = usize::from(matches!(audit.stopped.as_ref().map(|(h, _, _)| h.as_str()), Some("broken")));
         let claims = audit
             .lemmas
@@ -363,6 +367,26 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
             c.fn_name, c.line, c.expr, c.reason, c.fn_name
         );
     }
+    for ch in audit.cheats.iter().filter(|c| c.status == CheatStatus::CheatAccepted && c.accepted.is_none()) {
+        println!(
+            "\nWeak contract (cheat_accepted for `{}`):\n  {file}:{}: {}\n  next: strengthen `#[ensures]` on `{}` to rule out {} (or write `accept cheat_{}: \"REASON\";`)",
+            ch.fn_name,
+            ch.line,
+            ch.reason,
+            ch.fn_name,
+            ch.cheats.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "),
+            ch.fn_name,
+        );
+    }
+    for ch in audit.cheats.iter().filter(|c| c.status == CheatStatus::CheatAccepted && c.accepted.is_some()) {
+        println!(
+            "\naccepted  cheat_{}  {file}:{}: {}\n  because {}",
+            ch.fn_name,
+            ch.line,
+            ch.reason,
+            ch.accepted.as_deref().unwrap_or_default()
+        );
+    }
     for f in audit.findings.iter().filter(|f| f.accepted.is_some()) {
         println!("\naccepted  {}  {file}:{}: {}\n  because {}", f.made.id, f.made.line, f.made.what, f.accepted.as_deref().unwrap_or_default());
     }
@@ -521,11 +545,36 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
             )
         })
         .collect();
+    let cheats = audit
+        .cheats
+        .iter()
+        .map(|ch| {
+            let next = (ch.status == CheatStatus::CheatAccepted && ch.accepted.is_none()).then(|| {
+                format!(
+                    "strengthen `#[ensures]` on `{}` to rule out {}",
+                    ch.fn_name,
+                    ch.cheats.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")
+                )
+            });
+            format!(
+                "{{\"function\":{},\"line\":{},\"status\":\"{}\",\"cheats\":{},\"ensures\":{},\"tested\":{},\"reason\":{},\"accepted\":{},\"next\":{}}}",
+                quoted(&ch.fn_name),
+                ch.line,
+                ch.status.as_str(),
+                list(ch.cheats.iter().map(|s| quoted(s)).collect()),
+                list(ch.ensures.iter().map(|s| quoted(s)).collect()),
+                ch.tested,
+                quoted(&ch.reason),
+                text(&ch.accepted),
+                text(&next),
+            )
+        })
+        .collect();
     let stopped = audit.stopped.as_ref().map_or("null".to_string(), |(how, claim, why)| {
         format!("{{\"status\":{},\"claim\":{},\"reason\":{},\"next\":{}}}", quoted(how), quoted(claim), quoted(why), quoted(&format!("run `{}` and fix that first", command(request, audit, "check"))))
     });
     format!(
-        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"lemmas\":{},\"contracts\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
+        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"lemmas\":{},\"contracts\":{},\"cheats\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
         quoted(&request.file.to_string_lossy()),
         list(audit.variants.iter().map(|v| quoted(v)).collect()),
         text(&audit.model),
@@ -535,6 +584,7 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         list(remarks),
         list(lemmas),
         list(contracts),
+        list(cheats),
         list(audit.stale.iter().map(|(id, line, why)| format!("{{\"id\":{},\"line\":{line},\"reason\":{}}}", quoted(id), quoted(why))).collect()),
         audit.build_seconds + audit.run_seconds,
     )

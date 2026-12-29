@@ -460,3 +460,19 @@ Where one does not hold yet, the gap is a request below.
 - **Shipped too:** a slice by what ran (`danger check --record-calls SIDECAR`, `danger digest --carry SIDECAR`).
 - **Still to do.** `--prove` has only the static slice: the prover would have to record which definitions its
   encoding read. A program with processes is not cut (its front end reads functions to lay out the steps).
+
+### Proof lockfile, bisect & adversarial contract audit
+
+- **Verify proofs on `danger lock --verify`.** `danger lock` pins file and `.proof` SHA-256 digests, solver
+  version, AnTT cleanliness, and claim counts in `danger.lock.json` (`danger-proof-lock/v1`), and
+  `danger lock --check` verifies digests without re-running Z3. Done when `danger lock --verify` also re-checks
+  every pinned `.proof` file with `danger prove --check` in parallel.
+- **Multi-file `use` extraction in `danger bisect`.** `danger bisect <good-ref> <file.dg>` extracts the target
+  model and its companion `.proof` file via `git show <sha>:<rel-path>` without touching the working tree, but
+  does not yet extract sibling modules imported via `use`. Done when `bisect` transitively extracts `use`-imported
+  files from each commit into the temporary directory.
+- **Richer adversarial cheat synthesis templates.** `danger audit` (`crates/dangerc/src/audit/cheat.rs`) tests
+  constant (`0`, `1`, `-1`, `false`, `true`, `None`) and identity-parameter return cheats against
+  `#[requires] => #[ensures]` in Z3. Done when it also synthesizes boundary cheats (`u*::MAX`, `i*::MIN`,
+  `min`/`max` of two parameters, and `Some(0)`/`Ok(0)` for `Option`/`Result` return types) and struct-default
+  cheats.

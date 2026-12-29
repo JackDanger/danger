@@ -1,6 +1,7 @@
 //! `danger audit`: breaks the program on purpose and reports each break that no claim notices.
 
 pub mod breaks;
+pub mod cheat;
 mod explored;
 mod gen;
 pub mod lemmas;
@@ -136,6 +137,8 @@ pub struct Audit {
     pub lemmas: Vec<lemmas::LemmaAudit>,
     /// Precondition ablation and postcondition weakness results for contracted `fn` items.
     pub contracts: Vec<crate::formal::control::contracts::ContractAudit>,
+    /// Adversarial "cheat" synthesis results for contracted `fn` items with `#[ensures]`.
+    pub cheats: Vec<cheat::CheatAudit>,
     /// Why the original itself could not be audited: `broken`, `refused`, `vacuous` or `undecided`, the
     /// claim, and the reason.
     pub stopped: Option<(String, String, String)>,
@@ -268,13 +271,15 @@ fn of_file(request: &Request) -> Result<Audit, String> {
         }
         crate::formal::z3::prepare()?;
         let contracts = crate::formal::control::contracts::audit(&program, &request.variants);
-        if contracts.is_empty() {
+        let cheats = cheat::synthesize(&program, &request.variants);
+        if contracts.is_empty() && cheats.is_empty() {
             return Err(format!("no contract of {display} is proved, so there is none to audit. Run `danger prove {display}` first"));
         }
         return Ok(Audit {
             variants: request.variants.clone(),
             model: request.model.clone(),
             contracts,
+            cheats,
             ..Audit::default()
         });
     }
@@ -381,6 +386,7 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     }
     if !request.quick && audit.stopped.is_none() && crate::formal::control::contracts::has_contracts(&source.program) {
         audit.contracts = crate::formal::control::contracts::audit(&source.program, &audit.variants);
+        audit.cheats = cheat::synthesize(&source.program, &audit.variants);
     }
     Ok(audit)
 }
