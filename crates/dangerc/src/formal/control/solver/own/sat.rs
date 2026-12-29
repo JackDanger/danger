@@ -314,13 +314,54 @@ impl Sat {
             conflict = self.reason[(self.trail[at] >> 1) as usize];
         }
         out[0] = self.trail[at] ^ 1;
-        // A literal that follows from the others says nothing. Those of this level are seen too, but
-        // none of an earlier level rests on them.
-        let follows = |q: &Lit| {
-            let v = (q >> 1) as usize;
-            self.reason[v] != NONE && self.lits(self.reason[v]).all(|k| self.level[(self.clauses[k] >> 1) as usize] == 0 || self.seen[(self.clauses[k] >> 1) as usize])
-        };
-        let mut kept: Vec<Lit> = out[1..].iter().copied().filter(|q| !follows(q)).collect();
+        // Recursive conflict-clause minimization: drop any literal whose entire antecedent chain
+        // terminates at level 0 or at literals already in `out`.
+        let mut level_mask = 0u64;
+        for &q in &out[1..] {
+            level_mask |= 1u64 << (self.level[(q >> 1) as usize] & 63);
+        }
+        let mut kept: Vec<Lit> = Vec::with_capacity(out.len() - 1);
+        let mut stack: Vec<usize> = Vec::new();
+        let mut added: Vec<usize> = Vec::new();
+        for &q in &out[1..] {
+            let root = (q >> 1) as usize;
+            if self.reason[root] == NONE {
+                kept.push(q);
+                continue;
+            }
+            stack.clear();
+            added.clear();
+            stack.push(root);
+            let mut redundant = true;
+            while let Some(v) = stack.pop() {
+                let r = self.reason[v];
+                let lits = self.lits(r);
+                for k in lits {
+                    let u = (self.clauses[k] >> 1) as usize;
+                    if u == v || self.level[u] == 0 || self.seen[u] {
+                        continue;
+                    }
+                    if self.reason[u] == NONE || (level_mask & (1u64 << (self.level[u] & 63))) == 0 {
+                        redundant = false;
+                        break;
+                    }
+                    self.seen[u] = true;
+                    added.push(u);
+                    stack.push(u);
+                }
+                if !redundant {
+                    break;
+                }
+            }
+            if redundant {
+                touched.extend_from_slice(&added);
+            } else {
+                for u in added.drain(..) {
+                    self.seen[u] = false;
+                }
+                kept.push(q);
+            }
+        }
         out.truncate(1);
         out.append(&mut kept);
         touched.into_iter().for_each(|v| self.seen[v] = false);
