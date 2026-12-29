@@ -202,19 +202,19 @@ pub(crate) fn lower_with(program: &Program, spec: &Spec, splitting: bool) -> Res
 }
 
 /// The struct of a spec's variables.
-fn state(spec: &Spec, ty: &str, copy: bool) -> (u32, String) {
+pub(crate) fn state(spec: &Spec, ty: &str, copy: bool) -> (u32, String) {
     let fields: String = spec.vars.iter().map(|v| format!("pub {}: {}, ", v.name, render(&v.ty))).collect();
     let derive = if copy { "Clone, Copy, PartialEq, Eq, Hash, Debug" } else { "Clone, PartialEq, Eq, Hash, Debug" };
     (spec.line, format!("#[derive({derive})] struct {ty} {{ {fields}}}"))
 }
 
-fn inits(spec: &Spec) -> String {
+pub(crate) fn inits(spec: &Spec) -> String {
     let inits: Vec<String> = spec.vars.iter().map(|v| format!("{}: {}", v.name, render(&v.init))).collect();
     inits.join(", ")
 }
 
 /// The state after the action `a`, or the same one where its guard is false.
-fn applied(program: &Program, spec: &Spec, a: &Action, copy: bool) -> Result<(u32, String), String> {
+pub(crate) fn applied(program: &Program, spec: &Spec, a: &Action, copy: bool) -> Result<(u32, String), String> {
     let (ty, lower) = (format!("{}State", spec.name), spec.name.to_lowercase());
     let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{}({STATE}: {ty}", a.name);
     for (k, (param, domain)) in a.params.iter().enumerate() {
@@ -495,7 +495,7 @@ pub(crate) fn tidy(text: &str, spec: &str) -> String {
 }
 
 /// The name of the state inside the proof's steps and claims.
-const STATE: &str = "spec_state";
+pub(crate) const STATE: &str = "spec_state";
 
 /// `tokens` with each variable of the spec read from the locked state.
 fn reading(tokens: &Tokens, vars: &[&str]) -> Tokens {
@@ -520,7 +520,7 @@ const INTEGERS: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", 
 /// The type of an action's parameter, which rustc infers for the explorer: as written, or the type of
 /// what bounds its domain, or that of a word or an argument that it meets. The bounds of `0..1 << N` and
 /// of `0..if N > 2 { 3 } else { 4 }` are literals, whatever `N` is.
-fn param_type(program: &Program, spec: &Spec, a: &Action, k: usize, domain: &Tokens) -> Option<String> {
+pub(crate) fn param_type(program: &Program, spec: &Spec, a: &Action, k: usize, domain: &Tokens) -> Option<String> {
     if let Some(Some(ty)) = a.types.get(k) {
         return Some(render(ty));
     }
@@ -598,7 +598,7 @@ fn rebound(a: &Action, name: &str) -> bool {
 
 /// Whether a value of type `ty` is `Copy`: numbers, `bool`, `char`, arrays and tuples of them, and
 /// the file's own types that derive `Copy`.
-fn copyable(program: &Program, ty: &Tokens) -> bool {
+pub(crate) fn copyable(program: &Program, ty: &Tokens) -> bool {
     const PLAIN: [&str; 15] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool", "char", "Option"];
     ty.iter().all(|t| {
         t.kind != Kind::Ident

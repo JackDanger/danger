@@ -344,8 +344,12 @@ Where one does not hold yet, the gap is a request below.
 - **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
   slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
   builds its queue, where an env now hand-rolls one late slot in fixed words.
-- **Replay a recorded trace.** Done when `danger replay FILE.dg TRACE.jsonl` checks the operations and
-  results an adapter recorded against the env's functions and names the first step that differs.
+- **Replay traces of every type.** `danger replay` reads integers, bools, arrays, `Vec`, `Option` and
+  tuples from a trace. Done when a spec variable or a parameter of a struct or enum type of the
+  program can be read and compared too (a derived reader for each type), and the abstraction from
+  concrete state to the model's words, now the adapter's own code, can be written in the .dg file.
+- **Record a replay.** Done when `danger replay --write` fills in each `result` and `after` that a
+  trace leaves out with what the model gives, so an adapter can start from a golden trace.
 - **Help when z3 gives up.** Done when a claim that z3 gave up on comes with the state that breaks
   induction, candidate lemmas, or an automatic split by case.
 - **Resumable and distributed checking.** Done when the state store can spill to more disk or to S3

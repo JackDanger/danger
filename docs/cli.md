@@ -158,6 +158,23 @@ prints the matrix as Markdown, or one object with `--json`, and exits 1 when a c
 `optional` is empty or a job gave no answer. `--spec`, `--variant` and the options after `--` go to
 each check.
 
+### Trace replay
+
+`danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--variant V].. [--json]` checks a trace that
+an adapter recorded from the real system, already in the model's words, against the program. Each
+line is one JSON object. `{"call": "ex_multi", "args": [W, OUT, 3], "result": [..]}` runs a function
+of the program on the arguments and compares what it returns. `{"action": "put", "args": [2],
+"before": {..}, "after": {..}}` takes a step of the spec: it sets the variables `before` names (the
+others keep their values from the steps before, from the spec's first state), checks that each
+argument is in the action's domain and that its guard holds, runs it, and compares the variables
+`after` names. An object compares only the fields it names, and a number may be a `"0x.."` string.
+It exits 0 when every step agrees; 1 at the first that differs, with the line, the step and the first
+word that differs (`DIVERGED: line 4: action ack: after.ver: trace 1, model 2`), a guard that is
+false, an argument outside its domain, or a panic of the model; and 4 for a line it cannot read.
+The functions are compiled natively with `rustc`, as `danger emit --functions` writes them, with
+overflow checks, and with every variant false unless `--variant` names it
+(`crates/dangerc/tests/replay.rs`).
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.

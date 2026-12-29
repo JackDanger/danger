@@ -1,0 +1,70 @@
+//! `danger replay FILE.dg --trace TRACE.jsonl [--spec S]`: a trace an adapter recorded, checked
+//! natively against the program's functions and its spec's actions.
+#[path = "support/start.rs"]
+mod start;
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/replay").join(name)
+}
+
+fn replay(trace: &str, extra: &[&str]) -> (i32, String) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("t{:x}.jsonl", trace.len() * 31 + trace.bytes().map(u64::from).sum::<u64>() as usize));
+    std::fs::write(&file, trace).unwrap();
+    let env = fixture("env.dg");
+    let mut args = vec!["replay", env.to_str().unwrap(), "--trace", file.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    let Output { status, stdout, stderr } = start::danger().args(&args).output().expect("danger runs");
+    (status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+}
+
+#[test]
+fn a_trace_that_the_model_agrees_with_replays_and_the_bug_is_found_where_it_differs() {
+    let good = std::fs::read_to_string(fixture("good.jsonl")).unwrap();
+    let (code, text) = replay(&good, &["--spec", "Store"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("REPLAYED: 5 steps, no divergence"), "{text}");
+    // The env whose ack moves the version twice differs at the first ack, in the word that moved.
+    let (code, text) = replay(&good, &["--spec", "Store", "--variant", "late_ack"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("DIVERGED: line 4: action ack: after.ver: trace 1, model 2"), "{text}");
+}
+
+#[test]
+fn each_kind_of_divergence_is_named() {
+    let cases = [
+        (r#"{"call": "ex_put", "args": [[0, 0, 0], 1, 7], "result": [0, 7, 1]}"#, "result[2]: trace 1, model 0"),
+        (r#"{"action": "ack"}"#, "its guard is false in the state before it"),
+        (r#"{"call": "ex_put", "args": [[0, 0, 0], 5, 7]}"#, "the model panics: key outside the world"),
+        (r#"{"action": "put", "args": [3]}"#, "`k` = 3 is outside its domain"),
+        (r#"{"action": "put", "args": [1], "after": {"pending": 2}}"#, "after.pending: trace 2, model 1"),
+    ];
+    for (line, said) in cases {
+        let (code, text) = replay(&format!("{line}\n"), &["--spec", "Store"]);
+        assert_eq!(code, 1, "{line}: {text}");
+        assert!(text.contains(said), "{line}: {text}");
+    }
+    let (code, text) = replay("{\"call\": \"ex_put\", \"args\": [[0, 0, 0], 1, 7], \"result\": [0, 7, 1]}\n", &["--json"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(r#""command":"replay""#) && text.contains(r#""outcome":"diverged""#) && text.contains(r#""line":1"#), "{text}");
+}
+
+#[test]
+fn a_trace_it_cannot_read_is_invalid_not_a_divergence() {
+    for (line, said) in [
+        (r#"{"call": "nope"}"#, "no function `nope`"),
+        (r#"{"action": "ack"}"#, "needs --spec"),
+        (r#"{"call": "ex_put", "args": [[0, 0], 1, 7]}"#, "an array of 2, where the model's has 3"),
+        (r#"{"call": "ex_put""#, "INVALID: line 1"),
+        (r#"{"action": "put", "args": [1], "before": {"nothing": 1}}"#, "has no variable `nothing`"),
+    ] {
+        let spec: &[&str] = if line.contains("nothing") { &["--spec", "Store"] } else { &[] };
+        let (code, text) = replay(&format!("{line}\n"), spec);
+        assert_eq!(code, 4, "{line}: {text}");
+        assert!(text.contains(said), "{line}: {text}");
+    }
+}

@@ -45,6 +45,7 @@ mod native_cache;
 mod reduction;
 mod records;
 mod names;
+mod trace_replay;
 mod abi;
 mod relaxed;
 mod rename;

@@ -1,0 +1,495 @@
+//! `danger replay FILE.dg --trace TRACE.jsonl [--spec S]`: checks a trace that an adapter recorded
+//! against the program's own functions and the actions of its spec, natively, and names the first
+//! step where the two differ.
+//!
+//! An adapter outside Danger maps what the real system did to the model's words and writes one JSON
+//! object per line:
+//!
+//! ```text
+//! {"call": "ex_multi", "args": [[..], [..], 3], "result": [..]}       a function of the program
+//! {"action": "answer", "args": [2], "before": {..}, "after": {..}}    an action of the spec
+//! ```
+//!
+//! A `call` runs the function on the arguments and compares what it returns with `result`. An
+//! `action` sets the spec variables `before` names (the others keep their values from the steps
+//! before it, starting at the spec's initial state), checks that each argument is in the action's
+//! domain and that its guard holds, runs it, and compares the variables `after` names. `result`,
+//! `before` and `after` are optional, and an object compares only the fields it names. A panic of
+//! the model (an `assert!`, an overflow) at a step is a divergence too.
+//!
+//! The program is compiled with `rustc` as `danger emit --functions` writes it, with each variant
+//! false unless `--variant` names it. A function whose parameters are not plain values (references,
+//! generics) cannot be called from a trace.
+
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::ast::{Only, Program, Spec};
+use crate::lexer::{render, Token};
+
+/// The JSON reader and the comparison that the generated replayer runs.
+const RUNTIME: &str = r##"
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json { Null, Bool(bool), Num(String), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
+
+impl Json {
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self { Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v), _ => None }
+    }
+    fn show(&self) -> String {
+        match self {
+            Json::Null => "null".into(),
+            Json::Bool(b) => b.to_string(),
+            Json::Num(n) => n.clone(),
+            Json::Str(s) => format!("{s:?}"),
+            Json::Arr(items) => format!("[{}]", items.iter().map(Json::show).collect::<Vec<_>>().join(", ")),
+            Json::Obj(fields) => format!("{{{}}}", fields.iter().map(|(k, v)| format!("{k:?}: {}", v.show())).collect::<Vec<_>>().join(", ")),
+        }
+    }
+}
+
+struct Reader<'a> { s: &'a [u8], at: usize }
+
+impl Reader<'_> {
+    fn ws(&mut self) { while self.at < self.s.len() && (self.s[self.at] as char).is_ascii_whitespace() { self.at += 1; } }
+    fn value(&mut self) -> Result<Json, String> {
+        self.ws();
+        let c = *self.s.get(self.at).ok_or("the line ends inside a value")?;
+        match c {
+            b'{' => {
+                self.at += 1;
+                let mut fields = Vec::new();
+                self.ws();
+                if self.s.get(self.at) == Some(&b'}') { self.at += 1; return Ok(Json::Obj(fields)); }
+                loop {
+                    self.ws();
+                    let Json::Str(k) = self.value()? else { return Err("an object's key is a string".into()) };
+                    self.ws();
+                    if self.s.get(self.at) != Some(&b':') { return Err(format!("`:` after the key {k:?}")); }
+                    self.at += 1;
+                    let v = self.value()?;
+                    fields.push((k, v));
+                    self.ws();
+                    match self.s.get(self.at) {
+                        Some(b',') => self.at += 1,
+                        Some(b'}') => { self.at += 1; return Ok(Json::Obj(fields)); }
+                        _ => return Err("`,` or `}` in an object".into()),
+                    }
+                }
+            }
+            b'[' => {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.ws();
+                if self.s.get(self.at) == Some(&b']') { self.at += 1; return Ok(Json::Arr(items)); }
+                loop {
+                    items.push(self.value()?);
+                    self.ws();
+                    match self.s.get(self.at) {
+                        Some(b',') => self.at += 1,
+                        Some(b']') => { self.at += 1; return Ok(Json::Arr(items)); }
+                        _ => return Err("`,` or `]` in an array".into()),
+                    }
+                }
+            }
+            b'"' => {
+                self.at += 1;
+                let mut out = String::new();
+                loop {
+                    let c = *self.s.get(self.at).ok_or("a string is not closed")?;
+                    self.at += 1;
+                    match c {
+                        b'"' => return Ok(Json::Str(out)),
+                        b'\\' => {
+                            let e = *self.s.get(self.at).ok_or("a string is not closed")?;
+                            self.at += 1;
+                            out.push(match e { b'n' => '\n', b't' => '\t', b'r' => '\r', b'u' => {
+                                let hex = std::str::from_utf8(self.s.get(self.at..self.at + 4).ok_or("a short \\u")?).map_err(|e| e.to_string())?;
+                                self.at += 4;
+                                char::from_u32(u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?).unwrap_or('?')
+                            } other => other as char });
+                        }
+                        _ => {
+                            let start = self.at - 1;
+                            let mut end = self.at;
+                            while end < self.s.len() && self.s[end] != b'"' && self.s[end] != b'\\' { end += 1; }
+                            out.push_str(std::str::from_utf8(&self.s[start..end]).map_err(|e| e.to_string())?);
+                            self.at = end;
+                        }
+                    }
+                }
+            }
+            b't' if self.s[self.at..].starts_with(b"true") => { self.at += 4; Ok(Json::Bool(true)) }
+            b'f' if self.s[self.at..].starts_with(b"false") => { self.at += 5; Ok(Json::Bool(false)) }
+            b'n' if self.s[self.at..].starts_with(b"null") => { self.at += 4; Ok(Json::Null) }
+            b'-' | b'0'..=b'9' => {
+                let start = self.at;
+                self.at += 1;
+                while self.at < self.s.len() && matches!(self.s[self.at], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') { self.at += 1; }
+                Ok(Json::Num(String::from_utf8_lossy(&self.s[start..self.at]).into_owned()))
+            }
+            other => Err(format!("unexpected `{}`", other as char)),
+        }
+    }
+}
+
+pub fn parse(line: &str) -> Result<Json, String> {
+    let mut r = Reader { s: line.as_bytes(), at: 0 };
+    let v = r.value()?;
+    r.ws();
+    if r.at != r.s.len() { return Err("text after the value".into()); }
+    Ok(v)
+}
+
+pub trait J: Sized {
+    fn from_j(j: &Json) -> Result<Self, String>;
+    fn to_j(&self) -> Json;
+}
+
+macro_rules! ints { ($($t:ty),*) => { $(impl J for $t {
+    fn from_j(j: &Json) -> Result<Self, String> {
+        match j {
+            Json::Num(n) => n.parse::<$t>().map_err(|_| format!("{n} is no {}", stringify!($t))),
+            Json::Str(s) if s.starts_with("0x") => <$t>::from_str_radix(&s[2..], 16).map_err(|_| format!("{s} is no {}", stringify!($t))),
+            other => Err(format!("{} is no {}", other.show(), stringify!($t))),
+        }
+    }
+    fn to_j(&self) -> Json { Json::Num(self.to_string()) }
+})* } }
+ints!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+
+impl J for bool {
+    fn from_j(j: &Json) -> Result<Self, String> { match j { Json::Bool(b) => Ok(*b), other => Err(format!("{} is no bool", other.show())) } }
+    fn to_j(&self) -> Json { Json::Bool(*self) }
+}
+impl<T: J> J for Vec<T> {
+    fn from_j(j: &Json) -> Result<Self, String> {
+        match j { Json::Arr(items) => items.iter().enumerate().map(|(k, v)| T::from_j(v).map_err(|e| format!("[{k}]: {e}"))).collect(), other => Err(format!("{} is no array", other.show())) }
+    }
+    fn to_j(&self) -> Json { Json::Arr(self.iter().map(J::to_j).collect()) }
+}
+impl<T: J, const N: usize> J for [T; N] {
+    fn from_j(j: &Json) -> Result<Self, String> {
+        let items: Vec<T> = Vec::from_j(j)?;
+        let len = items.len();
+        items.try_into().map_err(|_| format!("an array of {len}, where the model's has {N}"))
+    }
+    fn to_j(&self) -> Json { Json::Arr(self.iter().map(J::to_j).collect()) }
+}
+impl<T: J> J for Option<T> {
+    fn from_j(j: &Json) -> Result<Self, String> { match j { Json::Null => Ok(None), other => T::from_j(other).map(Some) } }
+    fn to_j(&self) -> Json { self.as_ref().map_or(Json::Null, J::to_j) }
+}
+impl J for () {
+    fn from_j(_: &Json) -> Result<Self, String> { Ok(()) }
+    fn to_j(&self) -> Json { Json::Null }
+}
+macro_rules! tuples { ($(($($n:tt $t:ident),*)),*) => { $(impl<$($t: J),*> J for ($($t,)*) {
+    fn from_j(j: &Json) -> Result<Self, String> {
+        match j { Json::Arr(items) if items.len() == [$($n),*].len() => Ok(($($t::from_j(&items[$n])?,)*)), other => Err(format!("{} is no tuple", other.show())) }
+    }
+    fn to_j(&self) -> Json { Json::Arr(vec![$(self.$n.to_j()),*]) }
+})* } }
+tuples!((0 A, 1 B), (0 A, 1 B, 2 C), (0 A, 1 B, 2 C, 3 D));
+
+/// The first place where `model` is not what the trace says, as `PATH: trace X, model Y`.
+fn differ(path: &str, trace: &Json, model: &Json) -> Option<String> {
+    let num = |n: &str| n.parse::<i128>().ok();
+    match (trace, model) {
+        (Json::Num(a), Json::Num(b)) if num(a).is_some() && num(a) == num(b) => None,
+        (Json::Str(s), Json::Num(b)) if s.starts_with("0x") && i128::from_str_radix(&s[2..], 16).ok() == num(b) => None,
+        (Json::Arr(a), Json::Arr(b)) => {
+            if a.len() != b.len() { return Some(format!("{path}: the trace has {} items, the model {}", a.len(), b.len())); }
+            a.iter().zip(b).enumerate().find_map(|(k, (x, y))| differ(&format!("{path}[{k}]"), x, y))
+        }
+        (Json::Obj(fields), Json::Obj(_)) => fields.iter().find_map(|(k, v)| match model.get(k) {
+            Some(m) => differ(&format!("{path}.{k}"), v, m),
+            None => Some(format!("{path}.{k}: the model has no such field")),
+        }),
+        (a, b) if a == b => None,
+        (a, b) => Some(format!("{path}: trace {}, model {}", a.show(), b.show())),
+    }
+}
+
+fn arg<T: J>(args: &[Json], k: usize, what: &str) -> Result<T, String> {
+    T::from_j(args.get(k).ok_or_else(|| format!("{what} takes more arguments than the trace gives"))?).map_err(|e| format!("argument {k} of {what}: {e}"))
+}
+
+/// What a step did: its new value, as JSON, or that the model would not take it.
+enum Done { Value(Json), Refused(String) }
+
+fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+        p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "a panic".into())
+    })
+}
+
+fn invalid(n: usize, why: String) -> ! { println!("INVALID: line {n}: {why}"); std::process::exit(4) }
+
+pub fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let args: Vec<String> = std::env::args().collect();
+    let text = std::fs::read_to_string(&args[1]).unwrap_or_else(|e| { println!("INVALID: cannot read {}: {e}", args[1]); std::process::exit(4) });
+    let mut state = initial();
+    let mut steps = 0usize;
+    for (k, line) in text.lines().enumerate() {
+        let n = k + 1;
+        if line.trim().is_empty() { continue; }
+        let j = parse(line).unwrap_or_else(|e| invalid(n, e));
+        let args = match j.get("args") { Some(Json::Arr(a)) => a.clone(), None => Vec::new(), Some(_) => invalid(n, "`args` is an array".into()) };
+        let (what, done, expected) = if let Some(Json::Str(name)) = j.get("call") {
+            (format!("call {name}"), call(name, &args), j.get("result"))
+        } else if let Some(Json::Str(name)) = j.get("action") {
+            if let Some(before) = j.get("before") {
+                set(&mut state, before).unwrap_or_else(|e| invalid(n, format!("before: {e}")));
+            }
+            let done = step(&mut state, name, &args).map(|d| match d { Done::Value(_) => Done::Value(view(&state)), refused => refused });
+            (format!("action {name}"), done, j.get("after"))
+        } else {
+            invalid(n, "each line has a string `call` or `action`".into())
+        };
+        steps += 1;
+        match done {
+            Err(why) if why.starts_with("PANIC ") => { println!("DIVERGED: line {n}: {what}: the model panics: {}", &why[6..]); std::process::exit(1) }
+            Err(why) => invalid(n, why),
+            Ok(Done::Refused(why)) => { println!("DIVERGED: line {n}: {what}: {why}"); std::process::exit(1) }
+            Ok(Done::Value(got)) => {
+                if let Some(d) = expected.and_then(|e| differ(if j.get("call").is_some() { "result" } else { "after" }, e, &got)) {
+                    println!("DIVERGED: line {n}: {what}: {d}");
+                    std::process::exit(1)
+                }
+            }
+        }
+    }
+    println!("REPLAYED: {steps} steps, no divergence");
+}
+"##;
+
+/// `fn NAME(a: T, ..) -> R`: the types of a function's parameters and what it returns, when a trace
+/// can give each of them.
+fn signature(body: &[Token]) -> Option<(String, Vec<String>, String)> {
+    let at = body.iter().position(|t| t.is("fn"))?;
+    let name = body.get(at + 1)?.text.clone();
+    if !body.get(at + 2)?.is("(") {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut close = None;
+    for (k, t) in body.iter().enumerate().skip(at + 2) {
+        match t.text.as_str() {
+            "(" | "[" | "<" => depth += 1,
+            ")" | "]" | ">" => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(k);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let inside = &body[at + 3..close];
+    if inside.iter().any(|t| t.is("&") || t.is("&&") || t.is("impl") || t.is("self") || t.is("mut")) {
+        return None;
+    }
+    let mut params = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for k in 0..=inside.len() {
+        let end = k == inside.len();
+        if !end {
+            match inside[k].text.as_str() {
+                "(" | "[" | "<" => depth += 1,
+                ")" | "]" | ">" => depth -= 1,
+                _ => {}
+            }
+        }
+        if end || (depth == 0 && inside[k].is(",")) {
+            let part = &inside[start..k];
+            start = k + 1;
+            if part.is_empty() {
+                continue;
+            }
+            let colon = part.iter().position(|t| t.is(":"))?;
+            params.push(render(&part[colon + 1..]));
+        }
+    }
+    let open = (close..body.len()).find(|&k| body[k].is("{") || body[k].is("where"))?;
+    let ret = if body.get(close + 1).is_some_and(|t| t.is("->")) { render(&body[close + 2..open]) } else { "()".to_string() };
+    Some((name, params, ret))
+}
+
+/// The replayer's Rust: the program's functions, the spec as a state and a function per action,
+/// and the dispatch from a trace line to them.
+fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
+    let mut out = String::from("#![allow(warnings)]\n");
+    out.push_str(&crate::gen::functions(program)?);
+    // The replayer's own names live in modules of their own, so that none hides one of the program's.
+    out.push_str("\nfn main() { danger_replay::main() }\n");
+    let mut spec_mod = String::from("mod danger_spec {\nuse super::*;\n");
+    out.push_str("mod danger_replay {\nuse super::*;\n");
+    out.push_str(RUNTIME);
+    // The functions a trace can call.
+    out.push_str("\nfn call(name: &str, args: &[Json]) -> Result<Done, String> {\n    match name {\n");
+    let mut callable = Vec::new();
+    for item in &program.rust_items {
+        if item.keyword != "fn" || item.inlined || item.only == Some(Only::Model) {
+            continue;
+        }
+        let Some((name, params, ret)) = signature(&item.body) else { continue };
+        let got: Vec<String> = (0..params.len()).map(|k| format!("let a{k}: {} = arg(args, {k}, \"`{name}`\")?;", params[k])).collect();
+        let passed: Vec<String> = (0..params.len()).map(|k| format!("a{k}")).collect();
+        writeln!(
+            out,
+            "        \"{name}\" => {{ if args.len() != {0} {{ return Err(format!(\"`{name}` takes {0} arguments, the trace gives {{}}\", args.len())); }} {1} let r: {ret} = caught(move || super::{name}({2})).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Done::Value(r.to_j())) }}",
+            params.len(),
+            got.join(" "),
+            passed.join(", ")
+        )
+        .unwrap();
+        callable.push(name);
+    }
+    writeln!(out, "        other => Err(format!(\"the program has no function `{{other}}` that a trace can call (it can: {})\")),\n    }}\n}}", callable.join(", ")).unwrap();
+    let state = crate::spec_proof::STATE;
+    match spec {
+        None => out.push_str("struct NoSpec;\nfn initial() -> NoSpec { NoSpec }\nfn view(_: &NoSpec) -> Json { Json::Null }\nfn set(_: &mut NoSpec, _: &Json) -> Result<(), String> { Err(\"`before` needs --spec\".into()) }\nfn step(_: &mut NoSpec, name: &str, _: &[Json]) -> Result<Done, String> { Err(format!(\"`action {name}` needs --spec\")) }\n"),
+        Some(spec) => {
+            let ty = format!("{}State", spec.name);
+            let lower = spec.name.to_lowercase();
+            let copy = spec.vars.iter().all(|v| crate::spec_proof::copyable(program, &v.ty));
+            spec_mod.push_str(&crate::spec_proof::state(spec, &ty, copy).1.replacen(" struct ", " pub(crate) struct ", 1));
+            writeln!(spec_mod, "\npub(crate) fn initial() -> {ty} {{ {ty} {{ {} }} }}", crate::spec_proof::inits(spec)).unwrap();
+            writeln!(out, "use super::danger_spec::{ty};\nfn initial() -> {ty} {{ super::danger_spec::initial() }}").unwrap();
+            let fields: Vec<String> = spec.vars.iter().map(|v| format!("(\"{0}\".to_string(), s.{0}.to_j())", v.name)).collect();
+            writeln!(out, "fn view(s: &{ty}) -> Json {{ Json::Obj(vec![{}]) }}", fields.join(", ")).unwrap();
+            let arms: String = spec.vars.iter().map(|v| format!("\"{0}\" => s.{0} = J::from_j(v).map_err(|e| format!(\"{0}: {{e}}\"))?, ", v.name)).collect();
+            writeln!(out, "fn set(s: &mut {ty}, j: &Json) -> Result<(), String> {{ let Json::Obj(fields) = j else {{ return Err(\"an object of the spec's variables\".into()) }}; for (k, v) in fields {{ match k.as_str() {{ {arms}other => return Err(format!(\"`spec {}` has no variable `{{other}}`\")), }} }} Ok(()) }}", spec.name).unwrap();
+            writeln!(out, "fn step(s: &mut {ty}, name: &str, args: &[Json]) -> Result<Done, String> {{\n    match name {{").unwrap();
+            for a in &spec.actions {
+                spec_mod.push_str(&crate::spec_proof::applied(program, spec, a, copy)?.1.replacen("] fn ", "] pub(crate) fn ", 1));
+                spec_mod.push('\n');
+                let mut types = Vec::new();
+                for (k, (_, domain)) in a.params.iter().enumerate() {
+                    types.push(crate::spec_proof::param_type(program, spec, a, k, domain).ok_or_else(|| format!("line {}: nothing says the integer type of a parameter of `{}`", a.line, a.name))?);
+                }
+                let lets: String = spec.vars.iter().map(|v| format!("let {0}: {1} = {state}.{0}.clone(); ", v.name, render(&v.ty))).collect();
+                let params: String = a.params.iter().zip(&types).map(|((p, _), t)| format!(", {p}: {t}")).collect();
+                let guard = a.guard.as_ref().map_or_else(|| "true".to_string(), |g| render(g));
+                writeln!(spec_mod, "#[allow(unused_variables)] pub(crate) fn guard_{lower}_{}({state}: &{ty}{params}) -> bool {{ {lets}{guard} }}", a.name).unwrap();
+                let got: String = a.params.iter().zip(&types).enumerate().map(|(k, ((p, _), t))| format!("let {p}: {t} = arg(args, {k}, \"`{}`\")?; ", a.name)).collect();
+                let within: String = a
+                    .params
+                    .iter()
+                    .map(|(p, domain)| format!("if !({}).contains(&{p}) {{ return Ok(Done::Refused(format!(\"`{p}` = {{}} is outside its domain `{}`\", {p}))); }} ", render(domain), render(domain).replace('{', "{{").replace('}', "}}")))
+                    .collect();
+                let names: Vec<&str> = a.params.iter().map(|(p, _)| p.as_str()).collect();
+                let pass: String = names.iter().map(|p| format!(", {p}")).collect();
+                writeln!(
+                    out,
+                    "        \"{0}\" => {{ if args.len() != {1} {{ return Err(format!(\"`{0}` takes {1} arguments, the trace gives {{}}\", args.len())); }} {got}{within}let now = s.clone(); if !caught(|| super::danger_spec::guard_{lower}_{0}(&now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))? {{ return Ok(Done::Refused(\"its guard is false in the state before it\".into())); }} *s = caught(move || super::danger_spec::spec_{lower}_{0}(now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Done::Value(Json::Null)) }}",
+                    a.name,
+                    a.params.len()
+                )
+                .unwrap();
+            }
+            let names: Vec<&str> = spec.actions.iter().map(|a| a.name.as_str()).collect();
+            writeln!(out, "        other => Err(format!(\"`spec {}` has no action `{{other}}` (it has: {})\")),\n    }}\n}}", spec.name, names.join(", ")).unwrap();
+        }
+    }
+    out.push_str("}\n");
+    spec_mod.push_str("}\n");
+    out.push_str(&spec_mod);
+    Ok(out)
+}
+
+pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
+    let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let (mut file, mut trace, mut spec, mut variants, mut json) = (None, None, None, Vec::new(), false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--trace" => trace = Some(PathBuf::from(it.next().ok_or("--trace takes the recorded trace, one JSON object a line")?)),
+            "--spec" => spec = Some(it.next().ok_or("--spec takes the name of a spec")?.clone()),
+            "--variant" => variants.push(it.next().ok_or("--variant takes a name")?.clone()),
+            "--json" | "--brief" => json = true,
+            a if a.starts_with('-') => return Err(format!("unknown option `{a}`. See `danger help replay`.")),
+            a => {
+                if file.replace(a.to_owned()).is_some() {
+                    return Err("danger replay takes one .dg file".into());
+                }
+            }
+        }
+    }
+    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--variant V].. [--json]";
+    let (file, trace) = (file.ok_or(usage)?, trace.ok_or(usage)?);
+    let source = crate::Source::load(Path::new(&file))?;
+    let program = &source.program;
+    for v in &variants {
+        if !source.variants.contains(v) {
+            return Err(format!("{file} has no `variant {v};`"));
+        }
+    }
+    let chosen = match &spec {
+        Some(name) => Some(program.specs.iter().find(|s| &s.name == name).ok_or_else(|| format!("{file} has no `spec {name}`"))?),
+        None => None,
+    };
+    let text = replayer(program, chosen).map_err(|why| format!("{file}: {why}"))?;
+    let dir = source.crate_dir.join("replay");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let key = crate::cli::toolchain::sha256_bytes(format!("{text}\n{variants:?}").as_bytes());
+    let bin = dir.join(format!("replay-{}", &key[..16]));
+    if !bin.exists() {
+        // Named by what it holds and by this process, so that two replays at once build apart.
+        let main = dir.join(format!("replay-{}.rs", &key[..16]));
+        let building = dir.join(format!("replay-{}.{}", &key[..16], std::process::id()));
+        std::fs::write(&main, &text).map_err(|e| format!("cannot write {}: {e}", main.display()))?;
+        let mut rustc = std::process::Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
+        rustc.args(["--edition", "2021", "-O", "-C", "overflow-checks=on", "-o"]).arg(&building).arg(&main);
+        for v in &variants {
+            rustc.args(["--cfg", &format!("feature=\"{v}\"")]);
+        }
+        let built = rustc.output().map_err(|e| format!("cannot run rustc: {e}"))?;
+        if !built.status.success() {
+            return Err(format!("{file}: the replayer does not compile ({}): {}", main.display(), String::from_utf8_lossy(&built.stderr).lines().take(12).collect::<Vec<_>>().join("\n")));
+        }
+        std::fs::rename(&building, &bin).map_err(|e| format!("cannot move {} to {}: {e}", building.display(), bin.display()))?;
+    }
+    let ran = std::process::Command::new(&bin).arg(&trace).output().map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
+    let said = String::from_utf8_lossy(&ran.stdout).trim().to_string();
+    let code = ran.status.code().unwrap_or(4);
+    let code = if [0, 1, 4].contains(&code) { code } else { 4 };
+    if json {
+        let q = crate::cli::quoted;
+        let (outcome, detail) = match said.split_once(": ") {
+            Some((head, rest)) => (head.to_lowercase(), rest.to_string()),
+            None => ("error".into(), said.clone()),
+        };
+        let line = detail.strip_prefix("line ").and_then(|r| r.split(':').next()).and_then(|n| n.parse::<u64>().ok());
+        println!(
+            "{{\"version\":1,\"command\":\"replay\",\"input\":{},\"trace\":{},\"outcome\":{},\"exit_code\":{code},\"line\":{},\"detail\":{}}}",
+            q(&file),
+            q(&trace.display().to_string()),
+            q(&outcome),
+            line.map_or("null".into(), |l| l.to_string()),
+            q(&detail)
+        );
+    } else {
+        println!("{said}");
+    }
+    Ok(ExitCode::from(code as u8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signature_gives_the_types_a_trace_passes() {
+        let tokens = crate::lexer::lex("fn ex_multi(w: [u64; WN], out: [u64; OW], inc: u64) -> [u64; WR] { w }").unwrap();
+        let (name, params, ret) = signature(&tokens).unwrap();
+        assert_eq!((name.as_str(), params.len(), ret.replace(' ', "")), ("ex_multi", 3, "[u64;WR]".to_string()));
+        assert!(signature(&crate::lexer::lex("fn f(w: &[u64]) -> u64 { 0 }").unwrap()).is_none());
+    }
+}
