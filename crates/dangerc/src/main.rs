@@ -1358,6 +1358,28 @@ fn prove_program_contracts(
             report.results.len()
         );
     }
+    if code == 0 {
+        if let Some(out_path) = &invocation.output {
+            let stripped = contracts::strip_contract_attrs(text).unwrap_or_else(|| text.to_owned());
+            let elided = formal::control::elide::elide_proved_checks(&stripped, &program, &report, false);
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                }
+            }
+            std::fs::write(out_path, &elided.source)
+                .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+            eprintln!(
+                "danger: proved {}/{} contracts; elided {} check(s) in {} function(s): {}",
+                report.proved.len(),
+                report.results.len(),
+                elided.elided_ops,
+                elided.elided_fns.len(),
+                elided.elided_fns.join(", ")
+            );
+        }
+    }
     Ok(ExitCode::from(code))
 }
 
