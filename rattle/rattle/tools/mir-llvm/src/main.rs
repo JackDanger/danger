@@ -1,3 +1,4 @@
+// Modified by Jack Danger for Danger, 2026.
 mod decode;
 mod emit;
 mod encode;
@@ -46,14 +47,15 @@ const USAGE: &str = "usage:
       an opaque Rust value as its Box. An extern \"Rust\" import's symbol is its rattle_shim_ function,
       which `rattle shims` writes; with --shims FILE it is the one FILE defines for the import's path,
       and the emit fails if the MIR names another
-  mir-llvm emit --verified PROGRAM --sha256 HEX [--references FILE]... [--features FILE]...
+  mir-llvm emit --verified PROGRAM --sha256 HEX [--references FILE]... [--features FILE]... [--hints FILE]...
                 [--target ..] [--target-cpu NAME] [--target-feature ..] [--no-alias-attributes]
                 --output FILE.ll
       the same, from the whole program that `rattle verdict --mir` verified, and from nothing else;
       it refuses the file unless its SHA-256 is HEX and the checksum the verdict wrote at its end
       holds. The `.references` files, which `rattle mir` writes for each crate, give reference
-      parameters their alias attributes, and its `.features` files their target features. No
-      function gets an inline or cold attribute, and --machine weak is refused until a verdict
+      parameters their alias attributes, its `.features` files their target features, and
+      --hints accepts `.inline` files for inline and cold attributes unless --no-inline-hints
+      is set. --machine weak is refused until a verdict
       records the machine it covers
   mir-llvm dump FILTER MIR...
       print the functions and declarations whose names contain FILTER
@@ -90,6 +92,7 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     let mut sha256 = None;
     let mut references = Vec::new();
     let mut feature_files = Vec::new();
+    let mut hint_files = Vec::new();
     let mut target_cpu = None;
     let mut target_features = Vec::new();
     let mut output = None;
@@ -114,6 +117,7 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             "--sha256" => sha256 = words.next().map(|hex| hex.to_ascii_lowercase()),
             "--references" => references.push(words.next().ok_or(USAGE)?.clone()),
             "--features" => feature_files.push(words.next().ok_or(USAGE)?.clone()),
+            "--hints" => hint_files.push(words.next().ok_or(USAGE)?.clone()),
             "--target-cpu" => target_cpu = Some(words.next().ok_or(USAGE)?.clone()),
             "--target-feature" => {
                 let flags = words.next().ok_or(USAGE)?;
@@ -180,8 +184,8 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             verified_program(&path, &sha256, &references)?
         }
         None => {
-            if sha256.is_some() || !references.is_empty() || !feature_files.is_empty() {
-                return Err(format!("--sha256, --references and --features go with --verified\n{USAGE}"));
+            if sha256.is_some() || !references.is_empty() || !feature_files.is_empty() || !hint_files.is_empty() {
+                return Err(format!("--sha256, --references, --features and --hints go with --verified\n{USAGE}"));
             }
             let crate_name = crate_name.ok_or(USAGE)?;
             let main = item_id(&[&crate_name, "main"]);
@@ -207,8 +211,14 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
         let shims = shims.as_deref().map(foreign::Shims::read).transpose()?;
         module.foreign = Some(foreign::Foreign::new(&program, shims.as_ref())?);
     }
-    if inline_hints && !verified {
-        module.hints = hints::Hints::read(&inputs)?;
+    if inline_hints {
+        if verified {
+            for path in &hint_files {
+                module.hints.read_file(path)?;
+            }
+        } else {
+            module.hints = hints::Hints::read(&inputs)?;
+        }
     }
     if unwinds {
         if verified {

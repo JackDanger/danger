@@ -290,8 +290,9 @@ impl<'p> Module<'p> {
             tables_seen_by_openers: BTreeMap::new(),
             statics: BTreeMap::new(),
             static_queue: VecDeque::new(),
-            globals: String::new(),
-            loop_metadata: 0,
+            // Reserve the first two metadata IDs for edges into a direct trap.
+            globals: "!0 = !{!\"branch_weights\", i32 1, i32 2000}\n!1 = !{!\"branch_weights\", i32 2000, i32 1}\n".to_string(),
+            loop_metadata: 2,
             tables: BTreeMap::new(),
             identity_tables: HashMap::new(),
             dispatchers: BTreeMap::new(),
@@ -2117,7 +2118,15 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 let (ty, test) = self.scalar_operand(test)?;
                 let test = if ty == Ty::Bool { test } else { self.convert_integer(ty, &test, 1, false) };
                 let (yes, no, join) = (self.label(), self.label(), self.label());
-                self.terminate(&format!("br i1 {test}, label %{yes}, label %{no}"));
+                let is_trap = |stmts: &[Statement]| {
+                    matches!(stmts.last(), Some(Statement::Abort(_) | Statement::Unreachable))
+                };
+                let prof = match (is_trap(on_true), is_trap(on_false)) {
+                    (true, false) => ", !prof !0",
+                    (false, true) => ", !prof !1",
+                    _ => "",
+                };
+                self.terminate(&format!("br i1 {test}, label %{yes}, label %{no}{prof}"));
                 self.start_block(&yes);
                 self.body(on_true)?;
                 if !self.terminated {
@@ -4338,6 +4347,26 @@ mod tests {
                 Statement::Assign(2, Rvalue::Intrinsic(Intrinsic::WithAddr, operands)),
                 Statement::Return(Operand::Copy(returned)),
             ],
+        }
+    }
+
+    #[test]
+    fn only_weight_the_cold_arm_of_a_direct_trap() {
+        for (a, b, expected) in [(true, false, "!prof !0"), (false, true, "!prof !1"), (true, true, ""), (false, false, "")] {
+            let arm = |trap| if trap { vec![Statement::Unreachable] } else { vec![] };
+            let mut f = step(vec![], 0);
+            f.body = vec![
+                Statement::Cond(Operand::Copy(1), arm(a), arm(b)),
+                Statement::Return(Operand::Copy(0)),
+            ];
+            let mut program = Program::load(&[]).unwrap();
+            program.functions.insert(1, ("test".into(), f));
+            let mut module = Module::new(&program, Target::X86_64);
+            let instance = module.instance(1, vec![]);
+            let ir = module.instance_text(instance, 1, &[], "@test").unwrap();
+            let branch = ir.lines().find(|line| line.contains("br i1")).unwrap();
+            assert_eq!(branch.contains("!prof"), !expected.is_empty());
+            assert!(branch.contains(expected));
         }
     }
 

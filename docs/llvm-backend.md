@@ -67,6 +67,14 @@ speed, never meaning. On `alias_kernel` and `mpmc_handwritten`, the verdict's bu
 `noalias` attributes, against 268 and 306 from the sources (95 and 77 without the files), the same
 output, and run times within noise of the sources' builds, with or without the files (measured).
 
+The driver passes available program and library `.features` files to the verified
+emitter using `--features`. Set `DANGER_VERDICT_HINTS=1` to also pass `.inline`
+files with `--hints`. In an 11-round run on an i9-14900K, enabling the inline
+hints and trap weights together slowed `alias_kernel` from 254 to 329 ms.
+These files are compiler inputs outside the verified MIR digest. A conditional ending in a direct abort
+or unreachable statement on just one arm gets a cold branch weight on that arm.
+Both successors remain in the IR.
+
 ## Types and layout
 
 Layout is not LLVM's. `layout.rs` ports Rattle's algorithm, so that every value has the same

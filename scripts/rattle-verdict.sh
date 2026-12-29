@@ -243,8 +243,25 @@ if [ "$target" = aarch64 ] && ! grep -q 'rattle_aarch64_epoll_ctl_add' "$mir_llv
   echo "rattle-verdict: $mir_llvm's runtime doesn't convert AArch64's system calls to the verdict's x86-64 table, so an AArch64 build of it would be unproved" >&2
   exit 1
 fi
+# Kits and installed LLVM tools may predate either sidecar. Only pass files
+# the selected driver understands, from this build and its matching proof kit.
+sidecars=()
+for option in hints features; do
+  grep -q -- "--$option" "$mir_llvm/compile.sh" || continue
+  suffix=$option
+  if [ "$option" = hints ]; then
+    # Forced noinline can inhibit whole-program vectorization (alias_kernel).
+    [ "${DANGER_VERDICT_HINTS:-0}" = 1 ] || continue
+    suffix=inline
+  fi
+  for ref in "${references[@]}"; do
+    [ "$ref" != --references ] || continue
+    file=${ref%.references}.$suffix
+    [ ! -f "$file" ] || sidecars+=("--$option" "$file")
+  done
+done
 MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=$clang "$mir_llvm/compile.sh" --verified "$work/verdict" \
-  --sha256 "$sha256" "${references[@]}" --target "$target" --output "$work/$name" 2> "$work/compile.log" \
+  --sha256 "$sha256" "${references[@]}" ${sidecars[@]+"${sidecars[@]}"} --target "$target" --output "$work/$name" 2> "$work/compile.log" \
   || { cat "$work/compile.log" >&2; exit 1; }
 [ -z "${RATTLE_KEEP_IR:-}" ] || cp "$work/$name.ll" "$output.ll"
 if grep -q '^unsupported: ' "$work/compile.log"; then

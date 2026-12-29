@@ -41,6 +41,11 @@ impl Hints {
         Ok(hints)
     }
 
+    pub fn read_file(&mut self, path: &str) -> Result<(), String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        self.add(path, &text)
+    }
+
     /// The first line is `format 1`. Each other one is `always ID`, `inline ID`, `never ID` or
     /// `cold ID`, with the id in hexadecimal.
     fn add(&mut self, hints_path: &str, text: &str) -> Result<(), String> {
@@ -96,6 +101,19 @@ mod tests {
         let mut hints = Hints::default();
         hints.add("test.inline", text)?;
         Ok(hints)
+    }
+
+    #[test]
+    fn explicit_sidecars_accumulate_and_reject_duplicates() {
+        let path = std::env::temp_dir().join(format!("mir-llvm-{}.inline", std::process::id()));
+        let file = path.to_str().unwrap();
+        let mut h = hints("format 1\ninline 1\n").unwrap();
+        std::fs::write(&path, "format 1\ncold 2\n").unwrap();
+        h.read_file(file).unwrap();
+        assert_eq!(h.attributes(1), "inlinehint ");
+        assert_eq!(h.attributes(2), "cold ");
+        assert!(h.read_file(file).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

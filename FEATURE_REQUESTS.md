@@ -75,6 +75,12 @@ Where one does not hold yet, the gap is a request below.
 
 ### Every architecture
 
+- **Prove the LLVM projection and argument attributes.** The verdict driver passes optional inline and
+  feature sidecars to mir-llvm. Arbitrary MIR projections still cannot take `inbounds` (the
+  before-allocation counterexample in `docs/proof-track.md`). Done when an AnTT witness identifies
+  eligible projections and disjoint argument storage, and all seven release benchmarks meet
+  `rustc -O` with and without a proof kit.
+
 - **Bound every recursion of the compiler.** Some passes of the front end recurse once for each level that
   the source nests, so a deep enough source ends the compiler for lack of stack. They are the last lines of
   `compiler/cli/tests/recursion/arm64.txt`, and `library.txt` lacks them. Done when each is a loop or has a

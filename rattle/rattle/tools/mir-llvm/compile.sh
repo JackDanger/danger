@@ -1,8 +1,9 @@
 #!/bin/bash
+# Modified by Jack Danger for Danger, 2026.
 set -euo pipefail
 
 usage="usage: compile.sh --crate NAME --output EXECUTABLE [--target x86_64|aarch64|riscv64] [--target-cpu NAME] [--target-feature +NAME[,..]] [--opt LEVEL] [--no-alias-attributes] [--no-inline-hints] [--machine acquire-release|weak] [--unwind] [--hosted [--shims FILE]] MIR...
-       compile.sh --verified PROGRAM --sha256 HEX [--references FILE]... [--features FILE]... --output EXECUTABLE [OPTION]...
+       compile.sh --verified PROGRAM --sha256 HEX [--references FILE]... [--features FILE]... [--hints FILE]... --output EXECUTABLE [OPTION]...
 
 The second form compiles the whole program that \`rattle verdict --mir\` verified, once its SHA-256 is
 HEX; see \`mir-llvm emit\`. --unwind is for MIR from \`rattle mir --panic unwind\`, with each file's facts
@@ -44,7 +45,7 @@ while [ $# -gt 0 ]; do
     --lib) library=true emit_options+=("$1"); shift ;;
     --shims) emit_options+=("$1" "$2"); shift 2 ;;
     --verified) verdict=$2; shift 2 ;;
-    --sha256|--references|--machine|--features) emit_options+=("$1" "$2"); shift 2 ;;
+    --sha256|--references|--machine|--features|--hints) emit_options+=("$1" "$2"); shift 2 ;;
     *) inputs+=("$1"); shift ;;
   esac
 done
