@@ -284,27 +284,6 @@ struct CrateRewrite {
 
 const CRATE_REWRITES: &[CrateRewrite] = &[
     CrateRewrite {
-        package: "anymap3",
-        markers: &["A: ?Sized + Downcast", "trait IntoBox<A: ?Sized + Downcast>"],
-        replacements: &[
-            ("A: ?Sized + Downcast = dyn Any", "A: Downcast = Box<dyn Any>"),
-            ("A: ?Sized + Downcast", "A: Downcast"),
-            ("pub type AnyMap = Map<dyn Any>;", "pub type AnyMap = Map<Box<dyn Any>>;"),
-            ("Box<A>", "A"),
-            ("IntoA", "IntoBox<A>"),
-            ("fn downcast_unchecked<T: 'static>(self: Box<Self>) -> Box<T>;", "fn downcast_unchecked<T: 'static>(self) -> Box<T>;"),
-            (
-                "        impl Downcast for dyn $any_trait $(+ $auto_traits)* {\n            #[inline]\n            fn type_id(&self) -> TypeId {\n                self.type_id()\n            }\n\n            #[inline]\n            unsafe fn downcast_ref_unchecked<T: 'static>(&self) -> &T {\n                &*(self as *const Self as *const T)\n            }\n\n            #[inline]\n            unsafe fn downcast_mut_unchecked<T: 'static>(&mut self) -> &mut T {\n                &mut *(self as *mut Self as *mut T)\n            }\n\n            #[inline]\n            unsafe fn downcast_unchecked<T: 'static>(self: Box<Self>) -> Box<T> {\n                Box::from_raw(Box::into_raw(self) as *mut T)\n            }\n        }\n\n        impl<T: $any_trait $(+ $auto_traits)*> IntoBox<dyn $any_trait $(+ $auto_traits)*> for T {\n            #[inline]\n            fn into_box(self) -> Box<dyn $any_trait $(+ $auto_traits)*> {\n                Box::new(self)\n            }\n        }",
-                "        impl Downcast for Box<dyn $any_trait $(+ $auto_traits)*> {\n            #[inline]\n            fn type_id(&self) -> TypeId {\n                (**self).type_id()\n            }\n\n            #[inline]\n            unsafe fn downcast_ref_unchecked<T: 'static>(&self) -> &T {\n                &*(&**self as *const (dyn $any_trait $(+ $auto_traits)*) as *const T)\n            }\n\n            #[inline]\n            unsafe fn downcast_mut_unchecked<T: 'static>(&mut self) -> &mut T {\n                &mut *(&mut **self as *mut (dyn $any_trait $(+ $auto_traits)*) as *mut T)\n            }\n\n            #[inline]\n            unsafe fn downcast_unchecked<T: 'static>(self) -> Box<T> {\n                Box::from_raw(Box::into_raw(self) as *mut T)\n            }\n        }\n\n        impl<T: $any_trait $(+ $auto_traits)*> IntoBox<Box<dyn $any_trait $(+ $auto_traits)*>> for T {\n            #[inline]\n            fn into_box(self) -> Box<dyn $any_trait $(+ $auto_traits)*> {\n                Box::new(self)\n            }\n        }",
-            ),
-            ("Downcast::type_id(&*item)", "Downcast::type_id(&item)"),
-            (
-                "core::mem::transmute::<*mut dyn CloneAny, *mut _>(raw)",
-                "core::mem::transmute::<*mut dyn CloneAny, *mut ($t)>(raw)",
-            ),
-        ],
-    },
-    CrateRewrite {
         package: "half",
         markers: &[
             "use zerocopy::{transmute_mut, transmute_ref};",
