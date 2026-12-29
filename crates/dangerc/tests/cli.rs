@@ -2813,12 +2813,12 @@ fn a_mir_pass_does_not_stand_on_relaxed_accesses_that_race() {
     p.file("relaxed.dg", &model("@relaxed", "@relaxed"));
     let (code, text) = run("relaxed.dg", &[]);
     assert_eq!(code, Some(3), "{text}");
-    assert!(text.contains("RESULT: REFUSED, 99 states") && text.contains("`shared data`") && !text.contains("RESULT: PASS"), "{text}");
+    assert!(text.contains("RESULT: REFUSED, 99 states") && text.contains("this `let d` at line 3") && !text.contains("RESULT: PASS"), "{text}");
     let (_, json) = run("relaxed.dg", &["--json"]);
     assert!(json.contains(r#""outcome":"refused","verdict":null,"states":99"#), "{json}");
     p.file("mixed.dg", &model("@release", "@relaxed"));
     assert_eq!(run("mixed.dg", &[]).0, Some(3));
-    p.file("release.dg", "shared x: u8 = 0; shared y: u8 = 0; proc w { store@release x = 1; store y = 1; }");
+    p.file("release.dg", "shared x: u8 = 0; proc w { store@release x = 1; store x = 2; }");
     let (code, text) = run("release.dg", &[]);
     assert!(code == Some(3) && text.contains("a `@release` at line 1 beside a sequentially consistent operation"), "{text}");
     p.file("plain.dg", "shared x: u8 = 0; proc w { store x = 1; }");

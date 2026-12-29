@@ -27,6 +27,246 @@ impl Rng {
     }
 }
 
+/// How a random program is written: the same runs in other types, with functions or with a monitor.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub struct Look {
+    pub ty: &'static str,
+    /// In wide types each number stands for that many `K`, so that arithmetic ends where it does in `u8`.
+    bits: u32,
+    calls: bool,
+    /// The two words are one array, which operations index with a local.
+    array: bool,
+    /// A monitor keeps the ghost, and changes state with it.
+    pub monitor: bool,
+    /// A `lemma`, which need not hold.
+    lemma: bool,
+    given: Given,
+    starts: Starts,
+}
+
+/// The numbers that the state of a program starts with.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub struct Starts {
+    pub words: [u8; 2],
+    pub locked: u8,
+    pub ghost: u8,
+    pub own: [u8; 2],
+}
+
+/// How a program gives a number a name.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub enum Given {
+    Const,
+    Param,
+    /// A `param` with another value than the one that its `model` block gives it.
+    Model,
+}
+
+#[allow(dead_code)]
+impl Given {
+    pub fn random(rng: &mut Rng) -> Self {
+        rng.pick(&[Given::Const, Given::Param, Given::Model, Given::Model, Given::Model])
+    }
+
+    pub fn item(self, name: &str, ty: &str, value: u64) -> String {
+        match self {
+            Given::Const => format!("const {name}: {ty} = {value};"),
+            Given::Param => format!("param {name}: {ty} = {value};"),
+            Given::Model => format!("param {name}: {ty} = {};\nmodel {{ {name} = {value}; }}", value + 1),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl Look {
+    pub const PLAIN: Look = Look { ty: "u8", bits: 8, calls: false, array: false, monitor: false, lemma: false, given: Given::Const, starts: Starts { words: [0; 2], locked: 0, ghost: 0, own: [0; 2] } };
+
+    pub fn random(rng: &mut Rng) -> Self {
+        let (ty, bits) = rng.pick(&[("u8", 8), ("u16", 16), ("u32", 32), ("u64", 64), ("usize", 64), ("bool", 1)]);
+        let mut look = Look { ty, bits, calls: rng.chance(50), array: rng.chance(30), monitor: rng.chance(40), lemma: rng.chance(30), given: Given::random(rng), ..Look::PLAIN };
+        let base = usize::from(look.base());
+        let mut start = || if rng.chance(60) { 0 } else { rng.below(base) as u8 };
+        look.starts = Starts { words: [start(), start()], locked: start(), ghost: start(), own: [start(), start()] };
+        look
+    }
+
+    pub fn starts(&self) -> Starts {
+        let words = if self.array { [self.starts.words[0]; 2] } else { self.starts.words };
+        Starts { words, ..self.starts }
+    }
+
+    /// The number without a name, as a start has to be.
+    pub fn literal(&self, n: u8) -> String {
+        Look { calls: false, ..*self }.number(n)
+    }
+
+    /// The same with a name for each word.
+    pub fn with_words(self) -> Self {
+        Look { array: false, ..self }
+    }
+
+    /// How many numbers there are.
+    pub fn base(&self) -> u8 {
+        if self.is_bool() { 2 } else { 3 }
+    }
+
+    pub fn is_bool(&self) -> bool {
+        self.bits == 1
+    }
+
+    pub fn is_wide(&self) -> bool {
+        self.bits > 8
+    }
+
+    /// In wide types one is `K`, and two is written out, so that a wrong `K` changes the runs.
+    pub fn number(&self, n: u8) -> String {
+        match n {
+            _ if self.is_bool() => ["false", "true"][usize::from(n)].to_owned(),
+            1 if self.is_wide() && self.calls => "K".to_owned(),
+            3.. if self.is_wide() && self.calls => format!("{n} * K"),
+            _ if self.is_wide() => (u64::from(n) << (self.bits - 8)).to_string(),
+            _ => n.to_string(),
+        }
+    }
+
+    /// The next number, and after the last one the first.
+    pub fn next(&self, of: &str) -> String {
+        if self.calls {
+            format!("next({of})")
+        } else {
+            self.after(of)
+        }
+    }
+
+    fn after(&self, of: &str) -> String {
+        if self.is_bool() {
+            format!("!{of}")
+        } else {
+            format!("({of} + {}) % {}", self.number(1), if self.is_wide() { format!("({})", self.number(3)) } else { "3".to_owned() })
+        }
+    }
+
+    pub fn compare(&self, of: &str, op: &str, n: u8) -> String {
+        if self.calls && op == "==" {
+            format!("same({of}, {})", self.number(n))
+        } else {
+            format!("{of} {op} {}", self.number(n))
+        }
+    }
+
+    /// Any number below `n`.
+    pub fn choose(&self, to: &str, n: u8) -> String {
+        if self.is_bool() {
+            format!("{{ let v: u8 = choose(0..2); {to} = v == 1; }}")
+        } else if self.is_wide() {
+            format!("{{ let v: {} = choose(0..{n}); {to} = v * {}; }}", self.ty, self.number(1))
+        } else {
+            format!("{to} = choose(0..{n});")
+        }
+    }
+
+    /// Gives a local a value through a `&mut`.
+    pub fn through(&self, to: &str, value: &str) -> String {
+        let last = if self.calls { format!("put(&mut {to}, v);") } else { format!("let r = &mut {to}; *r = v;") };
+        format!("{{ let v: {} = {value}; {last} }}", self.ty)
+    }
+
+    /// One of the two words where code or a claim reads it.
+    pub fn word(&self, w: usize) -> &'static str {
+        if self.array { ["w[0]", "w[1]"][w] } else { ["x", "y"][w] }
+    }
+
+    /// An operation on one of the two words, which `op` writes with the word's name.
+    pub fn access(&self, w: usize, op: impl Fn(&str) -> String) -> String {
+        if self.array { format!("at = {w}; {}", op("w[at]")) } else { op(["x", "y"][w]) }
+    }
+
+    /// A plain store of a value. The functions have operations of their own.
+    pub fn store(&self, w: usize, value: &str) -> String {
+        match (self.calls, self.array) {
+            (true, true) => format!("keep({w}, {value});"),
+            (true, false) => format!("keep_{}({value});", ["x", "y"][w]),
+            _ => self.access(w, |word| format!("store {word} = {value};")),
+        }
+    }
+
+    pub fn load(&self, to: &str, w: usize) -> String {
+        match (self.calls, self.array) {
+            (true, true) => format!("{to} = seen({w});"),
+            (true, false) => format!("{to} = seen_{}();", ["x", "y"][w]),
+            _ => self.access(w, |word| format!("{to} = load {word};")),
+        }
+    }
+
+    /// The ghost where code or a claim reads it.
+    pub fn ghost(&self) -> &'static str {
+        if self.monitor { "S.g" } else { "g" }
+    }
+
+    pub fn tell(&self, value: &str) -> String {
+        if self.monitor { format!("announce(Told::G {{ n: {value} }});") } else { format!("g = {value};") }
+    }
+
+    /// The locals that every process has.
+    pub fn locals(&self) -> String {
+        let [a, b] = self.starts().own.map(|n| self.literal(n));
+        let at = if self.array { "    let mut at: usize = 0;\n" } else { "" };
+        format!("    let mut a: {0} = {a};\n    let mut b: {0} = {b};\n{at}", self.ty)
+    }
+
+    /// The words, the ghost and what they need. A `hot` monitor has to leave its second state again.
+    pub fn items(&self, hot: bool) -> String {
+        let (ty, zero, ghost) = (self.ty, self.number(0), self.literal(self.starts().ghost));
+        let [x, y] = self.starts().words.map(|n| self.literal(n));
+        let mut out = String::new();
+        if self.is_wide() && self.calls {
+            writeln!(out, "{}", self.given.item("K", ty, 1u64 << (self.bits - 8))).unwrap();
+        }
+        if self.array {
+            writeln!(out, "shared w: [{ty}; 2] = [{x}; 2];").unwrap();
+        } else {
+            writeln!(out, "shared x: {ty} = {x};\nshared y: {ty} = {y};").unwrap();
+        }
+        if self.monitor {
+            let (one, two) = (self.number(1), if self.is_bool() { String::new() } else { format!("assert!(n != {}); ", self.number(2)) });
+            let hot = if hot { "hot " } else { "" };
+            writeln!(out, "#[derive(Clone, Copy)]\nenum Told {{ G {{ n: {ty} }} }}\nmonitor S observes Told {{\n    var g: {ty} = {ghost};").unwrap();
+            writeln!(out, "    start state One {{ on Told::G {{ n }} => {{ g = n; if n == {one} {{ goto Two; }} }} }}").unwrap();
+            writeln!(out, "    {hot}state Two {{ on Told::G {{ n }} => {{ {two}g = n; if n == {zero} {{ goto One; }} }} }}\n}}").unwrap();
+        } else {
+            writeln!(out, "aux g: {ty} = {ghost};").unwrap();
+        }
+        if self.calls {
+            writeln!(out, "fn next(v: {ty}) -> {ty} {{ {} }}\nfn same(v: {ty}, n: {ty}) -> bool {{ v == n }}\nfn put(to: &mut {ty}, v: {ty}) {{ *to = v; }}", self.after("v")).unwrap();
+            if self.array {
+                writeln!(out, "fn keep(at: usize, v: {ty}) {{ store w[at] = v; }}\nfn seen(at: usize) -> {ty} {{ load w[at] }}").unwrap();
+            } else {
+                for word in ["x", "y"] {
+                    writeln!(out, "fn keep_{word}(v: {ty}) {{ store {word} = v; }}\nfn seen_{word}() -> {ty} {{ load {word} }}").unwrap();
+                }
+            }
+        }
+        if self.lemma {
+            writeln!(out, "lemma settled: {};", self.compare(self.word(0), "==", 1)).unwrap();
+        }
+        out
+    }
+}
+
+/// The state of the monitor of [`Look::items`]: whether it is in its second state. `None` where it
+/// fails.
+#[allow(dead_code)]
+pub fn told(second: bool, n: u8) -> Option<bool> {
+    match (second, n) {
+        (true, 2) => None,
+        (true, n) => Some(n != 0),
+        (false, n) => Some(n == 1),
+    }
+}
+
 const WORDS: [&str; 2] = ["x", "y"];
 const NAMES: [&str; 2] = ["v", "w"];
 const HELPERS: &str = "fn same(w: u8) -> u8 { w }\nfn next(w: u8) -> u8 { w + 1 }\nfn half(w: u8) -> u8 { w / 2 }\nfn low(w: u8) -> u8 { 1 + w % 3 }\nfn drop_low(w: u8) -> u8 { w - w % 2 + 1 }\n";

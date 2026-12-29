@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt::Write;
 
-use super::programs::Rng;
+use super::programs::{Given, Rng};
 
 const VARIANTS: [&str; 3] = ["A", "B", "C"];
 /// Runs in which a mailbox holds more messages than this are cut short.
@@ -112,6 +112,8 @@ enum Claim {
 pub struct Program {
     procs: Vec<Proc>,
     claim: Claim,
+    /// How the number of members of a process set has a name, if it has one.
+    given: Option<Given>,
 }
 
 struct Maker<'r> {
@@ -464,7 +466,8 @@ impl Program {
                 body,
             });
         }
-        let mut program = Program { procs, claim: Claim::Ghost("==", 0) };
+        let given = maker.rng.chance(60).then(|| Given::random(maker.rng));
+        let mut program = Program { procs, claim: Claim::Ghost("==", 0), given };
         let claims: Vec<Claim> = program.claiming(rng, CLAIMS).into_iter().map(|(_, other)| other.claim).collect();
         let wanted = rng.below(CLAIMS);
         program.claim = claims[wanted].clone();
@@ -513,7 +516,7 @@ impl Program {
         let shape = |variant| Shape { variant, number: None, flag: None, from, to: Some((1, None)) };
         let pairs = (0..9).map(|k| (k / 3, k % 3)).filter(|(a, b)| a != b);
         let claims = pairs.flat_map(|(a, b)| [Claim::Behind(shape(a), b), Claim::Before(shape(a), shape(b))]);
-        claims.map(|claim| Program { procs: procs.clone(), claim }).collect()
+        claims.map(|claim| Program { procs: procs.clone(), claim, given: None }).collect()
     }
 
     /// The same program with other claims, each beside its text.
@@ -915,8 +918,14 @@ impl Program {
 
     pub fn source(&self) -> String {
         let mut out = String::from("#[derive(Clone, Copy)]\nenum Msg { A { n: u8 }, B { n: u8, ok: bool }, C }\naux g: u8 = 0;\n");
+        let many = self.procs.iter().map(|p| p.count).max().unwrap_or(1);
+        let given = self.given.filter(|_| many > 1);
+        if let Some(given) = given {
+            writeln!(out, "{}", given.item("N", "usize", many as u64)).unwrap();
+        }
         for (k, p) in self.procs.iter().enumerate() {
-            let many = if p.count > 1 { format!("[i in 0..{}]", p.count) } else { String::new() };
+            let end = if given.is_some() { "N".to_owned() } else { p.count.to_string() };
+            let many = if p.count > 1 { format!("[i in 0..{end}]") } else { String::new() };
             let words = [(p.unordered, "unordered"), (p.lossy, "lossy"), (p.duplicating, "duplicating")];
             let words: Vec<&str> = words.iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect();
             let kind = if words.is_empty() { String::new() } else { format!("({})", words.join(", ")) };

@@ -117,13 +117,13 @@ Where one does not hold yet, the gap is a request below.
 - **Audit unwinding models.** `danger audit` refuses a model that catches panics, or that calls code of its
   package, because only the MIR explorer runs those. It would have to check each broken program there, as
   `crates/dangerc/src/audit/tests.rs` does with the local checker. That needs a Danger build of Rattle, and
-  no released one is trusted yet (see "Let more passes of the MIR explorer stand"). Done when
+  no released one is trusted yet (see `crates/dangerc/src/covered.rs`). Done when
   `danger audit examples/unwind_worker.dg` answers as an ordinary check of each broken program does.
-- **Let more passes of the MIR explorer stand.** `danger` refuses each one, as no released toolchain has
-  passed the comparison in `crates/dangerc/tests/mir_agrees.rs`. After that, `crates/dangerc/src/covered.rs`
-  lists what stands: not `param`, functions, monitors, `lemma`, other types than `u8`, liveness or `fetch` beside a
-  lock or a mailbox, `seqcst` beside a weaker ordering, or unwinding, which has no other checker. Done when the random
-  programs have each of them, 2,000 fresh ones end without a wrong pass, and the list names them.
+- **Compare larger models with the MIR explorer.** `crates/dangerc/src/covered.rs` refuses its pass for a
+  `struct`, a `machine`, a loop or a closure in a claim, and a weak ordering beside a lock, a mailbox or a
+  liveness property. One word with `seqcst` and weaker operations has runs in C++ that the explorer does
+  not make. Done when `examples/two_phase_commit.dg` and `examples/termination.dg` pass with `--explorer mir`,
+  and 2,000 random programs with all that they contain end without a wrong pass.
 - **Store what a lock guards in one statement.** `lock g = m { store x = *g; }` ends in `cannot find value
   g in this scope`, though the program is valid. `let v: u8 = *g; store x = v;` works. Done when the
   first form checks, builds and proves as the second does.

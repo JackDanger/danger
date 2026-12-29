@@ -9,7 +9,7 @@
 //! decides. Add one to the list only with the random programs that have it.
 
 use crate::ast::{
-    Action, AuxGlobal, Mailbox, Op, Ordering, Place, Proc, Program, Property, ReceiveArm, Refines, Rhs, RustItem, Shared, SharedKind, Spec, Stmt, StmtKind, Temporal, Timeout,
+    Action, AuxGlobal, Handler, Mailbox, Monitor, Op, Ordering, Proc, Program, Property, ReceiveArm, Refines, Rhs, RustItem, Shared, SharedKind, Spec, Stmt, StmtKind, Temporal, Timeout,
     Tokens, Var,
 };
 use crate::backend::ExploreOutput;
@@ -112,32 +112,49 @@ pub(crate) fn covers(program: &Program) -> bool {
 /// What the model has that no random program does, in the words of its source.
 fn uncovered(program: &Program) -> Option<String> {
     let Program {
-        rust_items, not_inlined, shared, auxes, params, variants, procs, invariants, transitions, lemmas, properties, fairness, specs, refinements, monitors,
-        models, expectations: _, acceptances: _, unwinds, placed: _, fine: _, in_order: _, contracts, bindings, recoveries, invariant_scopes, records: _, codes: _, names: _, shapes: _, covers: _, coverages: _,
+        rust_items, not_inlined, shared, auxes, params, variants, procs, invariants, transitions, lemmas: _, properties, fairness, specs, refinements, monitors,
+        models, expectations: _, acceptances: _, unwinds, placed: _, fine: _, in_order: _, contracts, bindings, recoveries, invariant_scopes, records, codes, names, shapes, covers, coverages,
     } = &program.for_model();
     let named = |found: bool, what: &str| found.then(|| what.to_owned());
-    named(*unwinds, "`#![panic(unwind)]`")
-        .or_else(|| not_inlined.first().map(|e| format!("the call at line {}", e.line)))
-        .or_else(|| params.first().map(|p| format!("`param {}`", p.name)))
+    let mut constants = Names::default();
+    constants.extend(rust_items.iter().filter(|i| i.keyword == "const").filter_map(|i| i.name.as_ref()).chain(params.iter().map(|p| &p.name)));
+    not_inlined
+        .first()
+        .map(|e| format!("the call at line {}", e.line))
+        .or_else(|| params.iter().find(|p| !(TYPES.iter().any(|ty| matches!(p.ty.as_slice(), [one] if one.is(ty))) && counted(&p.value))).map(|p| format!("the type or the value of `param {}`", p.name)))
+        .or_else(|| records.first().map(|r| format!("`record {}`", r.name)))
+        .or_else(|| codes.first().map(|c| format!("`codes {}`", c.name)))
+        .or_else(|| names.first().map(|n| format!("`names {}`", n.name)))
+        .or_else(|| shapes.first().map(|(name, _)| format!("`shape {name}`")))
+        .or_else(|| covers.first().map(|c| format!("`cover {}`", c.name)))
+        .or_else(|| named(!coverages.is_empty(), "a `coverage` table"))
         .or_else(|| variants.first().map(|v| format!("`variant {}`", v.name)))
         .or_else(|| transitions.first().map(|t| format!("`transition {}`", t.name)))
-        .or_else(|| lemmas.first().map(|l| format!("`lemma {}`", l.name)))
         .or_else(|| fairness.iter().find(|f| f.member.is_some()).map(|f| format!("the `fair` at line {} for one member", f.line)))
-        .or_else(|| specs.iter().find_map(spec))
+        .or_else(|| specs.iter().find_map(|s| spec(s, &constants)))
         .or_else(|| together(&program.for_model()))
-        .or_else(|| monitors.first().map(|m| format!("`monitor {}`", m.name)))
-        .or_else(|| named(!models.is_empty(), "a `model` block"))
+        .or_else(|| named(*unwinds && !monitors.is_empty(), "a `monitor` beside `#![panic(unwind)]`"))
+        .or_else(|| models.iter().find(|m| m.name.is_some() || !m.constraints.is_empty() || !m.values.iter().all(|(_, value)| counted(value))).map(|m| format!("the `model` block at line {}", m.line)))
         .or_else(|| contracts.first().map(|c| format!("the contract `{}`", c.name)))
         .or_else(|| bindings.first().map(|b| format!("the `binds` at line {}", b.line)))
         .or_else(|| recoveries.first().map(|r| format!("the `recovery` at line {}", r.line)))
         .or_else(|| invariant_scopes.first().map(|(name, _)| format!("the scope of `{name}`")))
         .or_else(|| rust_items.iter().find_map(item))
         .or_else(|| shared.iter().find_map(word))
-        .or_else(|| auxes.iter().find_map(|AuxGlobal { name, ty, init, line: _ }| scalar(ty, init).then_some(()).map_or_else(|| Some(format!("the type or the start of `{name}`")), |()| None)))
+        .or_else(|| auxes.iter().filter(|a| !monitors.iter().any(|m| m.name == a.name)).find(|AuxGlobal { name: _, ty, init, line: _ }| !scalar(ty, init)).map(|a| format!("the type or the start of `{}`", a.name)))
         .or_else(|| {
             let mut names = Names::default();
             names.extend(shared.iter().map(|s| &s.name).chain(auxes.iter().map(|a| &a.name)).chain(procs.iter().map(|p| &p.name)));
-            names.extend(rust_items.iter().flat_map(|i| &i.body).filter(|t| t.is_ident() && !t.is("u8") && !t.is("bool")).map(|t| &t.text));
+            names.extend(rust_items.iter().filter(|i| i.keyword != "fn").flat_map(|i| &i.body).filter(|t| t.is_ident() && !TYPES.iter().any(|ty| t.is(ty))).map(|t| &t.text));
+            names.extend(monitors.iter().map(|m| &m.name).chain(params.iter().map(|p| &p.name)));
+            if let Some(found) = monitors.iter().find_map(|m| monitor(m, &mut names)) {
+                return Some(found);
+            }
+            let functions: Vec<String> = rust_items.iter().filter(|i| i.keyword == "fn").filter_map(|i| Some(format!("{}(", i.name.as_ref()?))).collect();
+            names.extend(&functions);
+            if *unwinds {
+                names.extend([&UNWINDS.to_owned()]);
+            }
             let mut all = names.clone();
             for p in procs {
                 let mut own = names.clone();
@@ -163,7 +180,12 @@ fn uncovered(program: &Program) -> Option<String> {
             };
             let maps = |r: &Refines| {
                 let Refines { spec, fields, line: _ } = r;
-                let whole = |to: &Tokens| matches!(to.as_slice(), [one] if one.is_ident());
+                let whole = |to: &Tokens| match to.as_slice() {
+                    [one] => one.is_ident(),
+                    [array, open, at, _] => array.is_ident() && open.is("[") && number(at),
+                    [monitor, dot, field] => monitor.is_ident() && dot.is(".") && field.is_ident(),
+                    _ => false,
+                };
                 named(!fields.iter().all(|(_, to)| whole(to)), &format!("what `refines {spec}` maps")).or_else(|| fields.iter().find_map(|(_, to)| claim(spec, to)))
             };
             invariants.iter().find_map(|i| claim(&i.name, &i.expr)).or_else(|| properties.iter().find_map(live)).or_else(|| refinements.iter().find_map(maps))
@@ -171,15 +193,15 @@ fn uncovered(program: &Program) -> Option<String> {
 }
 
 /// A spec of one number, whose actions neither promise to happen nor claim anything.
-fn spec(spec: &Spec) -> Option<String> {
-    let Spec { name, vars, actions, invariants, properties, .. } = spec;
+fn spec(spec: &Spec, constants: &Names) -> Option<String> {
+    let Spec { name, vars, actions, invariants, properties, covers, lemmas: _, line: _ } = spec;
     let said = |what: &str| Some(format!("{what} `spec {name}`"));
-    let mut names = Names::default();
+    let mut names = constants.clone();
     names.extend(vars.iter().map(|v| &v.name));
     if !matches!(vars.as_slice(), [Var { name: _, ty, init }] if scalar(ty, init)) {
         return said("the state of");
     }
-    if !invariants.is_empty() || !properties.is_empty() {
+    if !invariants.is_empty() || !properties.is_empty() || !covers.is_empty() {
         return said("a claim in");
     }
     actions.iter().find_map(|Action { name, fair, params, guard, body, .. }| {
@@ -193,46 +215,50 @@ fn spec(spec: &Spec) -> Option<String> {
     })
 }
 
-/// What no random program has together: a lock or a mailbox beside anything that the programs of
-/// plain operations are for, and an ordering beside `seqcst` or a claim about whole runs.
+/// What no random program has together: an ordering beside a lock, a mailbox or a claim about whole runs,
+/// and one beside `seqcst`, unless each word has just one of them and every weak read acquires and every
+/// weak write releases. Only then does the order in which the `seqcst` operations run have all that C++
+/// allows.
 fn together(program: &Program) -> Option<String> {
-    let (mut blocks, mut weak, mut strong, mut more) = (program.procs.iter().any(|p| p.mailbox.is_some()), None, false, None);
+    let (mut blocks, mut weak, mut half) = (program.procs.iter().any(|p| p.mailbox.is_some()), None, None);
+    let (mut strong, mut others) = (std::collections::BTreeSet::new(), std::collections::BTreeMap::new());
     for p in &program.procs {
         crate::ast::walk(&p.body, &mut |s| {
             blocks |= matches!(s.kind, StmtKind::Lock { .. } | StmtKind::Receive { .. });
-            let Some(op) = s.op() else { return };
-            let said = |word: &str| format!("a `{word}` at line {}", s.line);
-            match op {
-                Op::Load { order: Ordering::SeqCst, until: None, .. } | Op::Store { order: Ordering::SeqCst, .. } => strong = true,
-                Op::Load { order: Ordering::SeqCst, until: Some(_), .. } => {
-                    strong = true;
-                    more.get_or_insert_with(|| said("load .. until"));
-                }
-                Op::Swap { order: Ordering::SeqCst, .. } | Op::Fetch { order: Ordering::SeqCst, .. } | Op::Cas { success: Ordering::SeqCst, .. } => {
-                    strong = true;
-                    more.get_or_insert_with(|| said("read-modify-write"));
-                }
-                Op::Load { order, .. } | Op::Store { order, .. } | Op::Swap { order, .. } | Op::Fetch { order, .. } | Op::Cas { success: order, .. } => {
-                    strong |= matches!(op, Op::Cas { failure: Ordering::SeqCst, .. });
-                    weak.get_or_insert_with(|| said(&format!("@{}", order.word())));
-                }
-                Op::Fence | Op::Choose(_) => {}
+            let Some((op, place)) = s.op().and_then(|op| Some((op, op.place()?))) else { return };
+            let (order, whole) = match op {
+                Op::Load { order, .. } => (order, order.acquires()),
+                Op::Store { order, .. } => (order, order.releases()),
+                Op::Swap { order, .. } | Op::Fetch { order, .. } => (order, order.acquires() && order.releases()),
+                Op::Cas { success, failure, .. } => (success, success.acquires() && success.releases() && failure.acquires()),
+                Op::Fence | Op::Choose(_) => return,
+            };
+            if *order == Ordering::SeqCst {
+                strong.insert(place.name.clone());
+                return;
             }
+            let said = format!("a `@{}` at line {}", order.word(), s.line);
+            if !whole {
+                half.get_or_insert_with(|| said.clone());
+            }
+            others.entry(place.name.clone()).or_insert_with(|| said.clone());
+            weak.get_or_insert(said);
         });
     }
     let runs = program.properties.first().map(|p| format!("the liveness property `{}`", p.name)).or_else(|| program.refinements.first().map(|r| format!("`refines {}`", r.spec)));
     let unfair = program.procs.iter().find(|p| p.unfair).map(|p| format!("`unfair` of `{}`", p.name)).or_else(|| program.fairness.first().map(|f| format!("the `fair` at line {}", f.line)));
-    let whole = runs.or(unfair);
+    let hot = program.monitors.iter().find(|m| m.states.iter().any(|s| s.hot)).map(|m| format!("a `hot` state of `{}`", m.name));
+    let whole = runs.or(unfair).or(hot);
     let beside = |what: Option<String>, other: &str| what.map(|what| format!("{what} beside {other}"));
-    if blocks {
-        return beside(weak.or(more).or(whole), "a lock or a mailbox");
+    if blocks && !program.unwinds {
+        return beside(weak, "a lock or a mailbox");
     }
-    let claims = program.invariants.iter().map(|i| &i.expr).chain(program.properties.iter().flat_map(|p| p.formula.parts()));
-    if let Some(label) = claims.flatten().find_map(|t| t.text.strip_prefix("at_")) {
-        return Some(format!("`at({label})` without a lock or a mailbox"));
+    if program.unwinds {
+        return beside(weak.or(whole), "`#![panic(unwind)]`");
     }
     weak.as_ref()?;
-    beside(whole, "a weak ordering").or_else(|| beside(weak.filter(|_| strong), "a sequentially consistent operation"))
+    let mixed = others.into_iter().find(|(word, _)| strong.contains(word)).map(|(_, said)| said);
+    beside(whole, "a weak ordering").or_else(|| beside(half.filter(|_| !strong.is_empty()).or(mixed), "a sequentially consistent operation"))
 }
 
 /// The names that an expression may use, as it can neither call nor borrow them.
@@ -242,9 +268,26 @@ struct Names(std::collections::BTreeSet<String>);
 /// Among the names of a claim, which may ask about processes and messages.
 const CLAIMS: &str = "a claim";
 
+/// Among the names of a program that unwinds.
+const UNWINDS: &str = "an unwinding program";
+/// The same in a `catch_unwind`, which would catch a failed assertion of `aux` code.
+const CAUGHT: &str = "a caught panic";
+
+const TYPES: &[&str] = &["u8", "u16", "u32", "u64", "usize", "bool"];
+
 impl Names {
     fn extend<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
         self.0.extend(names.into_iter().cloned());
+    }
+
+    /// Whether inlining a function gave this name, to a parameter as `function_parameter` or to a value.
+    fn binds(&self, name: &str) -> bool {
+        name.starts_with("__dg_op_") || self.0.iter().filter_map(|f| f.strip_suffix('(')).any(|f| name.strip_prefix(f).is_some_and(|rest| rest.starts_with('_')))
+    }
+
+    /// Whether there is a function to call.
+    fn calls(&self) -> bool {
+        self.0.iter().any(|name| name.ends_with('('))
     }
 
     fn iter(&self) -> impl Iterator<Item = &String> {
@@ -257,34 +300,107 @@ fn text(tokens: &Tokens) -> String {
 }
 
 fn number(token: &Token) -> bool {
-    token.kind == Kind::Literal && token.text.parse::<u8>().is_ok()
+    token.kind == Kind::Literal && token.text.parse::<u64>().is_ok()
+}
+
+fn value(token: &Token) -> bool {
+    number(token) || token.is("true") || token.is("false")
+}
+
+fn plain_type(ty: &Tokens) -> bool {
+    matches!(ty.as_slice(), [one] if TYPES.iter().any(|ty| one.is(ty)))
+}
+
+/// A number alone.
+fn counted(value: &Tokens) -> bool {
+    matches!(value.as_slice(), [one] if number(one))
 }
 
 fn scalar(ty: &Tokens, init: &Tokens) -> bool {
-    text(ty) == "u8" && matches!(init.as_slice(), [one] if number(one))
+    plain_type(ty) && matches!(init.as_slice(), [one] if value(one))
 }
 
-/// The enums of messages, and the import that a lock needs.
+/// A function of one expression or assignment over its parameters and the constants, which calls nothing.
+/// One with operations stands inlined in the processes that call it.
+fn function(body: &Tokens) -> Option<()> {
+    let open = body.iter().position(|t| t.is("("))?;
+    let close = crate::sugar::matching_close(body, open)?;
+    let start = close + body[close..].iter().position(|t| t.is("{"))?;
+    let result = &body[close + 1..start];
+    let typed = |t: &[Token]| matches!(t, [ty] if TYPES.iter().any(|one| ty.is(one)));
+    let mut names = Names::default();
+    names.extend(body.iter().filter(|t| t.is_ident() && t.text.chars().all(|c| c.is_ascii_uppercase() || c == '_')).map(|t| &t.text));
+    for param in crate::sugar::split_top(&body[open + 1..close], ",") {
+        let [name, colon, ty @ ..] = param.as_slice() else { return None };
+        let ty = match ty {
+            [and, word, rest @ ..] if and.is("&") && word.is("mut") => rest,
+            _ => ty,
+        };
+        if !colon.is(":") || !typed(ty) {
+            return None;
+        }
+        names.extend([&name.text]);
+    }
+    let returns = result.is_empty() || matches!(result, [arrow, ty] if arrow.is("->") && typed(std::slice::from_ref(ty)));
+    (open == 2 && returns && stray(&body[start..].to_vec(), &names).is_none()).then_some(())
+}
+
+/// A handler without each `goto STATE;`, which the parser writes as `{ __goto = Some(..); }`.
+fn without_jumps(body: &Tokens) -> Tokens {
+    let mut rest = Vec::new();
+    let mut end = 0;
+    for (at, t) in body.iter().enumerate() {
+        if t.is("__goto") && body.get(at + 2).is_some_and(|t| t.is("Some")) {
+            end = crate::sugar::matching_close(body, at + 3).map_or(body.len(), |close| close + 1);
+        }
+        if at >= end {
+            rest.push(t.clone());
+        }
+    }
+    rest
+}
+
+/// Its states' handlers, each over the fields of one message.
+fn monitor(monitor: &Monitor, names: &mut Names) -> Option<String> {
+    let Monitor { name, observes: _, vars, start: _, states, line: _ } = monitor;
+    if let Some(var) = vars.iter().find(|v| !scalar(&v.ty, &v.init)) {
+        return Some(format!("the type or the start of `{name}.{}`", var.name));
+    }
+    names.extend(vars.iter().map(|v| &v.name));
+    states.iter().find_map(|state| {
+        let said = |found: String| format!("{found} in the state `{}` of `{name}`", state.name);
+        state.handlers.iter().find_map(|Handler { pattern, guard, body }| {
+            let mut names = names.clone();
+            names.extend(pattern.iter().filter(|t| t.is_ident() && t.text.starts_with(char::is_lowercase)).map(|t| &t.text));
+            names.extend(["if", "else"].map(str::to_owned).iter());
+            stray(pattern, &names).or_else(|| stray(guard.as_ref()?, &names)).or_else(|| stray(&without_jumps(body), &names)).map(said)
+        })
+    })
+}
+
+/// The enums of messages, the functions and constants, and the import that a lock needs.
 fn item(item: &RustItem) -> Option<String> {
-    const PLAIN: &[&str] = &["#", "[", "derive", "(", "Clone", "Copy", ")", "]", ",", "{", "}", ":", "enum", "u8", "bool"];
-    let RustItem { module_source, attrs, body, only: _, keyword, name, inlined: _, contract: _ } = item;
+    const PLAIN: &[&str] = &["#", "[", "derive", "(", "Clone", "Copy", ")", "]", ",", "{", "}", ":", "enum"];
+    let RustItem { module_source, attrs, body, only: _, keyword, name, inlined, contract } = item;
     let plain = |t: &Token| PLAIN.iter().any(|p| t.is(p)) || t.is_ident() && t.text.starts_with(|c: char| c.is_alphabetic());
     let covered = match keyword.as_str() {
+        "fn" => *inlined || attrs.is_empty() && function(body).is_some(),
+        "const" => attrs.is_empty() && matches!(body.as_slice(), [_, _, colon, ty, equals, to, _] if colon.is(":") && equals.is("=") && number(to) && TYPES.iter().any(|one| ty.is(one))),
         "enum" => attrs.iter().chain(body).all(plain),
         "use" => attrs.is_empty() && text(body).contains("std :: sync :: Mutex ;") && body.len() <= 7,
         _ => false,
     };
-    (!covered || module_source.is_some()).then(|| name.as_ref().map_or_else(|| format!("a `{keyword}` item"), |name| format!("`{keyword} {name}`")))
+    (!covered || module_source.is_some() || !contract.is_empty()).then(|| name.as_ref().map_or_else(|| format!("a `{keyword}` item"), |name| format!("`{keyword} {name}`")))
 }
 
 fn word(shared: &Shared) -> Option<String> {
     let Shared { name, ty: _, kind, init, level, align, havoc, durable, line: _ } = shared;
     let covered = match kind {
-        SharedKind::Atomic { prim } => prim == "u8",
-        SharedKind::Mutex { inner, len } => text(inner) == "u8" && len.is_none(),
-        SharedKind::AtomicArray { prim: _, len: _ } => false,
+        SharedKind::Atomic { prim } => TYPES.contains(&prim.as_str()) && matches!(init.as_slice(), [one] if value(one)),
+        SharedKind::Mutex { inner, len } => scalar(inner, init) && len.is_none(),
+        SharedKind::AtomicArray { prim, len } => TYPES.contains(&prim.as_str()) && matches!(len.as_slice(), [one] if number(one)) && matches!(init.as_slice(), [_, one, semi, _, _] if value(one) && semi.is(";")),
     };
-    let plain = matches!(init.as_slice(), [one] if number(one)) && level.is_none() && align.is_none() && !havoc && !durable;
+    let plain = level.is_none() && align.is_none() && !havoc && !durable;
     (!covered || !plain).then(|| format!("the type, the start or an attribute of `shared {name}`"))
 }
 
@@ -325,33 +441,63 @@ fn block(body: &[Stmt], names: &mut Names) -> Option<String> {
     body.iter().find_map(|s| statement(s, names))
 }
 
+/// The range of a `choose(..)`, or the whole expression if it is none.
+fn chosen(init: &Tokens) -> Tokens {
+    match init.as_slice() {
+        [choose, open, inner @ .., _] if (choose.is("choose") || choose.is("__dg_choose")) && open.is("(") && crate::sugar::matching_close(init, 1) == Some(init.len() - 1) => inner.to_vec(),
+        _ => init.clone(),
+    }
+}
+
+/// The body of a `std::panic::catch_unwind(|| { .. })`.
+pub(crate) fn caught(init: &[Token]) -> Option<Vec<Stmt>> {
+    let ["std", "::", "panic", "::", "catch_unwind", "(", "||", "{", .., "}", ")"] = init.iter().map(|t| t.text.as_str()).collect::<Vec<_>>()[..] else { return None };
+    if crate::sugar::matching_close(init, 7)? != init.len() - 2 {
+        return None;
+    }
+    let mut tokens = lex("proc caught").ok()?;
+    let named = |t: &Token| if t.is("__dg_choose") { Token { text: "choose".to_owned(), ..t.clone() } } else { t.clone() };
+    tokens.extend(init[7..init.len() - 1].iter().map(named));
+    let mut parsed = crate::parser::parse(tokens).ok()?;
+    parsed.not_inlined.is_empty().then(|| parsed.procs.pop().map(|p| p.body)).flatten()
+}
+
 fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
     let Stmt { line, source: _, kind } = s;
     let at = |what: &str| Some(format!("{what} at line {line}"));
     let plain = |tokens: &Tokens| stray(tokens, names).and_then(|found| at(&found));
     match kind {
+        StmtKind::Let { name, ty, mutable: false, aux: false, rhs: Rhs::Expr(init) } if ty.as_ref().is_none_or(plain_type) && names.binds(name) => {
+            let found = stray(init, names);
+            names.extend([name]);
+            found.and_then(|found| at(&found))
+        }
+        StmtKind::Let { name, ty: _, mutable: false, aux: false, rhs: Rhs::Op(op) } if name.starts_with("__dg_op_") => {
+            let found = statement(&Stmt { line: *line, source: s.source.clone(), kind: StmtKind::OpStmt(op.clone()) }, names);
+            names.extend([name]);
+            found
+        }
         StmtKind::Let { name, ty: _, mutable: _, aux: _, rhs: _ } => at(&format!("this `let {name}`")),
         StmtKind::Assign { name: _, op: Op::Choose(range) } => plain(range),
+        StmtKind::Send { .. } if names.0.contains(CAUGHT) => at("a `send` in a `catch_unwind`"),
         StmtKind::Assign { name: _, op } | StmtKind::OpStmt(op) => match op {
-            Op::Load { place: Place { name: _, index: None }, order: _, until: None } => None,
-            Op::Load { place: Place { name: _, index: None }, order: _, until: Some((name, cond)) } => {
+            _ if op.place().is_some() && names.0.contains(CAUGHT) => at("an operation in a `catch_unwind`"),
+            Op::Load { order, until, .. } if names.0.contains(UNWINDS) && (*order != Ordering::SeqCst || until.is_some()) => at("this `load` in a program that unwinds"),
+            Op::Store { order, .. } if names.0.contains(UNWINDS) && *order != Ordering::SeqCst => at("this `store` in a program that unwinds"),
+            Op::Swap { .. } | Op::Fetch { .. } | Op::Cas { .. } if names.0.contains(UNWINDS) => at("a read-modify-write in a program that unwinds"),
+            _ if op.place().and_then(|p| p.index.as_ref()).is_some_and(|index| stray(index, names).is_some()) => at("an index"),
+            Op::Load { place: _, order: _, until: None } => None,
+            Op::Load { place: _, order: _, until: Some((name, cond)) } => {
                 let mut names = names.clone();
                 names.extend([name]);
                 stray(cond, &names).and_then(|found| at(&found))
             }
-            Op::Store { place: Place { name: _, index: None }, order: _, value }
-            | Op::Swap { place: Place { name: _, index: None }, order: _, value }
-            | Op::Fetch { place: Place { name: _, index: None }, order: _, kind: _, value } => plain(value),
-            Op::Cas { place: Place { name: _, index: None }, success, failure, weak: false, old, new }
-                if (*success == Ordering::SeqCst) == (*failure == Ordering::SeqCst) =>
-            {
-                plain(old).or_else(|| plain(new))
+            Op::Store { place: _, order: _, value } | Op::Swap { place: _, order: _, value } | Op::Fetch { place: _, order: _, kind: _, value } => plain(value),
+            Op::Cas { place: _, success, failure, weak: false, old, new } if (*success == Ordering::SeqCst) == (*failure == Ordering::SeqCst) => plain(old).or_else(|| plain(new)),
+            Op::Cas { place, success, failure: _, weak, old: _, new: _ } => {
+                let order = if *success == Ordering::SeqCst { String::new() } else { format!("@{}", success.word()) };
+                at(&format!("`cas{}{order} {}`", if *weak { "_weak" } else { "" }, place.name))
             }
-            Op::Load { place, order, until } => at(&access("load", place, *order, if until.is_some() { " until" } else { "" })),
-            Op::Store { place, order, value: _ } => at(&access("store", place, *order, "")),
-            Op::Swap { place, order, value: _ } => at(&access("swap", place, *order, "")),
-            Op::Fetch { place, order, kind: _, value: _ } => at(&access("fetch", place, *order, "")),
-            Op::Cas { place, success, failure: _, weak, old: _, new: _ } => at(&access(if *weak { "cas_weak" } else { "cas" }, place, *success, "")),
             Op::Fence => at("a `fence`"),
             Op::Choose(_) => at("a `choose` whose value nothing takes"),
         },
@@ -363,6 +509,7 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
             until.as_ref().and_then(|u| stray(u, names)).and_then(|found| at(&found)).or_else(|| block(body, names))
         }
         StmtKind::Send { target, message, when: _ } => plain(target).or_else(|| plain(message)),
+        StmtKind::Receive { .. } if names.0.contains(CAUGHT) => at("a `receive` in a `catch_unwind`"),
         StmtKind::Receive { id: _, arms, defers, timeout } => {
             for ReceiveArm { pattern, from, guard, body, total: _, line } in arms {
                 names.extend(from);
@@ -380,6 +527,8 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
             let Timeout { duration, body } = timeout.as_ref()?;
             if duration.is_some() { at("the duration of an `else`") } else { block(body, names) }
         }
+        StmtKind::Aux(tokens) if names.0.contains(CAUGHT) && tokens.iter().any(|t| t.is("assert")) => at("an assertion of `aux` code in a `catch_unwind`"),
+        StmtKind::Rust(tokens) if names.0.contains(UNWINDS) && matches!(tokens.as_slice(), [word, not, _, message, _] | [word, not, _, message, _, _] if word.is("panic") && not.is("!") && message.kind == Kind::Literal) => None,
         StmtKind::Aux(tokens) | StmtKind::Rust(tokens) => plain(tokens),
         StmtKind::Pause => at("a `pause`"),
         StmtKind::Label(_) | StmtKind::Break | StmtKind::Continue => None,
@@ -393,9 +542,21 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
         StmtKind::Block(body) => {
             let mut names = names.clone();
             body.iter().find_map(|s| match &s.kind {
-                StmtKind::Let { name, ty, mutable: false, aux: false, rhs: Rhs::Expr(init) } if ty.as_ref().is_none_or(|ty| text(ty) == "u8") => {
+                StmtKind::Let { name, ty, mutable: false, aux: false, rhs: Rhs::Op(Op::Choose(range)) } if ty.as_ref().is_none_or(plain_type) => {
+                    let found = stray(range, &names);
+                    names.extend([name]);
+                    found.map(|found| format!("{found} at line {}", s.line))
+                }
+                StmtKind::Let { name, ty: None, mutable: false, aux: false, rhs: Rhs::Expr(init) } if names.0.contains(UNWINDS) && caught(init).is_some() => {
+                    let mut inside = names.clone();
+                    inside.extend([&CAUGHT.to_owned()]);
+                    let found = block(&caught(init)?, &mut inside);
+                    names.extend([name, &format!("{name}.is_err")]);
+                    found
+                }
+                StmtKind::Let { name, ty, mutable: false, aux: false, rhs: Rhs::Expr(init) } if ty.as_ref().is_none_or(plain_type) => {
                     let borrows = matches!(init.as_slice(), [and, word, of] if and.is("&") && word.is("mut") && names.0.contains(&of.text));
-                    let found = if borrows { None } else { stray(init, &names) };
+                    let found = if borrows { None } else { stray(&chosen(init), &names) };
                     names.extend([name]);
                     found.map(|found| format!("{found} at line {}", s.line))
                 }
@@ -404,12 +565,6 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
         }
         StmtKind::Return => at("a `return`"),
     }
-}
-
-fn access(word: &str, place: &Place, order: Ordering, more: &str) -> String {
-    let order = if order == Ordering::SeqCst { String::new() } else { format!("@{}", order.word()) };
-    let index = if place.index.is_some() { "[..]" } else { "" };
-    format!("`{word}{order} {}{index}{more}`", place.name)
 }
 
 /// The names that `forall MESSAGE from p[i] to q[j] in sent { .. }` binds.
@@ -427,7 +582,7 @@ fn bound(claimed: &Tokens) -> Vec<String> {
 /// `(s).into_iter().all(|x| { .. })` by now.
 fn stray(tokens: &Tokens, names: &Names) -> Option<String> {
     const SIGNS: &[&str] = &[
-        "==", "!=", "<=", ">=", "<", "|", "||", "&&", "!", "+", "%", "=", "(", ")", "[", "]", "{", "}", ",", ";", ".", "::", ":", "..", "_",
+        "==", "!=", "<=", ">=", "<", "|", "||", "&&", "!", "+", "*", "%", "=", "(", ")", "[", "]", "{", "}", ",", ";", ".", "::", ":", "..", "_",
     ];
     let is = |k: Option<usize>, word: &str| k.and_then(|k| tokens.get(k)).is_some_and(|t| t.is(word));
     let claims = names.0.contains(CLAIMS);
@@ -436,12 +591,17 @@ fn stray(tokens: &Tokens, names: &Names) -> Option<String> {
     tokens.iter().enumerate().find_map(|(k, t)| {
         let before = k.checked_sub(1);
         let covered = match t.kind {
+            Kind::Ident if is(Some(k + 1), "(") && names.0.contains(&format!("{}(", t.text)) => !is(before, ".") && !is(before, "::"),
+            Kind::Ident if t.is("is_err") => is(before, ".") && k >= 2 && names.0.contains(&format!("{}.is_err", tokens[k - 2].text)),
+            Kind::Ident if t.is("mut") => is(before, "&"),
+            Kind::Ident if t.is("observe") => is(before, ".") && is(Some(k + 1), "("),
             Kind::Ident if head(k, 0) => ["is", "behind", "forall"].iter().any(|how| is(Some(k + 3), how)),
             Kind::Ident if head(k, 3) || head(k, 4) => true,
             Kind::Ident if is(Some(k + 1), "(") || is(Some(k + 1), "!") => asked(t) && is(before, ".") || t.is("assert") && is(Some(k + 1), "!") || t.is("__dg_choose") && k == 2 && is(before, "="),
             Kind::Ident => names.0.contains(&t.text) || ["true", "false", "_"].contains(&t.text.as_str()),
             Kind::Literal => number(t),
-            _ if t.is("*") => before.is_none_or(|k| !tokens[k].is_ident() && tokens[k].kind != Kind::Literal && !tokens[k].is(")") && !tokens[k].is("]")),
+            _ if t.is("&") && is(k.checked_sub(2), "observe") => true,
+            _ if t.is("&") => is(Some(k + 1), "mut") && before.is_some_and(|k| tokens[k].is("(") || tokens[k].is(",")) && names.calls(),
             _ => SIGNS.iter().any(|s| t.is(s)),
         };
         (!covered).then(|| match t.text.trim_start_matches("__dg_") {
@@ -461,6 +621,9 @@ mod tests {
     use super::*;
 
     const PLAIN: &str = "use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\nshared x: u8 = 0;\naux g: u8 = 0;\n#[derive(Clone, Copy)]\nenum Msg { A { n: u8 }, B }\n";
+    const MORE: &str = "param N: usize = 3;\nmodel { N = 2; }\nconst K: u64 = 72057594037927936;\nshared w: [u16; 2] = [0; 2];\naux h: bool = false;\nlemma l: x / 2 < 3;\n\
+        fn next(v: u8) -> u8 { (v + 1) % 3 }\nfn put(to: &mut u8, v: u8) { *to = v; }\nfn seen(at: usize) -> u16 { load w[at] }\nfn keep(at: usize, v: u16) { store w[at] = v; }\n\
+        enum Told { G { n: u8 } }\nmonitor S observes Told {\n    var g: u8 = 0;\n    start state One { on Told::G { n } => { g = n; if n == 1 { goto Two; } } }\n    hot state Two { on Told::G { n } => { assert!(n != 2); goto One; } }\n}\n";
 
     fn model(body: &str, more: &str) -> String {
         format!("{PLAIN}proc p[i in 0..2] mailbox<Msg>(lossy) {{\n    let mut a: u8 = 0;\n    {body}\n}}\n{more}\n")
@@ -492,6 +655,8 @@ mod tests {
             "a = 1; a = (a + 1) % 3; a = load x; store x = a; a = choose(0..3);",
             "{ let v: u8 = (a + 1) % 3; let r = &mut a; *r = v; }",
             "aux { g = a; } aux { assert!(g != 2); } assert!(a <= 1);",
+            "a = fetch x += 1; cas x: 0 => 1; a = load x until |v| v == 1; lock v = m { a = *v; *v = a; a = swap x = 2; }",
+            "a = next(a * 2); put(&mut a, 1); a = seen(0); keep(1, a); { let v: u8 = choose(0..2); a = v * 2; } store w[1] = 300; aux { announce(Told::G { n: a }); }",
             "lock v = m until *v == 0 { *v = 1; if a == 1 { a = 2; } else { store x = 1; } }",
             "loop { lock v = m { if a != 1 { continue; } break; } }",
             "send to p[i]: Msg::A { n: a }; receive { Msg::A { n: k } from who if a < k => { a = k; } _ => {} defer Msg::B { .. }; else => { break_; } }".replace("break_;", "a = 1;").as_str(),
@@ -503,9 +668,12 @@ mod tests {
                 "invariant c: waiting(Msg::A { .. }) <= 1;",
                 "invariant c: !behind(Msg::A, Msg::B from p[1] to p[0]);",
                 "invariant c: !p[1].at(l) || g == 0;",
+                "proc q[i in 0..N] { let mut b: u8 = 0; b = 1; store x = b; }",
+                "property c: x == 0 leads_to p[0].at(l) || *m == 1;\nfair strong p;",
+                "spec Abstract { var v: u8 = 0; action go() { v = 1; } }\nrefines Abstract { v: x }",
                 "invariant c: forall Msg::A { n: m, .. } from p[k] in received { p[k].a == m || m != 1 };",
             ] {
-                assert_eq!(first_uncovered(&model(body, claim)), None, "{body}");
+                assert_eq!(first_uncovered(&model(body, &format!("{MORE}{claim}"))), None, "{body}");
             }
         }
     }
@@ -518,6 +686,7 @@ mod tests {
         for (body, more) in [
             (every, "property c: x == 0 leads_to p[0].done();\nfair strong p;"),
             (every, "property c: eventually always (x == 0 || g == 1);"),
+            ("store@release x = 1; a = swap@acqrel x = 2; cas@acqrel x: 0 => a; a = load y; a = fetch y += 1; store y = 2;", "shared y: u8 = 0;"),
             (every, "spec S { var v: u8 = 0; action s(w in 0..3) when v <= 1 { v = w; } }\nrefines S { v: x }"),
             (ordered, "invariant c: x != 3;"),
             ("a = load@relaxed x until |v| v == 0; a = swap@release x = 1; a = fetch@relaxed x += 1; cas@acquire/relaxed x: 0 => a; store@relaxed x = 2;", ""),
@@ -530,7 +699,10 @@ mod tests {
             ("unfair", ordered, "", "`unfair` of `p` beside a weak ordering"),
             ("", "store@release x = 1; a = load x;", "", "a `@release` at line 5 beside a sequentially consistent operation"),
             ("", "store@relaxed x = 1; a = load x;", "", "a `@relaxed` at line 5 beside a sequentially consistent operation"),
-            ("", "cas@relaxed/seqcst x: 0 => 1;", "", "a `@relaxed` at line 5 beside a sequentially consistent operation"),
+            ("", "cas@relaxed/seqcst x: 0 => 1;", "", "`cas@relaxed x`"),
+            ("", "store@relaxed x = 1; a = load y;", "shared y: u8 = 0;", "a `@relaxed` at line 5 beside a sequentially consistent operation"),
+            ("", "a = swap@release x = 1; a = load y;", "shared y: u8 = 0;", "a `@release` at line 5 beside a sequentially consistent operation"),
+            ("", "cas@acqrel/relaxed x: 0 => 1; a = load y;", "shared y: u8 = 0;", "a `@acqrel` at line 5 beside a sequentially consistent operation"),
             ("", "cas_weak x: 0 => 1;", "", "`cas_weak x`"),
             ("", "a = 1;", "property c for i in 0..1: eventually p[i].done();", "the `for` of `c`"),
             ("", "a = 1;", "spec S { var v: u8 = 0; action go() { v = 1; } }\nrefines S { v: x + 1 }", "what `refines S` maps"),
@@ -541,16 +713,35 @@ mod tests {
     }
 
     #[test]
+    fn a_process_may_choose_where_a_panic_is_caught() {
+        let source = |body: &str| format!("#![panic(unwind)]\nproc p {{\n    let mut a: u8 = 0;\n    {{ let caught = std::panic::catch_unwind(|| {{ {body} if a == 1 {{ panic!(\"stop\"); }} }}); if caught.is_err() {{ a = 0; }} }}\n}}\n");
+        assert_eq!(first_uncovered(&source("a = choose(0..2);")), None);
+        assert!(first_uncovered(&source("a = other(0..2);")).is_some());
+    }
+
+    #[test]
+    fn a_spec_may_name_a_constant() {
+        let source = "param K: u8 = 1;\nconst L: u8 = 2;\nshared x: u8 = 0;\nproc p { store x = K; }\nspec Abstract {\n    var v: u8 = 0;\n    action s0() when v <= K { v = L; }\n}\nrefines Abstract { v: x }\n";
+        assert_eq!(first_uncovered(source), None);
+        assert!(first_uncovered(&source.replace("v = L", "v = M")).is_some());
+        let array = source.replace("shared x: u8 = 0", "shared x: [u8; 2] = [0; 2]").replace("store x", "store x[0]");
+        assert_eq!(first_uncovered(&array.replace("v: x", "v: x[1]")), None);
+        assert!(first_uncovered(&array.replace("v: x", "v: x[0] + x[1]")).is_some());
+    }
+
+    #[test]
+    fn a_local_may_have_the_name_of_a_parameter() {
+        let source = "shared w: [u8; 2] = [0; 2];\nfn keep(at: usize, v: u8) { store w[at] = v; }\nproc p {\n    let mut at: usize = 1;\n    let mut v: u8 = 2;\n    keep(at, v);\n}\ninvariant c: w[0] == 0;\n";
+        assert_eq!(first_uncovered(source), None);
+    }
+
+    #[test]
     fn everything_else_is_refused_by_name() {
         for (body, more, what) in [
-            ("fetch x += 1;", "", "a `read-modify-write` at line 9 beside a lock or a mailbox"),
-            ("cas x: 0 => 1;", "", "a `read-modify-write`"),
             ("aux { assert!(p[0].at(l)); } label l;", "", "`at`"),
             ("store@release x = 1;", "", "a `@release` at line 9 beside a lock or a mailbox"),
             ("a = load@relaxed x;", "", "`@relaxed`"),
-            ("load x until |n| n == 1;", "", "a `load .. until`"),
             ("let b: u8 = a;", "", "this `let b`"),
-            ("a = a * 2;", "", "`*`"),
             ("a = a.max(1);", "", "`max`"),
             ("store x = choose(0..2);", "", "`choose`"),
             ("a = 1 + choose(0..2);", "", "`choose`"),
@@ -560,27 +751,30 @@ mod tests {
             ("for k in 0..2 { store x = k; }", "", "a `for`"),
             ("match a { 0 => {} _ => {} }", "", "a `match`"),
             ("return;", "", "a `return`"),
-            ("{ let v: u16 = 1; }", "", "this `let v`"),
+            ("{ let v: i16 = 1; }", "", "this `let v`"),
             ("{ let r = &a; }", "", "`&`"),
             ("goto l; label l;", "", "`goto`"),
             ("std::mem::swap(&mut a, &mut a);", "", "`mem`"),
-            ("", "fn f() {}", "`fn f`"),
+            ("", "fn f() { loop {} }", "`fn f`"),
             ("", "static M: u8 = 0;", "`static M`"),
-            ("", "shared y: u64 = 0;", "`shared y`"),
-            ("", "shared y: [u8; 2] = [0; 2];", "`shared y`"),
-            ("", "aux h: bool = false;", "`h`"),
-            ("", "lemma l: x < 3;", "`lemma l`"),
-            ("", "param N: u8 = 3;", "`param N`"),
+            ("", "shared y: [i8; 2] = [0; 2];", "`shared y`"),
+            ("", "shared y: i64 = 0;", "`shared y`"),
+            ("", "shared y: Mutex<(u8, u8)> = (0, 0);", "`shared y`"),
+            ("a = a / 2;", "", "`/`"),
+            ("a = f(a);", "fn f(v: u8) -> u8 { v >> 1 }", "`fn f`"),
+            ("a = f(a);", "fn f(v: u8) -> u8 { g(v) }\nfn g(v: u8) -> u8 { v }", "`fn f`"),
+            ("a = f(a);", "fn f<T>(v: T) -> T { v }", "`fn f`"),
+            ("", "enum E { A }\nmonitor S observes E { var n: u8 = 0; start state One { on E::A => { n = n / 2; } } }", "`/` in the state `One`"),
+            ("", "param N: u8 = 3 + 1;", "the type or the value of `param N`"),
+            ("", "param N: i64 = 3;", "the type or the value of `param N`"),
+            ("", "param N: u8 = 3;\nmodel few { N = 2; }", "the `model` block at line "),
+            ("", "param N: u8 = 3;\nmodel { N = 2; constraint x < N; }", "the `model` block at line "),
             ("", "variant bug;", "`variant bug`"),
             ("", "transition t: x <= next(x);", "`transition t`"),
-            ("", "property live: x == 0 leads_to x == 1;", "`live`"),
-            ("", "fair strong p;", "the `fair`"),
-            ("", "spec S { var v: u8 = 0; action go() { v = 1; } }\nrefines S { v: x }", "`refines S` beside a lock or a mailbox"),
             ("", "spec S { var v: u8 = 0; fair action go() { v = 1; } }", "the `fair` of `go`"),
             ("", "spec S { var v: u8 = 0; action go() { v = 0; } invariant i: v == 0; }", "a claim in `spec S`"),
-            ("", "spec S { var v: bool = false; action go() { v = true; } }", "the state of `spec S`"),
             ("", "invariant c: exists Msg::B in sent { x == 1 };", "`exists` over messages in `c`"),
-            ("", "invariant c: forall Msg::A { n } in sent { n < 300 };", "`300` in `c`"),
+            ("", "invariant c: forall Msg::A { n } in sent { n < 300u16 };", "`300u16` in `c`"),
         ] {
             let source = model(body, more);
             let Ok(program) = crate::parser::parse(lex(&source).unwrap()) else { panic!("{body}{more}: {:?}", crate::parser::parse(lex(&source).unwrap()).err()) };

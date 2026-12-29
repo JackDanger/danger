@@ -25,7 +25,7 @@ fn setting(name: &str, default: u64) -> u64 {
 }
 
 /// What the random programs are about.
-const KINDS: [&str; 5] = ["regions", "messages", "liveness and specs", "acquire and release", "relaxed"];
+const KINDS: [&str; 8] = ["regions", "messages", "liveness and specs", "acquire and release", "relaxed", "liveness and specs beside locks", "caught panics", "acquire and release beside seqcst"];
 
 /// The exit code and the output of a check that explores a bounded number of states.
 fn checked(file: &Path, target: &Path, explorer: &str, mode: &[&str]) -> (Option<i32>, String) {
@@ -45,13 +45,18 @@ fn checked(file: &Path, target: &Path, explorer: &str, mode: &[&str]) -> (Option
 /// place in `KINDS`.
 fn chosen(kind: usize, seed: u64) -> Option<(String, bool, String)> {
     let mut rng = programs::Rng::new(seed);
-    if kind > 1 {
-        let strength = [orders::Strength::SeqCst, orders::Strength::Ordered, orders::Strength::Relaxed][kind - 2];
-        let (program, fails) = (0..50).find_map(|_| orders::Program::of(strength, &mut rng, 1_500))?;
+    if (2..6).contains(&kind) || kind == 7 {
+        let (program, fails) = (0..50).find_map(|_| match kind {
+            2 => orders::Program::dressed(orders::Strength::SeqCst, &mut rng, 1_500),
+            3 => orders::Program::dressed(orders::Strength::Ordered, &mut rng, 1_500),
+            4 => orders::Program::dressed(orders::Strength::Relaxed, &mut rng, 1_500),
+            7 => orders::Program::dressed(orders::Strength::Apart, &mut rng, 1_500),
+            _ => orders::Program::waiting(&mut rng, 1_500),
+        })?;
         return Some((program.source(), fails, program.kind().to_owned()));
     }
-    let (source, fails, needs) = if kind == 0 {
-        let program = regions::Program::borrowing(&mut rng);
+    let (source, fails, needs) = if kind != 1 {
+        let program = if kind == 0 { regions::Program::borrowing(&mut rng) } else { regions::Program::unwinding(&mut rng) };
         let seen = program.run(true, 1_000)?;
         (program.source(), seen.panic || seen.deadlock || seen.broken.contains(&true), "no message".to_owned())
     } else {
@@ -92,9 +97,9 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
     let named: Option<Vec<u64>> = std::env::var("DANGER_MIR_SEEDS").ok().map(|s| s.split(',').map(|s| s.trim().parse().unwrap()).collect());
     let seeds = named.unwrap_or_else(|| (first..first + count).collect());
     let next = AtomicU64::new(0);
-    let tallies: [[Tally; 2]; 5] = Default::default();
+    let tallies: [[Tally; 2]; KINDS.len()] = Default::default();
     let explorer = std::env::var("DANGER_COMPARED").unwrap_or_else(|_| "mir".to_owned());
-    let kinds: Vec<usize> = std::env::var("DANGER_MIR_KINDS").map_or_else(|_| (0..5).collect(), |s| s.split(',').map(|s| s.parse().unwrap()).collect());
+    let kinds: Vec<usize> = std::env::var("DANGER_MIR_KINDS").map_or_else(|_| (0..KINDS.len()).collect(), |s| s.split(',').map(|s| s.parse().unwrap()).collect());
     let (wrong, refusals) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(std::collections::BTreeMap::new()));
     std::thread::scope(|scope| {
         for _ in 0..3 {
@@ -107,12 +112,12 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
                     let (code, text) = checked(&file, &folder.join("cache"), &explorer, mode);
                     let ended = if text.contains("RESULT: FAIL") && code != Some(0) {
                         if fails { &tally.found } else { &tally.invented }
-                    } else if text.contains("No failure was found, but") || text.contains("RESULT: PASS") && code == Some(0) {
+                    } else if text.contains("has not passed the comparison") || text.contains("RESULT: PASS") && code == Some(0) {
                         &tally.passed
                     } else if text.contains("RESULT: INCOMPLETE") {
                         &tally.cut_short
                     } else {
-                        let why = text.lines().find(|l| l.contains("error:")).unwrap_or(&text).to_owned();
+                        let why = text.lines().find(|l| l.contains("error:") || l.contains("No failure was found, but")).unwrap_or(&text).to_owned();
                         *refusals.lock().unwrap().entry(why).or_insert(0) += 1;
                         &tally.refused
                     };

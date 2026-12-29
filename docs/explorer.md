@@ -693,15 +693,20 @@ A failure that the MIR explorer reports is a real run. A pass is only as good as
 - **The toolchain passed a comparison.** `crates/dangerc/tests/mir_agrees.rs` runs random programs through
   the explorer and through a plain search of every run. An explorer that agreed on all of them names the
   version of its rules in its report. No released toolchain does, so none of their passes stand.
-- **The comparison covers the model.** Every one of its programs has `u8` words, `aux` code that reads
-  and asserts about them, and `choose(0..n)`. Beside those, a program has one of these:
-  - `Mutex<u8>` locks with `until`, every kind of mailbox, `load`, `store`, labels, locals changed
-    through a `&mut` and invariants, also about what was `sent`, `received` or is `waiting`;
-  - `load`, `load .. until`, `store`, `swap`, `fetch` and `cas`, with an invariant, a liveness property under
-    each kind of fairness, or a `refines` of a one-number `spec`;
+- **The comparison covers the model.** Its programs are made of integers, `bool`s and arrays of them, `aux`
+  code that reads and asserts about them, `choose(0..n)`, small functions and constants, `param`s with an
+  unnamed `model` block, monitors over messages, `lemma`s, labels and invariants. Beside those, a
+  program has one of these:
+  - `Mutex` locks with `until`, every kind of mailbox, locals changed through a `&mut`, and every operation on
+    a shared word. Claims may be about what was `sent`, `received` or is `waiting`, and about liveness;
+  - operations without a lock, with a liveness property under each kind of fairness, or a `refines` of a
+    one-number `spec`;
   - the same operations with any mixture of `relaxed`, `acquire`, `release` and `acqrel`, and an invariant.
+    A word may have `seqcst` operations only, if every operation on the other words that reads acquires and
+    every one that writes releases;
+  - `#![panic(unwind)]`, with `catch_unwind` around locks and panics, `load`, `store` and an invariant.
 
-  A mixture of these, a `fn`, another type, a `lemma`, a `monitor` or an explorer option other than `--fine`
+  Structs, closures, loops over an iterator in a claim, any other mixture, or an explorer option other than `--fine`
   and `--max-states` is refused by name. `crates/dangerc/src/covered.rs` has the list.
 
 The `next:` line names the way to a verdict. That is `--explorer local` for a model that calls nothing
