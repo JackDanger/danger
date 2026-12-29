@@ -1818,6 +1818,7 @@ where
     M::State: Send + Sync,
 {
     crate::lifeline::follow();
+    crate::answers::keep();
     answers::<M>(std::env::args().skip(1), &mut |line| println!("{line}"));
 }
 

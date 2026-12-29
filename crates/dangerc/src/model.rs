@@ -313,14 +313,14 @@ pub fn generated(
     for r in &program.refinements {
         let spec = program.specs.iter().find(|s| s.name == r.spec).expect("sema checked the spec");
         if spec.actions.iter().any(|a| a.fair.is_some()) {
-            writeln!(out, "            ::std::println!(\"refines {0}: checked for safety only; {0}'s fairness is not checked against the program\");", r.spec).unwrap();
+            writeln!(out, "            danger_rt::answers::line(format_args!(\"refines {0}: checked for safety only; {0}'s fairness is not checked against the program\"));", r.spec).unwrap();
         }
     }
     if tracked {
         let weak: Vec<&str> = symbols.weak.iter().filter(|w| !symbols.havoc.contains(*w)).map(String::as_str).collect();
         writeln!(
             out,
-            "            ::std::println!(\"weak orderings on {}: a pass needs every race in every explored execution to be between two seqcst accesses (DRF-SC), which makes the program robust\");",
+            "            danger_rt::answers::line(format_args!(\"weak orderings on {}: a pass needs every race in every explored execution to be between two seqcst accesses (DRF-SC), which makes the program robust\"));",
             weak.join(", ")
         )
         .unwrap();

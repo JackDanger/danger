@@ -1,3 +1,16 @@
+//! What the checker answers goes to the stdout that danger reads, and nothing else does: see
+//! [`answers`]. Every `println!` and `print!` of this crate writes there.
+#[allow(unused_macros)]
+macro_rules! println {
+    () => { $crate::answers::line(format_args!("")) };
+    ($($t:tt)*) => { $crate::answers::line(format_args!($($t)*)) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($t:tt)*) => { $crate::answers::text(format_args!($($t)*)) };
+}
+
+pub mod answers;
 pub mod check;
 pub mod claims;
 pub mod durability;

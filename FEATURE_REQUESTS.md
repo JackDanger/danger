@@ -332,9 +332,6 @@ Where one does not hold yet, the gap is a request below.
   `work_limit` by danger's own words in the reasons of open claims, and a proof that spent its work
   before it found helper facts still exits 3 without it. Done when the prover keeps a typed cause
   with each open claim and the JSON carries it, and `--verdict` reads only that.
-- **Keep every write of a model off the checker's stdout.** A check sends a model's `println!` and
-  `print!` to stderr, but `std::io::stdout().write_all(..)` in a model function still reaches the
-  stdout that danger reads. Done when the checker writes its answers to a descriptor of its own.
 - **Fresh identifiers as a type.** Handle reuse hit the SMT protocol five times: S3 keys, statement
   ids, tombstone handle 7, a PUT over a snapshot object, mutation ids. Done when a handle drawn from
   a `fresh` pool is checked, by its type or a built-in claim, never to equal a value that is live or

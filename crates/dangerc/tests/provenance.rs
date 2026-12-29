@@ -106,6 +106,7 @@ fn what_a_model_prints_is_never_read_as_an_answer() {
     assert!(!text.contains("\"untriggered\""), "{text}");
     // The checker's stdout, which the report keeps, has none of the printed lines.
     let stdout = text.split("\"stdout\":").nth(1).and_then(|s| s.split("\"stderr\":").next()).unwrap_or("");
+    assert!(text.split("\"stderr\":").nth(1).is_some_and(|e| e.contains("written raw")), "{text}");
     assert!(!stdout.contains("RESULT: PASS") && !stdout.contains("fake") && !stdout.contains("`none`") && !stdout.contains("VACUOUS"), "{text}");
     let (code, text, err) = run(&["check", file.to_str().unwrap(), "--verdict"], &[]);
     assert_eq!(code, 1, "{text}{err}");

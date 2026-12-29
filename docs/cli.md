@@ -259,8 +259,7 @@ prints `files`, each with `file`, `semantic` and `bytes`.
 verdict: 0 `pass`, 1 `violated`, 2 `incomplete`, 3 `refused`, 4 `invalid`, 5 `gave_up` (z3 answered
 `unknown`) and 6 `work_limit` (a proof spent its work limit). Without it, 2 stands for the last three
 kinds of undecided, and a proof that spent its work limit before it found helper facts exits 3. The
-verdict is read from danger's JSON, never from what the program printed: in a check, a model's
-`println!` and `print!` go to stderr, so the checker's stdout holds only danger's own lines.
+verdict is read from danger's JSON, never from what the program printed: a checker writes its answers to a descriptor of its own and points descriptor 1 at stderr before the model runs, so whatever a model writes, by `println!`, `std::io::stdout()` or a raw `write(1, ..)`, goes to stderr, and the checker's stdout holds only danger's own lines.
 
 ### Variant gates
 
