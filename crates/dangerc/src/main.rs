@@ -1251,11 +1251,12 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
     let locate = |e| located(&display, text, e);
     let tokens = lexer::lex(text).map_err(locate)?;
     let program = parser::parse(tokens).map_err(locate)?;
-    prove_program_contracts(invocation, file, &program, None)
+    prove_program_contracts(invocation, file, &program, Some(text), None)
 }
 
 fn prove_program_contracts(
     invocation: &Invocation, file: &Path, program: &ast::Program,
+    source_text: Option<&str>,
     files: Option<&std::collections::BTreeMap<String, PathBuf>>,
 ) -> Result<ExitCode, String> {
     use formal::control::contracts::{self, ContractProofMethod, ContractVerdict};
@@ -1360,8 +1361,9 @@ fn prove_program_contracts(
     }
     if code == 0 {
         if let Some(out_path) = &invocation.output {
+            let text = source_text.ok_or_else(|| "--output emits elided Rust for a single .rs file, not a Cargo workspace".to_owned())?;
             let stripped = contracts::strip_contract_attrs(text).unwrap_or_else(|| text.to_owned());
-            let elided = formal::control::elide::elide_proved_checks(&stripped, &program, &report, false);
+            let elided = formal::control::elide::elide_proved_checks(&stripped, program, &report, false);
             if let Some(parent) = out_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)
