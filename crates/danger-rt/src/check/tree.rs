@@ -47,6 +47,10 @@ const NUMBERS: u32 = 1 << 30;
 /// Set in a root that is a node: a row of one leaf has its block for a root.
 const TALL: u32 = 1 << 31;
 
+/// The bit of the number of a root of two children, which are numbered apart from all other nodes: one
+/// word says both, and most states of a tree of 2, 8 or 32 leaves need no more of their own.
+const PAIR: u32 = 1 << 30;
+
 /// The most leaves a tree has, as the two children hold no more of its height.
 const MOST_LEAVES: usize = 1 << 15;
 
@@ -381,13 +385,13 @@ impl Read {
 /// The states of the roots that are blocks, and of those that are nodes: one word for each number that
 /// a root may have, zero or the state plus one.
 #[derive(Clone, Default)]
-struct Names([Vec<Arc<[AtomicU32]>>; 2]);
+struct Names([Vec<Arc<[AtomicU32]>>; 3]);
 
 impl Names {
     #[inline]
     fn get(&self, root: u32) -> Option<&AtomicU32> {
-        let number = (root & !TALL) as usize;
-        self.0[usize::from(root & TALL != 0)].get(number / NAMED).map(|names| &names[number % NAMED])
+        let number = (root & !(TALL | PAIR)) as usize;
+        self.0[usize::from(root & TALL != 0) + usize::from(root & PAIR != 0)].get(number / NAMED).map(|names| &names[number % NAMED])
     }
 
     #[inline]
@@ -425,6 +429,7 @@ impl Index {
 pub(super) struct Room {
     blocks: Range<u32>,
     nodes: Range<u32>,
+    pairs: Range<u32>,
     numbers: Vec<u32>,
     ordered: Vec<u64>,
     /// The tree that the numbers are of.
@@ -455,7 +460,7 @@ impl Shared {
     pub fn finish(&self) {
         self.over.store(true, Ordering::Relaxed);
         let mut tree = self.tree.write().unwrap_or_else(|e| e.into_inner());
-        (tree.block_table, tree.node_table, tree.names) = (Table::new(), Table::new(), Names::default());
+        (tree.block_table, tree.node_table, tree.pair_table, tree.names) = (Table::new(), Table::new(), Table::new(), Names::default());
     }
 
     /// The tree for a thread that reads and adds for a while. It may not call `read` at the same time.
@@ -584,6 +589,8 @@ pub(super) struct Tree {
     block_table: Table,
     nodes: Chunks,
     node_table: Table,
+    pairs: Chunks,
+    pair_table: Table,
     names: Names,
     /// Which word of the padded row each place of the leaves has, for as many as there are. Later places have
     /// their own.
@@ -596,7 +603,7 @@ impl Tree {
     /// with the others, and a longer one more. Rows that fit one leaf need no node.
     pub fn new(width: usize, may_take: fn(u64) -> bool) -> Self {
         let least = (width + 1).div_ceil(LEAF).next_power_of_two();
-        Tree { least, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), names: Names::default(), order: Vec::new(), may_take }
+        Tree { least, blocks: Chunks::new(), block_table: Table::new(), nodes: Chunks::new(), node_table: Table::new(), pairs: Chunks::new(), pair_table: Table::new(), names: Names::default(), order: Vec::new(), may_take }
     }
 
     fn ordered(order: Vec<u32>, may_take: fn(u64) -> bool) -> Self {
@@ -610,7 +617,7 @@ impl Tree {
 
     /// The memory that the leaves, the nodes and their tables take.
     pub fn bytes(&self) -> usize {
-        self.blocks.bytes() + self.block_table.bytes() + self.nodes.bytes() + self.node_table.bytes()
+        self.blocks.bytes() + self.block_table.bytes() + self.nodes.bytes() + self.node_table.bytes() + self.pairs.bytes() + self.pair_table.bytes()
     }
 
     /// Says that this tree goes, for the budget of the next.
@@ -632,6 +639,13 @@ impl Tree {
     #[inline]
     fn node(&self, number: u32) -> Option<[u64; NODE]> {
         self.nodes.get(number as usize * NODE)
+    }
+
+    /// The children of a root that is no leaf.
+    #[inline]
+    fn top(&self, root: u32) -> Option<[u64; NODE]> {
+        let number = root & !(TALL | PAIR);
+        if root & PAIR == 0 { self.node(number) } else { self.pairs.get(number as usize).map(|[both]| [both, u64::MAX]) }
     }
 
     #[inline]
@@ -658,13 +672,25 @@ impl Tree {
         Ok(number)
     }
 
+    #[inline]
+    fn add_pair(&self, pair: [u64; 1], room: &mut Range<u32>) -> Result<u32, Short> {
+        let next = || {
+            let number = next_of(room, &self.pairs, 1)?;
+            self.pairs.set(number as usize, &pair);
+            Some(number)
+        };
+        let (number, new) = self.pair_table.find_or_add(hash_block(&pair), |n| self.pairs.get(n as usize) == Some(pair), next)?;
+        room.start += u32::from(new);
+        Ok(number)
+    }
+
     /// Makes room for one more of each, if there may be: every number is less than `NUMBERS`, as a
     /// chunk of numbers is only added if all of them are.
     fn grow(&mut self) -> bool {
         let numbered = |chunks: &Chunks, each: usize| !chunks.is_full() || (chunks.len() + CHUNK) / each <= NUMBERS as usize;
-        numbered(&self.blocks, LEAF) && numbered(&self.nodes, NODE)
-            && self.blocks.grow(self.may_take) && self.nodes.grow(self.may_take)
-            && self.block_table.grow(self.may_take) && self.node_table.grow(self.may_take)
+        numbered(&self.blocks, LEAF) && numbered(&self.nodes, NODE) && numbered(&self.pairs, 1)
+            && self.blocks.grow(self.may_take) && self.nodes.grow(self.may_take) && self.pairs.grow(self.may_take)
+            && self.block_table.grow(self.may_take) && self.node_table.grow(self.may_take) && self.pair_table.grow(self.may_take)
             && self.name()
     }
 
@@ -672,7 +698,8 @@ impl Tree {
     fn name(&mut self) -> bool {
         let blocks = if self.least == 1 { self.blocks.chunks.len() * CHUNK / LEAF } else { 0 };
         let nodes = self.nodes.chunks.len() * CHUNK / NODE;
-        for (names, numbers) in self.names.0.iter_mut().zip([blocks, nodes]) {
+        let pairs = self.pairs.chunks.len() * CHUNK;
+        for (names, numbers) in self.names.0.iter_mut().zip([blocks, nodes, pairs]) {
             while names.len() * NAMED < numbers {
                 if !(self.may_take)(NAMED as u64 * 4) {
                     return false;
@@ -685,7 +712,7 @@ impl Tree {
 
     /// See [`Reading::add`]. The row fits.
     fn add(&self, row: &[u64], old: Option<&Read>, room: &mut Room) -> Result<u32, Short> {
-        let Room { blocks, nodes, numbers, ordered, .. } = room;
+        let Room { blocks, nodes, pairs, numbers, ordered, .. } = room;
         numbers.clear();
         // The padded row is the length, the row and zeros: a leaf past the first lies in the row
         // itself, up to the one that ends it.
@@ -730,7 +757,8 @@ impl Tree {
                     Some(old) => old.numbers[below + width + j],
                     None if width == wide => {
                         let [first, rest] = node_of(children);
-                        self.add_node([first | height(leaves), rest], nodes)? | TALL
+                        let first = first | height(leaves);
+                        if wide == 2 { self.add_pair([first], pairs)? | TALL | PAIR } else { self.add_node([first, rest], nodes)? | TALL }
                     }
                     None => self.add_node(node_of(children), nodes)?,
                 };
@@ -744,7 +772,7 @@ impl Tree {
     pub fn read(&self, root: u32) -> Option<Read> {
         let mut leaves = 1;
         if root & TALL != 0 {
-            let [first, _] = self.node(root & !TALL)?;
+            let [first, _] = self.top(root)?;
             leaves <<= first >> 62 | (first >> 30 & 3) << 2;
         }
         let mut numbers = vec![NONE; size(leaves)];
@@ -755,7 +783,7 @@ impl Tree {
         while width < leaves {
             let below = top - wide * width;
             for j in 0..width {
-                let mut node = self.node(numbers[top + j] & !TALL)?;
+                let mut node = if width == 1 { self.top(root)? } else { self.node(numbers[top + j])? };
                 if width == 1 {
                     node[0] ^= height(leaves);
                 }
@@ -913,7 +941,7 @@ mod tests {
         let order = tree.better_order(&roots).expect("400 nodes and not 80,000");
         let (new, again) = tree.reordered(order, &roots, 3).unwrap();
         let nodes = |tree: &Shared| tree.read().node_table.taken.iter().map(|taken| taken.0.load(Ordering::Relaxed)).sum::<usize>();
-        assert!(nodes(&new) - rows.len() < (nodes(&tree) - rows.len()) / 10, "{} {}", nodes(&new), nodes(&tree));
+        assert!(nodes(&new) < nodes(&tree) / 10, "{} {}", nodes(&new), nodes(&tree));
         for (r, &root) in rows.iter().zip(&again) {
             let read = new.read().read(root).unwrap();
             assert_eq!((read.words(), read.prints()), (&r[..], prints(r)));
