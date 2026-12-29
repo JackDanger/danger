@@ -16,7 +16,8 @@
 use std::cell::{Cell as Slot, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use super::graph::{Flags, Graph};
 use super::{successors, Edge, Invariant, LeadsTo, Model, Refinement, StateHash, Step, StepError, Status, PANIC_MESSAGE};
@@ -972,8 +973,10 @@ type Told = (String, Vec<String>);
 const ORIGINAL_BYTES: usize = 3 << 29;
 const FRESH_BYTES: usize = 1 << 27;
 /// How many times as many new states a broken program may have at the second look, if the first left
-/// it undecided. The second looks are taken one by one, so each may fill what the first ones shared.
+/// it undecided. Second looks that are taken side by side have a part of that together, and one that
+/// finds none left is taken again alone.
 const AGAIN: usize = 16;
+const TOGETHER: usize = AGAIN / 4;
 /// States of a quick audit, whose checker is built without optimization.
 const QUICK_STATES: usize = 2_000;
 /// Schedules followed past the bound of a search, the steps of one, the steps of all of them for
@@ -1004,12 +1007,26 @@ struct Search<'a, M: Audited> {
     claims: &'a Claims<M::State>,
     number: u32,
     limit: usize,
-    fresh: Vec<M::State>,
+    fresh: Vec<Rc<M::State>>,
     fresh_index: Index,
     /// Each state in the order it was found, with the state and process it was found from.
     order: Vec<(u32, u32, u8)>,
     /// The place in that order of each state that was found.
     place: Vec<u32>,
+    /// How many new states this search and those beside it may still add together.
+    room: Option<&'a AtomicIsize>,
+    /// The new states that it took from that.
+    added: isize,
+    /// Whether there was no room left.
+    crowded: bool,
+}
+
+impl<M: Audited> Drop for Search<'_, M> {
+    fn drop(&mut self) {
+        if let Some(room) = self.room {
+            room.fetch_add(self.added, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The first thing the broken program shows that the original never does.
@@ -1076,12 +1093,21 @@ impl<'a, M: Audited> Search<'a, M> {
     }
 
     /// The answer of the search, or where that stops early, of single runs that go on from the
-    /// states it reached.
-    fn answer(mut self, dives: usize) -> Answer<M::State> {
+    /// states it reached. `None` if the searches beside it left it no room.
+    fn answer(mut self, dives: usize) -> Option<Answer<M::State>> {
         match self.search() {
-            Answer::Undecided(why) => self.dive(dives).unwrap_or(Answer::Undecided(why)),
-            answer => answer,
+            _ if self.crowded => None,
+            Answer::Undecided(why) => Some(self.dive(dives).unwrap_or(Answer::Undecided(why))),
+            answer => Some(answer),
         }
+    }
+
+    /// Whether there is room for one more new state.
+    fn fits(&mut self) -> bool {
+        let Some(room) = self.room else { return true };
+        self.added += 1;
+        self.crowded = room.fetch_sub(1, Ordering::Relaxed) <= 0;
+        !self.crowded
     }
 
     /// Looks for a claim that fails far beyond what the search reached. Each dive follows one
@@ -1170,6 +1196,9 @@ impl<'a, M: Audited> Search<'a, M> {
     }
 
     fn search(&mut self) -> Answer<M::State> {
+        if !self.original.sets.iter().any(|set| set.contains(&self.number)) {
+            return if self.original.complete() { Answer::Unreached } else { Answer::Undecided(TOO_MANY.into()) };
+        }
         let processes = self.original.processes;
         let base = self.original.states.len() as u32;
         self.order.push((0, 0, 0));
@@ -1186,6 +1215,9 @@ impl<'a, M: Audited> Search<'a, M> {
         let mut ends: HashSet<u64> = HashSet::new();
         let mut unreceived = false;
         let mut reached = false;
+        // Whether a step leads elsewhere than in the original. Without one, what the original's runs
+        // do is what these do.
+        let mut moved = false;
         let mut at = 0;
         while at < self.order.len() {
             let id = self.order[at].0;
@@ -1211,10 +1243,10 @@ impl<'a, M: Audited> Search<'a, M> {
             let mut ran = !own;
             let mut ends_here = true;
             let kept;
-            let state = if own {
+            let state: &M::State = if own {
                 &self.original.states[id as usize]
             } else {
-                kept = self.state(id).clone();
+                kept = Rc::clone(&self.fresh[(id - base) as usize]);
                 &kept
             };
             let mut step = |edge: Edge| {
@@ -1235,6 +1267,8 @@ impl<'a, M: Audited> Search<'a, M> {
                 ran = true;
                 reached |= own;
                 forget();
+                let original = self.original;
+                let mut before = if own { original.links(id, pid) } else { &[] }.iter();
                 for (way, stepped) in successors::<M>(state, pid).enumerate() {
                     if way > 4 * self.original.ways + WAYS {
                         return Answer::Undecided("one step has too many outcomes".into());
@@ -1255,26 +1289,37 @@ impl<'a, M: Audited> Search<'a, M> {
                     };
                     let read = taken::<M>(state, &next.state, pid);
                     let hash = hash_of(&next.state);
-                    let to = match self.original.find(hash, &next.state).or_else(|| self.find_fresh(hash, &next.state)) {
+                    let had = self.original.find(hash, &next.state).or_else(|| self.find_fresh(hash, &next.state));
+                    let new;
+                    let after: &M::State = if had.is_some() {
+                        &next.state
+                    } else {
+                        new = Rc::new(next.state);
+                        self.fresh.push(Rc::clone(&new));
+                        &new
+                    };
+                    let to = match had {
                         Some(id) => self.visit(id, at, pid),
                         None => {
-                            if self.fresh.len() >= self.limit {
+                            if self.fresh.len() > self.limit {
                                 return Answer::Undecided(format!("it reaches more than {} states that the original does not", self.limit));
                             }
-                            let id = base + self.fresh.len() as u32;
+                            if !self.fits() {
+                                return Answer::Undecided("the searches beside it left no room".into());
+                            }
+                            let id = base + self.fresh.len() as u32 - 1;
                             self.fresh_index.push(hash);
-                            self.fresh.push(next.state.clone());
                             let to = self.visit(id, at, pid);
                             for i in &self.claims.invariants {
-                                if !matches!(quietly(|| (i.holds)(&next.state)), Ok(true)) {
+                                if !matches!(quietly(|| (i.holds)(after)), Ok(true)) {
                                     return Answer::Noticed { claim: i.name.clone(), run: self.run(to) };
                                 }
                             }
                             if unread.is_none() {
-                                unread = self.unread(&next.state).map(|shows| Difference { at: to, shows, last: None });
+                                unread = self.unread(after).map(|shows| Difference { at: to, shows, last: None });
                             }
                             if difference.is_none() {
-                                difference = self.differs(&next.state).map(|shows| Difference { at: to, shows, last: None });
+                                difference = self.differs(after).map(|shows| Difference { at: to, shows, last: None });
                             }
                             to
                         }
@@ -1282,20 +1327,22 @@ impl<'a, M: Audited> Search<'a, M> {
                     if difference.is_none() {
                         let known = |saw: &Saw| self.original.seen.reads.get(&(pid, saw.site)).is_some_and(|all| all.contains_key(&saw.value));
                         if let Some(&saw) = read.iter().find(|saw| !known(saw)) {
-                            difference = Some(Difference { at, shows: Shows::Read(pid, saw), last: Some(shown::<M>(state, &next.state, pid)) });
+                            difference = Some(Difference { at, shows: Shows::Read(pid, saw), last: Some(shown::<M>(state, after, pid)) });
                         }
                     }
                     for claim in &self.claims.steps {
-                        if !matches!(quietly(|| claim.check_step(state, &next.state)), Ok(Ok(()))) {
+                        if !matches!(quietly(|| claim.check_step(state, after)), Ok(Ok(()))) {
                             let mut run = self.run(at);
-                            run.push(shown::<M>(state, &next.state, pid));
+                            run.push(shown::<M>(state, after, pid));
                             return Answer::Noticed { claim: claim.name().to_string(), run };
                         }
                     }
+                    moved |= before.next().is_none_or(|link| (link.to, link.sender, link.spurious) != (self.order[to].0, next.sender, next.spurious));
                     if let Err(why) = step(Edge { to, pid: pid as u16, sender: next.sender, spurious: next.spurious }) {
                         return Answer::Undecided(why.to_string());
                     }
                 }
+                moved |= before.next().is_some();
             }
             if ends_here && !ran {
                 ends.insert(end_hash::<M>(self.state(id), processes));
@@ -1332,7 +1379,7 @@ impl<'a, M: Audited> Search<'a, M> {
         }
         let ran = Ran::<M> { search: self, graph: &graph, outside };
         let mut lost = None;
-        if liveness {
+        if liveness && moved {
             match ran.liveness() {
                 Err(why) => return Answer::Undecided(why),
                 Ok(Some(answer)) => return answer,
@@ -1342,7 +1389,10 @@ impl<'a, M: Audited> Search<'a, M> {
         if let Some(race) = race {
             return Answer::Refused(race);
         }
-        if difference.is_none() && !self.original.seen.progress.is_empty() {
+        if !moved && difference.is_none() && unread.is_none() {
+            return Answer::Same;
+        }
+        if moved && difference.is_none() && !self.original.seen.progress.is_empty() {
             for &goal in &self.original.seen.progress {
                 match ran.reaches_again(goal) {
                     Err(why) => return Answer::Undecided(why),
@@ -1395,7 +1445,7 @@ impl<'a, M: Audited> Search<'a, M> {
             states.push(self.state(witness).clone());
         }
         self.fresh.truncate(suggest::GAP_STATES);
-        states.append(&mut self.fresh);
+        states.extend(self.fresh.drain(..).map(Rc::unwrap_or_clone));
         let hint = match shows {
             Shows::Read(pid, saw) => match &self.known(pid, saw)[..] {
                 known @ [_, ..] if known.len() <= KNOWN => {
@@ -1410,7 +1460,7 @@ impl<'a, M: Audited> Search<'a, M> {
     }
 
     fn find_fresh(&self, hash: u64, s: &M::State) -> Option<u32> {
-        let found = self.fresh_index.find(hash, |k| self.fresh[k as usize] == *s)?;
+        let found = self.fresh_index.find(hash, |k| *self.fresh[k as usize] == *s)?;
         Some(self.original.states.len() as u32 + found)
     }
 
@@ -1949,11 +1999,11 @@ where
         return;
     }
 
-    let look = |claims: &Claims<M::State>, k: usize, limit: usize, dives: usize| {
+    let look = |claims: &Claims<M::State>, k: usize, limit: usize, dives: usize, room: Option<&AtomicIsize>| {
         ON.with(|on| on.set(numbers[k]));
         if let Some(site) = M::weaker(numbers[k]) {
             ON.with(|on| on.set(0));
-            return original.relaxed(site);
+            return Some(original.relaxed(site));
         }
         let search = Search::<M> {
             original: &original,
@@ -1964,24 +2014,34 @@ where
             fresh_index: Index::default(),
             order: Vec::new(),
             place: Vec::new(),
+            room,
+            added: 0,
+            crowded: false,
         };
         let answer = match M::claim(numbers[k]) {
-            Some("") => match search.answer(dives) {
-                answer @ (Answer::Noticed { .. } | Answer::Undecided(_) | Answer::Unreached | Answer::Refused(_)) => answer,
+            Some("") => search.answer(dives).map(|answer| match answer {
+                Answer::Noticed { .. } | Answer::Undecided(_) | Answer::Unreached | Answer::Refused(_) => answer,
                 _ => Answer::Untested,
-            },
-            Some(name) => original.with_claim(claims, name),
+            }),
+            Some(name) => Some(original.with_claim(claims, name)),
             None => search.answer(dives),
         };
         crate::hb::take();
         ON.with(|on| on.set(0));
         answer
     };
-    let mut answers = in_parallel(numbers.len(), || Claims::of::<M>(), |claims, k| look(claims, k, options.fresh, if options.quick { 0 } else { DIVES }));
+    let alone = |claims: &Claims<M::State>, k: usize, times: usize, dives: usize| {
+        look(claims, k, times * options.fresh, times * dives, None).expect("a search alone has room")
+    };
+    let mut answers = in_parallel(numbers.len(), || Claims::of::<M>(), |claims, k| alone(claims, k, 1, if options.quick { 0 } else { DIVES }));
     if !options.quick {
+        let open: Vec<usize> = (0..answers.len()).filter(|&k| matches!(answers[k], Answer::Undecided(_))).collect();
+        super::memory::give_back_freed();
+        let room = AtomicIsize::new((TOGETHER * options.fresh) as isize);
+        let again = in_parallel(open.len(), || Claims::of::<M>(), |claims, k| look(claims, open[k], AGAIN * options.fresh, AGAIN * DIVES, Some(&room)));
         let claims = Claims::of::<M>();
-        for (k, answer) in answers.iter_mut().enumerate().filter(|(_, answer)| matches!(answer, Answer::Undecided(_))) {
-            *answer = look(&claims, k, AGAIN * options.fresh, AGAIN * DIVES);
+        for (k, answer) in open.into_iter().zip(again) {
+            answers[k] = answer.unwrap_or_else(|| alone(&claims, k, AGAIN, DIVES));
         }
     }
     let mut gaps = Vec::new();

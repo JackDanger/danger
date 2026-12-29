@@ -24,6 +24,18 @@ pub(super) fn give_back_large_blocks() {
     }
 }
 
+/// Has the allocator give back what was freed so far, which it keeps for the threads that freed it.
+pub(super) fn give_back_freed() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: it returns free pages to the system and takes the allocator's own locks.
+        unsafe { malloc_trim(0) };
+    }
+}
+
 /// What `DANGER_STATE_MEMORY_MB` leaves the tree of rows, and what the tree has taken of it.
 static TREE_BUDGET: AtomicU64 = AtomicU64::new(0);
 static TREE_TAKEN: AtomicU64 = AtomicU64::new(0);
