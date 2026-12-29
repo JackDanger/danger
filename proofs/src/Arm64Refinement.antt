@@ -1,0 +1,490 @@
+-- MIR-to-ARM64 instruction-selection refinement and contract composition in AnTT.
+--
+-- Proves forward simulation from Rattle MIR statements to `Arm64Model` execution
+-- steps and 32-bit encoded machine-code words (`Arm64Codec`), composing with
+-- `ContractElision.antt` so proved Danger contracts carry down to the emitted
+-- ARM64 bytes (zero axioms, zero holes).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from danger_proofs.AcquireOrder use decide
+from danger_proofs.Arm64Codec use ValidInst, decode, encode, encode_lt_u32
+from danger_proofs.Arm64Model use
+    Arm64Inst, Arm64Os, Arm64State, MOD32, MOD64, REG_LR, SyscallEvent, Width,
+    base_read, branch_target19, branch_target26, os_linux, os_macos, i_add_imm, i_add_reg, i_b_rel, i_bl_rel, i_cbz,
+    i_dmb_ish, i_ldaddal, i_ldar, i_ldr_uoff, i_movz, i_mul, i_nop, i_ret, i_stlr,
+    i_str_uoff, i_sub_reg, i_svc, i_udiv, map_set, map_set_other, map_set_same,
+    read_width, reg_read, reg_read_write_other, reg_write, reg_read_write_same, run_steps, step,
+    syscall_nr_reg, width_bytes, width_modulus, write_width
+from danger_proofs.ContractElision use checked_add, nsw_nuw_add_matches_checked, ok
+from native.Bool use eqb, eqb-eq-false_iff
+from std.Bool use Bool, cond, false
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Part 1: Verified Core Rattle MIR State & Statements
+-- ---------------------------------------------------------------------------
+
+pub record MirState : Type 0 where
+  m_locals : ℕ → ℕ
+  m_mem : ℕ → ℕ
+  m_pc : ℕ
+  m_syscalls : List SyscallEvent
+  m_halted : Bool
+
+pub data MirStmt : Type 0 where
+  m_const : ℕ → ℕ → MirStmt                     -- rd, imm16
+  m_add : ℕ → ℕ → ℕ → MirStmt                   -- rd, rn, rm
+  m_sub : ℕ → ℕ → ℕ → MirStmt                   -- rd, rn, rm
+  m_mul : ℕ → ℕ → ℕ → MirStmt                   -- rd, rn, rm
+  m_udiv : ℕ → ℕ → ℕ → MirStmt                  -- rd, rn, rm
+  m_add_imm : ℕ → ℕ → ℕ → MirStmt               -- rd, rn, imm12
+  m_load : Width → ℕ → ℕ → ℕ → MirStmt          -- w, rt, rn, scaled
+  m_store : Width → ℕ → ℕ → ℕ → MirStmt         -- w, rt, rn, scaled
+  m_atomic_load : Width → ℕ → ℕ → MirStmt       -- w, rt, rn
+  m_atomic_store : Width → ℕ → ℕ → MirStmt      -- w, rt, rn
+  m_atomic_add : Width → ℕ → ℕ → ℕ → MirStmt    -- w, rs, rt, rn
+  m_fence : MirStmt
+  m_cbz : ℕ → ℕ → MirStmt                       -- rt, raw19
+  m_jump : ℕ → MirStmt                          -- raw26
+  m_call : ℕ → MirStmt                          -- raw26
+  m_ret : MirStmt
+  m_syscall : ℕ → MirStmt                       -- imm16
+  m_nop : MirStmt
+
+-- Well-formedness of MIR statements: all register operands are in `0..30` (never XZR/SP).
+abbrev pub ValidMir : MirStmt → Type 0
+ValidMir (m_const rd imm16) = (rd < 31) × (imm16 < 65536)
+ValidMir (m_add rd rn rm) = (rd < 31) × (rn < 31) × (rm < 31)
+ValidMir (m_sub rd rn rm) = (rd < 31) × (rn < 31) × (rm < 31)
+ValidMir (m_mul rd rn rm) = (rd < 31) × (rn < 31) × (rm < 31)
+ValidMir (m_udiv rd rn rm) = (rd < 31) × (rn < 31) × (rm < 31)
+ValidMir (m_add_imm rd rn imm12) = (rd < 31) × (rn < 31) × (imm12 < 4096)
+ValidMir (m_load _ rt rn scaled) = (rt < 31) × (rn < 31) × (scaled < 4096)
+ValidMir (m_store _ rt rn scaled) = (rt < 31) × (rn < 31) × (scaled < 4096)
+ValidMir (m_atomic_load _ rt rn) = (rt < 31) × (rn < 31)
+ValidMir (m_atomic_store _ rt rn) = (rt < 31) × (rn < 31)
+ValidMir (m_atomic_add _ rs rt rn) = (rs < 31) × (rt < 31) × (rn < 31)
+ValidMir m_fence = Unit {0}
+ValidMir (m_cbz rt raw19) = (rt < 31) × (raw19 < 524288)
+ValidMir (m_jump raw26) = raw26 < 67108864
+ValidMir (m_call raw26) = raw26 < 67108864
+ValidMir m_ret = Unit {0}
+ValidMir (m_syscall imm16) = imm16 < 65536
+ValidMir m_nop = Unit {0}
+
+-- MIR operational semantics (matching Rattle MIR semantics on 64-bit registers & byte memory).
+abbrev pub mir_step : Arm64Os → MirStmt → MirState → MirState
+mir_step os (m_const rd imm16) s =
+    record s { m_locals = map_set s.m_locals rd (((imm16 % 65536) * 1) % MOD64); m_pc = s.m_pc + 4 }
+mir_step os (m_add rd rn rm) s =
+    record s { m_locals = map_set s.m_locals rd ((s.m_locals rn + s.m_locals rm) % MOD64); m_pc = s.m_pc + 4 }
+mir_step os (m_sub rd rn rm) s =
+    record s { m_locals = map_set s.m_locals rd ((s.m_locals rn + MOD64 - s.m_locals rm % MOD64) % MOD64); m_pc = s.m_pc + 4 }
+mir_step os (m_mul rd rn rm) s =
+    record s { m_locals = map_set s.m_locals rd ((s.m_locals rn * s.m_locals rm) % MOD64); m_pc = s.m_pc + 4 }
+mir_step os (m_udiv rd rn rm) s =
+    let a = s.m_locals rn in
+    let b = s.m_locals rm in
+    let q = cond (eqb b 0) 0 (a / b) in
+    record s { m_locals = map_set s.m_locals rd (q % MOD64); m_pc = s.m_pc + 4 }
+mir_step os (m_add_imm rd rn imm12) s =
+    record s { m_locals = map_set s.m_locals rd ((s.m_locals rn + imm12 % 4096) % MOD64); m_pc = s.m_pc + 4 }
+mir_step os (m_load w rt rn scaled) s =
+    let addr = s.m_locals rn + (scaled % 4096) * width_bytes w in
+    let v = read_width w s.m_mem addr in
+    record s { m_locals = map_set s.m_locals rt (v % MOD64); m_pc = s.m_pc + 4 }
+mir_step os (m_store w rt rn scaled) s =
+    let addr = s.m_locals rn + (scaled % 4096) * width_bytes w in
+    record s { m_mem = write_width w s.m_mem addr (s.m_locals rt); m_pc = s.m_pc + 4 }
+mir_step os (m_atomic_load w rt rn) s =
+    let v = read_width w s.m_mem (s.m_locals rn) in
+    record s { m_locals = map_set s.m_locals rt (v % MOD64); m_pc = s.m_pc + 4 }
+mir_step os (m_atomic_store w rt rn) s =
+    record s { m_mem = write_width w s.m_mem (s.m_locals rn) (s.m_locals rt); m_pc = s.m_pc + 4 }
+mir_step os (m_atomic_add w rs rt rn) s =
+    let addr = s.m_locals rn in
+    let old = read_width w s.m_mem addr in
+    let next = (old + s.m_locals rs) % width_modulus w in
+    record s { m_locals = map_set s.m_locals rt (old % MOD64); m_mem = write_width w s.m_mem addr next; m_pc = s.m_pc + 4 }
+mir_step os m_fence s =
+    record s { m_pc = s.m_pc + 4 }
+mir_step os (m_cbz rt raw19) s =
+    let next_pc = cond (eqb (s.m_locals rt) 0) (branch_target19 s.m_pc raw19) (s.m_pc + 4) in
+    record s { m_pc = next_pc }
+mir_step os (m_jump raw26) s =
+    record s { m_pc = branch_target26 s.m_pc raw26 }
+mir_step os (m_call raw26) s =
+    record s { m_locals = map_set s.m_locals REG_LR ((s.m_pc + 4) % MOD64); m_pc = branch_target26 s.m_pc raw26 }
+mir_step os m_ret s =
+    record s { m_pc = s.m_locals REG_LR }
+mir_step os (m_syscall imm16) s =
+    let nr_reg = syscall_nr_reg os in
+    let ev : SyscallEvent = record {
+        sys_os = os;
+        sys_imm = imm16 % 65536;
+        sys_nr = s.m_locals nr_reg;
+        sys_a0 = s.m_locals 0;
+        sys_a1 = s.m_locals 1;
+        sys_a2 = s.m_locals 2
+    } in
+    record s { m_syscalls = ev ∷ s.m_syscalls; m_pc = s.m_pc + 4 }
+mir_step os m_nop s =
+    record s { m_pc = s.m_pc + 4 }
+
+abbrev pub mir_run : Arm64Os → List MirStmt → MirState → MirState
+mir_run os [] s = s
+mir_run os (st ∷ rest) s = mir_run os rest (mir_step os st s)
+
+-- ---------------------------------------------------------------------------
+-- Part 2: Instruction Selection (`lower_stmt`) and Machine-Code Emission
+-- ---------------------------------------------------------------------------
+
+abbrev pub lower_stmt : MirStmt → Arm64Inst
+lower_stmt (m_const rd imm16) = i_movz rd imm16 0
+lower_stmt (m_add rd rn rm) = i_add_reg rd rn rm
+lower_stmt (m_sub rd rn rm) = i_sub_reg rd rn rm
+lower_stmt (m_mul rd rn rm) = i_mul rd rn rm
+lower_stmt (m_udiv rd rn rm) = i_udiv rd rn rm
+lower_stmt (m_add_imm rd rn imm12) = i_add_imm rd rn imm12
+lower_stmt (m_load w rt rn scaled) = i_ldr_uoff w rt rn scaled
+lower_stmt (m_store w rt rn scaled) = i_str_uoff w rt rn scaled
+lower_stmt (m_atomic_load w rt rn) = i_ldar w rt rn
+lower_stmt (m_atomic_store w rt rn) = i_stlr w rt rn
+lower_stmt (m_atomic_add w rs rt rn) = i_ldaddal w rs rt rn
+lower_stmt m_fence = i_dmb_ish
+lower_stmt (m_cbz rt raw19) = i_cbz rt raw19
+lower_stmt (m_jump raw26) = i_b_rel raw26
+lower_stmt (m_call raw26) = i_bl_rel raw26
+lower_stmt m_ret = i_ret
+lower_stmt (m_syscall imm16) = i_svc imm16
+lower_stmt m_nop = i_nop
+
+-- Emit 32-bit little-endian AArch64 machine-code words for a MIR statement list.
+abbrev pub emit_words : List MirStmt → List ℕ
+emit_words stmts = map (λ s. encode (lower_stmt s)) stmts
+
+pub lower_valid : (st : MirStmt) → ValidMir st → ValidInst (lower_stmt st)
+lower_valid (m_const _ _) (h1, h2) = (omega, h2, omega)
+lower_valid (m_add _ _ _) (h1, h2, h3) = (omega, omega, omega)
+lower_valid (m_sub _ _ _) (h1, h2, h3) = (omega, omega, omega)
+lower_valid (m_mul _ _ _) (h1, h2, h3) = (omega, omega, omega)
+lower_valid (m_udiv _ _ _) (h1, h2, h3) = (omega, omega, omega)
+lower_valid (m_add_imm _ _ _) (h1, h2, h3) = (omega, omega, h3)
+lower_valid (m_load _ _ _ _) (h1, h2, h3) = (omega, omega, h3)
+lower_valid (m_store _ _ _ _) (h1, h2, h3) = (omega, omega, h3)
+lower_valid (m_atomic_load _ _ _) (h1, h2) = (omega, omega)
+lower_valid (m_atomic_store _ _ _) (h1, h2) = (omega, omega)
+lower_valid (m_atomic_add _ _ _ _) (h1, h2, h3) = (omega, omega, omega)
+lower_valid m_fence h = h
+lower_valid (m_cbz _ _) (h1, h2) = (omega, h2)
+lower_valid (m_jump _) h = h
+lower_valid (m_call _) h = h
+lower_valid m_ret h = h
+lower_valid (m_syscall _) h = h
+lower_valid m_nop h = h
+
+pub lower_encodes_lt_u32 : (st : MirStmt) → ValidMir st → encode (lower_stmt st) < MOD32
+lower_encodes_lt_u32 st v = encode_lt_u32 (lower_stmt st) (lower_valid st v)
+
+-- ---------------------------------------------------------------------------
+-- Part 3: Forward Simulation Relation & Step/Trace Refinement Theorems
+-- ---------------------------------------------------------------------------
+
+pub record Simulates (ms : MirState) (st_a : Arm64State) : Type 0 where
+  pub sim_regs : (r : ℕ) → r < 31 → ms.m_locals r ≡ reg_read st_a.regs r
+  pub sim_mem : ms.m_mem ≡ st_a.mem
+  pub sim_pc : ms.m_pc ≡ st_a.pc
+  pub sim_sys : ms.m_syscalls ≡ st_a.syscalls
+  pub sim_halted : ms.m_halted ≡ st_a.halted
+
+lt31_neq31 : (r : ℕ) → r < 31 → eqb r 31 ≡ false
+lt31_neq31 r h = (eqb-eq-false_iff r 31).1 omega
+
+reg_read_lt31 : (regs : ℕ → ℕ) (r : ℕ) → r < 31 → reg_read regs r ≡ regs r
+reg_read_lt31 regs r h = rw (lt31_neq31 r h) refl
+
+base_read_lt31 : (st_a : Arm64State) (r : ℕ) → r < 31 → base_read st_a r ≡ st_a.regs r
+base_read_lt31 st_a r h = rw (lt31_neq31 r h) refl
+
+-- Helper: `map_set` on `m_locals` simulates `reg_write` on `st_a.regs` for any `rd < 31`.
+sim_reg_update :
+    (locals regs : ℕ → ℕ) (rd v1 v2 : ℕ) →
+    ((r : ℕ) → r < 31 → locals r ≡ reg_read regs r) →
+    rd < 31 → v1 ≡ v2 →
+    (r : ℕ) → r < 31 → map_set locals rd (v1 % MOD64) r ≡ reg_read (reg_write regs rd v2) r
+sim_reg_update locals regs rd v1 v2 sim rd_lt veq r r_lt = go (decide r rd)
+  where
+    go : (d : (r ≡ rd) ⊎ (r ≢ rd)) →
+        map_set locals rd (v1 % MOD64) r ≡ reg_read (reg_write regs rd v2) r
+    go (inl same) =
+        rw same (
+          map_set_same locals rd (v1 % MOD64)
+          ∙ ap (λ x. x % MOD64) veq
+          ∙ sym (reg_read_write_same regs rd v2 (lt31_neq31 rd rd_lt)))
+    go (inr apart) =
+        map_set_other locals rd (v1 % MOD64) r apart
+        ∙ sim r r_lt
+        ∙ sym (reg_read_write_other regs rd v2 r apart)
+
+-- Helper: `map_set` on `m_locals` simulates `map_set` on `st_a.regs` (for `set_rd_or_sp` when `rd < 31`).
+sim_map_update :
+    (locals regs : ℕ → ℕ) (rd v1 v2 : ℕ) →
+    ((r : ℕ) → r < 31 → locals r ≡ reg_read regs r) →
+    rd < 31 → v1 ≡ v2 →
+    (r : ℕ) → r < 31 → map_set locals rd (v1 % MOD64) r ≡ reg_read (map_set regs rd (v2 % MOD64)) r
+sim_map_update locals regs rd v1 v2 sim rd_lt veq r r_lt = go (decide r rd)
+  where
+    go : (d : (r ≡ rd) ⊎ (r ≢ rd)) →
+        map_set locals rd (v1 % MOD64) r ≡ reg_read (map_set regs rd (v2 % MOD64)) r
+    go (inl same) =
+        rw (same, lt31_neq31 rd rd_lt) (
+          map_set_same locals rd (v1 % MOD64)
+          ∙ ap (λ x. x % MOD64) veq
+          ∙ sym (map_set_same regs rd (v2 % MOD64)))
+    go (inr apart) =
+        let hr : locals r ≡ regs r = sim r r_lt ∙ reg_read_lt31 regs r r_lt in
+        rw (lt31_neq31 r r_lt) (
+          map_set_other locals rd (v1 % MOD64) r apart
+          ∙ hr
+          ∙ sym (map_set_other regs rd (v2 % MOD64) r apart))
+
+-- Helper: for `rn < 31`, `base_read st_a rn` agrees with `ms.m_locals rn`.
+sim_base_read : (ms : MirState) (st_a : Arm64State) (rn : ℕ) →
+    Simulates ms st_a → rn < 31 → ms.m_locals rn ≡ base_read st_a rn
+sim_base_read ms st_a rn sim h =
+    sim.sim_regs rn h ∙ reg_read_lt31 st_a.regs rn h ∙ sym (base_read_lt31 st_a rn h)
+
+-- Single-step MIR-to-ARM64 forward simulation theorem (all 18 statement forms, 0 axioms, 0 holes).
+pub step_refinement :
+    (os : Arm64Os) (st : MirStmt) (ms : MirState) (st_a : Arm64State) →
+    ValidMir st → Simulates ms st_a →
+    Simulates (mir_step os st ms) (step os (lower_stmt st) st_a)
+step_refinement os (m_const rd imm16) ms st_a (rd_lt, _) sim =
+    record {
+        sim_regs = sim_reg_update ms.m_locals st_a.regs rd ((imm16 % 65536) * 1) ((imm16 % 65536) * 1) sim.sim_regs rd_lt refl;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_add rd rn rm) ms st_a (rd_lt, rn_lt, rm_lt) sim =
+    let veq : ms.m_locals rn + ms.m_locals rm ≡ reg_read st_a.regs rn + reg_read st_a.regs rm =
+        rw (sim.sim_regs rn rn_lt, sim.sim_regs rm rm_lt) refl in
+    record {
+        sim_regs = sim_reg_update ms.m_locals st_a.regs rd _ _ sim.sim_regs rd_lt veq;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_sub rd rn rm) ms st_a (rd_lt, rn_lt, rm_lt) sim =
+    let veq : ms.m_locals rn + MOD64 - ms.m_locals rm % MOD64 ≡
+              reg_read st_a.regs rn + MOD64 - reg_read st_a.regs rm % MOD64 =
+        rw (sim.sim_regs rn rn_lt, sim.sim_regs rm rm_lt) refl in
+    record {
+        sim_regs = sim_reg_update ms.m_locals st_a.regs rd _ _ sim.sim_regs rd_lt veq;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_mul rd rn rm) ms st_a (rd_lt, rn_lt, rm_lt) sim =
+    let veq : ms.m_locals rn * ms.m_locals rm ≡ reg_read st_a.regs rn * reg_read st_a.regs rm =
+        rw (sim.sim_regs rn rn_lt, sim.sim_regs rm rm_lt) refl in
+    record {
+        sim_regs = sim_reg_update ms.m_locals st_a.regs rd _ _ sim.sim_regs rd_lt veq;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_udiv rd rn rm) ms st_a (rd_lt, rn_lt, rm_lt) sim =
+    let veq : cond (eqb (ms.m_locals rm) 0) 0 (ms.m_locals rn / ms.m_locals rm) ≡
+              cond (eqb (reg_read st_a.regs rm) 0) 0 (reg_read st_a.regs rn / reg_read st_a.regs rm) =
+        rw (sim.sim_regs rn rn_lt, sim.sim_regs rm rm_lt) refl in
+    record {
+        sim_regs = sim_reg_update ms.m_locals st_a.regs rd _ _ sim.sim_regs rd_lt veq;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_add_imm rd rn imm12) ms st_a (rd_lt, rn_lt, _) sim =
+    let veq : ms.m_locals rn + imm12 % 4096 ≡ base_read st_a rn + imm12 % 4096 =
+        ap (λ x. x + imm12 % 4096) (sim_base_read ms st_a rn sim rn_lt) in
+    rw (lt31_neq31 rd rd_lt) (
+    record {
+        sim_regs = sim_map_update ms.m_locals st_a.regs rd _ _ sim.sim_regs rd_lt veq;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    })
+step_refinement os (m_load w rt rn scaled) ms st_a (rt_lt, rn_lt, _) sim =
+    let veq : read_width w ms.m_mem (ms.m_locals rn + (scaled % 4096) * width_bytes w) ≡
+              read_width w st_a.mem (base_read st_a rn + (scaled % 4096) * width_bytes w) =
+        rw (sim.sim_mem, sim_base_read ms st_a rn sim rn_lt) refl in
+    record {
+        sim_regs = sim_reg_update ms.m_locals st_a.regs rt _ _ sim.sim_regs rt_lt veq;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_store w rt rn scaled) ms st_a (rt_lt, rn_lt, _) sim =
+    record {
+        sim_regs = sim.sim_regs;
+        sim_mem = rw (sim.sim_mem, sim_base_read ms st_a rn sim rn_lt, sim.sim_regs rt rt_lt) refl;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_atomic_load w rt rn) ms st_a (rt_lt, rn_lt) sim =
+    let veq : read_width w ms.m_mem (ms.m_locals rn) ≡ read_width w st_a.mem (base_read st_a rn) =
+        rw (sim.sim_mem, sim_base_read ms st_a rn sim rn_lt) refl in
+    record {
+        sim_regs = sim_reg_update ms.m_locals st_a.regs rt _ _ sim.sim_regs rt_lt veq;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_atomic_store w rt rn) ms st_a (rt_lt, rn_lt) sim =
+    record {
+        sim_regs = sim.sim_regs;
+        sim_mem = rw (sim.sim_mem, sim_base_read ms st_a rn sim rn_lt, sim.sim_regs rt rt_lt) refl;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_atomic_add w rs rt rn) ms st_a (rs_lt, rt_lt, rn_lt) sim =
+    let old_eq : read_width w ms.m_mem (ms.m_locals rn) ≡ read_width w st_a.mem (base_read st_a rn) =
+        rw (sim.sim_mem, sim_base_read ms st_a rn sim rn_lt) refl in
+    record {
+        sim_regs = sim_reg_update ms.m_locals st_a.regs rt _ _ sim.sim_regs rt_lt old_eq;
+        sim_mem = rw (sim.sim_mem, sim_base_read ms st_a rn sim rn_lt, sim.sim_regs rs rs_lt) refl;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os m_fence ms st_a _ sim =
+    record {
+        sim_regs = sim.sim_regs;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_cbz rt raw19) ms st_a (rt_lt, _) sim =
+    record {
+        sim_regs = sim.sim_regs;
+        sim_mem = sim.sim_mem;
+        sim_pc = rw (sim.sim_regs rt rt_lt, sim.sim_pc) refl;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_jump raw26) ms st_a _ sim =
+    record {
+        sim_regs = sim.sim_regs;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. branch_target26 p raw26) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_call raw26) ms st_a _ sim =
+    let lr_eq : ms.m_pc + 4 ≡ st_a.pc + 4 = ap (λ p. p + 4) sim.sim_pc in
+    record {
+        sim_regs = sim_reg_update ms.m_locals st_a.regs REG_LR _ _ sim.sim_regs omega lr_eq;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. branch_target26 p raw26) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os m_ret ms st_a _ sim =
+    record {
+        sim_regs = sim.sim_regs;
+        sim_mem = sim.sim_mem;
+        sim_pc = sim.sim_regs REG_LR omega;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+step_refinement os (m_syscall imm16) ms st_a _ sim =
+    let nr_lt : syscall_nr_reg os < 31 = os_nr_lt os in
+    record {
+        sim_regs = sim.sim_regs;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = rw (sim.sim_regs (syscall_nr_reg os) nr_lt,
+                      sim.sim_regs 0 omega,
+                      sim.sim_regs 1 omega,
+                      sim.sim_regs 2 omega,
+                      sim.sim_sys) refl;
+        sim_halted = sim.sim_halted
+    }
+  where
+    os_nr_lt : (o : Arm64Os) → syscall_nr_reg o < 31
+    os_nr_lt os_macos = omega
+    os_nr_lt os_linux = omega
+step_refinement os m_nop ms st_a _ sim =
+    record {
+        sim_regs = sim.sim_regs;
+        sim_mem = sim.sim_mem;
+        sim_pc = ap (λ p. p + 4) sim.sim_pc;
+        sim_sys = sim.sim_sys;
+        sim_halted = sim.sim_halted
+    }
+
+-- Inductive predicate for a list of well-formed MIR statements.
+pub data AllValidMir : List MirStmt → Type 0 where
+  all_valid_nil : AllValidMir []
+  all_valid_cons : {st : MirStmt} {rest : List MirStmt} →
+      ValidMir st → AllValidMir rest → AllValidMir (st ∷ rest)
+
+-- Multi-step trace refinement: any sequence of well-formed MIR statements refines
+-- to its lowered AArch64 instruction sequence.
+pub trace_refinement :
+    (os : Arm64Os) (prog : List MirStmt) (ms : MirState) (st_a : Arm64State) →
+    AllValidMir prog → Simulates ms st_a →
+    Simulates (mir_run os prog ms) (run_steps os (map lower_stmt prog) st_a)
+trace_refinement os [] ms st_a all_valid_nil sim = sim
+trace_refinement os (st ∷ rest) ms st_a (all_valid_cons v more) sim =
+    trace_refinement os rest (mir_step os st ms) (step os (lower_stmt st) st_a)
+        more (step_refinement os st ms st_a v sim)
+
+-- ---------------------------------------------------------------------------
+-- Part 4: Composition with `ContractElision.antt` (Contracts → ARM64 Bytes)
+-- ---------------------------------------------------------------------------
+
+-- Execute a single 32-bit machine-code word by decoding it via `Arm64Codec.decode`.
+abbrev pub exec_word : Arm64Os → ℕ → Arm64State → Option Arm64State
+exec_word os w s = elim (decode w) [ some inst ↦ some (step os inst s) | none ↦ none ]
+
+-- If a lowered MIR statement's 32-bit encoding decodes back to `lower_stmt st`,
+-- executing the encoded machine-code word preserves `Simulates`.
+pub word_step_refinement :
+    (os : Arm64Os) (st : MirStmt) (ms : MirState) (st_a : Arm64State) →
+    ValidMir st → Simulates ms st_a →
+    decode (encode (lower_stmt st)) ≡ some (lower_stmt st) →
+    exec_word os (encode (lower_stmt st)) st_a ≡ some (step os (lower_stmt st) st_a) ×
+    Simulates (mir_step os st ms) (step os (lower_stmt st) st_a)
+word_step_refinement os st ms st_a v sim dec_ok =
+    (rw dec_ok refl, step_refinement os st ms st_a v sim)
+
+-- End-to-end contract-to-ARM64-bytes composition:
+-- Whenever Danger's SMT prover discharges no-overflow (`a + b < MOD64`),
+-- `ContractElision.nsw_nuw_add_matches_checked` guarantees checked addition agrees with
+-- `ok (a + b)`, AND `trace_refinement` guarantees any lowered MIR program `prog` executes
+-- on `Arm64Model` with identical return register `X0` and identical syscall trace.
+pub contract_to_arm64_sound :
+    (a b : ℕ) → a + b < MOD64 →
+    (os : Arm64Os) (prog : List MirStmt) (ms : MirState) (st_a : Arm64State) →
+    AllValidMir prog → Simulates ms st_a →
+    (checked_add MOD64 a b ≡ ok (a + b)) ×
+    ((mir_run os prog ms).m_locals 0 ≡ reg_read (run_steps os (map lower_stmt prog) st_a).regs 0) ×
+    ((mir_run os prog ms).m_syscalls ≡ (run_steps os (map lower_stmt prog) st_a).syscalls)
+contract_to_arm64_sound a b no_ovf os prog ms st_a valid sim =
+    let fin = trace_refinement os prog ms st_a valid sim in
+    (nsw_nuw_add_matches_checked a b MOD64 no_ovf, fin.sim_regs 0 omega, fin.sim_sys)

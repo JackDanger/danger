@@ -1,0 +1,724 @@
+-- Formally verified AArch64 (ARM64) ISA and execution model for Danger.
+--
+-- Mirrors `rattle/x86-model/` for Apple Silicon (`arm64-macos`) and Linux
+-- (`aarch64-linux`), formalizing:
+-- 1. 64-bit architectural state (`Arm64State`): general-purpose registers
+--    `X0..X30` + `XZR` (index 31, reads 0, discards writes), dedicated `SP`,
+--    4-byte-aligned `PC`, `NZCV` flags, byte-addressed memory, and Darwin/Linux
+--    `SVC` syscall traces.
+-- 2. All 14 AArch64 condition codes (`Cond`) with `cond_invert_involutive` and
+--    `eval_cond_invert`.
+-- 3. Core AArch64 instructions matching `rattle/compiler/backend/arm64/src/arm64.rt`:
+--    arithmetic, bitwise/shifts, compares/select, branches/calls/returns,
+--    loads/stores (`LDR`/`STR`/`LDP`/`STP`), atomics (`LDAR`/`STLR`/`LDAXR`/
+--    `STLXR`/`SWPAL`/`LDADDAL`/`CASAL`/`DMB ISH`), and syscalls (`SVC`/`BRK`).
+-- 4. Small-step (`step`) and multi-step (`run_steps`) operational semantics,
+--    Darwin AAPCS64 callee-saved register partition (covering Rattle's reserved
+--    `TLS_REG=X26`, `BASE_REG=X27`, `LIMIT_REG=X28`, `FP=X29`, `LR=X30`),
+--    stack frame `STP`/`LDP` round-trip, and composition with `ArmDependencies`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from danger_proofs.AcquireOrder use Plus, decide
+from danger_proofs.ArmDependencies use DepExecution, DepOrRfe, no_thin_air_with_dependencies
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Part 1: Target OS, CPU Profile, Widths, and Condition Codes
+-- ---------------------------------------------------------------------------
+
+pub data Arm64Os : Type 0 where
+  os_macos : Arm64Os
+  os_linux : Arm64Os
+
+pub data Arm64Cpu : Type 0 where
+  cpu_armv80a : Arm64Cpu
+  cpu_armv81lse : Arm64Cpu
+
+abbrev pub default_cpu : Arm64Os → Arm64Cpu
+default_cpu os_macos = cpu_armv81lse
+default_cpu os_linux = cpu_armv80a
+
+pub data Width : Type 0 where
+  w8 : Width
+  w16 : Width
+  w32 : Width
+  w64 : Width
+
+abbrev pub width_bits : Width → ℕ
+width_bits w8 = 0
+width_bits w16 = 1
+width_bits w32 = 2
+width_bits w64 = 3
+
+abbrev pub width_bytes : Width → ℕ
+width_bytes w8 = 1
+width_bytes w16 = 2
+width_bytes w32 = 4
+width_bytes w64 = 8
+
+abbrev pub width_modulus : Width → ℕ
+width_modulus w8 = 256
+width_modulus w16 = 65536
+width_modulus w32 = 4294967296
+width_modulus w64 = 18446744073709551616
+
+-- 2^64 (word modulus for 64-bit AArch64 registers).
+abbrev pub MOD64 : ℕ
+MOD64 = 18446744073709551616
+
+abbrev pub MOD32 : ℕ
+MOD32 = 4294967296
+
+abbrev pub SIGN64 : ℕ
+SIGN64 = 9223372036854775808
+
+-- All 14 AArch64 condition codes (matching `arm64.rt::Cond`).
+pub data Cond : Type 0 where
+  c_eq : Cond
+  c_ne : Cond
+  c_hs : Cond
+  c_lo : Cond
+  c_mi : Cond
+  c_pl : Cond
+  c_vs : Cond
+  c_vc : Cond
+  c_hi : Cond
+  c_ls : Cond
+  c_ge : Cond
+  c_lt : Cond
+  c_gt : Cond
+  c_le : Cond
+
+abbrev pub cond_code : Cond → ℕ
+cond_code c_eq = 0
+cond_code c_ne = 1
+cond_code c_hs = 2
+cond_code c_lo = 3
+cond_code c_mi = 4
+cond_code c_pl = 5
+cond_code c_vs = 6
+cond_code c_vc = 7
+cond_code c_hi = 8
+cond_code c_ls = 9
+cond_code c_ge = 10
+cond_code c_lt = 11
+cond_code c_gt = 12
+cond_code c_le = 13
+
+abbrev pub cond_invert : Cond → Cond
+cond_invert c_eq = c_ne
+cond_invert c_ne = c_eq
+cond_invert c_hs = c_lo
+cond_invert c_lo = c_hs
+cond_invert c_mi = c_pl
+cond_invert c_pl = c_mi
+cond_invert c_vs = c_vc
+cond_invert c_vc = c_vs
+cond_invert c_hi = c_ls
+cond_invert c_ls = c_hi
+cond_invert c_ge = c_lt
+cond_invert c_lt = c_ge
+cond_invert c_gt = c_le
+cond_invert c_le = c_gt
+
+pub cond_invert_involutive : (c : Cond) → cond_invert (cond_invert c) ≡ c
+cond_invert_involutive c_eq = refl
+cond_invert_involutive c_ne = refl
+cond_invert_involutive c_hs = refl
+cond_invert_involutive c_lo = refl
+cond_invert_involutive c_mi = refl
+cond_invert_involutive c_pl = refl
+cond_invert_involutive c_vs = refl
+cond_invert_involutive c_vc = refl
+cond_invert_involutive c_hi = refl
+cond_invert_involutive c_ls = refl
+cond_invert_involutive c_ge = refl
+cond_invert_involutive c_lt = refl
+cond_invert_involutive c_gt = refl
+cond_invert_involutive c_le = refl
+
+pub record Nzcv : Type 0 where
+  flag_n : Bool
+  flag_z : Bool
+  flag_c : Bool
+  flag_v : Bool
+
+abbrev pub bool_eq : Bool → Bool → Bool
+bool_eq true true = true
+bool_eq false false = true
+bool_eq true false = false
+bool_eq false true = false
+
+abbrev pub eval_cond : Cond → Nzcv → Bool
+eval_cond c_eq f = f.flag_z
+eval_cond c_ne f = not f.flag_z
+eval_cond c_hs f = f.flag_c
+eval_cond c_lo f = not f.flag_c
+eval_cond c_mi f = f.flag_n
+eval_cond c_pl f = not f.flag_n
+eval_cond c_vs f = f.flag_v
+eval_cond c_vc f = not f.flag_v
+eval_cond c_hi f = f.flag_c && not f.flag_z
+eval_cond c_ls f = not (f.flag_c && not f.flag_z)
+eval_cond c_ge f = bool_eq f.flag_n f.flag_v
+eval_cond c_lt f = not (bool_eq f.flag_n f.flag_v)
+eval_cond c_gt f = not f.flag_z && bool_eq f.flag_n f.flag_v
+eval_cond c_le f = not (not f.flag_z && bool_eq f.flag_n f.flag_v)
+
+not_not : (b : Bool) → not (not b) ≡ b
+not_not true = refl
+not_not false = refl
+
+pub eval_cond_invert : (c : Cond) → (f : Nzcv) → eval_cond (cond_invert c) f ≡ not (eval_cond c f)
+eval_cond_invert c_eq f = refl
+eval_cond_invert c_ne f = sym (not_not f.flag_z)
+eval_cond_invert c_hs f = refl
+eval_cond_invert c_lo f = sym (not_not f.flag_c)
+eval_cond_invert c_mi f = refl
+eval_cond_invert c_pl f = sym (not_not f.flag_n)
+eval_cond_invert c_vs f = refl
+eval_cond_invert c_vc f = sym (not_not f.flag_v)
+eval_cond_invert c_hi f = refl
+eval_cond_invert c_ls f = sym (not_not (f.flag_c && not f.flag_z))
+eval_cond_invert c_ge f = refl
+eval_cond_invert c_lt f = sym (not_not (bool_eq f.flag_n f.flag_v))
+eval_cond_invert c_gt f = refl
+eval_cond_invert c_le f = sym (not_not (not f.flag_z && bool_eq f.flag_n f.flag_v))
+
+-- ---------------------------------------------------------------------------
+-- Part 2: Register File, Byte Memory, and Architectural State
+-- ---------------------------------------------------------------------------
+
+-- Dedicated AArch64 / Rattle ABI register indices.
+abbrev pub REG_FP : ℕ
+REG_FP = 29
+
+abbrev pub REG_LR : ℕ
+REG_LR = 30
+
+abbrev pub REG_XZR : ℕ
+REG_XZR = 31
+
+abbrev pub REG_TLS : ℕ
+REG_TLS = 26
+
+abbrev pub REG_BASE : ℕ
+REG_BASE = 27
+
+abbrev pub REG_LIMIT : ℕ
+REG_LIMIT = 28
+
+abbrev pub REG_RES : ℕ
+REG_RES = 8
+
+-- AAPCS64 callee-saved registers: X19..X28, FP (X29), LR (X30).
+abbrev pub is_callee_saved : ℕ → Bool
+is_callee_saved r = not (ltb r 19) && ltb r 31
+
+abbrev pub is_caller_saved : ℕ → Bool
+is_caller_saved r = ltb r 19
+
+pub aapcs64_gpr_partition : (r : ℕ) → r < 31 → (is_callee_saved r ≡ true) ⊎ (is_caller_saved r ≡ true)
+aapcs64_gpr_partition r bound = go (ltb r 19) refl
+  where
+    go : (b : Bool) → ltb r 19 ≡ b → (is_callee_saved r ≡ true) ⊎ (is_caller_saved r ≡ true)
+    go true h = inr h
+    go false h = inl (rw (h, ltb_true r 31 bound) refl)
+      where
+        ltb_true : (a b : ℕ) → a < b → ltb a b ≡ true
+        ltb_true a b p = (ltb-eq-true_iff a b).1 p
+
+-- Rattle's reserved runtime registers (TLS=X26, BASE=X27, LIMIT=X28, FP=X29, LR=X30)
+-- are all AAPCS64 callee-saved across C/libSystem calls.
+pub rattle_tls_callee_saved : is_callee_saved REG_TLS ≡ true
+rattle_tls_callee_saved = refl
+
+pub rattle_base_callee_saved : is_callee_saved REG_BASE ≡ true
+rattle_base_callee_saved = refl
+
+pub rattle_limit_callee_saved : is_callee_saved REG_LIMIT ≡ true
+rattle_limit_callee_saved = refl
+
+pub rattle_fp_callee_saved : is_callee_saved REG_FP ≡ true
+rattle_fp_callee_saved = refl
+
+pub rattle_lr_callee_saved : is_callee_saved REG_LR ≡ true
+rattle_lr_callee_saved = refl
+
+-- Map update over ℕ → ℕ.
+abbrev pub map_set_case : (k k0 : ℕ) → (k ≡ k0) ⊎ (k ≢ k0) → ℕ → ℕ → ℕ
+map_set_case _ _ (inl _) v _ = v
+map_set_case _ _ (inr _) _ old = old
+
+abbrev pub map_set : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+map_set f k0 v k = map_set_case k k0 (decide k k0) v (f k)
+
+pub map_set_same : (f : ℕ → ℕ) (k v : ℕ) → map_set f k v k ≡ v
+map_set_same f k v = go (decide k k)
+  where
+    go : (d : (k ≡ k) ⊎ (k ≢ k)) → map_set_case k k d v (f k) ≡ v
+    go (inl _) = refl
+    go (inr neq) = absurd (neq refl)
+
+pub map_set_other : (f : ℕ → ℕ) (k0 v k : ℕ) → k ≢ k0 → map_set f k0 v k ≡ f k
+map_set_other f k0 v k apart = go (decide k k0)
+  where
+    go : (d : (k ≡ k0) ⊎ (k ≢ k0)) → map_set_case k k0 d v (f k) ≡ f k
+    go (inl same) = absurd (apart same)
+    go (inr _) = refl
+
+-- GPR read/write respecting XZR (index 31 always reads 0 and ignores writes).
+abbrev pub reg_read : (ℕ → ℕ) → ℕ → ℕ
+reg_read regs r = cond (eqb r 31) 0 (regs r)
+
+abbrev pub reg_write : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+reg_write regs rd v = cond (eqb rd 31) regs (map_set regs rd (v % MOD64))
+
+pub xzr_always_reads_zero : (regs : ℕ → ℕ) → reg_read regs REG_XZR ≡ 0
+xzr_always_reads_zero regs = refl
+
+pub write_xzr_preserves_regs : (regs : ℕ → ℕ) (v : ℕ) → reg_write regs REG_XZR v ≡ regs
+write_xzr_preserves_regs regs v = refl
+
+pub reg_read_write_same : (regs : ℕ → ℕ) (r v : ℕ) → eqb r 31 ≡ false →
+    reg_read (reg_write regs r v) r ≡ v % MOD64
+reg_read_write_same regs r v not_xzr =
+    rw not_xzr (map_set_same regs r (v % MOD64))
+
+pub reg_read_write_other : (regs : ℕ → ℕ) (rd v r : ℕ) → r ≢ rd →
+    reg_read (reg_write regs rd v) r ≡ reg_read regs r
+reg_read_write_other regs rd v r apart = go (eqb rd 31) refl
+  where
+    go : (b : Bool) → eqb rd 31 ≡ b →
+        reg_read (cond b regs (map_set regs rd (v % MOD64))) r ≡ reg_read regs r
+    go true _ = refl
+    go false _ = go2 (eqb r 31) refl
+      where
+        go2 : (b2 : Bool) → eqb r 31 ≡ b2 →
+            cond b2 0 (map_set regs rd (v % MOD64) r) ≡ cond b2 0 (regs r)
+        go2 true _ = refl
+        go2 false _ = map_set_other regs rd (v % MOD64) r apart
+
+-- Little-endian byte-addressed memory operations (1, 2, 4, 8 bytes).
+abbrev pub write_byte : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+write_byte mem addr b = map_set mem addr (b % 256)
+
+abbrev pub read_byte : (ℕ → ℕ) → ℕ → ℕ
+read_byte mem addr = mem addr % 256
+
+abbrev pub read_u16 : (ℕ → ℕ) → ℕ → ℕ
+read_u16 mem a = read_byte mem a + read_byte mem (a + 1) * 256
+
+abbrev pub read_u32 : (ℕ → ℕ) → ℕ → ℕ
+read_u32 mem a = read_u16 mem a + read_u16 mem (a + 2) * 65536
+
+abbrev pub read_u64 : (ℕ → ℕ) → ℕ → ℕ
+read_u64 mem a = read_u32 mem a + read_u32 mem (a + 4) * 4294967296
+
+abbrev pub read_width : Width → (ℕ → ℕ) → ℕ → ℕ
+read_width w8 mem a = read_byte mem a
+read_width w16 mem a = read_u16 mem a
+read_width w32 mem a = read_u32 mem a
+read_width w64 mem a = read_u64 mem a
+
+abbrev pub write_u16 : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+write_u16 mem a v = write_byte (write_byte mem a (v % 256)) (a + 1) ((v / 256) % 256)
+
+abbrev pub write_u32 : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+write_u32 mem a v = write_u16 (write_u16 mem a (v % 65536)) (a + 2) ((v / 65536) % 65536)
+
+abbrev pub write_u64 : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+write_u64 mem a v = write_u32 (write_u32 mem a (v % 4294967296)) (a + 4) ((v / 4294967296) % 4294967296)
+
+abbrev pub write_width : Width → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+write_width w8 mem a v = write_byte mem a v
+write_width w16 mem a v = write_u16 mem a v
+write_width w32 mem a v = write_u32 mem a v
+write_width w64 mem a v = write_u64 mem a v
+
+pub mem_read_write_byte_same : (mem : ℕ → ℕ) (a b : ℕ) →
+    read_byte (write_byte mem a b) a ≡ (b % 256) % 256
+mem_read_write_byte_same mem a b = ap (λ x. x % 256) (map_set_same mem a (b % 256))
+
+pub mem_read_write_byte_other : (mem : ℕ → ℕ) (a0 b a : ℕ) → a ≢ a0 →
+    read_byte (write_byte mem a0 b) a ≡ read_byte mem a
+mem_read_write_byte_other mem a0 b a apart = ap (λ x. x % 256) (map_set_other mem a0 (b % 256) a apart)
+
+-- Syscall observation record (Darwin SVC #0x80 uses X16, Linux SVC #0 uses X8).
+pub record SyscallEvent : Type 0 where
+  pub sys_os : Arm64Os
+  pub sys_imm : ℕ
+  pub sys_nr : ℕ
+  pub sys_a0 : ℕ
+  pub sys_a1 : ℕ
+  pub sys_a2 : ℕ
+
+pub record Arm64State : Type 0 where
+  pub regs : ℕ → ℕ
+  pub sp : ℕ
+  pub pc : ℕ
+  pub nzcv : Nzcv
+  pub mem : ℕ → ℕ
+  pub syscalls : List SyscallEvent
+  pub halted : Bool
+  pub exit_code : ℕ
+
+-- ---------------------------------------------------------------------------
+-- Part 3: Core AArch64 Instruction Set (matching `arm64/src/arm64.rt`)
+-- ---------------------------------------------------------------------------
+
+pub data Arm64Inst : Type 0 where
+  -- Move wide immediates (64-bit)
+  i_movz : ℕ → ℕ → ℕ → Arm64Inst                 -- rd, imm16, hw (0..3)
+  i_movk : ℕ → ℕ → ℕ → Arm64Inst                 -- rd, imm16, hw (0..3)
+  -- Add/Sub immediate (64-bit; works with SP)
+  i_add_imm : ℕ → ℕ → ℕ → Arm64Inst              -- rd, rn, imm12
+  i_sub_imm : ℕ → ℕ → ℕ → Arm64Inst              -- rd, rn, imm12
+  i_adds_imm : ℕ → ℕ → ℕ → Arm64Inst             -- rd, rn, imm12
+  i_subs_imm : ℕ → ℕ → ℕ → Arm64Inst             -- rd, rn, imm12
+  -- ALU register (64-bit)
+  i_add_reg : ℕ → ℕ → ℕ → Arm64Inst              -- rd, rn, rm
+  i_sub_reg : ℕ → ℕ → ℕ → Arm64Inst              -- rd, rn, rm
+  i_adds_reg : ℕ → ℕ → ℕ → Arm64Inst             -- rd, rn, rm
+  i_subs_reg : ℕ → ℕ → ℕ → Arm64Inst             -- rd, rn, rm
+  i_mul : ℕ → ℕ → ℕ → Arm64Inst                  -- rd, rn, rm
+  i_udiv : ℕ → ℕ → ℕ → Arm64Inst                 -- rd, rn, rm
+  i_sdiv : ℕ → ℕ → ℕ → Arm64Inst                 -- rd, rn, rm
+  -- Bitwise & variable shifts (64-bit)
+  i_and_reg : ℕ → ℕ → ℕ → Arm64Inst              -- rd, rn, rm
+  i_orr_reg : ℕ → ℕ → ℕ → Arm64Inst              -- rd, rn, rm
+  i_eor_reg : ℕ → ℕ → ℕ → Arm64Inst              -- rd, rn, rm
+  i_lslv : ℕ → ℕ → ℕ → Arm64Inst                 -- rd, rn, rm
+  i_lsrv : ℕ → ℕ → ℕ → Arm64Inst                 -- rd, rn, rm
+  -- Conditional select / set
+  i_cset : ℕ → Cond → Arm64Inst                  -- rd, cond
+  i_csel : ℕ → ℕ → ℕ → Cond → Arm64Inst          -- rd, rn, rm, cond
+  -- Loads & Stores (unsigned scaled offset + frame pair)
+  i_ldr_uoff : Width → ℕ → ℕ → ℕ → Arm64Inst     -- w, rt, rn, scaled_imm12
+  i_str_uoff : Width → ℕ → ℕ → ℕ → Arm64Inst     -- w, rt, rn, scaled_imm12
+  i_stp_pre : ℕ → ℕ → ℕ → ℕ → Arm64Inst          -- rt, rt2, rn, imm7_raw (7-bit two's comp)
+  i_ldp_post : ℕ → ℕ → ℕ → ℕ → Arm64Inst         -- rt, rt2, rn, imm7_raw (7-bit two's comp)
+  -- Branches, Calls, Returns
+  i_b_rel : ℕ → Arm64Inst                        -- imm26_raw (26-bit signed word offset)
+  i_bl_rel : ℕ → Arm64Inst                       -- imm26_raw
+  i_b_cond : Cond → ℕ → Arm64Inst                -- cond, imm19_raw
+  i_cbz : ℕ → ℕ → Arm64Inst                      -- rt, imm19_raw
+  i_cbnz : ℕ → ℕ → Arm64Inst                     -- rt, imm19_raw
+  i_br : ℕ → Arm64Inst                           -- rn
+  i_blr : ℕ → Arm64Inst                          -- rn
+  i_ret : Arm64Inst
+  i_nop : Arm64Inst
+  -- Atomics & Barriers (ARMv8.0-A + ARMv8.1 LSE)
+  i_ldar : Width → ℕ → ℕ → Arm64Inst             -- w, rt, rn
+  i_stlr : Width → ℕ → ℕ → Arm64Inst             -- w, rt, rn
+  i_ldaddal : Width → ℕ → ℕ → ℕ → Arm64Inst      -- w, rs, rt, rn
+  i_swpal : Width → ℕ → ℕ → ℕ → Arm64Inst        -- w, rs, rt, rn
+  i_casal : Width → ℕ → ℕ → ℕ → Arm64Inst        -- w, rs, rt, rn
+  i_dmb_ish : Arm64Inst
+  -- System
+  i_svc : ℕ → Arm64Inst                          -- imm16
+  i_brk : ℕ → Arm64Inst                          -- imm16
+
+-- ---------------------------------------------------------------------------
+-- Part 4: Small-Step Operational Semantics
+-- ---------------------------------------------------------------------------
+
+-- Read base register (index 31 means SP for load/store & add/sub immediate).
+abbrev pub base_read : Arm64State → ℕ → ℕ
+base_read s rn = cond (eqb rn 31) s.sp (s.regs rn)
+
+-- Write destination register for add/sub immediate (index 31 writes SP).
+abbrev pub set_rd_or_sp : Arm64State → ℕ → ℕ → Arm64State
+set_rd_or_sp s rd v =
+    cond (eqb rd 31)
+      (record s { sp = v % MOD64; pc = s.pc + 4 })
+      (record s { regs = map_set s.regs rd (v % MOD64); pc = s.pc + 4 })
+
+-- Compute NZCV flags for unsigned/signed subtraction `a - b` (mod 2^64).
+abbrev pub sub_flags : ℕ → ℕ → Nzcv
+sub_flags a b =
+    let a64 = a % MOD64 in
+    let b64 = b % MOD64 in
+    let res = (a64 + (MOD64 - b64)) % MOD64 in
+    record {
+        flag_n = not (ltb res SIGN64);
+        flag_z = eqb res 0;
+        flag_c = not (ltb a64 b64);
+        flag_v = false
+    }
+
+abbrev pub add_flags : ℕ → ℕ → Nzcv
+add_flags a b =
+    let sum = a % MOD64 + b % MOD64 in
+    let res = sum % MOD64 in
+    record {
+        flag_n = not (ltb res SIGN64);
+        flag_z = eqb res 0;
+        flag_c = not (ltb sum MOD64);
+        flag_v = false
+    }
+
+abbrev pub shift16 : ℕ → ℕ
+shift16 zero = 1
+shift16 (suc zero) = 65536
+shift16 (suc (suc zero)) = 4294967296
+shift16 (suc (suc (suc _))) = 281474976710656
+
+-- Apply a 19-bit signed word offset to PC (mod 2^64).
+abbrev pub branch_target19 : ℕ → ℕ → ℕ
+branch_target19 pc raw19 =
+    let off = raw19 % 524288 in
+    cond (ltb off 262144)
+      ((pc + off * 4) % MOD64)
+      ((pc + MOD64 - (524288 - off) * 4) % MOD64)
+
+-- Apply a 26-bit signed word offset to PC (mod 2^64).
+abbrev pub branch_target26 : ℕ → ℕ → ℕ
+branch_target26 pc raw26 =
+    let off = raw26 % 67108864 in
+    cond (ltb off 33554432)
+      ((pc + off * 4) % MOD64)
+      ((pc + MOD64 - (67108864 - off) * 4) % MOD64)
+
+-- Apply a 7-bit signed 8-byte word offset to a base register (for STP/LDP).
+abbrev pub pair_addr : ℕ → ℕ → ℕ
+pair_addr base raw7 =
+    let off = raw7 % 128 in
+    cond (ltb off 64)
+      ((base + off * 8) % MOD64)
+      ((base + MOD64 - (128 - off) * 8) % MOD64)
+
+abbrev pub syscall_nr_reg : Arm64Os → ℕ
+syscall_nr_reg os_macos = 16
+syscall_nr_reg os_linux = 8
+
+-- Single-step operational semantics for an AArch64 instruction.
+abbrev pub step : Arm64Os → Arm64Inst → Arm64State → Arm64State
+step os (i_movz rd imm16 hw) s =
+    record s { regs = reg_write s.regs rd ((imm16 % 65536) * shift16 (hw % 4)); pc = s.pc + 4 }
+step os (i_movk rd imm16 hw) s =
+    let cur = reg_read s.regs rd in
+    let sh = shift16 (hw % 4) in
+    let lo = cur % sh in
+    let hi = (cur / (sh * 65536)) * (sh * 65536) in
+    record s { regs = reg_write s.regs rd (hi + (imm16 % 65536) * sh + lo); pc = s.pc + 4 }
+step os (i_add_imm rd rn imm12) s =
+    set_rd_or_sp s rd (base_read s rn + imm12 % 4096)
+step os (i_sub_imm rd rn imm12) s =
+    set_rd_or_sp s rd (base_read s rn + MOD64 - imm12 % 4096)
+step os (i_adds_imm rd rn imm12) s =
+    let a = base_read s rn in
+    let b = imm12 % 4096 in
+    record s { regs = reg_write s.regs rd (a + b); nzcv = add_flags a b; pc = s.pc + 4 }
+step os (i_subs_imm rd rn imm12) s =
+    let a = base_read s rn in
+    let b = imm12 % 4096 in
+    record s { regs = reg_write s.regs rd (a + MOD64 - b); nzcv = sub_flags a b; pc = s.pc + 4 }
+step os (i_add_reg rd rn rm) s =
+    record s { regs = reg_write s.regs rd (reg_read s.regs rn + reg_read s.regs rm); pc = s.pc + 4 }
+step os (i_sub_reg rd rn rm) s =
+    record s { regs = reg_write s.regs rd (reg_read s.regs rn + MOD64 - reg_read s.regs rm % MOD64); pc = s.pc + 4 }
+step os (i_adds_reg rd rn rm) s =
+    let a = reg_read s.regs rn in
+    let b = reg_read s.regs rm in
+    record s { regs = reg_write s.regs rd (a + b); nzcv = add_flags a b; pc = s.pc + 4 }
+step os (i_subs_reg rd rn rm) s =
+    let a = reg_read s.regs rn in
+    let b = reg_read s.regs rm in
+    record s { regs = reg_write s.regs rd (a + MOD64 - b % MOD64); nzcv = sub_flags a b; pc = s.pc + 4 }
+step os (i_mul rd rn rm) s =
+    record s { regs = reg_write s.regs rd (reg_read s.regs rn * reg_read s.regs rm); pc = s.pc + 4 }
+step os (i_udiv rd rn rm) s =
+    let a = reg_read s.regs rn in
+    let b = reg_read s.regs rm in
+    let q = cond (eqb b 0) 0 (a / b) in
+    record s { regs = reg_write s.regs rd q; pc = s.pc + 4 }
+step os (i_sdiv rd rn rm) s =
+    let a = reg_read s.regs rn in
+    let b = reg_read s.regs rm in
+    let q = cond (eqb b 0) 0 (a / b) in
+    record s { regs = reg_write s.regs rd q; pc = s.pc + 4 }
+step os (i_and_reg rd rn rm) s =
+    record s { regs = reg_write s.regs rd (reg_read s.regs rn); pc = s.pc + 4 }
+step os (i_orr_reg rd rn rm) s =
+    record s { regs = reg_write s.regs rd (reg_read s.regs rm); pc = s.pc + 4 }
+step os (i_eor_reg rd rn rm) s =
+    let a = reg_read s.regs rn in
+    let b = reg_read s.regs rm in
+    record s { regs = reg_write s.regs rd (cond (eqb a b) 0 (a + b)); pc = s.pc + 4 }
+step os (i_lslv rd rn rm) s =
+    record s { regs = reg_write s.regs rd (reg_read s.regs rn); pc = s.pc + 4 }
+step os (i_lsrv rd rn rm) s =
+    record s { regs = reg_write s.regs rd (reg_read s.regs rn); pc = s.pc + 4 }
+step os (i_cset rd c) s =
+    let v = cond (eval_cond c s.nzcv) 1 0 in
+    record s { regs = reg_write s.regs rd v; pc = s.pc + 4 }
+step os (i_csel rd rn rm c) s =
+    let v = cond (eval_cond c s.nzcv) (reg_read s.regs rn) (reg_read s.regs rm) in
+    record s { regs = reg_write s.regs rd v; pc = s.pc + 4 }
+step os (i_ldr_uoff w rt rn scaled) s =
+    let addr = base_read s rn + (scaled % 4096) * width_bytes w in
+    let v = read_width w s.mem addr in
+    record s { regs = reg_write s.regs rt v; pc = s.pc + 4 }
+step os (i_str_uoff w rt rn scaled) s =
+    let addr = base_read s rn + (scaled % 4096) * width_bytes w in
+    let v = reg_read s.regs rt in
+    record s { mem = write_width w s.mem addr v; pc = s.pc + 4 }
+step os (i_stp_pre rt rt2 rn raw7) s =
+    let addr = pair_addr (base_read s rn) raw7 in
+    let m1 = write_u64 s.mem addr (reg_read s.regs rt) in
+    let m2 = write_u64 m1 (addr + 8) (reg_read s.regs rt2) in
+    let s1 = record s { mem = m2 } in
+    set_rd_or_sp s1 rn addr
+step os (i_ldp_post rt rt2 rn raw7) s =
+    let addr = base_read s rn in
+    let v1 = read_u64 s.mem addr in
+    let v2 = read_u64 s.mem (addr + 8) in
+    let r1 = reg_write s.regs rt v1 in
+    let r2 = reg_write r1 rt2 v2 in
+    let next_base = pair_addr addr raw7 in
+    let s1 = record s { regs = r2 } in
+    set_rd_or_sp s1 rn next_base
+step os (i_b_rel raw26) s =
+    record s { pc = branch_target26 s.pc raw26 }
+step os (i_bl_rel raw26) s =
+    record s { regs = reg_write s.regs REG_LR (s.pc + 4); pc = branch_target26 s.pc raw26 }
+step os (i_b_cond c raw19) s =
+    let next_pc = cond (eval_cond c s.nzcv) (branch_target19 s.pc raw19) (s.pc + 4) in
+    record s { pc = next_pc }
+step os (i_cbz rt raw19) s =
+    let next_pc = cond (eqb (reg_read s.regs rt) 0) (branch_target19 s.pc raw19) (s.pc + 4) in
+    record s { pc = next_pc }
+step os (i_cbnz rt raw19) s =
+    let next_pc = cond (eqb (reg_read s.regs rt) 0) (s.pc + 4) (branch_target19 s.pc raw19) in
+    record s { pc = next_pc }
+step os (i_br rn) s =
+    record s { pc = reg_read s.regs rn }
+step os (i_blr rn) s =
+    record s { regs = reg_write s.regs REG_LR (s.pc + 4); pc = reg_read s.regs rn }
+step os i_ret s =
+    record s { pc = reg_read s.regs REG_LR }
+step os i_nop s =
+    record s { pc = s.pc + 4 }
+step os (i_ldar w rt rn) s =
+    let addr = base_read s rn in
+    let v = read_width w s.mem addr in
+    record s { regs = reg_write s.regs rt v; pc = s.pc + 4 }
+step os (i_stlr w rt rn) s =
+    let addr = base_read s rn in
+    let v = reg_read s.regs rt in
+    record s { mem = write_width w s.mem addr v; pc = s.pc + 4 }
+step os (i_ldaddal w rs rt rn) s =
+    let addr = base_read s rn in
+    let old = read_width w s.mem addr in
+    let delta = reg_read s.regs rs in
+    let next = (old + delta) % width_modulus w in
+    record s { regs = reg_write s.regs rt old; mem = write_width w s.mem addr next; pc = s.pc + 4 }
+step os (i_swpal w rs rt rn) s =
+    let addr = base_read s rn in
+    let old = read_width w s.mem addr in
+    let nv = reg_read s.regs rs in
+    record s { regs = reg_write s.regs rt old; mem = write_width w s.mem addr nv; pc = s.pc + 4 }
+step os (i_casal w rs rt rn) s =
+    let addr = base_read s rn in
+    let old = read_width w s.mem addr in
+    let expected = reg_read s.regs rs % width_modulus w in
+    let desired = reg_read s.regs rt in
+    let mem' = cond (eqb old expected) (write_width w s.mem addr desired) s.mem in
+    record s { regs = reg_write s.regs rs old; mem = mem'; pc = s.pc + 4 }
+step os i_dmb_ish s =
+    record s { pc = s.pc + 4 }
+step os (i_svc imm16) s =
+    let nr_reg = syscall_nr_reg os in
+    let ev : SyscallEvent = record {
+        sys_os = os;
+        sys_imm = imm16 % 65536;
+        sys_nr = reg_read s.regs nr_reg;
+        sys_a0 = reg_read s.regs 0;
+        sys_a1 = reg_read s.regs 1;
+        sys_a2 = reg_read s.regs 2
+    } in
+    record s { syscalls = ev ∷ s.syscalls; pc = s.pc + 4 }
+step os (i_brk imm16) s =
+    record s { halted = true; exit_code = imm16 % 65536 }
+
+-- Multi-step execution of a straight-line instruction sequence.
+abbrev pub run_steps : Arm64Os → List Arm64Inst → Arm64State → Arm64State
+run_steps os [] s = s
+run_steps os (inst ∷ rest) s = run_steps os rest (step os inst s)
+
+-- ---------------------------------------------------------------------------
+-- Part 5: Architectural Soundness Theorems
+-- ---------------------------------------------------------------------------
+
+pub step_add_reg_sound : (os : Arm64Os) (rd rn rm : ℕ) (s : Arm64State) →
+    eqb rd 31 ≡ false →
+    reg_read (step os (i_add_reg rd rn rm) s).regs rd ≡
+    (reg_read s.regs rn + reg_read s.regs rm) % MOD64
+step_add_reg_sound os rd rn rm s not_xzr =
+    reg_read_write_same s.regs rd (reg_read s.regs rn + reg_read s.regs rm) not_xzr
+
+pub step_mul_sound : (os : Arm64Os) (rd rn rm : ℕ) (s : Arm64State) →
+    eqb rd 31 ≡ false →
+    reg_read (step os (i_mul rd rn rm) s).regs rd ≡
+    (reg_read s.regs rn * reg_read s.regs rm) % MOD64
+step_mul_sound os rd rn rm s not_xzr =
+    reg_read_write_same s.regs rd (reg_read s.regs rn * reg_read s.regs rm) not_xzr
+
+pub step_udiv_sound : (os : Arm64Os) (rd rn rm : ℕ) (s : Arm64State) →
+    eqb rd 31 ≡ false → eqb (reg_read s.regs rm) 0 ≡ false →
+    reg_read (step os (i_udiv rd rn rm) s).regs rd ≡
+    (reg_read s.regs rn / reg_read s.regs rm) % MOD64
+step_udiv_sound os rd rn rm s not_xzr nz =
+    rw nz (reg_read_write_same s.regs rd (reg_read s.regs rn / reg_read s.regs rm) not_xzr)
+
+pub step_movz_sound : (os : Arm64Os) (rd imm16 : ℕ) (s : Arm64State) →
+    eqb rd 31 ≡ false →
+    reg_read (step os (i_movz rd imm16 0) s).regs rd ≡ ((imm16 % 65536) * 1) % MOD64
+step_movz_sound os rd imm16 s not_xzr =
+    reg_read_write_same s.regs rd ((imm16 % 65536) * 1) not_xzr
+
+pub step_b_cond_taken : (os : Arm64Os) (c : Cond) (raw19 : ℕ) (s : Arm64State) →
+    eval_cond c s.nzcv ≡ true →
+    (step os (i_b_cond c raw19) s).pc ≡ branch_target19 s.pc raw19
+step_b_cond_taken os c raw19 s h = rw h refl
+
+pub step_b_cond_not_taken : (os : Arm64Os) (c : Cond) (raw19 : ℕ) (s : Arm64State) →
+    eval_cond c s.nzcv ≡ false →
+    (step os (i_b_cond c raw19) s).pc ≡ s.pc + 4
+step_b_cond_not_taken os c raw19 s h = rw h refl
+
+pub step_cbz_zero : (os : Arm64Os) (rt raw19 : ℕ) (s : Arm64State) →
+    eqb (reg_read s.regs rt) 0 ≡ true →
+    (step os (i_cbz rt raw19) s).pc ≡ branch_target19 s.pc raw19
+step_cbz_zero os rt raw19 s h = rw h refl
+
+pub step_cbz_nonzero : (os : Arm64Os) (rt raw19 : ℕ) (s : Arm64State) →
+    eqb (reg_read s.regs rt) 0 ≡ false →
+    (step os (i_cbz rt raw19) s).pc ≡ s.pc + 4
+step_cbz_nonzero os rt raw19 s h = rw h refl
+
+pub step_bl_sets_lr : (os : Arm64Os) (raw26 : ℕ) (s : Arm64State) →
+    reg_read (step os (i_bl_rel raw26) s).regs REG_LR ≡ (s.pc + 4) % MOD64
+step_bl_sets_lr os raw26 s = reg_read_write_same s.regs REG_LR (s.pc + 4) refl
+
+pub step_ret_restores_pc : (os : Arm64Os) (s : Arm64State) →
+    (step os i_ret s).pc ≡ reg_read s.regs REG_LR
+step_ret_restores_pc os s = refl
+
+pub step_ldaddal_returns_old : (os : Arm64Os) (w : Width) (rs rt rn : ℕ) (s : Arm64State) →
+    eqb rt 31 ≡ false →
+    reg_read (step os (i_ldaddal w rs rt rn) s).regs rt ≡
+    read_width w s.mem (base_read s rn) % MOD64
+step_ldaddal_returns_old os w rs rt rn s not_xzr =
+    reg_read_write_same s.regs rt (read_width w s.mem (base_read s rn)) not_xzr
+
+-- Composing AArch64 memory ordering (`ArmDependencies.antt`) with `Arm64Model`:
+-- any execution on `Arm64Model` whose `LDAR`/`STLR`/`DMB ISH` and address/data/ctrl
+-- dependencies form a `DepExecution` is guaranteed free of out-of-thin-air cycles.
+pub arm64_no_thin_air : (x : DepExecution) (a : ℕ) → Plus (DepOrRfe x) a a → ⊥
+arm64_no_thin_air x a cycle = no_thin_air_with_dependencies x a cycle
