@@ -47,9 +47,12 @@ pub struct Finding {
     pub message: String,
 }
 
+/// A name, and the tokens of its production bound.
+type Bound = (String, Vec<Token>);
+
 /// `shape NAME: TYPE = MODEL prod PROD;` becomes `const NAME: TYPE = MODEL;`, and the production
 /// bound is kept. Returns the tokens and each name with the tokens of its bound.
-pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<(String, Vec<Token>)>)> {
+pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Bound>)> {
     if !tokens.iter().any(|t| t.is("shape")) {
         return Ok((tokens, Vec::new()));
     }

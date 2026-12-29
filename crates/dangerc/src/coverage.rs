@@ -239,7 +239,10 @@ fn holds(when: &[(String, String, u64)], values: &BTreeMap<String, Option<u64>>)
     })
 }
 
-fn read_result(path: &Path, text: &str) -> std::result::Result<(Option<String>, Option<String>, Vec<String>, BTreeSet<String>, i32), String> {
+/// The input, model and variants of a check, what it covered, and its exit code.
+type Checked = (Option<String>, Option<String>, Vec<String>, BTreeSet<String>, i32);
+
+fn read_result(path: &Path, text: &str) -> std::result::Result<Checked, String> {
     let json = Json::parse(text.trim()).map_err(|e| format!("{}: not the JSON of `danger check --json`: {e}", path.display()))?;
     if json.get("command").str() != Some("check") {
         return Err(format!("{}: not the JSON of `danger check --json`", path.display()));
