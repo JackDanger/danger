@@ -12,6 +12,7 @@
 //! What fails is shown as a counterexample to induction: the state before, the case that steps,
 //! and what the step changes. It is not known to be reachable; it names a fact the claims lack.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -24,7 +25,7 @@ use super::steps::{self, Setup, System};
 use super::term::{Set, Terms, T};
 use crate::ast::Program;
 use crate::lexer::{lex, render, Token};
-use crate::spec_proof::Plan;
+use crate::spec_proof::{Cells, Cond, Plan};
 
 /// How many queries may go into making a counterexample smaller.
 const MINIMIZING: usize = 32;
@@ -132,6 +133,9 @@ pub(crate) struct Outcome {
     /// holds, and no other: the last round broke no claim.
     pub settled: bool,
     pub notes: Vec<String>,
+    /// Each case that z3 gave up on, by its process, with the words that decide its branches, the
+    /// most telling first: each with the literals it is compared with.
+    pub gave_up: Vec<(String, Vec<(String, Vec<u64>)>)>,
 }
 
 /// One case's answers in one round.
@@ -150,6 +154,8 @@ struct Answers {
     skipped: bool,
     terms: usize,
     millis: u128,
+    /// Where z3 gave up on something, the words that decide the step's branches.
+    words: Option<Vec<(String, Vec<u64>)>>,
 }
 
 /// Proves the claims of `program` with the variants `selected` on by the cases of `plan`, and that no
@@ -209,6 +215,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
     let mut panics = Vec::new();
     let mut overflowed_ctis = Vec::new();
     let (mut unknown_panics, mut unknown_overflows) = (Vec::new(), Vec::new());
+    let mut gave_up = Vec::new();
     let mut settled;
     let mut unknown: Vec<Vec<String>> = vec![Vec::new(); goals.len()];
     loop {
@@ -298,6 +305,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
         overflowed_ctis.clear();
         unknown_panics.clear();
         unknown_overflows.clear();
+        gave_up.clear();
         for u in &mut unknown {
             u.clear();
         }
@@ -330,6 +338,9 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             for g in answers.unknown {
                 unknown[g].push(plan.cases[k].shown.clone());
             }
+            if let Some(words) = answers.words {
+                gave_up.push((plan.cases[k].process.clone(), words));
+            }
         }
         notes.push(format!(
             "round {rounds}: {} cases, {built_cases} stepped, {vacuous} ruled out by the claims before their step was built, {skipped} left for the next round, at most {most} terms in one, {:.1} s so far",
@@ -360,7 +371,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             (goal.name.to_owned(), goal.line, goal.lemma, fate)
         })
         .collect();
-    Ok(Outcome { claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes })
+    Ok(Outcome { claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes, gave_up })
 }
 
 /// The order in which to take cases: the actions in turn, and within an action a stride through its
@@ -548,6 +559,9 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
                 (Some(Err(())), Want::NoOverflow) if overflows.len() > 1 => solver::labelled(&label, || parted(z3, &mut terms, &given, &overflows, &words, before.len()))?,
                 (answer, _) => answer,
             };
+            if matches!(answer, Some(Err(()))) && out.words.is_none() {
+                out.words = Some(deciding(&system, &mut terms, t, spec));
+            }
             match answer {
                 None => {}
                 Some(Err(())) => match g {
@@ -597,6 +611,34 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
     out.terms = terms.len();
     out.millis = started.elapsed().as_millis();
     Ok(out)
+}
+
+/// The most words that a case that z3 gave up on names as ones to split it on.
+const DECIDING: usize = 6;
+
+/// The most values of a word that a split of it takes.
+const SPLIT_VALUES: usize = 64;
+
+/// The words of the spec's state that the branches of the step `t` compare with literals, each with
+/// those literals: the more literals, and then the more comparisons, the earlier.
+fn deciding(system: &System<'_>, terms: &mut Terms, t: &steps::Transition, spec: &str) -> Vec<(String, Vec<u64>)> {
+    let mut words = shown(system, terms, &system.state, spec);
+    words.truncate(words.len() - system.params.len());
+    words.retain(|(_, w)| terms.is_word(*w) && terms.as_bv(*w).is_none());
+    let roots: Vec<T> = t.when.iter().copied().chain(t.sites.iter().map(|s| s.when)).collect();
+    let found = terms.compared(&roots, &words.iter().map(|(_, w)| *w).collect::<Vec<_>>());
+    // A word that the step tests for literals; the bounds it is compared with are values too, so
+    // that the cell for the rest is past them.
+    let mut ranked: Vec<(String, Vec<u64>, usize, usize)> = words
+        .into_iter()
+        .zip(found)
+        .filter(|(_, (equal, _, _))| !equal.is_empty())
+        .map(|((name, _), (equal, bounds, many))| (name, equal.len(), equal.into_iter().chain(bounds).collect::<BTreeSet<u64>>(), many))
+        .filter(|(_, _, values, _)| values.len() <= SPLIT_VALUES)
+        .map(|(name, equal, values, many)| (name, values.into_iter().collect(), equal, many))
+        .collect();
+    ranked.sort_by(|a, b| b.2.cmp(&a.2).then(b.3.cmp(&a.3)));
+    ranked.into_iter().take(DECIDING).map(|(name, values, _, _)| (name, values)).collect()
 }
 
 /// Whether `given` imply `holds`.
@@ -781,4 +823,144 @@ fn changes(words: &[(String, T)], before: &[u64], after: &[u64]) -> Vec<(String,
 #[allow(dead_code)]
 fn said(tokens: &[Token]) -> String {
     render(tokens)
+}
+
+/// How many times a proof splits the cases that z3 gave up on, each time on one more word.
+const SPLIT_ROUNDS: usize = 3;
+
+/// The most cells that one case is split into.
+const MOST_CELLS: usize = 1024;
+
+/// What makes the program and plan of the spec with some cases split into cells.
+pub(crate) type Relower<'a> = dyn Fn(&Cells) -> Result<(Program, Plan), String> + 'a;
+
+/// [`prove`], and where z3 gives up on a case and on nothing else, the case split by a word that its
+/// branches compare with literals, one cell for each literal and one for the rest, and its cells
+/// proved, up to [`SPLIT_ROUNDS`] times. The cells of a case are all of its states by construction,
+/// and a cover proves that they are. A cell proves nothing alone: the outcome proves a claim only
+/// where every case and cell that is left proves it, and every cover holds.
+pub(crate) fn prove_split(program: &Program, selected: &[String], plan: &Plan, spec: &str, overflows: bool, relower: Option<&Relower<'_>>) -> Result<Outcome, String> {
+    let first = prove(program, selected, plan, spec, overflows)?;
+    let Some(relower) = relower else { return Ok(first) };
+    let mut cells: Cells = Cells::new();
+    for c in plan.cases.iter().filter(|c| !c.cell.is_empty()) {
+        cells.entry(c.unit.clone()).or_default().push(c.cell.clone());
+    }
+    let mut levels: Vec<(Plan, Outcome)> = vec![(plan.clone(), first)];
+    let mut split_on: Vec<String> = Vec::new();
+    for _ in 0..SPLIT_ROUNDS {
+        let (last_plan, last) = levels.last().expect("one level");
+        if !only_gave_up(last) {
+            break;
+        }
+        let mut fresh: Vec<(String, Vec<Cond>)> = Vec::new();
+        for (process, words) in &last.gave_up {
+            let Some(c) = last_plan.cases.iter().find(|c| c.process == *process) else { continue };
+            let Some((word, values)) = words.iter().find(|(w, _)| !c.cell.iter().any(|d| d.word() == w)) else { continue };
+            let unit = cells.entry(c.unit.clone()).or_insert_with(|| vec![Vec::new()]);
+            let Some(at) = unit.iter().position(|cell| *cell == c.cell) else { continue };
+            if unit.len() + values.len() > MOST_CELLS {
+                continue;
+            }
+            unit.remove(at);
+            let children = values.iter().map(|v| Cond::Is(word.clone(), *v)).chain([Cond::Outside(word.clone(), values.clone())]);
+            for cond in children {
+                let cell: Vec<Cond> = c.cell.iter().cloned().chain([cond]).collect();
+                unit.push(cell.clone());
+                fresh.push((c.unit.clone(), cell));
+            }
+            split_on.push(format!("`{}` on {word} in {}", c.shown, crate::spec_proof::domain_text(values)));
+        }
+        if fresh.is_empty() {
+            break;
+        }
+        let (relowered, mut next) = relower(&cells)?;
+        next.cases.retain(|c| fresh.contains(&(c.unit.clone(), c.cell.clone())));
+        next.covers.retain(|c| c.cells && cells.contains_key(&c.unit));
+        let outcome = prove(&relowered, selected, &next, spec, overflows)?;
+        levels.push((next, outcome));
+    }
+    if levels.len() == 1 {
+        return Ok(levels.pop().expect("one level").1);
+    }
+    Ok(merged(levels, &cells, &split_on))
+}
+
+/// Whether z3 gave up on something in `o`, and that is all that keeps it from proving everything.
+fn only_gave_up(o: &Outcome) -> bool {
+    let fates = o.claims.iter().all(|c| matches!(c.3, Fate::Proved | Fate::Unknown(_)));
+    let unknown = o.claims.iter().any(|c| matches!(c.3, Fate::Unknown(_))) || !o.unknown_panics.is_empty() || !o.unknown_overflows.is_empty();
+    o.settled && fates && unknown && o.covers.is_empty() && o.panics.is_empty() && o.overflows.is_empty() && !o.gave_up.is_empty()
+}
+
+/// The outcome of the levels of a split proof together. A case or cell is left when the last cells
+/// still hold it: a case that was split into cells is not, and only what is left counts. Anything
+/// that failed at any level fails the whole, and so does a cover of any level.
+fn merged(levels: Vec<(Plan, Outcome)>, cells: &Cells, split_on: &[String]) -> Outcome {
+    let left = |plan: &Plan, shown: &str| {
+        plan.cases.iter().find(|c| c.shown == shown).is_none_or(|c| cells.get(&c.unit).map_or(c.cell.is_empty(), |all| all.contains(&c.cell)))
+    };
+    let left_process = |plan: &Plan, process: &str| {
+        plan.cases.iter().find(|c| c.process == process).is_none_or(|c| cells.get(&c.unit).map_or(c.cell.is_empty(), |all| all.contains(&c.cell)))
+    };
+    let mut claims: Vec<(String, u32, bool, Fate)> = levels[0].1.claims.iter().map(|(n, l, lemma, _)| (n.clone(), *l, *lemma, Fate::Proved)).collect();
+    let mut out = Outcome { claims: Vec::new(), covers: Vec::new(), panics: Vec::new(), overflows: Vec::new(), unknown_panics: Vec::new(), unknown_overflows: Vec::new(), settled: true, notes: Vec::new(), gave_up: Vec::new() };
+    let mut names: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    let mut still: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (plan, o) in &levels {
+        for c in &plan.cases {
+            names.entry(c.unit.as_str()).or_insert(c.of.as_str());
+        }
+        for (p, _) in o.gave_up.iter().filter(|(p, _)| left_process(plan, p)) {
+            still.extend(plan.cases.iter().filter(|c| c.process == *p).map(|c| c.unit.clone()));
+        }
+    }
+    let names: Vec<(String, String)> = cells.keys().map(|u| (u.clone(), names.get(u.as_str()).map_or_else(|| u.clone(), |s| (*s).to_owned()))).collect();
+    for (k, (plan, o)) in levels.into_iter().enumerate() {
+        for (g, (name, _, _, fate)) in o.claims.into_iter().enumerate() {
+            let Some(claim) = claims.get_mut(g).filter(|c| c.0 == name) else {
+                out.settled = false;
+                continue;
+            };
+            claim.3 = match (std::mem::replace(&mut claim.3, Fate::Proved), fate) {
+                (failed @ (Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_)), _) => failed,
+                (_, failed @ (Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_))) => failed,
+                (before, Fate::Unknown(steps)) => {
+                    let mut all = if let Fate::Unknown(s) = before { s } else { Vec::new() };
+                    all.extend(steps.into_iter().filter(|s| left(&plan, s)));
+                    if all.is_empty() { Fate::Proved } else { Fate::Unknown(all) }
+                }
+                (before, Fate::Proved) => before,
+            };
+        }
+        out.covers.extend(o.covers);
+        out.panics.extend(o.panics);
+        out.overflows.extend(o.overflows);
+        out.unknown_panics.extend(o.unknown_panics.into_iter().filter(|s| left(&plan, s)));
+        out.unknown_overflows.extend(o.unknown_overflows.into_iter().filter(|s| left(&plan, s)));
+        out.gave_up.extend(o.gave_up.into_iter().filter(|(p, _)| left_process(&plan, p)));
+        out.settled &= o.settled;
+        out.notes.extend(o.notes.into_iter().map(|n| if k == 0 { n } else { format!("split {k}: {n}") }));
+    }
+    // A claim that was unknown only in cases that were split is proved once no cell is unknown.
+    for claim in &mut claims {
+        if matches!(&claim.3, Fate::Unknown(s) if s.is_empty()) {
+            claim.3 = Fate::Proved;
+        }
+    }
+    out.claims = claims;
+    out.notes.push(format!("z3 gave up, so the cases were split: {}", split_on.join("; ")));
+    for (unit, shown) in names {
+        let all = &cells[&unit];
+        let hint = crate::spec_proof::hint(all);
+        if hint.is_empty() {
+            continue;
+        }
+        if still.contains(&unit) {
+            out.notes.push(format!("`{shown}` in {} cells, and z3 still gave up on some", all.len()));
+        } else {
+            out.notes.push(format!("`{shown}` in {} cells, none of which z3 gave up on: to split it so every time, give its action `split on {hint}`", all.len()));
+        }
+    }
+    out
 }

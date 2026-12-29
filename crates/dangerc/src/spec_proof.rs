@@ -60,9 +60,18 @@ pub(crate) fn lower(program: &Program, spec: &Spec) -> Result<Program, String> {
     lower_with(program, spec, true)
 }
 
+/// [`lower`], with the cases that `cells` names each split into those cells: see [`Cells`].
+pub(crate) fn lower_cells(program: &Program, spec: &Spec, cells: &Cells) -> Result<Program, String> {
+    lowered(program, spec, true, cells)
+}
+
 /// [`lower`], with each `split on` hint followed or left out. A proof that does not check the
 /// covers of the splits must leave them out, since without its cover a split proves nothing.
 pub(crate) fn lower_with(program: &Program, spec: &Spec, splitting: bool) -> Result<Program, String> {
+    lowered(program, spec, splitting, &Cells::new())
+}
+
+fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Result<Program, String> {
     let unsplit;
     let spec = if splitting {
         spec
@@ -98,36 +107,83 @@ pub(crate) fn lower_with(program: &Program, spec: &Spec, splitting: bool) -> Res
         // Parameters of a few literal values each give one process per combination: each step then
         // has its parameters as literals, so the words it reads are known and its query is small.
         let types: Vec<String> = (0..a.params.len()).map(|k| param_type(program, spec, a, k, &a.params[k].1).unwrap_or_default()).collect();
-        let combinations = if a.params.is_empty() && !a.split.is_empty() { Some(vec![Vec::new()]) } else { literal_combinations(a) };
+        let combinations = if a.params.is_empty() && (!a.split.is_empty() || auto.contains_key(&a.name)) { Some(vec![Vec::new()]) } else { literal_combinations(a) };
         if !a.split.is_empty() && combinations.is_none() {
             return Err(format!("`spec {n}`: `split on` needs each parameter of `{}` to range over at most {SPLIT_MOST} integer literals", a.name));
         }
         if let Some(all) = combinations {
-            let splits: Vec<(&Tokens, Vec<u64>)> = a
-                .split
+            // A split whose domain ends in `| _` is open: one case for each value and one for the
+            // rest, so it needs no cover. The others are closed: the guard keeps the word inside.
+            let (open, closed): (Vec<&(Tokens, Tokens)>, Vec<&(Tokens, Tokens)>) = a.split.iter().partition(|(_, d)| open_domain(d).is_some());
+            let splits: Vec<(&Tokens, Vec<u64>)> = closed
                 .iter()
                 .map(|(on, domain)| split_values(domain).map(|v| (on, v)).ok_or_else(|| format!("`spec {n}`: `split on {} in {}`: the values must be integer literals, as `0..4` or `[0, 2, 5]`", render(on), render(domain))))
                 .collect::<Result<_, _>>()?;
+            let mut hinted: Vec<(String, Vec<u64>)> = Vec::new();
+            for (on, domain) in &open {
+                let values = open_domain(domain).and_then(|d| split_values(&d)).ok_or_else(|| format!("`spec {n}`: `split on {} in {}`: the values before `| _` must be integer literals, as `0..4 | _`", render(on), render(domain)))?;
+                hinted.push((compact(on), values));
+            }
+            let hinted: Option<Vec<Vec<Cond>>> = (!hinted.is_empty()).then(|| product(&hinted));
             let lets = |values: &[u64]| -> String { a.params.iter().zip(values).zip(&types).map(|(((p, _), v), ty)| format!("let {p}: {ty} = {v}; ")).collect() };
             let state_lets: String = spec.vars.iter().map(|v| format!("let mut {}: {} = {}; ", v.name, render(&v.ty), take(&v.name))).collect();
             let guard = a.guard.as_ref().map_or_else(|| "true".to_owned(), |g| render(g));
+            // A case in cells: one process for each, and the cover that they are all of the case's steps.
+            let cellular = |items: &mut Vec<(u32, String)>, plan: &mut Plan, unit: &str, unit_shown: &str, unit_holds: &[String], unit_fixed: &str, lets: &str, cells: &[Vec<Cond>]| {
+                let mut each: Vec<String> = Vec::new();
+                for (c, cell) in cells.iter().enumerate() {
+                    let case = format!("{unit}_s{c}");
+                    let mine: Vec<String> = cell.iter().map(Cond::holds).collect();
+                    each.push(if mine.is_empty() { "true".to_owned() } else { format!("({})", mine.join(" && ")) });
+                    let holds: Vec<String> = unit_holds.iter().cloned().chain(mine).collect();
+                    let holds = if holds.is_empty() { "true".to_owned() } else { holds.join(" && ") };
+                    let fixed: String = unit_fixed.to_owned() + &cell.iter().filter_map(|c| c.fixed(&vars)).collect::<String>();
+                    let named: Vec<String> = cell.iter().map(Cond::shown).collect();
+                    let shown = if named.is_empty() {
+                        unit_shown.to_owned()
+                    } else if unit_shown.contains(" with ") {
+                        format!("{unit_shown}, {}", named.join(", "))
+                    } else {
+                        format!("{unit_shown} with {}", named.join(", "))
+                    };
+                    let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{case}({STATE}: {ty}) -> {ty} {{ {lets}{state_lets}");
+                    write!(f, "if {holds} {{ {fixed}if {guard} {{ {} }} }} {ty} {{ {} }} }}", render(&a.body), vars.join(", ")).unwrap();
+                    items.push((a.line, f));
+                    let enabled = format!("spec_{lower}_{case}_enabled");
+                    items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {enabled}({STATE}: {ty}) -> bool {{ {lets}{state_lets}if {holds} {{ {fixed}{guard} }} else {{ false }} }}")));
+                    SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case.clone(), shown.clone()));
+                    let now = if copy { format!("*{STATE}") } else { format!("(*{STATE}).clone()") };
+                    items.push((a.line, format!("proc {case} {{ loop {{ lock {STATE} = {n} {{ *{STATE} = spec_{lower}_{case}({now}); }} }} }}")));
+                    plan.cases.push(Case { process: case, shown, enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone(), unit: unit.to_owned(), of: unit_shown.to_owned(), cell: cell.clone() });
+                }
+                // That the cells are all of the case: no step of it is in none of them.
+                let outside = format!("spec_{lower}_{unit}_cells");
+                let unit_holds = if unit_holds.is_empty() { "true".to_owned() } else { unit_holds.join(" && ") };
+                items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {outside}({STATE}: {ty}) -> bool {{ {lets}{state_lets}({guard}) && ({unit_holds}) && !({}) }}", each.join(" || "))));
+                plan.covers.push(Cover { shown: unit_shown.to_owned(), split: hint(cells), outside: format!("{outside}(*{n})"), line: a.line, unit: unit.to_owned(), cells: true });
+            };
             for values in all {
                 let at = if values.is_empty() { String::new() } else { format!("_at_{}", values.iter().map(u64::to_string).collect::<Vec<_>>().join("_")) };
                 let name = format!("{}{at}", a.name);
                 let args: String = values.iter().zip(&types).map(|(v, ty)| format!(", {v} as {ty}")).collect();
                 let shown = if values.is_empty() { a.name.clone() } else { format!("{}({})", a.name, values.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")) };
                 if splits.is_empty() {
+                    if let Some(cells) = auto.get(&name).or(hinted.as_ref()) {
+                        cellular(&mut items, &mut plan, &name, &shown, &[], "", &lets(&values), cells);
+                        continue;
+                    }
                     SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.clone(), shown.clone()));
                     let apply = format!("*{STATE} = spec_{lower}_{}({now}{args});", a.name);
                     items.push((a.line, format!("proc {name} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
-                    plan.cases.push(Case { process: name, shown, enabled: None, action: a.name.clone() });
+                    plan.cases.push(Case { process: name.clone(), shown: shown.clone(), enabled: None, action: a.name.clone(), unit: name, of: shown, cell: Vec::new() });
                     continue;
                 }
                 // That the guard keeps every split word in its domain.
                 let within: Vec<String> = splits.iter().map(|(on, vs)| format!("({})", vs.iter().map(|v| format!("({}) == {v}", render(on))).collect::<Vec<_>>().join(" || "))).collect();
                 let outside = format!("spec_{lower}_{name}_outside");
                 items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {outside}({STATE}: {ty}) -> bool {{ {}{state_lets}({guard}) && !({}) }}", lets(&values), within.join(" && "))));
-                plan.covers.push(Cover { shown: shown.clone(), split: a.split.iter().map(|(on, d)| format!("{} in {}", compact(on), compact(d))).collect::<Vec<_>>().join(", "), outside: format!("{outside}(*{n})"), line: a.line });
+                let split = closed.iter().map(|(on, d)| format!("{} in {}", compact(on), compact(d))).collect::<Vec<_>>().join(", ");
+                plan.covers.push(Cover { shown: shown.clone(), split, outside: format!("{outside}(*{n})"), line: a.line, unit: name.clone(), cells: false });
                 let mut picked: Vec<Vec<u64>> = vec![Vec::new()];
                 for (_, vs) in &splits {
                     picked = picked.into_iter().flat_map(|done| vs.iter().map(move |v| [done.clone(), vec![*v]].concat())).collect();
@@ -140,6 +196,10 @@ pub(crate) fn lower_with(program: &Program, spec: &Spec, splitting: bool) -> Res
                     // Where a split word is a place, it is written with the value it has, so that what
                     // reads it reads a literal.
                     let fixed: String = splits.iter().zip(chosen).filter(|((on, _), _)| is_place(on, &vars)).map(|((on, _), v)| format!("{} = {v}; ", render(on))).collect();
+                    if let Some(cells) = auto.get(&case).or(hinted.as_ref()) {
+                        cellular(&mut items, &mut plan, &case, &shown, &holds, &fixed, &lets(&values), cells);
+                        continue;
+                    }
                     let body = format!("if {} {{ {fixed}if {guard} {{ {} }} }}", holds.join(" && "), render(&a.body));
                     let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{case}({STATE}: {ty}) -> {ty} {{ {}{state_lets}", lets(&values));
                     write!(f, "{body} {ty} {{ {} }} }}", vars.join(", ")).unwrap();
@@ -149,7 +209,7 @@ pub(crate) fn lower_with(program: &Program, spec: &Spec, splitting: bool) -> Res
                     SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case.clone(), shown.clone()));
                     let apply = format!("*{STATE} = spec_{lower}_{case}({now});");
                     items.push((a.line, format!("proc {case} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
-                    plan.cases.push(Case { process: case, shown, enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone() });
+                    plan.cases.push(Case { process: case.clone(), shown: shown.clone(), enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone(), unit: case, of: shown, cell: Vec::new() });
                 }
             }
             continue;
@@ -160,7 +220,7 @@ pub(crate) fn lower_with(program: &Program, spec: &Spec, splitting: bool) -> Res
         let apply = format!("*{STATE} = spec_{lower}_{}({now}{picks});", a.name);
         let apply = if some.is_empty() { apply } else { format!("if {} {{ {apply} }}", some.join(" && ")) };
         items.push((a.line, format!("proc {} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}", a.name)));
-        plan.cases.push(Case { process: a.name.clone(), shown: a.name.clone(), enabled: None, action: a.name.clone() });
+        plan.cases.push(Case { process: a.name.clone(), shown: a.name.clone(), enabled: None, action: a.name.clone(), unit: a.name.clone(), of: a.name.clone(), cell: Vec::new() });
     }
     let claims = spec.invariants.iter().map(|i| ("invariant", i)).chain(spec.lemmas.iter().map(|l| ("lemma", l)));
     for (keyword, claim) in claims {
@@ -291,6 +351,11 @@ pub(crate) struct Case {
     /// A predicate, on the spec's shared state, of whether this case can step at all.
     pub enabled: Option<String>,
     pub action: String,
+    /// The process that this case is a cell of, and how the spec writes it: itself where it has no cell.
+    pub unit: String,
+    pub of: String,
+    /// The conditions of its cell, none where the case is not split into cells.
+    pub cell: Vec<Cond>,
 }
 
 /// That a split action's guard keeps each split word in its domain.
@@ -301,6 +366,102 @@ pub(crate) struct Cover {
     /// A predicate on the shared state that is true where the guard holds outside the domains.
     pub outside: String,
     pub line: u32,
+    /// The process whose steps it covers, and whether it covers its cells, which hold by construction.
+    pub unit: String,
+    pub cells: bool,
+}
+
+/// One condition of a cell: a word at one value, or at none of a split's values.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Cond {
+    Is(String, u64),
+    Outside(String, Vec<u64>),
+}
+
+impl Cond {
+    pub fn word(&self) -> &str {
+        match self {
+            Cond::Is(w, _) | Cond::Outside(w, _) => w,
+        }
+    }
+
+    /// The condition as source.
+    fn holds(&self) -> String {
+        match self {
+            Cond::Is(w, v) => format!("({w}) == {v}"),
+            Cond::Outside(w, vs) => format!("!({})", within(w, vs)),
+        }
+    }
+
+    /// Where the word is a place of the state and has one value, its write of that value.
+    fn fixed(&self, vars: &[&str]) -> Option<String> {
+        let Cond::Is(w, v) = self else { return None };
+        let tokens = lex(w).ok()?;
+        is_place(&tokens, vars).then(|| format!("{w} = {v}; "))
+    }
+
+    pub fn shown(&self) -> String {
+        match self {
+            Cond::Is(w, v) => format!("{w} == {v}"),
+            Cond::Outside(w, vs) => format!("{w} not in {}", domain_text(vs)),
+        }
+    }
+}
+
+/// The cells that some cases of a spec are split into, by the process of the case unsplit. Each cell
+/// is a conjunction of conditions, and the cells of a case are all of its states by construction:
+/// they come of splitting one cell on a word's values, one cell each, and one for the rest. A cover
+/// proves that too.
+pub(crate) type Cells = std::collections::BTreeMap<String, Vec<Vec<Cond>>>;
+
+/// The cells of every combination of the values of `words`, each with one cell for the rest.
+fn product(words: &[(String, Vec<u64>)]) -> Vec<Vec<Cond>> {
+    let mut out: Vec<Vec<Cond>> = vec![Vec::new()];
+    for (w, vs) in words {
+        out = out.into_iter().flat_map(|done| vs.iter().map(|v| Cond::Is(w.clone(), *v)).chain([Cond::Outside(w.clone(), vs.clone())]).map(move |c| [done.clone(), vec![c]].concat())).collect();
+    }
+    out
+}
+
+/// That `w` has one of `values`, as source.
+fn within(w: &str, values: &[u64]) -> String {
+    match (values.first(), values.last()) {
+        (Some(&lo), Some(&hi)) if values.windows(2).all(|p| p[1] == p[0] + 1) && hi < u64::MAX => {
+            if lo == 0 { format!("({w}) < {}", hi + 1) } else { format!("({lo} <= ({w}) && ({w}) < {})", hi + 1) }
+        }
+        _ if values.is_empty() => "false".to_owned(),
+        _ => values.iter().map(|v| format!("({w}) == {v}")).collect::<Vec<_>>().join(" || "),
+    }
+}
+
+/// `values` as a spec writes a split domain.
+pub(crate) fn domain_text(values: &[u64]) -> String {
+    match (values.first(), values.last()) {
+        (Some(&lo), Some(&hi)) if values.len() > 1 && values.windows(2).all(|p| p[1] == p[0] + 1) && hi < u64::MAX => format!("{lo}..{}", hi + 1),
+        _ => format!("[{}]", values.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// The open splits that make `cells`, as a `split on` hint: each word with the values its cells
+/// split it on, in the order they first appear.
+pub(crate) fn hint(cells: &[Vec<Cond>]) -> String {
+    let mut words: Vec<(&str, &[u64])> = Vec::new();
+    for c in cells.iter().flatten() {
+        if let Cond::Outside(w, vs) = c {
+            if !words.iter().any(|(x, _)| x == w) {
+                words.push((w, vs));
+            }
+        }
+    }
+    words.iter().map(|(w, vs)| format!("{w} in {} | _", domain_text(vs))).collect::<Vec<_>>().join(", ")
+}
+
+/// The values of an open split domain, `D | _`, without its `| _`.
+fn open_domain(domain: &Tokens) -> Option<Tokens> {
+    match domain.as_slice() {
+        [rest @ .., bar, any] if t_is(bar, "|") && any.text == "_" => Some(rest.to_vec()),
+        _ => None,
+    }
 }
 
 /// The plan of the last spec that [`lower`] wrote.

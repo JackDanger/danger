@@ -355,7 +355,9 @@ Where one does not hold yet, the gap is a request below.
 - **Record a replay.** Done when `danger replay --write` fills in each `result` and `after` that a
   trace leaves out with what the model gives, so an adapter can start from a golden trace.
 - **Help when z3 gives up.** Done when a claim that z3 gave up on comes with the state that breaks
-  induction, candidate lemmas, or an automatic split by case.
+  induction, candidate lemmas, or an automatic split by case. A proof by cases (`--cases`, `split on`) now
+  splits a case that z3 gives up on by itself; the general engine (`danger prove` of processes, or of a spec
+  without `--cases`) does not yet.
 - **Resumable and distributed checking.** Done when the state store can spill to more disk or to S3
   and a search resumes after a stop, so that one-fault models are not capped by local disk, and,
   later, when a search can be sharded across machines.
@@ -366,12 +368,14 @@ Where one does not hold yet, the gap is a request below.
   it with each answer, so that a gate's result can be kept across a comment-only edit by danger
   itself, not by a script.
 - **Help when z3 gives up on a large total step (Track C, 2026-12-29).** `prove --spec Total --cases` at the
-  newengine production shape (SL 95, OW 397) reports "z3 gave up on `overflow` across call(2), call(20)", with
-  2.7M terms in one case, and "next: add a lemma that rules out each counterexample's state". But there is no
-  counterexample state to rule out; the obligation is only too large. Repro: newengine/tot/total_k5prod.dg
-  (sha in NEWENGINE.md §2.11f), DANGER_PROVE_WORK=4e9. Workaround (temporary, named): proof_total_split.dg splits
-  the call by (st[0], inp[0]) into separate actions. Done when the prover says "too large, not refuted", names
-  the largest sub-term (the loop or the call), and can split a case on a word's value by itself (`--split st[0]`).
+  newengine production shape (SL 95, OW 397) reported "z3 gave up on `overflow` across call(2), call(20)", with
+  2.7M terms in one case, and "next: add a lemma that rules out each counterexample's state". A case that z3
+  gives up on is now split by itself, on the words its branches test (st[0], then inp[0]), and the prover names
+  the `split on W in D | _` hint that does the same. Still open: the `next` says "add a lemma" where there is no
+  counterexample, and the prover does not say which sub-term (the loop or the call) is too large. Done when a
+  give-up says "too large, not refuted" with its largest sub-term. A split rebuilds every cell's step from the
+  source: building the step once for all values of a split word and asking the solver once per cell would be
+  faster (see "Prove a spec whose action runs a whole protocol step").
 - **Spill-to-disk without a hard stop (Track C, 2026-12-29).** `check` with DANGER_STATE_DISK_MB stops at the cap
   ("INCOMPLETE, 27,262,976 states", tdrop_data) and loses the run. Done when a run can be resumed from its spill
   on a larger box, or the cap pauses rather than ends (see "resumable checking").

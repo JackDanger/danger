@@ -109,7 +109,9 @@ a saved proof. With --check it means every saved proof.
   --model NAME     Use a named parameter set
   --spec NAME      Prove the invariants of `spec NAME` by induction over its
                    actions. A file with specs and no process proves its only one
-  --cases          Prove a spec case by case, as `split on` in an action asks
+  --cases          Prove a spec case by case, as `split on` in an action asks.
+                   A case that z3 gives up on is split by the words its branches test
+  --no-split       With --cases, leave the cases that z3 gives up on unsplit
   --only CLAIM     Prove only this claim, or a built-in one such as panic
   --assume LEMMA   With --only, the lemmas to prove with it (repeatable)
   --check          Write nothing, and ask only whether the saved proof is current

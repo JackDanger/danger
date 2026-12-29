@@ -268,8 +268,9 @@ impl Terms {
     }
 
     /// What `facts`, all of which hold, say of `cond`: a fact or a part of one that is `cond` or its
-    /// negation, or that gives the word `cond` compares with a number another number. Nothing is
-    /// built, so a caller may ask at every branch.
+    /// negation, or that keeps the word `cond` compares with a number inside an interval of numbers
+    /// that decides it, such as `x == 3` or `x >= 16` for `x == 5`. A fact that no part of an `or`
+    /// holds says that of each part. Nothing is built, so a caller may ask at every branch.
     pub fn decided_by(&self, facts: &[T], cond: T) -> Option<bool> {
         if facts.is_empty() {
             return None;
@@ -278,39 +279,68 @@ impl Terms {
             Node::App(op, args) if op == "not" => (true, args[0]),
             _ => (false, cond),
         };
-        // `plain` as a word and the number it is compared with.
-        let compared = |t: T| match &self.nodes[t as usize].0 {
-            Node::App(op, args) if op == "=" && args.len() == 2 => match (self.as_bv(args[0]), self.as_bv(args[1])) {
-                (None, Some(k)) => Some((args[0], k)),
-                (Some(k), None) => Some((args[1], k)),
-                _ => None,
-            },
-            _ => None,
-        };
-        let wanted = compared(plain);
-        let look = |fact: T| -> Option<bool> {
-            let (no, inner) = match &self.nodes[fact as usize].0 {
-                Node::App(op, args) if op == "not" => (true, args[0]),
-                _ => (false, fact),
-            };
+        // The word that `plain` compares with a number, and the values of it where `plain` holds.
+        let wanted = self.interval(plain, false);
+        let look = |no: bool, inner: T| -> Option<bool> {
             if inner == plain {
                 return Some(no == negated);
             }
-            match (no, wanted, compared(inner)) {
-                (false, Some((word, k)), Some((other, j))) if word == other => Some((k == j) != negated),
-                _ => None,
+            let ((word, lo, hi), (other, from, to)) = (wanted?, self.interval(inner, no)?);
+            if word != other {
+                return None;
+            }
+            if lo <= from && to <= hi {
+                Some(!negated)
+            } else if to < lo || hi < from {
+                Some(negated)
+            } else {
+                None
+            }
+        };
+        let fact_says = |fact: T| -> Option<bool> {
+            match &self.nodes[fact as usize].0 {
+                Node::App(op, args) if op == "not" => {
+                    if let Node::App(or, parts) = &self.nodes[args[0] as usize].0 {
+                        if or == "or" {
+                            return parts.iter().take(64).find_map(|&p| look(true, p)).or_else(|| look(true, args[0]));
+                        }
+                    }
+                    look(true, args[0])
+                }
+                _ => look(false, fact),
             }
         };
         for &fact in facts.iter().rev().take(64) {
             let said = match &self.nodes[fact as usize].0 {
-                Node::App(op, args) if op == "and" => args.iter().take(64).find_map(|&a| look(a)),
-                _ => look(fact),
+                Node::App(op, args) if op == "and" => args.iter().take(64).find_map(|&a| fact_says(a)),
+                _ => fact_says(fact),
             };
             if said.is_some() {
                 return said;
             }
         }
         None
+    }
+
+    /// Where `t`, or its negation where `no`, compares a word with a number: the word, and the least
+    /// and the greatest value of it where that holds. Unsigned comparisons and equality only.
+    fn interval(&self, t: T, no: bool) -> Option<(T, u64, u64)> {
+        let Node::App(op, args) = &self.nodes[t as usize].0 else { return None };
+        let [a, b] = args[..] else { return None };
+        if !self.is_word(a) {
+            return None;
+        }
+        let max = mask(self.width(a));
+        match (op.as_str(), self.as_bv(a), self.as_bv(b)) {
+            ("=", None, Some(k)) | ("=", Some(k), None) if !no => Some((if self.as_bv(a).is_none() { a } else { b }, k, k)),
+            // x < c, x <= c, or their negations x >= c, x > c.
+            ("bvult", None, Some(c)) => if no { Some((a, c, max)) } else { Some((a, 0, c.checked_sub(1)?)) },
+            ("bvule", None, Some(c)) => if no { (c < max).then(|| (a, c + 1, max)) } else { Some((a, 0, c)) },
+            // c < x, c <= x, or their negations x <= c, x < c.
+            ("bvult", Some(c), None) => if no { Some((b, 0, c)) } else { (c < max).then(|| (b, c + 1, max)) },
+            ("bvule", Some(c), None) => if no { Some((b, 0, c.checked_sub(1)?)) } else { Some((b, c, max)) },
+            _ => None,
+        }
     }
 
     pub fn not(&mut self, a: T) -> T {
@@ -860,6 +890,37 @@ impl Terms {
             }
         }
         (seen, bound)
+    }
+
+    /// For each of `words`, the literals that some term below `roots` says it equals, the numbers on
+    /// either side of each bound that one compares it with, and how many such terms there are: what
+    /// decides the branches that a step takes on it.
+    pub fn compared(&self, roots: &[T], words: &[T]) -> Vec<(BTreeSet<u64>, BTreeSet<u64>, usize)> {
+        let at: HashMap<T, usize> = words.iter().enumerate().map(|(k, w)| (*w, k)).collect();
+        let mut out = vec![(BTreeSet::new(), BTreeSet::new(), 0); words.len()];
+        let (seen, _) = self.below(roots);
+        for t in seen {
+            let Node::App(op, args) = &self.nodes[t as usize].0 else { continue };
+            let [a, b] = args[..] else { continue };
+            let order = matches!(op.as_str(), "bvult" | "bvule");
+            if op != "=" && !order {
+                continue;
+            }
+            for (word, other) in [(a, b), (b, a)] {
+                let (Some(k), Some(v)) = (at.get(&word), self.as_bv(other)) else { continue };
+                if order {
+                    // x < v and v <= x part at v; x <= v and v < x at v + 1.
+                    let cut = if (op == "bvult") == (word == a) { Some(v) } else { v.checked_add(1).filter(|c| *c <= mask(self.width(word))) };
+                    if let Some(cut) = cut {
+                        out[*k].1.extend(cut.checked_sub(1).into_iter().chain([cut]));
+                    }
+                } else {
+                    out[*k].0.insert(v);
+                }
+                out[*k].2 += 1;
+            }
+        }
+        out
     }
 
     /// The unconstrained constants below `roots`.
@@ -1422,6 +1483,59 @@ mod tests {
             _ => terms.not(same),
         };
         terms.ite(holds, a, b)
+    }
+
+    /// What [`Terms::decided_by`] says of a comparison of a word with a number is what every value
+    /// of the word where the facts hold says of it: each comparison and its negation, of a 4-bit
+    /// word, as a fact and as the condition decided, and a fact that the word is none of two values.
+    #[test]
+    fn a_decided_branch_is_decided_for_every_value_where_the_facts_hold() {
+        let mut terms = Terms::default();
+        let x = terms.fresh("x", Sort::Scalar(Scalar::Bv(4)));
+        let y = terms.fresh("y", Sort::Scalar(Scalar::Bv(4)));
+        let mut all: Vec<(T, u64, u8, bool)> = Vec::new();
+        for c in 0..16u64 {
+            let k = terms.bv(4, c);
+            let made = [terms.cmp("bvult", x, k), terms.cmp("bvule", x, k), terms.cmp("bvult", k, x), terms.cmp("bvule", k, x), terms.eq(x, k)];
+            for (kind, t) in made.into_iter().enumerate() {
+                all.push((t, c, kind as u8, false));
+                let no = terms.not(t);
+                all.push((no, c, kind as u8, true));
+            }
+        }
+        let holds = |v: u64, c: u64, kind: u8, no: bool| {
+            let plain = match kind {
+                0 => v < c,
+                1 => v <= c,
+                2 => c < v,
+                3 => c <= v,
+                _ => v == c,
+            };
+            plain != no
+        };
+        let mut decided = 0;
+        let mut facts: Vec<(T, Box<dyn Fn(u64) -> bool>)> = all.iter().map(|&(t, c, kind, no)| (t, Box::new(move |v| holds(v, c, kind, no)) as Box<dyn Fn(u64) -> bool>)).collect();
+        for (a, b) in [(2u64, 9u64), (0, 15), (5, 6)] {
+            let (ka, kb) = (terms.bv(4, a), terms.bv(4, b));
+            let parts = [terms.eq(x, ka), terms.eq(x, kb)];
+            let either = terms.or(&parts);
+            facts.push((terms.not(either), Box::new(move |v| v != a && v != b)));
+        }
+        // A fact of another word decides nothing of this one.
+        let other = terms.bv(4, 3);
+        let elsewhere = terms.cmp("bvult", y, other);
+        assert_eq!(terms.decided_by(&[elsewhere], all[0].0), None);
+        for (fact, says) in &facts {
+            for &(cond, c, kind, no) in &all {
+                let Some(answer) = terms.decided_by(&[*fact], cond) else { continue };
+                decided += 1;
+                for v in (0..16).filter(|v| says(*v)) {
+                    assert_eq!(holds(v, c, kind, no), answer, "x = {v}: fact {} decides {} as {answer}", terms.text(*fact), terms.text(cond));
+                }
+            }
+        }
+        // It decides much: every fact decides some conditions beyond itself.
+        assert!(decided > 2 * facts.len(), "{decided}");
     }
 
     /// The operators that have a form of their own in [`Plain`] mean what Rust's do.

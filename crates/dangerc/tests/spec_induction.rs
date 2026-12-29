@@ -44,6 +44,14 @@ impl Dir {
         assert_eq!(got, code, "danger prove {args:?}\n{text}");
         text
     }
+
+    /// [`Dir::prove`] with each query's work at `work`, as `DANGER_PROVE_WORK` sets it.
+    fn prove_at(&self, work: u64, args: &[&str], code: i32) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_danger")).current_dir(&self.0).env("DANGER_PROVE_WORK", work.to_string()).args(["prove", "m.dg"]).args(args).output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code().unwrap(), code, "DANGER_PROVE_WORK={work} danger prove {args:?}\n{text}");
+        text
+    }
 }
 
 impl Drop for Dir {
@@ -314,4 +322,86 @@ fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let text = Dir::new("saturating", model).prove(&[], 0);
     assert!(text.contains("invariant `capped`: proved") && text.contains("invariant `icapped`: proved"), "{text}");
     assert!(text.contains("`overflow`: proved"), "{text}");
+}
+
+/// A step that branches on `st[0]` through a long loop: whole, its overflows are too much for z3
+/// at a small work, and with `st[0]` written as each literal every case is small. `EXTRA` goes at
+/// the end of `g`, `CLAIM` is the spec's claim.
+const BRANCHY: &str = "pub fn g(st: [u64; 4]) -> u64 {
+    let mut v: u64 = st[1] % 16;
+    for r in 0..6u64 {
+        if st[0] == 0 { v = (v * 3) % 64; }
+        else if st[0] == 1 { v = (v + 5) % 64; }
+        else if st[0] == 2 { v = (v * 5 + 1) % 64; }
+        else if st[0] == 3 { v = (v ^ st[2]) % 64; }
+        else if st[0] == 4 { v = (v * 7 + st[3] % 8) % 64; }
+        else if st[0] == 5 { v = (v + v / 3) % 64; }
+        else { v = v % 32; }
+    }
+    EXTRA
+    v * 1000
+}
+
+spec Hard {
+    var st: [u64; 4] = [0; 4];
+    var last: u64 = 0;
+    action set_st(k in 0..4u64, v in 0..18446744073709551615u64) { st[k as usize] = v; }
+    action go() { last = g(st); }
+    invariant CLAIM;
+}
+";
+
+fn branchy(extra: &str, claim: &str) -> String {
+    BRANCHY.replace("EXTRA", extra).replace("CLAIM", claim)
+}
+
+#[test]
+fn a_case_that_z3_gives_up_on_is_split_and_its_cells_proved() {
+    let dir = Dir::new("autosplit", &branchy("", "ran: true"));
+    let text = dir.prove_at(100_000, &["--cases", "--no-split"], 2);
+    assert!(text.contains("`overflow` is not proved: z3 gave up on it across 1 step: `go`"), "the whole step is too much: {text}");
+    let text = dir.prove_at(100_000, &["--cases"], 0);
+    assert!(text.contains("`overflow`: no step overflows, for runs of every length, by cases"), "{text}");
+    assert!(text.contains("z3 gave up, so the cases were split: `go` on st[0] in 0..6"), "{text}");
+    assert!(text.contains("give its action `split on st[0] in 0..6 | _`"), "the split to pin: {text}");
+    // Pinned, the split is the same proof, with nothing left to split.
+    let pinned = Dir::new("autosplit-pinned", &branchy("", "ran: true").replace("action go() {", "action go() split on st[0] in 0..6 | _ {"));
+    let text = pinned.prove_at(100_000, &["--no-split"], 0);
+    assert!(text.contains("`overflow`: no step overflows"), "{text}");
+    assert!(!text.contains("the cases were split"), "{text}");
+}
+
+#[test]
+fn a_split_never_proves_a_claim_that_a_cell_breaks() {
+    // An overflow in one cell: whole, z3 gives up; split, the cell st[0] == 5 has a counterexample.
+    let dir = Dir::new("autosplit-overflow", &branchy("if st[0] == 5 && st[3] > 4000000000000000000 { return st[3] * 1000; }", "ran: true"));
+    let text = dir.prove_at(30_000, &["--cases", "--no-split"], 2);
+    assert!(text.contains("`overflow` is not proved: z3 gave up on it"), "{text}");
+    let text = dir.prove_at(30_000, &["--cases"], 2);
+    assert!(text.contains("`overflow` is not proved: a step may overflow"), "{text}");
+    assert!(text.contains("step: go with st[0] == 5"), "{text}");
+    assert!(!text.contains("no step overflows"), "{text}");
+    // A false invariant, the same way.
+    let dir = Dir::new("autosplit-claim", &branchy("if st[0] == 5 && st[3] == 99 { return 64000; }", "small: last < 64000"));
+    let text = dir.prove_at(30_000, &["--cases", "--no-split"], 2);
+    assert!(text.contains("invariant `small` is not proved: z3 gave up on it"), "{text}");
+    let text = dir.prove_at(30_000, &["--cases"], 2);
+    assert!(text.contains("invariant `small` is not proved: it is not inductive"), "{text}");
+    assert!(text.contains("step: go with st[0] == 5"), "{text}");
+    assert!(text.contains("st[0] = 5, st[3] = 99"), "{text}");
+    assert!(!text.contains("`small`: proved"), "{text}");
+}
+
+#[test]
+fn an_open_split_has_a_case_for_the_rest_and_needs_no_cover() {
+    // `up` steps from x == 5 too, which `0..2 | _` leaves to the rest: the closed split of the same
+    // values does not cover it.
+    let open = Dir::new("open-split", &SPLIT.replace("action up() when x < 3 split on x in 0..4", "action up() when x < 3 split on x in 0..2 | _"));
+    let text = open.prove(&[], 0);
+    assert!(text.contains("invariant `le`: proved for runs of every length, by cases"), "{text}");
+    assert!(!text.contains("does not cover"), "{text}");
+    let split = Dir::new("open-split-false", &SPLIT.replace("action up() when x < 3 split on x in 0..4", "action up() when x < 4 split on x in 0..2 | _"));
+    let text = split.prove(&[], 2);
+    assert!(text.contains("invariant `le` is not proved: it is not inductive"), "the rest cell breaks it: {text}");
+    assert!(text.contains("step: up with x not in 0..2"), "{text}");
 }

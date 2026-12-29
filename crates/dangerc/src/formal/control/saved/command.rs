@@ -19,7 +19,7 @@ use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--json | --brief], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--cases] [--only CLAIM [--assume LEMMA]...] [--json | --brief]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--json | --brief], or danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check [--solver PROGRAM]] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--json | --brief]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -43,6 +43,8 @@ struct Request {
     fresh: bool,
     /// Prove a spec case by case, as `split on` does.
     cases: bool,
+    /// Leave the cases that z3 gives up on as they are, not split.
+    no_split: bool,
     /// Prove only these claims, built-in ones too, with the lemmas of `assume`, which this run proves
     /// as well.
     only: Vec<String>,
@@ -101,6 +103,7 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             "--solver" => out.solver = Some(value("a program, such as cvc5")?),
             "--fresh" => out.fresh = true,
             "--cases" => out.cases = true,
+            "--no-split" => out.no_split = true,
             "--only" => out.only.push(value("a claim")?),
             "--assume" => out.assume.push(value("a lemma")?),
             "--json" | "--brief" => out.json = true,
@@ -241,6 +244,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     let mut source = crate::Source::load(&request.file)?;
     source.validate_case(&request.variants, request.model.as_deref(), request.spec.as_deref())?;
     let spec = crate::spec_proof::chosen(&source.program, request.spec.as_deref()).map_err(|why| format!("{}: {why}", source.display))?.cloned();
+    let unlowered = spec.as_ref().map(|_| source.program.clone());
     if let Some(name) = spec.as_ref().map(|s| s.name.clone()) {
         crate::spec_proof::enter(&mut source, &name)?;
     }
@@ -277,7 +281,24 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     let by_cases = spec.as_ref().is_some_and(|s| request.cases || crate::spec_proof::splits(s));
     if by_cases {
         let plan = crate::spec_proof::PLAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default();
-        let out = by_case(request, &source.stem, &program, &plan, &spec.as_ref().map(|s| s.name.clone()).unwrap_or_default())?;
+        // The spec again, with some of its cases in cells, through all that made `program`.
+        let relower = |cells: &crate::spec_proof::Cells| -> Result<(Program, crate::spec_proof::Plan), String> {
+            let (Some(unlowered), Some(spec)) = (unlowered.as_ref(), spec.as_ref()) else { return Err("no spec to split".into()) };
+            let lowered = crate::spec_proof::lower_cells(unlowered, spec, cells).map_err(|why| format!("{}: {why}", source.display))?;
+            let plan = crate::spec_proof::PLAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default();
+            let mut program = lowered.for_build(Only::Model);
+            program.apply_model(request.model.as_deref()).map_err(locate)?;
+            crate::sema::analyze(&program).map_err(locate)?;
+            let mut findings = Vec::new();
+            let program = translation_val::discharge(&source.stem, &program, &mut findings).into_owned();
+            if let Some(f) = findings.iter().find(|f| f.severity == Severity::Error) {
+                return Err(f.message.clone());
+            }
+            let program = if request.only.is_empty() { program } else { only(request, program)? };
+            Ok((program, plan))
+        };
+        let relower: Option<&super::super::cases::Relower<'_>> = (!request.no_split).then_some(&relower);
+        let out = by_case(request, &source.stem, &program, &plan, &spec.as_ref().map(|s| s.name.clone()).unwrap_or_default(), relower)?;
         ledger.record(&program, request, &out);
         return Ok(narrowed(request, out));
     }
@@ -924,14 +945,14 @@ impl Answer {
 }
 
 /// `danger prove --spec` case by case: see [`super::super::cases`].
-fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spec_proof::Plan, spec: &str) -> Result<Answer, String> {
+fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spec_proof::Plan, spec: &str, relower: Option<&super::super::cases::Relower<'_>>) -> Result<Answer, String> {
     use super::super::cases::Fate;
     if request.check || !request.tries.is_empty() {
         return Err("a proof by cases saves no facts, so it takes neither --check nor --try: state a fact as a `lemma` in the spec".into());
     }
     // Overflows are a claim of their own, which `--only` may leave out.
     let overflows = request.only.is_empty() || request.only.iter().any(|o| o == "overflow");
-    let outcome = super::super::cases::prove(program, &request.variants, plan, spec, overflows)?;
+    let outcome = super::super::cases::prove_split(program, &request.variants, plan, spec, overflows, relower)?;
     let mut findings = Vec::new();
     let analysis = "z3-cases";
     let covered = outcome.covers.is_empty();

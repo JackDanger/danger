@@ -507,6 +507,24 @@ that satisfies the claims, the guard keeps every split word in its domain.
 Where the cover fails, it names the state, and no claim is proved. `--cases`
 proves a spec case by case without a split.
 
+A domain that ends in `| _`, as in `split on st[0] in 0..16 | _`, is open: one
+case for each value and one for the rest, where the word is none of them. An
+open split needs no cover, since its cases are every state; the prover proves
+that anyway. In the case for the rest, every branch that compares the word with
+a value of the split, or with a bound past them, is decided, so that case is
+small too.
+
+Where z3 gives up on a case, and on nothing else, the prover splits that case
+by itself. It takes the word of the spec's state that the step's branches
+compare with the most literals (and the bounds they compare it with), splits
+the case on those values with a case for the rest, and proves the new cases,
+with a cover. Where z3 gives up on one of those, that one is split on the next
+word, up to three words deep. It says which splits proved what, and the `split
+on` hint that makes the same split every time. A split never proves more than
+the cases do: a claim or a built-in claim is proved only when every case that is
+left proves it and every cover holds, and a counterexample in any case fails it.
+`--no-split` leaves the cases that z3 gives up on as they are.
+
 A proof by cases keeps no facts: what it needs goes into the spec as a
 `lemma`. When a claim is not inductive, it lists up to six counterexamples to
 induction for each action: the case, the words of the state before that are
