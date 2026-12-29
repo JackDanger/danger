@@ -434,6 +434,29 @@ where
     assert!(im_out.contains("Q: core::cmp::Eq + core::hash::Hash, K: core::borrow::Borrow<Q>,"), "{im_out}");
     assert!(im_out.contains("impl<'__dg_str, K, V, S> Index<&'__dg_str str> for IndexMap<K, V, S>"), "{im_out}");
     assert!(im_out.contains("fn index(&self, key: &'__dg_str str) -> &V"), "{im_out}");
+
+    let hashbrown_set_input = r#"
+use map::make_hash;
+impl<T, S> HashSet<T, S> {
+    pub fn contains<Q>(&self, value: &Q) -> bool
+    where
+        Q: Hash + Equivalent<T> + ?Sized,
+    {
+        self.map.contains_key(value)
+    }
+    pub fn get_or_insert_with<Q, F>(&mut self, value: &Q, f: F) -> &T
+    where
+        Q: Hash + Equivalent<T> + ?Sized,
+        F: FnOnce(&Q) -> T,
+    {
+        let _ = make_hash(&self.map.hash_builder, value);
+        let _ = f(value);
+        unimplemented!()
+    }
+}
+"#;
+    let hb_out = rewrite_unsized_ref_wrappers(hashbrown_set_input.to_string()).unwrap();
+    assert_eq!(hb_out, hashbrown_set_input);
 }
 
 #[test]

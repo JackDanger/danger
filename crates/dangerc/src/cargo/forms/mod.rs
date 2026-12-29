@@ -43,7 +43,7 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
     let has_borrow = text.contains("Borrow");
     let has_equivalent = has_sized
         && text.contains("Equivalent<")
-        && !text.contains("make_hash::<")
+        && !text.contains("make_hash")
         && !text.contains("EntryRef");
     let has_ellipsis = text.contains("...");
     let has_box_self = text.contains("Box<Self>");
