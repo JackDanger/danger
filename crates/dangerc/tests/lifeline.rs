@@ -169,7 +169,10 @@ fn a_checker_ends_with_the_danger_that_started_it() {
     let _ = first.wait();
     assert!(ends_within(one, Duration::from_secs(1)), "the killed danger's checker {one} runs on");
     std::thread::sleep(Duration::from_millis(500));
-    assert!(running(two), "the checker {two} of the danger that still runs was stopped");
+    // On a busy machine `two` may have been the unoptimized checker, which its own danger stops once it
+    // has built the optimized one.
+    let two = if running(two) { two } else { checker_of(project, "second", &mut second) };
+    let _reap = Reap(two);
     assert!(second.try_wait().unwrap().is_none(), "the danger that still runs has ended");
     signal(second.id(), "TERM");
     let _ = second.wait();
