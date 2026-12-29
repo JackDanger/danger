@@ -289,6 +289,20 @@ digest and carries a result whose digest did not move. The slice is by name, and
 of too much: a local that shadows a function reaches the function, and a top-level item that is not
 a definition, a claim or a `model` (a process, `fair`, `refines`, `use`, `mod`) is in every slice.
 
+`danger check FILE.dg --spec S --model M --explorer local .. --record-calls SIDECAR` checks as usual
+with a checker in which every top-level function notes the first time the search calls it, and then
+writes SIDECAR: the run (file, spec, model, variants, options, binary, exit code), each function the
+search called with a digest of it, and each claim's digest over its slice without the functions the
+search never called that only other functions name. `danger digest --carry SIDECAR [FILE.dg]
+[--claim NAME].. [--units] [--json]` exits 0 when every claim (or each `--claim`) of the recorded
+run still has that digest in FILE, by default the recorded file, and 1 when one does not: run the
+check again. `--units` names the called functions that moved. An edit to a step that the model never
+dispatches carries; an edit to one that it does, or to a function it called that now calls another,
+does not. Why that is sound is argued in `crates/dangerc/src/slice.rs`: on every state the search
+worked on, the new program makes the same calls to the same unchanged functions. Only a spec without
+processes is cut; a `const fn`, an `async fn` and an inlined function are never left out, and the
+slices of `--prove` are the static ones.
+
 ### One verdict per run
 
 `--verdict` on `danger check`, `prove` or `test` prints one object, `{"verdict":..,"exit_code":..,

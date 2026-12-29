@@ -2991,3 +2991,33 @@ fn a_claim_digest_keeps_through_edits_its_slice_does_not_reach() {
     let bad = p.run(&["digest", "pair.dg", "--claim", "nope"]);
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("no claim `nope`"));
 }
+
+#[test]
+fn a_recorded_check_carries_through_a_step_it_never_dispatched() {
+    let p = Project::new("record-calls");
+    let program = "param SCEN: u64 = 0;\nfn step_a(x: u64) -> u64 { x + 1 }\nfn step_b(x: u64) -> u64 { x + 2 }\nfn helper(x: u64) -> u64 { x }\n\
+                   fn step_of(p: u64, x: u64) -> u64 { if p == 0 { step_a(helper(x)) } else { step_b(x) } }\n\
+                   spec S {\n    var x: u64 = 0;\n    var p: u64 = SCEN;\n    action go() when x < 3 { x = step_of(p, x); }\n    invariant small: x < 10;\n}\n\
+                   model a { SCEN = 0; }\nmodel b { SCEN = 1; }\n";
+    p.file("t.dg", program);
+    let refused = p.run(&["check", "t.dg", "--spec", "S", "--model", "a", "--record-calls", "a.calls"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("--explorer local"));
+    for model in ["a", "b"] {
+        let out = p.run(&["check", "t.dg", "--spec", "S", "--model", model, "--explorer", "local", "--record-calls", &format!("{model}.calls")]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let sidecar = fs::read_to_string(p.0.join("a.calls")).unwrap();
+    assert!(sidecar.contains("called step_a ") && !sidecar.contains("called step_b ") && sidecar.contains("claim small "), "{sidecar}");
+    let carries = |sidecar: &str, text: &str| {
+        p.file("e.dg", text);
+        let out = p.run(&["digest", "--carry", sidecar, "e.dg"]);
+        assert!(matches!(out.status.code(), Some(0 | 1)), "{}", String::from_utf8_lossy(&out.stderr));
+        out.status.success()
+    };
+    let b_edit = program.replace("x + 2 }", "x + 5 }");
+    assert!(carries("a.calls", &b_edit), "model a never dispatches step_b");
+    assert!(!carries("b.calls", &b_edit), "model b does");
+    assert!(!carries("a.calls", &program.replace("x + 1 }", "x + 4 }")));
+    assert!(!carries("a.calls", &program.replace("fn helper(x: u64) -> u64 { x }", "fn helper(x: u64) -> u64 { step_b(x) - 2 }")));
+    assert!(carries("a.calls", &program.replace("fn step_a(", "// the insert\nfn step_a(")));
+}

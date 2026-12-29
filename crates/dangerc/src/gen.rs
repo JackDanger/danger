@@ -20,7 +20,12 @@ pub fn rust_items(program: &Program, mode: Only) -> String {
     }
     out.push('\n');
     let all_tokens: Vec<&Token> = program.rust_items.iter().flat_map(|i| i.body.iter()).collect();
-    for item in &program.rust_items {
+    // `danger check --record-calls`: each function says when the search first calls it.
+    let records = mode == Only::Model && crate::slice::recording();
+    if records {
+        out.push_str(&crate::slice::recorder(program.rust_items.len()));
+    }
+    for (k, item) in program.rust_items.iter().enumerate() {
         if item.inlined || item.only.is_some_and(|only| only != mode) {
             continue;
         }
@@ -54,11 +59,33 @@ pub fn rust_items(program: &Program, mode: Only) -> String {
             // syntax, literals, macros and inner doc comments untouched.
             let declaration = render(&item.body[..item.body.len() - 1]);
             writeln!(out, "{declaration} {{\n{source}\n}}").unwrap();
+        } else if let Some(open) = records.then(|| recorded_body(item)).flatten() {
+            let name = item.name.as_deref().unwrap_or("");
+            writeln!(out, "{} __dg_called({k}, {name:?}); {}\n{default_impl}", render(&item.body[..=open]), render(&item.body[open + 1..])).unwrap();
         } else {
             writeln!(out, "{}\n{default_impl}", render(&item.body)).unwrap();
         }
     }
     out
+}
+
+/// Where the body of a function that records its calls opens: a named `fn` that is not `const` or
+/// `async` (a `const fn` may run in the compiler, where nothing records it; see `crate::slice`).
+fn recorded_body(item: &RustItem) -> Option<usize> {
+    let at = item.body.iter().position(|t| t.is("fn"))?;
+    if item.keyword != "fn" || item.name.is_none() || item.body[..at].iter().any(|t| t.is("const") || t.is("async")) {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (i, t) in item.body.iter().enumerate().skip(at) {
+        match t.text.as_str() {
+            "(" | "[" if t.kind == crate::lexer::Kind::Punct => depth += 1,
+            ")" | "]" if t.kind == crate::lexer::Kind::Punct => depth -= 1,
+            "{" if t.kind == crate::lexer::Kind::Punct && depth == 0 && !item.body[i - 1].is("<") && !item.body[i - 1].is(",") => return Some(i),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The program's own Rust items for a build that is not a model: its params as constants, its

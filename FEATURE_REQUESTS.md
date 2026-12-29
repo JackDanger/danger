@@ -437,7 +437,6 @@ Where one does not hold yet, the gap is a request below.
   - fold the bound params (`SCEN == 12`) and the variants, and drop the branches they rule out;
   - bound the values a dispatch word can take from the literals the reachable code stores in it (`begin(w, s, 21, ..)`),
     and keep only the arms of `step_of` they select.
-  - Or a slice by what ran: `danger check --record-calls` writes the functions the search called; a result
-    stays valid while the static slice is unchanged outside functions the search never called (no explored state
-    reached them, and nothing it ran changed). On newengine (2026-12-29) every model's 77 claims reach the same
-    422 items, so today only env/invariant-helper edits carry.
+- **Shipped too:** a slice by what ran (`danger check --record-calls SIDECAR`, `danger digest --carry SIDECAR`).
+- **Still to do.** `--prove` has only the static slice: the prover would have to record which definitions its
+  encoding read. A program with processes is not cut (its front end reads functions to lay out the steps).

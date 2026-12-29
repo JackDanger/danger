@@ -41,6 +41,8 @@ pub(crate) struct Request {
     pub variants: Vec<String>,
     pub prove: bool,
     pub run: Vec<String>,
+    /// The functions a search called, from `danger check --record-calls`.
+    pub called: Option<std::collections::BTreeSet<String>>,
 }
 
 pub(crate) type Slices = (Option<String>, String, Vec<(crate::slice::Slice, String)>);
@@ -49,7 +51,7 @@ pub(crate) type Slices = (Option<String>, String, Vec<(crate::slice::Slice, Stri
 /// file `path`, with its digest; and the spec the run judges and the binary's SHA-256.
 pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<&[String]>) -> Result<Slices, String> {
     let f = path.display().to_string();
-    let Request { spec, model, variants, prove, run } = request;
+    let Request { spec, model, variants, prove, run, called } = request;
     let (spec, model, prove) = (spec.clone(), model.clone(), *prove);
     let at = |e: crate::diag::Error| format!("{f}:{}: {}", e.line, e.message);
     let resolved = crate::imports::resolve(crate::lexer::lex(text).map_err(at)?, path).map_err(at)?;
@@ -83,7 +85,8 @@ pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<
         crate::slice::claims(&pieces, spec.as_deref()).into_iter().map(|(n, _)| n).chain([crate::slice::RUN.to_string()]).collect()
     };
     let mode = if prove { crate::slice::Mode::Prove } else { crate::slice::Mode::Check };
-    let selection = crate::slice::Selection { spec: spec.as_deref(), mode, variants, params, constraints, fixed };
+    let pinned = program.rust_items.iter().filter(|i| i.inlined).filter_map(|i| i.name.clone()).collect();
+    let selection = crate::slice::Selection { spec: spec.as_deref(), mode, variants, params, constraints, fixed, called: called.clone(), pinned };
     let mut out = Vec::new();
     for name in &names {
         let slice = crate::slice::slice(&pieces, name, &selection).map_err(|e| format!("{f}: {e}"))?;
@@ -91,6 +94,181 @@ pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<
         out.push((slice, digest));
     }
     Ok((spec, binary, out))
+}
+
+/// Whether `raw` asks `danger check` to record the calls of its search.
+pub(crate) fn records(raw: &[std::ffi::OsString]) -> bool {
+    raw.first().is_some_and(|c| c == "check" || c == "c") && raw.iter().take_while(|a| *a != "--").any(|a| a == "--record-calls")
+}
+
+/// Options of `danger check` that change only how its answer is shown.
+const SHOWN: &[&str] = &["--json", "--brief", "--sarif", "--verbose", "-v"];
+
+/// The text of a called function in a slice, as the sidecar digests it.
+fn called_text(slice: Option<&crate::slice::Slice>, name: &str) -> String {
+    let label = format!("fn {name}");
+    slice.into_iter().flat_map(|s| &s.units).filter(|(l, _)| *l == label).map(|(_, b)| b.as_str()).collect()
+}
+
+/// `danger check FILE.dg .. --record-calls SIDECAR`: runs the check with a checker that records each
+/// function its search calls, then writes SIDECAR: the run, each called function with its digest,
+/// and each claim's digest over its slice without the functions the search never called. `danger
+/// digest --carry SIDECAR` later says whether the answer still stands (see [`crate::slice`]).
+pub(crate) fn recorded_check(raw: Vec<std::ffi::OsString>, run: impl FnOnce(Vec<std::ffi::OsString>) -> Result<ExitCode, String>) -> Result<ExitCode, String> {
+    let args: Vec<String> = raw.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let at = args.iter().position(|a| a == "--record-calls").unwrap();
+    let sidecar = args.get(at + 1).filter(|a| !a.starts_with('-')).ok_or("--record-calls takes the path of the file to write")?.clone();
+    let mut rest = args.clone();
+    rest.drain(at..at + 2);
+    let ours: Vec<&String> = rest.iter().take_while(|a| *a != "--").collect();
+    let file = rest.get(1).filter(|f| f.ends_with(".dg")).ok_or("--record-calls records a check of a .dg file: danger check FILE.dg .. --record-calls SIDECAR")?.clone();
+    if !ours.windows(2).any(|w| w[0] == "--explorer" && w[1] == "local") {
+        return Err("--record-calls needs --explorer local: only the local explorer's checker records its calls".into());
+    }
+    if ours.iter().any(|a| *a == "--prove" || a.starts_with("--prove=")) {
+        return Err("--record-calls records a search, not a proof: leave out --prove".into());
+    }
+    let calls = std::path::absolute(format!("{sidecar}.raw")).map_err(|e| format!("{sidecar}: {e}"))?;
+    std::fs::write(&calls, "").map_err(|e| format!("cannot write {}: {e}", calls.display()))?;
+    std::env::set_var(crate::slice::CALLS_ENV, &calls);
+    let code = run(rest.iter().map(std::ffi::OsString::from).collect());
+    std::env::remove_var(crate::slice::CALLS_ENV);
+    let code = code?;
+    let text = std::fs::read_to_string(&calls).map_err(|e| format!("cannot read {}: {e}", calls.display()))?;
+    let _ = std::fs::remove_file(&calls);
+    if !text.lines().any(|l| l == "@ran") {
+        return Err(format!("{file}: no checker that records its calls ran, so {sidecar} is not written"));
+    }
+    let called: std::collections::BTreeSet<String> = text.lines().filter(|l| !l.is_empty() && *l != "@ran").map(str::to_owned).collect();
+    // What picks the claims and binds the params, and the rest of the run's options as written.
+    let (mut spec, mut model, mut variants, mut options) = (None, None, Vec::new(), Vec::new());
+    let mut it = rest[2..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--spec" => spec = it.next().cloned(),
+            "--model" => model = it.next().cloned(),
+            "--variant" => variants.extend(it.next().cloned()),
+            _ if SHOWN.contains(&a.as_str()) => {}
+            _ => options.push(a.clone()),
+        }
+    }
+    variants.sort();
+    variants.dedup();
+    let path = Path::new(&file);
+    let source = std::fs::read_to_string(path).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let request = Request { spec, model, variants, prove: false, run: options, called: Some(called) };
+    let (spec, binary, slices) = slices(&source, path, &request, None)?;
+    let mut out = format!("danger calls v1\nfile {file}\nbinary {binary}\nexit {}\n", exit_number(code));
+    out.extend(spec.iter().map(|s| format!("spec {s}\n")));
+    out.extend(request.model.iter().map(|m| format!("model {m}\n")));
+    out.extend(request.variants.iter().map(|v| format!("variant {v}\n")));
+    out.extend(request.run.iter().map(|o| format!("option {o}\n")));
+    let run_slice = slices.iter().find(|(s, _)| s.claim == crate::slice::RUN).map(|(s, _)| s);
+    for name in request.called.as_ref().unwrap() {
+        out.push_str(&format!("called {name} {}\n", crate::cli::toolchain::sha256_bytes(called_text(run_slice, name).as_bytes())));
+    }
+    for (slice, digest) in &slices {
+        out.push_str(&format!("claim {} {digest}\n", slice.claim));
+    }
+    std::fs::write(&sidecar, out).map_err(|e| format!("cannot write {sidecar}: {e}"))?;
+    Ok(code)
+}
+
+/// The number an exit code stands for (`ExitCode` does not say).
+fn exit_number(code: ExitCode) -> String {
+    let shown = format!("{code:?}");
+    shown.chars().filter(char::is_ascii_digit).collect::<String>().parse::<u8>().map_or(shown, |n| n.to_string())
+}
+
+/// `danger digest --carry SIDECAR [FILE.dg] [--claim NAME].. [--units] [--json]`: exits 0 when the
+/// answer of the recorded check still stands for FILE (by default the recorded file): each claim's
+/// digest, over its slice without the functions that search never called, is the same. Exits 1 when
+/// one is not: run that check again.
+fn carry(args: &[String]) -> Result<ExitCode, String> {
+    let usage = "usage: danger digest --carry SIDECAR [FILE.dg] [--claim NAME].. [--units] [--json]";
+    let (mut sidecar, mut file, mut wanted, mut units, mut json) = (None, None, Vec::<String>::new(), false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--carry" => sidecar = Some(it.next().ok_or(usage)?.clone()),
+            "--claim" => wanted.push(it.next().ok_or(usage)?.clone()),
+            "--units" => units = true,
+            "--json" | "--brief" => json = true,
+            _ if a.starts_with('-') => return Err(format!("unknown option `{a}` with --carry. {usage}")),
+            _ if file.is_none() => file = Some(a.clone()),
+            _ => return Err(usage.into()),
+        }
+    }
+    let sidecar = sidecar.ok_or(usage)?;
+    let text = std::fs::read_to_string(&sidecar).map_err(|e| format!("cannot read {sidecar}: {e}"))?;
+    let mut lines = text.lines();
+    if lines.next() != Some("danger calls v1") {
+        return Err(format!("{sidecar} is not a file that `danger check --record-calls` wrote"));
+    }
+    let mut recorded = None;
+    let mut request = Request { spec: None, model: None, variants: Vec::new(), prove: false, run: Vec::new(), called: Some(Default::default()) };
+    let (mut shas, mut digests) = (Vec::<(String, String)>::new(), Vec::<(String, String)>::new());
+    for line in lines {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "file" => recorded = Some(value.to_owned()),
+            "spec" => request.spec = Some(value.to_owned()),
+            "model" => request.model = Some(value.to_owned()),
+            "variant" => request.variants.push(value.to_owned()),
+            "option" => request.run.push(value.to_owned()),
+            "called" => {
+                let (name, sha) = value.split_once(' ').unwrap_or((value, ""));
+                request.called.as_mut().unwrap().insert(name.to_owned());
+                shas.push((name.to_owned(), sha.to_owned()));
+            }
+            "claim" => {
+                let (name, digest) = value.split_once(' ').unwrap_or((value, ""));
+                digests.push((name.to_owned(), digest.to_owned()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(missing) = wanted.iter().find(|w| !digests.iter().any(|(n, _)| n == *w)) {
+        return Err(format!("{sidecar} has no claim `{missing}`"));
+    }
+    let f = file.or(recorded).ok_or(usage)?;
+    let source = std::fs::read_to_string(&f).map_err(|e| format!("cannot read {f}: {e}"))?;
+    // Every claim of FILE: a recorded claim that is gone is not carried. An input the front end
+    // refuses is never carried.
+    let (_, _, now) = slices(&source, Path::new(&f), &request, None)?;
+    let asked = |name: &str| wanted.is_empty() || wanted.iter().any(|w| w == name);
+    let mut all = true;
+    let q = crate::cli::quoted;
+    let mut rows = Vec::new();
+    for (name, digest) in digests.iter().filter(|(n, _)| asked(n)) {
+        let kept = now.iter().any(|(s, d)| s.claim == *name && d == digest);
+        all &= kept;
+        if json {
+            rows.push(format!("{{\"claim\":{},\"carry\":{kept}}}", q(name)));
+        } else {
+            println!("{} {name}", if kept { "carry" } else { "rerun" });
+        }
+    }
+    // Which called functions moved, to see why.
+    let run_now = now.iter().find(|(s, _)| s.claim == crate::slice::RUN).map(|(s, _)| s);
+    let moved: Vec<&String> =
+        shas.iter().filter(|(name, sha)| crate::cli::toolchain::sha256_bytes(called_text(run_now, name).as_bytes()) != *sha).map(|(name, _)| name).collect();
+    if json {
+        let moved: Vec<String> = moved.iter().map(|m| q(m)).collect();
+        println!(
+            "{{\"version\":1,\"command\":\"digest\",\"carry\":{all},\"file\":{},\"sidecar\":{},\"called\":{},\"moved\":[{}],\"claims\":[{}]}}",
+            q(&f),
+            q(&sidecar),
+            shas.len(),
+            moved.join(","),
+            rows.join(",")
+        );
+    } else if units {
+        for name in moved {
+            println!("    moved: fn {name}");
+        }
+    }
+    Ok(if all { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
 /// `danger digest FILE.dg --claim NAME.. | --claims [--spec S] [--model M] [--variant V].. [--prove]
@@ -130,7 +308,7 @@ fn claims(args: &[String]) -> Result<ExitCode, String> {
     variants.sort();
     variants.dedup();
     let wanted = (!every).then_some(wanted);
-    let request = Request { spec, model: model.clone(), variants: variants.clone(), prove, run: run.to_vec() };
+    let request = Request { spec, model: model.clone(), variants: variants.clone(), prove, run: run.to_vec(), called: None };
     let (spec, binary, slices) = slices(&text, path, &request, wanted.as_deref())?;
     let q = crate::cli::quoted;
     let mut rows = Vec::new();
@@ -177,6 +355,9 @@ fn claims(args: &[String]) -> Result<ExitCode, String> {
 /// `danger digest FILE.dg.. [--json]`: both digests of each file.
 pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if args.iter().any(|a| a == "--carry") {
+        return carry(&args);
+    }
     if args.iter().take_while(|a| *a != "--").any(|a| a == "--claim" || a == "--claims") {
         return claims(&args);
     }
@@ -240,6 +421,7 @@ mod tests {
             variants: variants.iter().map(|v| v.to_string()).collect(),
             prove: false,
             run: Vec::new(),
+            called: None,
         };
         let (_, _, slices) = slices(text, Path::new("x.dg"), &request, None).unwrap();
         let get = |name: &str| slices.iter().find(|(s, _)| s.claim == name).unwrap().1.clone();
@@ -297,8 +479,57 @@ mod tests {
 
     #[test]
     fn a_claim_that_is_not_there_is_refused() {
-        let request = Request { spec: Some("S".into()), model: None, variants: Vec::new(), prove: false, run: Vec::new() };
+        let request = Request { spec: Some("S".into()), model: None, variants: Vec::new(), prove: false, run: Vec::new(), called: None };
         let err = slices(SPEC, Path::new("x.dg"), &request, Some(&["c".to_string()])).err().unwrap();
         assert!(err.contains("no claim `c`") && err.contains("`a`"), "{err}");
+    }
+
+    const DISPATCH: &str = "param SCEN: u64 = 0;\nconst B_STEP: u64 = 2;\nconst A_STEP: u64 = 1;\n\
+        fn step_a(x: u64) -> u64 { x + A_STEP }\nfn step_b(x: u64) -> u64 { x + B_STEP }\nfn helper(x: u64) -> u64 { x }\n\
+        fn step_of(p: u64, x: u64) -> u64 { if p == 0 { step_a(helper(x)) } else { step_b(x) } }\n\
+        spec S {\n    var x: u64 = 0;\n    var p: u64 = SCEN;\n    action go() when x < 3 { x = step_of(p, x); }\n    invariant small: x < 10;\n}\n";
+
+    /// The digest of `small` with the calls of a search that dispatched only step_a.
+    fn carried(text: &str, called: &[&str]) -> String {
+        let request = Request {
+            spec: Some("S".into()),
+            model: None,
+            variants: Vec::new(),
+            prove: false,
+            run: Vec::new(),
+            called: Some(called.iter().map(|c| c.to_string()).collect()),
+        };
+        slices(text, Path::new("x.dg"), &request, Some(&["small".to_string()])).unwrap().2[0].1.clone()
+    }
+
+    #[test]
+    fn a_function_the_search_never_called_carries() {
+        let called = ["step_of", "step_a", "helper"];
+        let base = carried(DISPATCH, &called);
+        // step_b, and the const only it reads, are named only by step_of's other branch.
+        assert_eq!(base, carried(&DISPATCH.replace("x + B_STEP", "x + B_STEP + 1"), &called));
+        assert_eq!(base, carried(&DISPATCH.replace("B_STEP: u64 = 2", "B_STEP: u64 = 7"), &called));
+        // Without the calls, both are in the slice.
+        let request = Request { spec: Some("S".into()), model: None, variants: Vec::new(), prove: false, run: Vec::new(), called: None };
+        let digest = |t: &str| slices(t, Path::new("x.dg"), &request, Some(&["small".to_string()])).unwrap().2[0].1.clone();
+        assert_ne!(digest(DISPATCH), digest(&DISPATCH.replace("x + B_STEP", "x + B_STEP + 1")));
+    }
+
+    #[test]
+    fn a_change_to_what_the_search_called_reruns() {
+        let called = ["step_of", "step_a", "helper"];
+        let base = carried(DISPATCH, &called);
+        // The step it dispatched, and a const that step reads.
+        assert_ne!(base, carried(&DISPATCH.replace("x + A_STEP", "x + A_STEP + 1"), &called));
+        assert_ne!(base, carried(&DISPATCH.replace("A_STEP: u64 = 1", "A_STEP: u64 = 4"), &called));
+        // A called helper that now calls the step never dispatched: the helper moved.
+        assert_ne!(base, carried(&DISPATCH.replace("fn helper(x: u64) -> u64 { x }", "fn helper(x: u64) -> u64 { step_b(x) - 2 }"), &called));
+        // The dispatcher's own branch.
+        assert_ne!(base, carried(&DISPATCH.replace("if p == 0", "if p <= 1"), &called));
+        // A const fn may run in the compiler: it is never left out.
+        let with_const = DISPATCH.replace("fn step_b(", "const fn step_b(");
+        assert_ne!(carried(&with_const, &called), carried(&with_const.replace("x + B_STEP", "x + B_STEP + 1"), &called));
+        // Comments carry.
+        assert_eq!(base, carried(&DISPATCH.replace("fn step_a(", "// the insert\nfn step_a("), &called));
     }
 }

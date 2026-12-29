@@ -308,6 +308,10 @@ pub fn generated(
         return Ok(out);
     }
     out.push_str("fn main() {\n    let options = danger_rt::Options::from_args();\n");
+    if crate::slice::recording() {
+        // The search is this checker's: the calls that follow are all of its calls.
+        out.push_str("    __dg_record(\"@ran\");\n");
+    }
     if program.properties.iter().any(|p| matches!(p.formula, Temporal::Within { .. })) {
         out.push_str("    if options.trace.is_none() {\n        danger_rt::check::count_steps();\n    }\n");
     }

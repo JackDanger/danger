@@ -24,9 +24,61 @@
 //! claim (and exactly the run of `danger check --only NAME`), not the reason another claim gave. The
 //! pseudo-claim `@run` keys a whole run: every claim of the spec (or program) is in its slice.
 
+//!
+//! # Slices by what a search called
+//!
+//! `danger check --explorer local --record-calls SIDECAR` builds a checker whose every top-level
+//! function notes, the first time the search calls it, its name ([`recorder`]); the set is E. The
+//! slice of a claim with E (see [`Selection::called`]) leaves out each function outside E that only
+//! other functions name. `danger digest --carry SIDECAR FILE.dg` carries the answer when that slice
+//! of FILE has the digest it had. Why that is sound, for a spec without processes:
+//!
+//! - Let S be the states whose successors, claims and constraints the old search worked out. The
+//!   slice holds the init, every action, the claim, the constraints, the bound params and variants,
+//!   every function in E, every non-function item any of them names (consts, types, impls, macros),
+//!   and every function a non-function item names. All of it is unchanged.
+//! - Work on a state s of S calls, in the old program, only functions of E. By induction on the
+//!   calls: the code that runs first (an action, a claim) is unchanged, and so is each function it
+//!   calls, being in E, with the same arguments; so each call it makes is the same call, to a function
+//!   of E. A function outside E is never called on S in the new program either, so a change to one
+//!   changes nothing there. A change that makes new code run must change code that runs: a function
+//!   of E, or what one names, which is in the slice. A `const fn` or `async fn`, and a function the
+//!   front end inlines, may run where nothing records it, so it is never left out.
+//! - So on S the new program steps and judges as the old did, and from the same init. A search that
+//!   finished saw every reachable state: the new program reaches the same states, by the same steps,
+//!   with the same claims, so its verdict is the same, whatever order a search takes. A broken claim's
+//!   trace runs through S and is still a run. A search that did not finish is undecided, which a
+//!   carry may keep.
+//! - The run's options, the binary and the files of `#[path]` modules are in every slice. A program
+//!   with processes is not cut: its front end reads functions to lay out the steps.
+//!
+//! What this leaves open: nondeterminism that the inputs do not fix (a `HashMap`'s random order in
+//! the model's own code), and code that does not compile but never runs.
+
 use std::collections::{BTreeSet, HashMap};
 
 use crate::lexer::{Kind, Token};
+
+/// The file a checker built for `danger check --record-calls` appends the name of each function to,
+/// the first time the search calls it, after a line `@ran` when it starts.
+pub const CALLS_ENV: &str = "DANGER_RECORD_CALLS";
+
+/// Whether the checker being written records its calls.
+pub fn recording() -> bool {
+    std::env::var_os(CALLS_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// The code that records calls, for a checker of `count` functions.
+pub fn recorder(count: usize) -> String {
+    format!(
+        "static __DG_CALLED: [::std::sync::atomic::AtomicBool; {n}] = {{ const F: ::std::sync::atomic::AtomicBool = ::std::sync::atomic::AtomicBool::new(false); [F; {n}] }};\n\
+         #[cold]\n#[inline(never)]\nfn __dg_record(line: &str) {{\n    use ::std::io::Write;\n    let Some(path) = ::std::env::var_os(\"{CALLS_ENV}\") else {{ return }};\n    \
+         let wrote = ::std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(format!(\"{{line}}\\n\").as_bytes()));\n    \
+         if wrote.is_err() {{ ::std::eprintln!(\"danger: cannot record the calls of this search in ${CALLS_ENV}\"); ::std::process::exit(4); }}\n}}\n\
+         #[inline(always)]\nfn __dg_called(k: usize, name: &str) {{\n    if !__DG_CALLED[k].load(::std::sync::atomic::Ordering::Relaxed) && !__DG_CALLED[k].swap(true, ::std::sync::atomic::Ordering::Relaxed) {{ __dg_record(name); }}\n}}\n",
+        n = count.max(1)
+    )
+}
 
 /// The name of the pseudo-claim whose slice has every claim in it.
 pub const RUN: &str = "@run";
@@ -282,6 +334,10 @@ pub struct Selection<'a> {
     pub constraints: Vec<Vec<Token>>,
     /// Text that every slice has: the binary, the options of the run, the `#[path]` modules.
     pub fixed: String,
+    /// The functions that a search of the spec called (`danger check --record-calls`), with the names
+    /// of functions that run without a call the search sees (`const fn`, `async fn`, inlined ones).
+    pub called: Option<BTreeSet<String>>,
+    pub pinned: BTreeSet<String>,
 }
 
 /// One claim's slice: the labels of what is in it, in order, with each one's text.
@@ -380,36 +436,57 @@ pub fn slice(pieces: &[Piece], claim: &str, sel: &Selection) -> Result<Slice, St
         roots.push((usize::MAX, c, "model constraint".into(), constraint.clone()));
     }
 
-    // The closure, by name.
+    // The closure, by name. With the calls of a search (see [`Selection::called`]), a function that
+    // the search never called is left out when only other functions name it.
+    let cuts = sel.called.as_ref().filter(|_| spec_claims && !pieces.iter().any(|p| matches!(p.kind.as_str(), "proc" | "machine")));
+    let excludable = |p: &Piece| {
+        let head = p.tokens.iter().position(|t| t.is("fn")).map_or(&p.tokens[..], |at| &p.tokens[..at]);
+        p.kind == "fn" && !head.iter().any(|t| t.is("const") || t.is("async")) && p.name.as_ref().is_some_and(|n| !sel.pinned.contains(n))
+    };
+    let cut = |p: &Piece| cuts.is_some_and(|called| excludable(p) && !called.contains(p.name.as_deref().unwrap_or("")));
     let mut reached: BTreeSet<usize> = BTreeSet::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut queue: Vec<String> = Vec::new();
-    let mut names_in = |tokens: &[Token], queue: &mut Vec<String>| {
+    // Each name once as named by a function, and once as named by anything else.
+    let (mut seen, mut seen_by_fn) = (BTreeSet::<String>::new(), BTreeSet::<String>::new());
+    let mut queue: Vec<(String, bool)> = Vec::new();
+    let mut names_in = |tokens: &[Token], by_fn: bool, queue: &mut Vec<(String, bool)>| {
         for name in referenced(tokens) {
-            if seen.insert(name.clone()) {
-                queue.push(name);
+            if seen.contains(&name) || (by_fn && !seen_by_fn.insert(name.clone())) {
+                continue;
             }
+            if !by_fn {
+                seen.insert(name.clone());
+            }
+            queue.push((name, by_fn));
         }
     };
     for (_, _, _, tokens) in &roots {
-        names_in(tokens, &mut queue);
+        names_in(tokens, false, &mut queue);
     }
-    while let Some(name) = queue.pop() {
+    // Every function the search called is in, whoever names it.
+    if let Some(called) = cuts {
+        for (k, p) in pieces.iter().enumerate() {
+            if p.kind == "fn" && p.name.as_ref().is_some_and(|n| called.contains(n)) && reached.insert(k) {
+                names_in(&p.tokens, true, &mut queue);
+            }
+        }
+    }
+    while let Some((name, by_fn)) = queue.pop() {
         for &k in by_name.get(&name).map(Vec::as_slice).unwrap_or(&[]) {
-            if !reached.insert(k) {
+            let p = &pieces[k];
+            if (by_fn && cut(p)) || !reached.insert(k) {
                 continue;
             }
-            let p = &pieces[k];
+            let from_fn = p.kind == "fn";
             match p.kind.as_str() {
                 "param" => {
                     if let Some((ty, value)) = sel.params.get(p.name.as_deref().unwrap_or("")) {
-                        names_in(ty, &mut queue);
-                        names_in(value, &mut queue);
+                        names_in(ty, false, &mut queue);
+                        names_in(value, false, &mut queue);
                     } else {
-                        names_in(&p.tokens, &mut queue);
+                        names_in(&p.tokens, false, &mut queue);
                     }
                 }
-                _ => names_in(&p.tokens, &mut queue),
+                _ => names_in(&p.tokens, from_fn, &mut queue),
             }
         }
     }

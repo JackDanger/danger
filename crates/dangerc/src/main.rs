@@ -1308,7 +1308,14 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
 }
 
 fn drive() -> Result<ExitCode, String> {
-    let mut raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if digest::records(&raw) {
+        return digest::recorded_check(raw, drive_args);
+    }
+    drive_args(raw)
+}
+
+fn drive_args(mut raw: Vec<std::ffi::OsString>) -> Result<ExitCode, String> {
     if let Some(result) = daemon::dispatch(&raw)? {
         return Ok(result);
     }
