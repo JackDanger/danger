@@ -26,28 +26,14 @@ case ${1:-} in
     long) cargo_test -p dangerc "${long[@]/#/--test=}" ;;
     saved) cargo_test -p dangerc "${saved[@]/#/--test=}" ;;
     rest)
-        # Cargo runs its test programs one after another, and few of them keep every core busy.
-        lanes=("" "" "")
-        at=0
+        tests=()
         for file in "$root"/crates/dangerc/tests/*.rs; do
             name=$(basename "$file" .rs)
-            [[ " ${long[*]} ${saved[*]} " == *" $name "* ]] || lanes[at++ % ${#lanes[@]}]+=" --test=$name"
-        done
-        cargo_test --workspace --no-run
-        out=$(mktemp -d)
-        trap 'rm -f -- "$out"/*; rmdir -- "$out"' EXIT
-        pids=()
-        for k in "${!lanes[@]}"; do
-            read -ra tests <<<"${lanes[k]}"
-            cargo_test -p dangerc --no-fail-fast "${tests[@]}" >"$out/$k" 2>&1 &
-            pids+=($!)
+            [[ " ${long[*]} ${saved[*]} " == *" $name "* ]] || tests+=("--test=$name")
         done
         code=0
+        cargo_test -p dangerc --no-fail-fast "${tests[@]}" || code=$?
         cargo_test --workspace --exclude dangerc || code=$?
-        for k in "${!pids[@]}"; do
-            wait "${pids[k]}" || code=$?
-            cat "$out/$k"
-        done
         exit "$code"
         ;;
     *) echo "usage: scripts/test-part.sh prover|soundness|soundness-a|soundness-b|units|long|saved|rest" >&2; exit 2 ;;
