@@ -365,6 +365,24 @@ expect [] => pass;
 
 #[test]
 #[ignore = "needs a Rattle toolchain"]
+fn no_claim_is_judged_while_a_panic_writes_its_message() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_message");
+    std::fs::create_dir_all(&folder).unwrap();
+    let source = |fails: &str, between: &str| format!("#![panic(unwind)]\nshared x: u8 = 0;\naux g: u8 = 0;\nproc p {{\n    let mut a: u8 = 0;\n    {{\n        let caught = std::panic::catch_unwind(|| {{ aux {{ g = 2; }} {fails} }});\n        {between}\n        if caught.is_err() {{ aux {{ g = 1; }} }}\n    }}\n}}\nproc q {{ store x = 1; }}\ninvariant c: g != 2;\n");
+    let panics = "if a == 0 { panic!(\"stop\"); }";
+    for (name, fails, between, holds) in [("hidden", panics, "", true), ("asserted", "assert!(a == 1);", "", true), ("overflowed", "a -= 1;", "", true), ("seen", panics, "store x = 2;", false)] {
+        let file = folder.join(format!("{name}.dg"));
+        std::fs::write(&file, source(fails, between)).unwrap();
+        for mode in [&[][..], &["--fine"]] {
+            let (_, text) = checked(&file, &folder.join("cache"), "mir", mode);
+            let passed = text.contains("No failure was found, but") || text.contains("RESULT: PASS");
+            assert!(passed == holds && (passed || text.contains("RESULT: FAIL")), "{name} {mode:?}\n{text}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
 fn an_audit_of_a_program_that_catches_panics_answers_as_a_check_of_each_broken_program_does() {
     let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = std::env::temp_dir().join(format!("danger-mir-audit-{}", std::process::id()));
