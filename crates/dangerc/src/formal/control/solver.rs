@@ -621,6 +621,10 @@ impl Solver {
             if command == SPLIT && large {
                 continue;
             }
+            // The next command does the same with what the claim has left, which is less.
+            if ladder.get(k + 1) == Some(&(command, REST)) && scale(most) > meter.left() {
+                continue;
+            }
             let before = meter.spent();
             let asked = match command {
                 INTEGERS => self.integers(meter, most),
@@ -1014,6 +1018,21 @@ mod tests {
         }
         assert_eq!(Meter::new(9, Instant::now() - Duration::from_secs(1)).charge(1), Err(Halt::Clock));
         assert!(Halt::Clock.to_string().starts_with("undecided: ") && Halt::Work.to_string().starts_with("cannot prove: "));
+    }
+
+    /// Which factors a prime has takes any solver longer than the budget.
+    #[test]
+    fn a_hard_question_never_takes_more_than_its_claim_has_left() {
+        let meter = Meter::new(45_000_000, Instant::now() + GUARD);
+        let Ok(mut solver) = Solver::start(meter.guard()) else { return };
+        let few = |x: &str| format!("(assert (and (bvugt {x} #x0000000000000001) (bvult {x} #x0000000100000000)))\n");
+        let text = format!(
+            "(declare-const a (_ BitVec 64))\n(declare-const b (_ BitVec 64))\n{}{}(assert (= (bvadd (bvmul a b) a) #x7fffffffffffffe7))\n",
+            few("a"),
+            few("b")
+        );
+        solver.send(&text).unwrap();
+        assert_eq!(solver.check_alone(Ask::Full, &meter).ok(), Some(Verdict::Unknown), "it ran out of work");
     }
 
     /// A step ask whose first ladder gave up is asked once more with every rung doubled, and the
