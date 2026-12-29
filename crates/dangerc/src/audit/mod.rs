@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-use crate::ast::{Expectation, Only, Program, Property, StmtKind, Tokens, Verdict};
+use crate::ast::{Expectation, Program, Property, StmtKind, Tokens, Verdict};
 use crate::lexer::render;
 use crate::search::First;
 use crate::sema::{self, free_identifiers};
@@ -540,9 +540,9 @@ fn lowered(source: &Source, audit: &mut Audit, claims: &[Suggestion]) -> Result<
         crate::parsed(&text, &source.file).map_err(at)?
     };
     program.check_inlined().map_err(at)?;
-    let mut program = helpers::with_sources(&program, &source.file).map_err(at)?.for_build(Only::Model);
+    let mut program = helpers::with_sources(&program, &source.file).map_err(at)?.for_search();
     let constraints = program.apply_model(audit.model.as_deref()).map_err(at)?;
-    let (symbols, mut infos) = sema::analyze(&program).map_err(at)?;
+    let (symbols, mut infos) = sema::analyze_for_search(&mut program).map_err(at)?;
     let broken = breaks::all(&program, &symbols, &mut infos, &audit.variants, claims.is_empty());
     audit.findings = broken
         .breaks

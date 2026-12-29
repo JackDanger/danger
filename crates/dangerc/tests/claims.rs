@@ -1056,6 +1056,8 @@ fn a_lemma_makes_no_state_unless_a_claim_may_tell_one_step_from_two() {
     let steps = format!("{lemma}\ntransition grows: old.seen <= seen;");
     let plain = states("");
     assert_eq!(states(lemma), plain);
+    let audited = p.run(&source.replace("MORE", lemma), &["audit", "-v"]);
+    assert!(audited.text.contains(&format!(" of {plain} states")), "an audit goes no further either: {}", audited.text);
     assert_eq!(states(&refines("false")), plain);
     // A local that only a lemma reads is forgotten with its block.
     assert_eq!(states("lemma few_sent: boss.k <= 2;"), plain);

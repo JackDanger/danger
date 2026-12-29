@@ -574,11 +574,7 @@ impl Source {
         });
         let mut model_program = program.for_search();
         let constraints = model_program.apply_model(model).map_err(located)?;
-        let (mut symbols, mut infos) = sema::analyze(&model_program).map_err(located)?;
-        // A search judges no lemma. Without them no state keeps a local that only a lemma reads.
-        if !std::mem::take(&mut model_program.lemmas).is_empty() {
-            (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
-        }
+        let (symbols, infos) = sema::analyze_for_search(&mut model_program).map_err(located)?;
         let generate = || model::generate(&model_program, &symbols, &infos, &constraints, &self.stem);
         let model_rs = if marked { lexer::with_line_marks(generate) } else { generate() }.map_err(located)?;
         if self.show_timings && !marked {

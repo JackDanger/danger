@@ -153,7 +153,7 @@ fn written_agrees(name: &str, text: &str) -> usize {
     let quick = |source: &Source| audit(source, &Request { file: source.file.clone(), quick: true, ..Request::default() });
     let found = quick(&whole).unwrap();
     assert!(found.stopped.is_none(), "{name}: {:?}", found.stopped);
-    let mut program = helpers::with_sources(&whole.program, &whole.file).unwrap().for_build(Only::Model);
+    let mut program = helpers::with_sources(&whole.program, &whole.file).unwrap().for_search();
     program.apply_model(found.model.as_deref()).unwrap();
     let (symbols, mut infos) = sema::analyze(&program).unwrap();
     let broken = breaks::all(&program, &symbols, &mut infos, &found.variants, true);

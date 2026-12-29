@@ -53,6 +53,13 @@ pub struct ProcInfo {
 
 pub const RESERVED: &[&str] = &["me", "pc"];
 
+/// Analyzes the program and then drops its lemmas, which a search does not judge. So no state of it keeps a
+/// local that only a lemma reads.
+pub fn analyze_for_search(program: &mut Program) -> Result<(Symbols, Vec<ProcInfo>)> {
+    let found = analyze(program)?;
+    if std::mem::take(&mut program.lemmas).is_empty() { Ok(found) } else { analyze(program) }
+}
+
 pub fn analyze(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     analyzed(program).map_err(|mut e| {
         if e.message.contains("interleaving point") && crate::moments::placed(program) {
