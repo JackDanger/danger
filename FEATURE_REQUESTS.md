@@ -355,6 +355,12 @@ Where one does not hold yet, the gap is a request below.
   ablates top-level and `spec`-scoped `lemma`s, and `--protect-specs` accepts Z3-proved semantic
   strengthenings (`new => old`). Done when `danger audit` also ablates `requires` preconditions, and `--protect-specs` handles bitwise
   and array predicates in semantic strengthening.
+- **Honor `DANGER_Z3` in `prove --spec --cases`.** With z3 only at `DANGER_Z3`, not on PATH,
+  `danger prove examples/linear_counter.dg --spec Counter --cases` says `cannot run z3` (exit 4);
+  `formal::z3::command()` falls back to the plain `z3` on PATH when the run never resolved one.
+  Done when every prover path resolves z3 through `formal/z3.rs`. Related: one query's `:rlimit`
+  is capped at z3's `u32::MAX`, so a rung above 4.29G units runs at the cap (`solver::sent`); not
+  measured whether any query needs more.
 
 ### Records and lints
 

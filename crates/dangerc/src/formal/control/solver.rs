@@ -63,6 +63,15 @@ pub fn grown(limit: u64, work: u64, default: u64) -> u64 {
     u64::try_from(u128::from(limit) * u128::from(work) / u128::from(default)).unwrap_or(u64::MAX).max(1)
 }
 
+/// The most work z3 takes for one query: its `:rlimit` option is an unsigned 32-bit int.
+pub const Z3_MOST: u64 = u32::MAX as u64;
+
+/// The `:rlimit` sent to z3 for a query of `most` work: `most`, capped at [`Z3_MOST`]. The limit
+/// is per query, so a larger budget only caps that query; the claim's own meter still counts all.
+pub fn sent(most: u64) -> u64 {
+    most.min(Z3_MOST)
+}
+
 /// Whether `DANGER_PROVE_TRACE` asks for a line on standard error for each step that the prover
 /// reads and each query that it asks, with what each cost.
 pub fn tracing() -> bool {
@@ -109,7 +118,7 @@ fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
     let label: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     let n = COUNT.fetch_add(1, Relaxed);
     let mut text = format!("; danger prove: {label}\n; outcome: {outcome}\n");
-    let limit = |most: u64| if most == REST { "the rest of the claim's work".to_owned() } else { most.to_string() };
+    let limit = |most: u64| if most == REST { "the rest of the claim's work".to_owned() } else { sent(scale(most)).to_string() };
     for (command, most) in tried {
         text.push_str(&format!("; tried: {command} with rlimit {}\n", limit(*most)));
     }
@@ -121,7 +130,7 @@ fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
         last => last,
     };
     let most = tried.last().map_or(0, |t| t.1);
-    text.push_str(&format!("(set-option :rlimit {})\n{last}\n(get-info :reason-unknown)\n", if most == REST { 0 } else { most }));
+    text.push_str(&format!("(set-option :rlimit {})\n{last}\n(get-info :reason-unknown)\n", if most == REST { 0 } else { sent(scale(most)) }));
     let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::write(dir.join(format!("{label}-{}-{n}.smt2", std::process::id())), text);
 }
@@ -659,7 +668,8 @@ impl Solver {
     fn ask(&mut self, meter: &Meter, command: &str, most: u64) -> Result<Verdict, Halt> {
         // Every rung grows with `DANGER_PROVE_WORK` like the doc at `scale` promises; `REST` stays
         // the claim's own remainder.
-        let most = if most == REST { meter.limit.saturating_sub(meter.spent()) } else { scale(most) };
+        // z3 refuses an `:rlimit` above `u32::MAX`, so the query is capped at what it takes.
+        let most = sent(if most == REST { meter.limit.saturating_sub(meter.spent()) } else { scale(most) });
         if most == 0 {
             return Err(Halt::Work);
         }
@@ -917,6 +927,18 @@ mod tests {
         // The grow is saturation-safe and never below one.
         assert_eq!(grown(u64::MAX, u64::MAX, DEFAULT_WORK), u64::MAX);
         assert_eq!(grown(1, u64::MAX, DEFAULT_WORK), u64::MAX / DEFAULT_WORK);
+    }
+
+    #[test]
+    fn a_work_budget_above_what_z3_takes_is_capped_per_query() {
+        // `DANGER_PROVE_WORK=32000000000` grows a 20M rung to 6.4G, which z3 rejects as an
+        // `:rlimit`: what is sent is capped at `u32::MAX`, and smaller limits pass unchanged.
+        assert_eq!(sent(grown(20_000_000, 32_000_000_000, DEFAULT_WORK)), 4_294_967_295);
+        assert_eq!(sent(u64::MAX), u64::from(u32::MAX));
+        assert_eq!(sent(Z3_MOST + 1), Z3_MOST);
+        assert_eq!(sent(Z3_MOST), Z3_MOST);
+        assert_eq!(sent(20_000_000), 20_000_000);
+        assert_eq!(sent(0), 0);
     }
 
     #[test]
