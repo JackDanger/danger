@@ -99,8 +99,53 @@ fn known(rng: &mut Rng) -> Waiting {
     Waiting { source, sized: ticket }
 }
 
+/// A process that takes a lock again and again beside one that waits for it. Whoever waits is never sure of a
+/// turn unless the other one stops.
+fn hogged(rng: &mut Rng) -> Waiting {
+    let set = rng.below(2);
+    let body = match rng.below(6) {
+        0 => String::new(),
+        1 => format!("*g = {set};"),
+        2 => "if *g == 5 { break; }".to_owned(),
+        3 => format!("if *g == 0 {{ store b = {set}; }}"),
+        4 => format!("store b = {set};"),
+        _ => "for j in 0..2u8 { *g = j; }".to_owned(),
+    };
+    let (open, close) = match rng.below(4) {
+        0 => ("if load a { break; } ", ""),
+        1 => ("lock k = n { ", " }"),
+        2 => ("", " store b = 2;"),
+        _ => ("", ""),
+    };
+    let last = ["", " break;"][usize::from(rng.chance(25))];
+    let mut source = format!(
+        "shared a: bool = false;\nshared b: u8 = 0;\nshared m: Mutex<u8> = 0;\nshared n: Mutex<u8> = 0;\nproc hog{} {{ loop {{ {open}lock g = m {{ {body} }}{close}{last} }} }}\nproc p {{ {}lock g = m {{ }} store a = true; }}\n",
+        if rng.chance(15) { " unfair" } else { "" },
+        if rng.chance(20) { "lock k = n { } " } else { "" },
+    );
+    if rng.chance(40) {
+        source += "proc s daemon mailbox<u8> { loop { receive { _ => { } } } }\n";
+    }
+    source += ["property p: eventually a;\n", "property p: !a leads_to a;\n", "property p: always eventually a;\n"][rng.below(3)];
+    Waiting { source, sized: false }
+}
+
+/// A process that may stop between what it says and what it does.
+fn quitting(rng: &mut Rng) -> Waiting {
+    let unfair = if rng.chance(60) { " unfair" } else { "" };
+    let source = match rng.below(3) {
+        0 => format!("enum M {{ A }}\nshared a: bool = false;\nshared b: u8 = 0;\nproc q{unfair} {{ store b = 1; send to p: M::A; }}\nproc p mailbox<M> {{ receive {{ M::A => {{ }} }} store a = true; }}\n"),
+        1 => format!("shared a: bool = false;\nshared b: u8 = 0;\nshared m: Mutex<u8> = 0;\nproc q{unfair} {{ lock g = m {{ store b = 1; }} }}\nproc p {{ lock g = m {{ }} store a = true; }}\n"),
+        _ => format!("shared a: bool = false;\nshared b: u8 = 0;\nshared m: Mutex<u8> = 0;\nproc q{unfair} {{ store b = 1; lock g = m {{ }} }}\nproc p {{ lock g = m {{ }} store a = true; }}\n"),
+    };
+    Waiting { source: source + "property p: b == 1 leads_to a;\n", sized: false }
+}
+
 impl Waiting {
     pub fn random(rng: &mut Rng) -> Waiting {
+        if rng.chance(20) {
+            return if rng.chance(65) { hogged(rng) } else { quitting(rng) };
+        }
         if rng.chance(25) {
             return known(rng);
         }

@@ -172,7 +172,7 @@ checked by AnTT in CI. [proofs/README.md](../proofs/README.md) states each one p
 
 These are trusted, and each is named here so nobody mistakes it for proved:
 
-- That both checkers split a coarse step at a lock acquire when they judge liveness. Without the
+- That both checkers and `danger prove` split a coarse step at a lock acquire when they judge liveness. Without the
   split, a process that takes and releases a lock in one step starves another in a weakly fair
   fine run whose coarse image is unfair (`Lassos.antt`, `weak_fairness_does_not_carry_over`), so
   coarse mode could pass a liveness property that `--fine` fails. With it, the coarse image shows

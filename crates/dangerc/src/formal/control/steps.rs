@@ -109,13 +109,25 @@ struct Loop {
     guards: usize,
 }
 
+/// Which releases of a lock wait until the step is over.
+#[derive(Clone, Copy, Default)]
+enum Unlocks {
+    #[default]
+    None,
+    /// Those that the step which took the lock may reach.
+    Taken,
+    All,
+}
+
 #[derive(Default)]
 struct Builder<'a> {
     at: Vec<Location<'a>>,
     guards: Vec<Guard>,
+    /// Where each of these locks was taken.
+    taken: Vec<usize>,
     arms: Vec<(usize, &'a ReceiveArm)>,
     loops: Vec<Loop>,
-    fine: bool,
+    late_unlocks: Unlocks,
     late: Late<'a>,
 }
 
@@ -158,16 +170,38 @@ impl<'a> Builder<'a> {
     fn unlock_beyond(&mut self, at: usize, keep: usize) {
         for k in (keep..self.guards.len()).rev() {
             let guard = self.guards[k].clone();
-            self.unlock(at, guard);
+            self.unlock(at, guard, self.taken[k]);
         }
     }
 
-    fn unlock(&mut self, at: usize, guard: Guard) {
-        if self.fine {
+    fn unlock(&mut self, at: usize, guard: Guard, taken: usize) {
+        let late = match self.late_unlocks {
+            Unlocks::None => false,
+            Unlocks::Taken => self.joins(taken, at),
+            Unlocks::All => true,
+        };
+        if late {
             self.defer(at, Effect::Unlock(guard));
         } else {
             self.at[at].code.push(Code::Unlock(guard));
         }
+    }
+
+    /// Whether a step that is at `from` can still be going on at `to`, which code further on may not change.
+    fn joins(&self, from: usize, to: usize) -> bool {
+        let (mut seen, mut left) = (BTreeSet::from([from]), vec![from]);
+        while let Some(at) = left.pop() {
+            if at == to {
+                return true;
+            }
+            let next = match self.at[at].term {
+                Term::Goto(to) => vec![to],
+                Term::Branch(_, then, otherwise) => vec![then, otherwise],
+                Term::Open | Term::Done => Vec::new(),
+            };
+            left.extend(next.into_iter().filter(|k| !self.at[*k].boundary && seen.insert(*k)));
+        }
+        false
     }
 
     fn defer(&mut self, at: usize, effect: Effect<'a>) {
@@ -196,9 +230,11 @@ impl<'a> Builder<'a> {
                     let guard = Guard { name: guard.clone(), lock: lock.clone(), at: index.as_ref().map(|i| render(i)) };
                     self.guards.push(guard.clone());
                     let acquired = self.step(cur, s, Head::Lock { until: until.as_ref() });
+                    self.taken.push(acquired);
                     let last = self.lower(body, acquired)?;
                     self.guards.pop();
-                    self.unlock(last, guard);
+                    self.taken.pop();
+                    self.unlock(last, guard, acquired);
                     cur = last;
                 }
                 StmtKind::If { cond, then, otherwise } => {
@@ -451,7 +487,7 @@ fn at<X>(line: u32) -> impl FnOnce(crate::diag::Error) -> Result<X> {
 }
 
 pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
-    if !setup.program.fine {
+    if !setup.program.fine && !setup.program.fair {
         return Ok(assemble(setup, terms, None)?.0);
     }
     let (_, lates) = assemble(setup, &mut Terms::default(), None)?;
@@ -459,8 +495,8 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     Ok(assemble(setup, terms, Some(&lists))?.0)
 }
 
-/// Without `lists`, the program of `--fine` stands for no run yet: its steps only show which lists they
-/// leave behind.
+/// Without `lists`, a program whose steps leave effects behind stands for no run yet: they only show which
+/// lists these are.
 fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -> Result<(System<'a>, Vec<Late<'a>>)> {
     let program = setup.program;
     if program.unwinds {
@@ -507,7 +543,13 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         if proc.may_panic {
             return refuse(proc.line, format!("`#[may_panic]` on `{}`", proc.name));
         }
-        let mut b = Builder { fine: program.fine, ..Builder::default() };
+        let late_unlocks = match program {
+            Program { fine: true, .. } => Unlocks::All,
+            Program { fair: true, .. } if proc.unfair => Unlocks::All,
+            Program { fair: true, .. } => Unlocks::Taken,
+            _ => Unlocks::None,
+        };
+        let mut b = Builder { late_unlocks, ..Builder::default() };
         let entry = b.add(proc.line, "start", Head::None, true);
         let end = b.lower(&proc.body, entry)?;
         if matches!(b.at[end].term, Term::Open) {
@@ -627,7 +669,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
     let graphs: Vec<Graph> = locations.iter().zip(&lates).map(|(all, late)| witness::graph(&world, terms, all, late)).collect();
     let mut witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms, setup.promise.is_some_and(|p| p.limit.is_none())) } else { Witnesses::default() };
     // The graph lacks the places after a deferred effect until the lists of these are known.
-    if !program.fine || lists.is_some() {
+    if !(program.fine || program.fair) || lists.is_some() {
         for (all, graph) in locations.iter_mut().zip(&graphs) {
             for (at, location) in all.iter_mut().enumerate().filter(|(at, l)| l.boundary && !graph.contains_key(&(*at as u64))) {
                 debug_assert!(at > 0, "every process starts at its first place");

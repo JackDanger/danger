@@ -2753,3 +2753,29 @@ fn proves_liveness_beside_mailbox_ring() {
         "broken 3-node mailbox ring must not be proved: {found_bad:?}"
     );
 }
+
+#[test]
+fn a_lock_that_is_taken_for_ever_may_starve_whoever_waits_for_it() {
+    if !live_z3() {
+        return;
+    }
+    let with = |more: &str, hog: &str, p: &str, property: &str| {
+        let shared = "shared m: Mutex<u8> = 0;\nshared n: Mutex<u8> = 0;\nshared a: bool = false;\nshared b: u8 = 0;\n";
+        !promised(&format!("{shared}{more}{hog}\n{p}\nproperty served: {property};\n")).is_empty()
+    };
+    let waits = "proc p { lock g = m { } store a = true; }";
+    let sink = "proc s daemon mailbox<u8> { loop { receive { _ => { } } } }\n";
+    for more in ["", sink] {
+        for body in ["", "*g = 1;", "if *g == 5 { break; }", "if *g == 5 { store b = 1; }", "for j in 0..2u8 { *g = j; }"] {
+            assert!(!with(more, &format!("proc hog {{ loop {{ lock g = m {{ {body} }} }} }}"), waits, "eventually a"), "{more}{body}");
+        }
+        assert!(!with(more, "proc hog { loop { lock k = n { lock g = m { } } } }", waits, "eventually a"), "{more}");
+        assert!(with(more, "proc hog { lock g = m { } }", waits, "eventually a"), "{more}");
+        for (unfair, holds) in [("", true), (" unfair", false)] {
+            let q = format!("proc q{unfair} {{ lock g = m {{ store b = 1; }} }}");
+            assert_eq!(with(more, &q, waits, "b == 1 leads_to a"), holds, "{more}{q}");
+        }
+        let sends = "proc q unfair { store b = 1; send to p: 1u8; }";
+        assert!(!with(more, sends, "proc p mailbox<u8> { receive { _ => { } } store a = true; }", "b == 1 leads_to a"), "{more}");
+    }
+}

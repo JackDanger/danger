@@ -40,6 +40,8 @@ pub struct Program {
     pub placed: bool,
     /// [`crate::moments::defer`] has made each release of a lock and each message a step of its own.
     pub fine: bool,
+    /// [`crate::moments::part`] has made steps of what a promise to an answer must not miss.
+    pub fair: bool,
     /// Each word is read and written in one order, whatever ordering an access names. Only the prover
     /// sets this, on a copy with a claim that no two such accesses race.
     pub in_order: bool,

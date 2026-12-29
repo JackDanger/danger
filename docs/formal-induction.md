@@ -371,6 +371,9 @@ each process, read off every state of small instances. The solver then shows for
 while an answer is due no step makes the measure larger, and that some fair process can step, stays able to,
 and makes it smaller. So a claim that rests on two processes in turn needs no hint.
 
+A release is a step of its own here if the step that took the lock may reach it, and so is each release and
+`send` of an `unfair` process. A `lemma` that a proof rests on must hold right before such a release too.
+
 The proof may rest on the declared `invariant`s and `lemma`s. If a promise is left open, state what is true
 while the answer is due, such as who holds the ticket that is served. For `for i in RANGE` with a param, write
 the same range as the `proc` that the claim names. The prover declines `eventually always`, mailboxes, reads

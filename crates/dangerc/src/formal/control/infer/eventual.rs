@@ -352,8 +352,8 @@ impl Search<'_, '_> {
         words.truncate(COUNTERS);
         for group in &mut groups {
             // Put boolean flags (own, shared, mailbox) first so they stay within PAIRED.
-            for a in 0..own[group.slots[0]].len() {
-                if own[group.slots[0]][a].1 == Shape::Bool {
+            for (a, (_, shape)) in own[group.slots[0]].iter().enumerate() {
+                if *shape == Shape::Bool {
                     group.atoms.push(group.slots.iter().map(|k| own[*k][a].0).collect());
                 }
             }
@@ -384,9 +384,8 @@ impl Search<'_, '_> {
                     group.atoms.push(has);
                 }
             }
-            for a in 0..own[group.slots[0]].len() {
-                let (_, shape) = own[group.slots[0]][a];
-                if let Shape::Int(width, false) = shape {
+            for (a, (_, shape)) in own[group.slots[0]].iter().enumerate() {
+                if let Shape::Int(width, false) = *shape {
                     let of = |k: usize| own[k][a].0;
                     for (w, n) in numbers.iter().filter(|(w, _)| *w == width) {
                         let n = self.terms.bv(*w, *n);

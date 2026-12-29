@@ -131,6 +131,30 @@ pub fn defer(program: &mut Program) {
     }
 }
 
+/// Makes the steps those that the explorer judges a promise by. Were a lock taken and released in one
+/// step, nobody would see it held, so a process that takes it for ever would starve another in runs that look
+/// unfair to that one (`proofs/src/Lassos.antt`, `weak_fairness_does_not_carry_over`). So that release
+/// happens when the step is over, and so does all that an `unfair` process may stop before.
+pub fn part(program: &mut Program) {
+    let mut found = false;
+    for proc in &mut program.procs {
+        let unfair = proc.unfair;
+        let marked = crate::ast::walk_mut(&mut proc.body, &mut |s| {
+            match &mut s.kind {
+                StmtKind::Lock { .. } => found = true,
+                StmtKind::Send { when: when @ Sending::Joined, .. } if unfair => {
+                    found = true;
+                    *when = Sending::Deferred;
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        marked.expect("marking cannot fail");
+    }
+    program.fair = found;
+}
+
 /// Whether `place` made some step.
 pub fn placed(program: &Program) -> bool {
     let mut found = false;

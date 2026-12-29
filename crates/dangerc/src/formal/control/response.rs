@@ -132,7 +132,9 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> Vec<Findin
         return Vec::new();
     }
     let seeds = job.seeds;
-    let job = Job { seeds: None, reduce: None, ..*job };
+    let mut fair = job.program.clone();
+    crate::moments::part(&mut fair);
+    let job = Job { program: &fair, seeds: None, reduce: None, ..*job };
     let Ok(mut all) = Attempts::new(&job) else { return Vec::new() };
     all.helpers = facts.to_vec();
     let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
