@@ -9,7 +9,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cli::toolchain::sha256_bytes;
 
@@ -17,6 +17,9 @@ use crate::cli::toolchain::sha256_bytes;
 const OTHER_COMPILER: [&str; 4] = ["E0460", "E0463", "E0514", "E0786"];
 /// How long a checker of older text is kept, for an edit that is taken back.
 const KEPT: Duration = Duration::from_secs(600);
+
+/// How long a command waits for the runtime that another one compiles, before it compiles its own.
+const PATIENCE: Duration = Duration::from_secs(120);
 
 /// How well a checker is compiled. What it answers is the same.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,13 +185,33 @@ impl Runtime {
         let library = shared.join(format!("runtime-{}", key(source, &compiler)?)).join("libdanger_rt.rlib");
         let runtime = Runtime { library, compiler };
         if !runtime.library.is_file() {
-            runtime.compile(source)?;
+            // Several commands that start at once need one library, and it takes every core for long.
+            let _turn = runtime.turn();
+            if !runtime.library.is_file() {
+                runtime.compile(source)?;
+            }
         }
         Some(runtime)
     }
 
-    /// Two commands may do this at once, so each writes a file of its own and moves it into place
-    /// whole.
+    /// Held by the command that compiles this runtime. It is let go when that command ends, however
+    /// it ends. None if there is no waiting for it.
+    fn turn(&self) -> Option<std::fs::File> {
+        let dir = self.library.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let file = std::fs::File::create(dir.join("turn")).ok()?;
+        let until = Instant::now() + PATIENCE;
+        while let Err(why) = file.try_lock() {
+            if !matches!(why, std::fs::TryLockError::WouldBlock) || Instant::now() > until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(file)
+    }
+
+    /// Two commands may still do this at once, so each writes a file of its own and moves it into
+    /// place whole.
     fn compile(&self, source: &Path) -> Option<()> {
         let manifest = std::fs::read_to_string(source.join("Cargo.toml")).ok()?;
         let needs = manifest.split("[dependencies]").nth(1).unwrap_or_default();
