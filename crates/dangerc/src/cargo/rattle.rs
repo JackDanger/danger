@@ -144,7 +144,8 @@ pub(crate) fn explore(inv: &Invocation, direct: &DirectSource) -> Result<ExitCod
     let started = Instant::now();
     let (prepared, _scratch) = prepare(inv, direct.project_root.as_deref(), &direct.source)?;
     let host = backend::BuildHost::choose()?;
-    let mut output = check::from_prepared(inv, host, prepared, true, !inv.json)?.run(
+    let target = backend::default_target(backend::Backend::Rattle);
+    let mut output = check::from_prepared(inv, host, prepared, target, true, !inv.json)?.run(
         &inv.variants,
         None,
         None,

@@ -66,9 +66,22 @@ pub struct Report {
     pub artifacts: HashMap<String, Vec<String>>,
 }
 
+fn danger_target_arch(triple: &str) -> Option<&'static str> {
+    let arch = triple.split('-').next()?;
+    if arch == "x86_64" {
+        Some("x86_64")
+    } else if arch == "aarch64" {
+        Some("aarch64")
+    } else if arch.starts_with("riscv64") {
+        Some("riscv64")
+    } else {
+        None
+    }
+}
+
 /// When a cross build reaches C code with no cross C toolchain, cc-rs's failure
 /// names a tool the PATH lacks and tells the driver nothing about why it looked.
-/// Point at the two ways out. Emits nothing for native builds or foreign errors.
+/// Point at the ways out. Emits nothing for native builds or foreign errors.
 fn cross_cc_hint(errors: &str, host_triple: Option<&str>, platform_triple: &str) -> String {
     if host_triple == Some(platform_triple) {
         return String::new();
@@ -76,9 +89,24 @@ fn cross_cc_hint(errors: &str, host_triple: Option<&str>, platform_triple: &str)
     if !(errors.contains("Compiler family detection failed") || errors.contains("failed to find tool \"")) {
         return String::new();
     }
+    if let Some(host) = host_triple {
+        if host.contains("-apple-darwin") && platform_triple.contains("-linux-") {
+            return format!(
+                "The dependency crate compiled C for the Linux target `{platform_triple}` and no cross C toolchain is in the PATH. \
+                 For a native macOS build use `--backend rattle-o3` (or `--backend rustc`), or build Linux LLVM on a Linux host with `DANGER_BUILD_HOST`.\n"
+            );
+        }
+    }
     let native = match host_triple {
-        Some(host) => format!(" or build for this machine with `--target {host}`"),
-        None => String::new(),
+        Some(host) if host.contains("-linux-") && platform_triple.contains("-linux-") => {
+            match danger_target_arch(host) {
+                Some(arch) if Some(arch) != danger_target_arch(platform_triple) => {
+                    format!(" or build for this machine with `--target {arch}`")
+                }
+                _ => String::new(),
+            }
+        }
+        _ => String::new(),
     };
     format!("The dependency crate compiled C for the cross target `{platform_triple}` and no cross C toolchain is in the PATH. Install the target's cross C toolchain{native}.\n")
 }
@@ -419,17 +447,33 @@ mod tests {
     #[test]
     fn hints_the_missing_cross_c_toolchain_only_on_cross_failures() {
         let failure = r#"cargo:warning=Compiler family detection failed due to error: ToolNotFound: failed to find tool "x86_64-linux-gnu-gcc": No such file or directory"#;
-        let host = "aarch64-unknown-linux-gnu";
-        let hint = cross_cc_hint(failure, Some(host), "x86_64-unknown-linux-gnu");
+        let linux_host = "aarch64-unknown-linux-gnu";
+        let hint = cross_cc_hint(failure, Some(linux_host), "x86_64-unknown-linux-gnu");
         assert!(hint.contains("cross C toolchain"), "got: {hint}");
-        assert!(hint.contains("--target aarch64-unknown-linux-gnu"), "got: {hint}");
+        assert!(hint.contains("--target aarch64`"), "got: {hint}");
+        assert!(!hint.contains("--target aarch64-unknown-linux-gnu"), "got: {hint}");
+
+        let riscv_hint = cross_cc_hint(failure, Some("riscv64gc-unknown-linux-gnu"), "x86_64-unknown-linux-gnu");
+        assert!(riscv_hint.contains("--target riscv64`"), "got: {riscv_hint}");
+
+        // On macOS targeting Linux (e.g. --backend llvm), never suggest --target <triple>.
+        let mac_host = "aarch64-apple-darwin";
+        for target in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+            let mac_hint = cross_cc_hint(failure, Some(mac_host), target);
+            assert!(mac_hint.contains("--backend rattle-o3"), "got: {mac_hint}");
+            assert!(mac_hint.contains("--backend rustc"), "got: {mac_hint}");
+            assert!(mac_hint.contains("DANGER_BUILD_HOST"), "got: {mac_hint}");
+            assert!(!mac_hint.contains("--target"), "got: {mac_hint}");
+        }
+
         // A native build (or a non-cross failure) gets no hint.
-        assert_eq!(cross_cc_hint(failure, Some(host), host), "");
+        assert_eq!(cross_cc_hint(failure, Some(linux_host), linux_host), "");
+        assert_eq!(cross_cc_hint(failure, Some(mac_host), mac_host), "");
         assert_eq!(
             cross_cc_hint(failure, None, "x86_64-unknown-linux-gnu"),
             "The dependency crate compiled C for the cross target `x86_64-unknown-linux-gnu` and no cross C toolchain is in the PATH. Install the target's cross C toolchain.\n"
         );
-        assert_eq!(cross_cc_hint("another script failed", Some(host), "x86_64-unknown-linux-gnu"), "");
+        assert_eq!(cross_cc_hint("another script failed", Some(linux_host), "x86_64-unknown-linux-gnu"), "");
     }
 
     #[test]

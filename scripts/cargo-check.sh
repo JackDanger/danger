@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: cargo-check.sh [--rust] [--fine] DIR [-- explorer options...]
+usage="usage: cargo-check.sh [--rust] [--fine] [--target x86_64|aarch64] DIR [-- explorer options...]
 
 Model-checks a Danger module inside a Cargo package that \`danger check\` prepared, with the
 Rattle fork's MIR explorer, on the build host.
@@ -13,11 +13,14 @@ DIR holds:
   units/       the crates' sources, their procedural macros expanded
   RATTLE, RATTLE_SOURCES, RATTLE_LIBRARY, MIR_LLVM and MIR_CACHE as in cargo-build.sh"
 
-fine= dir= extra=() model=(--danger-model)
+fine= dir= target=x86_64 extra=() model=(--danger-model)
 while [ $# -gt 0 ]; do
   case $1 in
     --rust) model=(); shift ;;
     --fine) fine=1; shift ;;
+    --target)
+      [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+      target=$2; shift 2 ;;
     -h|--help) echo "$usage"; exit 0 ;;
     --) shift; extra+=("$@"); break ;;
     *)
@@ -51,7 +54,7 @@ backend=
 danger_model=${model[*]+"${model[*]}"}
 source "$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh"
 
-options=()
+options=(${target_flags[@]+"${target_flags[@]}"})
 while IFS= read -r word; do [ -z "$word" ] || options+=("${word//@DIR@/$dir}"); done < "$dir/options.txt"
 names=() roots=() below=()
 while IFS=$'\t' read -r name root deps; do

@@ -211,7 +211,9 @@ pub(crate) fn prepare_check(
         }
     })?;
     let (work, _lock) = crate::home::project_cache(manifest)?;
-    let platform = super::metadata::TargetPlatform::X86_64_LINUX;
+    let local = backend::BuildHost::is_local();
+    let target = backend::default_target(Backend::Rattle);
+    let platform = super::metadata::TargetPlatform::for_build(target, local);
     let mut graph = Graph::load(manifest, &work, &request.selection, platform)?;
     let root_pkg = graph.package(&graph.root)?;
     let root_name = root_pkg.name.clone();
@@ -255,8 +257,8 @@ pub(crate) fn prepare_check(
         bin: use_bin.clone(),
         bench: None,
         lib: use_lib,
-        backend: Backend::Llvm,
-        target: backend::Target::X86_64,
+        backend: Backend::Rattle,
+        target,
         release: false,
         verdict: false,
         trust_deps: false,
@@ -296,18 +298,20 @@ pub(crate) fn prepare_check(
         );
     }
 
-    from_prepared(request, host, prepared, rust, stream)
+    from_prepared(request, host, prepared, target, rust, stream)
 }
 
 pub(super) fn from_prepared(
     request: &Invocation,
     host: backend::BuildHost,
     prepared: super::Prepared,
+    target: backend::Target,
     rust: bool,
     stream: bool,
 ) -> Result<CheckProgram, String> {
     let rust_flag = if rust { " --rust" } else { "" };
     let fine_flag = if request.fine { " --fine" } else { "" };
+    let target_flag = format!(" --target {}", target.name());
     let extra_args: String = request
         .passthrough
         .iter()
@@ -324,7 +328,7 @@ pub(super) fn from_prepared(
         super::archive(&prepared)?
     );
     let execute =
-        format!("bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag} \"$dir\" --{extra_args}\n");
+        format!("bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag}{target_flag} \"$dir\" --{extra_args}\n");
     Ok(CheckProgram {
         host: host.with_packages(
             &format!("cargo-check-{program}"),

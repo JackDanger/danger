@@ -43,7 +43,7 @@ target_flags=()
 if [[ ${target:-x86_64} == aarch64 ]]; then
   if [[ $rattle_help == *"--target TARGET"* ]]; then
     target_flags=(--target aarch64-linux)
-    if [[ ${backend:-} == rattle* && $(uname -s) == Darwin ]]; then
+    if [[ ${backend:-} != llvm && $(uname -s) == Darwin ]]; then
       target_flags=(--target arm64-macos)
     fi
   elif [[ ${backend:-} == rattle* ]]; then
@@ -185,7 +185,7 @@ if [[ -n ${unwinds:-} ]]; then library=$library-unwind; fi
 # A prebuilt library was built for x86-64, and serves the other targets too.
 library_target=()
 if [[ -n $from_sources && ${#target_flags[@]} -gt 0 ]]; then
-  library=$library-$target
+  library=$library-${target_flags[1]}
   library_target=("${target_flags[@]}")
 fi
 # A prebuilt kit can legitimately have no checkout or library source.
@@ -194,7 +194,7 @@ if [[ -n $from_sources ]]; then
   # library.sh generates all interfaces when no Bazel library is supplied.
   bazel_library="$library/no-bazel-library"
 fi
-if [[ -x $mir_llvm/library.sh ]]; then
+if [[ -x $mir_llvm/library.sh ]] && { [[ ${#library_target[@]} -eq 0 ]] || grep -q -- '--target' "$mir_llvm/library.sh"; }; then
   "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" \
     --mode "$build_mode" ${library_target[@]+"${library_target[@]}"} ${panic_options[@]+"${panic_options[@]}"} --output "$library"
 elif [[ ! -s $library/std/std.rtm ]]; then
