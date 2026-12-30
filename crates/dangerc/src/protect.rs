@@ -74,21 +74,41 @@ pub fn toolchain(cache: &Path, triple: &str, protected: bool, verbose: bool) -> 
         eprintln!("danger: building the standard library for {triple} {}, once for {}", flags.join(" "), rustc.display());
     }
     let work = root.join("target");
-    let built = Command::new(&cargo)
-        .current_dir(&project)
-        .args(["build", "--release", "-q", "-Zbuild-std=std,panic_unwind,panic_abort", "--target", triple, "--target-dir"])
-        .arg(&work)
-        .env("RUSTC", &rustc)
-        .env("RUSTFLAGS", flags.join(" "))
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("CARGO_BUILD_TARGET_DIR")
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", cargo.display()))?;
+    // Offline first: std's own dependencies (cfg-if, compiler_builtins, ..) come from cargo's
+    // registry, which a build host without a network has only if it was filled before.
+    let build = |offline: bool| {
+        let mut command = Command::new(&cargo);
+        command.current_dir(&project).args(["build", "--release", "-q", "-Zbuild-std=std,panic_unwind,panic_abort", "--target", triple, "--target-dir"]).arg(&work);
+        if offline {
+            command.arg("--offline");
+        }
+        command
+            .env("RUSTC", &rustc)
+            .env("RUSTFLAGS", flags.join(" "))
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", cargo.display()))
+    };
+    let mut built = build(true)?;
     if !built.status.success() {
+        built = build(false)?;
+    }
+    if !built.status.success() {
+        let why = String::from_utf8_lossy(&built.stderr).trim().to_string();
+        let library = rustc.parent().and_then(Path::parent).map(|home| home.join("lib/rustlib/src/rust/library/Cargo.toml"));
+        let fetch = library.map(|l| format!("`{} fetch --manifest-path {}`", cargo.display(), l.display())).unwrap_or_else(|| "`cargo +nightly fetch --manifest-path $(rustc +nightly --print sysroot)/lib/rustlib/src/rust/library/Cargo.toml`".into());
+        let registry = if why.contains("no matching package") || why.contains("offline") || why.contains("network") || why.contains("index") {
+            format!(
+                "\n  The standard library's own crates are not in cargo's registry here, and it cannot fetch them. Fill it once where there is a network with {fetch}, or copy {} from a machine that built it, with the same nightly.",
+                sysroot.display()
+            )
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "cannot build the standard library for {triple}: {}\n  Install it with `rustup toolchain install nightly --component rust-src`, or set DANGER_BRANCH_PROTECTION=off to link a glibc archive without BTI and PAC.",
-            String::from_utf8_lossy(&built.stderr).trim()
+            "cannot build the standard library for {triple}: {why}{registry}\n  Install it with `rustup toolchain install nightly --component rust-src`, or set DANGER_BRANCH_PROTECTION=off to link a glibc archive without BTI and PAC."
         ));
     }
     // Each crate's rlib and rmeta, from wherever this cargo puts them, into one sysroot.
