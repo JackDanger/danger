@@ -448,10 +448,6 @@ Where one does not hold yet, the gap is a request below.
   share guards for partial synchrony and a bounded set of corrupt identities. Done when a mailbox
   declaration can generate the pending packets, deadlines and authenticated delivery actions across
   multiple rounds, with the same traces in simulation and exhaustive checking.
-- **Shrink nondeterministic choices.** `danger sim --seeds COUNT` finds the first sampled
-  failure, records the seed and reduces the schedule. `--fault STEP:ACTION=INDICES` can pin
-  choices. Done when the shrinker can simplify payloads and choices as well as delete steps,
-  while replaying every candidate against the same failed claim.
 - **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
   slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
   builds its queue, where an env now hand-rolls one late slot in fixed words.

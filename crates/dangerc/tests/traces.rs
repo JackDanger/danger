@@ -436,7 +436,8 @@ fn pinning_fault_choices_reproduces_a_false_rejection_and_refuses_invalid_indice
     let (code, pinned, err) = sim("1:corrupt=1", "2:byzantine=0", "1");
     assert_eq!(code, 1, "{pinned}\n{err}");
     assert!(pinned.contains("Failing seed: 0"), "{pinned}");
-    for message in ["corrupt [1]", "byzantine [0]", "INVARIANT VIOLATED: `valid`"] {
+    assert!(out.contains("corrupt [0]") && pinned.contains("corrupt [1]"), "{out}\n{pinned}");
+    for message in ["byzantine [0]", "INVARIANT VIOLATED: `valid`"] {
         assert!(out.contains(message) && pinned.contains(message), "{out}\n{pinned}");
     }
     for fault in ["1:corrupt=4", "1:corrupt=1,0", "1:corrupt=", "1:corrupt=-1"] {
@@ -449,4 +450,48 @@ fn pinning_fault_choices_reproduces_a_false_rejection_and_refuses_invalid_indice
     let (code, _, err) = s.run(&["sim", &file, "--seed", "18446744073709551615", "--seeds", "2"]);
     assert_eq!(code, 4, "{err}");
     assert!(err.contains("seed range"), "{err}");
+}
+
+#[test]
+fn sim_shrinks_nondeterministic_choice_and_replays_it() {
+    let s = Suite::new("shrink_choice");
+    let file = s.0.join("wide.dg");
+    fs::write(
+        &file,
+        r#"
+spec Wide {
+    var v: u64 = 0;
+    action pick(x in 0..100u64) { v = x; }
+    invariant small: v < 7;
+}
+"#,
+    )
+    .unwrap();
+    let trace = s.0.join("shrunk.json");
+    let (code, out, err) = s.run(&[
+        "sim",
+        file.to_str().unwrap(),
+        "--spec",
+        "Wide",
+        "--seed",
+        "0",
+        "--seeds",
+        "8",
+        "--write-trace",
+        trace.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("pick [7]"), "{out}");
+    let saved = fs::read_to_string(&trace).unwrap();
+    assert!(saved.contains(r#""choices":[7]"#), "{saved}");
+    let (code, out, err) = s.run(&[
+        "check",
+        file.to_str().unwrap(),
+        "--spec",
+        "Wide",
+        "--trace",
+        trace.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("INVARIANT VIOLATED: `small`"), "{out}");
 }

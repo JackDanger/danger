@@ -133,6 +133,7 @@ pub(crate) fn recorded<M: Model>(
 struct Move {
     pid: usize,
     digits: Vec<usize>,
+    pinned: bool,
 }
 
 pub(crate) struct Claims<S> {
@@ -212,39 +213,151 @@ fn advance<M: Model>(
 
 // Delete chunks only if the remaining choices are legal from init and the
 // same failure occurs on the final move. Bound the work on deep failures.
-fn shrink<M: Model>(claims: &Claims<M::State>, path: &mut Vec<Move>, failure: &str) {
+fn replays<'a, M: Model>(
+    claims: &Claims<M::State>,
+    kept: impl Iterator<Item = &'a Move>,
+    expected_len: usize,
+    failure: &str,
+    fuel: &mut usize,
+) -> bool {
+    let mut state = M::init();
+    for (i, m) in kept.enumerate() {
+        if *fuel == 0 {
+            return false;
+        }
+        *fuel -= 1;
+        let Some(step) = recorded::<M>(&state, m.pid, &m.digits) else {
+            return false;
+        };
+        match advance::<M>(claims, &mut state, m.pid, step) {
+            Ok(true) => {}
+            Err(Stop::Failure(why)) if why == failure && i + 1 == expected_len => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn shrink_steps<M: Model>(claims: &Claims<M::State>, path: &mut Vec<Move>, failure: &str, fuel: &mut usize) {
     let mut width = path.len() / 2;
-    let mut fuel = 100_000usize;
-    while width > 0 {
+    while width > 0 && *fuel > 0 {
         let mut start = 0;
-        while start + width <= path.len() {
-            let mut state = M::init();
+        while start + width <= path.len() && *fuel > 0 {
             let kept = path[..start].iter().chain(&path[start + width..]);
-            let mut shorter = false;
-            for (i, m) in kept.enumerate() {
-                if fuel == 0 {
-                    return;
-                }
-                fuel -= 1;
-                let Some(step) = recorded::<M>(&state, m.pid, &m.digits) else {
-                    break;
-                };
-                match advance::<M>(claims, &mut state, m.pid, step) {
-                    Ok(true) => {}
-                    Err(Stop::Failure(why)) if why == failure && i + 1 == path.len() - width => {
-                        shorter = true;
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-            if shorter {
+            if replays::<M>(claims, kept, path.len() - width, failure, fuel) {
                 path.drain(start..start + width);
             } else {
                 start += width;
             }
         }
         width /= 2;
+    }
+}
+
+fn try_choice<M: Model>(
+    claims: &Claims<M::State>,
+    path: &[Move],
+    step_idx: usize,
+    digit_idx: usize,
+    cand: usize,
+    failure: &str,
+    fuel: &mut usize,
+) -> Option<Vec<usize>> {
+    let mut state = M::init();
+    for m in &path[..step_idx] {
+        if *fuel == 0 {
+            return None;
+        }
+        *fuel -= 1;
+        let step = recorded::<M>(&state, m.pid, &m.digits)?;
+        if !matches!(advance::<M>(claims, &mut state, m.pid, step), Ok(true)) {
+            return None;
+        }
+    }
+    if *fuel == 0 {
+        return None;
+    }
+    *fuel -= 1;
+    let mut probe = path[step_idx].digits.clone();
+    probe[digit_idx] = cand;
+    let mut oracle = Oracle::new(probe.clone());
+    let step = take::<M>(&state, path[step_idx].pid, &mut oracle)?;
+    let consumed = oracle.choices_made().to_vec();
+    if consumed.len() > probe.len() {
+        return None;
+    }
+    let res = advance::<M>(claims, &mut state, path[step_idx].pid, step);
+    if step_idx + 1 == path.len() {
+        return matches!(res, Err(Stop::Failure(why)) if why == failure).then_some(consumed);
+    }
+    if !matches!(res, Ok(true)) {
+        return None;
+    }
+    for (offset, m) in path[step_idx + 1..].iter().enumerate() {
+        if *fuel == 0 {
+            return None;
+        }
+        *fuel -= 1;
+        let step = recorded::<M>(&state, m.pid, &m.digits)?;
+        match advance::<M>(claims, &mut state, m.pid, step) {
+            Ok(true) => {}
+            Err(Stop::Failure(why)) if why == failure && step_idx + 2 + offset == path.len() => {
+                return Some(consumed);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn shrink_choices<M: Model>(claims: &Claims<M::State>, path: &mut [Move], failure: &str, fuel: &mut usize) -> bool {
+    let mut changed = false;
+    for step_idx in 0..path.len() {
+        if path[step_idx].pinned {
+            continue;
+        }
+        let mut digit_idx = 0;
+        while digit_idx < path[step_idx].digits.len() && *fuel > 0 {
+            let cur = path[step_idx].digits[digit_idx];
+            if cur > 0 {
+                let mut hit_small = false;
+                for small in [0usize, 1, 2] {
+                    if small >= cur || *fuel == 0 {
+                        break;
+                    }
+                    if let Some(new_digits) = try_choice::<M>(claims, path, step_idx, digit_idx, small, failure, fuel) {
+                        path[step_idx].digits = new_digits;
+                        changed = true;
+                        hit_small = true;
+                        break;
+                    }
+                }
+                if !hit_small && cur > 3 {
+                    let mut lo = 3usize;
+                    let mut hi = cur;
+                    while lo < hi && *fuel > 0 {
+                        let mid = lo + (hi - lo) / 2;
+                        if let Some(new_digits) = try_choice::<M>(claims, path, step_idx, digit_idx, mid, failure, fuel) {
+                            path[step_idx].digits = new_digits;
+                            hi = mid;
+                            changed = true;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                }
+            }
+            digit_idx += 1;
+        }
+    }
+    changed
+}
+
+fn shrink<M: Model>(claims: &Claims<M::State>, path: &mut Vec<Move>, failure: &str) {
+    let mut fuel = 100_000usize;
+    shrink_steps::<M>(claims, path, failure, &mut fuel);
+    if shrink_choices::<M>(claims, path, failure, &mut fuel) && fuel > 0 {
+        shrink_steps::<M>(claims, path, failure, &mut fuel);
     }
 }
 
@@ -295,7 +408,8 @@ fn walk<M: Model>(config: &Config, path: &mut Vec<Move>) -> Result<Option<Stop>,
             if matches!(answer, Ok(false)) {
                 continue;
             }
-            path.push(Move { pid, digits });
+            let pinned = matches!(forced, Some((_, Some(_))));
+            path.push(Move { pid, digits, pinned });
             if let Err(stop) = answer {
                 if let Stop::Failure(why) = &stop {
                     shrink::<M>(&claims, path, why);
@@ -401,4 +515,96 @@ pub(super) fn run<M: Model>(name: &str, mut config: Config) -> ! {
         );
     }
     std::process::exit(if failed { 1 } else { 2 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MultiChoice;
+
+    impl Model for MultiChoice {
+        type State = (usize, usize, usize);
+        fn init() -> Self::State { (0, 0, 0) }
+        fn processes(_: &Self::State) -> usize { 2 }
+        fn process_name(pid: usize) -> String { if pid == 0 { "idle" } else { "pick" }.into() }
+        fn is_daemon(_: usize) -> bool { false }
+        fn is_fair(_: usize) -> bool { true }
+        fn is_done(_: &Self::State, _: usize) -> bool { false }
+        fn step(s: &mut Self::State, pid: usize, o: &mut Oracle) -> Status {
+            if pid == 0 {
+                s.2 += 1;
+                return Status::Ran;
+            }
+            s.0 = o.choose(64);
+            s.1 = o.choose(64);
+            Status::Ran
+        }
+        fn location(_: &Self::State, _: usize) -> String { String::new() }
+        fn describe(_: &Self::State) -> Vec<(String, String)> { Vec::new() }
+        fn invariants() -> Vec<Invariant<Self::State>> {
+            vec![Invariant {
+                name: "ok".into(),
+                holds: Box::new(|s| !(s.0 >= 3 && s.1 >= 1)),
+            }]
+        }
+        fn properties() -> Vec<super::super::LeadsTo<Self::State>> { Vec::new() }
+        fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
+    }
+
+    struct VarLen;
+
+    impl Model for VarLen {
+        type State = bool;
+        fn init() -> Self::State { false }
+        fn processes(_: &Self::State) -> usize { 1 }
+        fn process_name(_: usize) -> String { "act".into() }
+        fn is_daemon(_: usize) -> bool { false }
+        fn is_fair(_: usize) -> bool { true }
+        fn is_done(_: &Self::State, _: usize) -> bool { false }
+        fn step(s: &mut Self::State, _: usize, o: &mut Oracle) -> Status {
+            let first = o.choose(8);
+            if first == 0 {
+                *s = true;
+            } else {
+                let second = o.choose(16);
+                *s = second >= 5;
+            }
+            Status::Ran
+        }
+        fn location(_: &Self::State, _: usize) -> String { String::new() }
+        fn describe(_: &Self::State) -> Vec<(String, String)> { Vec::new() }
+        fn invariants() -> Vec<Invariant<Self::State>> {
+            vec![Invariant { name: "safe".into(), holds: Box::new(|s| !*s) }]
+        }
+        fn properties() -> Vec<super::super::LeadsTo<Self::State>> { Vec::new() }
+        fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
+    }
+
+    #[test]
+    fn shrinks_steps_and_multi_choice_digits_to_minimal_failure() {
+        let claims = Claims::of::<MultiChoice>();
+        let mut path = vec![
+            Move { pid: 0, digits: vec![], pinned: false },
+            Move { pid: 0, digits: vec![], pinned: false },
+            Move { pid: 1, digits: vec![47, 19], pinned: false },
+        ];
+        shrink::<MultiChoice>(&claims, &mut path, "INVARIANT VIOLATED: `ok`");
+        assert_eq!(path.len(), 1);
+        assert_eq!(path[0].pid, 1);
+        assert_eq!(path[0].digits, vec![3, 1]);
+
+        let mut pinned_path = vec![Move { pid: 1, digits: vec![47, 19], pinned: true }];
+        shrink::<MultiChoice>(&claims, &mut pinned_path, "INVARIANT VIOLATED: `ok`");
+        assert_eq!(pinned_path[0].digits, vec![47, 19]);
+    }
+
+    #[test]
+    fn shrinks_variable_length_choice_prefix() {
+        let claims = Claims::of::<VarLen>();
+        let mut path = vec![Move { pid: 0, digits: vec![5, 9], pinned: false }];
+        shrink::<VarLen>(&claims, &mut path, "INVARIANT VIOLATED: `safe`");
+        assert_eq!(path.len(), 1);
+        assert_eq!(path[0].digits, vec![0]);
+    }
 }
