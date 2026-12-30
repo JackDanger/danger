@@ -375,7 +375,9 @@ Where one does not hold yet, the gap is a request below.
   (`Attempts::go_ahead`), and the sum of the time of its questions does not tell what it waits for. Tried without
   gain where facts are chosen or a file is written: asking over integers first, giving each try to drop a fact at
   most twice the work of the proof, and asking about deadlocks beside panics and overflows, which take almost
-  nothing. A core over integers there gives more and longer facts. Asking z3 for a core
+  nothing. A core over integers there gives more and longer facts. Not every overlap helps: starting both attempts
+  with guesses at the built-in claims at once, or those claims while the chosen facts are rechecked, makes
+  `two_phase_commit.dg` or `termination.dg` slower, since the attempt beside them keeps the cores busy already. Asking z3 for a core
   first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
   facts between claims, and each recheck from scratch then takes a twentieth longer. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
