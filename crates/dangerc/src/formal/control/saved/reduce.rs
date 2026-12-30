@@ -125,7 +125,8 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     let mut order: Vec<Item> = few.iter().copied().filter(|i| text.contains_key(i) && !leaned.contains(i)).collect();
     order.sort_by_key(|i| (std::cmp::Reverse(text[i].len()), *i));
     // What a claim needs of many facts, it needs of fewer. So one that stays now stays for good, and
-    // several are tried at a time. Of those that can go only the first does, as the next may need it.
+    // several are tried at a time. Each was tried beside all the others, so one that can go stays for now if a step
+    // that did without it, or without one that went before, rests on the other.
     let mut left: VecDeque<Item> = order.into();
     while !left.is_empty() {
         let wave: Vec<Item> = left.drain(..ABREAST.min(left.len())).collect();
@@ -134,14 +135,9 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
             Err(Halt::Clock) => return Err(Halt::Clock),
             Err(_) => break,
         };
-        let mut gone = wave.into_iter().zip(tried).filter_map(|(item, changed)| Some((item, changed??))).collect::<VecDeque<_>>();
-        let Some((_, changed)) = gone.pop_front() else { continue };
-        for (n, used) in changed {
-            needs[n].used = used;
-        }
-        few = whole(&needs);
-        needs.retain(|n| n.owner.is_none_or(|o| few.contains(&o)));
-        gone.into_iter().rev().for_each(|(item, _)| left.push_front(item));
+        let can = wave.into_iter().zip(tried).filter_map(|(item, changed)| Some((item, changed??))).collect();
+        let again = dropped(&mut needs, &mut few, whole, can);
+        again.into_iter().rev().for_each(|item| left.push_front(item));
         left.retain(|item| few.contains(item));
     }
     let mut out: BTreeMap<usize, Vec<String>> = BTreeMap::new();
@@ -158,6 +154,30 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     let sites = merged(reached(&needs, places).iter().filter_map(|i| text.get(i).cloned()).collect());
     let chosen = few.iter().filter_map(|i| if let Item::Fact(k) = i { Some(kept.pool[*k].clone()) } else { None }).collect();
     Ok(Written { few: Some(out.into_iter().map(|(g, facts)| (g, merged(facts))).collect()), sites, all, chosen, unsaid: None })
+}
+
+/// Drops from `few` each item that can go together with those before it, and returns the others. Each comes with what the
+/// steps rest on without it, as [`without`] says, which stands for a step whatever the others rest on. `whole` says
+/// what a proof with these steps needs.
+fn dropped(needs: &mut Vec<Need<'_>>, few: &mut BTreeSet<Item>, whole: impl Fn(&[Need<'_>]) -> BTreeSet<Item>, can: Vec<(Item, BTreeMap<usize, BTreeSet<Item>>)>) -> Vec<Item> {
+    let (mut gone, mut again) = (BTreeSet::new(), Vec::new());
+    for (item, changed) in can {
+        if !few.contains(&item) {
+            continue;
+        }
+        let before: Vec<(usize, BTreeSet<Item>)> = changed.into_iter().map(|(n, used)| (n, std::mem::replace(&mut needs[n].used, used))).collect();
+        let now = whole(needs);
+        gone.insert(item);
+        if now.is_disjoint(&gone) {
+            *few = now;
+        } else {
+            gone.remove(&item);
+            before.into_iter().for_each(|(n, used)| needs[n].used = used);
+            again.push(item);
+        }
+    }
+    needs.retain(|n| n.owner.is_none_or(|o| few.contains(&o)));
+    again
 }
 
 /// What each step rests on once `item` is gone, and with it every fact that cannot stand without
@@ -535,5 +555,26 @@ impl Cost<'_> {
     fn of(&self, item: Item) -> (bool, usize, bool, Item) {
         let text = self.text.get(&item).map_or("", String::as_str);
         (!self.needed.contains(&item), text.len(), text.contains(" != "), item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_go_together_unless_a_step_then_rests_on_one_that_went() {
+        let case = Case::default();
+        let need = |claim: usize, fact: usize| Need { owner: Some(Item::Goal(claim)), place: 0, case: &case, base: Vec::new(), shown: Vec::new(), used: BTreeSet::from([Item::Fact(fact)]) };
+        let mut needs = vec![need(0, 1), need(1, 2), need(2, 3)];
+        let claims = BTreeSet::from([Item::Goal(0), Item::Goal(1), Item::Goal(2)]);
+        let whole = |needs: &[Need<'_>]| reached(needs, claims.clone());
+        let mut few = whole(&needs);
+        // Either of the first two can stand for the other, and nothing rests on the third.
+        let without = |claim: usize, rest: &[usize]| BTreeMap::from([(claim, rest.iter().map(|k| Item::Fact(*k)).collect())]);
+        let can = vec![(Item::Fact(1), without(0, &[2])), (Item::Fact(2), without(1, &[1])), (Item::Fact(3), without(2, &[]))];
+        assert_eq!(dropped(&mut needs, &mut few, whole, can), [Item::Fact(2)]);
+        assert_eq!(few, claims.iter().copied().chain([Item::Fact(2)]).collect());
+        assert_eq!(few, whole(&needs));
     }
 }

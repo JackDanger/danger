@@ -267,7 +267,7 @@ pub struct Outcome {
     pub builtins: Vec<Builtin>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Case {
     pub given: Vec<T>,
     /// How many of `given` say nothing about the claims.
