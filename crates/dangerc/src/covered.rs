@@ -50,11 +50,13 @@ pub(crate) fn withheld(output: &ExploreOutput, program: &Program, file: &Path, t
 /// in it needs the MIR explorer. A module with a `#[path]` below the model's folder is part of it.
 pub(crate) fn stands_alone(program: &Program, file: &Path, text: &str) -> bool {
     let stays = |text: &str| lex(text).is_ok_and(|tokens| !leaves_file(&tokens));
+    // A `use` of another `.dg` file is written in before the file is read, so it is part of it.
+    let stays_here = lex(text).ok().and_then(|tokens| crate::imports::resolve(tokens, file).ok()).is_some_and(|tokens| !leaves_file(&tokens));
     let part = |item: &RustItem| match &item.module_source {
         Some(text) => stays(text),
         None => item.keyword != "mod" || !item.body.last().is_some_and(|t| t.is(";")),
     };
-    crate::cargo::models::reason(program).is_none() && stays(text) && crate::helpers::with_sources(program, file).is_ok_and(|p| p.rust_items.iter().all(part))
+    crate::cargo::models::reason(program).is_none() && stays_here && crate::helpers::with_sources(program, file).is_ok_and(|p| p.rust_items.iter().all(part))
 }
 
 /// The macros that a file has without its crate.

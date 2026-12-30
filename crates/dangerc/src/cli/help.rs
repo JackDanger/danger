@@ -88,6 +88,9 @@ it and the break does not.
   --variant NAME     Audit a variant (repeatable)
   --model NAME       Audit under another model block
   --max-states N     Search further before giving up on a break
+  --memory-mb N      What the states may take (default: 1536 MB for the
+                     original, 6144 MB with --max-states); a model with
+                     large states reaches this bound before --max-states
   --protect-specs REF
                      Fail if claims, lemmas, expects or accepts were weakened
                      or removed relative to git REF

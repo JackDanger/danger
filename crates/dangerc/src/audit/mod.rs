@@ -127,6 +127,8 @@ pub struct Audit {
     pub states: usize,
     /// What stopped the search of the original before its end: `states` or `memory`.
     pub cut: Option<String>,
+    /// The bytes of one state, and the bytes the original's states may take.
+    pub bound: Option<(usize, usize)>,
     pub findings: Vec<Finding>,
     pub suggestions: Vec<Suggestion>,
     /// Claims to try for a break whose suggestion does not stand.
@@ -174,6 +176,8 @@ pub struct Request {
     pub variants: Vec<String>,
     pub model: Option<String>,
     pub states: Option<usize>,
+    /// `--memory-mb N`: what the states may take, in place of the fixed bound.
+    pub memory_mb: Option<usize>,
     /// `--protect-specs <git-ref>`: fail if claims/specs were weakened relative to `<git-ref>`.
     pub protect_specs: Option<String>,
     /// `--receipt <file.json>`: emit a tamper-evident verification proof receipt.
@@ -213,6 +217,10 @@ fn request(args: &[OsString]) -> Result<Request, String> {
             "--max-states" => {
                 let n = value("a positive integer")?;
                 request.states = Some(n.replace('_', "").parse().ok().filter(|&n| n > 0).ok_or(format!("--max-states takes a positive integer, not `{n}`"))?);
+            }
+            "--memory-mb" => {
+                let n = value("a positive integer")?;
+                request.memory_mb = Some(n.replace('_', "").parse().ok().filter(|&n| n > 0).ok_or(format!("--memory-mb takes a positive integer, not `{n}`"))?);
             }
             flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`. {USAGE}")),
             file => files.push(PathBuf::from(file)),
@@ -374,6 +382,9 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     let mut options = Vec::new();
     if let Some(states) = request.states {
         options.extend(["--max-states".to_string(), states.to_string()]);
+    }
+    if let Some(mb) = request.memory_mb {
+        options.extend(["--memory-mb".to_string(), mb.to_string()]);
     }
     if request.quick {
         options.push("--quick".to_string());
@@ -603,7 +614,8 @@ pub fn judged(program: &crate::ast::Program) -> Result<String, String> {
     let broken = breaks::all(&program, &symbols, &mut infos, &[], true);
     let code = gen::code(&program, &infos, &broken, &std::collections::HashSet::new());
     let text = crate::model::generated(&broken.program, &symbols, &infos, &constraints, "random", Some(&code)).map_err(plain)?;
-    crate::interpret::answers(&text, &[], &["--max-states", "60000", "--no-suggest", "--only", "none"])
+    let said = crate::interpret::answers(&text, &[], &["--max-states", "60000", "--no-suggest", "--only", "none"])?;
+    Ok(said.lines().filter(|l| !l.starts_with("bound\t")).map(|l| format!("{l}\n")).collect())
 }
 
 /// Whether an earlier audit left the optimized checker of this text.
@@ -749,6 +761,7 @@ fn read(output: &str, audit: &mut Audit) -> Result<(), String> {
         let fields: Vec<&str> = line.split('\t').collect();
         let number = |text: &str| text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|&k| k < ran.len()).ok_or(format!("the audit's checker wrote `{line}`"));
         match fields[..] {
+            ["bound", bytes, all] => audit.bound = bytes.parse().ok().zip(all.parse().ok()),
             ["original", "pass", states, end] => {
                 started = true;
                 audit.cut = (end != "complete").then(|| end.to_string());

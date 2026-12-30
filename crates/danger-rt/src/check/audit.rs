@@ -2047,11 +2047,13 @@ struct Options {
     quick: bool,
     only: Option<Vec<u32>>,
     suggest: bool,
+    /// `--memory-mb`: what the states may take, in place of the fixed bound.
+    memory: Option<usize>,
 }
 
 impl Options {
     fn read(mut args: impl Iterator<Item = String>) -> Self {
-        let mut options = Options { states: 400_000, fresh: 100_000, wide: false, quick: false, only: None, suggest: true };
+        let mut options = Options { states: 400_000, fresh: 100_000, wide: false, quick: false, only: None, suggest: true, memory: None };
         while let Some(arg) = args.next() {
             let mut number = || args.next().and_then(|v| v.parse().ok()).unwrap_or(1);
             match arg.as_str() {
@@ -2061,6 +2063,7 @@ impl Options {
                 }
                 "--quick" => options = Options { states: QUICK_STATES, fresh: QUICK_STATES, quick: true, ..options },
                 "--no-suggest" => options.suggest = false,
+                "--memory-mb" => options.memory = Some(number().saturating_mul(1 << 20)),
                 "--only" => options.only = Some(args.next().unwrap_or_default().split(',').filter_map(|n| n.parse().ok()).collect()),
                 _ => {}
             }
@@ -2103,9 +2106,15 @@ where
     let mut options = Options::read(args);
     let bytes = M::bytes(&M::init()) + 64;
     let asked = options.states;
-    let room = if options.wide { 4 } else { 1 };
-    options.states = options.states.min(room * ORIGINAL_BYTES / bytes);
-    options.fresh = options.fresh.min(room * FRESH_BYTES / bytes);
+    // The original takes the most of the memory, and each broken program's new states a share of the rest.
+    let (original_bytes, fresh_bytes) = match options.memory {
+        Some(memory) => (memory / 4 * 3, memory / 4 / (TOGETHER + 1)),
+        None if options.wide => (4 * ORIGINAL_BYTES, 4 * FRESH_BYTES),
+        None => (ORIGINAL_BYTES, FRESH_BYTES),
+    };
+    options.states = options.states.min(original_bytes / bytes);
+    options.fresh = options.fresh.min(fresh_bytes / bytes).max(1);
+    out(format!("bound\t{bytes}\t{original_bytes}"));
     let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::breaks()).collect());
     let mut original = match Original::explore::<M>(options.states, !numbers.is_empty()) {
         Ok(original) => original,

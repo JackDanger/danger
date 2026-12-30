@@ -98,10 +98,13 @@ fn interpreted(name: &str, checker: &str, binary: &Path, variants: &[String], ru
         let output = Command::new(binary).args(*options).output().unwrap();
         let compiled = String::from_utf8(output.stdout).unwrap();
         let said = crate::interpret::answers(checker, variants, options).unwrap_or_else(|why| panic!("{name}: the interpreter gave up: {why}"));
-        for (k, (ours, theirs)) in said.lines().zip(compiled.lines()).enumerate() {
+        // The size of a state is the interpreter's own, so the line that gives it differs.
+        let facts = |text: &str| text.lines().filter(|l| !l.starts_with("bound\t")).map(str::to_string).collect::<Vec<_>>();
+        let (said, compiled) = (facts(&said), facts(&compiled));
+        for (k, (ours, theirs)) in said.iter().zip(&compiled).enumerate() {
             assert_eq!(ours, theirs, "{name} {options:?}, line {k}");
         }
-        assert_eq!(said.lines().count(), compiled.lines().count(), "{name} {options:?}");
+        assert_eq!(said.len(), compiled.len(), "{name} {options:?}");
     }
 }
 

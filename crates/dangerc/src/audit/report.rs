@@ -9,6 +9,9 @@ use super::{Audit, Audited, Finding, Request, Status, Suggestion, Taken};
 use crate::cli::quoted;
 use crate::formal::control::contracts::ContractAuditStatus;
 
+/// What the checker says of a break that is undecided only because the original is.
+const TOO_MANY: &str = "the original program has more states than the audit explores";
+
 /// Whether no claim notices a break that something could notice, and nobody accepted it.
 fn is_gap(finding: &Finding) -> bool {
     finding.status.is_gap() && finding.accepted.is_none()
@@ -79,7 +82,12 @@ fn place(suggestion: &Suggestion) -> String {
 /// The one thing to do about a finding.
 fn next(request: &Request, audit: &Audit, k: usize) -> String {
     let finding = &audit.findings[k];
-    if finding.status == Status::Undecided && (audit.cut.as_deref() == Some("memory") || request.states.is_some()) {
+    if finding.status == Status::Undecided && audit.cut.as_deref() == Some("memory") {
+        // The original takes three quarters of what --memory-mb gives.
+        let mb = (audit.bound.map_or(0, |(_, all)| all) / 3 * 4 >> 20).max(1).saturating_mul(4);
+        return format!("give its states more memory with `{} --memory-mb {mb}`, or add a `model audit {{ .. }}` block with smaller values, which audits then use", command(request, audit, "audit"));
+    }
+    if finding.status == Status::Undecided && request.states.is_some() {
         return "add a `model audit { .. }` block with smaller values, which audits then use".into();
     }
     if finding.status == Status::Undecided {
@@ -319,16 +327,26 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     }
     let undecided: Vec<usize> = (0..audit.findings.len()).filter(|&k| audit.findings[k].status == Status::Undecided && audit.findings[k].accepted.is_none()).collect();
     if let Some(&first) = undecided.first() {
-        if let Some(cut) = &audit.cut {
-            let (n, states) = (undecided.len(), audit.states);
-            let lines: std::collections::BTreeSet<u32> = undecided.iter().map(|&k| audit.findings[k].made.line).collect();
+        // A break whose own new states ran out is named, since it is that break that makes the model larger.
+        let (own, cut): (Vec<usize>, Vec<usize>) = undecided.iter().partition(|&&k| audit.cut.is_none() || audit.findings[k].detail != TOO_MANY);
+        if let (Some(cut_by), false) = (&audit.cut, cut.is_empty()) {
+            let states = audit.states;
+            let lines: std::collections::BTreeSet<u32> = cut.iter().map(|&k| audit.findings[k].made.line).collect();
             let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
-            let limit = if cut == "memory" { "the audit's memory bound" } else { "the audit's bound" };
-            println!("\nUndecided: {n} breaks, because the model itself has more states than {limit} allows ({states})");
+            let limit = match (cut_by.as_str(), audit.bound) {
+                ("memory", Some((bytes, all))) => {
+                    let room = if all >= 1 << 20 { format!("{} MB", all >> 20) } else { format!("{} KB", all >> 10) };
+                    format!("the audit's memory bound allows ({states} states of {bytes} bytes fill its {room}; --memory-mb sets it)")
+                }
+                ("memory", None) => format!("the audit's memory bound allows ({states})"),
+                _ => format!("the audit's bound allows ({states})"),
+            };
+            println!("\nUndecided: {} breaks, because the model itself has more states than {limit}", cut.len());
             println!("  at lines {}. Each one is in --json.", lines.join(", "));
-        } else {
-            println!("\nUndecided, so neither noticed nor known to be harmless:");
-            for &k in &undecided {
+        }
+        if !own.is_empty() {
+            println!("\nUndecided, so neither noticed nor known to be harmless{}:", if audit.cut.is_some() { ", each because of what the break adds to the model" } else { "" });
+            for &k in &own {
                 let f = &audit.findings[k];
                 println!("  {}  {file}:{}: {}\n    {}", f.made.id, f.made.line, f.made.what, f.detail);
             }

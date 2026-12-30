@@ -84,7 +84,7 @@ fn flags(cmd: &str) -> String {
         "sim" => "--seed --seeds --steps --fine --model --spec --variant --fault --write-trace".into(),
         "replay" => "--trace --spec --variant --json --brief".into(),
         "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
-        "audit" => "--variant --model --max-states --json --brief --verbose".into(),
+        "audit" => "--variant --model --max-states --memory-mb --json --brief --verbose".into(),
         "demo" => "--source --trace".into(),
         "emit" => "--go --model --variant --output --functions --records --abi --namespace --prod --check".into(),
         "doctor" => "--backend --probe --json".into(),

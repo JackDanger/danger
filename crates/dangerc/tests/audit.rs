@@ -562,3 +562,32 @@ fn every_gap_gets_a_line_that_closes_it() {
         }
     }
 }
+
+/// A model whose states are large: the memory bound, not `--max-states`, decides how many an audit
+/// keeps, and `--memory-mb` moves it.
+#[test]
+fn the_memory_of_an_audit_is_set_by_memory_mb_and_named_when_it_cuts() {
+    let suite = Suite::new("memory");
+    let model = "shared big: [u64; 512] = [0; 512];\nshared count: u64 = 0;\nproc worker[i in 0..2] {\n    for k in 0u64..20 { fetch count += 1; }\n    store big[i] = 1;\n}\ninvariant exact: !(forall p in worker { p.done() }) || count == 40;\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(model, &["--memory-mb", "1", "--max-states", "3000000"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("more states than the audit's memory bound allows (") && text.contains("bytes fill its 768 KB; --memory-mb sets it)"), "{text}");
+    assert!(text.contains("--memory-mb 4`"), "the next step names the flag: {text}");
+    let (_, text) = suite.audit(model, &["--memory-mb", "64"]);
+    assert!(!text.contains("Undecided") && text.contains(" 0 undecided,"), "{text}");
+    let (code, text) = suite.run(&["audit", "m.dg", "--memory-mb", "none"]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("--memory-mb takes a positive integer"), "{text}");
+}
+
+/// A model that takes items from another `.dg` file with `use` has them written in, so the local
+/// checker audits it, as it checks it.
+#[test]
+fn a_model_that_uses_another_dg_file_is_audited_by_the_local_checker() {
+    let suite = Suite::new("uses");
+    std::fs::write(suite.0.join("limits.dg"), "pub const TIMES: u64 = 2;\n").unwrap();
+    let model = format!("use limits::{{TIMES}};\n{}", COUNTER.replace("fetch count += 1;", "for k in 0..TIMES { fetch count += 1; }"));
+    let (code, text) = suite.audit(&format!("{model}invariant exact: !(forall p in worker {{ p.done() }}) || count == 4;\nexpect [] => pass;\n"), &[]);
+    assert!(!text.contains("calls code outside its file"), "{text}");
+    assert_eq!(code, 0, "{text}");
+}

@@ -84,7 +84,12 @@ line number, so it survives edits elsewhere in the file.
 - **untested**: a comparison in a claim is turned around and the claim still holds, so nothing depends
   on that part of it. Remove the part, let the model reach what it is about, or accept the break.
 - **undecided**: the search stopped at its bound, and so did a second one with a bound sixteen times as
-  large. The break is never counted as noticed.
+  large. The break is never counted as noticed. The bound is a memory bound as well as a number of
+  states: the states of the original may take 1536 MB (6144 MB with `--max-states`), and those a
+  break adds a share of the rest, so a model whose states are large stops there whatever
+  `--max-states` says. The report then gives the size of one state, and `--memory-mb N` sets the
+  bound. A break whose own new states ran out is named with how many it reached, apart from those
+  left open only because the original was.
 - **refused**: the checker gives the broken program no pass, because its weak accesses race, a
   `leads_to` is never triggered or a process goes around forever between two steps.
 - **same**: the broken program shows nothing that the original does not.
