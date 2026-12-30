@@ -697,6 +697,8 @@ done
                 .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
                 .env("DANGER_TARGET_DIR", self.0.join("t"))
                 .env("CARGO_NET_OFFLINE", "true")
+                // Danger reads what Cargo says, and a user may have asked for this.
+                .env("CARGO_TERM_COLOR", "always")
                 .env("MIR_CACHE", self.0.join("mir"))
                 .env("RATTLE", self.0.join("tools/rattle"))
                 .env("RATTLE_SOURCES", self.0.join("tools/sources"))
@@ -1083,7 +1085,15 @@ mod daemon_watchdog_tests {
         let pong = send_cmd(&sock, "PING\n");
         assert!(pong.starts_with("PONG "), "got: {pong}");
 
-        let child_pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        // The daemon may answer before its child has written this.
+        let mut child_pid = String::new();
+        let written_by = Instant::now() + Duration::from_secs(5);
+        while !child_pid.ends_with('\n') && Instant::now() < written_by {
+            std::thread::sleep(Duration::from_millis(5));
+            child_pid = fs::read_to_string(&pid_file).unwrap_or_default();
+        }
+        let child_pid = child_pid.trim().to_string();
+        assert!(!child_pid.is_empty(), "the child never started");
         fs::remove_file(&sock).unwrap();
 
         let exited = wait_exit(&mut daemon, Duration::from_secs(5));

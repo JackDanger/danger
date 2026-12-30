@@ -388,7 +388,8 @@ pub fn run(
     }
     let tells_runs = local_scripts(graph).next().is_some();
     if tells_runs {
-        command.arg("-vv");
+        // The words are read here, so they have no colors, whatever Cargo's settings say.
+        command.args(["-vv", "--color", "never"]);
     }
     let mut child = command.spawn().map_err(|e| format!("cannot run cargo check: {e}"))?;
     let stdout = child.stdout.take().ok_or("cargo check has no standard output")?;
