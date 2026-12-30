@@ -894,6 +894,7 @@ impl Search<'_, '_> {
             let no = self.terms.bool(false);
             self.each_ahead(&given, &asked.iter().filter_map(|(_, ways)| Some((ways.first()?.clone(), no))).collect::<Vec<_>>());
         }
+        let mut shown = Vec::new();
         for (set, ways) in asked {
             let victim = ways.first().and_then(|way| way.last()).copied().unwrap_or_else(|| self.terms.bool(false));
             let mut example = None;
@@ -908,8 +909,7 @@ impl Search<'_, '_> {
                 let work = z3.work;
                 match self.refute(&mut z3, &[no], &mut declared) {
                     Ok(Verdict::Unsat) => {
-                        let work = z3.work - work;
-                        self.note_excluded(&mut z3, &given, &extra, work)?;
+                        shown.push((extra, z3.work - work));
                         free = true;
                         break;
                     }
@@ -933,6 +933,7 @@ impl Search<'_, '_> {
             }
         }
         self.solvers.lock().unwrap().push(z3);
+        self.note_excluded(&given, shown)?;
         Ok(gaps)
     }
 

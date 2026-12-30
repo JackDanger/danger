@@ -370,7 +370,12 @@ Where one does not hold yet, the gap is a request below.
   two thirds more of its time. What stands in the way: a check of `paxos.dg` or
   `two_phase_commit.dg` spends about half a second building the steps and reading the claims at each
   (`infer/each.rs`) before most questions are asked, and the one attempt that proves the claims of `termination.dg` takes 19 s
-  on a busy machine, half of it to choose the facts to save. Asking z3 for a core
+  on a busy machine, half of it to choose the facts to save. A search is a chain of
+  attempts that mostly has one question in flight, so what shortens it is to run attempts beside each other
+  (`Attempts::go_ahead`), and the sum of the time of its questions does not tell what it waits for. Tried without
+  gain where facts are chosen or a file is written: asking over integers first, giving each try to drop a fact at
+  most twice the work of the proof, and asking about deadlocks beside panics and overflows, which take almost
+  nothing. A core over integers there gives more and longer facts. Asking z3 for a core
   first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
   facts between claims, and each recheck from scratch then takes a twentieth longer. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.

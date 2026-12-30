@@ -262,16 +262,22 @@ impl Search<'_, '_> {
         });
     }
 
-    /// Notes from which few of `given` and `asked` z3 shows that not all are true, which it did with this `work`.
-    pub(super) fn note_excluded(&mut self, z3: &mut Solver, given: &[T], asked: &[T], work: u64) -> Result<(), Halt> {
-        if !trail::is_costly(work) || !trail::notes_whole() {
+    /// Notes for each of `shown` from which few of `given` and it z3 shows that not all are true, which it did with that work.
+    pub(super) fn note_excluded(&mut self, given: &[T], shown: Vec<(Vec<T>, u64)>) -> Result<(), Halt> {
+        let costly: Vec<_> = shown.into_iter().filter(|(_, work)| trail::is_costly(*work)).collect();
+        if costly.is_empty() || !self.meter.notes_whole() {
             return Ok(());
         }
-        let (all, name, no) = self.excluding(given, asked);
-        if let Some((way, few)) = self.trimmed(z3, &all, no, WHOLE * work)? {
-            let few: Set = few.into_iter().collect();
-            let places = (0..).zip(&all).filter(|(_, t)| few.contains(*t)).map(|(k, _)| k).collect();
-            self.meter.note((name, trail::Needed { parts: vec![trail::Part { way, places }] }, work));
+        let costly: Vec<_> = costly.into_iter().map(|(asked, work)| (self.excluding(given, &asked), work)).collect();
+        self.terms.settle();
+        let now: &Self = self;
+        let few = super::super::side_by_side(&costly, |((all, _, no), work)| now.trimmed(&mut now.solver()?, all, *no, WHOLE * work));
+        for (((all, name, _), work), few) in costly.into_iter().zip(few) {
+            if let Some((way, few)) = few? {
+                let few: Set = few.into_iter().collect();
+                let places = (0..).zip(&all).filter(|(_, t)| few.contains(*t)).map(|(k, _)| k).collect();
+                self.meter.note((name, trail::Needed { parts: vec![trail::Part { way, places }] }, work));
+            }
         }
         Ok(())
     }

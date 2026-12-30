@@ -341,6 +341,18 @@ impl<'j> Job<'j> {
     fn new(module: &'j str, program: &'j Program, selected: &'j [String], budget: u64) -> Self {
         Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, every: false, most: budget, model: None, spec: false }
     }
+
+    /// What a file says that holds `facts` for the declared claims, and for the others what it says now.
+    fn saying(&self, facts: &ByClaim, held: &[String]) -> Seeds {
+        let mut seeds = Seeds {
+            held: held.iter().cloned().collect(),
+            beside: self.seeds.map(|s| s.beside.clone()).unwrap_or_default(),
+            open: self.seeds.map(|s| s.open.clone()).unwrap_or_default(),
+            ..Seeds::default()
+        };
+        facts.values().for_each(|f| seeds.add(f));
+        seeds
+    }
 }
 
 /// How far to look for facts when the given ones fall short.
@@ -1404,6 +1416,25 @@ impl<'t, 'j> Attempts<'t, 'j> {
         })
     }
 
+    /// Asks what comes next if the proof that `found` these facts is kept. Only the answers of the solver stay, so
+    /// whoever does ask has them at once, and nothing else depends on this.
+    fn go_ahead(self, found: &Found, held: &[String]) {
+        let Some(few) = found.few.as_ref().filter(|_| self.job.reduce.is_some()) else { return };
+        // The first of these mostly holds, so what rests on it need not wait until that is known.
+        let facts = command::wider(self.job.program, few).into_iter().next().unwrap_or_else(|| few.clone());
+        let seeds = self.job.saying(&facts, held);
+        let mut own = self.clone();
+        own.helpers.clear();
+        for proof in &mut own.outright {
+            proof.facts = texts(&facts);
+        }
+        let sift = || {
+            let meter = Meter::new(self.job.budget / 2, self.guard);
+            self.once(held, &Plan { source: Source::Sifted, reduce: None, say: Say::Names }, Overflow::Wraps, Some(&seeds), &meter)
+        };
+        both(|| both(|| drop(self.clone().kept(found, held)), || drop(sift())), || drop(beside::settle(&mut own, Some(&seeds))));
+    }
+
     /// What to save of a proof: the few facts of `found`, or more if those do not suffice as they
     /// are written. Whatever is returned was proved again from its text alone. Otherwise says why
     /// nothing can be saved.
@@ -1558,16 +1589,7 @@ fn with_built_in(mut all: Attempts<'_, '_>, mut report: Report) -> Result<Report
     if report.proved {
         let has_facts = report.facts.is_some();
         let kept = match report.facts.as_ref() {
-            Some(facts) => {
-                let mut seeds = Seeds {
-                    held: report.held.iter().cloned().collect(),
-                    beside: job.seeds.map(|s| s.beside.clone()).unwrap_or_default(),
-                    open: job.seeds.map(|s| s.open.clone()).unwrap_or_default(),
-                    ..Seeds::default()
-                };
-                facts.values().for_each(|f| seeds.add(f));
-                Some(seeds)
-            }
+            Some(facts) => Some(job.saying(facts, &report.held)),
             None if !report.held.is_empty() => {
                 let mut seeds = job.seeds.cloned().unwrap_or_default();
                 seeds.held = report.held.iter().cloned().collect();
@@ -1802,7 +1824,16 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             }
             if let Some(share) = all.waiting.take() {
                 tries.push((Source::Outline { helped: false }, share));
-                if all.is_hopeless(wide, seeds, share)? {
+                // Mostly it is, and then the proof with sizes held is what counts.
+                let (guard, unwanted) = all.guard.mute().unless();
+                let own = Attempts { guard, ..all.clone() };
+                let hopeless = || {
+                    let hopeless = all.is_hopeless(wide, seeds, share);
+                    unwanted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    hopeless
+                };
+                let (hopeless, ()) = both(hopeless, || own.go_ahead(&tried.facts, pinned));
+                if hopeless? {
                     tries.clear();
                 }
             }

@@ -317,11 +317,13 @@ pub struct Guard {
     until: Instant,
     /// Set once nobody wants the answer any more.
     unwanted: Option<&'static AtomicBool>,
+    /// What is asked is only asked ahead, so it leaves no notes: how far it came depends on time.
+    mute: bool,
 }
 
 impl From<Instant> for Guard {
     fn from(until: Instant) -> Self {
-        Guard { until, unwanted: None }
+        Guard { until, unwanted: None, mute: false }
     }
 }
 
@@ -330,6 +332,10 @@ impl Guard {
     pub fn unless(self) -> (Self, &'static AtomicBool) {
         let unwanted: &AtomicBool = Box::leak(Box::default());
         (Guard { unwanted: Some(unwanted), ..self }, unwanted)
+    }
+
+    pub fn mute(self) -> Self {
+        Guard { mute: true, ..self }
     }
 }
 
@@ -347,10 +353,15 @@ impl Meter {
         self.notes.lock().unwrap().append(&mut part.notes.lock().unwrap());
     }
 
+    /// Whether to note now what a question needs that rests on all facts at once.
+    pub fn notes_whole(&self) -> bool {
+        !self.guard.mute && trail::notes_whole()
+    }
+
     /// What the attempt noted counts if it `ended` by itself. How far another one came depends on time.
     pub fn settle(&self, ended: bool) {
         let notes = std::mem::take(&mut *self.notes.lock().unwrap());
-        if ended {
+        if ended && !self.guard.mute {
             notes.into_iter().for_each(trail::note);
         }
     }
@@ -1168,14 +1179,17 @@ mod tests {
     #[test]
     fn only_an_attempt_that_ends_by_itself_says_what_its_questions_needed() {
         let said = |n: usize| trail::walked(&trail::Trail::new(), true).values().filter(|needed| needed.parts.iter().any(|part| part.places == [n as u32])).count();
-        let run = |n: usize, ended: bool| {
-            let meter = Meter::new(100, Instant::now() + GUARD);
+        let run = |n: usize, ended: bool, guard: Guard| {
+            let meter = Meter::new(100, guard);
             meter.note((trail::Name::of(n), trail::Needed { parts: vec![trail::Part { way: 0, places: vec![n as u32] }] }, u64::MAX));
             meter.settle(ended);
         };
-        run(7_000_001, true);
-        run(7_000_002, false);
-        assert_eq!((said(7_000_001), said(7_000_002)), (1, 0));
+        let guard = Guard::from(Instant::now() + GUARD);
+        run(7_000_001, true, guard);
+        run(7_000_002, false, guard);
+        run(7_000_003, true, guard.mute());
+        assert_eq!([7_000_001, 7_000_002, 7_000_003].map(said), [1, 0, 0]);
+        assert!(!Meter::new(100, guard.mute()).apart(100).notes_whole(), "what is asked ahead changes what a file says");
     }
 
     /// No two numbers from 2 to 4095 have a prime of 23 bits as their product, which takes z3 a while to see.
