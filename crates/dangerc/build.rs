@@ -12,20 +12,8 @@ fn main() {
     let dir = manifest.join("..").join("danger-rt");
     println!("cargo:rerun-if-changed={}", dir.join("Cargo.toml").display());
     watch_tree(&dir.join("src"));
-    println!("cargo:rerun-if-changed={}", manifest.join("Cargo.toml").display());
-    watch_tree(&manifest.join("src"));
-    println!("cargo:rerun-if-changed={}", manifest.join("../../AGENTS.md").display());
-    for extra in [
-        "../../scripts/cargo-build.sh",
-        "../../scripts/cargo-verdict.sh",
-        "../../scripts/cargo-check.sh",
-        "../../scripts/rattle-library.sh",
-        "../../scripts/rattle-build.sh",
-        "../../scripts/rattle-verdict.sh",
-        "../../bench/agent/counter/counter.dg",
-    ] {
-        println!("cargo:rerun-if-changed={}", manifest.join(extra).display());
-    }
+    // Only what this script reads, so that an edit of the rest of danger doesn't run it. rustc itself knows
+    // the files that `include_str!` names.
     let hash = runtime_hash(&dir).expect("the runtime crate's sources can be read");
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     // A file, since `danger fast` compiles every crate again after a change of a variable.
