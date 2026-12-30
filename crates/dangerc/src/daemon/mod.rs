@@ -21,6 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 
 pub(crate) mod deps;
+#[cfg(unix)]
+mod socket;
 pub(crate) mod stdlib;
 
 pub(crate) use self::stdlib::{
@@ -614,7 +616,6 @@ fn evict_excess_daemons(incoming_sock: &Path) {
 
 #[cfg(unix)]
 fn evict_excess_daemons_in(reg_dir: &Path, incoming_sock: &Path, max_d: usize, max_mb: u64) {
-    use std::os::unix::net::UnixStream;
 
     if max_d == 0 && max_mb == 0 {
         return;
@@ -638,7 +639,7 @@ fn evict_excess_daemons_in(reg_dir: &Path, incoming_sock: &Path, max_d: usize, m
         if parsed.sock == incoming_sock {
             continue;
         }
-        match UnixStream::connect(&parsed.sock) {
+        match socket::connect(&parsed.sock) {
             Ok(mut stream) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
@@ -677,7 +678,7 @@ fn evict_excess_daemons_in(reg_dir: &Path, incoming_sock: &Path, max_d: usize, m
         if !over_count && !over_mem {
             break;
         }
-        if let Ok(mut stream) = UnixStream::connect(&sock) {
+        if let Ok(mut stream) = socket::connect(&sock) {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = stream.write_all(b"STOP\n");
@@ -701,7 +702,6 @@ pub(crate) fn run_via_daemon(
     spec: &DirectRattleSpec,
     rewrite_stderr: Option<StderrRewriter<'_>>,
 ) -> Result<(), String> {
-    use std::os::unix::net::UnixStream;
 
     if !enabled() || spec.backend != Backend::Rattle {
         return run_direct_once(spec, rewrite_stderr);
@@ -713,9 +713,8 @@ pub(crate) fn run_via_daemon(
 
     let dir = daemons_dir()?;
     let sock = dir.join(format!("{daemon_key}.sock"));
-    if std::os::unix::net::SocketAddr::from_pathname(&sock).is_err() {
-        // A socket path over the platform limit cannot be bound. Avoid
-        // waiting for the daemon startup timeout on every invocation.
+    if !socket::can_hold(&sock) {
+        eprintln!("danger: the path of this folder is too long for incremental builds, so each build is a whole one. Set DANGER_TARGET_DIR to a shorter path.");
         return run_direct_once(spec, rewrite_stderr);
     }
     let meta = dir.join(format!("{daemon_key}.meta"));
@@ -723,7 +722,7 @@ pub(crate) fn run_via_daemon(
     let config_hash = spec.config_hash(stdlib_key);
 
     for attempt in 0..2 {
-        match UnixStream::connect(&sock) {
+        match socket::connect(&sock) {
             Ok(stream) => {
                 match talk_to_daemon(stream, &config_hash, rewrite_stderr) {
                     Ok(DaemonReply::Ok) => return require_output(&spec.output, None),
@@ -759,7 +758,7 @@ pub(crate) fn run_via_daemon(
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut connected = None;
         while Instant::now() < deadline {
-            if let Ok(stream) = UnixStream::connect(&sock) {
+            if let Ok(stream) = socket::connect(&sock) {
                 connected = Some(stream);
                 break;
             }
@@ -1022,14 +1021,13 @@ fn collect_daemon_sockets(include_global: bool) -> Result<Vec<(PathBuf, Option<P
 
 #[cfg(unix)]
 fn daemon_status() -> Result<(), String> {
-    use std::os::unix::net::UnixStream;
 
     let mut alive = 0usize;
     let now = now_secs();
     for (path, reg_entry, _) in collect_daemon_sockets(true)? {
         let meta_path = path.with_extension("meta");
         let err_path = path.with_extension("err");
-        match UnixStream::connect(&path) {
+        match socket::connect(&path) {
             Ok(mut stream) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.write_all(b"PING\n");
@@ -1095,13 +1093,12 @@ fn daemon_status() -> Result<(), String> {
 
 #[cfg(unix)]
 fn daemon_stop(stop_all: bool) -> Result<(), String> {
-    use std::os::unix::net::UnixStream;
 
     let include_global =
         stop_all || std::env::var_os("DANGER_TARGET_DIR").is_none_or(|v| v.is_empty());
     let mut stopped = 0usize;
     for (path, reg_entry, _) in collect_daemon_sockets(include_global)? {
-        if let Ok(mut stream) = UnixStream::connect(&path) {
+        if let Ok(mut stream) = socket::connect(&path) {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = stream.write_all(b"STOP\n");
@@ -1123,7 +1120,6 @@ fn daemon_stop(stop_all: bool) -> Result<(), String> {
 
 #[cfg(unix)]
 fn serve_cli(args: &[OsString]) -> Result<(), String> {
-    use std::os::unix::net::UnixListener;
 
     let mut sock: Option<PathBuf> = None;
     let mut meta: Option<PathBuf> = None;
@@ -1176,7 +1172,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
     }
 
     let _ = fs::remove_file(&sock);
-    let listener = match UnixListener::bind(&sock) {
+    let listener = match socket::bind(&sock) {
         Ok(l) => l,
         Err(_) => {
             // Another sibling already bound this socket.
@@ -1298,7 +1294,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
             let elapsed = now_secs().saturating_sub(watchdog_activity.load(Ordering::Relaxed));
             if has_idled_enough(elapsed, idle_secs, danger_rt::check::memory_is_short) {
                 if bound_id.is_some() && sock_identity(&watchdog_sock) == bound_id {
-                    if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&watchdog_sock) {
+                    if let Ok(mut s) = socket::connect(&watchdog_sock) {
                         let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
                         let _ = s.write_all(b"STOP\n");
                     }
@@ -1328,7 +1324,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
                 && bound_id.is_some()
                 && sock_identity(&watchdog_sock) == bound_id
             {
-                if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&watchdog_sock) {
+                if let Ok(mut s) = socket::connect(&watchdog_sock) {
                     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
                     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
                     if s.write_all(b"TRIM\n").is_ok() {
