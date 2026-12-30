@@ -87,11 +87,6 @@ Where one does not hold yet, the gap is a request below.
   granularity inside the emitter so per-operation atomic weakening can be justified
   without function-level digests.
 
-- **Reuse unchanged runtime objects.** The freestanding LLVM driver builds 31 C objects
-  before looking up its executable cache. Four workers cut a local AMD replay of that
-  step from 1,641 to 417 ms. Done when repeated builds skip Clang for unchanged runtime
-  inputs and invalidate the objects on compiler, flag, target, header or source changes.
-
 - **Select byte reductions per loop.** The verified x86-64-v3 driver cuts the AMD sieve median
   from 91.30 to 87.05 ms in [96 triples](bench/verified-2026-12-29/packed-epyc.csv). A 16-byte
   tail or a separate word reduction makes it repeat the normal pre-link compile. Done when
@@ -106,10 +101,6 @@ Where one does not hold yet, the gap is a request below.
   before-allocation counterexample in `docs/proof-track.md`). Done when an AnTT witness identifies
   eligible projections and disjoint argument storage, and all seven release benchmarks meet
   `rustc -O` with and without a proof kit.
-- **Benchmark verified ARM64 release builds.** `scripts/bench-quiet.sh --verified` compares
-  seven x86-64-v3 programs on a quiet Linux host, including `generic_dispatch.rs`. Done when
-  the same verdict, output and median checks run on native ARM64 with a matching CPU target
-  and a measured quiet core set. ARM64 timings not measured here.
 
 - **Bound every recursion of the compiler.** Some passes of the front end recurse once for each level that
   the source nests, so a deep enough source ends the compiler for lack of stack. They are the last lines of
@@ -125,23 +116,9 @@ Where one does not hold yet, the gap is a request below.
   qemu) was started in a worktree at 48f2ad83c and left with a partial `build/aarch64-seed/tree` (1.7 GB),
   not installed. Done when the native toolchain is installed, the MIR explorer agrees with `--explorer
   local` on the examples, and the time `danger check` saves through it is measured.
-- **Toolchains lag main's library.** The released aarch64 toolchain (0.1.28) stops at `#[dst_form]` in
-  main's `library/core` — a `danger build --backend llvm/rattle` on a bare box rebuilds the library with
-  the toolchain's compiler and fails on the newer attribute. `dev/seed.sh` on x86-64 and `dev/aarch64-native.sh
-  --library` on ARM64 build a seed compiler from the toolchain over the toolchain's own library (the seed
-  for this took the stage-1 antt build plus the two compile stages). Done when the release flow ships a
-  toolchain whose compiler reads the library that the same release's sources ride, or the first LLVM build
-  after a checkout names that gap instead of the missing attribute.
 - **Finish RISC-V.** `--target riscv64` builds with the LLVM back end and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
-- **Wire automatic MIR-symbol expectation extraction and Cargo `--verdict` relink checks into `arm64_validate`.**
-  `crates/dangerc/src/arm64_validate.rs` (`danger validate-arm64`) now decodes AArch64 atomics, barriers,
-  control flow, stack frames, traps/sysregs, enforces W^X and `LC_MAIN`/`e_entry`, supports per-symbol
-  `MirSymbolExpectation` cross-checks (`validate_mir_against_binary`) and structured `--json` verdict digests,
-  and is proved by `proofs/src/ArmPostLink.antt`. Cargo `--verdict` builds do not yet extract MIR expectations
-  automatically from the compiler or relink twice to verify determinism. Done when Cargo AArch64 `--verdict`
-  builds run `validate_mir_against_binary` automatically and embed its verdict digest into `--receipt`.
 - **Wire PTX, SPIR-V, and Windows x86-64 target models into `danger check` and codegen.**
   `proofs/src/PtxScopes.antt`, `proofs/src/SpirvMemory.antt`, and `proofs/src/Win64Model.antt` prove the
   scoped GPU memory-ordering and Windows x64 ABI/TSO contracts in AnTT, but `.dg` models cannot yet declare
@@ -157,12 +134,6 @@ Where one does not hold yet, the gap is a request below.
   `--target aarch64-linux`, and the workspace reach got past `vsimd` once the pair types landed.
   Done when each body maps to its instruction (or a small family), checked by comparing
   `qemu-aarch64` runs of `bench/` and the same program through the LLVM back end.
-- **Tell a release build where an intrinsic fell back to its body.** A call of an intrinsic
-  whose row names a feature the caller doesn't carry — the aarch64 AES rows need
-  `#[target_feature(enable = "aes")]` on the caller — compiles the portable body instead of the
-  instruction, twice to ten times the code and no slower proof to show for it. A `danger build
-  --release` that counted those at emit could print one line naming the call sites. Done when a
-  release build over a model with an unfeatured AES call says so, and none through the row's path.
 - **Run the back ends A/B on one box.** `scripts/backends.sh` compares every back end's build of a
   model against rustc's, but only through a remote `DANGER_BUILD_HOST`. The three intrinsics that
   lockzippy and jumpzippy reach for (`vpaddq_u8`, `vaesdq_u8`, `vaesimcq_u8`) landed with a
