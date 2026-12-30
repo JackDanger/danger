@@ -503,10 +503,14 @@ for that to take 10 to 50 ms in a package of 100,000 lines:
 - **An added item or import is resolved alone** (`resolve/src/update/added.rt`), whatever else its file
   has, if every name that it brings is new there. A new constant is then computed with the others, and
   what a new type derives, such as `Debug`, is expanded and resolved with it. The crate resolves again for
-  a glob import, a new static or `const fn`, or an impl that comes before one with the same header, as
-  each is numbered in order.
+  a glob import, or a new static or `const fn`.
+- **A changed type or impl is resolved without the rest of its file** (`resolve/src/update/replaced.rt`),
+  whatever that has. What the type derived goes with it, and so do the later impls with the header of a
+  new one, which are numbered in order, and the items whose headers rely on a changed one. The crate
+  resolves again if an item in another file does.
 - **An edit that adds items and changes others is made in steps** (`driver/src/scope/steps.rt`). Each
-  step is an edit of its own: first the old text with the new items in it, and then the rest.
+  step is an edit of its own: first the old text with the new items in it, then with the types that have
+  changed, and then the rest. If a step can't be made in place, the whole edit is tried at once.
 - **A search for a type's own member reads that type's** (`resolve/src/definitions/crowded.rt`). A new
   `new` or `get` reaches the calls on its own type, and not each call of that name.
 - **A trait's member that only moves is still found by its name** (`resolve/src/update/changes.rt`,
@@ -514,8 +518,7 @@ for that to take 10 to 50 ms in a package of 100,000 lines:
 - **A file with constants is resolved alone** (`resolve/src/resolver/file.rt`, `keep_values`). An added
   import, type or impl, or a new field, resolves its file and no other, and each constant keeps its value.
   The crate resolves again if a constant read something that changed, if a header in the file has a
-  computed number, or if the file has a `macro_rules!`, an item in a body, or a derive that is expanded, such
-  as `Debug`.
+  computed number, or if the file has a `macro_rules!` or an item in a body.
 
 To check a change to any of these, run the driver's own tests, which take about 10 s without Bazel:
 `rattle/rattle/dev/unit_tests.py COMPILER compiler/driver/tests`. Then build `compiler/driver/tests/random_edits` and the program that

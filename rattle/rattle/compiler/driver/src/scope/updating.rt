@@ -13,9 +13,10 @@ use crate::query::Key;
 use crate::scope::source;
 use crate::scope::steps::first_step;
 use crate::session::Session;
-use base::ItemId;
+use base::{ItemId, Span};
 use pool::Pool;
-use resolve::{Changes, Expansion, Extension, Rounds};
+use resolve::{Changes, Derived, Expansion, Extension, Rounds};
+use std::collections::HashMap;
 use std::sync::Arc;
 use syntax::ParsedFile;
 use traits::Impls;
@@ -78,8 +79,14 @@ fn update_each(
             members,
             inner,
             expanded,
+            replaced,
         }) = update_file(session, module, &file, pool)
         else {
+            // The text of a step may have an error that the file has not.
+            if !is_whole {
+                steps = MOST_STEPS;
+                continue;
+            }
             return Ok(Update::Refused);
         };
         forget_affected(session, &changes);
@@ -102,7 +109,14 @@ fn update_each(
                 mark_affected(session, &changes);
                 return Ok(Update::Refused);
             };
+            if !session.has_groups(expansion.id, &groups) || !replaced.is_empty() {
+                keeps_items = false;
+            }
             session.set_batches(expansion.id, expansion.file.clone(), groups);
+        }
+        for id in replaced {
+            keeps_items = false;
+            session.remove_file(id);
         }
         match absorb(session, changes, waiting) {
             Absorbed::Whole => {}
@@ -370,8 +384,10 @@ struct Updated {
     members: Vec<Member>,
     /// What has changed in the bodies.
     inner: Option<macros::Inner>,
-    /// What the added items derive, each with its items.
+    /// What the file's types newly derive, each with its items.
     expanded: Vec<(Expansion, Vec<Member>)>,
+    /// The expansions that are gone.
+    replaced: Vec<ItemId>,
 }
 
 fn update_file(
@@ -388,6 +404,20 @@ fn update_file(
         located.push((member.id, member.span));
     }
 
+    let family = family_of(&session.passes.scope.expansions, module);
+    let mut derived = Vec::new();
+    for (site, expansion) in &family {
+        let mut located = Vec::new();
+        for member in session.members_in(expansion.id) {
+            located.push((member.id, member.span));
+        }
+        derived.push(Derived {
+            site: *site,
+            source: source(expansion.id, &expansion.file),
+            located,
+        });
+    }
+
     let scope = &mut session.passes.scope;
     let sites = macros::locate_sites(&scope.expansions, module, &mut located);
     let (mut before, mut after) = (source(module, &old), source(module, new));
@@ -395,7 +425,13 @@ fn update_file(
         (before, after) = (before.with_extension(extension), after.with_extension(extension));
     }
     let hoisted = scope.expansions.iter().position(|it| it.id == module);
-    let (rounds, mut made) = (Rounds::enough(), Vec::new());
+    let own: Vec<_> = located
+        .iter()
+        .filter(|it| !family.iter().any(|(_, expansion)| expansion.id == it.0))
+        .copied()
+        .collect();
+    let (rounds, again, last) = (Rounds::enough(), Rounds::enough(), Rounds::enough());
+    let (mut made, mut replaced) = (Vec::new(), Vec::new());
     let mut updated = match hoisted {
         Some(_) => Some(scope.definitions.update_hoisted(before, &located, after)?),
         None => scope.definitions.update_functions(before, &located, after),
@@ -412,9 +448,18 @@ fn update_file(
     }
     let (changes, locations) = match updated {
         Some(updated) => updated,
-        None => scope
-            .definitions
-            .update_file(before, &located, after, pool)?,
+        None => {
+            let definitions = &mut scope.definitions;
+            let renewed = match definitions.replace_items(
+                before, &located, &derived, after, &again, pool,
+            ) {
+                Some(renewed) => renewed,
+                None => definitions.update_file(before, &own, &derived, after, &last, pool)?,
+            };
+            made = renewed.expansions;
+            replaced = renewed.replaced;
+            (renewed.changes, renewed.locations)
+        }
     };
 
     let (own, derived): (Vec<_>, Vec<_>) = locations.into_iter().partition(|it| it.source == module);
@@ -425,23 +470,30 @@ fn update_file(
         changes.moved_inside(),
     );
     scope.computing.move_sites(&members);
+    scope.expansions.retain(|it| !replaced.contains(&it.id));
     if let Some(index) = hoisted
         && let Some(expansion) = scope.expansions.get_mut(index)
     {
         expansion.file = new.clone();
     }
 
+    let has_other_expansions = !made.is_empty() || !replaced.is_empty();
     let mut expanded = Vec::new();
-    for expansion in made {
+    for mut expansion in made {
+        replaced.retain(|it| *it != expansion.id);
+        if let Some((_, same)) = family.iter().find(|(_, it)| {
+            it.id == expansion.id && it.file.source().as_str() == expansion.file.source().as_str()
+        }) {
+            // Its batches stay, with the file that they have.
+            expansion.file = same.file.clone();
+            scope.expansions.push(expansion);
+            continue;
+        }
         let items = derived.iter().filter(|it| it.source == expansion.id);
         expanded.push((expansion.clone(), items.map(|it| Member::at(it)).collect()));
-        // A clean build tells apart two that write the same text by their order.
-        if scope.expansions.iter().any(|it| it.id == expansion.id) {
-            return None;
-        }
         scope.expansions.push(expansion);
     }
-    if !expanded.is_empty() {
+    if has_other_expansions {
         macros::put_in_order(&mut scope.expansions, &session.modules);
         scope.lines.list_again(&scope.expansions);
     }
@@ -450,7 +502,25 @@ fn update_file(
         members,
         inner,
         expanded,
+        replaced,
     })
+}
+
+/// What the file's calls and derives wrote, and what those led to, each with where the file's item is.
+fn family_of(expansions: &[Expansion], module: ItemId) -> Vec<(Span, Expansion)> {
+    let (mut sites, mut family) = (HashMap::new(), Vec::new());
+    for expansion in expansions {
+        let site = if expansion.parent == module {
+            expansion.span
+        } else if let Some(site) = sites.get(&expansion.parent) {
+            *site
+        } else {
+            continue;
+        };
+        sites.insert(expansion.id, site);
+        family.push((site, expansion.clone()));
+    }
+    family
 }
 
 /// Says whether anything had read what has changed.

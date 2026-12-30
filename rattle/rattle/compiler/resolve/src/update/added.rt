@@ -10,7 +10,7 @@ use crate::resolver::resolve_file;
 use crate::scope::primitive;
 use crate::update::Contents;
 use crate::update::difference::Place;
-use crate::update::file::{imports_impls, removal_from};
+use crate::update::file::{are_plain, imports_impls, removal_from};
 use crate::{Changes, Definitions, Error, Expansion, Location, Rounds};
 use base::{ItemId, Span};
 use pool::Pool;
@@ -45,8 +45,8 @@ impl Definitions {
         {
             return None;
         }
-        let mut locations = moved(self, old, located, new, start, end)?;
-        let taken = self.paths_before(added, &locations)?;
+        let mut locations = moved(self, old, located, new, (start, start, end))?;
+        let taken = paths_before(self, added, &locations)?;
 
         let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
         let glob_count = self.names().globs().len();
@@ -56,6 +56,9 @@ impl Definitions {
             return None;
         }
         let (mut found, expansions) = found?;
+        if !are_plain(self, &expansions) {
+            return None;
+        }
         let ids: Vec<ItemId> = found.iter().map(|it| it.id).collect();
         locations.append(&mut found);
         let mut changes = later.apply(self, Place::File)?;
@@ -64,47 +67,6 @@ impl Definitions {
             .iter()
             .any(|id| matches!(self.items().find(*id), Some(item) if is_new_constant(item)));
         Some((changes, locations, expansions))
-    }
-
-    /// An impl whose header is like an earlier one's is numbered after it. It gives `None` if a like one
-    /// comes later, or from a macro, since that would get another number.
-    fn paths_before(
-        &self,
-        added: Source<'_>,
-        others: &[Location<'_>],
-    ) -> Option<HashMap<String, u32>> {
-        let start = added.items().first()?.item().span().start();
-        let earlier: HashSet<ItemId> = others
-            .iter()
-            .filter(|it| it.item.span().start() < start)
-            .map(|it| it.id)
-            .collect();
-
-        let mut taken = HashMap::new();
-        for origin in added.items() {
-            let ItemKind::Impl(it) = origin.item().kind() else {
-                continue;
-            };
-            let name = impl_name(it);
-            let module = match self.names().path_of(added.module()) {
-                Some(path) => path.clone(),
-                None => FullName::root(self.krate()),
-            };
-            let first = module.child(&name);
-            let (mut path, mut count) = (first.clone(), 0u32);
-            while self.items().find(path.id()).is_some() {
-                if !name.contains("-") || !earlier.contains(&path.id()) {
-                    return None;
-                }
-                taken.entry(String::from(path.as_str())).or_insert(1);
-                count = count.checked_add(1)?;
-                path = module.child(&format!("{name}-{}", count.checked_add(1)?));
-            }
-            if count > 0 {
-                taken.insert(String::from(first.as_str()), count);
-            }
-        }
-        Some(taken)
     }
 
     fn are_plain_and_new(&self, added: Source<'_>) -> bool {
@@ -139,6 +101,50 @@ impl Definitions {
     }
 }
 
+/// An impl whose header is like an earlier one's is numbered after it. It gives `None` if a like one
+/// comes later, or from a macro, since that would get another number.
+pub(super) fn paths_before(
+    definitions: &Definitions,
+    added: Source<'_>,
+    others: &[Location<'_>],
+) -> Option<HashMap<String, u32>> {
+    let Some(first) = added.items().first().copied() else {
+        return Some(HashMap::new());
+    };
+    let start = first.item().span().start();
+    let earlier: HashSet<ItemId> = others
+        .iter()
+        .filter(|it| it.item.span().start() < start)
+        .map(|it| it.id)
+        .collect();
+
+    let mut taken = HashMap::new();
+    for origin in added.items() {
+        let ItemKind::Impl(it) = origin.item().kind() else {
+            continue;
+        };
+        let name = impl_name(it);
+        let module = match definitions.names().path_of(added.module()) {
+            Some(path) => path.clone(),
+            None => FullName::root(definitions.krate()),
+        };
+        let first = module.child(&name);
+        let (mut path, mut count) = (first.clone(), 0u32);
+        while definitions.items().find(path.id()).is_some() {
+            if !name.contains("-") || !earlier.contains(&path.id()) {
+                return None;
+            }
+            taken.entry(String::from(path.as_str())).or_insert(1);
+            count = count.checked_add(1)?;
+            path = module.child(&format!("{name}-{}", count.checked_add(1)?));
+        }
+        if count > 0 {
+            taken.insert(String::from(first.as_str()), count);
+        }
+    }
+    Some(taken)
+}
+
 /// Whether it is yet to be computed.
 fn is_new_constant(item: &Item) -> bool {
     matches!(item.constant(), Some((_, Initializer::Written)))
@@ -161,16 +167,19 @@ fn added_between(old: Source<'_>, new: Source<'_>) -> Option<(usize, usize)> {
     (count > 0 && is_rest_same).then_some((start, start.saturating_add(count)))
 }
 
-/// Where the old items are now.
-fn moved<'s>(
+/// Where the old items are now, but for those from the first to the second index. The new ones in their
+/// place end at the third.
+pub(super) fn moved<'s>(
     definitions: &Definitions,
     old: Source<'_>,
     located: &[(ItemId, Span)],
     new: Source<'s>,
-    start: usize,
-    end: usize,
+    (start, old_end, end): (usize, usize, usize),
 ) -> Option<Vec<Location<'s>>> {
-    let before = Contents::of(definitions, old)?;
+    let (was_first, was_last) = (
+        Contents::of(definitions, old.with_only(0, start))?,
+        Contents::of(definitions, old.with_only(old_end, usize::MAX))?,
+    );
     let (first, last) = (
         Contents::of(definitions, new.with_only(0, start))?,
         Contents::of(definitions, new.with_only(end, usize::MAX))?,
@@ -178,13 +187,22 @@ fn moved<'s>(
     let mut by_start = HashMap::new();
     let functions = first.functions.iter().chain(last.functions.iter());
     let others = first.others.iter().chain(last.others.iter());
-    let was = before.functions.iter().chain(before.others.iter());
+    let was_functions = was_first.functions.iter().chain(was_last.functions.iter());
+    let was_others = was_first.others.iter().chain(was_last.others.iter());
+    let was = was_functions.chain(was_others);
+    let gone = old.with_only(start, old_end).items();
     for (earlier, later) in was.zip(functions.chain(others)) {
         by_start.insert(earlier.item.span().start(), later.origin);
     }
 
     let mut locations = Vec::with_capacity(located.len());
     for &(id, span) in located {
+        if gone.iter().any(|it| {
+            let outer = it.item().span();
+            outer.start() <= span.start() && span.start().saturating_sub(outer.start()) < outer.len()
+        }) {
+            continue;
+        }
         let origin = *by_start.get(&span.start())?;
         locations.push(Location {
             id,

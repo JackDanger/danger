@@ -40,12 +40,10 @@ Where one does not hold yet, the gap is a request below.
   passes `-flto` to clang on single-module builds even when runtime objects are not bitcode (`not measured` here
   because clang-19 is absent). Done when measured on a clang-19 host and kept only if it beats `-fno-lto` at runtime.
 - **Resolve only what an edit of a header reaches.** `danger fast` resolves the whole crate again when an
-  edit adds a field, a variant or a trait method in the crate's root or in a file that has a `macro_rules!`, an
-  item in a body or a `#[derive(Debug)]`. So does a new impl before one with the same header, and an edit
-  that takes out or renames a type or an import there. It does so too when an edit changes the header of
-  an item in a function's body, or a constant that a header reads. In a package of 92,000 lines that takes
-  about 105 to 170 ms on a busy machine, against 15 to 40 ms for other edits. Done when
-  `tests/edit_speed.rs` holds such an edit to 100 ms.
+  edit adds a method to a trait, or takes out or renames a type or an import that another file may name.
+  It does so too when an edit changes the header of an item in a function's body, or a constant that a
+  header reads. In a package of 92,000 lines that takes about 105 to 170 ms on a busy machine, against 15
+  to 40 ms for other edits. Done when `tests/edit_speed.rs` holds such an edit to 100 ms.
 - **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1–0.2 s after an edit.
   Unused mailbox, lock-pending, weak-ordering `loc`, and transition `__View` machinery is now omitted from
   generated Rust (14–25% less generated code, ~10–12% faster edit-to-check on `peterson.dg`), leaving `rustc`

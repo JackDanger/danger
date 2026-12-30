@@ -272,12 +272,20 @@ impl Package {
 
     /// The middle one of many edits, each of which has to change what the program prints.
     fn edit(&self, file: &str, old: &str, new: impl Fn(u32) -> String) -> Duration {
+        self.edit_all(file, &[old], |_, n| new(n))
+    }
+
+    /// The same for an edit in several places.
+    fn edit_all(&self, file: &str, old: &[&str], new: impl Fn(usize, u32) -> String) -> Duration {
         let path = self.dir.join("src").join(file);
         let text = fs::read_to_string(&path).unwrap();
-        assert_eq!(text.matches(old).count(), 1, "{old}");
+        for old in old {
+            assert_eq!(text.matches(old).count(), 1, "{old}");
+        }
         let (mut last, mut times) = (self.build().1, Vec::new());
         for n in 1..=EDITS {
-            fs::write(&path, text.replace(old, &new(n))).unwrap();
+            let edited = old.iter().enumerate().fold(text.clone(), |text, (index, old)| text.replace(old, &new(index, n)));
+            fs::write(&path, edited).unwrap();
             let (taken, printed) = self.build();
             assert_ne!(printed, last, "{file}: an edit was missed");
             last = printed;
@@ -368,6 +376,40 @@ fn an_edit_of_a_large_package_is_quick() {
         let taken = rust.edit(file, run, |n| {
             let items: String = (1..=n).map(|n| added.replace('@', &n.to_string())).collect();
             format!("{items}{run}\n    let seed = seed ^ {};", used.replace('@', &n.to_string()))
+        });
+        println!("  {what}: {taken:.1?}");
+        if taken > PROMISED {
+            slow.push(format!("{what}: {taken:.1?}"));
+        }
+    }
+    // Each of these changes an item of a file that has a macro, computed constants and derives.
+    let named = "    names: HashMap<String, usize>,\n}";
+    let made = "names: HashMap::new() }";
+    let store = "impl<T: Measure + Clone> Store<T> {";
+    for (what, file, old, new) in [
+        (
+            "a field of a type that derives `Debug`",
+            "m313.rs",
+            [named, made],
+            ["    names: HashMap<String, usize>,\n    more: [u64; @],\n}", "names: HashMap::new(), more: [1; @] }"],
+        ),
+        (
+            "a variant of a type that derives `Debug`",
+            "m314.rs",
+            ["    Mismatch(u32, u32),", "            Failure::Mismatch(a, b)"],
+            ["    Mismatch(u32, u32),\n    Other@,", "            Failure::Other@ => write!(f, \"other\"),\n            Failure::Mismatch(a, b)"],
+        ),
+        (
+            "an impl before one like it",
+            "m315.rs",
+            [store, made],
+            ["impl<T> Store<T> {\n    pub fn before(&self) -> u64 {\n        @\n    }\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
+    ] {
+        let text = [old[0], old[1], run];
+        let taken = rust.edit_all(file, &text, |index, n| match index {
+            2 => format!("{run}\n    let seed = seed ^ {n};"),
+            _ => new[index].replace('@', &n.to_string()),
         });
         println!("  {what}: {taken:.1?}");
         if taken > PROMISED {

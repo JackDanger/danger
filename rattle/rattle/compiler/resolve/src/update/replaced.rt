@@ -1,0 +1,296 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Resolving the items of a file that an edit changes, while its other items keep their text.
+
+use crate::collect::{Source, impl_name};
+use crate::resolver::resolve_file;
+use crate::update::added::{moved, paths_before};
+use crate::update::difference::{Difference, Place};
+use crate::update::file::{
+    Wrote, compare, imports_impls, is_subsequence, relies_on, removal_from,
+};
+use crate::update::{Contents, Derived, Renewed};
+use crate::{Definitions, Rounds};
+use base::{ItemId, Span};
+use pool::Pool;
+use std::collections::{HashMap, HashSet};
+use syntax::ItemKind;
+use types::Sort;
+
+/// How often the range may grow.
+const MOST_ROUNDS: usize = 4;
+
+/// The items from `start` to `old_end` became those from `start` to `new_end`.
+#[derive(Clone, Copy, PartialEq)]
+struct Range {
+    start: usize,
+    old_end: usize,
+    new_end: usize,
+}
+
+impl Definitions {
+    /// Like [`Self::update_file`], for a file whose other items may be anything, since they stay as they
+    /// are. The changed ones are next to each other, or whatever is between them resolves too.
+    pub fn replace_items<'s>(
+        &mut self,
+        old: Source<'_>,
+        located: &[(ItemId, Span)],
+        derived: &[Derived<'_>],
+        new: Source<'s>,
+        rounds: &'s [Rounds],
+        pool: &Pool,
+    ) -> Option<Renewed<'s>> {
+        if self.is_core()
+            || self.changes_claim(new)
+            || self.depends_on_reach
+            || !self.places.is_empty()
+            || self.depends_on_macros(old)
+            || self.depends_on_macros(new)
+        {
+            return None;
+        }
+        let range = self.range_of(old, located, derived, new)?;
+        let was = old.with_only(range.start, range.old_end);
+        let is = new.with_only(range.start, range.new_end);
+        let (before, after) = (Contents::of(self, was)?, Contents::of(self, is)?);
+        if !before.is_replaceable(was)
+            || !after.is_replaceable(is)
+            || imports_impls(self, &after.modules(new.module()))
+            || !is_subsequence(
+                &before.outlines(old.text(), true)?,
+                &after.outlines(new.text(), true)?,
+            )
+        {
+            return None;
+        }
+
+        let spans = spans_of(was);
+        let own = items_in(&spans, located, derived);
+        let gone: Vec<&Derived<'_>> = derived.iter().filter(|it| is_in(&spans, it.site)).collect();
+        let sources: Vec<Source<'_>> = gone.iter().map(|it| it.source).collect();
+        let was_written = Wrote::of(self, old.module(), &sources)?;
+        let mut locations = moved(self, old, located, new, (range.start, range.old_end, range.new_end))?;
+
+        for source in &sources {
+            self.paths.release(source.module());
+        }
+        let earlier = self.removal_of(old.module(), &own).swap(self);
+        let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
+        for (item, _) in &earlier.added {
+            // A family's hidden trait is found without a path, so it has to go.
+            if matches!(item.kind(), types::ItemKind::Trait(_)) && item.generics().inherited() == 0 {
+                self.keep_stale(item);
+            }
+        }
+        let glob_count = self.names().globs().len();
+        let found = match paths_before(self, is, &locations) {
+            Some(taken) => resolve_file(self, is, &earlier.added, taken, Some(rounds), pool),
+            None => None,
+        };
+        let has_traits = self.forget_stale();
+        let only_added = item_count <= self.items().added().len()
+            && binding_count <= self.names().added().len()
+            && glob_count == self.names().globs().len();
+        let later = removal_from(self, item_count, binding_count).swap(self);
+        let restored = earlier.swap(self);
+
+        let (mut found, expansions) = found.filter(|_| only_added && has_traits)?;
+        if !was_written.allows(&Wrote::by(self, new.module(), &expansions)?) {
+            return None;
+        }
+        locations.append(&mut found);
+        let changes = compare(self, &restored, later)?.apply(self, Place::File)?;
+        Some(Renewed {
+            changes,
+            locations,
+            expansions,
+            replaced: sources.iter().map(|it| it.module()).collect(),
+        })
+    }
+
+    fn range_of(
+        &self,
+        old: Source<'_>,
+        located: &[(ItemId, Span)],
+        derived: &[Derived<'_>],
+        new: Source<'_>,
+    ) -> Option<Range> {
+        let mut range = changed_between(old, new);
+        for _ in 0..MOST_ROUNDS {
+            let mut wider = with_like_impls(range, old, new);
+            let spans = spans_of(old.with_only(wider.start, wider.old_end));
+            let own = items_in(&spans, located, derived);
+            for item in self.items().added() {
+                if !own.contains(&item.id()) && relies_on(item, &own) {
+                    // One in another file can't resolve with these.
+                    wider = wider.with(index_of(item.id(), old, located, derived)?);
+                }
+            }
+            if wider == range {
+                return Some(range);
+            }
+            range = wider;
+        }
+        None
+    }
+
+    /// Takes out these items of a module and the names that they have.
+    fn removal_of(&self, module: ItemId, own: &HashSet<ItemId>) -> Difference {
+        let mut difference = Difference::new();
+        for &id in own {
+            difference.removed.push(id);
+        }
+        for binding in self.names().added() {
+            let is_name = binding.parent == module
+                && own.contains(&binding.target.id())
+                && matches!(self.items().find(binding.target.id()), Some(item) if item.name() == binding.name.as_str());
+            let is_variant = own.contains(&binding.parent)
+                && self.items().has(binding.parent, Sort::Data);
+            if is_name || is_variant {
+                difference.unbound.push(binding.clone());
+            }
+        }
+        difference
+    }
+}
+
+impl<'s> Contents<'s> {
+    fn is_replaceable(&self, source: Source<'s>) -> bool {
+        !self.has_macros_but_derives(source)
+            && self.crate_wide().is_empty()
+            && self.others.iter().all(|entry| {
+                entry.parent.is_some()
+                    || matches!(
+                        entry.item.kind(),
+                        ItemKind::Struct(_)
+                            | ItemKind::Enum(_)
+                            | ItemKind::Trait(_)
+                            | ItemKind::Impl(_)
+                            | ItemKind::Function(_)
+                    )
+            })
+    }
+}
+
+impl Range {
+    /// Also takes in an unchanged item, by its index in the old file.
+    fn with(self, index: usize) -> Range {
+        if index < self.start {
+            Range { start: index, ..self }
+        } else if index >= self.old_end {
+            let more = index.saturating_sub(self.old_end).saturating_add(1);
+            Range {
+                start: self.start,
+                old_end: self.old_end.saturating_add(more),
+                new_end: self.new_end.saturating_add(more),
+            }
+        } else {
+            self
+        }
+    }
+}
+
+fn changed_between(old: Source<'_>, new: Source<'_>) -> Range {
+    let (before, after) = (old.items(), new.items());
+    let start = before
+        .iter()
+        .zip(after.iter())
+        .take_while(|(a, b)| a.item().written().as_str() == b.item().written().as_str())
+        .count();
+    let room = before.len().min(after.len()).saturating_sub(start);
+    let mut rest = 0usize;
+    while rest < room
+        && before[before.len() - 1 - rest].item().written().as_str()
+            == after[after.len() - 1 - rest].item().written().as_str()
+    {
+        rest += 1;
+    }
+    Range {
+        start,
+        old_end: before.len().saturating_sub(rest),
+        new_end: after.len().saturating_sub(rest),
+    }
+}
+
+/// Impls with the same header are numbered, so each later one goes with a new one.
+fn with_like_impls(range: Range, old: Source<'_>, new: Source<'_>) -> Range {
+    let before = impl_names(old.with_only(range.start, range.old_end));
+    let after = impl_names(new.with_only(range.start, range.new_end));
+    if before == after {
+        return range;
+    }
+    let (mut wider, items) = (range, old.items());
+    for index in range.old_end..items.len() {
+        if let ItemKind::Impl(it) = items[index].item().kind() {
+            let name = impl_name(it);
+            if before.get(&name) != after.get(&name) {
+                wider = wider.with(index);
+            }
+        }
+    }
+    wider
+}
+
+fn impl_names(source: Source<'_>) -> HashMap<String, usize> {
+    let mut names = HashMap::new();
+    for origin in source.items() {
+        if let ItemKind::Impl(it) = origin.item().kind() {
+            *names.entry(impl_name(it)).or_insert(0usize) += 1;
+        }
+    }
+    names
+}
+
+fn spans_of(source: Source<'_>) -> Vec<Span> {
+    source.items().iter().map(|it| it.item().span()).collect()
+}
+
+fn is_in(spans: &[Span], span: Span) -> bool {
+    spans.iter().any(|it| covers(*it, span))
+}
+
+fn covers(outer: Span, inner: Span) -> bool {
+    outer.start() <= inner.start() && inner.start().saturating_sub(outer.start()) < outer.len()
+}
+
+/// Those that the items at these spans define, and those that they derive.
+fn items_in(
+    spans: &[Span],
+    located: &[(ItemId, Span)],
+    derived: &[Derived<'_>],
+) -> HashSet<ItemId> {
+    let mut own = HashSet::new();
+    for &(id, span) in located {
+        if is_in(spans, span) {
+            own.insert(id);
+        }
+    }
+    for it in derived {
+        if is_in(spans, it.site) {
+            for &(id, _) in &it.located {
+                own.insert(id);
+            }
+        }
+    }
+    own
+}
+
+/// The index of the file's item that defines or derives this.
+fn index_of(
+    id: ItemId,
+    file: Source<'_>,
+    located: &[(ItemId, Span)],
+    derived: &[Derived<'_>],
+) -> Option<usize> {
+    let of_file = located.iter().find(|it| it.0 == id).map(|it| it.1);
+    let span = match of_file {
+        Some(span) => span,
+        None => derived
+            .iter()
+            .find(|it| it.located.iter().any(|one| one.0 == id))?
+            .site,
+    };
+    spans_of(file).iter().position(|it| covers(*it, span))
+}

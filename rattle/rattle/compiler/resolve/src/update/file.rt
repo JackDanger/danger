@@ -12,8 +12,8 @@ use crate::names::Opened;
 use crate::resolver::resolve_file;
 use crate::terms::trait_of;
 use crate::update::difference::{Difference, Place, missing_bindings};
-use crate::update::{Contents, Entry, text_before};
-use crate::{Changes, Definitions, Location};
+use crate::update::{Contents, Derived, Entry, Renewed, text_before};
+use crate::{Definitions, Expansion, Rounds};
 use base::{ItemId, Span};
 use pool::Pool;
 use std::collections::{HashMap, HashSet};
@@ -22,13 +22,21 @@ use types::{Head, Item, Ty};
 
 impl Definitions {
     /// Like [`Self::update_functions`], but it also takes new items and imports, and changes to fields.
+    /// `derived` has what the file's types derived before. What they derive now is expanded into `rounds`.
     pub fn update_file<'s>(
         &mut self,
         old: Source<'_>,
         located: &[(ItemId, Span)],
+        derived: &[Derived<'_>],
         new: Source<'s>,
+        rounds: &'s [Rounds],
         pool: &Pool,
-    ) -> Option<(Changes, Vec<Location<'s>>)> {
+    ) -> Option<Renewed<'s>> {
+        let mut whole = located.to_vec();
+        for it in derived {
+            whole.extend_from_slice(&it.located);
+        }
+        let located = whole.as_slice();
         let (before, after) = (Contents::of(self, old)?, Contents::of(self, new)?);
         let is_leaf = before.is_leaf() && after.is_leaf();
         if self.is_core()
@@ -37,8 +45,8 @@ impl Definitions {
             || !self.places.is_empty()
             || self.depends_on_macros(old)
             || self.depends_on_macros(new)
-            || before.has_macros(old)
-            || after.has_macros(new)
+            || before.has_macros_but_derives(old)
+            || after.has_macros_but_derives(new)
             || before.has_extern_block()
             || after.has_extern_block()
             || before.crate_wide() != after.crate_wide()
@@ -50,11 +58,16 @@ impl Definitions {
             return None;
         }
 
+        let sources: Vec<Source<'_>> = derived.iter().map(|it| it.source).collect();
+        let was_written = Wrote::of(self, old.module(), &sources)?;
         let modules = before.modules(old.module());
         if is_used_by_other_outlines(self, located) || imports_impls(self, &modules) {
             return None;
         }
 
+        for source in &sources {
+            self.paths.release(source.module());
+        }
         let earlier = removal(self, &modules, located).swap(self);
         let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
         for (item, _) in &earlier.added {
@@ -72,8 +85,7 @@ impl Definitions {
         let glob_count = others.len();
         self.names_mut().set_globs(others);
 
-        let locations = resolve_file(self, new, &earlier.added, HashMap::new(), None, pool)
-            .map(|it| it.0);
+        let found = resolve_file(self, new, &earlier.added, HashMap::new(), Some(rounds), pool);
         let has_traits = self.forget_stale();
         let has_same_globs =
             matches!(self.names().globs().get(glob_count..), Some(found) if are_globs_of(found, &globs, &modules));
@@ -84,15 +96,83 @@ impl Definitions {
         let later = removal_from(self, item_count, binding_count).swap(self);
         let restored = earlier.swap(self);
 
-        let locations = locations.filter(|_| has_same_globs && only_added && has_traits)?;
+        let (locations, expansions) = found.filter(|_| has_same_globs && only_added && has_traits)?;
+        if !was_written.allows(&Wrote::by(self, new.module(), &expansions)?) {
+            return None;
+        }
         let place = if is_leaf {
             Place::LeafFile
         } else {
             Place::File
         };
         let changes = compare(self, &restored, later)?.apply(self, place)?;
-        Some((changes, locations))
+        Some(Renewed {
+            changes,
+            locations,
+            expansions,
+            replaced: sources.iter().map(|it| it.module()).collect(),
+        })
     }
+}
+
+/// What the derives of one file wrote, as far as it matters beyond the file.
+#[derive(Drop)]
+pub(super) struct Wrote {
+    crate_wide: Vec<(ItemId, String)>,
+    outlines: Vec<(ItemId, String)>,
+}
+
+impl Wrote {
+    pub(super) fn by(definitions: &Definitions, module: ItemId, all: &[Expansion]) -> Option<Self> {
+        let mut in_order: Vec<&Expansion> = all.iter().collect();
+        in_order.sort_by_key(|it| it.span.start());
+        let mut sources = Vec::new();
+        for it in in_order {
+            sources.push(Source::new(it.id, &it.file));
+        }
+        Wrote::of(definitions, module, sources.as_slice())
+    }
+
+    /// It is `None` if one has anything that only a whole resolve reads.
+    pub(super) fn of(definitions: &Definitions, module: ItemId, sources: &[Source<'_>]) -> Option<Self> {
+        let mut wrote = Wrote {
+            crate_wide: Vec::new(),
+            outlines: Vec::new(),
+        };
+        for source in sources {
+            let contents = Contents::of(definitions, *source)?;
+            if contents.has_macros(*source) || !contents.is_closed() {
+                return None;
+            }
+            for (_, _, header) in contents.crate_wide() {
+                wrote.crate_wide.push((module, header));
+            }
+            for (_, text) in contents.outlines(source.text(), true)? {
+                wrote.outlines.push((module, String::from(text)));
+            }
+        }
+        Some(wrote)
+    }
+
+    pub(super) fn allows(&self, after: &Wrote) -> bool {
+        self.crate_wide == after.crate_wide
+            && is_subsequence(&borrowed(&self.outlines), &borrowed(&after.outlines))
+    }
+}
+
+fn borrowed(all: &[(ItemId, String)]) -> Vec<(ItemId, &str)> {
+    all.iter().map(|it| (it.0, it.1.as_str())).collect()
+}
+
+/// Whether what these wrote has nothing that only a whole resolve reads.
+pub(super) fn are_plain(definitions: &Definitions, expansions: &[Expansion]) -> bool {
+    expansions.iter().all(|it| {
+        matches!(
+            Contents::of(definitions, Source::new(it.id, &it.file)),
+            Some(contents) if contents.is_closed()
+                && contents.crate_wide_but_constants().is_empty()
+        )
+    })
 }
 
 impl<'s> Contents<'s> {
@@ -103,6 +183,18 @@ impl<'s> Contents<'s> {
             ItemKind::Module { items, .. } => items.is_some(),
             _ => true,
         })
+    }
+
+    /// Whether an expansion with it adds no module, no macro and no name that other files can import.
+    fn is_closed(&self) -> bool {
+        self.is_leaf()
+            && !self.has_extern_block()
+            && !self.others.iter().any(|entry| {
+                matches!(
+                    entry.item.kind(),
+                    ItemKind::Module { .. } | ItemKind::MacroRules { .. } | ItemKind::ExternCrate { .. }
+                )
+            })
     }
 
     /// Whether it defines a macro, or leads to an expansion.
@@ -180,7 +272,7 @@ impl<'s> Contents<'s> {
 
     /// The text that has to stay. Otherwise two files could come to define something by each other, and
     /// the one that isn't resolved again would supply the old answer.
-    fn outlines(&self, text: &'s str, is_leaf: bool) -> Option<Vec<(ItemId, &'s str)>> {
+    pub(super) fn outlines(&self, text: &'s str, is_leaf: bool) -> Option<Vec<(ItemId, &'s str)>> {
         let mut outlines = Vec::new();
         for entry in &self.others {
             match entry.item.kind() {
@@ -235,7 +327,7 @@ fn without_fields<'s>(text: &'s str, entry: &Entry<'s>) -> Option<&'s str> {
     Some(start.rsplit_once("{").map_or(start, |(outline, _)| outline))
 }
 
-fn is_subsequence(mut part: &[(ItemId, &str)], whole: &[(ItemId, &str)]) -> bool {
+pub(super) fn is_subsequence(mut part: &[(ItemId, &str)], whole: &[(ItemId, &str)]) -> bool {
     for &(module, text) in whole {
         if matches!(part.first(), Some(next) if next.0 == module && next.1 == text) {
             part = &part[1..];
@@ -264,7 +356,7 @@ pub(super) fn imports_impls(definitions: &Definitions, modules: &HashSet<ItemId>
 }
 
 /// An impl is found through its trait, so that one doesn't count.
-fn relies_on(item: &Item, ids: &HashSet<ItemId>) -> bool {
+pub(super) fn relies_on(item: &Item, ids: &HashSet<ItemId>) -> bool {
     let table = item.own_table();
     let implemented = match item.kind() {
         types::ItemKind::Function(_) => return false,
@@ -342,7 +434,7 @@ fn are_globs_of(found: &[Opened], globs: &[Opened], modules: &HashSet<ItemId>) -
 }
 
 /// `old` would take out what the file had, and `new` would put in what it has now.
-fn compare(definitions: &Definitions, old: &Difference, new: Difference) -> Option<Difference> {
+pub(super) fn compare(definitions: &Definitions, old: &Difference, new: Difference) -> Option<Difference> {
     let Difference { added, bound, .. } = new;
     let mut difference = Difference::new();
     difference.unbound = missing_bindings(&old.unbound, &bound);
