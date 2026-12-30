@@ -203,6 +203,19 @@ fn both<A, B: Send>(here: impl FnOnce() -> A, there: impl FnOnce() -> B + Send) 
     })
 }
 
+/// What `now` does with `all`, while `ahead` asks what is likely to come next, until that is done. Only the answers of
+/// the solver stay of the latter, so whoever does ask has them at once, and nothing else depends on it.
+fn meanwhile<'t, 'j, O>(all: &mut Attempts<'t, 'j>, now: impl FnOnce(&mut Attempts<'t, 'j>) -> O, ahead: impl FnOnce(Attempts<'t, 'j>) + Send) -> O {
+    let (guard, unwanted) = all.guard.mute().unless();
+    let own = Attempts { guard, ..all.clone() };
+    let now = || {
+        let out = now(all);
+        unwanted.store(true, std::sync::atomic::Ordering::Relaxed);
+        out
+    };
+    both(now, || ahead(own)).0
+}
+
 /// What `each` says of all of `jobs`, one thread for each.
 fn side_by_side<J: Sync, O: Send>(jobs: &[J], each: impl Fn(&J) -> O + Sync) -> Vec<O> {
     let proved = contracts::proved();
@@ -1825,15 +1838,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             if let Some(share) = all.waiting.take() {
                 tries.push((Source::Outline { helped: false }, share));
                 // Mostly it is, and then the proof with sizes held is what counts.
-                let (guard, unwanted) = all.guard.mute().unless();
-                let own = Attempts { guard, ..all.clone() };
-                let hopeless = || {
-                    let hopeless = all.is_hopeless(wide, seeds, share);
-                    unwanted.store(true, std::sync::atomic::Ordering::Relaxed);
-                    hopeless
-                };
-                let (hopeless, ()) = both(hopeless, || own.go_ahead(&tried.facts, pinned));
-                if hopeless? {
+                if meanwhile(all, |all| all.is_hopeless(wide, seeds, share), |own| own.go_ahead(&tried.facts, pinned))? {
                     tries.clear();
                 }
             }

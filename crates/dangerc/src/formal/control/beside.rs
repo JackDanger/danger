@@ -219,12 +219,25 @@ pub(super) fn answers(program: &Program, goals: usize, system: &steps::System<'_
     goals.chain(every).collect()
 }
 
+/// The same as [`turns`]. In a program without mailboxes an attempt keeps about one core busy, so a search looks at the
+/// sizes of the model meanwhile, which are up next if the claims hold for no others.
+fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, Halt> {
+    let mailboxes = all.job.program.procs.iter().any(|p| p.mailbox.is_some());
+    if all.job.reduce.is_none() || mailboxes || all.pins.params.is_empty() || seeds.is_some_and(|s| !s.held.is_empty()) {
+        return turns(all, seeds, None);
+    }
+    let pins = all.pins.params.clone();
+    super::meanwhile(all, |all| turns(all, seeds, None), |mut own| drop(turns(&mut own, seeds, Some(&pins))))
+}
+
 /// Proves the built-in claims, with witnesses that say which process another waits for.
 ///
 /// Wrapping comes first: such a proof rests on nothing. With narrow counters it covers only so many
 /// processes, so there a proof that nothing overflows comes before it. Where an overflow is
 /// reachable, a proof up to it could never be settled, so none is tried.
-fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, Halt> {
+///
+/// With `ahead` only the attempts with guesses that hold these params are made.
+fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[String]>) -> Result<Answers, Halt> {
     let mut found = Answers::default();
     let Job { program, selected, budget, .. } = *all.job;
     all.left = budget / SHARE;
@@ -320,7 +333,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     // Fast pass: try proving built-in claims directly from proved invariants/lemmas + saved `.proof`
     // facts before burning budget on `plain::guesses` in `Source::Witnessed`.
     let has_known = !all.goals.is_empty() || !all.helpers.is_empty() || seeds.is_some_and(|s| !s.facts.is_empty());
-    if has_known {
+    if has_known && ahead.is_none() {
         for (turn, &(pinned, overflow)) in plan.iter().enumerate() {
             if found.covered(pinned, narrow.is_some() && turn > 1)
                 || (overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned))))
@@ -372,7 +385,11 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     }
     // The sizes held where even the attempt that ends at an overflow ran out of work. One that goes on asks for more.
     let mut tired: Vec<&[String]> = Vec::new();
-    for (turn, (pinned, overflow)) in plan.into_iter().enumerate() {
+    if ahead.is_some() {
+        // The attempt before it takes its whole half, or else this one is not needed.
+        all.left /= 2;
+    }
+    for (turn, (pinned, overflow)) in plan.into_iter().enumerate().filter(|(_, (pinned, _))| ahead.is_none_or(|only| only == *pinned)) {
         let skip_excluded = overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned) && !found.wanting().contains(&Id::Panic)));
         if found.covered(pinned, narrow.is_some() && turn > 1)
             || found.finished(narrow.is_some() && turn > 1)
@@ -429,6 +446,9 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
             }
             Err(halt) => last = Err(halt),
         }
+    }
+    if ahead.is_some() {
+        return Ok(found);
     }
     all.lost = !lost.is_empty();
     let same = quick.same(&found);

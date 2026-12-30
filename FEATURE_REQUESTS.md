@@ -349,9 +349,9 @@ Where one does not hold yet, the gap is a request below.
 - **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 31 CPU-seconds for
-  `paxos.dg`, 95 for `termination.dg`, 67 for `two_phase_commit.dg`, 41 for `gzippy_ring.dg` and 21 for
-  `mpmc_queue.dg`, and `prove --check` 5.7, 7.5, 5.7, 0.9 and 3.7, which on eight busy cores is 1.6, 1.5, 1.5, 0.3 and
-  1.2 seconds. Attempts that choose facts to save still find
+  `paxos.dg`, 118 for `termination.dg`, 80 for `two_phase_commit.dg`, 49 for `gzippy_ring.dg` and 23 for
+  `mpmc_queue.dg`, which on eight busy cores is 9, 32, 25, 15 and 9 seconds. `prove --check` takes 5.1, 7.2, 5.4, 0.9
+  and 3.8 CPU-seconds, there 1.1, 1.4, 1.3, 0.3 and 0.7 seconds. Attempts that choose facts to save still find
   hypotheses by trial, over words: the few that a proof over integers rests on leave too little to choose
   from, and the files get longer facts. About two thirds of the work is z3 and most of the rest
   the built-in solver, half of which goes to making the clauses of a question. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
@@ -369,14 +369,15 @@ Where one does not hold yet, the gap is a request below.
   the latter a third of its limit, or putting 4 to 48 small questions to z3 as one, which takes from a third less to
   two thirds more of its time. What stands in the way: a check of `paxos.dg` or
   `two_phase_commit.dg` spends about half a second building the steps and reading the claims at each
-  (`infer/each.rs`) before most questions are asked, and the one attempt that proves the claims of `termination.dg` takes 19 s
-  on a busy machine, half of it to choose the facts to save. A search is a chain of
+  (`infer/each.rs`) before most questions are asked, and the one attempt that proves the claims of `termination.dg` takes 13 s
+  on a busy machine, nearly half of it to choose the facts to save. A search is a chain of
   attempts that mostly has one question in flight, so what shortens it is to run attempts beside each other
   (`Attempts::go_ahead`), and the sum of the time of its questions does not tell what it waits for. Tried without
   gain where facts are chosen or a file is written: asking over integers first, giving each try to drop a fact at
   most twice the work of the proof, and asking about deadlocks beside panics and overflows, which take almost
   nothing. A core over integers there gives more and longer facts. Not every overlap helps: starting both attempts
-  with guesses at the built-in claims at once, or those claims while the chosen facts are rechecked, makes
+  with guesses at the built-in claims at once in a program with mailboxes (without them it does help, see `beside.rs`),
+  or those claims while the chosen facts are rechecked, makes
   `two_phase_commit.dg` or `termination.dg` slower, since the attempt beside them keeps the cores busy already. Asking z3 for a core
   first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
   facts between claims, and each recheck from scratch then takes a twentieth longer. Done when finding takes under 10 s and
