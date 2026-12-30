@@ -23,6 +23,19 @@ pub struct OnceLock<T> {
     value: SetOnce<T>,
 }
 
+/// Wakes the threads that wait for a value whose `init` panicked.
+#[cfg(panic = "unwind")]
+struct Waking<'a>(&'a AtomicU32);
+
+#[cfg(panic = "unwind")]
+impl Drop for Waking<'_> {
+    fn drop(&mut self) {
+        if self.0.swap(EMPTY, AcqRel) == AWAITED {
+            futex::wake_all(self.0);
+        }
+    }
+}
+
 impl<T> OnceLock<T> {
     pub const fn new() -> OnceLock<T> {
         OnceLock { state: futex::zero(), value: SetOnce::new() }
@@ -93,6 +106,32 @@ impl<T> OnceLock<T> {
         }
     }
 
+    /// If `init` panics, a thread that waits runs its own.
+    #[cfg(panic = "unwind")]
+    #[partial]
+    fn initialize<F: FnOnce() -> T + Unconditional + Drop>(&self, mut init: F) -> &T {
+        loop {
+            let waking = Waking(&self.state);
+            match self.value.set_with(init) {
+                Ok(()) => {
+                    mem::forget(waking);
+                    self.announce();
+                    return self.wait();
+                }
+                Err(unused) => init = unused,
+            }
+            mem::forget(waking);
+            if let Some(value) = self.get() {
+                return value;
+            }
+            let awaited = self.state.compare_exchange(EMPTY, AWAITED, AcqRel, Acquire) == Err(AWAITED);
+            if awaited {
+                futex::wait(&self.state, AWAITED);
+            }
+        }
+    }
+
+    #[cfg(panic = "abort")]
     #[partial]
     fn initialize<F: FnOnce() -> T + Unconditional + Drop>(&self, init: F) -> &T
         panics_only_if {

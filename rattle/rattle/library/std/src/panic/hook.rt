@@ -12,12 +12,49 @@ use crate::io::STANDARD_ERROR;
 use crate::io::shared_stream::write_directly;
 use crate::panic::Location;
 use crate::sync::Mutex;
+#[cfg(panic = "unwind")]
+use crate::sync::Arc;
 
 type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Unconditional + Drop + Send + Sync>;
 
 /// `None` is the default hook.
+#[cfg(panic = "abort")]
 static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 
+/// `None` is the default hook. Threads that panic at once share the hook.
+#[cfg(panic = "unwind")]
+static HOOK: Mutex<Option<Arc<Hook>>> = Mutex::new(None);
+
+#[cfg(panic = "unwind")]
+mod running {
+    access::thread_local! {
+        pub(super) static RUNS_HOOK: bool = false;
+    }
+}
+
+#[cfg(panic = "unwind")]
+#[partial]
+#[unconfined]
+pub fn set_hook(hook: Hook) {
+    // The old hook's drop may panic, and so needs the lock.
+    let old = HOOK.lock().replace(Arc::new(hook));
+    drop(old);
+}
+
+/// It puts the default hook back.
+#[cfg(panic = "unwind")]
+#[partial]
+#[unconfined]
+pub fn take_hook() -> Hook {
+    let hook = HOOK.lock().take();
+    let Some(hook) = hook else { return Box::new(print) };
+    match Arc::try_unwrap(hook) {
+        Ok(hook) => hook,
+        Err(shared) => Box::new(move |info: &PanicHookInfo<'_>| (**shared)(info)),
+    }
+}
+
+#[cfg(panic = "abort")]
 #[partial]
 #[unconfined]
 pub fn set_hook(hook: Hook) {
@@ -27,6 +64,7 @@ pub fn set_hook(hook: Hook) {
 }
 
 /// It puts the default hook back.
+#[cfg(panic = "abort")]
 #[partial]
 #[unconfined]
 pub fn take_hook() -> Hook {
@@ -62,7 +100,7 @@ pub(crate) fn report(
     }
 }
 
-/// It takes the hook out, so a panic inside the hook is only printed.
+/// A panic inside the hook is printed and aborts, as in Rust.
 #[cfg(panic = "unwind")]
 #[partial]
 #[unconfined]
@@ -77,27 +115,16 @@ pub(crate) fn report(
         text,
         location,
     };
-    let hook = HOOK.lock().take();
+    if running::RUNS_HOOK.replace(true) {
+        print(&info);
+        abort()
+    }
+    let hook = HOOK.lock().clone();
     match hook {
-        Some(hook) => {
-            hook(&info);
-            after_running(hook);
-        }
+        Some(hook) => (**hook)(&info),
         None => print(&info),
     }
-}
-
-/// A caught panic leaves the program running, so the hook goes back, unless another was set meanwhile.
-#[cfg(panic = "unwind")]
-#[partial]
-#[unconfined]
-fn after_running(hook: Hook) {
-    let mut slot = HOOK.lock();
-    if slot.is_none() {
-        *slot = Some(hook);
-    } else {
-        drop(hook);
-    }
+    running::RUNS_HOOK.replace(false);
 }
 
 #[partial]
