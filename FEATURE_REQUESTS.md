@@ -424,10 +424,11 @@ Where one does not hold yet, the gap is a request below.
   site that are left.
 ### Records and lints
 
-- **Ask the guards of more claims.** `danger check` reports an invariant `!G || C` whose guard no
-  state reached (`UNTRIGGERED`), and a `leads_to` whose left side none did. A `transition`, a
-  `forall` over processes (`forall p in w { !p.done() || .. }`) and the MIR explorer are not asked.
-  Done when each is, and `danger prove` says when a proved claim's guard is unsatisfiable.
+- **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a
+  `transition`, and a `forall` over processes (`forall p in w { !p.done() || .. }`) whose guard no
+  state or step reached (`UNTRIGGERED`), and `leads_to` whose left side none did; `danger prove`
+  reports proved claims whose guard is unsatisfiable. Only `--explorer mir` is not yet asked.
+  Done when the MIR explorer reports the same untriggered guards.
 - **Tell a shape from a coincidence.** The lint matches a literal against every shape of the same
   model size, so with `NH = CMAX = AMAX = 2` each `< 2` names all three, and sizes of 64 and up are
   left out because they read as word widths. Done when a model can mark which shape bounds an

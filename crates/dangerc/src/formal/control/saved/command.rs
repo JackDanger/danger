@@ -246,6 +246,8 @@ struct Answer {
     not_checked: Vec<String>,
     /// A fact to try next, which `next` includes.
     offer: Option<Offer>,
+    /// Proved claims whose implication guard is unsatisfiable.
+    untriggered: Vec<(String, String)>,
     notes: Vec<String>,
     next: Option<String>,
 }
@@ -521,7 +523,10 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
             Ok((program, plan))
         };
         let relower: Option<&super::super::cases::Relower<'_>> = (!request.no_split).then_some(&relower);
-        let out = by_case(request, &source.stem, &program, &plan, &spec.as_ref().map(|s| s.name.clone()).unwrap_or_default(), relower)?;
+        let mut out = by_case(request, &source.stem, &program, &plan, &spec.as_ref().map(|s| s.name.clone()).unwrap_or_default(), relower)?;
+        if out.code == SETTLED {
+            out.untriggered = super::super::unsatisfiable_guards(&program, &request.variants, &out.findings);
+        }
         ledger.record(&program, request, &out);
         return Ok(narrowed(request, out));
     }
@@ -566,6 +571,9 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
             out.code = UNDECIDED;
             out.headline = "one or more function contracts are undecided".to_owned();
         }
+    }
+    if out.code == SETTLED {
+        out.untriggered = super::super::unsatisfiable_guards(&program, &request.variants, &out.findings);
     }
     ledger.record(&program, request, &out);
     let mut out = narrowed(request, out);
@@ -1313,6 +1321,9 @@ impl Answer {
             self.removed.iter().for_each(|l| out.push_str(&format!("  - {l}\n")));
         }
         self.notes.iter().for_each(|n| out.push_str(&format!("{n}\n")));
+        for (claim, guard) in &self.untriggered {
+            out.push_str(&format!("UNTRIGGERED: `{claim}`: its guard `{guard}` is unsatisfiable, so the claim was proved vacuously\n"));
+        }
         out.push_str(&format!("{}\n", self.headline));
         for open in &self.open {
             out.push_str(&match open.given.as_slice() {
@@ -1406,8 +1417,18 @@ impl Answer {
             format!("{{\"claim\":{},\"reason\":{}{cause_field}}}", id.map_or_else(|| "null".into(), quoted), quoted(&format!("{short}{more}")))
         });
         let top_cause = self.cause.map_or_else(String::new, |c| format!(",\"cause\":{}", quoted(c.slug())));
+        let untriggered_items: Vec<String> = self
+            .untriggered
+            .iter()
+            .map(|(claim, guard)| format!("`{claim}`: its guard `{guard}` is unsatisfiable"))
+            .collect();
+        let untriggered_field = if untriggered_items.is_empty() {
+            String::new()
+        } else {
+            format!(",\"untriggered\":{}", list(&untriggered_items))
+        };
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"outcome\":{},\"status\":{},\"exit_code\":{}{top_cause},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]}}",
+            "{{\"version\":1,\"command\":\"prove\",\"outcome\":{},\"status\":{},\"exit_code\":{}{top_cause},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]{untriggered_field}}}",
             quoted(status),
             quoted(status),
             self.code,
@@ -1620,6 +1641,7 @@ fn narrowed(request: &Request, mut out: Answer) -> Answer {
     out.findings.retain(|f| about(f) || f.severity == Severity::Info || (f.severity == Severity::Error && !f.message.contains('`')));
     out.findings.retain(|f| !f.message.contains(&format!("`{ONLY_TRUE}`")));
     out.open.retain(|o| request.only.contains(&o.claim));
+    out.untriggered.retain(|(claim, _)| request.only.contains(claim));
     if !request.assume.is_empty() {
         out.notes.push(format!("assumed {}, which an earlier run of this file proved", request.assume.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(" and ")));
     }

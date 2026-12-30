@@ -523,6 +523,7 @@ pub(super) fn model_impl(
     }
     out.push_str("        ]\n    }\n\n");
     out.push_str(&antecedents_code(&program.invariants, &program.covers, &crate::vacuity::fixed_names(program), &view, "__State"));
+    out.push_str(&transition_antecedents_code(&program.transitions, &crate::vacuity::fixed_names(program), &view, "__State"));
     out.push_str("    fn constraints() -> Vec<__Invariant<__State>> {\n        vec![\n");
     for (k, c) in constraints.iter().enumerate() {
         writeln!(out, "            __Invariant {{ name: \"constraint {k}\".to_string(), holds: Box::new(|__s: &__State| {{ {view} {} }}) }},", render(c)).unwrap();
@@ -958,6 +959,24 @@ fn antecedents_code(claims: &[Invariant], covers: &[Invariant], fixed: &std::col
         return String::new();
     }
     format!("    fn antecedents() -> Vec<__Invariant<{state}>> {{\n        vec![\n{}        ]\n    }}\n\n", guards.concat())
+}
+
+fn transition_antecedents_code(transitions: &[Invariant], fixed: &std::collections::BTreeSet<String>, view: &str, state: &str) -> String {
+    let guards: Vec<String> = transitions
+        .iter()
+        .filter_map(|claim| {
+            let (rust, text) = crate::vacuity::antecedent(&claim.expr, fixed)?;
+            let name = format!("{}\u{1f}{}", claim.name, text);
+            Some(format!(
+                "            __Transition {{ name: {name:?}.to_string(), holds: Box::new(|__old: &{state}, __s: &{state}| {{ {view} let old = __View::of(__old); {} }}) }},\n",
+                render(&rust)
+            ))
+        })
+        .collect();
+    if guards.is_empty() {
+        return String::new();
+    }
+    format!("    fn transition_antecedents() -> Vec<__Transition<{state}>> {{\n        vec![\n{}        ]\n    }}\n\n", guards.concat())
 }
 
 #[cfg(test)]

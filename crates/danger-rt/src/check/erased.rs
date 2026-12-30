@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use super::audit::{Audited, Cell};
 use super::packed::{Codec, Parts, Reader, Writer};
 use super::rows::Rows;
-use super::{Invariant, LeadsTo, Model, Options, Refinement, Status};
+use super::{Invariant, LeadsTo, Model, Options, Refinement, Status, Transition};
 use crate::claims::Kind;
 use crate::Oracle;
 
@@ -114,6 +114,7 @@ trait Table: Sync {
     fn persistence(&self) -> Vec<Invariant<State>>;
     fn constraints(&self) -> Vec<Invariant<State>>;
     fn antecedents(&self) -> Vec<Invariant<State>>;
+    fn transition_antecedents(&self) -> Vec<Transition<State>>;
     fn leaked(&self, s: &State) -> Option<String>;
     fn step_args(&self, s: &State, pid: usize, next: &State) -> Option<Vec<(String, String)>>;
     fn interchangeable(&self, s: &State) -> Vec<Range<usize>>;
@@ -228,6 +229,16 @@ impl<M: Model<State: 'static>> Table for Of<M> {
 
     fn antecedents(&self) -> Vec<Invariant<State>> {
         predicates(M::antecedents())
+    }
+
+    fn transition_antecedents(&self) -> Vec<Transition<State>> {
+        M::transition_antecedents()
+            .into_iter()
+            .map(|t| Transition {
+                name: t.name,
+                holds: Box::new(move |from: &State, to: &State| (t.holds)(from.get(), to.get())),
+            })
+            .collect()
     }
 
     fn leaked(&self, s: &State) -> Option<String> {
@@ -353,6 +364,10 @@ impl Model for Named {
 
     fn antecedents() -> Vec<Invariant<State>> {
         table().antecedents()
+    }
+
+    fn transition_antecedents() -> Vec<Transition<State>> {
+        table().transition_antecedents()
     }
 
     fn leaked(s: &State) -> Option<String> {

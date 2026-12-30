@@ -470,6 +470,10 @@ pub trait Model {
     fn antecedents() -> Vec<Invariant<Self::State>> {
         Vec::new()
     }
+    /// The guard of each `transition` that is an implication, checked over each explored edge.
+    fn transition_antecedents() -> Vec<Transition<Self::State>> {
+        Vec::new()
+    }
     /// A linear message that can never be received, in a state where no process can move.
     fn leaked(_s: &Self::State) -> Option<String> {
         None
@@ -655,7 +659,11 @@ pub fn check<M: Model>(name: &str, options: Options) {
                         };
                     }
                     let mut found = explorer.found.take();
-                    let (goals, guards): (Vec<_>, Vec<_>) = explorer.witnessed.all(&explorer.antecedents).partition(|(name, _, _)| name.starts_with('\u{1e}'));
+                    let (goals, guards): (Vec<_>, Vec<_>) = explorer
+                        .witnessed
+                        .all(&explorer.antecedents)
+                        .chain(explorer.witnessed.all_transitions(explorer.antecedents.len(), &explorer.transition_antecedents))
+                        .partition(|(name, _, _)| name.starts_with('\u{1e}'));
                     found.untriggered = guards.into_iter().filter(|(_, _, seen)| !seen).map(|(claim, guard, _)| (claim, guard)).collect();
                     words::untriggered(&found.untriggered, explorer.history.len(), found.finished, options.strict_vacuity);
                     words::goals(&goals, explorer.history.len(), found.finished);
@@ -808,7 +816,7 @@ fn settle(
         if let Some(at) = found.broken.iter().position(|c| c.id == id) {
             return found.broken.swap_remove(at);
         }
-        let guard = found.untriggered.iter().find(|(claim, _)| kind == Kind::Invariant && *claim == id).map(|(_, guard)| guard.clone());
+        let guard = found.untriggered.iter().find(|(claim, _)| matches!(kind, Kind::Invariant | Kind::Transition) && *claim == id).map(|(_, guard)| guard.clone());
         let (status, reason, next) = if let (Some(guard), true, true) = (&guard, options.strict_vacuity, found.finished) {
             undecided(
                 format!("its guard `{guard}` held in no state, so it was never put to the test"),
@@ -1024,13 +1032,22 @@ struct Claims<S> {
     properties: Vec<LeadsTo<S>>,
     persistence: Vec<Invariant<S>>,
     antecedents: Vec<Invariant<S>>,
+    transition_antecedents: Vec<Transition<S>>,
     constraints: Vec<Invariant<S>>,
 }
 
 impl<S> Common<S> {
     fn claims<M: Model<State = S>>(&self) -> Option<Claims<S>> {
         let (properties, persistence) = if self.live { (M::properties(), M::persistence()) } else { Default::default() };
-        self.judges.then(|| Claims { invariants: M::invariants(), refinements: M::refinements(), properties, persistence, antecedents: M::antecedents(), constraints: M::constraints() })
+        self.judges.then(|| Claims {
+            invariants: M::invariants(),
+            refinements: M::refinements(),
+            properties,
+            persistence,
+            antecedents: M::antecedents(),
+            transition_antecedents: M::transition_antecedents(),
+            constraints: M::constraints(),
+        })
     }
 
     fn expand<M: Model<State = S>>(&self, claims: Option<&Claims<S>>, room: &mut tree::Room, Sent(mut share): Sent<Share<S>>) -> Sent<Share<S>> {
@@ -1042,6 +1059,7 @@ impl<S> Common<S> {
             properties: &all.properties,
             persistence: &all.persistence,
             antecedents: &all.antecedents,
+            transition_antecedents: &all.transition_antecedents,
             witnessed: &self.witnessed,
         });
         let hand = Hand { rows: Some(rows), symmetry: &self.symmetry, processes: self.processes, raw: self.raw, states: self.states };
@@ -1146,6 +1164,19 @@ impl Witnessed {
         }
     }
 
+    fn ask_transition<S>(&self, offset: usize, transitions: &[Transition<S>], from: &S, to: &S, saw: &mut Vec<usize>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.left.load(Relaxed) == 0 {
+            return;
+        }
+        for (k, guard) in transitions.iter().enumerate() {
+            let idx = offset + k;
+            if !self.seen[idx].load(Relaxed) && !saw.contains(&idx) && matches!(ask("", "", || (guard.holds)(from, to)), Ok(true)) {
+                saw.push(idx);
+            }
+        }
+    }
+
     fn note(&self, saw: &[usize]) {
         use std::sync::atomic::Ordering::Relaxed;
         for &k in saw {
@@ -1162,6 +1193,13 @@ impl Witnessed {
             (claim.to_owned(), text.to_owned(), seen.load(std::sync::atomic::Ordering::Relaxed))
         })
     }
+
+    fn all_transitions<'a, S>(&'a self, offset: usize, transitions: &'a [Transition<S>]) -> impl Iterator<Item = (String, String, bool)> + 'a {
+        transitions.iter().zip(&self.seen[offset..]).map(|(guard, seen)| {
+            let (claim, text) = guard.name.split_once('\u{1f}').unwrap_or((&guard.name, ""));
+            (claim.to_owned(), text.to_owned(), seen.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    }
 }
 
 /// What a thread asks of each step: the invariants, the guards not yet seen and the two sides of the
@@ -1172,6 +1210,7 @@ pub(crate) struct Ask<'a, S> {
     properties: &'a [LeadsTo<S>],
     persistence: &'a [Invariant<S>],
     antecedents: &'a [Invariant<S>],
+    transition_antecedents: &'a [Transition<S>],
     witnessed: &'a Witnessed,
 }
 
@@ -1394,6 +1433,7 @@ fn ran<M: Model>(
     };
     let judged = claims.map(|claims| {
         claims.witnessed.ask(claims.antecedents, &*next, saw);
+        claims.witnessed.ask_transition(claims.antecedents.len(), claims.transition_antecedents, state, &*next, saw);
         judge(claims, state, &next, known.is_none())
     });
     let (next, done) = match next {
@@ -1433,6 +1473,7 @@ struct Explorer<M: Model> {
     processes: usize,
     invariants: Vec<Invariant<M::State>>,
     antecedents: Vec<Invariant<M::State>>,
+    transition_antecedents: Vec<Transition<M::State>>,
     witnessed: Arc<Witnessed>,
     properties: Vec<LeadsTo<M::State>>,
     refinements: Vec<Box<dyn Refinement<M::State>>>,
@@ -1510,7 +1551,8 @@ impl<M: Model> Explorer<M> {
             widths: Widths::default(),
             invariants: M::invariants(),
             antecedents: M::antecedents(),
-            witnessed: Arc::new(Witnessed::new(M::antecedents().len())),
+            transition_antecedents: M::transition_antecedents(),
+            witnessed: Arc::new(Witnessed::new(M::antecedents().len() + M::transition_antecedents().len())),
             properties,
             refinements: M::refinements(),
             persistence,
@@ -1889,6 +1931,9 @@ impl<M: Model> Explorer<M> {
 
     /// Asks every refinement and transition about a step.
     fn ask_refinements(&mut self, state: &M::State, next: &M::State, current: usize, last: LastStep) -> io::Result<()> {
+        let mut saw = Vec::new();
+        self.witnessed.ask_transition(self.antecedents.len(), &self.transition_antecedents, state, next, &mut saw);
+        self.witnessed.note(&saw);
         for k in 0..self.refinements.len() {
             while self.asked_refinements[k] != Asked::Nothing {
                 match self.refined(k, state, next) {

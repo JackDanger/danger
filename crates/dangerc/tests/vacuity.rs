@@ -142,3 +142,103 @@ fn a_spec_proved_by_cases_meets_its_proved_and_unproved_gates_in_prove_and_in_te
     let (code, text) = run(&["test", given, "--brief"]);
     assert_eq!(code, 1, "{text}");
 }
+
+#[test]
+fn forall_and_transition_guards_are_asked_by_check() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vacuity").join("forall_trans");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ft.dg");
+    std::fs::write(
+        &file,
+        r#"
+variant reach;
+shared x: u64 = 0;
+proc w[i in 0..2] {
+    if reach {
+        store x = 99;
+    }
+}
+invariant all_done: forall p in w { !p.done() || x <= 99 };
+transition step_hi: !(old.x == 99) || x == 99;
+"#,
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let (code, text) = run(&["check", path, "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("`step_hi`: its guard `old.x == 99` is false in all"), "{text}");
+    assert!(text.contains("but its guard `old.x == 99` held in none of them"), "{text}");
+    assert!(!text.contains("UNTRIGGERED: `all_done`") && !text.contains("\"`all_done`:"), "{text}");
+
+    let (code, text) = run(&["check", path, "--strict-vacuity", "--json"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains(r#""outcome":"vacuous""#), "{text}");
+
+    let (code, text) = run(&["check", path, "--variant", "reach", "--strict-vacuity", "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(!text.contains("untriggered"), "{text}");
+
+    // Now make the `forall` guard unreachable (no worker ever sets done_flag).
+    let fa_file = dir.join("fa.dg");
+    std::fs::write(
+        &fa_file,
+        r#"
+variant finish;
+shared x: u64 = 0;
+proc w[i in 0..2] {
+    let mut done_flag: bool = false;
+    if finish {
+        done_flag = true;
+    }
+    store x = 1;
+}
+invariant fa_guard: forall p in w { !p.done_flag || x <= 1 };
+"#,
+    )
+    .unwrap();
+    let fa_path = fa_file.to_str().unwrap();
+    let (code, text) = run(&["check", fa_path, "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("`fa_guard`: its guard `exists p in w { p.done_flag }` is false in all"), "{text}");
+    let (code, text) = run(&["check", fa_path, "--strict-vacuity"]);
+    assert_eq!(code, 2, "{text}");
+    let (code, text) = run(&["check", fa_path, "--variant", "finish", "--strict-vacuity", "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(!text.contains("untriggered"), "{text}");
+}
+
+#[test]
+fn danger_prove_flags_unsatisfiable_guards() {
+    if !start::live_z3() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vacuity").join("prove_unsat");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("unsat_guard.dg");
+    std::fs::write(
+        &file,
+        r#"
+shared x: u64 = 0;
+shared y: u64 = 0;
+proc p {
+    if load x < 3 {
+        fetch x += 1;
+    }
+}
+invariant bound: x <= 3;
+invariant dead: !(x > 5) || y == 99;
+invariant live_g: !(x == 0) || y == 0;
+"#,
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let (code, text) = run(&["prove", path]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("UNTRIGGERED: `dead`: its guard `x > 5` is unsatisfiable"), "{text}");
+    assert!(!text.contains("UNTRIGGERED: `live_g`"), "{text}");
+
+    let (code, brief) = run(&["prove", path, "--brief"]);
+    assert_eq!(code, 0, "{brief}");
+    assert!(brief.contains(r#""untriggered":["#) && brief.contains("`dead`: its guard `x > 5` is unsatisfiable"), "{brief}");
+    assert!(!brief.contains("`live_g`"), "{brief}");
+}

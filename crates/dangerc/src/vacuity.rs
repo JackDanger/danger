@@ -91,6 +91,85 @@ fn negated(part: &[Token]) -> String {
     format!("!({text})")
 }
 
+/// Extracts `(domain, var, body)` from either `forall VAR in DOMAIN { BODY }` or the desugared
+/// `(DOMAIN).into_iter().all(|VAR| { BODY })` form that `sugar::quantify` produces.
+fn as_forall(tokens: &[Token]) -> Option<(Tokens, String, Tokens)> {
+    let inner = unwrapped(tokens).unwrap_or(tokens);
+    // Raw form: `forall VAR in DOMAIN { BODY }`
+    if inner.first().is_some_and(|t| t.is("forall"))
+        && inner.get(1).is_some_and(Token::is_ident)
+        && inner.get(2).is_some_and(|t| t.is("in"))
+    {
+        let var = inner[1].text.clone();
+        let mut depth = 0i32;
+        let mut brace = None;
+        for (i, t) in inner.iter().enumerate().skip(3) {
+            match t.text.as_str() {
+                "{" if depth == 0 => {
+                    brace = Some(i);
+                    break;
+                }
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                _ => {}
+            }
+        }
+        let brace = brace?;
+        let close = crate::sugar::matching_close(inner, brace)?;
+        if close == inner.len() - 1 && brace > 3 {
+            return Some((inner[3..brace].to_vec(), var, inner[brace + 1..close].to_vec()));
+        }
+        return None;
+    }
+    // Desugared form: `(DOMAIN).into_iter().all(|VAR| { BODY })`
+    let mut depth = 0i32;
+    let mut dot = None;
+    for (i, t) in inner.iter().enumerate() {
+        match t.text.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "." if depth == 0 => {
+                let tail = &inner[i..];
+                if tail.len() >= 12
+                    && tail[1].is("into_iter")
+                    && tail[2].is("(")
+                    && tail[3].is(")")
+                    && tail[4].is(".")
+                    && tail[5].is("all")
+                    && tail[6].is("(")
+                    && tail[7].is("|")
+                    && tail[8].is_ident()
+                    && tail[9].is("|")
+                    && tail[10].is("{")
+                {
+                    dot = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let dot = dot?;
+    let call_open = dot + 6;
+    let call_close = crate::sugar::matching_close(inner, call_open)?;
+    if call_close != inner.len() - 1 {
+        return None;
+    }
+    let body_open = dot + 10;
+    let body_close = crate::sugar::matching_close(inner, body_open)?;
+    if body_close + 1 != call_close {
+        return None;
+    }
+    let raw_domain = &inner[..dot];
+    let domain = unwrapped(raw_domain).unwrap_or(raw_domain).to_vec();
+    if domain.is_empty() {
+        return None;
+    }
+    let var = inner[dot + 8].text.clone();
+    let body = inner[body_open + 1..body_close].to_vec();
+    Some((domain, var, body))
+}
+
 /// The guard of a claim, as Rust that is true where the claim is put to the test (and wherever a
 /// fixed part of the guard turns the claim off), and as the text to report. None when the claim
 /// is not an implication over the state.
@@ -124,6 +203,33 @@ pub fn antecedent(expr: &[Token], fixed: &BTreeSet<String>) -> Option<(Tokens, S
         rest = last.clone();
     }
     if guards.is_empty() {
+        if let Some((domain, var, body)) = as_forall(&rest) {
+            let mut inner_fixed = fixed.clone();
+            inner_fixed.remove(&var);
+            let (inner_rust, inner_text) = antecedent(&body, &inner_fixed)?;
+            let mut quant = toks("(", line);
+            quant.extend(domain.iter().cloned());
+            quant.extend(toks(&format!(").into_iter().any(|{var}| {{"), line));
+            quant.extend(inner_rust);
+            quant.extend(toks("})", line));
+            let text = format!("exists {var} in {} {{ {inner_text} }}", pretty(&domain));
+            if off.is_empty() {
+                return Some((quant, text));
+            }
+            let mut out = toks("(", line);
+            for (k, g) in off.iter().enumerate() {
+                if k > 0 {
+                    out.extend(toks("||", line));
+                }
+                out.extend(toks("(", line));
+                out.extend(g.iter().cloned());
+                out.extend(toks(")", line));
+            }
+            out.extend(toks("|| (", line));
+            out.extend(quant);
+            out.extend(toks("))", line));
+            return Some((out, text));
+        }
         return None;
     }
     let text = guards.iter().map(|g| negated(g)).collect::<Vec<_>>().join(" && ");
@@ -172,5 +278,27 @@ mod tests {
         let (rust, text) = guard("SCEN != 6 || !ready(w) || ok(w)").unwrap();
         assert_eq!(text, "ready(w)");
         assert_eq!(rust, "((SCEN != 6) || !((! ready(w))))");
+    }
+
+    #[test]
+    fn forall_unwraps_to_exists_in_raw_and_desugared_forms() {
+        let raw = guard("forall p in w { !p.done() || p.x == 1 }").unwrap();
+        assert_eq!(raw.1, "exists p in w { p.done() }");
+        assert_eq!(raw.0, "(w).into_iter().any(| p | { (!((! p.done()))) })");
+
+        let desugared_tokens = crate::sugar::quantify(&crate::lexer::lex("forall p in w { !p.done() || p.x == 1 }").unwrap()).unwrap();
+        let fixed: BTreeSet<String> = ["probe", "SCEN", "N"].into_iter().map(str::to_owned).collect();
+        let (des_rust, des_text) = antecedent(&desugared_tokens, &fixed).unwrap();
+        assert_eq!(des_text, "exists p in w { p.done() }");
+        assert_eq!(pretty(&des_rust), raw.0);
+
+        let nested = guard("forall a in 0..N { forall b in w { !a_ok(a, b) || done(a) } }").unwrap();
+        assert_eq!(nested.1, "exists a in 0 .. N { exists b in w { a_ok(a, b) } }");
+
+        let gated = guard("!probe || forall p in w { !p.done() || p.x == 1 }").unwrap();
+        assert_eq!(gated.1, "exists p in w { p.done() }");
+        assert!(gated.0.starts_with("((! probe) || (("), "{}", gated.0);
+
+        assert!(guard("forall p in w { p.x == 1 }").is_none());
     }
 }

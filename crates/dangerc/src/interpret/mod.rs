@@ -94,7 +94,7 @@ const COUNTS: &str = "\n        danger_rt::check::count_steps();\n";
 /// What [`Interpreted`] does as the checker says, and at the end what only changes how states are kept.
 const KNOWN: &[&str] = &[
     "init", "processes", "process_name", "is_daemon", "is_fair", "is_strong", "is_done", "step", "location", "describe", "invariants", "properties",
-    "refinements", "persistence", "constraints", "antecedents", "leaked", "mir_decides", "stands_apart", "weak_orderings", "interchangeable", "permute",
+    "refinements", "persistence", "constraints", "antecedents", "transition_antecedents", "leaked", "mir_decides", "stands_apart", "weak_orderings", "interchangeable", "permute",
     "process_key", "tells_apart", "snapshots", "rows",
 ];
 
@@ -392,6 +392,14 @@ impl Model for Interpreted {
 
     fn antecedents() -> Vec<Invariant<Value>> {
         invariants("antecedents")
+    }
+
+    fn transition_antecedents() -> Vec<Transition<Value>> {
+        let made = |(name, mut parts): (String, Vec<Value>)| {
+            let closure = parts.remove(0);
+            Transition { name, holds: Box::new(move |a: &Value, b: &Value| holds(&closure, &[a, b])) }
+        };
+        claims("transition_antecedents").into_iter().map(made).collect()
     }
 
     fn interchangeable(s: &Value) -> Vec<std::ops::Range<usize>> {
