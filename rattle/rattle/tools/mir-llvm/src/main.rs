@@ -232,6 +232,7 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     for path in &proof_fact_files {
         module.proof_facts.read_file(path)?;
     }
+    module.proof_facts.verify_program(&program)?;
     if unwinds {
         if verified {
             return Err(format!("--unwind takes MIR from `rattle mir --panic unwind`, not a verdict\n{USAGE}"));

@@ -27,6 +27,7 @@ pub enum ProvedAtomicOrder {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FnProofFacts {
+    pub mir_sha256: Option<String>,
     pub no_overflow: bool,
     pub unreachable_trap: bool,
     pub ret_range: Option<IntRange>,
@@ -41,22 +42,42 @@ pub struct ProofFacts {
 }
 
 impl ProofFacts {
+    /// Computes the canonical lowercase hex SHA-256 digest of a decoded MIR
+    /// function's structure (generics, parameters, return type, locals, entry,
+    /// and body operations).
+    pub fn function_mir_sha256(function: &crate::mir::Function) -> String {
+        crate::sha256::hex_digest(&crate::encode::packed_function(function))
+    }
+
     pub fn read_file(&mut self, path: &str) -> Result<(), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        // Untrusted format 1 files are only summaries. They can name a
-        // different function with the same short name, or assert an
-        // arbitrary ordering without a memory-model proof. Never install
-        // these entries, even if the MIR itself has a valid verdict.
-        let mut candidate = Self::default();
-        candidate.add(path, &text)?;
-        if !candidate.by_id.is_empty() || !candidate.by_name.is_empty() {
-            return Err(format!("{path}: format 1 proof facts are not bound to a checked MIR derivation"));
+        let header = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'));
+        match header {
+            Some("format 1") => {
+                // Untrusted format 1 files are only summaries. They can name a
+                // different function with the same short name, or assert an
+                // arbitrary ordering without a memory-model proof. Never install
+                // these entries, even if the MIR itself has a valid verdict.
+                let mut candidate = Self::default();
+                candidate.add(path, &text)?;
+                if !candidate.by_id.is_empty() || !candidate.by_name.is_empty() {
+                    return Err(format!(
+                        "{path}: format 1 proof facts are not bound to a checked MIR derivation"
+                    ));
+                }
+                Ok(())
+            }
+            Some("format 2") => self.add(path, &text),
+            _ => Err(format!("{path}: expected `format 1` or `format 2` header")),
         }
-        Ok(())
     }
 
     /// Format:
-    ///   format 1
+    ///   format 1 | format 2
+    ///   bind <path_or_name> mir_sha256 <64-hex>        (format 2 required per target)
     ///   no_overflow <path_or_name>
     ///   unreachable_trap <path_or_name>
     ///   ret_range <path_or_name> <lo> <hi_incl> <s|u>
@@ -66,9 +87,13 @@ impl ProofFacts {
     ///   atomic_order <path_or_name> <monotonic|acquire|release|acq_rel>
     pub fn add(&mut self, path: &str, text: &str) -> Result<(), String> {
         let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
-        if lines.next() != Some("format 1") {
-            return Err(format!("{path}: expected `format 1` header"));
-        }
+        let version = match lines.next() {
+            Some("format 1") => 1u8,
+            Some("format 2") => 2u8,
+            _ => return Err(format!("{path}: expected `format 1` or `format 2` header")),
+        };
+        let mut candidate = Self::default();
+        let mut targets: Vec<String> = Vec::new();
         for line in lines {
             let parts: Vec<&str> = line.split_whitespace().collect();
             let Some(&kind) = parts.first() else { continue };
@@ -76,8 +101,30 @@ impl ProofFacts {
                 return Err(format!("{path}: malformed proof fact `{line}`"));
             }
             let target = parts[1];
-            let entry = self.entry_mut(target);
+            if !targets.iter().any(|t| t == target) {
+                targets.push(target.to_string());
+            }
+            let entry = candidate.entry_mut(target);
             match kind {
+                "bind" if parts.len() == 4 && parts[2] == "mir_sha256" => {
+                    if version < 2 {
+                        return Err(format!("{path}: `bind` requires `format 2` in `{line}`"));
+                    }
+                    let digest = parts[3];
+                    if !is_valid_sha256_hex(digest) {
+                        return Err(format!("{path}: invalid mir_sha256 digest `{digest}` in `{line}`"));
+                    }
+                    let digest = digest.to_ascii_lowercase();
+                    if let Some(existing) = &entry.mir_sha256 {
+                        if existing != &digest {
+                            return Err(format!(
+                                "{path}: conflicting mir_sha256 bind for `{target}`"
+                            ));
+                        }
+                    } else {
+                        entry.mir_sha256 = Some(digest);
+                    }
+                }
                 "no_overflow" if parts.len() == 2 => {
                     entry.no_overflow = true;
                 }
@@ -120,7 +167,62 @@ impl ProofFacts {
                 _ => return Err(format!("{path}: unknown proof fact `{line}`")),
             }
         }
+        if version == 2 {
+            for target in &targets {
+                let entry = candidate.entry_ref(target);
+                if entry.is_some_and(|e| e.mir_sha256.is_none()) {
+                    return Err(format!(
+                        "{path}: proof facts for `{target}` are not bound to a mir_sha256 digest"
+                    ));
+                }
+            }
+        }
+        self.merge(path, candidate)
+    }
+
+    fn merge(&mut self, path: &str, other: Self) -> Result<(), String> {
+        for (id, incoming) in &other.by_id {
+            if let Some(existing) = self.by_id.get(id)
+                && let (Some(a), Some(b)) = (&existing.mir_sha256, &incoming.mir_sha256)
+                && a != b
+            {
+                return Err(format!(
+                    "{path}: conflicting mir_sha256 bind for item {id:#x}"
+                ));
+            }
+        }
+        for (name, incoming) in &other.by_name {
+            if let Some(existing) = self.by_name.get(name)
+                && let (Some(a), Some(b)) = (&existing.mir_sha256, &incoming.mir_sha256)
+                && a != b
+            {
+                return Err(format!(
+                    "{path}: conflicting mir_sha256 bind for `{name}`"
+                ));
+            }
+        }
+        for (id, incoming) in other.by_id {
+            merge_fn_facts(self.by_id.entry(id).or_default(), incoming);
+        }
+        for (name, incoming) in other.by_name {
+            merge_fn_facts(self.by_name.entry(name).or_default(), incoming);
+        }
         Ok(())
+    }
+
+    fn entry_ref(&self, target: &str) -> Option<&FnProofFacts> {
+        if target.contains("::") {
+            let segments: Vec<&str> = target.split("::").collect();
+            let id = crate::program::item_id(&segments);
+            self.by_id.get(&id)
+        } else if let Some(hex) = target.strip_prefix("0x") {
+            if let Ok(id) = u64::from_str_radix(hex, 16) {
+                return self.by_id.get(&id);
+            }
+            self.by_name.get(target)
+        } else {
+            self.by_name.get(target)
+        }
     }
 
     fn entry_mut(&mut self, target: &str) -> &mut FnProofFacts {
@@ -145,6 +247,64 @@ impl ProofFacts {
         let short = full_path.rsplit("::").next().unwrap_or(full_path);
         self.by_name.get(short)
     }
+
+    /// Looks up proof facts for `function` and verifies that they carry a
+    /// `mir_sha256` binding matching `function`'s actual decoded MIR digest.
+    /// Returns `Err` if facts exist for this function without a binding or
+    /// with a mismatched digest.
+    pub fn lookup_for_function(
+        &self,
+        id: ItemId,
+        full_path: &str,
+        function: &crate::mir::Function,
+    ) -> Result<Option<&FnProofFacts>, String> {
+        let Some(facts) = self.lookup(id, full_path) else {
+            return Ok(None);
+        };
+        let Some(expected) = facts.mir_sha256.as_deref() else {
+            return Err(format!(
+                "proof facts for `{full_path}` are not bound to a mir_sha256 digest"
+            ));
+        };
+        let actual = Self::function_mir_sha256(function);
+        if actual != expected {
+            return Err(format!(
+                "proof facts for `{full_path}` have mir_sha256 mismatch: expected {expected}, got {actual}"
+            ));
+        }
+        Ok(Some(facts))
+    }
+
+    /// Verifies that every function in `program` that matches an installed
+    /// proof-fact entry satisfies its `mir_sha256` binding.
+    pub fn verify_program(&self, program: &crate::program::Program) -> Result<(), String> {
+        if self.by_id.is_empty() && self.by_name.is_empty() {
+            return Ok(());
+        }
+        for (&id, (full_path, function)) in &program.functions {
+            let _ = self.lookup_for_function(id, full_path, function)?;
+        }
+        Ok(())
+    }
+}
+
+fn merge_fn_facts(dst: &mut FnProofFacts, src: FnProofFacts) {
+    if dst.mir_sha256.is_none() {
+        dst.mir_sha256 = src.mir_sha256;
+    }
+    dst.no_overflow |= src.no_overflow;
+    dst.unreachable_trap |= src.unreachable_trap;
+    if src.ret_range.is_some() {
+        dst.ret_range = src.ret_range;
+    }
+    dst.param_facts.extend(src.param_facts);
+    if src.atomic_order.is_some() {
+        dst.atomic_order = src.atomic_order;
+    }
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn parse_range(path: &str, line: &str, lo: &str, hi: &str, sign: &str) -> Result<IntRange, String> {
@@ -190,6 +350,103 @@ mod tests {
         assert_eq!(f2.param_facts.len(), 2);
         let f3 = facts.lookup(888, "registry::danger_wal_find_frame").unwrap();
         assert_eq!(f3.atomic_order, Some(ProvedAtomicOrder::Monotonic));
+    }
+
+    fn sample_fn() -> crate::mir::Function {
+        use crate::mir::*;
+        Function {
+            generics: Generics::default(),
+            parameters: vec![Ty::Int(IntTy::I32)],
+            result: Ty::Int(IntTy::I32),
+            variables: vec![Ty::Int(IntTy::I32)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Assign(
+                    1,
+                    Rvalue::Binary(
+                        BinaryOp::Add(Mode::Wrapping),
+                        Ty::Int(IntTy::I32),
+                        Operand::Copy(0),
+                        Operand::Constant(Ty::Int(IntTy::I32), 1),
+                    ),
+                ),
+                Statement::Return(Operand::Copy(1)),
+            ],
+        }
+    }
+
+    fn flip_one_bit(hex: &str) -> String {
+        let mut bytes = hex.as_bytes().to_vec();
+        bytes[0] = match bytes[0] {
+            b'0' => b'1',
+            b'1' => b'0',
+            b'2' => b'3',
+            b'3' => b'2',
+            b'4' => b'5',
+            b'5' => b'4',
+            b'6' => b'7',
+            b'7' => b'6',
+            b'8' => b'9',
+            b'9' => b'8',
+            b'a' => b'b',
+            b'b' => b'a',
+            b'c' => b'd',
+            b'd' => b'c',
+            b'e' => b'f',
+            _ => b'e',
+        };
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn format2_requires_bind_and_verifies_mir_sha256() {
+        let f = sample_fn();
+        let digest = ProofFacts::function_mir_sha256(&f);
+        assert_eq!(digest.len(), 64);
+
+        let path = std::env::temp_dir().join(format!("danger-facts-v2-{}.pfacts", std::process::id()));
+
+        // Missing bind line in format 2 must be rejected.
+        std::fs::write(&path, "format 2\nno_overflow app::inc\n").unwrap();
+        let mut facts = ProofFacts::default();
+        let err = facts.read_file(path.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("not bound"), "{err}");
+        assert!(facts.by_id.is_empty() && facts.by_name.is_empty());
+
+        // Matching bind line in format 2 is accepted and verifies against `f`.
+        std::fs::write(
+            &path,
+            format!(
+                "format 2\n\
+                 bind app::inc mir_sha256 {digest}\n\
+                 no_overflow app::inc\n\
+                 ret_range app::inc 1 100 s\n"
+            ),
+        )
+        .unwrap();
+        facts.read_file(path.to_str().unwrap()).unwrap();
+        let id = crate::program::item_id(&["app", "inc"]);
+        let verified = facts.lookup_for_function(id, "app::inc", &f).unwrap().unwrap();
+        assert!(verified.no_overflow);
+        assert_eq!(verified.mir_sha256.as_deref(), Some(digest.as_str()));
+
+        // 1-bit flipped digest must be rejected when verifying against `f`.
+        let flipped = flip_one_bit(&digest);
+        std::fs::write(
+            &path,
+            format!(
+                "format 2\n\
+                 bind app::inc mir_sha256 {flipped}\n\
+                 no_overflow app::inc\n"
+            ),
+        )
+        .unwrap();
+        let mut bad_facts = ProofFacts::default();
+        bad_facts.read_file(path.to_str().unwrap()).unwrap();
+        let err = bad_facts.lookup_for_function(id, "app::inc", &f).unwrap_err();
+        assert!(err.contains("mir_sha256 mismatch"), "{err}");
+
+        std::fs::remove_file(path).unwrap();
     }
 }
 

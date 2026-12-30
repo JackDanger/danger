@@ -943,7 +943,7 @@ impl<'p> Module<'p> {
         let reference_attributes = self.reference_attributes(id, arguments, function, &environment);
         let relaxing = if self.machine == Machine::Weak { weak::relaxing(id) } else { None };
         let relaxed = relaxing == Some(Relaxing::Access) && is_relaxed_atomic(function);
-        let proof_facts = self.proof_facts.lookup(id, fn_path).cloned();
+        let proof_facts = self.proof_facts.lookup_for_function(id, fn_path, function)?.cloned();
         let feature_set = self.feature_set_of(instance, id);
         let mut emitter = FunctionEmitter::new(self, environment.clone(), &signature);
         emitter.reference_attributes = reference_attributes;
@@ -4985,6 +4985,7 @@ mod tests {
                 Statement::Return(Operand::Copy(1)),
             ],
         };
+        let digest = ProofFacts::function_mir_sha256(&f);
         let mut program = Program::load(&[]).unwrap();
         program.functions.insert(42, ("app::proved_inc".into(), f));
         let mut module = Module::new(&program, Target::X86_64);
@@ -4992,11 +4993,14 @@ mod tests {
             .proof_facts
             .add(
                 "test.pfacts",
-                "format 1\n\
-                 no_overflow proved_inc\n\
-                 unreachable_trap proved_inc\n\
-                 param_range proved_inc 0 0 100 s\n\
-                 ret_range proved_inc 1 101 s\n",
+                &format!(
+                    "format 2\n\
+                     bind proved_inc mir_sha256 {digest}\n\
+                     no_overflow proved_inc\n\
+                     unreachable_trap proved_inc\n\
+                     param_range proved_inc 0 0 100 s\n\
+                     ret_range proved_inc 1 101 s\n"
+                ),
             )
             .unwrap();
         let instance = module.instance(42, vec![]);
@@ -5005,6 +5009,100 @@ mod tests {
         assert!(ir.contains("add nsw i32"), "{ir}");
         assert!(ir.contains("call void @llvm.assume(i1"), "{ir}");
         assert!(!ir.contains("@rattle_user_abort"), "{ir}");
+    }
+
+    #[test]
+    fn format2_proof_facts_emit_nuw_and_relaxed_atomics_and_reject_flipped_digest() {
+        let unsigned_add = Function {
+            generics: Generics::default(),
+            parameters: vec![Ty::Int(IntTy::U32)],
+            result: Ty::Int(IntTy::U32),
+            variables: vec![Ty::Int(IntTy::U32)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Assign(
+                    1,
+                    Rvalue::Binary(
+                        BinaryOp::Add(Mode::Wrapping),
+                        Ty::Int(IntTy::U32),
+                        Operand::Copy(0),
+                        Operand::Constant(Ty::Int(IntTy::U32), 1),
+                    ),
+                ),
+                Statement::Return(Operand::Copy(1)),
+            ],
+        };
+        let atomic_read = Function {
+            generics: Generics::default(),
+            parameters: vec![Ty::RawPointer],
+            result: Ty::Int(IntTy::U32),
+            variables: vec![Ty::Int(IntTy::U32)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Assign(
+                    1,
+                    Rvalue::Intrinsic(
+                        Intrinsic::AtomicLoad(Ordering::AcquireRelease, Ty::Int(IntTy::U32)),
+                        vec![Operand::Copy(0)],
+                    ),
+                ),
+                Statement::Return(Operand::Copy(1)),
+            ],
+        };
+        let add_digest = ProofFacts::function_mir_sha256(&unsigned_add);
+        let read_digest = ProofFacts::function_mir_sha256(&atomic_read);
+        let mut program = Program::load(&[]).unwrap();
+        let add_id = crate::program::item_id(&["app", "uinc"]);
+        let read_id = crate::program::item_id(&["app", "aread"]);
+        program.functions.insert(add_id, ("app::uinc".into(), unsigned_add));
+        program.functions.insert(read_id, ("app::aread".into(), atomic_read));
+
+        // Matching format-2 digests emit `nuw`, `range`, and `monotonic` atomic load.
+        let mut module = Module::new(&program, Target::X86_64);
+        module
+            .proof_facts
+            .add(
+                "v2.pfacts",
+                &format!(
+                    "format 2\n\
+                     bind app::uinc mir_sha256 {add_digest}\n\
+                     no_overflow app::uinc\n\
+                     ret_range app::uinc 1 50 u\n\
+                     bind app::aread mir_sha256 {read_digest}\n\
+                     atomic_order app::aread monotonic\n"
+                ),
+            )
+            .unwrap();
+        module.proof_facts.verify_program(&program).unwrap();
+        let add_inst = module.instance(add_id, vec![]);
+        let add_ir = module.instance_text(add_inst, add_id, &[], "@uinc").unwrap();
+        assert!(add_ir.contains("add nuw i32"), "{add_ir}");
+        assert!(add_ir.contains("range(i32 1, 51)"), "{add_ir}");
+        let read_inst = module.instance(read_id, vec![]);
+        let read_ir = module.instance_text(read_inst, read_id, &[], "@aread").unwrap();
+        assert!(read_ir.contains("load atomic i32, ptr") && read_ir.contains("monotonic"), "{read_ir}");
+
+        // 1-bit flipped digest must be rejected by both verify_program and instance_text.
+        let mut flipped = add_digest.into_bytes();
+        flipped[0] = if flipped[0] == b'0' { b'1' } else { b'0' };
+        let flipped = String::from_utf8(flipped).unwrap();
+        let mut bad_module = Module::new(&program, Target::X86_64);
+        bad_module
+            .proof_facts
+            .add(
+                "bad.pfacts",
+                &format!(
+                    "format 2\n\
+                     bind app::uinc mir_sha256 {flipped}\n\
+                     no_overflow app::uinc\n"
+                ),
+            )
+            .unwrap();
+        let err = bad_module.proof_facts.verify_program(&program).unwrap_err();
+        assert!(err.contains("mir_sha256 mismatch"), "{err}");
+        let bad_inst = bad_module.instance(add_id, vec![]);
+        let emit_err = bad_module.instance_text(bad_inst, add_id, &[], "@uinc").unwrap_err();
+        assert!(emit_err.contains("mir_sha256 mismatch"), "{emit_err}");
     }
 
     #[test]

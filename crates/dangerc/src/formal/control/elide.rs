@@ -21,7 +21,7 @@
 mod bounds;
 mod unwrap;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::contracts::{ContractProofMethod, ContractReport, ContractVerdict};
 use crate::ast::{Program, RustItem};
@@ -274,63 +274,171 @@ pub fn emit_proof_facts(program: &Program, report: &ContractReport) -> String {
         if !eligible.contains(name) {
             continue;
         }
-        out.push_str(&format!("no_overflow {name}\n"));
-        out.push_str(&format!("unreachable_trap {name}\n"));
+        emit_fn_proof_facts(&mut out, name, item);
+    }
+    out
+}
 
-        // Extract scalar parameter names/types and return type from item.body tokens.
-        let (params, ret_signed) = parse_fn_sig_types(&item.body);
+/// Format 2 binds each function's proof facts to the canonical 64-hex SHA-256
+/// digest of its decoded MIR function (`mir-llvm`'s `ProofFacts::function_mir_sha256`).
+/// Only functions present in both `eligible_for_elision(program, report)` and
+/// `mir_digests` (with a valid 64-character hex digest) are emitted.
+#[allow(dead_code)]
+pub fn emit_proof_facts_v2(
+    program: &Program,
+    report: &ContractReport,
+    mir_digests: &BTreeMap<String, String>,
+) -> String {
+    let eligible = eligible_for_elision(program, report);
+    let mut out = String::from("format 2\n");
+    if eligible.is_empty() || mir_digests.is_empty() {
+        return out;
+    }
+    for item in program.contracted_fns() {
+        let Some(name) = item.name.as_deref() else { continue };
+        if !eligible.contains(name) {
+            continue;
+        }
+        let Some((bound_target, digest)) = resolve_mir_digest(name, mir_digests) else {
+            continue;
+        };
+        out.push_str(&format!("bind {bound_target} mir_sha256 {digest}\n"));
+        emit_fn_proof_facts(&mut out, &bound_target, item);
+    }
+    out
+}
 
-        // Extract parameter range / nonzero / pow2 facts from `#[requires]`.
-        for (p_idx, (p_name, p_signed)) in params.iter().enumerate() {
-            let mut lo: Option<i128> = None;
-            let mut hi: Option<i128> = None;
-            let mut nonzero = false;
-            let mut pow2 = false;
-            for req in &item.contract.requires {
-                let text = render_tokens(&req.expr);
-                if text.contains(&format!("({p_name} & ({p_name} - 1)) == 0"))
-                    || text.contains(&format!("{p_name} & ({p_name} - 1) == 0"))
-                {
-                    pow2 = true;
-                }
-                for conj in text.split("&&") {
-                    extract_var_bound(conj.trim(), p_name, &mut lo, &mut hi, &mut nonzero);
-                }
+/// Upgrades a format-1 `.pfacts` document to `format 2` by binding every target
+/// that has a valid 64-hex SHA-256 entry in `mir_digests`. Facts for targets
+/// without a matching digest are omitted so the result is always fully bound.
+#[allow(dead_code)]
+pub fn bind_proof_facts_v2(
+    pfacts_text: &str,
+    mir_digests: &BTreeMap<String, String>,
+) -> String {
+    let mut out = String::from("format 2\n");
+    let mut bound = BTreeSet::new();
+    for raw in pfacts_text.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line == "format 1"
+            || line == "format 2"
+        {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 || parts[0] == "bind" {
+            continue;
+        }
+        let Some((bound_target, digest)) = resolve_mir_digest(parts[1], mir_digests) else {
+            continue;
+        };
+        if bound.insert(bound_target.clone()) {
+            out.push_str(&format!("bind {bound_target} mir_sha256 {digest}\n"));
+        }
+        out.push_str(parts[0]);
+        out.push(' ');
+        out.push_str(&bound_target);
+        for arg in &parts[2..] {
+            out.push(' ');
+            out.push_str(arg);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Returns true iff `text` has a `format 2` `.pfacts` header (skipping blank
+/// lines and `#` comments).
+pub fn is_format2_pfacts(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        == Some("format 2")
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_mir_digest(
+    target: &str,
+    mir_digests: &BTreeMap<String, String>,
+) -> Option<(String, String)> {
+    if let Some(digest) = mir_digests.get(target) {
+        if is_sha256_hex(digest) {
+            return Some((target.to_owned(), digest.to_ascii_lowercase()));
+        }
+        return None;
+    }
+    let short = target.rsplit("::").next().unwrap_or(target);
+    let mut matches = mir_digests
+        .iter()
+        .filter(|(k, v)| k.rsplit("::").next() == Some(short) && is_sha256_hex(v));
+    let (full_key, digest) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some((full_key.clone(), digest.to_ascii_lowercase()))
+}
+
+fn emit_fn_proof_facts(out: &mut String, name: &str, item: &RustItem) {
+    out.push_str(&format!("no_overflow {name}\n"));
+    out.push_str(&format!("unreachable_trap {name}\n"));
+
+    // Extract scalar parameter names/types and return type from item.body tokens.
+    let (params, ret_signed) = parse_fn_sig_types(&item.body);
+
+    // Extract parameter range / nonzero / pow2 facts from `#[requires]`.
+    for (p_idx, (p_name, p_signed)) in params.iter().enumerate() {
+        let mut lo: Option<i128> = None;
+        let mut hi: Option<i128> = None;
+        let mut nonzero = false;
+        let mut pow2 = false;
+        for req in &item.contract.requires {
+            let text = render_tokens(&req.expr);
+            if text.contains(&format!("({p_name} & ({p_name} - 1)) == 0"))
+                || text.contains(&format!("{p_name} & ({p_name} - 1) == 0"))
+            {
+                pow2 = true;
             }
-            if pow2 {
-                out.push_str(&format!("param_pow2 {name} {p_idx}\n"));
-            }
-            if nonzero {
-                out.push_str(&format!("param_nonzero {name} {p_idx}\n"));
-            }
-            if let (Some(l), Some(h)) = (lo, hi) {
-                if l <= h {
-                    let s = if *p_signed { 's' } else { 'u' };
-                    out.push_str(&format!("param_range {name} {p_idx} {l} {h} {s}\n"));
-                }
+            for conj in text.split("&&") {
+                extract_var_bound(conj.trim(), p_name, &mut lo, &mut hi, &mut nonzero);
             }
         }
-
-        // Extract return value range from `#[ensures]`.
-        if let Some(signed) = ret_signed {
-            let mut lo: Option<i128> = if signed { None } else { Some(0) };
-            let mut hi: Option<i128> = None;
-            let mut _nz = false;
-            for ens in &item.contract.ensures {
-                let text = render_tokens(&ens.expr);
-                for conj in text.split("&&") {
-                    extract_var_bound(conj.trim(), &ens.ret, &mut lo, &mut hi, &mut _nz);
-                }
-            }
-            if let (Some(l), Some(h)) = (lo, hi) {
-                if l <= h {
-                    let s = if signed { 's' } else { 'u' };
-                    out.push_str(&format!("ret_range {name} {l} {h} {s}\n"));
-                }
+        if pow2 {
+            out.push_str(&format!("param_pow2 {name} {p_idx}\n"));
+        }
+        if nonzero {
+            out.push_str(&format!("param_nonzero {name} {p_idx}\n"));
+        }
+        if let (Some(l), Some(h)) = (lo, hi) {
+            if l <= h {
+                let s = if *p_signed { 's' } else { 'u' };
+                out.push_str(&format!("param_range {name} {p_idx} {l} {h} {s}\n"));
             }
         }
     }
-    out
+
+    // Extract return value range from `#[ensures]`.
+    if let Some(signed) = ret_signed {
+        let mut lo: Option<i128> = if signed { None } else { Some(0) };
+        let mut hi: Option<i128> = None;
+        let mut _nz = false;
+        for ens in &item.contract.ensures {
+            let text = render_tokens(&ens.expr);
+            for conj in text.split("&&") {
+                extract_var_bound(conj.trim(), &ens.ret, &mut lo, &mut hi, &mut _nz);
+            }
+        }
+        if let (Some(l), Some(h)) = (lo, hi) {
+            if l <= h {
+                let s = if signed { 's' } else { 'u' };
+                out.push_str(&format!("ret_range {name} {l} {h} {s}\n"));
+            }
+        }
+    }
 }
 
 fn render_tokens(tokens: &[crate::lexer::Token]) -> String {
@@ -1457,5 +1565,40 @@ pub fn bump(x: u8) -> u16 {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&rlib);
         assert!(status.success(), "elided Rust must compile cleanly:\n{}", res.source);
+    }
+
+    #[test]
+    fn emit_proof_facts_v2_binds_mir_sha256_and_skips_unbound() {
+        let src = r#"
+#[ensures(|r| r == (x as u16) + 1)]
+pub fn bump(x: u8) -> u16 {
+    (x as u16) + 1
+}
+
+#[ensures(|r| r == (x as u16) + 2)]
+pub fn other(x: u8) -> u16 {
+    (x as u16) + 2
+}
+"#;
+        let prog = parse_prog(src);
+        let report = contracts::verify("v2_test", &prog, &[]);
+        let digest = "a".repeat(64);
+        let mut digests = BTreeMap::new();
+        digests.insert("app::bump".to_owned(), digest.clone());
+        digests.insert("app::other".to_owned(), "not-a-sha256".to_owned());
+
+        let v2 = emit_proof_facts_v2(&prog, &report, &digests);
+        assert!(is_format2_pfacts(&v2), "{v2}");
+        assert!(v2.contains(&format!("bind app::bump mir_sha256 {digest}\n")), "{v2}");
+        assert!(v2.contains("no_overflow app::bump\n"), "{v2}");
+        assert!(!v2.contains("other"), "invalid digest must not be bound: {v2}");
+
+        let v1 = emit_proof_facts(&prog, &report);
+        assert!(!is_format2_pfacts(&v1), "{v1}");
+        let upgraded = bind_proof_facts_v2(&v1, &digests);
+        assert!(is_format2_pfacts(&upgraded), "{upgraded}");
+        assert!(upgraded.contains(&format!("bind app::bump mir_sha256 {digest}\n")), "{upgraded}");
+        assert!(upgraded.contains("no_overflow app::bump\n"), "{upgraded}");
+        assert!(!upgraded.contains("other"), "{upgraded}");
     }
 }

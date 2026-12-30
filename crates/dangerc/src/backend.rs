@@ -521,11 +521,33 @@ impl Build<'_> {
             _ => String::new(),
         };
         let lib = if library { " --lib" } else { "" };
+        let mut proof_facts_flags = String::new();
+        if self.backend == Backend::Llvm && !self.verdict && !library {
+            if let Some(resolved) = crate::daemon::resolve_proof_facts(Some(self.source)) {
+                for (idx, raw) in resolved.split(':').enumerate() {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(trimmed) else {
+                        continue;
+                    };
+                    if !crate::formal::control::elide::is_format2_pfacts(&text) {
+                        continue;
+                    }
+                    let encoded = base64_encode(text.as_bytes());
+                    script.push_str(&format!(
+                        "base64 -d > \"$dir/proof-{idx}.pfacts\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"
+                    ));
+                    proof_facts_flags.push_str(&format!(" --proof-facts \"$dir/proof-{idx}.pfacts\""));
+                }
+            }
+        }
         script += &if self.verdict {
             format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n")
         } else {
             format!(
-                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{panic}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n",
+                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{panic}{proof_facts_flags}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n",
                 backend = self.backend.name(),
                 target = self.target.name(),
                 panic = if self.unwinds() && !library { " --panic-unwind" } else { "" },
@@ -1182,5 +1204,51 @@ mod tests {
         assert!(mac.contains("not a target triple") && mac.contains("--target aarch64"), "{mac}");
         let linux = Target::parse("x86_64-unknown-linux-gnu").unwrap_err();
         assert!(linux.contains("not a target triple") && linux.contains("--target x86_64"), "{linux}");
+    }
+
+    #[test]
+    fn llvm_remote_build_forwards_only_format2_proof_facts() {
+        let dir = std::env::temp_dir().join(format!("danger-backend-pfacts2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.rs");
+        let out = dir.join("sample");
+        std::fs::write(&src, "fn main() {}\n").unwrap();
+        let build = Build {
+            source: &src,
+            project_root: None,
+            crate_name: "sample",
+            output: &out,
+            backend: Backend::Llvm,
+            target: Target::X86_64,
+            release: true,
+            target_cpu: None,
+            verdict: false,
+            draft: false,
+            rustc: Path::new("rustc"),
+            variants: &[],
+        };
+
+        // Format 1 sibling `.pfacts` must NOT be forwarded to `mir-llvm --proof-facts`.
+        let pfacts = dir.join("sample.rs.pfacts");
+        std::fs::write(&pfacts, "format 1\nno_overflow main\n").unwrap();
+        let remote_v1 = build.remote_build("2021", false).unwrap();
+        let invoke_v1 = remote_v1.script.lines().last().unwrap();
+        assert!(!invoke_v1.contains("--proof-facts"), "{invoke_v1}");
+
+        // Format 2 sibling `.pfacts` IS staged and forwarded via `--proof-facts`.
+        let digest = "a".repeat(64);
+        std::fs::write(
+            &pfacts,
+            format!("format 2\nbind sample::main mir_sha256 {digest}\nno_overflow sample::main\n"),
+        )
+        .unwrap();
+        let remote_v2 = build.remote_build("2021", false).unwrap();
+        let invoke_v2 = remote_v2.script.lines().last().unwrap();
+        assert!(
+            invoke_v2.contains("--proof-facts \"$dir/proof-0.pfacts\""),
+            "{invoke_v2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
