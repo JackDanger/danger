@@ -73,6 +73,16 @@ fn a_comparison_of_what_a_lock_protects_is_moved_by_one() {
     assert_eq!(code, 0, "{line} leaves {text}");
 }
 
+/// The break of a comparison in a claim turns the whole comparison, an `if` on its right included.
+#[test]
+fn a_claim_that_compares_with_an_if_expression_is_audited() {
+    let suite = Suite::new("if");
+    let model = format!("{COUNTER}param WIDE: u64 = 1;\ninvariant capped: count <= if WIDE == 1 {{ 2 }} else if WIDE == 2 {{ 4 }} else {{ 6 }};\nexpect [] => pass;\n");
+    let (code, text) = suite.audit(&model, &[]);
+    assert!(code == 0 || code == 2, "{text}");
+    assert!(text.contains("RESULT:") && !text.contains("does not compile"), "{text}");
+}
+
 #[test]
 fn a_comparison_kept_in_a_local_is_moved_by_one() {
     let suite = Suite::new("kept");

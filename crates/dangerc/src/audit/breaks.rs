@@ -214,8 +214,40 @@ fn sides(tokens: &[Token], at: usize) -> (std::ops::Range<usize>, std::ops::Rang
     };
     let (open, close) = (["(", "[", "{"], [")", "]", "}"]);
     let left = edge(&mut (0..at).rev(), close, open);
-    let right = edge(&mut (at + 1..tokens.len()), open, close);
+    // `x <= if c { a } else { b }`: the right side is the whole `if` or `match`, which `stops` would cut.
+    let right = branches_end(tokens, at + 1).unwrap_or_else(|| edge(&mut (at + 1..tokens.len()), open, close));
     (left..at, at + 1..right + 1)
+}
+
+/// The last token of the `if .. { .. } else ..` or `match .. { .. }` that starts at `start`.
+fn branches_end(tokens: &[Token], start: usize) -> Option<usize> {
+    let first = tokens.get(start)?;
+    if !first.is("if") && !first.is("match") {
+        return None;
+    }
+    // The block after the condition or scrutinee: the first `{` outside brackets.
+    let body = |from: usize| {
+        let mut depth = 0i32;
+        for i in from..tokens.len() {
+            match tokens[i].text.as_str() {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth -= 1,
+                "{" if depth == 0 => return Some(i),
+                _ => {}
+            }
+        }
+        None
+    };
+    let mut end = crate::rename::group_end(tokens, body(start + 1)?) - 1;
+    while first.is("if") && tokens.get(end + 1).is_some_and(|t| t.is("else")) {
+        let next = end + 2;
+        let open = if tokens.get(next).is_some_and(|t| t.is("if")) { body(next + 1)? } else { next };
+        if !tokens.get(open).is_some_and(|t| t.is("{")) {
+            return None;
+        }
+        end = crate::rename::group_end(tokens, open) - 1;
+    }
+    Some(end)
 }
 
 /// The bars around the parameters of closures. Any other is an operator.
