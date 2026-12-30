@@ -1,6 +1,5 @@
 use crate::mir::*;
 use crate::terms::{Concrete, Node, Terms};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 const MAX_TYPE_BYTES: u64 = i64::MAX as u64;
@@ -456,20 +455,24 @@ fn arrange(variants: &mut [Variant]) -> Option<Plan> {
 }
 
 pub struct Layouts {
-    memo: HashMap<Concrete, Rc<Layout>>,
+    memo: Vec<Option<Rc<Layout>>>,
 }
 
 impl Layouts {
     pub fn new() -> Self {
-        Layouts { memo: HashMap::new() }
+        Layouts { memo: Vec::new() }
     }
 
     pub fn of(&mut self, terms: &mut Terms, ty: Concrete) -> Result<Rc<Layout>, String> {
-        if let Some(found) = self.memo.get(&ty) {
+        let idx = ty as usize;
+        if let Some(Some(found)) = self.memo.get(idx) {
             return Ok(found.clone());
         }
         let layout = Rc::new(self.compute(terms, ty)?);
-        self.memo.insert(ty, layout.clone());
+        if idx >= self.memo.len() {
+            self.memo.resize(idx + 1, None);
+        }
+        self.memo[idx] = Some(layout.clone());
         Ok(layout)
     }
 

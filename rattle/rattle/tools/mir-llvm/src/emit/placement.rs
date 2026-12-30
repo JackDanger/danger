@@ -19,6 +19,9 @@ impl<'p> Module<'p> {
         let instance = InstanceId(self.instance_list.len());
         self.instance_list.push((id, key.1.clone()));
         self.placement.inherited.insert(instance.0, set);
+        let name = self.compute_instance_name(instance);
+        self.instance_names.push(name);
+        self.instance_signatures.push(None);
         self.placement.featured.insert(key, instance);
         self.queue.push_back(instance);
         instance

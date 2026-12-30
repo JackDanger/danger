@@ -8,6 +8,7 @@ mod tables;
 
 use crate::features::Features;
 use crate::foreign::{Foreign, ForeignCall, Role};
+use crate::fx::{FxHashMap, FxHashSet};
 use crate::hints::Hints;
 use crate::proofs::{FnProofFacts, IntRange, ParamFact, ProofFacts, ProvedAtomicOrder};
 use crate::layout::{Layout, Layouts, Shape, Tagging};
@@ -321,31 +322,37 @@ pub struct Module<'p> {
     pub foreign: Option<Foreign>,
     extern_symbols: BTreeSet<String>,
     extern_globals: BTreeSet<String>,
-    frozen: HashMap<Concrete, bool>,
+    frozen: Vec<u8>,
     pub layouts: Layouts,
     program: &'p Program,
     target: Target,
-    instances: HashMap<(ItemId, Vec<Concrete>), InstanceId>,
+    instances: FxHashMap<(ItemId, Vec<Concrete>), InstanceId>,
     instance_list: Vec<(ItemId, Vec<Concrete>)>,
+    instance_names: Vec<String>,
+    instance_signatures: Vec<Option<Rc<Signature>>>,
     queue: VecDeque<InstanceId>,
-    function_texts: BTreeMap<usize, String>,
+    function_texts: Vec<String>,
     tables_seen_by_openers: BTreeMap<usize, usize>,
     statics: BTreeMap<ItemId, String>,
     static_queue: VecDeque<ItemId>,
     globals: String,
     loop_metadata: usize,
     tables: BTreeMap<Concrete, String>,
-    identity_tables: HashMap<Concrete, Concrete>,
+    table_list: Vec<Concrete>,
+    tables_by_trait: FxHashMap<ItemId, Vec<Concrete>>,
+    identity_tables: FxHashMap<Concrete, Concrete>,
     dispatchers: BTreeMap<DispatchKey, (String, BTreeSet<Concrete>)>,
+    dispatcher_tested: FxHashMap<DispatchKey, usize>,
     part_queries: BTreeSet<(u32, bool)>,
     part_tables: BTreeSet<u32>,
-    /// The traits whose tables a `WithWitness` tells apart by number.
+    part_tables_tested: FxHashMap<u32, usize>,
     opened_traits: BTreeSet<ItemId>,
     columns: tables::Columns,
-    witness_requirements: HashMap<ItemId, Vec<WitnessRequirement>>,
+    witness_requirements: FxHashMap<ItemId, Vec<WitnessRequirement>>,
     thread_locals: BTreeMap<ItemId, u64>,
     thread_local_size: u64,
     declarations: BTreeSet<String>,
+    declared_aborts: FxHashSet<String>,
     pub failures: Vec<String>,
     /// A library's C entries: each symbol with the instance it names.
     exports: Vec<(String, InstanceId)>,
@@ -368,33 +375,39 @@ impl<'p> Module<'p> {
             foreign: None,
             extern_symbols: BTreeSet::new(),
             extern_globals: BTreeSet::new(),
-            frozen: HashMap::new(),
+            frozen: Vec::new(),
             layouts: Layouts::new(),
             program,
             target,
             target_triple: None,
             target_datalayout: None,
-            instances: HashMap::new(),
+            instances: FxHashMap::default(),
             instance_list: Vec::new(),
+            instance_names: Vec::new(),
+            instance_signatures: Vec::new(),
             queue: VecDeque::new(),
-            function_texts: BTreeMap::new(),
+            function_texts: Vec::new(),
             tables_seen_by_openers: BTreeMap::new(),
             statics: BTreeMap::new(),
             static_queue: VecDeque::new(),
-            // Reserve the first two metadata IDs for edges into a direct trap.
             globals: "!0 = !{!\"branch_weights\", i32 1, i32 2000}\n!1 = !{!\"branch_weights\", i32 2000, i32 1}\n!2 = !{}\n".to_string(),
             loop_metadata: 3,
             tables: BTreeMap::new(),
-            identity_tables: HashMap::new(),
+            table_list: Vec::new(),
+            tables_by_trait: FxHashMap::default(),
+            identity_tables: FxHashMap::default(),
             dispatchers: BTreeMap::new(),
+            dispatcher_tested: FxHashMap::default(),
             part_queries: BTreeSet::new(),
             part_tables: BTreeSet::new(),
+            part_tables_tested: FxHashMap::default(),
             opened_traits: BTreeSet::new(),
             columns: tables::Columns::default(),
-            witness_requirements: HashMap::new(),
+            witness_requirements: FxHashMap::default(),
             thread_locals: BTreeMap::new(),
             thread_local_size: 0,
             declarations: BTreeSet::new(),
+            declared_aborts: FxHashSet::default(),
             failures: Vec::new(),
             exports: Vec::new(),
             intrinsic_fallbacks: Vec::new(),
@@ -406,7 +419,9 @@ impl<'p> Module<'p> {
     }
 
     fn declare(&mut self, line: &str) {
-        self.declarations.insert(line.to_string());
+        if !self.declarations.contains(line) {
+            self.declarations.insert(line.to_string());
+        }
     }
 
     fn runtime_thread_local_bytes(&self) -> u64 {
@@ -441,7 +456,10 @@ impl<'p> Module<'p> {
     /// returns or unwinds, and marking it `cold` tells LLVM's branch-probability, block-placement,
     /// and inliner passes to keep panic/abort paths out of hot loops.
     fn declare_abort(&mut self, routine: &str) {
-        self.declare(&format!("declare void {routine}() cold noreturn nounwind"));
+        if !self.declared_aborts.contains(routine) {
+            self.declared_aborts.insert(routine.to_string());
+            self.declare(&format!("declare void {routine}() cold noreturn nounwind"));
+        }
     }
 
     fn instance(&mut self, id: ItemId, arguments: Vec<Concrete>) -> InstanceId {
@@ -451,6 +469,9 @@ impl<'p> Module<'p> {
         }
         let instance = InstanceId(self.instance_list.len());
         self.instance_list.push(key.clone());
+        let name = self.compute_instance_name(instance);
+        self.instance_names.push(name);
+        self.instance_signatures.push(None);
         self.instances.insert(key, instance);
         self.queue.push_back(instance);
         instance
@@ -462,7 +483,7 @@ impl<'p> Module<'p> {
             && self.program.functions.get(&id).is_some_and(|(name, _)| name == path)
     }
 
-    fn instance_name(&self, instance: InstanceId) -> String {
+    pub(super) fn compute_instance_name(&self, instance: InstanceId) -> String {
         let (id, arguments) = &self.instance_list[instance.0];
         let name = self.program.functions.get(id).map(|(n, _)| n.as_str()).unwrap_or("?");
         let mut h = 0xcbf29ce484222325u64 ^ *id;
@@ -483,6 +504,23 @@ impl<'p> Module<'p> {
             let shown: String = shown.chars().take(80).collect();
             format!("@\"{name}<{shown}>#{h:016x}\"")
         }
+    }
+
+    fn instance_name(&self, instance: InstanceId) -> String {
+        self.instance_names[instance.0].clone()
+    }
+
+    fn instance_signature(&mut self, instance: InstanceId) -> Result<Rc<Signature>> {
+        if let Some(sig) = &self.instance_signatures[instance.0] {
+            return Ok(sig.clone());
+        }
+        let (id, arguments) = self.instance_list[instance.0].clone();
+        let program = self.program;
+        let (_, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
+        let environment = self.terms.instantiate(&function.generics, &arguments);
+        let sig = Rc::new(self.signature(&environment, function)?);
+        self.instance_signatures[instance.0] = Some(sig.clone());
+        Ok(sig)
     }
 
     fn signature(&mut self, environment: &Environment, function: &Function) -> Result<Signature> {
@@ -588,10 +626,16 @@ impl<'p> Module<'p> {
 
     /// Whether a value of this type holds no `UnsafeCell` outside its pointers, as Rust's `Freeze`.
     fn is_frozen(&mut self, ty: Concrete) -> Result<bool> {
-        if let Some(&known) = self.frozen.get(&ty) {
-            return Ok(known);
+        let idx = ty as usize;
+        if let Some(&state) = self.frozen.get(idx)
+            && state != 0
+        {
+            return Ok(state == 2);
         }
-        self.frozen.insert(ty, true);
+        if idx >= self.frozen.len() {
+            self.frozen.resize(idx + 1, 0);
+        }
+        self.frozen[idx] = 2;
         let frozen = match self.terms.node(ty).clone() {
             Node::Named(id, _) if self.program.types.get(&id).is_some_and(|(name, _)| name == UNSAFE_CELL) => false,
             Node::Array(element, _) | Node::Simd(element, _) | Node::MaybeUninit(element) => self.is_frozen(element)?,
@@ -609,7 +653,7 @@ impl<'p> Module<'p> {
             }
             _ => true,
         };
-        self.frozen.insert(ty, frozen);
+        self.frozen[idx] = if frozen { 2 } else { 1 };
         Ok(frozen)
     }
 
@@ -672,16 +716,9 @@ impl<'p> Module<'p> {
         self.emit_module(Some(&main_name), &ctors)
     }
 
-    pub fn emit_program_sharded(
-        &mut self,
-        main: ItemId,
-        shard_dir: &std::path::Path,
-        num_shards: usize,
-        copies: bool,
-        cache: Option<&crate::shard::ShardCache<'_>>,
-    ) -> Result<()> {
+    pub fn emit_program_sharder(&mut self, main: ItemId) -> Result<crate::shard::Sharder> {
         let (main_name, ctors) = self.prepare_program(main);
-        self.emit_module_sharded(Some(&main_name), &ctors, shard_dir, num_shards, copies, cache)
+        self.emit_module_sharder(Some(&main_name), &ctors)
     }
 
     fn prepare_library(&mut self, crate_name: &str) {
@@ -712,16 +749,9 @@ impl<'p> Module<'p> {
         self.emit_module(None, &[])
     }
 
-    pub fn emit_library_sharded(
-        &mut self,
-        crate_name: &str,
-        shard_dir: &std::path::Path,
-        num_shards: usize,
-        copies: bool,
-        cache: Option<&crate::shard::ShardCache<'_>>,
-    ) -> Result<()> {
+    pub fn emit_library_sharder(&mut self, crate_name: &str) -> Result<crate::shard::Sharder> {
         self.prepare_library(crate_name);
-        self.emit_module_sharded(None, &[], shard_dir, num_shards, copies, cache)
+        self.emit_module_sharder(None, &[])
     }
 
     fn emit_module(&mut self, main_name: Option<&str>, ctors: &[String]) -> Result<String> {
@@ -733,15 +763,7 @@ impl<'p> Module<'p> {
         Ok(out)
     }
 
-    fn emit_module_sharded(
-        &mut self,
-        main_name: Option<&str>,
-        ctors: &[String],
-        shard_dir: &std::path::Path,
-        num_shards: usize,
-        copies: bool,
-        cache: Option<&crate::shard::ShardCache<'_>>,
-    ) -> Result<()> {
+    fn emit_module_sharder(&mut self, main_name: Option<&str>, ctors: &[String]) -> Result<crate::shard::Sharder> {
         let t0 = std::time::Instant::now();
         let mut sharder = crate::shard::Sharder::new();
         self.emit_module_chunks_into(main_name, ctors, |chunk| match chunk {
@@ -749,7 +771,7 @@ impl<'p> Module<'p> {
             ModuleChunk::Defined(s) => sharder.push_defined_function(s),
         })?;
         eprintln!("mir-llvm: emit+classify {:.1}s", t0.elapsed().as_secs_f64());
-        sharder.write_to(shard_dir, num_shards, copies, cache)
+        Ok(sharder)
     }
 
     fn emit_module_chunks_into(
@@ -909,8 +931,10 @@ impl<'p> Module<'p> {
                 sink(ModuleChunk::Defined(text));
             }
         }
-        for text in std::mem::take(&mut self.function_texts).into_values() {
-            sink(ModuleChunk::Defined(text));
+        for text in std::mem::take(&mut self.function_texts) {
+            if !text.is_empty() {
+                sink(ModuleChunk::Defined(text));
+            }
         }
         for line in &self.declarations {
             sink(ModuleChunk::Text(line));
@@ -948,7 +972,10 @@ impl<'p> Module<'p> {
                 self.stub_text(id, &arguments, &name).unwrap_or_default()
             }
         };
-        self.function_texts.insert(instance.0, text);
+        if instance.0 >= self.function_texts.len() {
+            self.function_texts.resize_with(instance.0 + 1, String::new);
+        }
+        self.function_texts[instance.0] = text;
     }
 
     fn stub_text(&mut self, id: ItemId, arguments: &[Concrete], name: &str) -> Result<String> {
@@ -971,7 +998,13 @@ impl<'p> Module<'p> {
         let program = self.program;
         let (fn_path, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
         let environment = self.terms.instantiate(&function.generics, arguments);
-        let signature = self.signature(&environment, function)?;
+        let signature = if let Some(sig) = &self.instance_signatures[instance.0] {
+            sig.clone()
+        } else {
+            let sig = Rc::new(self.signature(&environment, function)?);
+            self.instance_signatures[instance.0] = Some(sig.clone());
+            sig
+        };
         if self.machine == Machine::AcquireRelease && id == crate::program::item_id(&FENCE) {
             return self.fence_text(name, id, &environment, function, &signature);
         }
@@ -1256,17 +1289,20 @@ impl<'p> Module<'p> {
 
     fn close_part_tables(&mut self) {
         loop {
-            let before = self.tables.len();
+            let before = self.table_list.len();
             let parts: Vec<u32> = self.part_tables.iter().copied().collect();
-            let tables: Vec<Concrete> = self.tables.keys().copied().collect();
             for part in parts {
-                for &witness in &tables {
+                let start = self.part_tables_tested.get(&part).copied().unwrap_or(0);
+                let end = self.table_list.len();
+                for idx in start..end {
+                    let witness = self.table_list[idx];
                     if let Ok(part_witness) = self.terms.part(witness, part) {
                         self.table_for(part_witness);
                     }
                 }
+                self.part_tables_tested.insert(part, end);
             }
-            if self.tables.len() == before {
+            if self.table_list.len() == before {
                 return;
             }
         }
@@ -1302,6 +1338,13 @@ impl<'p> Module<'p> {
         }
     }
 
+    fn register_table(&mut self, witness: Concrete) {
+        self.table_list.push(witness);
+        for trait_id in self.terms.reachable_traits(witness) {
+            self.tables_by_trait.entry(trait_id).or_default().push(witness);
+        }
+    }
+
     fn table_for(&mut self, witness: Concrete) -> String {
         if let Some(ty) = self.identity_type(witness) {
             if let Some(&canonical) = self.identity_tables.get(&ty) {
@@ -1312,6 +1355,7 @@ impl<'p> Module<'p> {
             let name = format!("@\"table.identity.{h:016x}:{shown}\"");
             self.tables.insert(witness, name.clone());
             self.identity_tables.insert(ty, witness);
+            self.register_table(witness);
             return name;
         }
         if let Some(name) = self.tables.get(&witness) {
@@ -1321,6 +1365,7 @@ impl<'p> Module<'p> {
         let shown: String = self.terms.describe(witness).replace('"', "'").chars().take(100).collect();
         let name = format!("@\"table.{h:016x}:{shown}\"");
         self.tables.insert(witness, name.clone());
+        self.register_table(witness);
         name
     }
 
@@ -1508,26 +1553,73 @@ impl<'p> Module<'p> {
 
     fn refresh_dispatchers(&mut self) -> Result<bool> {
         let mut changed = false;
+        let debug = std::env::var_os("MIR_LLVM_DEBUG").is_some();
         let keys: Vec<DispatchKey> = self.dispatchers.keys().cloned().collect();
-        let tables: Vec<Concrete> = self.tables.keys().copied().collect();
         for key in keys {
-            for &witness in &tables {
+            let start = self.dispatcher_tested.get(&key).copied().unwrap_or(0);
+            let mut candidates: Vec<Concrete> = if key.part.is_none() && !debug {
+                match self.tables_by_trait.get(&key.trait_id) {
+                    Some(list) if start < list.len() => {
+                        let slice = list[start..].to_vec();
+                        self.dispatcher_tested.insert(key.clone(), list.len());
+                        slice
+                    }
+                    _ => continue,
+                }
+            } else {
+                let end = self.table_list.len();
+                if start >= end {
+                    continue;
+                }
+                let slice = self.table_list[start..end].to_vec();
+                self.dispatcher_tested.insert(key.clone(), end);
+                slice
+            };
+            candidates.sort_unstable();
+            for witness in candidates {
                 if self.dispatchers[&key].1.contains(&witness) {
                     continue;
                 }
-                match self.dispatch_target(&key, witness) {
-                    Ok(_) => {
-                        self.dispatchers.get_mut(&key).unwrap().1.insert(witness);
-                        changed = true;
+                if debug {
+                    match self.dispatch_target(&key, witness) {
+                        Ok(_) => {
+                            self.dispatchers.get_mut(&key).unwrap().1.insert(witness);
+                            changed = true;
+                        }
+                        Err(reason) => {
+                            eprintln!("{} is not a candidate for {key:?}: {reason}", self.terms.describe(witness));
+                        }
                     }
-                    Err(reason) if std::env::var_os("MIR_LLVM_DEBUG").is_some() => {
-                        eprintln!("{} is not a candidate for {key:?}: {reason}", self.terms.describe(witness));
-                    }
-                    Err(_) => {}
+                } else if self.dispatch_target_opt(&key, witness).is_some() {
+                    self.dispatchers.get_mut(&key).unwrap().1.insert(witness);
+                    changed = true;
                 }
             }
         }
         Ok(changed)
+    }
+
+    fn dispatch_target_opt(&mut self, key: &DispatchKey, table: Concrete) -> Option<InstanceId> {
+        let witness = match key.part {
+            None => table,
+            Some(part) => self.terms.part(table, part).ok()?,
+        };
+        let (function, mut arguments) = self.terms.method_opt(witness, key.trait_id, key.method)?;
+        for argument in &key.extra {
+            arguments.push(match argument {
+                DynArg::Known(c) => *c,
+                DynArg::Table => table,
+                DynArg::TablePart(part) => self.terms.part(table, *part).ok()?,
+            });
+        }
+        let program = self.program;
+        let (_, callee) = program.functions.get(&function)?;
+        let environment = self.terms.instantiate(&callee.generics, &arguments);
+        let signature = self.signature(&environment, callee).ok()?;
+        if signature.type_string() != key.signature {
+            return None;
+        }
+        Some(self.instance(function, arguments))
     }
 
     fn dispatch_target(&mut self, key: &DispatchKey, table: Concrete) -> Result<InstanceId> {
@@ -3388,22 +3480,22 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         })
     }
 
-    fn static_callee(&mut self, callee: &FunctionRef) -> Result<(InstanceId, Signature)> {
+    fn static_callee(&mut self, callee: &FunctionRef) -> Result<(InstanceId, Rc<Signature>)> {
         let (id, arguments) = self.static_arguments(callee)?;
         if self.in_open_witness > 0 && !arguments.is_empty() {
             self.module.check_witness_bounds(id, &arguments)?;
         }
-        let program = self.module.program;
-        let (_, function) = program.functions.get(&id).ok_or_else(|| {
-            if let Some((name, _)) = program.statics.get(&id) {
+        if !self.module.program.functions.contains_key(&id) {
+            let program = self.module.program;
+            return Err(if let Some((name, _)) = program.statics.get(&id) {
                 format!("no MIR for {id:#x} (static {name})")
             } else {
                 format!("no MIR for {id:#x} (callee {callee:?})")
-            }
-        })?;
-        let environment = self.module.terms.instantiate(&function.generics, &arguments);
-        let signature = self.module.signature(&environment, function)?;
-        Ok((self.callee_instance(id, arguments), signature))
+            });
+        }
+        let instance = self.callee_instance(id, arguments);
+        let signature = self.module.instance_signature(instance)?;
+        Ok((instance, signature))
     }
 
     fn argument_list(&mut self, arguments: &[Operand], passes: Option<&[Pass]>) -> Result<(Vec<String>, Vec<Pass>)> {

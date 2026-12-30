@@ -796,7 +796,8 @@ if [ -s "$dir/native-links.txt" ]; then
     if [ "${DANGER_NO_LTO:-0}" != 1 ]; then
       thinlto_cache=${DANGER_THINLTO_CACHE:-$HOME/.cache/danger/thinlto-cache}
       mkdir -p "$thinlto_cache"
-      link_lto_args=(-Wl,--thinlto-cache-dir="$thinlto_cache" -Wl,--thinlto-cache-policy=cache_size_bytes=8g:prune_after=168h)
+      thinlto_jobs=${DANGER_THINLTO_JOBS:-4}
+      link_lto_args=(-Wl,--thinlto-jobs="$thinlto_jobs" -Wl,--thinlto-cache-dir="$thinlto_cache" -Wl,--thinlto-cache-policy=cache_size_bytes=8g:prune_after=168h)
     fi
     "$clang" --target="$triple" -fuse-ld=lld ${link_lto_args[@]+"${link_lto_args[@]}"} -O3 @"$out/$program.hosted.rsp" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group -lpthread -ldl -lm -o "$output"
   else

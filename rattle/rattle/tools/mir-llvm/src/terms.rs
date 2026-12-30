@@ -1,6 +1,6 @@
+use crate::fx::FxHashMap;
 use crate::mir::*;
 use crate::program::Program;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 const DESCRIPTION_LIMIT: usize = 160;
@@ -24,9 +24,9 @@ pub struct Terms<'p> {
     pub program: &'p Program,
     nodes: Vec<Node>,
     hashes: Vec<u64>,
-    handles: HashMap<Node, Concrete>,
-    impl_environments: HashMap<(ItemId, Vec<Concrete>), Environment>,
-    type_environments: HashMap<(ItemId, Vec<Concrete>), Environment>,
+    handles: FxHashMap<Node, Concrete>,
+    impl_environments: Vec<Option<(ItemId, Environment)>>,
+    type_environments: FxHashMap<(ItemId, Vec<Concrete>), Environment>,
 }
 
 fn fnv_mix(mut h: u64, v: u64) -> u64 {
@@ -40,9 +40,9 @@ impl<'p> Terms<'p> {
             program,
             nodes: Vec::new(),
             hashes: Vec::new(),
-            handles: HashMap::new(),
-            impl_environments: HashMap::new(),
-            type_environments: HashMap::new(),
+            handles: FxHashMap::default(),
+            impl_environments: Vec::new(),
+            type_environments: FxHashMap::default(),
         }
     }
 
@@ -206,15 +206,18 @@ impl<'p> Terms<'p> {
     }
 
     pub fn impl_environment(&mut self, witness: Concrete) -> Result<(ItemId, Environment), String> {
-        let (id, arguments) = self.as_witness(witness)?;
-        let key = (id, arguments);
-        if let Some(environment) = self.impl_environments.get(&key) {
-            return Ok((id, environment.clone()));
+        let idx = witness as usize;
+        if let Some(Some((id, environment))) = self.impl_environments.get(idx) {
+            return Ok((*id, environment.clone()));
         }
+        let (id, arguments) = self.as_witness(witness)?;
         let program = self.program;
         let implementation = program.impls.get(&id).ok_or_else(|| format!("no impl {id:#x}"))?;
-        let environment = self.instantiate(&implementation.generics, &key.1);
-        self.impl_environments.insert(key, environment.clone());
+        let environment = self.instantiate(&implementation.generics, &arguments);
+        if idx >= self.impl_environments.len() {
+            self.impl_environments.resize(idx + 1, None);
+        }
+        self.impl_environments[idx] = Some((id, environment.clone()));
         Ok((id, environment))
     }
 
@@ -236,8 +239,9 @@ impl<'p> Terms<'p> {
         if depth == 0 {
             return None;
         }
-        let parts = implementation.parts.clone();
-        for term in parts {
+        let parts_len = implementation.parts.len();
+        for idx in 0..parts_len {
+            let term = program.impls[&id].parts[idx];
             if let Ok(part_witness) = self.lookup(&environment, term)
                 && let Some(found) = self.find_impl_for_trait(part_witness, trait_id, depth - 1)
             {
@@ -247,6 +251,31 @@ impl<'p> Terms<'p> {
         None
     }
 
+    pub fn reachable_traits(&mut self, witness: Concrete) -> Vec<ItemId> {
+        let mut out = Vec::new();
+        self.collect_reachable_traits(witness, 8, &mut out);
+        out
+    }
+
+    fn collect_reachable_traits(&mut self, witness: Concrete, depth: usize, out: &mut Vec<ItemId>) {
+        let Ok((id, environment)) = self.impl_environment(witness) else { return };
+        let program = self.program;
+        let Some(implementation) = program.impls.get(&id) else { return };
+        if !out.contains(&implementation.trait_id) {
+            out.push(implementation.trait_id);
+        }
+        if depth == 0 {
+            return;
+        }
+        let parts_len = implementation.parts.len();
+        for idx in 0..parts_len {
+            let term = program.impls[&id].parts[idx];
+            if let Ok(part_witness) = self.lookup(&environment, term) {
+                self.collect_reachable_traits(part_witness, depth - 1, out);
+            }
+        }
+    }
+
     pub fn check_trait(&mut self, witness: Concrete, trait_id: ItemId) -> Result<(), String> {
         if self.find_impl_for_trait(witness, trait_id, 8).is_some() {
             return Ok(());
@@ -254,6 +283,15 @@ impl<'p> Terms<'p> {
         let (id, _) = self.impl_environment(witness)?;
         let desc = self.describe(witness);
         Err(format!("impl {id:#x} ({desc}) is not of trait {trait_id:#x}"))
+    }
+
+    pub fn method_opt(&mut self, witness: Concrete, trait_id: ItemId, index: u32) -> Option<(ItemId, Vec<Concrete>)> {
+        let (id, environment) = self.find_impl_for_trait(witness, trait_id, 8)?;
+        let program = self.program;
+        let implementation = &program.impls[&id];
+        let method = implementation.methods.get(index as usize)?;
+        let args = self.lookup_all(&environment, &method.arguments).ok()?;
+        Some((method.function, args))
     }
 
     pub fn method(&mut self, witness: Concrete, trait_id: ItemId, index: u32) -> Result<(ItemId, Vec<Concrete>), String> {

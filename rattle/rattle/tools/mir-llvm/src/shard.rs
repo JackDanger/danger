@@ -1,5 +1,6 @@
+use crate::fx::{FxHashMap, FxHashSet};
 use crate::sha256::Hasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -200,8 +201,8 @@ fn rewrite_global_line(line: &str) -> String {
 
 fn scan_refs<'a>(
     text: &'a str,
-    sym_refs: &mut HashSet<&'a str>,
-    meta_refs: &mut HashSet<usize>,
+    sym_refs: &mut FxHashSet<&'a str>,
+    meta_refs: &mut FxHashSet<usize>,
 ) {
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -410,7 +411,7 @@ impl Partition {
 
 /// The functions that each function refers to, other than itself.
 fn function_refs(funcs: &[Func]) -> Vec<Vec<usize>> {
-    let by_name: HashMap<&str, usize> = funcs.iter().enumerate().map(|(index, func)| (func.name.as_str(), index)).collect();
+    let by_name: FxHashMap<&str, usize> = funcs.iter().enumerate().map(|(index, func)| (func.name.as_str(), index)).collect();
     let workers = std::thread::available_parallelism().map_or(8, |p| p.get());
     let chunk = funcs.len().div_ceil(workers).max(1);
     std::thread::scope(|scope| {
@@ -420,7 +421,7 @@ fn function_refs(funcs: &[Func]) -> Vec<Vec<usize>> {
             .map(|chunk| {
                 scope.spawn(move || {
                     let refs_of = |func: &Func| {
-                        let (mut syms, mut metas) = (HashSet::new(), HashSet::new());
+                        let (mut syms, mut metas) = (FxHashSet::default(), FxHashSet::default());
                         scan_refs(&func.text, &mut syms, &mut metas);
                         syms.remove(func.name.as_str());
                         let mut refs: Vec<usize> = syms.iter().filter_map(|sym| by_name.get(sym).copied()).collect();
@@ -443,12 +444,11 @@ pub struct Sharder {
     /// `module asm`, which defines its symbols in whichever one shard has it.
     module_asm: String,
     globals_defs: String,
-    global_decl_map: HashMap<String, String>,
-    /// The constants small enough to copy into each shard that reads them.
-    constant_copies: HashMap<String, String>,
-    func_decl_map: HashMap<String, String>,
+    global_decl_map: FxHashMap<String, String>,
+    constant_copies: FxHashMap<String, String>,
+    func_decl_map: FxHashMap<String, String>,
     funcs: Vec<Func>,
-    seen_funcs: HashSet<String>,
+    seen_funcs: FxHashSet<String>,
     dup_funcs: usize,
     attr_lines: String,
     meta_defs: BTreeMap<usize, String>,
@@ -464,11 +464,11 @@ impl Sharder {
             header: String::new(),
             module_asm: String::new(),
             globals_defs: String::new(),
-            global_decl_map: HashMap::new(),
-            constant_copies: HashMap::new(),
-            func_decl_map: HashMap::new(),
+            global_decl_map: FxHashMap::default(),
+            constant_copies: FxHashMap::default(),
+            func_decl_map: FxHashMap::default(),
             funcs: Vec::new(),
-            seen_funcs: HashSet::new(),
+            seen_funcs: FxHashSet::default(),
             dup_funcs: 0,
             attr_lines: String::new(),
             meta_defs: BTreeMap::new(),
@@ -620,8 +620,8 @@ impl Sharder {
         let funcs = &self.funcs;
         let refs = function_refs(funcs);
         let from_globals = {
-            let by_name: HashMap<&str, usize> = funcs.iter().enumerate().map(|(index, func)| (func.name.as_str(), index)).collect();
-            let (mut syms, mut metas) = (HashSet::new(), HashSet::new());
+            let by_name: FxHashMap<&str, usize> = funcs.iter().enumerate().map(|(index, func)| (func.name.as_str(), index)).collect();
+            let (mut syms, mut metas) = (FxHashSet::default(), FxHashSet::default());
             scan_refs(&self.globals_defs, &mut syms, &mut metas);
             syms.iter().filter_map(|sym| by_name.get(sym).copied()).collect::<HashSet<usize>>()
         };
@@ -637,16 +637,16 @@ impl Sharder {
         let attr_lines = &self.attr_lines;
         let meta_defs = &self.meta_defs;
 
-        let collect_meta = |initial_meta: &HashSet<usize>| -> Vec<usize> {
+        let collect_meta = |initial_meta: &FxHashSet<usize>| -> Vec<usize> {
             if initial_meta.is_empty() || meta_defs.is_empty() {
                 return Vec::new();
             }
             let mut seen: BTreeSet<usize> = initial_meta.iter().copied().collect();
             let mut queue: Vec<usize> = initial_meta.iter().copied().collect();
-            let mut dummy_syms = HashSet::new();
+            let mut dummy_syms = FxHashSet::default();
             while let Some(mid) = queue.pop() {
                 if let Some(line) = meta_defs.get(&mid) {
-                    let mut sub = HashSet::new();
+                    let mut sub = FxHashSet::default();
                     scan_refs(line, &mut dummy_syms, &mut sub);
                     for s in sub {
                         if seen.insert(s) {
@@ -717,11 +717,10 @@ impl Sharder {
 
         let mut outcomes: Vec<ShardOutcome> = Vec::with_capacity(n + 1);
 
-        // Globals shard.
         {
             let globals_path = out_dir.join("shard_globals.ll");
-            let mut sym_refs = HashSet::new();
-            let mut meta_refs = HashSet::new();
+            let mut sym_refs = FxHashSet::default();
+            let mut meta_refs = FxHashSet::default();
             scan_refs(globals_defs, &mut sym_refs, &mut meta_refs);
             let mut sorted_syms: Vec<&str> = sym_refs
                 .into_iter()
@@ -774,19 +773,19 @@ impl Sharder {
                     let mut local = Vec::with_capacity(slice.len());
                     for (s, bucket) in slice {
                         let shard_path = out_dir.join(format!("shard_{s:02}.ll"));
-                        let defined: HashSet<&str> = bucket.iter().map(|&(index, _)| funcs[index].name.as_str()).collect();
-                        let mut sym_refs = HashSet::new();
-                        let mut meta_refs = HashSet::new();
+                        let defined: FxHashSet<&str> = bucket.iter().map(|&(index, _)| funcs[index].name.as_str()).collect();
+                        let mut sym_refs = FxHashSet::default();
+                        let mut meta_refs = FxHashSet::default();
                         for &(index, _) in bucket {
                             scan_refs(&funcs[index].text, &mut sym_refs, &mut meta_refs);
                         }
-                        let mut copied_constants: HashSet<&str> = HashSet::new();
+                        let mut copied_constants: FxHashSet<&str> = FxHashSet::default();
                         let mut queue: Vec<&str> = if copies { sym_refs.iter().copied().collect() } else { Vec::new() };
                         while let Some(sym) = queue.pop() {
                             if let Some((name, constant)) = constant_copies.get_key_value(sym)
                                 && copied_constants.insert(name)
                             {
-                                let mut found = HashSet::new();
+                                let mut found = FxHashSet::default();
                                 scan_refs(constant, &mut found, &mut meta_refs);
                                 queue.extend(&found);
                                 sym_refs.extend(found);

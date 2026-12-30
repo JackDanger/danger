@@ -4,6 +4,7 @@ mod emit;
 mod encode;
 mod features;
 mod foreign;
+mod fx;
 mod hints;
 mod layout;
 #[allow(dead_code)]
@@ -327,16 +328,22 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
         }
         module.unwind = Some(unwind::Facts::read(&inputs, unwinds_as_rust)?);
     }
-    if let Some(dir) = shard_dir.as_deref() {
+    let (intrinsic_fallbacks, failures) = if let Some(dir) = shard_dir.as_deref() {
         let dir = std::path::Path::new(dir);
         let cache = shard_cache.as_deref().map(|c| shard::ShardCache {
             dir: std::path::Path::new(c),
             salt: &cache_salt,
         });
-        match lib_crate.as_deref() {
-            Some(name) => module.emit_library_sharded(name, dir, shards, shard_copies, cache.as_ref())?,
-            None => module.emit_program_sharded(main, dir, shards, shard_copies, cache.as_ref())?,
-        }
+        let sharder = match lib_crate.as_deref() {
+            Some(name) => module.emit_library_sharder(name)?,
+            None => module.emit_program_sharder(main)?,
+        };
+        let fallbacks = std::mem::take(&mut module.intrinsic_fallbacks);
+        let failures = std::mem::take(&mut module.failures);
+        drop(module);
+        drop(program);
+        sharder.write_to(dir, shards, shard_copies, cache.as_ref())?;
+        (fallbacks, failures)
     } else {
         let output = output.unwrap();
         let text = match lib_crate.as_deref() {
@@ -350,10 +357,10 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
             return tv.verify(&program, text);
         }
         std::fs::write(&output, text).map_err(|e| format!("{output}: {e}"))?;
-    }
-    if !module.intrinsic_fallbacks.is_empty() {
-        let sites: Vec<String> = module
-            .intrinsic_fallbacks
+        (module.intrinsic_fallbacks, module.failures)
+    };
+    if !intrinsic_fallbacks.is_empty() {
+        let sites: Vec<String> = intrinsic_fallbacks
             .iter()
             .map(|fb| {
                 let needs: Vec<String> = fb.missing_features.iter().map(|f| format!("+{f}")).collect();
@@ -362,15 +369,15 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
             .collect();
         eprintln!(
             "mir-llvm: note: {} intrinsic call(s) fell back to portable body due to missing #[target_feature]: {}",
-            module.intrinsic_fallbacks.len(),
+            intrinsic_fallbacks.len(),
             sites.join("; ")
         );
     }
-    if !module.failures.is_empty() {
-        for failure in &module.failures {
+    if !failures.is_empty() {
+        for failure in &failures {
             eprintln!("unsupported: {failure}");
         }
-        eprintln!("{} functions are stubs that stop the program if they are called", module.failures.len());
+        eprintln!("{} functions are stubs that stop the program if they are called", failures.len());
     }
     Ok(())
 }
