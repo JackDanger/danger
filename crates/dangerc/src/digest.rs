@@ -33,6 +33,14 @@ pub fn semantic(text: &str, file: &Path) -> Result<String, String> {
     Ok(crate::cli::toolchain::sha256_bytes(canonical(&tokens).as_bytes()))
 }
 
+pub(crate) fn semantic_file(path: &Path) -> Option<String> {
+    if path.extension().and_then(|e| e.to_str()) != Some("dg") {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    semantic(&text, path).ok()
+}
+
 /// What a run is, besides its file: the options that pick what it judges, and the rest of its options.
 #[derive(Clone)]
 pub(crate) struct Request {

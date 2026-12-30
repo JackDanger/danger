@@ -521,10 +521,6 @@ step and a `next`.
   later, when a search can be sharded across machines.
 - **Shape-parametric proofs.** Done when a loop claim is proved for every N (by symmetry or by
   induction over the shape), so that the production shape is no separate splice.
-- **Key gates by the semantic digest.** `danger digest` and the stamps of `emit` carry a digest of
-  the tokens that comments do not change. Done when `danger test`, `--gates` and `--verdict` print
-  it with each answer, so that a gate's result can be kept across a comment-only edit by danger
-  itself, not by a script.
 - **Help when z3 gives up on a large total step (Track C, 2026-12-29).** `prove --spec Total --cases` at the
   newengine production shape (SL 95, OW 397) reported "z3 gave up on `overflow` across call(2), call(20)", with
   2.7M terms in one case, and "next: add a lemma that rules out each counterexample's state". A case that z3

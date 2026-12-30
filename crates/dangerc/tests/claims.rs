@@ -945,6 +945,41 @@ fn every_brief_answer_has_the_same_envelope() {
 }
 
 #[test]
+fn test_gates_and_verdict_stamp_identical_semantic_digest_across_comments() {
+    let p = Project::new("semantic-digest");
+    let extract = |text: &str| -> String {
+        let marker = r#""semantic_digest":""#;
+        let start = text.find(marker).unwrap_or_else(|| panic!("missing semantic_digest in {text}")) + marker.len();
+        let digest = &text[start..start + 64];
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "bad digest {digest} in {text}");
+        digest.to_owned()
+    };
+    let v1 = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant ok: x <= 1;\nexpect [] => pass;\n";
+    let v2 = format!("// comment only\n\n{v1}");
+    let v3 = v1.replace("store x = 1;", "store x = 2;").replace("x <= 1", "x <= 2");
+
+    let t1 = p.run(v1, &["test", "--json"]);
+    let g1 = p.run(v1, &["check", "--gates", "--json"]);
+    let d1 = p.run(v1, &["check", "--verdict"]);
+    assert_eq!((t1.code, g1.code, d1.code), (0, 0, 0), "{}\n{}\n{}", t1.text, g1.text, d1.text);
+    let (st1, sg1, sd1) = (extract(&t1.text), extract(&g1.text), extract(&d1.text));
+    assert_eq!(st1, sg1);
+    assert_eq!(st1, sd1);
+
+    let t2 = p.run(&v2, &["test", "--brief"]);
+    let g2 = p.run(&v2, &["check", "--gates", "--json"]);
+    let d2 = p.run(&v2, &["check", "--verdict"]);
+    assert_eq!((t2.code, g2.code, d2.code), (0, 0, 0), "{}\n{}\n{}", t2.text, g2.text, d2.text);
+    assert_eq!(extract(&t2.text), st1);
+    assert_eq!(extract(&g2.text), st1);
+    assert_eq!(extract(&d2.text), st1);
+
+    let d3 = p.run(&v3, &["check", "--verdict"]);
+    assert_eq!(d3.code, 0, "{}", d3.text);
+    assert_ne!(extract(&d3.text), st1);
+}
+
+#[test]
 fn a_type_error_in_a_package_is_told_in_the_model_without_cargo() {
     let p = Project::new("mistyped");
     let good = "shared n: u32 = 0;\nproc p { store n = 1; }\ninvariant small: n <= 1;\nexpect [] => pass;\n";

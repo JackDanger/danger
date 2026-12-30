@@ -260,8 +260,9 @@ pub(crate) fn run(args: Vec<String>) -> Result<ExitCode, String> {
                 )
             })
             .collect();
+        let semantic_json = crate::digest::semantic_file(&file).as_deref().map_or_else(|| "null".into(), crate::cli::quoted);
         println!(
-            "{{\"version\":1,\"command\":\"{command} --gates\",\"input\":{},\"matched\":{},\"failed\":{failed},\"exit_code\":{},\"gates\":[{}]}}",
+            "{{\"version\":1,\"command\":\"{command} --gates\",\"input\":{},\"semantic_digest\":{semantic_json},\"matched\":{},\"failed\":{failed},\"exit_code\":{},\"gates\":[{}]}}",
             crate::cli::quoted(&file.display().to_string()),
             rows.len() - failed,
             u8::from(failed > 0),

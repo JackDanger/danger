@@ -44,7 +44,7 @@ fn reduced(report: &str, full: &str) -> String {
     };
     let mut out = Fields::default();
     out.put("version", if all.get("version").is_null() { "1".into() } else { whole(all.get("version")) });
-    out.copy(&all, &["command", "input", "file", "variants", "spec"]);
+    out.copy(&all, &["command", "input", "semantic_digest", "file", "variants", "spec"]);
     out.put("outcome", quoted(&outcome(&all, &exit_code)));
     out.copy(&all, &["verdict"]);
     out.put("exit_code", exit_code);

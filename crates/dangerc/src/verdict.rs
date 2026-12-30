@@ -94,7 +94,7 @@ fn binary_sha256() -> Option<String> {
     std::env::current_exe().ok().and_then(|p| sha256_file(&p).ok())
 }
 
-fn format_verdict(json: &Json, code: i32, input_sha: Option<&str>, binary_sha: Option<&str>) -> (String, u8) {
+fn format_verdict(json: &Json, code: i32, input_sha: Option<&str>, semantic_sha: Option<&str>, binary_sha: Option<&str>) -> (String, u8) {
     let (verdict, verdict_code) = of(json, code);
     let q = crate::cli::quoted;
     let opt = |v: Option<&str>| v.map(q).unwrap_or_else(|| "null".into());
@@ -107,11 +107,12 @@ fn format_verdict(json: &Json, code: i32, input_sha: Option<&str>, binary_sha: O
         .collect();
     let unproved: Vec<String> = json.get("unproved").strings().iter().map(|s| q(s)).collect();
     let out = format!(
-        "{{\"version\":1,\"verdict\":{},\"exit_code\":{verdict_code},\"command\":{},\"danger_exit_code\":{},\"input_sha256\":{},\"binary_sha256\":{},\"claims\":[{}],\"unproved\":[{}]}}",
+        "{{\"version\":1,\"verdict\":{},\"exit_code\":{verdict_code},\"command\":{},\"danger_exit_code\":{},\"input_sha256\":{},\"semantic_digest\":{},\"binary_sha256\":{},\"claims\":[{}],\"unproved\":[{}]}}",
         q(verdict),
         q(json.get("command").str().unwrap_or("")),
         number(json.get("exit_code")).unwrap_or(code as i64),
         opt(input_sha),
+        opt(semantic_sha),
         opt(binary_sha),
         open.join(","),
         unproved.join(",")
@@ -135,8 +136,9 @@ pub(crate) fn run(args: Vec<String>) -> Result<ExitCode, String> {
     }
     let run = crate::gates::run_json(&cut)?;
     let input_sha = input_sha256(&cut, &run.json);
+    let semantic_sha = input_path(&cut, &run.json).and_then(crate::digest::semantic_file);
     let binary_sha = binary_sha256();
-    let (line, code) = format_verdict(&run.json, run.code, input_sha.as_deref(), binary_sha.as_deref());
+    let (line, code) = format_verdict(&run.json, run.code, input_sha.as_deref(), semantic_sha.as_deref(), binary_sha.as_deref());
     println!("{line}");
     Ok(ExitCode::from(code))
 }
@@ -188,25 +190,38 @@ mod tests {
         .unwrap();
 
         let in1 = input_sha256(&args, &json).expect("input_sha256");
+        let sem1 = crate::digest::semantic_file(&file).expect("semantic_digest");
         let bin1 = binary_sha256().expect("binary_sha256");
-        let (out1, code1) = format_verdict(&json, 0, Some(&in1), Some(&bin1));
+        let (out1, code1) = format_verdict(&json, 0, Some(&in1), Some(&sem1), Some(&bin1));
         assert_eq!(code1, 0);
         let parsed1 = Json::parse(&out1).unwrap();
         let got_in1 = parsed1.get("input_sha256").str().unwrap();
+        let got_sem1 = parsed1.get("semantic_digest").str().unwrap();
         let got_bin1 = parsed1.get("binary_sha256").str().unwrap();
         assert!(is_sha256_hex(got_in1), "invalid input_sha256: {got_in1}");
+        assert!(is_sha256_hex(got_sem1), "invalid semantic_digest: {got_sem1}");
         assert!(is_sha256_hex(got_bin1), "invalid binary_sha256: {got_bin1}");
 
-        // Changing the input file must change input_sha256 while binary_sha256 stays identical.
+        // A comment-only edit changes input_sha256 while semantic_digest stays identical.
+        std::fs::write(&file, "// comment\nshared x: u64 = 0;\nproc p { store x = 1; }\n").unwrap();
+        let in_comment = input_sha256(&args, &json).expect("input_sha256");
+        let sem_comment = crate::digest::semantic_file(&file).expect("semantic_digest");
+        assert_ne!(in1, in_comment);
+        assert_eq!(sem1, sem_comment);
+
+        // Changing the input file must change both input_sha256 and semantic_digest while binary_sha256 stays identical.
         std::fs::write(&file, "shared x: u64 = 0;\nproc p { store x = 2; }\n").unwrap();
         let in2 = input_sha256(&args, &json).expect("input_sha256");
+        let sem2 = crate::digest::semantic_file(&file).expect("semantic_digest");
         let bin2 = binary_sha256().expect("binary_sha256");
-        let (out2, _) = format_verdict(&json, 0, Some(&in2), Some(&bin2));
+        let (out2, _) = format_verdict(&json, 0, Some(&in2), Some(&sem2), Some(&bin2));
         let parsed2 = Json::parse(&out2).unwrap();
         let got_in2 = parsed2.get("input_sha256").str().unwrap();
+        let got_sem2 = parsed2.get("semantic_digest").str().unwrap();
         let got_bin2 = parsed2.get("binary_sha256").str().unwrap();
         assert!(is_sha256_hex(got_in2), "invalid input_sha256: {got_in2}");
         assert_ne!(got_in1, got_in2, "input_sha256 must change when input changes");
+        assert_ne!(got_sem1, got_sem2, "semantic_digest must change on token edits");
         assert_eq!(got_bin1, got_bin2, "binary_sha256 must be stable for the same binary");
 
         let _ = std::fs::remove_dir_all(&dir);

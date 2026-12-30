@@ -1187,9 +1187,11 @@ impl<'a> Report<'a> {
     }
 
     pub fn finish(self) -> ExitCode {
+        let semantic_digest = crate::digest::semantic_file(&self.inv.file);
+        let semantic_json = semantic_digest.as_deref().map_or_else(|| "null".into(), quoted);
         if self.inv.list {
             if self.inv.json {
-                super::brief::emit(&format!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"outcome\":\"planned\",\"exit_code\":0,\"planned\":{},\"skipped\":{},\"deferred\":{},\"cases\":[{}]}}",
+                super::brief::emit(&format!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"semantic_digest\":{semantic_json},\"explorer\":{},\"outcome\":\"planned\",\"exit_code\":0,\"planned\":{},\"skipped\":{},\"deferred\":{},\"cases\":[{}]}}",
                     quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.total,self.skipped,self.deferred,self.results.join(",")));
             } else {
                 println!(
@@ -1202,7 +1204,7 @@ impl<'a> Report<'a> {
         let passed = self.total - self.failed;
         let complete = self.missing_verdicts == 0 && self.skipped == 0 && self.deferred == 0;
         if self.inv.json {
-            super::brief::emit(&format!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"outcome\":{},\"exit_code\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"complete\":{complete},\"audit\":{},\"results\":[{}]}}",
+            super::brief::emit(&format!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"semantic_digest\":{semantic_json},\"explorer\":{},\"outcome\":{},\"exit_code\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"complete\":{complete},\"audit\":{},\"results\":[{}]}}",
                 quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),quoted(test_outcome(self.exit)),self.exit,self.failed,self.skipped,self.deferred,
                 self.audit.as_ref().map_or("null", |a| a.json.as_str()),self.results.join(",")));
         } else {
