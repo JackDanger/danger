@@ -36,16 +36,23 @@ case ${1:-} in
     saved-examples) cargo_test -p dangerc "${saved[@]/#/--test=}" -- the_proofs_beside_the_examples_are_current ;;
     saved-examples-a) DANGER_SAVED_EXAMPLES_SHARD=0/2 cargo_test -p dangerc "${saved[@]/#/--test=}" -- the_proofs_beside_the_examples_are_current ;;
     saved-examples-b) DANGER_SAVED_EXAMPLES_SHARD=1/2 cargo_test -p dangerc "${saved[@]/#/--test=}" -- the_proofs_beside_the_examples_are_current ;;
-    rest)
+    rest | rest-a | rest-b)
         tests=()
         for file in "$root"/crates/dangerc/tests/*.rs; do
             name=$(basename "$file" .rs)
-            [[ " ${long[*]} ${cli[*]} ${saved[*]} " == *" $name "* ]] || tests+=("--test=$name")
+            [[ " ${long[*]} ${cli[*]} ${saved[*]} " == *" $name "* ]] && continue
+            case $1 in
+                rest-a) [[ $name == [a-l]* ]] || continue ;;
+                rest-b) [[ $name != [a-l]* ]] || continue ;;
+            esac
+            tests+=("--test=$name")
         done
         code=0
         cargo_test -p dangerc --no-fail-fast "${tests[@]}" || code=$?
-        cargo_test --workspace --exclude dangerc || code=$?
+        if [[ $1 != rest-a ]]; then
+            cargo_test --workspace --exclude dangerc || code=$?
+        fi
         exit "$code"
         ;;
-    *) echo "usage: scripts/test-part.sh prover|prover-a|prover-b|soundness|soundness-a|soundness-b|units|long|cli|saved|saved-unit|saved-examples|saved-examples-a|saved-examples-b|rest" >&2; exit 2 ;;
+    *) echo "usage: scripts/test-part.sh prover|prover-a|prover-b|soundness|soundness-a|soundness-b|units|long|cli|saved|saved-unit|saved-examples|saved-examples-a|saved-examples-b|rest|rest-a|rest-b" >&2; exit 2 ;;
 esac
