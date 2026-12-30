@@ -878,7 +878,7 @@ pub(crate) fn distinct(program: &Program) -> Result<()> {
             }
         }
     }
-    for claim in program.invariants.iter().chain(&program.transitions) {
+    for claim in program.invariants.iter().chain(&program.transitions).chain(program.specs.iter().flat_map(|s| &s.invariants)) {
         if let Some((name, _)) = claim.when.iter().find(|(name, _)| !program.variants.iter().any(|v| v.name == *name)) {
             let line = first(&claim.expr).unwrap_or(1);
             return Err(Error::at(line, format!("`{}` is claimed by `{name}`, which is no `variant` of this program", claim.name)));

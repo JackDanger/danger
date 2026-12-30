@@ -20,7 +20,7 @@ use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg|FILE.rs [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--solver PROGRAM] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--json | --brief | --sarif]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg|FILE.rs [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--solver PROGRAM] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--timeout SECS] [--json | --brief | --sarif]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -55,6 +55,8 @@ struct Request {
     json: bool,
     /// The work that may go into the suggested facts before the whole search starts from them.
     offering: u64,
+    /// `--timeout SECS` (or `DANGER_PROVE_TIMEOUT`): give up then, with a verdict.
+    timeout: Option<u64>,
 }
 
 /// ` --spec NAME` when this command proves a spec.
@@ -130,6 +132,10 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             "--protect-specs" => out.protect_specs = Some(value("a git ref")?),
             "--receipt" => out.receipt = Some(PathBuf::from(value("a file path")?)),
             "--json" | "--brief" | "--sarif" => out.json = true,
+            "--timeout" => {
+                let text = value("a number of seconds")?;
+                out.timeout = Some(text.parse().ok().filter(|n: &u64| *n > 0).ok_or(format!("--timeout takes a positive number of seconds, not `{text}`"))?);
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option `{arg}`. {USAGE}")),
             _ if out.file.as_os_str().is_empty() => out.file = PathBuf::from(arg),
             _ => return Err(format!("one file at a time. {USAGE}")),
@@ -160,7 +166,57 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
         }
     }
     out.variants = sorted(&out.variants);
+    if out.timeout.is_none() {
+        out.timeout = std::env::var("DANGER_PROVE_TIMEOUT").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0);
+    }
     Ok(out)
+}
+
+/// How often a proof that is still at work says so.
+const HEARTBEAT: u64 = 30;
+
+/// Says, every [`HEARTBEAT`] seconds on stderr, that the proof is still at work, and at the timeout
+/// prints a verdict that names the claims left open and ends the run with exit 2: a proof never
+/// hangs without a word. Z3 ends with it (`danger_rt::lifeline`).
+fn watch(request: &Request) {
+    let (file, spec, json, timeout) = (request.file.clone(), request.spec.clone(), request.json, request.timeout);
+    let only = request.only.clone();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || loop {
+        let left = timeout.map(|t| t.saturating_sub(started.elapsed().as_secs()));
+        std::thread::sleep(std::time::Duration::from_secs(left.map_or(HEARTBEAT, |l| l.min(HEARTBEAT))));
+        let spent = started.elapsed().as_secs();
+        if timeout.is_some_and(|t| spent >= t) {
+            let open = if only.is_empty() { claims_of(&file, spec.as_deref()) } else { only.clone() };
+            let reason = format!("the proof ran out of its {spent} s (--timeout) before it settled this claim");
+            let next = format!("prove one claim at a time with --only CLAIM, or give it longer with --timeout {}", spent.saturating_mul(4));
+            if json {
+                let open: Vec<String> =
+                    open.iter().map(|c| format!("{{\"id\":{},\"outcome\":\"undecided\",\"reason\":{},\"next\":{}}}", quoted(c), quoted(&reason), quoted(&next))).collect();
+                println!(
+                    "{{\"version\":1,\"command\":\"prove\",\"input\":{},\"outcome\":\"undecided\",\"verdict\":\"timeout\",\"exit_code\":2,\"seconds\":{spent},\"open\":[{}]}}",
+                    quoted(&file.display().to_string()),
+                    open.join(",")
+                );
+            } else {
+                println!("UNDECIDED: danger prove ran out of its {spent} s (--timeout) with {} still open: {}", open.len(), open.join(", "));
+                println!("  next: {next}");
+            }
+            std::process::exit(2);
+        }
+        let limit = timeout.map_or_else(|| " (--timeout SECS gives up then, with a verdict)".to_owned(), |t| format!(", and gives up at {t} s"));
+        eprintln!("danger prove: still at work on {} after {spent} s{limit}", file.display());
+    });
+}
+
+/// The claims that a proof of `file` (of `spec` in it) settles, by name, for a verdict that has no
+/// findings to read them from.
+fn claims_of(file: &Path, spec: Option<&str>) -> Vec<String> {
+    let Some(program) = std::fs::read_to_string(file).ok().and_then(|text| crate::parsed(&text, file).ok()) else { return Vec::new() };
+    match spec.and_then(|s| program.specs.iter().find(|x| x.name == s)).or_else(|| (program.procs.is_empty() && program.specs.len() == 1).then(|| &program.specs[0])) {
+        Some(spec) => spec.invariants.iter().chain(&spec.lemmas).map(|i| i.name.clone()).collect(),
+        None => program.invariants.iter().chain(&program.lemmas).chain(&program.transitions).map(|i| i.name.clone()).collect(),
+    }
 }
 
 /// What the command found, for both ways to print it.
@@ -247,6 +303,7 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let (json, answer) = match parse(args) {
         Err(why) => (args.iter().filter_map(|a| a.to_str()).any(brief::asks_for_json), Err(why)),
         Ok(request) => {
+            watch(&request);
             if let Some(rp) = &request.receipt {
                 receipt_ctx = Some((rp.clone(), request.file.clone(), request.solver.clone()));
             }

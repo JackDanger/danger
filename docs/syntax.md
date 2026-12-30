@@ -43,7 +43,7 @@ at the end.
 | `proc NAME[i in LO..HI] MODIFIERS { BODY }` | A set of processes indexed by `i` (`proc NAME { .. }` for one) |
 | `machine NAME[i in LO..HI] MODIFIERS { .. }` | A P-style state machine |
 | `invariant NAME: EXPR;` | Holds in every reachable state |
-| `invariant [VARIANT, !VARIANT] NAME: EXPR;` | The same, claimed only while the first variant is on and the second off. A `transition` takes brackets too |
+| `invariant [VARIANT, !VARIANT] NAME: EXPR;` | The same, claimed only while the first variant is on and the second off. A `transition`, and an `invariant` inside a `spec`, take brackets too |
 | `lemma NAME: EXPR;` | A helper invariant: `danger prove` proves it, and proves the other claims with its help |
 | `lemma NAME by A, B: EXPR;` | The same, proved from these claims alone, or from no other for `by ()`. An `invariant` and a `transition` take `by` too. See [Induction](formal-induction.md) |
 | `transition NAME: EXPR;` | Holds across every step: bare names are the state after the step, `old.NAME` the state before |
@@ -85,6 +85,10 @@ that a model has no such state. Declare what changes `shared`.
 
   These belong to the receiver, because that is where a network's behavior is observed. The
   native build delivers reliably, which is one of the behaviors the model allows.
+
+A `#[path = "h.dg"] mod h;` helper may declare `param`, `variant`, `shape`, `codes`, `names` and
+`record` items too. They are the program's, as if they stood in this file, and the helper's
+functions see them.
 
 ### Items of another file
 
@@ -470,6 +474,11 @@ explorers only when their selected verdicts agree.
 | Cut `broadcast`, `ignore` | Cut: a `for` loop of sends and an or-pattern arm say the same thing. |
 
 ## Reserved for later
+
+A name is never one of the words that Rust reserves for later (`abstract`, `become`, `box`, `do`,
+`final`, `macro`, `override`, `priv`, `try`, `typeof`, `unsized`, `virtual`, `yield`): the checker
+and the build are Rust, so Danger refuses such a name at its line.
+
 
 These are in the design ([DESIGN.md](../DESIGN.md)) or the review, but not yet in the grammar:
 - `prophecy` variables;

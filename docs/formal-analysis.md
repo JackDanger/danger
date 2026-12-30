@@ -71,7 +71,9 @@ value and an independently persisted copy. For example, `durable data: u64 = 0;`
 creates `disk_data` and the background action `persist_data`. This action can
 save the live value whenever it differs from the persisted copy. Each action
 is atomic, so only the last write to each word in that action is visible.
-A final standalone `fsync();` saves all durable words in the same step.
+A final standalone `fsync();` saves all durable words in the same step. It stands after a `;` or a
+closed block (`if c { x = 1; } fsync();`), never inside a branch. A storage spec that breaks several
+of these rules is told about each one, every rule with its line, in one error.
 Use a separate action to expose a crash point before a flush.
 
 The generated `crash` action increments `epoch`, sets `recovering`, restores

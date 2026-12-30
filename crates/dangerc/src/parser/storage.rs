@@ -13,6 +13,23 @@ pub(super) struct Storage {
     volatile: Vec<Var>,
     epochs: Option<(u64, u32)>,
     recovery: Option<Vec<(Tokens, u32)>>,
+    /// The rules broken so far: every one is reported, not only the first.
+    broken: Vec<Error>,
+}
+
+/// One error that names every broken rule: the first, then each other one by its line.
+fn all(mut broken: Vec<Error>) -> Result<()> {
+    if broken.is_empty() {
+        return Ok(());
+    }
+    broken.sort_by_key(|e| e.line);
+    broken.dedup_by(|a, b| a.line == b.line && a.message == b.message);
+    let first = broken.remove(0);
+    let mut message = first.message;
+    for e in &broken {
+        message.push_str(&format!("\n  and at line {}: {}", e.line, e.message));
+    }
+    Err(Error::at(first.line, message))
 }
 
 fn reserved(name: &str, staged: bool) -> bool {
@@ -50,10 +67,7 @@ impl Storage {
             _ => false,
         };
         if !valid {
-            return Err(Error::at(
-                line,
-                "storage words need a bool or unsigned integer type and a plain literal initializer",
-            ));
+            self.broken.push(Error::at(line, format!("storage word `{}` needs a bool or unsigned integer type and a plain literal initializer", var.name)));
         }
         if durable {
             self.durable.push(var.clone());
@@ -83,38 +97,47 @@ impl Storage {
         Ok(())
     }
 
-    pub(super) fn lower(self, spec: &mut Spec) -> Result<()> {
-        let Some((limit, line)) = self.epochs else {
-            if self.durable.is_empty() && self.volatile.is_empty() && self.recovery.is_none() {
+    pub(super) fn lower(mut self, spec: &mut Spec) -> Result<()> {
+        let mut broken = std::mem::take(&mut self.broken);
+        if self.epochs.is_none() {
+            if self.durable.is_empty() && self.volatile.is_empty() && self.recovery.is_none() && broken.is_empty() {
                 return Ok(());
             }
-            return Err(Error::at(spec.line, "a storage spec needs a crash bound, e.g. `crash epochs 2;`"));
-        };
+            broken.push(Error::at(spec.line, "a storage spec needs a crash bound, e.g. `crash epochs 2;`"));
+        }
+        // Lowered all the same, so that each broken rule is named at once.
+        let (limit, line) = self.epochs.unwrap_or((1, spec.line));
+        let lowered = self.lowered(spec, limit, line);
+        broken.extend(lowered.err().map(|e: Errors| e.0).unwrap_or_default());
+        all(broken)
+    }
+
+    fn lowered(self, spec: &mut Spec, limit: u64, line: u32) -> std::result::Result<(), Errors> {
+        let mut broken: Vec<Error> = Vec::new();
         if self.durable.is_empty() {
-            return Err(Error::at(line, "crash epochs requires at least one durable word"));
+            broken.push(Error::at(line, "crash epochs requires at least one durable word"));
         }
         let stages = self.recovery.unwrap_or_else(|| vec![(vec![], line)]);
         let count = stages.len();
         let staged = count > 1;
-        let check_name = |name: &str, at| {
+        let check_name = |name: &str, at, broken: &mut Vec<Error>| {
             if reserved(name, staged) {
-                return Err(Error::at(at, format!("`{name}` is reserved in a storage spec")));
+                broken.push(Error::at(at, format!("`{name}` is reserved in a storage spec")));
             }
-            Ok(())
         };
         let mut fields = std::collections::BTreeSet::new();
         for v in &spec.vars {
-            check_name(&v.name, spec.line)?;
+            check_name(&v.name, spec.line, &mut broken);
             if !fields.insert(&v.name) {
-                return Err(Error::at(spec.line, format!("duplicate storage field `{}`", v.name)));
+                broken.push(Error::at(spec.line, format!("duplicate storage field `{}`", v.name)));
             }
         }
         for a in &mut spec.actions {
-            check_name(&a.name, a.line)?;
+            check_name(&a.name, a.line, &mut broken);
             for (name, _) in &a.params {
-                check_name(name, a.line)?;
+                check_name(name, a.line, &mut broken);
                 if fields.contains(name) {
-                    return Err(Error::at(a.line, format!("action parameter shadows storage field `{name}`")));
+                    broken.push(Error::at(a.line, format!("action parameter shadows storage field `{name}`")));
                 }
             }
             let mut guard = toks("!recovering", a.line);
@@ -124,7 +147,7 @@ impl Storage {
                 guard.extend(toks(")", a.line));
             }
             a.guard = Some(guard);
-            lower_body(&mut a.body, &self.durable, staged)?;
+            broken.extend(lower_body(&mut a.body, &self.durable, staged));
         }
         for (name, ty, init) in [("epoch", "u64", "0"), ("recovering", "bool", "false")] {
             spec.vars.push(Var { name: name.into(), ty: toks(ty, line), init: toks(init, line) });
@@ -155,7 +178,7 @@ impl Storage {
         }
         spec.actions.push(action("crash".into(), &format!("epoch < {limit}"), crash, line));
         for (i, (mut body, at)) in stages.into_iter().enumerate() {
-            lower_body(&mut body, &self.durable, staged)?;
+            broken.extend(lower_body(&mut body, &self.durable, staged));
             let mut guard = "recovering".to_string();
             let next = i + 1;
             if staged {
@@ -171,36 +194,41 @@ impl Storage {
             recovery.fair = Some(Fairness::Weak);
             spec.actions.push(recovery);
         }
-        Ok(())
+        if broken.is_empty() { Ok(()) } else { Err(Errors(broken)) }
     }
 }
 
+/// The rules that lowering found broken.
+struct Errors(Vec<Error>);
+
 // A sync can end an atomic transition. Split a transaction into actions to allow
 // a crash before the sync. Reject conditional/embedded markers instead of hoisting them.
-fn lower_body(body: &mut Tokens, words: &[Var], staged: bool) -> Result<()> {
+fn lower_body(body: &mut Tokens, words: &[Var], staged: bool) -> Vec<Error> {
+    let mut broken = Vec::new();
+    let mut depth = 0i32;
+    let mut sync = None;
     for (i, t) in body.iter().enumerate() {
-        if t.is("fsync") {
-            if (i != 0 && !body[i - 1].is(";"))
-                || !matches!(&body[i + 1..], [l, r, end] if l.is("(") && r.is(")") && end.is(";"))
-            {
-                return Err(Error::at(
-                    t.line,
-                    "write `fsync();` as the final standalone statement of a storage action",
-                ));
+        if t.is("fsync") && sync.is_none() {
+            // A statement of its own at the top of the body, after a `;` or a closed block, and the last.
+            let after_statement = i == 0 || body[i - 1].is(";") || (depth == 0 && body[i - 1].is("}"));
+            if depth != 0 || !after_statement || !matches!(&body[i + 1..], [l, r, end] if l.is("(") && r.is(")") && end.is(";")) {
+                broken.push(Error::at(t.line, "write `fsync();` as the final standalone statement of a storage action"));
+            } else {
+                sync = Some(i);
             }
-            let line = t.line;
-            body.truncate(i);
-            for word in words {
-                body.extend(toks(&format!("disk_{0} = {0};", word.name), line));
-            }
-            break;
+            continue;
         }
-        if reserved(&t.text, staged) || t.is("let") || t.is("return") {
-            return Err(Error::at(
-                t.line,
-                format!("storage action bodies cannot use `{}`; read storage metadata in guards and claims", t.text),
-            ));
+        depth += i32::from(t.is("{")) - i32::from(t.is("}"));
+        if (reserved(&t.text, staged) && !t.is("fsync")) || t.is("let") || t.is("return") {
+            broken.push(Error::at(t.line, format!("storage action bodies cannot use `{}`; read storage metadata in guards and claims", t.text)));
         }
     }
-    Ok(())
+    if let Some(i) = sync.filter(|_| broken.is_empty()) {
+        let line = body[i].line;
+        body.truncate(i);
+        for word in words {
+            body.extend(toks(&format!("disk_{0} = {0};", word.name), line));
+        }
+    }
+    broken
 }

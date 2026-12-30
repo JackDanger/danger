@@ -130,6 +130,9 @@ a saved proof. With --check it means every saved proof.
                    A case that z3 gives up on is split by the words its branches test
   --no-split       With --cases, leave the cases that z3 gives up on unsplit
   --only CLAIM     Prove only this claim, or a built-in one such as panic
+  --timeout SECS   Give up after SECS seconds with an undecided verdict (exit 2)
+                   that names the claims still open. DANGER_PROVE_TIMEOUT sets
+                   it too. A proof still at work says so on stderr every 30 s
   --assume LEMMA   With --only, the lemmas to prove with it (repeatable)
   --check          Write nothing, and ask only whether the saved proof is current
   --fresh          Ignore the saved facts and search again

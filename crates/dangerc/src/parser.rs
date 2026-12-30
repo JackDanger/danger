@@ -420,10 +420,20 @@ fn check_expected_verdicts(program: &Program) -> Result<()> {
 
 /// Names that begin with `__` belong to the compiler, and v2 spellings that v3 replaced get the
 /// v3 form in their error.
+/// The words that Rust (edition 2021) reserves for later and accepts nowhere: a shared variable
+/// `box` would reach rustc as a field `box` and fail there, far from the line that says it.
+const RUST_RESERVED: [&str; 13] = ["abstract", "become", "box", "do", "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield"];
+
 fn reject_reserved_and_v2(tokens: &[Token]) -> Result<()> {
     for (i, t) in tokens.iter().enumerate() {
         if t.is_ident() && t.text.starts_with("__") {
             return Err(Error::at(t.line, format!("`{}`: names starting with `__` are reserved for the compiler", t.text)));
+        }
+        if t.is_ident() && RUST_RESERVED.contains(&t.text.as_str()) {
+            return Err(Error::at(
+                t.line,
+                format!("`{0}` is a reserved word of Rust, which the checker and the build compile this file to, so it cannot name a variable or an item. Rename it", t.text),
+            ));
         }
         let at = |k: usize, text: &str| tokens.get(i + k).is_some_and(|n| n.is(text));
         if t.is("cfg") && ((at(1, "!") && at(2, "(") && at(3, "feature")) || (at(1, "(") && at(2, "feature"))) {
@@ -1530,7 +1540,7 @@ impl Parser {
                 }
                 "invariant" => {
                     self.bump();
-                    spec.invariants.push(self.named_predicate()?);
+                    spec.invariants.push(self.claim()?);
                 }
                 "lemma" => {
                     self.bump();

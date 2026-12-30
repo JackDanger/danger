@@ -55,7 +55,69 @@ struct Item {
 
 /// The tokens of `file` with the items that it uses from its neighbors.
 pub fn resolve(tokens: Tokens, file: &Path) -> Result<Tokens> {
-    within(tokens, file, &mut vec![file.to_owned()])
+    defined(within(tokens, file, &mut vec![file.to_owned()])?)
+}
+
+/// Where `danger -D NAME=VALUE` leaves its settings for this process and the ones it starts: one
+/// `NAME=VALUE` a line.
+pub const DEFINES: &str = "DANGER_DEFINES";
+
+/// The tokens with each `-D NAME=VALUE` written in: the value of `param NAME` (or the model value of
+/// `shape NAME`), and of `NAME` in every `model { .. }` block, so the setting wins over the file's.
+fn defined(tokens: Tokens) -> Result<Tokens> {
+    let Ok(defines) = std::env::var(DEFINES) else { return Ok(tokens) };
+    let mut items = top_items(&tokens);
+    for define in defines.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((name, value)) = define.split_once('=') else {
+            return Err(Error::at(0, format!("-D takes NAME=VALUE, not `{define}`")));
+        };
+        let (name, value) = (name.trim(), value.trim());
+        let value = lex(value).map_err(|e| Error::at(0, format!("-D {name}={value}: {}", e.message)))?;
+        if value.is_empty() {
+            return Err(Error::at(0, format!("-D {name}= needs a value")));
+        }
+        let mut found = false;
+        for item in &mut items {
+            let line = item.line;
+            let value: Tokens = value.iter().map(|t| Token { line, ..t.clone() }).collect();
+            match item.keyword.as_str() {
+                "param" | "shape" if item.name == name => {
+                    let Some(k) = item.tokens.iter().position(|t| t.is("param") || t.is("shape")) else { continue };
+                    let Some(eq) = (k..item.tokens.len()).find(|&j| is_at(&item.tokens, j, "=")) else { continue };
+                    let end = if item.keyword == "shape" {
+                        (eq..item.tokens.len()).find(|&j| is_at(&item.tokens, j, "prod")).unwrap_or(item.tokens.len() - 1)
+                    } else {
+                        item.tokens.len() - 1
+                    };
+                    item.tokens.splice(eq + 1..end, value);
+                    found = true;
+                }
+                "model" => {
+                    // `NAME = EXPR;` directly inside the block.
+                    let mut depth = 0i32;
+                    let mut j = 0;
+                    while j < item.tokens.len() {
+                        let t = &item.tokens[j];
+                        depth += i32::from(matches!(t.text.as_str(), "{" | "(" | "[")) - i32::from(matches!(t.text.as_str(), "}" | ")" | "]"));
+                        let starts = depth == 1 && j > 0 && (is_at(&item.tokens, j - 1, "{") || is_at(&item.tokens, j - 1, ";"));
+                        if starts && t.is(name) && is_at(&item.tokens, j + 1, "=") {
+                            let end = (j + 2..item.tokens.len()).find(|&e| is_at(&item.tokens, e, ";") || is_at(&item.tokens, e, "}")).unwrap_or(item.tokens.len());
+                            let n = value.len();
+                            item.tokens.splice(j + 2..end, value.clone());
+                            j += 2 + n;
+                            continue;
+                        }
+                        j += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            return Err(Error::at(0, format!("-D {name}: this file has no `param {name}` or `shape {name}` to set")));
+        }
+    }
+    Ok(items.into_iter().flat_map(|i| i.tokens).collect())
 }
 
 /// Where a `use` statement starts at `at`, if one does (`use` or `pub use`, `pub(crate) use`).
@@ -82,6 +144,7 @@ fn use_at(tokens: &[Token], at: usize) -> Option<usize> {
 }
 
 fn within(tokens: Tokens, file: &Path, around: &mut Vec<PathBuf>) -> Result<Tokens> {
+    let tokens = opened(tokens, file, around)?;
     let modules: BTreeSet<&str> = tokens.windows(2).filter(|w| w[0].is("mod")).map(|w| w[1].text.as_str()).collect();
     // The `use`s of other `.dg` files: where each starts, and what it asks for.
     let mut uses: Vec<(usize, Use)> = Vec::new();
@@ -199,6 +262,60 @@ fn within(tokens: Tokens, file: &Path, around: &mut Vec<PathBuf>) -> Result<Toke
     Ok(out)
 }
 
+/// `#[path = "h.dg"] mod h;` whose file declares params, variants, shapes, codes, names or records:
+/// those are the program's, so they stand at the top of this file, and the rest of the file becomes
+/// the body of `mod h { .. }`, which sees them as an inline module does. Any other `#[path]` module
+/// stays as it is.
+fn opened(tokens: Tokens, file: &Path, around: &mut Vec<PathBuf>) -> Result<Tokens> {
+    const HOISTED: [&str; 6] = ["param", "variant", "shape", "codes", "names", "record"];
+    if !tokens.iter().any(|t| t.is("path")) {
+        return Ok(tokens);
+    }
+    let mut out = Tokens::with_capacity(tokens.len());
+    for item in top_items(&tokens) {
+        let t = &item.tokens;
+        // `# [ path = "h.dg" ] [pub] mod NAME ;`
+        let path = match t.as_slice() {
+            [hash, open, path, eq, lit, close, rest @ ..]
+                if hash.is("#") && open.is("[") && path.is("path") && eq.is("=") && close.is("]") && lit.kind == Kind::Literal && item.keyword == "mod" && rest.last().is_some_and(|l| l.is(";")) =>
+            {
+                crate::cargo::unquote(&lit.text).filter(|p| p.ends_with(".dg"))
+            }
+            _ => None,
+        };
+        let Some(helper) = path.map(|p| file.with_file_name(p)).filter(|p| p.is_file()) else {
+            out.extend(item.tokens);
+            continue;
+        };
+        let line = item.line;
+        let shown = helper.display();
+        let text = std::fs::read_to_string(&helper).map_err(|e| Error::at(line, format!("cannot read {shown}: {e}")))?;
+        let inside = |e: Error| Error::at(line, format!("{shown}:{}: {}", e.line, e.message));
+        around.push(helper.clone());
+        let helper_tokens = within(lex(&text).map_err(inside)?, &helper, around).map_err(inside)?;
+        around.pop();
+        let parts = top_items(&helper_tokens);
+        if !parts.iter().any(|p| HOISTED.contains(&p.keyword.as_str())) {
+            out.extend(item.tokens);
+            continue;
+        }
+        let at_line = |tokens: Tokens| tokens.into_iter().map(|t| Token { line, ..t });
+        let (hoisted, rest): (Vec<Item>, Vec<Item>) = parts.into_iter().partition(|p| HOISTED.contains(&p.keyword.as_str()));
+        for p in hoisted {
+            out.extend(at_line(p.tokens));
+        }
+        // `[pub] mod NAME` without the attribute and the `;`, then the body.
+        let head = &item.tokens[6..item.tokens.len() - 1];
+        out.extend(at_line(head.to_vec()));
+        out.extend(crate::sugar::toks("{", line));
+        for p in rest {
+            out.extend(at_line(p.tokens));
+        }
+        out.extend(crate::sugar::toks("}", line));
+    }
+    Ok(out)
+}
+
 /// An `accept` for each imported variant that no `expect` or `accept` of the file names.
 fn accepted(tokens: &[Token], variants: &[(String, PathBuf)]) -> Tokens {
     let mut named: BTreeSet<&str> = BTreeSet::new();
@@ -219,6 +336,11 @@ fn accepted(tokens: &[Token], variants: &[(String, PathBuf)]) -> Tokens {
         }
     }
     out
+}
+
+/// Whether `tokens[k]` is `text`.
+fn is_at(tokens: &[Token], k: usize, text: &str) -> bool {
+    tokens.get(k).is_some_and(|t| t.is(text))
 }
 
 /// Whether an item that clashes can take another name: a function, constant or static.

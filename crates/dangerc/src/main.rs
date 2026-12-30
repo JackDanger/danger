@@ -432,6 +432,9 @@ fn main() -> ExitCode {
     danger_rt::lifeline::hold();
     let mut args = std::env::args_os().skip(1);
     let all: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some(code) = with_defines(&all) {
+        return code;
+    }
     // Each thread of a proof search has a solver, whose lists grow and go. The allocator kept a gigabyte of them.
     if all.first().is_some_and(|command| command == "prove") {
         danger_rt::check::give_back_blocks_over(1 << 20);
@@ -458,6 +461,51 @@ fn main() -> ExitCode {
             ExitCode::from(cli::report::INVALID)
         }
     }
+}
+
+/// `-D NAME=VALUE` (or `-DNAME=VALUE`), before any `--`, sets a param of the file for one run of
+/// any command. The settings go in [`imports::DEFINES`], where every reading of the file takes them
+/// (so a checker's cache and digest see them too), and danger runs again without them.
+fn with_defines(all: &[String]) -> Option<ExitCode> {
+    let mut rest: Vec<&String> = Vec::with_capacity(all.len());
+    let mut defines: Vec<String> = Vec::new();
+    let mut it = all.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            rest.push(arg);
+            rest.extend(it.by_ref());
+            break;
+        }
+        if arg == "-D" {
+            let Some(value) = it.next() else {
+                cli::report::error("-D takes NAME=VALUE");
+                return Some(ExitCode::from(cli::report::INVALID));
+            };
+            defines.push(value.clone());
+        } else if let Some(value) = arg.strip_prefix("-D").filter(|v| !v.is_empty()) {
+            defines.push(value.to_owned());
+        } else {
+            rest.push(arg);
+        }
+    }
+    if defines.is_empty() {
+        return None;
+    }
+    if let Some(bad) = defines.iter().find(|d| !d.split_once('=').is_some_and(|(n, v)| !n.trim().is_empty() && !v.trim().is_empty())) {
+        cli::report::error(&format!("-D takes NAME=VALUE, not `{bad}`"));
+        return Some(ExitCode::from(cli::report::INVALID));
+    }
+    let mut lines: Vec<String> = std::env::var(imports::DEFINES).map(|v| v.lines().map(str::to_owned).collect()).unwrap_or_default();
+    lines.extend(defines);
+    let exe = std::env::current_exe().ok()?;
+    let status = std::process::Command::new(exe).args(rest).env(imports::DEFINES, lines.join("\n")).status();
+    Some(match status {
+        Ok(status) => ExitCode::from(status.code().map_or(1, |c| c as u8)),
+        Err(e) => {
+            cli::report::error(&format!("cannot run danger again with the -D settings: {e}"));
+            ExitCode::from(cli::report::INVALID)
+        }
+    })
 }
 
 /// A compile error as `FILE:LINE: MESSAGE`, followed by the line it names.
