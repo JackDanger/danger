@@ -471,6 +471,7 @@ fn param_type(ty: &[Token], known: &BTreeSet<String>) -> Option<(String, bool)> 
 
 /// `fn NAME(a: T, ..) -> R`: the types of a function's parameters, whether each is borrowed, and
 /// what it returns, when a trace can give each of them.
+#[allow(clippy::type_complexity)]
 fn signature(body: &[Token], known: &BTreeSet<String>) -> Option<(String, Vec<(String, bool)>, String)> {
     let at = body.iter().position(|t| t.is("fn"))?;
     let name = body.get(at + 1)?.text.clone();
