@@ -270,3 +270,30 @@ fn a_soak_history_with_many_writes_in_flight_and_many_that_never_return_decides_
     let states: usize = text.split(" states searched").next().and_then(|t| t.rsplit('(').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"));
     assert!(states < 20_000, "{states} states for {} ops: {text}", ops.len());
 }
+
+#[test]
+fn a_function_that_takes_a_struct_or_a_vec_of_structs_is_called_from_a_trace() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay-args");
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |name: &str, trace: &str| -> (i32, String) {
+        let file = dir.join(name);
+        std::fs::write(&file, trace).unwrap();
+        let Output { status, stdout, stderr } = start::danger().args(["replay", fixture("args.dg").to_str().unwrap(), "--trace", file.to_str().unwrap()]).output().expect("danger runs");
+        (status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+    };
+    let good = concat!(
+        "{\"call\":\"h\",\"args\":[{\"a\":\"x\",\"n\":1}],\"result\":1}\n",
+        "{\"call\":\"total\",\"args\":[[{\"a\":\"x\",\"n\":1},{\"a\":\"y\",\"n\":41}]],\"result\":42}\n",
+        "{\"call\":\"total\",\"args\":[[]],\"result\":0}\n",
+        "{\"call\":\"names\",\"args\":[[{\"a\":\"x\",\"n\":1},{\"a\":\"y\",\"n\":2}]],\"result\":\"x,y\"}\n",
+    );
+    let (code, text) = run("good.jsonl", good);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("REPLAYED: 4 steps"), "{text}");
+    let (code, text) = run("bad.jsonl", "{\"call\":\"total\",\"args\":[[{\"a\":\"x\",\"n\":1}]],\"result\":2}\n");
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("DIVERGED: line 1"), "{text}");
+    // A field the struct does not have is no `E`: the trace is invalid, not a divergence.
+    let (code, text) = run("invalid.jsonl", "{\"call\":\"h\",\"args\":[{\"a\":\"x\"}],\"result\":1}\n");
+    assert_eq!(code, 4, "{text}");
+}
