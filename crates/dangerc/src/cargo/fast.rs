@@ -51,7 +51,7 @@ pub(super) enum Outcome {
 }
 
 enum PlanBuild {
-    Ready(FastPlan),
+    Ready(Box<FastPlan>),
     NeedHostedImage(PathBuf),
 }
 
@@ -111,7 +111,7 @@ pub(super) fn try_local_rattle(
                     started.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            cached
+            Box::new(cached)
         }
         None => {
             // A failed replan can leave a partially refreshed staging tree.
@@ -264,7 +264,7 @@ pub(super) fn watch_local_rattle(
         .and_then(|mut plan| {
             refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key).then_some(plan)
         }) {
-        Some(cached) => cached,
+        Some(cached) => Box::new(cached),
         None => {
             if plan_path.exists() {
                 fs::remove_file(&plan_path)
@@ -633,7 +633,7 @@ fn build_plan(
             .is_ok_and(|p| is_immutable_package(&p.id))
     });
     let reusable = all_macros_immutable && scripts_path.is_some();
-    Ok(PlanBuild::Ready(FastPlan {
+    Ok(PlanBuild::Ready(Box::new(FastPlan {
         reusable,
         scripts: scripts_path.unwrap_or_default(),
         program: prepared.program,
@@ -650,7 +650,7 @@ fn build_plan(
         alone: prepared.alone,
         user_specs,
         extra_options,
-    }))
+    })))
 }
 
 fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path: &Path, stdlib_key: &str) -> bool {
