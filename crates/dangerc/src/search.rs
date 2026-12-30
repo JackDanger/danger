@@ -122,6 +122,11 @@ const QUICK: usize = 250_000;
 /// need the optimizer.
 const SOON: Duration = Duration::from_millis(1000);
 
+/// How long the interpreter may take. A checker is built in about twice this.
+const AT_ONCE: Duration = Duration::from_millis(100);
+/// A case of fewer states is worth interpreting again.
+const INTERPRETED: usize = 1000;
+
 /// The checker of one generated model, built when it is first needed.
 pub(crate) struct Checker<'s> {
     pub(crate) source: &'s Source,
@@ -160,6 +165,9 @@ impl<'s> Checker<'s> {
         }
         let forgotten = self.quick.get().is_some_and(|draft| !draft.is_file());
         if self.optimized.get().is_none() && !forgotten && !self.long(case).exists() {
+            if let Some(output) = self.interpreted(inv, case, show, limit)? {
+                return Ok(output);
+            }
             if let Some(output) = self.quickly(inv, case, show, limit)? {
                 return Ok(output);
             }
@@ -198,6 +206,60 @@ impl<'s> Checker<'s> {
         })
     }
 
+    /// What the interpreter finds, if it knows all of the checker, is done soon, and rustc finds
+    /// nothing wrong with the program meanwhile.
+    fn interpreted(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<Option<ExploreOutput>, String> {
+        if cfg!(test) || self.maker.is_some() || self.quick.get().is_some() || case.spec.is_some() || self.compiled(case).exists() || std::env::var_os("DANGER_CHECKER").is_some_and(|how| how == "compiled") {
+            return Ok(None);
+        }
+        let (slip, started) = (Slip::new(self.source)?, Instant::now());
+        let ran = self.source.drafted(self.model.as_deref(), &self.variants, |quick, text| {
+            if quick.is_built(text) {
+                return None;
+            }
+            let file = slip.0.with_extension("rs");
+            std::fs::write(&file, text).ok()?;
+            let mut asked = Command::new(std::env::current_exe().ok()?);
+            asked.arg(crate::interpret::CHECK).arg(&file).arg(&self.source.stem).arg(self.variants.join(","));
+            // The explorer starts threads of its own.
+            asked.env("RUST_MIN_STACK", crate::interpret::STACK.to_string());
+            let cmd = asked_of(asked, inv, case, limit, &slip);
+            let over = Arc::new(AtomicBool::new(false));
+            let ended = std::thread::scope(|scope| {
+                let sound = scope.spawn(|| crate::quick::until(&over, || quick.is_sound(text)));
+                let ended = within(cmd, AT_ONCE);
+                let unsure = match &ended {
+                    Ok(Some(output)) => output.exit_code == crate::interpret::UNSURE,
+                    Ok(None) => {
+                        // Only a hint: the next check of the model builds its checker at once.
+                        let _ = std::fs::write(self.compiled(case), "");
+                        true
+                    }
+                    Err(_) => true,
+                };
+                over.store(unsure, Ordering::Relaxed);
+                (sound.join().unwrap_or(false) && !unsure).then_some(ended)
+            });
+            let _ = std::fs::remove_file(&file);
+            ended?.ok()?
+        })?;
+        let Some(output) = ran.map(|output| reported(output, &slip, self.source, inv, case)) else { return Ok(None) };
+        if self.source.show_timings {
+            eprintln!("danger: checker interpreted, types checked (rustc) {:.2} s", started.elapsed().as_secs_f64());
+        }
+        Ok(self.told(output, show))
+    }
+
+    /// Shows the output of a search that came to its end.
+    fn told(&self, output: ExploreOutput, show: Show) -> Option<ExploreOutput> {
+        let ended = output.report.is_some() && crate::cli::report::interrupted(output.exit_code).is_none();
+        if ended && show == Show::Everything {
+            eprint!("{}", output.stderr);
+            relay_text(&output.stdout);
+        }
+        ended.then_some(output)
+    }
+
     /// What an unoptimized checker finds, if it comes to an end before the optimized one is built.
     fn quickly(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<Option<ExploreOutput>, String> {
         let binary = self.built(Tier::Quick)?;
@@ -207,18 +269,25 @@ impl<'s> Checker<'s> {
             First::Ended(output) => reported(output, &slip, self.source, inv, case),
             First::Built(optimized) => return optimized.map(|_| None),
         };
-        let ended = output.report.is_some() && crate::cli::report::interrupted(output.exit_code).is_none();
-        if ended && show == Show::Everything {
-            eprint!("{}", output.stderr);
-            relay_text(&output.stdout);
+        if output.report.as_ref().is_some_and(|r| r.states().is_some_and(|n| n < INTERPRETED)) {
+            let _ = std::fs::remove_file(self.compiled(case));
         }
-        Ok(ended.then_some(output))
+        Ok(self.told(output, show))
     }
 
     /// Present once the case took an optimized checker, which the next run then starts with.
     fn long(&self, case: &Case) -> PathBuf {
+        self.hint("long", case)
+    }
+
+    /// Present once the interpreter took too long for the case.
+    fn compiled(&self, case: &Case) -> PathBuf {
+        self.hint("compiled", case)
+    }
+
+    fn hint(&self, what: &str, case: &Case) -> PathBuf {
         let names = [self.variants.join("+"), case.model.clone().unwrap_or_default(), case.spec.clone().unwrap_or_default(), case.mode.to_string()];
-        self.source.crate_dir.join(format!("long-{}", names.join("-")))
+        self.source.crate_dir.join(format!("{what}-{}", names.join("-")))
     }
 }
 
@@ -292,7 +361,11 @@ fn failed(source: &Source, why: &std::io::Error) -> String {
 
 /// Explores one case with the checker built for it, which leaves its answers in `slip`.
 fn command(binary: &Path, inv: &Invocation, case: &Case, limit: Option<usize>, slip: &Slip) -> Command {
-    let mut cmd = Command::new(binary);
+    asked_of(Command::new(binary), inv, case, limit, slip)
+}
+
+/// Asks what explores one case the question of that case.
+fn asked_of(mut cmd: Command, inv: &Invocation, case: &Case, limit: Option<usize>, slip: &Slip) -> Command {
     cmd.args(options(inv, limit)).env(ANSWERS, &slip.0).env_remove("DANGER_CHECK_PROGRESS").env_remove("DANGER_SPEC");
     if case.mode == "fine" || (case.spec.is_some() && inv.fine) {
         cmd.arg("--fine");

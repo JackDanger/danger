@@ -397,6 +397,21 @@ pub fn generated(
         out.push_str(audit);
         return Ok(out);
     }
+    let mut notes = Vec::new();
+    for r in &program.refinements {
+        let spec = program.specs.iter().find(|s| s.name == r.spec).expect("sema checked the spec");
+        if spec.actions.iter().any(|a| a.fair.is_some()) {
+            notes.push(format!("refines {0}: checked for safety only; {0}'s fairness is not checked against the program", r.spec));
+        }
+    }
+    if tracked {
+        let weak: Vec<&str> = symbols.weak.iter().filter(|w| !symbols.havoc.contains(*w)).map(String::as_str).collect();
+        notes.push(format!(
+            "weak orderings on {}: a pass needs every race in every explored execution to be between two seqcst accesses (DRF-SC), which makes the program robust",
+            weak.join(", ")
+        ));
+    }
+    writeln!(out, "fn __notes() -> Vec<&'static str> {{ vec!{notes:?} }}\n").unwrap();
     out.push_str("fn main() {\n    let options = danger_rt::Options::from_args();\n");
     if crate::slice::recording() {
         // The search is this checker's: the calls that follow are all of its calls.
@@ -406,21 +421,7 @@ pub fn generated(
         out.push_str("    if options.trace.is_none() && options.simulation.is_none() {\n        danger_rt::check::count_steps();\n    }\n");
     }
     out.push_str("    match std::env::var(\"DANGER_SPEC\").ok().as_deref() {\n        None => {\n");
-    for r in &program.refinements {
-        let spec = program.specs.iter().find(|s| s.name == r.spec).expect("sema checked the spec");
-        if spec.actions.iter().any(|a| a.fair.is_some()) {
-            writeln!(out, "            danger_rt::answers::line(format_args!(\"refines {0}: checked for safety only; {0}'s fairness is not checked against the program\"));", r.spec).unwrap();
-        }
-    }
-    if tracked {
-        let weak: Vec<&str> = symbols.weak.iter().filter(|w| !symbols.havoc.contains(*w)).map(String::as_str).collect();
-        writeln!(
-            out,
-            "            danger_rt::answers::line(format_args!(\"weak orderings on {}: a pass needs every race in every explored execution to be between two seqcst accesses (DRF-SC), which makes the program robust\"));",
-            weak.join(", ")
-        )
-        .unwrap();
-    }
+    out.push_str("            __notes().iter().for_each(|note| danger_rt::answers::line(format_args!(\"{note}\")));\n");
     writeln!(out, "            __check::<__TheModel>(\"{name}\", options)\n        }}").unwrap();
     for spec in &program.specs {
         let options = if program.refinements.iter().chain(&program.spec_refinements).any(|r| r.spec == spec.name) {

@@ -26,6 +26,15 @@ macro_rules! numbers {
                 match self { Num::Any => "?", $(Num::$name => stringify!($ty)),* }
             }
 
+            fn bytes(self, n: i128) -> Option<Vec<u8>> {
+                match self { Num::Any => None, $(Num::$name => Some($ty::try_from(n).ok()?.to_ne_bytes().to_vec())),* }
+            }
+
+            fn hash_as_compiled(self, n: i128, h: &mut impl Hasher) -> Option<()> {
+                match self { Num::Any => return None, $(Num::$name => $ty::try_from(n).ok()?.hash(h)),* }
+                Some(())
+            }
+
             /// The least and the largest value, and how many bits it has. The largest `u128` do not fit
             /// here, and are refused.
             pub fn range(self) -> (i128, i128, u32) {
@@ -208,6 +217,41 @@ pub fn taken(parts: Parts) -> Vec<Value> {
 }
 
 impl Value {
+    /// Feeds `h` just what the compiled program's value of this type feeds it, if that is known.
+    pub fn hash_as_compiled(&self, h: &mut impl Hasher) -> Option<()> {
+        match self {
+            Value::Int(n, num) => num.hash_as_compiled(*n, h)?,
+            Value::Bool(b) => b.hash(h),
+            Value::Char(c) => c.hash(h),
+            Value::Text(text) => text.hash(h),
+            Value::Unit => {}
+            Value::Tuple(all) => all.iter().try_for_each(|v| v.hash_as_compiled(h))?,
+            Value::List(shape, all) => {
+                h.write_usize(all.len());
+                match all.first() {
+                    // A slice of numbers is hashed as its bytes.
+                    Some(Value::Int(..)) if matches!(shape, Shape::Array | Shape::Vec) => {
+                        let mut bytes = Vec::new();
+                        for v in all.iter() {
+                            let Value::Int(n, num) = v else { return None };
+                            bytes.extend(num.bytes(*n)?);
+                        }
+                        h.write(&bytes);
+                    }
+                    _ => all.iter().try_for_each(|v| v.hash_as_compiled(h))?,
+                }
+            }
+            Value::Data(def, k, all) => {
+                if def.is_enum && def.variants.len() > 1 {
+                    h.write_isize(isize::try_from(def.variants[*k as usize].number).ok()?);
+                }
+                all.iter().try_for_each(|v| v.hash_as_compiled(h))?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     pub fn usize(n: usize) -> Value {
         Value::Int(n as i128, Num::Usize)
     }

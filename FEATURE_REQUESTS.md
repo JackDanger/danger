@@ -45,11 +45,6 @@ Where one does not hold yet, the gap is a request below.
   types or constants, or a trait's methods where an impl in another file is derived, is for a type with no
   size, or has an associated type in its header. In a package of 92,000 lines that takes about 105 to 170 ms on a busy machine, against 15
   to 40 ms for other edits. Done when `tests/edit_speed.rs` holds such an edit to 100 ms.
-- **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1–0.2 s after an edit.
-  Unused mailbox, lock-pending, weak-ordering `loc`, and transition `__View` machinery is now omitted from
-  generated Rust (14–25% less generated code, ~10–12% faster edit-to-check on `peterson.dg`), leaving `rustc`
-  codegen and the linker. Done when an edit-to-check cycle finishes under 50 ms (faster linking or the fast
-  backend).
 
 ### Superset of Rust and Rattle
 

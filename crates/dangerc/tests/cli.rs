@@ -451,7 +451,7 @@ fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
     let p = Project::new("verdicts");
     let counter = include_str!("../../../bench/agent/counter/counter.dg");
     p.file("my counter.dg", counter);
-    let human = p.run(&["test", "my counter.dg", "--verbose"]);
+    let human = p.cmd().args(["test", "my counter.dg", "--verbose"]).env("DANGER_CHECKER", "compiled").output().unwrap();
     let log = String::from_utf8_lossy(&human.stderr);
     assert_eq!(log.matches("checker build").count(), 2, "{log}");
     let text = stdout(human);

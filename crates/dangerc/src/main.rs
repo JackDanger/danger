@@ -482,6 +482,9 @@ fn main() -> ExitCode {
         verdict::run(all)
     } else if all.first().map(String::as_str) == Some("z3") {
         formal::control::solver::z3_dg::cli_main(&all[1..]).map(|()| ExitCode::SUCCESS)
+    } else if std::env::args().nth(1).is_some_and(|command| command == interpret::CHECK) {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        interpret::check(&rest).map(|()| ExitCode::SUCCESS)
     } else if args.next().is_some_and(|command| command == interpret::COMMAND) {
         let rest: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
         interpret::main(&rest).map(|()| ExitCode::SUCCESS)
@@ -932,6 +935,21 @@ impl Source {
         let _lock = home::lock(&self.crate_dir)?;
         self.generate(model, Backend::Rustc)?;
         self.build_checker(variants, tier)
+    }
+
+    /// Writes the checker of the program with the values of `model`, and gives its text to `with`,
+    /// with the compiler that would build it unoptimized.
+    fn drafted<T>(&self, model: Option<&str>, variants: &[String], with: impl FnOnce(&quick::Quick<'_>, &str) -> T) -> Result<T, String> {
+        let text = {
+            let _lock = home::lock(&self.crate_dir)?;
+            self.generate(model, Backend::Rustc)?;
+            std::fs::read_to_string(self.crate_dir.join("src").join("check.rs")).map_err(|e| format!("cannot read the checker: {e}"))?
+        };
+        self.shows_its_state()?;
+        self.known_variants(variants)?;
+        let (runtime, shared, target, name) = (self.home.runtime(), self.home.shared(), self.home.work.join("danger-build"), format!("{}-{}-check", self.stem, self.key));
+        let quick = quick::Quick { made: quick::Made::Draft, runtime: &runtime, shared: &shared, target: &target, source: Path::new(""), name: &name, variants };
+        Ok(with(&quick, &text))
     }
 
     fn build_checker(&self, variants: &[String], tier: Tier) -> Result<PathBuf, String> {

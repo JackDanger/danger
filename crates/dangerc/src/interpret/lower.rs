@@ -308,6 +308,8 @@ impl Program {
                 Item::Struct { name, fields, derives } => self.define(name.clone(), false, vec![(name, fields, None, false)], &derives)?,
                 Item::Enum { name, variants, derives } => self.define(name, true, variants, &derives)?,
                 Item::Function { name, function } => bodies.push((full(&name), None, function)),
+                // What a checker keeps for later. Nothing that is run here reads it.
+                Item::Constant { ty: Type::Named(kept, _), .. } if kept == "OnceLock" => {}
                 Item::Constant { name, ty, value } => constants.push((name, ty, value)),
                 Item::Module { name, items } => self.declare(items, &full(&name), bodies, constants)?,
                 Item::Alias { name, ty } => drop(self.aliases.insert(name, ty)),
@@ -368,6 +370,15 @@ impl Program {
 
     pub fn method(&self, ty: &str, name: &str) -> Option<usize> {
         self.methods.get(ty)?.get(name).copied()
+    }
+
+    /// The names of the methods of a type.
+    pub fn methods(&self, ty: &str) -> impl Iterator<Item = &str> {
+        self.methods.get(ty).into_iter().flat_map(|all| all.keys()).map(String::as_str)
+    }
+
+    pub fn function(&self, name: &str) -> Option<usize> {
+        self.named.get(name).copied()
     }
 }
 
@@ -1086,6 +1097,11 @@ impl<'p> Lower<'p> {
             return Ok((Node::Call(k, self.arguments(args, types)?), result.clone()));
         }
         let name = path.iter().rev().take(2).rev().cloned().collect::<Vec<_>>().join("::");
+        if let ("array::from_fn", Type::Array(_, len), [made]) = (name.as_str(), want, args) {
+            if !len.is_empty() {
+                return self.expr(&Expr::Fill(Box::new(super::parse::length(len)?), Box::new(made.clone())), want);
+            }
+        }
         let same = |args: &[Type]| args.first().cloned().unwrap_or(Type::Unknown);
         let ty = match name.as_str() {
             "Default::default" => return Ok((Node::Default(want.clone()), want.clone())),
@@ -1129,6 +1145,7 @@ impl<'p> Lower<'p> {
                 return Ok((Node::Known(name, Vec::new(), self.arguments(args, &types)?, Type::Unknown), Type::Tuple(Vec::new())));
             }
             "audit::saw" => Type::Tuple(Vec::new()),
+            "check::key_hasher" => named("StateHash"),
             "mem::size_of_val" => named("usize"),
             _ => match path.iter().rev().nth(1).and_then(|ty| Num::named(ty)) {
                 Some(num) if path.last().is_some_and(|n| n == "from") => named(num.name()),

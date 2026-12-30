@@ -905,10 +905,14 @@ fn refuse_option(message: String) -> ! {
 
 impl Options {
     pub fn from_args() -> Self {
+        Self::of(std::env::args().skip(1))
+    }
+
+    /// What a checker that is given these arguments is asked to do.
+    pub fn of(mut args: impl Iterator<Item = String>) -> Self {
         crate::answers::keep();
         crate::lifeline::follow();
         let mut options = Options::default();
-        let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--max-states" => {

@@ -1,6 +1,7 @@
 //! Runs the functions of a program. Whatever it is not sure of ends the run with [`Flow::Stop`], and the
 //! caller compiles the program instead.
 
+use std::hash::Hasher as _;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
@@ -979,6 +980,7 @@ impl<'p, 'o> Machine<'p, 'o> {
                 danger_rt::hb::report(self.text(message, false)?);
                 UNIT
             }
+            ("check::key_hasher", _) => Value::Outside,
             ("danger_rt::fine", _) => Value::Bool(danger_rt::fine()),
             ("danger_rt::splits_locks", _) => Value::Bool(danger_rt::splits_locks()),
             ("audit::broken", [Value::Int(n, _)]) => Value::Bool(danger_rt::audit::broken(*n as u32)),
@@ -1344,6 +1346,13 @@ impl<'p, 'o> Machine<'p, 'o> {
                 }
             }
             Value::Outside => match (name, &values[..]) {
+                ("finish", []) => {
+                    let mut h = danger_rt::check::key_hasher();
+                    if self.hashed.iter().any(|v| v.hash_as_compiled(&mut h).is_none()) {
+                        return stop("a hash of a value whose type is not known");
+                    }
+                    Ok(Value::Int(h.finish().into(), Num::U64))
+                }
                 ("tick", []) => {
                     self.oracle()?.tick();
                     Ok(UNIT)

@@ -31,10 +31,14 @@ impl Dir {
         (out.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
-    /// Whether a checker was built with this Cargo profile.
     fn built(&self, profile: &str) -> bool {
-        fs::read_dir(self.0.join("cache/danger-build").join(profile)).is_ok_and(|all| all.flatten().any(|f| f.file_name().to_string_lossy().contains("-check")))
+        built(&self.0.join("cache"), profile)
     }
+}
+
+/// Whether a checker was built in this target directory with this profile.
+fn built(target: &Path, profile: &str) -> bool {
+    fs::read_dir(target.join("danger-build").join(profile)).is_ok_and(|all| all.flatten().any(|f| f.file_name().to_string_lossy().contains("-check")))
 }
 
 impl Drop for Dir {
@@ -70,7 +74,7 @@ fn a_small_model_never_waits_for_the_optimizer() {
     let dir = Dir::new("small", &counters(3));
     let (code, text) = dir.run(&["check", "m.dg"]);
     assert_eq!(code, 0, "{text}");
-    assert!(dir.built("quick") && !dir.built("fast"), "{text}");
+    assert!(!dir.built("fast"), "{text}");
 }
 
 /// The same file, not an equal one, so that the second directory cannot have compiled it.
@@ -81,7 +85,7 @@ fn a_checker_is_compiled_once_for_all_directories_that_share() {
     let shared = shared();
     let source = counters(4);
     let (one, two) = (Dir::new("one", &source), Dir::new("two", &source));
-    let check = |dir: &Dir| dir.ran(start::danger().env("DANGER_SHARED_DIR", &shared), &["check", "m.dg", "--json"]);
+    let check = |dir: &Dir| dir.ran(start::danger().env("DANGER_SHARED_DIR", &shared).env("DANGER_CHECKER", "compiled"), &["check", "m.dg", "--json"]);
     let files = |dir: &Dir| -> Vec<u64> {
         let all = fs::read_dir(dir.0.join("cache/danger-build/quick")).unwrap().flatten();
         all.filter(|f| f.file_name().to_string_lossy().contains("-check")).map(|f| f.metadata().unwrap().ino()).collect()
@@ -160,6 +164,41 @@ fn an_unoptimized_program_still_stops_at_an_overflow() {
     let dir = Dir::new("overflow", "shared n: u8 = 255;\nproc p { let was: u8 = load n; store n = was + 1; }\n");
     let (code, text) = dir.run(&["run", "m.dg"]);
     assert!(code != 0 && text.contains("overflow"), "{text}");
+}
+
+/// Every example says the same of itself interpreted and compiled, and most are interpreted.
+#[test]
+fn an_interpreted_check_says_what_a_compiled_one_does() {
+    let examples = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let names = ["peterson", "two_phase_commit", "alternating_bit", "bank", "quorum_ack", "s3_cleanup", "stale_generation", "fairness_probe", "even"];
+    let mut interpreted = 0;
+    for name in names {
+        // No checker of this text was ever built, so none is there to be used again.
+        let text = format!("{}\nconst RUN: u64 = {};\n", fs::read_to_string(examples.join(format!("{name}.dg"))).unwrap(), std::process::id());
+        let dir = Dir::new(&format!("both-{name}"), &text);
+        let check = |mode: &str, target: &str, how: &str| {
+            let out = start::danger().current_dir(&dir.0).args(["check", "m.dg", mode]).env("DANGER_TARGET_DIR", dir.0.join(target)).env("DANGER_CHECKER", how).output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let modes = ["--no-symmetry", "--fine"];
+        // Once a checker is built, it answers in every directory.
+        let ours = modes.map(|mode| check(mode, "one", ""));
+        assert_eq!(ours, modes.map(|mode| check(mode, "two", "compiled")), "{name}");
+        assert!(built(&dir.0.join("two"), "quick"), "{name}");
+        interpreted += usize::from(!built(&dir.0.join("one"), "quick"));
+    }
+    assert!(interpreted > names.len() / 2, "only {interpreted} were interpreted");
+}
+
+/// The interpreter runs this program to its end. Only rustc knows that a type or a borrow in it is wrong.
+#[test]
+fn a_program_that_rustc_refuses_is_not_passed_by_the_interpreter() {
+    for body in ["let was: u32 = load n; let next: u64 = was; store n = next as u32;", "let mut all = vec![1u32]; let first = &all[0]; all.push(2); store n = *first;"] {
+        let dir = Dir::new("refused", &format!("shared n: u32 = 0;\nproc p {{ {body} }}\ninvariant small: n <= 9;\n"));
+        let (code, text) = dir.run(&["check", "m.dg"]);
+        assert_eq!(code, 4, "{body}\n{text}");
+        assert!(!text.contains("PASS"), "{body}\n{text}");
+    }
 }
 
 #[test]

@@ -61,6 +61,43 @@ pub fn main(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The command that runs the checker of `danger check` this way.
+pub const CHECK: &str = "interpret-check";
+
+/// `danger interpret-check FILE NAME FEATURES OPTIONS..`: does what the checker in `FILE` does when it is run.
+pub fn check(args: &[String]) -> Result<(), String> {
+    let [file, name, features, options @ ..] = args else { return Err(format!("{CHECK} runs the file of a checker: danger {CHECK} FILE NAME FEATURES")) };
+    ALONE.store(true, Ordering::Relaxed);
+    let source = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let features: Vec<String> = features.split(',').filter(|f| !f.is_empty()).map(str::to_string).collect();
+    let loaded = load(&source, &features).unwrap_or_else(|why| give_up(&why));
+    if let Some(method) = loaded.program.methods(MODEL).find(|m| !KNOWN.contains(m)) {
+        give_up(&format!("a checker with `{method}`"));
+    }
+    let options = danger_rt::Options::of(options.iter().cloned());
+    if source.contains(COUNTS) {
+        danger_rt::check::count_steps();
+    }
+    deep(|| {
+        danger_rt::audit::about(Running::new(loaded), || {
+            let notes = settled(asked_of(program(), None, "__notes", None, Vec::new())).unwrap_or_else(|| give_up("a checker without notes"));
+            notes.parts().iter().for_each(|note| danger_rt::answers::line(format_args!("{}", text(note))));
+            danger_rt::check::check::<Interpreted>(name, options);
+        });
+    });
+    Ok(())
+}
+
+/// How a checker's `main` says that it counts the steps of its processes.
+const COUNTS: &str = "\n        danger_rt::check::count_steps();\n";
+
+/// What [`Interpreted`] does as the checker says, and at the end what only changes how states are kept.
+const KNOWN: &[&str] = &[
+    "init", "processes", "process_name", "is_daemon", "is_fair", "is_strong", "is_done", "step", "location", "describe", "invariants", "properties",
+    "refinements", "persistence", "constraints", "antecedents", "leaked", "mir_decides", "stands_apart", "weak_orderings", "interchangeable", "permute",
+    "process_key", "tells_apart", "snapshots", "rows",
+];
+
 /// What a thread of the interpreter may put on its stack: a program may nest its calls deep.
 pub const STACK: usize = 64 << 20;
 
@@ -136,7 +173,13 @@ fn settled<T>(run: eval::Run<T>) -> T {
 
 /// Calls a method of the model. The state is the first argument if there is one.
 fn asked(loaded: &Loaded, name: &str, state: Option<&Value>, rest: Vec<Value>) -> eval::Run<Option<Value>> {
-    let Some(routine) = loaded.program.method(MODEL, name) else { return Ok(None) };
+    asked_of(loaded, Some(MODEL), name, state, rest)
+}
+
+/// Calls a method of a type, or a function of the program.
+fn asked_of(loaded: &Loaded, of: Option<&str>, name: &str, state: Option<&Value>, rest: Vec<Value>) -> eval::Run<Option<Value>> {
+    let found = of.map_or_else(|| loaded.program.function(name), |ty| loaded.program.method(ty, name));
+    let Some(routine) = found else { return Ok(None) };
     guarded(|| {
         let mut machine = Machine::new(loaded, None);
         let mut args: Vec<Value> = state.map(|s| Value::Ref(machine.keep(s.clone()))).into_iter().collect();
@@ -345,6 +388,35 @@ impl Model for Interpreted {
 
     fn constraints() -> Vec<Invariant<Value>> {
         invariants("constraints")
+    }
+
+    fn antecedents() -> Vec<Invariant<Value>> {
+        invariants("antecedents")
+    }
+
+    fn interchangeable(s: &Value) -> Vec<std::ops::Range<usize>> {
+        let of = |set: &Value| match set {
+            Value::Range(Some(from), Some(to), false) => number(from) as usize..number(to) as usize,
+            _ => give_up("a set of processes that is no range"),
+        };
+        call("interchangeable", Some(s), Vec::new()).map_or_else(Vec::new, |all| all.parts().iter().map(of).collect())
+    }
+
+    fn permute(s: &Value, to: &[usize]) -> Value {
+        let to = Value::list(value::Shape::Vec, to.iter().map(|k| Value::usize(*k)).collect());
+        call("permute", Some(s), vec![to]).unwrap_or_else(|| s.clone())
+    }
+
+    fn process_key(s: &Value, k: usize) -> u64 {
+        call("process_key", Some(s), pid(k)).map_or(k as u64, |key| number(&key) as u64)
+    }
+
+    fn tells_apart(predicate: &str) -> bool {
+        call("tells_apart", None, vec![Value::text(predicate)]).is_none_or(truth)
+    }
+
+    fn stands_apart(invariant: &str, k: usize) -> bool {
+        call("stands_apart", None, vec![Value::text(invariant), Value::usize(k)]).is_some_and(truth)
     }
 
     fn leaked(s: &Value) -> Option<String> {

@@ -92,7 +92,7 @@ pub(crate) fn output(command: &mut Command) -> std::io::Result<Output> {
                 child.wait()?;
                 return Err(stopped());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         };
         let text = |read: std::thread::ScopedJoinHandle<'_, std::io::Result<Vec<u8>>>| read.join().unwrap_or_else(|_| Ok(Vec::new()));
         Ok(Output { status, stdout: text(stdout)?, stderr: text(stderr)? })
@@ -152,6 +152,42 @@ impl Quick<'_> {
             Some(self.named(&library, text).is_file() || common.is_some_and(|c| c.is_file()))
         };
         find().unwrap_or(false)
+    }
+
+    /// Whether rustc takes the checker `text`: its types and its borrows are right. It generates no
+    /// code, and it checks again only what changed since the last time. Text that it takes with a
+    /// warning is not taken here, because only a build says the warning.
+    pub(crate) fn is_sound(&self, text: &str) -> bool {
+        let check = || {
+            let runtime = Runtime::of(self.runtime, self.shared)?;
+            let dir = self.target.join("typed");
+            let known = dir.join(format!("{}-{}", self.name, self.key(&runtime.library.display().to_string(), text)));
+            if crate::native_cache::says_all(text) && young(&known) {
+                return Some(());
+            }
+            // What the compiler remembers of a program it finds by the name of its file, so that is always
+            // the same, and one command at a time writes it.
+            let kept = dir.join(format!("{}.{}", self.name, self.variants.join("+")));
+            std::fs::create_dir_all(&kept).ok()?;
+            let turn = std::fs::File::create(kept.join("turn")).ok()?;
+            let own = Own::new(&dir)?;
+            let alone = turn.try_lock().is_ok();
+            let source = if alone { kept.join("checker.rs") } else { own.0.join("checker.rs") };
+            std::fs::write(&source, text).ok()?;
+            let mut rustc = self.rustc(&runtime, &source);
+            if alone {
+                let mut incremental = OsString::from("incremental=");
+                incremental.push(kept.join("known"));
+                rustc.arg("-C").arg(incremental);
+            }
+            let said = output(rustc.args(["--emit=metadata", "-o"]).arg(own.0.join("checker"))).ok()?;
+            if !said.status.success() || !said.stderr.is_empty() {
+                return None;
+            }
+            self.forget_older(&dir);
+            std::fs::write(&known, "").ok()
+        };
+        check().is_some()
     }
 
     fn checker(&self) -> Option<Built> {
@@ -365,7 +401,7 @@ impl Runtime {
     /// The library of this source and this choice of compiler, built if there is none.
     fn of(source: &Path, shared: &Path) -> Option<Runtime> {
         let compiler = crate::compiler::real(shared);
-        let library = shared.join(format!("runtime-{}", key(source, &compiler)?)).join("libdanger_rt.rlib");
+        let library = shared.join(format!("runtime-{}", known(source, &compiler)?)).join("libdanger_rt.rlib");
         let runtime = Runtime { library, compiler };
         if !runtime.library.is_file() {
             // Several commands that start at once need one library, and it takes every core for long.
@@ -426,6 +462,18 @@ fn stamp(compiler: &Path) -> Option<String> {
     let about = file.canonicalize().ok()?.metadata().ok()?;
     let age = about.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(format!("{} {}", about.len(), age.as_nanos()))
+}
+
+/// [`key`], which reads all of the source once for this command.
+fn known(runtime: &Path, compiler: &Path) -> Option<String> {
+    static KNOWN: std::sync::Mutex<Vec<(PathBuf, PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut all = KNOWN.lock().ok()?;
+    if let Some((_, _, key)) = all.iter().find(|(r, c, _)| r == runtime && c == compiler) {
+        return Some(key.clone());
+    }
+    let key = key(runtime, compiler)?;
+    all.push((runtime.to_owned(), compiler.to_owned(), key.clone()));
+    Some(key)
 }
 
 /// Names the runtime's source and its compiler.

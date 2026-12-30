@@ -1194,6 +1194,11 @@ impl Parser {
     }
 }
 
+/// The length of an array as its type writes it.
+pub fn length(text: &str) -> Read<Expr> {
+    Parser::new(crate::lexer::lex(text).map_err(|e| e.message)?).expr()
+}
+
 fn literal(text: &str) -> Option<Expr> {
     if let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
         return unescaped(inner).map(Expr::Text);
@@ -1232,6 +1237,10 @@ fn unescaped(text: &str) -> Option<String> {
             '\\' => '\\',
             '"' => '"',
             '\'' => '\'',
+            'u' => {
+                let code: String = all.by_ref().skip_while(|c| *c == '{').take_while(|c| *c != '}').collect();
+                char::from_u32(u32::from_str_radix(&code, 16).ok()?)?
+            }
             _ => return None,
         });
     }
