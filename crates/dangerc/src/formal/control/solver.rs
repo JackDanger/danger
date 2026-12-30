@@ -299,7 +299,7 @@ impl std::fmt::Display for Halt {
 pub struct Meter {
     limit: u64,
     spent: AtomicU64,
-    guard: Instant,
+    guard: Guard,
     /// What the attempt's costly questions needed so far.
     notes: Mutex<Vec<trail::Note>>,
 }
@@ -311,9 +311,31 @@ pub fn was_cut() -> bool {
     CUT.load(Relaxed)
 }
 
+/// When to give up whatever work is left.
+#[derive(Clone, Copy)]
+pub struct Guard {
+    until: Instant,
+    /// Set once nobody wants the answer any more.
+    unwanted: Option<&'static AtomicBool>,
+}
+
+impl From<Instant> for Guard {
+    fn from(until: Instant) -> Self {
+        Guard { until, unwanted: None }
+    }
+}
+
+impl Guard {
+    /// The same, but also once the flag is set.
+    pub fn unless(self) -> (Self, &'static AtomicBool) {
+        let unwanted: &AtomicBool = Box::leak(Box::default());
+        (Guard { unwanted: Some(unwanted), ..self }, unwanted)
+    }
+}
+
 impl Meter {
-    pub fn new(limit: u64, guard: Instant) -> Self {
-        Meter { limit, spent: AtomicU64::new(0), guard, notes: Mutex::default() }
+    pub fn new(limit: u64, guard: impl Into<Guard>) -> Self {
+        Meter { limit, spent: AtomicU64::new(0), guard: guard.into(), notes: Mutex::default() }
     }
 
     pub fn note(&self, note: trail::Note) {
@@ -339,7 +361,10 @@ impl Meter {
     }
 
     pub fn charge(&self, work: u64) -> Result<(), Halt> {
-        if Instant::now() > self.guard {
+        if self.guard.unwanted.is_some_and(|flag| flag.load(Relaxed)) {
+            return Err(Halt::Clock);
+        }
+        if Instant::now() > self.guard.until {
             CUT.store(true, Relaxed);
             return Err(Halt::Clock);
         }
@@ -352,7 +377,7 @@ impl Meter {
     }
 
     pub fn guard(&self) -> Instant {
-        self.guard
+        self.guard.until
     }
 
     /// What may still be spent.

@@ -115,6 +115,31 @@ fn only_what_is_proved_for_the_same_runs_is_taken_for_granted() {
     assert!(granted("assert!(v < 3); if v > 2 { store y = 1; } store x = 3;", &[], &[], Overflow::Wraps));
 }
 
+/// A check proves the built-in claims before it knows that the declared ones hold, from what the file says of them. That
+/// is what an attempt then finds, or the work is lost. A fact that does not hold makes it differ.
+#[test]
+fn what_a_check_expects_of_a_file_is_what_it_finds() {
+    if !live_z3() {
+        return;
+    }
+    let bare = ("shared x: u8 = 0; proc p { loop { store x = 1; store x = 0; } } invariant low: x < 2;", "proof low {\n}\n");
+    let peterson = (include_str!("../../../../../examples/peterson.dg"), include_str!("../../../../../examples/peterson.proof"));
+    let commit = (include_str!("../../../../../examples/two_phase_commit.dg"), include_str!("../../../../../examples/two_phase_commit.proof"));
+    for ((source, proof), broken) in [(bare, false), (peterson, false), (commit, false), (commit, true)] {
+        let program = model(source);
+        let mut seeds = super::saved::Book::parse(proof).select(&[]).unwrap();
+        if broken {
+            seeds.facts.truncate(1);
+        }
+        let job = Job { seeds: Some(&seeds), search: super::Effort::None, ..Job::new("test", &program, &[], BUDGET) };
+        let mut all = super::Attempts::new(&job).unwrap();
+        let ahead = all.foreseen().unwrap();
+        let proved = super::search(&mut all).map(|report| report.proved).map_err(|halt| halt.to_string());
+        assert_eq!(proved == Ok(true), !broken, "{proved:?}");
+        assert!(broken || all.outright == ahead.outright && all.helpers.is_empty(), "{:?} {:?}", all.outright, ahead.outright);
+    }
+}
+
 /// A claim may hold because of a process that the proof does not look at, so that none of the others
 /// makes it true is no run that breaks it. Where they are all, it is.
 #[test]

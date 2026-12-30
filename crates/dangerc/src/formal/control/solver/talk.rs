@@ -104,6 +104,9 @@ fn settings(text: &str) -> String {
     text.lines().filter(|l| l.starts_with("(set-option ") && !l.starts_with("(set-option :rlimit ")).collect()
 }
 
+/// Up to how many free bytes a solver keeps.
+const KEPT: &str = "536870912";
+
 impl Process {
     /// A process that answers a conversation that begins with `text` as a new one does. A `(reset)`
     /// takes half the time of a start, and restarts z3's count of work too. Only settings
@@ -146,7 +149,9 @@ impl Process {
             super::CUT.store(true, std::sync::atomic::Ordering::Relaxed);
             format!("cannot run `z3`: {e}. Install it and put it on PATH")
         };
-        let mut child = crate::formal::z3::command().args(options).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
+        // One that gives its memory back after each question spends a tenth of a check on getting it again.
+        let kept = [("MALLOC_TRIM_THRESHOLD_", KEPT), ("MALLOC_MMAP_THRESHOLD_", KEPT), ("MALLOC_TOP_PAD_", "16777216")];
+        let mut child = crate::formal::z3::command().args(options).envs(kept).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
         let watched = danger_rt::lifeline::watch(&child);
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().expect("the output is piped"));

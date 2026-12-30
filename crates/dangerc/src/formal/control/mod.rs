@@ -530,7 +530,7 @@ fn sources(program: &Program) -> Vec<Token> {
 
 /// What a proof covers. It says nothing of what comes after a panic, and an attempt at the built-in claims
 /// that may use it says no more.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Outright {
     /// It covers each run only up to the first overflow, so only an attempt that does the same may use it.
     until: bool,
@@ -540,6 +540,13 @@ struct Outright {
     ordered: bool,
     /// The facts that it proved beside the claims.
     facts: BTreeSet<String>,
+}
+
+impl Outright {
+    fn says_all_of(&self, other: &Outright) -> bool {
+        let Outright { until, held, ordered, facts } = other;
+        self.ordered == *ordered && (*until || !self.until) && self.held.iter().all(|h| held.contains(h)) && facts.is_subset(&self.facts)
+    }
 }
 
 #[derive(Clone)]
@@ -662,7 +669,7 @@ struct Attempts<'t, 'j> {
     /// The claims that read only params, and what became of each.
     decided: Arc<Vec<pure::Decided<'j>>>,
     offsets: Vec<String>,
-    guard: Instant,
+    guard: solver::Guard,
     left: u64,
     pins: Pins,
     refuted: BTreeMap<usize, infer::Failure>,
@@ -718,12 +725,23 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard: guard.into(), left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false })
     }
 
     /// The same for some of the goals of `all`.
     fn with(job: &'t Job<'j>, goals: Vec<Goal<'j>>, all: &Attempts<'_, '_>) -> Self {
         Attempts { job, goals, decided: Arc::default(), offsets: all.offsets.clone(), guard: all.guard, left: job.budget, pins: all.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false }
+    }
+
+    /// What these become once the facts of a file prove the claims as the file says, which a check expects.
+    fn foreseen(&self) -> Option<Self> {
+        let seeds = self.job.seeds.filter(|_| self.job.reduce.is_none() && self.job.search == Effort::None && !self.goals.is_empty())?;
+        let goals = self.goals.clone();
+        let until = goals.iter().any(|g| seeds.until(g.name));
+        let held = seeds.held.iter().filter(|h| self.job.program.params.iter().any(|p| p.name == **h)).cloned().collect();
+        let facts = seeds.facts.iter().map(|f| f.text.clone()).collect();
+        let outright = vec![Outright { until, held, ordered: false, facts }];
+        Some(Attempts { decided: self.decided.clone(), outright, ..Attempts::with(self.job, goals, self) })
     }
 
     /// The same, with these goals and with the steps of `promise` counted.
@@ -895,7 +913,9 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let plain = !self.unlimited && self.promise.is_none() && self.counts.is_empty() && !self.goals.iter().any(|g| g.given);
         if let Some(until) = tried.until.filter(|_| plain) {
             let facts = tried.fates.iter().filter(|(_, fate)| matches!(fate, Fate::Proved { .. })).map(|(f, _)| f.text.clone()).collect();
-            self.outright.push(Outright { until, held: pinned.to_vec(), ordered: self.ordered, facts });
+            let proof = Outright { until, held: pinned.to_vec(), ordered: self.ordered, facts };
+            self.outright.retain(|o| !proof.says_all_of(o));
+            self.outright.push(proof);
         }
     }
 
@@ -1489,8 +1509,50 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
 /// Proves the declared claims, and once they stand also those that every program makes. These start
 /// from the facts that a file would hold, so the file alone gives the same answer later.
 fn entire(job: &Job<'_>) -> Result<Report, Halt> {
-    let mut all = Attempts::new(job)?;
-    let mut report = search(&mut all)?;
+    let all = Attempts::new(job)?;
+    match all.foreseen() {
+        Some(ahead) => at_once(all, ahead),
+        None => {
+            let mut all = all;
+            let report = search(&mut all)?;
+            with_built_in(all, report)
+        }
+    }
+}
+
+/// Proves the claims from a file, and at the same time those that every program makes, as if the others were proved
+/// already in the way that the file says. If they turn out otherwise, that work is lost.
+fn at_once<'t, 'j>(mut all: Attempts<'t, 'j>, mut ahead: Attempts<'t, 'j>) -> Result<Report, Halt> {
+    let job = all.job;
+    let expected = ahead.outright.clone();
+    let (guard, unwanted) = ahead.guard.unless();
+    ahead.guard = guard;
+    let (found, every) = both(
+        || {
+            let found = search(&mut all);
+            let report = found.as_ref().ok().filter(|report| report.proved && !report.broken && all.helpers.is_empty() && !all.ordered);
+            let same = report.is_some_and(|report| all.outright == expected && job.seeds.is_some_and(|s| report.held.iter().collect::<BTreeSet<_>>() == s.held.iter().collect()));
+            let Some(report) = report.filter(|_| same) else {
+                unwanted.store(true, std::sync::atomic::Ordering::Relaxed);
+                return (found, None);
+            };
+            let told = response::settle(job, &report.findings, &[]);
+            (found, Some(told))
+        },
+        || beside::settle(&mut ahead, job.seeds),
+    );
+    match found {
+        (Ok(report), Some(told)) => {
+            ahead.refused = all.refused;
+            Ok(put_together(ahead, report, every, told))
+        }
+        (found, _) => with_built_in(all, found?),
+    }
+}
+
+/// Adds what is proved of the claims that every program makes, and of each promise.
+fn with_built_in(mut all: Attempts<'_, '_>, mut report: Report) -> Result<Report, Halt> {
+    let job = all.job;
     if report.proved {
         let has_facts = report.facts.is_some();
         let kept = match report.facts.as_ref() {
@@ -1516,21 +1578,27 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
             all.helpers.clear();
         }
         let seeds = kept.as_ref().or(job.seeds);
-        let ((more, until), (told, tired)) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found));
-        join(job.program, &mut report.findings, more);
-        let deeper = std::mem::take(&mut all.deeper);
-        report.open = std::mem::take(&mut all.unproved);
-        report.open.extend(tired.into_iter().map(|name| (name, Vec::new())));
-        report.refused = std::mem::take(&mut all.refused);
-        report.until = until;
-        report.more = !deeper.is_empty() || all.lost;
-        if let Some(facts) = report.facts.as_mut() {
-            facts.extend(deeper);
-        }
-        report.findings.extend(told);
+        let (every, told) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found));
+        return Ok(put_together(all, report, every, told));
     }
     races::within(job.program, &mut report.findings);
     Ok(report)
+}
+
+fn put_together(all: Attempts<'_, '_>, mut report: Report, (more, until): (Vec<Finding>, BTreeSet<String>), (told, tired): (Vec<Finding>, BTreeSet<String>)) -> Report {
+    let program = all.job.program;
+    join(program, &mut report.findings, more);
+    report.open = all.unproved;
+    report.open.extend(tired.into_iter().map(|name| (name, Vec::new())));
+    report.refused = all.refused;
+    report.until = until;
+    report.more = !all.deeper.is_empty() || all.lost;
+    if let Some(facts) = report.facts.as_mut() {
+        facts.extend(all.deeper);
+    }
+    report.findings.extend(told);
+    races::within(program, &mut report.findings);
+    report
 }
 
 /// What is proved of the claims that every program makes, and of each bound on steps, when another

@@ -349,8 +349,8 @@ Where one does not hold yet, the gap is a request below.
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 31 CPU-seconds for
   `paxos.dg`, 95 for `termination.dg`, 67 for `two_phase_commit.dg`, 41 for `gzippy_ring.dg` and 21 for
-  `mpmc_queue.dg`, and `prove --check` 6.1, 8.3, 6.5, 0.9 and 4.1, which on eight busy cores is 1.8, 2.5, 2.5, 0.4 and
-  2.2 seconds. Attempts that choose facts to save still find
+  `mpmc_queue.dg`, and `prove --check` 6.0, 7.9, 6.4, 0.9 and 3.8, which on eight busy cores is 1.8, 1.9, 1.8, 0.3 and
+  1.4 seconds. Attempts that choose facts to save still find
   hypotheses by trial, over words: the few that a proof over integers rests on leave too little to choose
   from, and the files get longer facts. About two thirds of the work is z3 and most of the rest
   the built-in solver, half of which goes to making the clauses of a question. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
