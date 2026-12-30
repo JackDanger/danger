@@ -11,7 +11,7 @@
 ghost { from Rattle.types.specs.Table use Has };
 
 use crate::Definitions;
-use crate::definitions::crowded::{impl_around, members_key};
+use crate::definitions::crowded::{impl_around, keys_of_member};
 use crate::definitions::index::{Ids, or_empty, push};
 use crate::names::{Binding, Names, Namespace};
 use crate::terms::trait_of;
@@ -57,7 +57,8 @@ pub struct Changes {
     /// The items in functions' bodies that are now elsewhere in their function.
     pub(crate) moved_inside: Vec<MovedInside>,
     /// Impls that are of a trait in each version that has them.
-    of_traits: HashSet<ItemId>,
+    /// Each version of the impls whose members may have come, gone or changed.
+    owners: HashMap<ItemId, Vec<Item>>,
 }
 
 impl Changes {
@@ -91,6 +92,11 @@ impl Changes {
     pub fn since(old: &[Item], definitions: &Definitions) -> Changes {
         let (mut changes, mut pending) = (Changes::to(definitions), Vec::new());
         for item in old {
+            if matches!(item.kind(), ItemKind::Impl(_)) {
+                changes.note_owner(Some(item));
+            }
+        }
+        for item in old {
             let Some(new) = definitions.items().find(item.id()) else {
                 changes.is_everything = true;
                 return changes;
@@ -100,7 +106,7 @@ impl Changes {
             }
             if let Some(owner) = impl_around(item) {
                 let around = definitions.items().find(owner);
-                changes.note_if_of_trait(around, around);
+                changes.note_owner(around);
             }
             changes.push_item(item, &mut pending);
             changes.push_item(new, &mut pending);
@@ -181,7 +187,7 @@ impl Changes {
             impls: Vec::new(),
             old_impls: Vec::new(),
             moved_inside: Vec::new(),
-            of_traits: HashSet::new(),
+            owners: HashMap::new(),
         }
     }
 
@@ -229,18 +235,28 @@ impl Changes {
 
     pub(crate) fn add_item(&mut self, item: &Item) {
         self.add(item.id());
-        if matches!(impl_around(item), Some(owner) if !self.of_traits.contains(&owner)) {
-            self.add(members_key(item.name()));
-        }
+        let Some(owner) = impl_around(item) else {
+            return;
+        };
+        let Some(versions) = self.owners.get(&owner) else {
+            self.is_everything = true;
+            return;
+        };
+        let keys: Vec<ItemId> = versions
+            .iter()
+            .filter_map(|it| keys_of_member(it, item.name()))
+            .collect();
+        self.keys.extend(keys);
     }
 
-    /// A search by name doesn't find the members of a trait's impl. Call this before adding them.
-    pub(crate) fn note_if_of_trait(&mut self, version: Option<&Item>, other: Option<&Item>) {
-        if let Some(item) = version
-            && is_of_trait(item)
-            && other.is_none_or(is_of_trait)
-        {
-            self.of_traits.insert(item.id());
+    /// Tells how a search by name finds the members of an impl. Call this for each version of it before
+    /// adding them.
+    pub(crate) fn note_owner(&mut self, version: Option<&Item>) {
+        if let Some(item) = version {
+            let versions = self.owners.entry(item.id()).or_insert(Vec::new());
+            if !versions.contains(item) {
+                versions.push(item.clone());
+            }
         }
     }
 
@@ -329,7 +345,8 @@ impl Changes {
                 return;
             };
             if let Some(owner) = impl_around(item) {
-                self.note_if_of_trait(these.items().find(owner), those.items().find(owner));
+                self.note_owner(these.items().find(owner));
+                self.note_owner(those.items().find(owner));
             }
             self.push_item(item, pending);
         }
@@ -417,10 +434,6 @@ pub(crate) const TRAITS: &str = "use";
 
 fn traits_key(module: ItemId) -> ItemId {
     module.child(TRAITS)
-}
-
-fn is_of_trait(item: &Item) -> bool {
-    matches!(item.kind(), ItemKind::Impl(it) if it.implements().is_some())
 }
 
 /// An impl is found through its type if that is named, and otherwise through its trait.
