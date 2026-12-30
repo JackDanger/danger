@@ -434,6 +434,28 @@ fn a_new_daemon_that_ends_at_once_fails_no_build() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A library is never linked, so it needs no image, and each edit is still checked.
+#[test]
+fn a_library_that_calls_foreign_code_is_checked_after_each_edit() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    for (value, compiles) in [("1", true), ("2", true), ("\"3\"", false), ("4", true)] {
+        let source = format!("extern \"C\" {{ fn abs(x: i32) -> i32; }}\npub fn it() -> i32 {{ unsafe {{ abs({value}) }} }}\n");
+        fs::write(pkg.join("src/lib.rs"), source).unwrap();
+        let out = run_danger(&["fast", "--lib", "--verbose"], &pkg, &target, &[]);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), compiles, "{value}: {errors}");
+        assert!(value == "1" || errors.contains("fast plan hit"), "{value}: {errors}");
+    }
+    let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A table that the compiler computes is kept for as long as all that it is made of is the same.
 #[test]
 fn a_computed_table_outlives_edits_of_other_code() {

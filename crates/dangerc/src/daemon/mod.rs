@@ -150,6 +150,9 @@ pub(crate) struct DirectRattleSpec {
     pub(crate) proof_facts: Option<String>,
 }
 
+/// The compiler's option to compile every crate and link none, which released ones may lack.
+pub(crate) const NO_LINK: &str = "--no-link";
+
 impl DirectRattleSpec {
     pub(crate) fn rattle_args(&self, incremental: bool) -> Vec<String> {
         self.rattle_args_mode(if incremental { Some("--incremental") } else { None })
@@ -186,7 +189,8 @@ impl DirectRattleSpec {
                 args.push(threads.to_string());
             }
         }
-        args.extend(self.extra_options.iter().cloned());
+        // Only a build that runs again takes it.
+        args.extend(self.extra_options.iter().filter(|option| mode.is_some() || *option != NO_LINK).cloned());
         args.extend(self.stdlib_specs.iter().cloned());
         args.extend(self.user_specs.iter().cloned());
         args

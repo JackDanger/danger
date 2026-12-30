@@ -188,7 +188,9 @@ pub(super) fn try_local_rattle(
     } else {
         daemon::run_direct_once(&spec, Some(&rewrite))
     };
-    if let Err(err) = run_result {
+    // The compiler links only once every crate has compiled, and a library is not linked.
+    let is_only_unlinked = is_lib && told.get() == Some(Foreign::Missing);
+    if let Err(err) = run_result.or_else(|err| if is_only_unlinked { Ok(()) } else { Err(err) }) {
         let marker = foreign_marker(work, &plan_key);
         let is_marked = marker.is_file();
         match told.get() {
@@ -455,7 +457,8 @@ fn build_plan(
         });
     let rattle_stamp = FileStamp::of(rattle_path)
         .ok_or_else(|| format!("cannot stat Rattle compiler {}", rattle_path.display()))?;
-    let hosted_image = if has_native_links {
+    // A library is checked beside an empty `main`, which calls nothing of what is linked.
+    let hosted_image = if has_native_links && !request.lib {
         let mut key_buf = format!(
             "{plan_key}\n{}\n{}\n{}\n",
             rattle_stamp.size, rattle_stamp.mtime_sec, rattle_stamp.mtime_nsec
@@ -488,7 +491,7 @@ fn build_plan(
     let prep = PrepareOptions {
         release: request.release,
         model_check: None,
-        allow_native_links: hosted_image.is_some(),
+        allow_native_links: has_native_links,
         is_local_host: true,
     };
     let (prepared, stats) = prepare_units(&graph, work, &units_list, &outputs, &crates, &prep)?;
@@ -754,6 +757,14 @@ fn build_plan(
             add_watch(pkg.dir.join("Cargo.toml"));
             add_watch(pkg.dir.join("build.rs"));
         }
+    }
+
+    let takes_no_link = || {
+        let said = std::process::Command::new(rattle_path).arg("--help").output();
+        said.is_ok_and(|said| [said.stdout, said.stderr].iter().any(|text| String::from_utf8_lossy(text).contains(daemon::NO_LINK)))
+    };
+    if request.lib && takes_no_link() {
+        extra_options.push(daemon::NO_LINK.to_string());
     }
 
     local_dirs.sort();
