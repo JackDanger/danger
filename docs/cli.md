@@ -877,7 +877,9 @@ the spec of a verdict that names no claim. `danger test` runs every `expect`.
 `danger check FILE.dg --spec Alloc --model small --gates [OPTIONS]` runs the gates of that model
 and spec whose verdict a search decides, one run each, with exactly those options and the gate's
 variants (and `--until` the claims of a `violates`, as `danger test` adds); `danger prove FILE.dg
---gates` runs those that the prover decides. Each prints `ok` or `FAIL` with the command that
+--gates` runs those that the prover decides, judged claim by claim as `danger test` judges them: a
+`proved C given ..` gate needs a proof of `C` that rests on exactly the claims listed, which for a
+proof by cases (`--cases`, or a spec with a `split`) is none, since it proves the claims together. Each prints `ok` or `FAIL` with the command that
 replays it, and the exit code is 1 when any gate does not hold. `--json` gives
 `{"matched","failed","gates":[{"line","variants","expected","matched","got","run"}]}`.
 

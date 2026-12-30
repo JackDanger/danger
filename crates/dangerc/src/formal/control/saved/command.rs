@@ -1405,6 +1405,24 @@ impl Answer {
     }
 }
 
+/// `finding`, of the built-in claim `id`, which a proof by cases did not prove.
+fn builtin(finding: Finding, id: &str, reason: &str) -> Finding {
+    let kind = if id == "panic" { danger_rt::claims::Kind::Panic } else { danger_rt::claims::Kind::Overflow };
+    finding.about(crate::formal::claims::Subject {
+        kind,
+        id: id.to_owned(),
+        reason: reason.to_owned(),
+        stuck: None,
+        elsewhere: false,
+        run: None,
+        movers: Vec::new(),
+        taken: false,
+        declined: false,
+        trace: None,
+        next: "add a `lemma` to the spec that rules out the state before".to_owned(),
+    })
+}
+
 /// `danger prove --spec` case by case: see [`super::super::cases`].
 fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spec_proof::Plan, spec: &str, relower: Option<&super::super::cases::Relower<'_>>) -> Result<Answer, String> {
     use super::super::cases::Fate;
@@ -1431,17 +1449,17 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
         findings.push(Finding::error(module, analysis, None, format!("the split of `{action}` on {split} does not cover its steps: {why}")));
     }
     for cti in &outcome.panics {
-        findings.push(Finding::error(module, analysis, None, format!("`panic` is not proved: a step may panic, from a state where every claim holds:\n{}", cti.text("    "))));
+        findings.push(builtin(Finding::error(module, analysis, None, format!("`panic` is not proved: a step may panic, from a state where every claim holds:\n{}", cti.text("    "))), "panic", "a step may panic"));
     }
     for cti in &outcome.overflows {
-        findings.push(Finding::error(module, analysis, None, format!("`overflow` is not proved: a step may overflow, from a state where every claim holds:\n{}", cti.text("    "))));
+        findings.push(builtin(Finding::error(module, analysis, None, format!("`overflow` is not proved: a step may overflow, from a state where every claim holds:\n{}", cti.text("    "))), "overflow", "a step may overflow"));
     }
     let gave_up = |what: &str, steps: &[String]| format!("`{what}` is not proved: z3 gave up on it across {} step{}: {}", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "));
     if !outcome.unknown_panics.is_empty() {
-        findings.push(Finding::error(module, analysis, None, gave_up("panic", &outcome.unknown_panics)));
+        findings.push(builtin(Finding::error(module, analysis, None, gave_up("panic", &outcome.unknown_panics)), "panic", "z3 gave up on it"));
     }
     if !outcome.unknown_overflows.is_empty() {
-        findings.push(Finding::error(module, analysis, None, gave_up("overflow", &outcome.unknown_overflows)));
+        findings.push(builtin(Finding::error(module, analysis, None, gave_up("overflow", &outcome.unknown_overflows)), "overflow", "z3 gave up on it"));
     }
     // From states where every claim holds, which is every reachable state once each claim is proved.
     let all_proved = outcome.settled && outcome.claims.iter().all(|c| matches!(c.3, Fate::Proved)) && outcome.covers.is_empty();
@@ -1477,7 +1495,8 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
             Fate::Unknown(steps) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is not proved: z3 gave up on it across {} step{}: {}", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "))),
             Fate::Unsettled(why) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is not proved: {why}")),
         };
-        findings.push(finding);
+        let params: Vec<(String, crate::formal::ParamScope)> = program.params.iter().map(|p| (p.name.clone(), crate::formal::ParamScope::Every)).collect();
+        findings.push(crate::formal::by_cases_of(finding, name, fate, covered, &request.variants, &params));
     }
     let all = outcome.claims.len();
     let settled = proved == all && covered && panic_proved && (overflow_proved || !overflows);
@@ -1493,8 +1512,9 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
         format!("not proved: {proved} of {all} claims by cases")
     };
     let next = (!settled).then(|| "add a `lemma` to the spec that rules out each counterexample's state before, then run this again".to_owned());
-    let _ = request;
-    Ok(Answer { code: if settled { SETTLED } else if broken { BROKEN } else { UNDECIDED }, headline, findings, notes: outcome.notes, next, ..Answer::default() })
+    // Each claim is proved from states where every claim holds, so one stands only when they all do.
+    let facts = if all_proved { outcome.claims.iter().map(|c| (c.0.clone(), Vec::new())).collect() } else { Vec::new() };
+    Ok(Answer { code: if settled { SETTLED } else if broken { BROKEN } else { UNDECIDED }, headline, findings, facts, notes: outcome.notes, next, ..Answer::default() })
 }
 
 /// The name of the claim that stands in for the declared ones when `--only` names built-in claims

@@ -601,7 +601,7 @@ impl Analysis {
     pub(crate) fn failure(&self, strict: bool, module: Option<&str>) -> Option<String> {
         let by_word = self.report.all_findings().filter_map(|f| f.certificate.as_ref()).any(|c| c.engine == Engine::Word);
         self.listed(|f| {
-            let told = matches!(f.analysis, "unbounded" | "lemma" | "transition" | "progress")
+            let told = matches!(f.analysis, "unbounded" | "z3-cases" | "lemma" | "transition" | "progress")
                 || (!by_word && f.analysis == "antt" && f.message.starts_with("AnTT lowering unsupported"));
             let counts = (f.severity == Severity::Error && !told) || (strict && f.severity == Severity::Warning);
             counts && module.is_none_or(|m| m == f.module)
@@ -623,6 +623,48 @@ impl Analysis {
             }
         }
         self.antt.ensure_current()
+    }
+}
+
+/// `finding`, which a proof by cases gave of `claim`, with the claim it answers: a certificate
+/// when the claim is proved and every split covers its steps, else the claim as its subject.
+pub(crate) fn by_cases_of(finding: Finding, claim: &str, fate: &control::cases::Fate, covered: bool, variants: &[String], params: &[(String, ParamScope)]) -> Finding {
+    use control::cases::Fate;
+    let subject = |reason: String, stuck: Option<String>, taken: bool, declined: bool, next: &str| claims::Subject {
+        kind: danger_rt::claims::Kind::Invariant,
+        id: claim.to_owned(),
+        reason,
+        stuck,
+        elsewhere: false,
+        run: None,
+        movers: Vec::new(),
+        taken,
+        declined,
+        trace: None,
+        next: next.into(),
+    };
+    match fate {
+        Fate::Proved if covered => finding.certified(Certificate {
+            kind: danger_rt::claims::Kind::Invariant,
+            invariant: claim.to_owned(),
+            engine: Engine::Control,
+            variants: variants.to_vec(),
+            params: params.to_vec(),
+            assumptions: Vec::new(),
+            bounds: Vec::new(),
+            order: MemoryOrder::SequentiallyConsistent,
+            arithmetic: Arithmetic::Wraps,
+            outlives_panics: true,
+            given: Vec::new(),
+        }),
+        Fate::Proved => finding.about(subject("a split does not cover its steps".into(), None, false, false, "split the action so that its cases cover every step")),
+        Fate::Broken(ctis) => {
+            let stuck = ctis.iter().map(|c| c.text("    ")).collect::<Vec<_>>().join("\n");
+            finding.about(subject("it is not inductive".into(), Some(stuck), false, false, "state the missing helper fact as a `lemma` in the spec"))
+        }
+        Fate::Initial(why) => finding.about(subject(why.clone(), None, true, false, "fix the spec or the claim")),
+        Fate::Unknown(steps) => finding.about(subject(format!("z3 gave up on {} step(s)", steps.len()), None, false, true, "")),
+        Fate::Unsettled(why) => finding.about(subject(why.clone(), None, false, false, "")),
     }
 }
 
@@ -655,79 +697,14 @@ fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[Stri
     for (claim, line, lemma, fate) in &outcome.claims {
         let noun = if *lemma { "lemma" } else { "invariant" };
         let finding = match fate {
-            Fate::Proved if covered => {
-                let cert = Certificate {
-                    kind: danger_rt::claims::Kind::Invariant,
-                    invariant: claim.clone(),
-                    engine: Engine::Control,
-                    variants: variants.to_vec(),
-                    params: params.clone(),
-                    assumptions: Vec::new(),
-                    bounds: Vec::new(),
-                    order: MemoryOrder::SequentiallyConsistent,
-                    arithmetic: Arithmetic::Wraps,
-                    outlives_panics: true,
-                    given: Vec::new(),
-                };
-                Finding::pass(name, analysis, Some(*line), format!("{noun} `{claim}`: proved for runs of every length, by cases, whatever its arithmetic overflows to (z3)")).certified(cert)
-            }
+            Fate::Proved if covered => Finding::pass(name, analysis, Some(*line), format!("{noun} `{claim}`: proved for runs of every length, by cases, whatever its arithmetic overflows to (z3)")),
             Fate::Proved => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: a split does not cover its steps")),
-            Fate::Broken(ctis) => {
-                let stuck = ctis.iter().map(|c| c.text("    ")).collect::<Vec<_>>().join("\n");
-                Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: it is not inductive")).about(claims::Subject {
-                    kind: danger_rt::claims::Kind::Invariant,
-                    id: claim.clone(),
-                    reason: "it is not inductive".into(),
-                    stuck: Some(stuck),
-                    elsewhere: false,
-                    run: None,
-                    movers: Vec::new(),
-                    taken: false,
-                    declined: false,
-                    trace: None,
-                    next: "state the missing helper fact as a `lemma` in the spec".into(),
-                })
-            }
-            Fate::Initial(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is broken: {why}")).about(claims::Subject {
-                kind: danger_rt::claims::Kind::Invariant,
-                id: claim.clone(),
-                reason: why.clone(),
-                stuck: None,
-                elsewhere: false,
-                run: None,
-                movers: Vec::new(),
-                taken: true,
-                declined: false,
-                trace: None,
-                next: "fix the spec or the claim".into(),
-            }),
-            Fate::Unknown(steps) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: z3 gave up on {} step(s)", steps.len())).about(claims::Subject {
-                kind: danger_rt::claims::Kind::Invariant,
-                id: claim.clone(),
-                reason: format!("z3 gave up on {} step(s)", steps.len()),
-                stuck: None,
-                elsewhere: false,
-                run: None,
-                movers: Vec::new(),
-                taken: false,
-                declined: true,
-                trace: None,
-                next: String::new(),
-            }),
-            Fate::Unsettled(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: {why}")).about(claims::Subject {
-                kind: danger_rt::claims::Kind::Invariant,
-                id: claim.clone(),
-                reason: why.clone(),
-                stuck: None,
-                elsewhere: false,
-                run: None,
-                movers: Vec::new(),
-                taken: false,
-                declined: false,
-                trace: None,
-                next: String::new(),
-            }),
+            Fate::Broken(_) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: it is not inductive")),
+            Fate::Initial(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is broken: {why}")),
+            Fate::Unknown(steps) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: z3 gave up on {} step(s)", steps.len())),
+            Fate::Unsettled(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: {why}")),
         };
+        let finding = by_cases_of(finding, claim, fate, covered, variants, &params);
         findings.push(finding);
     }
     ModuleReport { name: name.to_owned(), path: path.to_path_buf(), orderings: Vec::new(), claims: Vec::new(), findings }

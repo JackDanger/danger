@@ -97,8 +97,16 @@ fn judge(command: &str, verdict: &Verdict, run: &Run) -> Result<(), String> {
         Verdict::Deadlock => broken(json, "deadlock"),
         Verdict::Leak => broken(json, "leak"),
         Verdict::Barrier => return Err("`barrier` is judged by `danger test` only".into()),
-        Verdict::Proved { claim, .. } => {
-            json.get("status").text() != "broken" && !unproved(claim) && json.get("proof").array().iter().any(|p| p.get("claim").text() == claim)
+        Verdict::Proved { claim, given } => {
+            let proved = json.get("status").text() != "broken" && !unproved(claim) && json.get("proof").array().iter().any(|p| p.get("claim").text() == claim);
+            // As in `danger test`, the proof rests on exactly the claims listed: a proof that covers
+            // every run has no `limits` entry, so it rests on none.
+            let rests: std::collections::BTreeSet<String> = json.get("limits").array().iter().filter(|l| l.get("claim").text() == claim).flat_map(|l| l.get("given").array().iter().map(|g| g.text().to_owned()).collect::<Vec<_>>()).collect();
+            if proved && !rests.iter().eq(given.iter().collect::<std::collections::BTreeSet<_>>()) {
+                let on = if rests.is_empty() { "no other claim".to_owned() } else { rests.into_iter().collect::<Vec<_>>().join(", ") };
+                return Err(format!("expected {verdict}, got a proof of {claim} that rests on {on}: list exactly those after `given`"));
+            }
+            proved
         }
         Verdict::Unproved(claim) => unproved(claim) || json.get("status").text() == "broken" && !json.get("proof").array().iter().any(|p| p.get("claim").text() == claim),
     };

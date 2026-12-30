@@ -111,3 +111,34 @@ fn check_and_prove_run_the_gates_that_their_options_select() {
     let (code, text) = run(&["check", &file, "--spec", "Alloc", "--model", "nothing", "--gates"]);
     assert_eq!(code, 4, "{text}");
 }
+
+#[test]
+fn a_spec_proved_by_cases_meets_its_proved_and_unproved_gates_in_prove_and_in_test() {
+    if !start::live_z3() {
+        return;
+    }
+    // Each claim of a proof by cases is named, so a gate on it is judged, not the whole run.
+    let file = copy("gates_cases.dg", "cases");
+    let (code, text) = run(&["prove", &file, "--gates", "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains(r#""matched":2,"failed":0"#), "{text}");
+    let (code, text) = run(&["prove", &file, "--spec", "S", "--cases", "--gates", "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains(r#""matched":2,"failed":0"#), "{text}");
+    let (code, text) = run(&["prove", &file, "--variant", "leak", "--json"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains(r#""unproved":[{"claim":"small""#), "{text}");
+    // A plant that the prover does not prove is a match in `danger test`, not a fault.
+    let (code, text) = run(&["test", &file, "--brief"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains(r#""passed":2,"failed":0"#), "{text}");
+    // A proof by cases rests on no other claim, and both commands hold `given` to exactly that.
+    let given = Path::new(&file).with_file_name("given.dg");
+    std::fs::write(&given, std::fs::read_to_string(&file).unwrap().replace("=> proved small;", "=> proved small given overflow;")).unwrap();
+    let given = given.to_str().unwrap();
+    let (code, text) = run(&["prove", given, "--gates", "--json"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("got a proof of small that rests on no other claim"), "{text}");
+    let (code, text) = run(&["test", given, "--brief"]);
+    assert_eq!(code, 1, "{text}");
+}
