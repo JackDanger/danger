@@ -329,11 +329,12 @@ fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime, states
             match name {
                 "rerun-if-changed" => {
                     let path = package.dir.join(value);
-                    // Cargo runs a script each time if what it named is not there.
                     if !path.exists() || changed_since(&path) {
                         return None;
                     }
-                    named.path(path);
+                    if is_local || !path.starts_with(&package.dir) {
+                        named.path(path);
+                    }
                 }
                 "rerun-if-env-changed" => named.variable(value),
                 _ => continue,

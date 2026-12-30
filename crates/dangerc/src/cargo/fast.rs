@@ -13,18 +13,75 @@ use super::files::{Alone, Inputs};
 use super::json::Json;
 use super::listing::Listing;
 use super::scripts::Said;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const PLAN_VERSION: &str = "fast-plan-v10";
+const PLAN_VERSION: &str = "fast-plan-v11";
+
+struct LazyAlone {
+    package_dir: PathBuf,
+    has_again: bool,
+    has_out_dir: bool,
+    raw: String,
+    parsed: OnceCell<Option<Alone>>,
+}
+
+impl LazyAlone {
+    fn from_alone(alone: Alone) -> Option<Self> {
+        let package_dir = alone.scope.source_dir.as_ref()?.1.clone();
+        let has_again = !alone.linked.again.is_empty();
+        let has_out_dir = alone.scope.out_dir.is_some();
+        let raw = alone.json();
+        let parsed = OnceCell::new();
+        let _ = parsed.set(Some(alone));
+        Some(Self { package_dir, has_again, has_out_dir, raw, parsed })
+    }
+
+    fn from_line(val: &str) -> Option<Self> {
+        let (dir, rest) = val.split_once('|')?;
+        let (again, rest) = rest.split_once('|')?;
+        let (out_dir, raw) = rest.split_once('|')?;
+        let has_again = match again {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        let has_out_dir = match out_dir {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        Some(Self {
+            package_dir: PathBuf::from(dir),
+            has_again,
+            has_out_dir,
+            raw: raw.to_owned(),
+            parsed: OnceCell::new(),
+        })
+    }
+
+    fn encode(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.package_dir.display(),
+            u8::from(self.has_again),
+            u8::from(self.has_out_dir),
+            self.raw
+        )
+    }
+
+    fn get(&self) -> Option<&Alone> {
+        self.parsed
+            .get_or_init(|| Json::parse(&self.raw).ok().and_then(|json| Alone::read(&json)))
+            .as_ref()
+    }
+}
 
 struct FastPlan {
-    // Only plans with a closed set of inputs may bypass Cargo next time.
     reusable: bool,
-    /// What the build scripts said, and from what.
     scripts: PathBuf,
     said: Said,
     program: String,
@@ -33,17 +90,14 @@ struct FastPlan {
     rattle_path: PathBuf,
     rattle_stamp: FileStamp,
     stdlib_key: String,
-    /// Metadata, staged inputs and outputs. None means the file was absent.
     watched_files: Vec<(PathBuf, Option<FileStamp>)>,
-    /// Local source inventories also capture Cargo’s auto-discovered targets.
     local_dirs: Vec<PathBuf>,
     local: Listing,
-    /// Map staged crate name -> original package directory (for clean diagnostic paths).
+    resource_dirs: Vec<PathBuf>,
+    resources: Listing,
     origins: HashMap<String, PathBuf>,
-    alone: Vec<Alone>,
-    /// The local packages that the procedural macros are built from.
+    alone: Vec<LazyAlone>,
     macro_sources: Inputs,
-    /// The files that each local file names, for those that name any.
     names: BTreeMap<PathBuf, String>,
     user_specs: Vec<String>,
     extra_options: Vec<String>,
@@ -779,6 +833,16 @@ fn build_plan(
         }
     }
 
+    let mut resource_dirs: Vec<PathBuf> = prepared
+        .alone
+        .iter()
+        .filter(|a| !a.linked.again.is_empty())
+        .filter_map(|a| a.scope.source_dir.as_ref().map(|(_, pkg)| pkg.clone()))
+        .collect();
+    resource_dirs.sort();
+    resource_dirs.dedup();
+    let resources = Listing::of_resources(&resource_dirs, work, &Listing::default())?;
+
     for alone in &prepared.alone {
         for path in alone.linked.read.iter().filter(|path| path.is_absolute()) {
             add_watch(path.clone());
@@ -790,6 +854,9 @@ fn build_plan(
         extra_options.push(image_path.to_string_lossy().into_owned());
         add_watch(image_path.clone());
     }
+
+    watch_set.retain(|path, _| local.files.binary_search_by(|(p, _)| p.cmp(path)).is_err());
+    let alone: Vec<LazyAlone> = prepared.alone.into_iter().filter_map(LazyAlone::from_alone).collect();
 
     let release = if request.release { "-release" } else { "" };
     let daemon_output = if request.lib {
@@ -817,9 +884,11 @@ fn build_plan(
         watched_files: watch_set.into_iter().collect(),
         local_dirs,
         local,
+        resource_dirs,
+        resources,
         origins: prepared.origins,
         names: local_files_names,
-        alone: prepared.alone,
+        alone,
         macro_sources,
         user_specs,
         extra_options,
@@ -905,18 +974,17 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
         return false;
     }
     let remade: Vec<&PathBuf> = said.made.iter().filter(|(dir, made)| plan.said.made.get(*dir) != Some(made)).map(|(dir, _)| dir).collect();
-    if !plan.macro_sources.hold() || !plan.alone.iter().all(Alone::resources_hold) {
+    if !plan.macro_sources.hold() {
         return false;
     }
-    let mut edited = HashSet::new();
-    for (path, expected) in &plan.watched_files {
-        if FileStamp::of(path) != *expected {
-            // A staged copy that changed by itself, or an input that is not code.
-            if plan.local.files.binary_search_by(|(local, _)| local.cmp(path)).is_err() {
-                return false;
-            }
-            edited.insert(path.clone());
-        }
+    let Ok(current_resources) = Listing::of_resources(&plan.resource_dirs, work, &plan.resources) else {
+        return false;
+    };
+    if current_resources.files != plan.resources.files {
+        return false;
+    }
+    if plan.watched_files.iter().any(|(path, expected)| FileStamp::of(path) != *expected) {
+        return false;
     }
     let Ok(current) = Listing::of(&plan.local_dirs, work, &plan.local) else {
         return false;
@@ -925,10 +993,11 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
     if current.files.len() != plan.local.files.len() || pairs().any(|((new, _), (old, _))| new != old) {
         return false;
     }
-    edited.extend(pairs().filter(|(new, old)| new != old).map(|(new, _)| new.0.clone()));
+    let edited: HashSet<PathBuf> = pairs().filter(|(new, old)| new != old).map(|(new, _)| new.0.clone()).collect();
     if edited.is_empty() && remade.is_empty() {
-        if current.folders != plan.local.folders {
+        if current.folders != plan.local.folders || current_resources.folders != plan.resources.folders {
             plan.local = current;
+            plan.resources = current_resources;
             let _ = save_plan(plan_path, plan);
         }
         return true;
@@ -943,19 +1012,13 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
         return false;
     }
     for (path, stamp) in &mut plan.watched_files {
-        if edited.contains(path) || staged.contains(path) {
+        if staged.contains(path) {
             *stamp = FileStamp::of(path);
         }
     }
-    // The stamps are from before each file was read, so an edit since then is found next time.
-    for (path, stamp) in &mut plan.watched_files {
-        if let Ok(at) = current.files.binary_search_by(|(local, _)| local.cmp(path)) {
-            *stamp = Some(current.files[at].1);
-        }
-    }
     plan.local = current;
+    plan.resources = current_resources;
     plan.said = said;
-    // Without the new stamps, the next command looks at the same edits again.
     let _ = save_plan(plan_path, plan);
     true
 }
@@ -986,8 +1049,28 @@ fn foreign_marker(work: &Path, plan_key: &str) -> PathBuf {
     work.join(format!("foreign-{plan_key}"))
 }
 
-/// Repeats what staging does to one local file that was edited, in each crate that has it. None if
-/// that takes more than the file itself.
+fn alone_has_file(alone: &Alone, path: &Path, units: &Path) -> bool {
+    let Some(place) = alone.place(path) else { return false };
+    if !alone.is_direct {
+        return units.join(&alone.unit).join(place).is_file();
+    }
+    let Some((_, pkg_dir)) = &alone.scope.source_dir else { return false };
+    let root_abs = pkg_dir.join(&alone.root);
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == pkg_dir {
+            return true;
+        }
+        if (dir.join("Cargo.toml").is_file() || dir.join("CACHEDIR.TAG").is_file())
+            && !root_abs.starts_with(dir)
+        {
+            return false;
+        }
+        cur = dir.parent();
+    }
+    true
+}
+
 fn restage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Option<()> {
     let text = fs::read_to_string(path).ok()?;
     if names_of(&text).as_ref() != plan.names.get(path) {
@@ -995,9 +1078,16 @@ fn restage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Optio
     }
     let units = plan.stage_dir.join("units");
     let mut known = 0;
-    for alone in &plan.alone {
-        let Some(place) = alone.place(path) else { continue };
+    for entry in &plan.alone {
+        if !path.starts_with(&entry.package_dir) {
+            continue;
+        }
         known += 1;
+        let alone = entry.get()?;
+        let Some(place) = alone.place(path) else { continue };
+        if !alone_has_file(alone, path, &units) {
+            continue;
+        }
         let rewritten = alone.staged(place, path, &text)?;
         if alone.is_again(place) {
             continue;
@@ -1008,38 +1098,39 @@ fn restage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Optio
             }
             continue;
         }
-        let copy = units.join(&alone.unit).join(place);
-        // Staging leaves out a file that belongs to another package.
-        if !copy.is_file() {
-            continue;
-        }
-        write_staged(copy, rewritten, staged)?;
+        write_staged(units.join(&alone.unit).join(place), rewritten, staged)?;
     }
-    // Every crate that could have the file has to be one that it can be restaged for.
     (known == plan.origins.values().filter(|dir| path.starts_with(dir)).count()).then_some(())
 }
 
-/// Expands the procedural macros of each crate with an edited file again. An expansion can depend on
-/// any file of the package and on those before it.
 fn restage_again(plan: &FastPlan, edited: &HashSet<PathBuf>, staged: &mut HashSet<PathBuf>) -> Option<()> {
-    for alone in &plan.alone {
-        if alone.linked.again.is_empty() || !edited.iter().any(|path| alone.place(path).is_some()) {
+    let units = plan.stage_dir.join("units");
+    for entry in &plan.alone {
+        if !entry.has_again || !edited.iter().any(|path| path.starts_with(&entry.package_dir)) {
+            continue;
+        }
+        let alone = entry.get()?;
+        if !edited.iter().any(|path| alone_has_file(alone, path, &units)) {
             continue;
         }
         for (place, rewritten) in alone.staged_again()? {
-            write_staged(plan.stage_dir.join("units").join(&alone.unit).join(place), rewritten, staged)?;
+            write_staged(units.join(&alone.unit).join(place), rewritten, staged)?;
         }
     }
     Some(())
 }
 
-/// Brings what is staged of a build script's `OUT_DIR` up to date, or None if the whole crate has to be
-/// prepared again.
 fn restage_made(plan: &FastPlan, out_dir: &Path, staged: &mut HashSet<PathBuf>) -> Option<()> {
-    let is_of = |alone: &&Alone| alone.scope.out_dir.as_ref().is_some_and(|(made, _)| made == out_dir);
     let mut known = 0;
     let mut package = None;
-    for alone in plan.alone.iter().filter(is_of) {
+    for entry in &plan.alone {
+        if !entry.has_out_dir {
+            continue;
+        }
+        let alone = entry.get()?;
+        if !alone.scope.out_dir.as_ref().is_some_and(|(made, _)| made == out_dir) {
+            continue;
+        }
         known += 1;
         package = Some(&alone.scope.source_dir.as_ref()?.1);
         let unit = plan.stage_dir.join("units").join(&alone.unit);
@@ -1054,7 +1145,6 @@ fn restage_made(plan: &FastPlan, out_dir: &Path, staged: &mut HashSet<PathBuf>) 
             write_staged(unit.join(place), bytes, staged)?;
         }
     }
-    // Every crate of the package has to be one that this can be done for.
     (known > 0 && known == plan.origins.values().filter(|dir| Some(*dir) == package).count()).then_some(())
 }
 
@@ -1164,11 +1254,21 @@ fn save_plan(path: &Path, plan: &FastPlan) -> Result<(), String> {
     for (p, st) in &plan.local.files {
         out.push_str(&format!("local_file={}|{}\n", p.display(), st.encode()));
     }
+    for d in &plan.resource_dirs {
+        out.push_str(&format!("resource_dir={}\n", d.display()));
+    }
+    for (folder, stamp) in &plan.resources.folders {
+        let stamp = stamp.map(FileStamp::encode).unwrap_or_else(|| "absent".into());
+        out.push_str(&format!("resource_folder={}|{stamp}\n", folder.display()));
+    }
+    for (p, st) in &plan.resources.files {
+        out.push_str(&format!("resource_file={}|{}\n", p.display(), st.encode()));
+    }
     for (k, v) in &plan.origins {
         out.push_str(&format!("origin={k}|{}\n", v.display()));
     }
     for alone in &plan.alone {
-        out.push_str(&format!("alone={}\n", alone.json()));
+        out.push_str(&format!("alone={}\n", alone.encode()));
     }
     out.push_str(&format!("macro_sources={}\n", plan.macro_sources.json()));
     for (path, names) in &plan.names {
@@ -1209,6 +1309,8 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
     let mut watched_files = Vec::new();
     let mut local_dirs = Vec::new();
     let mut local = Listing::default();
+    let mut resource_dirs = Vec::new();
+    let mut resources = Listing::default();
     let mut origins = HashMap::new();
     let mut user_specs = Vec::new();
     let mut alone = Vec::new();
@@ -1247,12 +1349,21 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
                 let (p, st) = val.rsplit_once('|')?;
                 local.files.push((PathBuf::from(p), FileStamp::decode(st)?));
             }
+            "resource_dir" => resource_dirs.push(PathBuf::from(val)),
+            "resource_folder" => {
+                let (folder, stamp) = val.rsplit_once('|')?;
+                resources.folders.insert(PathBuf::from(folder), stamp_if_any(stamp)?);
+            }
+            "resource_file" => {
+                let (p, st) = val.rsplit_once('|')?;
+                resources.files.push((PathBuf::from(p), FileStamp::decode(st)?));
+            }
             "origin" => {
                 let (k, v) = val.split_once('|')?;
                 origins.insert(k.to_string(), PathBuf::from(v));
             }
             "macro_sources" => macro_sources = Some(Inputs::read(&Json::parse(val).ok()?)?),
-            "alone" => alone.push(Alone::read(&Json::parse(val).ok()?)?),
+            "alone" => alone.push(LazyAlone::from_line(val)?),
             "names" => {
                 let (path, digest) = val.rsplit_once('|')?;
                 names.insert(PathBuf::from(path), digest.to_string());
@@ -1279,6 +1390,8 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
         watched_files,
         local_dirs,
         local,
+        resource_dirs,
+        resources,
         origins,
         alone,
         macro_sources: macro_sources?,
@@ -1286,4 +1399,139 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
         user_specs,
         extra_options,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cargo::cfg::Cfg;
+    use crate::cargo::files::{Linked, Memo};
+    use crate::cargo::rewrite::Scope;
+
+    fn sample_alone(unit: &str, staged: PathBuf, package: PathBuf, is_direct: bool, linked: Linked) -> Alone {
+        Alone {
+            unit: unit.to_string(),
+            root: PathBuf::from("src/lib.rs"),
+            is_direct,
+            scope: Scope {
+                reach: HashMap::new(),
+                definitions: HashMap::new(),
+                macro_use: Vec::new(),
+                cfg: Cfg {
+                    features: Vec::new(),
+                    options: Vec::new(),
+                    valued: Vec::new(),
+                    debug_assertions: true,
+                    target_arch: "x86_64".to_string(),
+                    target_os: "linux".to_string(),
+                    target_vendor: "unknown".to_string(),
+                },
+                out_dir: None,
+                source_dir: Some((staged, package)),
+                env: HashMap::new(),
+            },
+            memo: Memo { dir: PathBuf::from("/tmp/memo"), seed: "seed".to_string() },
+            linked,
+            macros: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn lazy_alone_round_trips_and_defers_parsing() {
+        let alone = sample_alone(
+            "demo",
+            PathBuf::from("/tmp/staged/demo"),
+            PathBuf::from("/tmp/pkg/demo"),
+            false,
+            Linked { again: vec![PathBuf::from("src/lib.rs")], ..Linked::default() },
+        );
+        let lazy = LazyAlone::from_alone(alone).unwrap();
+        let encoded = lazy.encode();
+        let decoded = LazyAlone::from_line(&encoded).unwrap();
+        assert_eq!(decoded.package_dir, PathBuf::from("/tmp/pkg/demo"));
+        assert!(decoded.has_again);
+        assert!(!decoded.has_out_dir);
+        assert!(decoded.parsed.get().is_none());
+        let parsed = decoded.get().unwrap();
+        assert_eq!(parsed.unit, "demo");
+        assert_eq!(parsed.linked.again, vec![PathBuf::from("src/lib.rs")]);
+    }
+
+    #[test]
+    fn restage_ignores_files_belonging_to_nested_subpackage() {
+        let root = std::env::temp_dir().join(format!("danger-fast-subpkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let sub = ws.join("crates/sub");
+        let stage_dir = root.join("stage");
+        let units = stage_dir.join("units");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(sub.join("src")).unwrap();
+        fs::create_dir_all(units.join("root_pkg/src")).unwrap();
+        fs::create_dir_all(units.join("sub_pkg/src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[package]\nname = \"root_pkg\"\n").unwrap();
+        fs::write(sub.join("Cargo.toml"), "[package]\nname = \"sub_pkg\"\n").unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn root() {}\n").unwrap();
+        fs::write(units.join("root_pkg/src/lib.rs"), "pub fn root() {}\n").unwrap();
+        let sub_file = sub.join("src/lib.rs");
+        fs::write(&sub_file, "pub fn sub() -> i32 { 2 }\n").unwrap();
+        fs::write(units.join("sub_pkg/src/lib.rs"), "pub fn sub() -> i32 { 1 }\n").unwrap();
+
+        let root_alone = sample_alone(
+            "root_pkg",
+            units.join("root_pkg"),
+            ws.clone(),
+            false,
+            Linked { is_tangled: true, ..Linked::default() },
+        );
+        let sub_alone = sample_alone(
+            "sub_pkg",
+            units.join("sub_pkg"),
+            sub.clone(),
+            false,
+            Linked::default(),
+        );
+        let mut origins = HashMap::new();
+        origins.insert("root_pkg".to_string(), ws.clone());
+        origins.insert("sub_pkg".to_string(), sub.clone());
+
+        let plan = FastPlan {
+            reusable: true,
+            scripts: root.join("scripts.json"),
+            said: Said::default(),
+            program: "root_pkg".to_string(),
+            daemon_output: root.join("out.bin"),
+            stage_dir: stage_dir.clone(),
+            rattle_path: root.join("rattle"),
+            rattle_stamp: FileStamp::of(&sub_file).unwrap(),
+            stdlib_key: "std".to_string(),
+            watched_files: Vec::new(),
+            local_dirs: vec![ws.clone(), sub.clone()],
+            local: Listing::default(),
+            resource_dirs: Vec::new(),
+            resources: Listing::default(),
+            origins,
+            alone: vec![
+                LazyAlone::from_alone(root_alone).unwrap(),
+                LazyAlone::from_alone(sub_alone).unwrap(),
+            ],
+            macro_sources: Inputs::default(),
+            names: BTreeMap::new(),
+            user_specs: Vec::new(),
+            extra_options: Vec::new(),
+        };
+
+        let mut staged = HashSet::new();
+        assert!(restage(&plan, &sub_file, &mut staged).is_some());
+        assert_eq!(
+            fs::read_to_string(units.join("sub_pkg/src/lib.rs")).unwrap(),
+            "pub fn sub() -> i32 { 2 }\n"
+        );
+        assert!(staged.contains(&units.join("sub_pkg/src/lib.rs")));
+
+        let mut edited = HashSet::new();
+        edited.insert(sub_file);
+        assert!(restage_again(&plan, &edited, &mut staged).is_some());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

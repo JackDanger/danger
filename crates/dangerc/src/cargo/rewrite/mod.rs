@@ -213,6 +213,7 @@ pub struct Rewriter<'a> {
     pub expanders: &'a mut HashMap<String, Expander>,
     pub expansions: usize,
     pub emitted_macro_stubs: HashSet<String>,
+    pub expansion_cache: Option<&'a Path>,
 }
 
 impl Rewriter<'_> {
@@ -493,6 +494,28 @@ impl Rewriter<'_> {
 
     fn expand(&mut self, found: &Found, kind: MacroKind, attribute: &str, item: &str) -> Result<Result<String, String>, String> {
         let program = self.macros.get(&found.package).ok_or_else(|| format!("no expander for {}", found.package))?;
+        super::files::runs_in_order();
+        self.expansions += 1;
+        let cache_at = self.expansion_cache.filter(|_| self.scope.out_dir.is_none()).and_then(|dir| {
+            let stamp = crate::daemon::FileStamp::of(&program.expander)?;
+            let mut hasher = super::UnitHasher::new("expand-v1");
+            hasher.update_str(&program.expander.to_string_lossy());
+            hasher.update_str(&stamp.encode());
+            if let Some((_, original_dir)) = &self.scope.source_dir {
+                hasher.update_str(&original_dir.to_string_lossy());
+            }
+            hasher.update_str(kind.word());
+            hasher.update_str(&found.definition.name);
+            hasher.update_str(&self.expansions.to_string());
+            hasher.update_str(attribute);
+            hasher.update_str(item);
+            Some(dir.join(format!("exp-{}", hasher.finish())))
+        });
+        if let Some(at) = &cache_at {
+            if let Ok(cached) = std::fs::read_to_string(at) {
+                return Ok(Ok(cached));
+            }
+        }
         if !self.expanders.contains_key(&found.package) {
             self.expanders.insert(found.package.clone(), Expander::start(&program.expander)?);
         }
@@ -503,11 +526,22 @@ impl Rewriter<'_> {
         if let Some((_, out_dir)) = &self.scope.out_dir {
             expander.set_env("OUT_DIR", &out_dir.display().to_string())?;
         }
-        super::files::runs_in_order();
-        self.expansions += 1;
-        Ok(expander
+        let result = expander
             .expand(kind, &found.definition.name, self.expansions, attribute, item)?
-            .map(normalize_proc_macro_output))
+            .map(normalize_proc_macro_output);
+        if let (Some(at), Ok(text)) = (&cache_at, &result) {
+            let part = at.with_extension(format!("{}.part", std::process::id()));
+            if let Some(parent) = at.parent() {
+                if std::fs::create_dir_all(parent)
+                    .and_then(|()| std::fs::write(&part, text))
+                    .and_then(|()| std::fs::rename(&part, at))
+                    .is_err()
+                {
+                    let _ = std::fs::remove_file(&part);
+                }
+            }
+        }
+        Ok(result)
     }
 
     fn attributed(&mut self, tokens: &Tokens, index: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {

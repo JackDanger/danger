@@ -215,20 +215,12 @@ pub(super) struct Alone {
     pub scope: Scope,
     pub memo: Memo,
     pub linked: Linked,
-    /// The procedural macros in reach.
     pub macros: HashMap<String, MacroCrate>,
-    /// The package's files that are not code, if a macro could have read one.
-    pub resources: Option<String>,
 }
 
 impl Alone {
-    /// The place in the package of a file at `path`.
     pub(super) fn place<'a>(&self, path: &'a Path) -> Option<&'a Path> {
         path.strip_prefix(&self.scope.source_dir.as_ref()?.1).ok()
-    }
-
-    pub(super) fn resources_hold(&self) -> bool {
-        self.resources.is_none() || self.scope.source_dir.as_ref().is_some_and(|(_, package)| resources_of(package) == self.resources)
     }
 
     /// Whether staging the file at `place` waits for [`Self::staged_again`].
@@ -325,7 +317,8 @@ impl Alone {
 
     fn rewriting<T>(&self, then: impl FnOnce(&Path, &mut Rewriter<'_>) -> Option<T>) -> Option<T> {
         let mut expanders = HashMap::new();
-        let mut rewriter = Rewriter { scope: &self.scope, macros: &self.macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
+        let expansion_cache = self.scope.out_dir.is_none().then_some(self.memo.dir.as_path());
+        let mut rewriter = Rewriter { scope: &self.scope, macros: &self.macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new(), expansion_cache };
         then(&self.scope.source_dir.as_ref()?.0, &mut rewriter)
     }
 
@@ -352,7 +345,6 @@ impl Alone {
             ("memo", path(&self.memo.dir)),
             ("seed", quoted(&self.memo.seed)),
             ("linked", self.linked.json()),
-            ("resources", self.resources.as_deref().map_or("null".into(), quoted)),
             ("reach", lists(reach.collect())),
             ("expanders", lists(expanders.collect())),
             ("definitions", lists(definitions.collect())),
@@ -418,23 +410,12 @@ impl Alone {
             memo: Memo { dir: path("memo")?, seed: json.get("seed").str()?.to_owned() },
             linked: Linked::from_json(json.get("linked"))?,
             macros,
-            resources: json.get("resources").str().map(str::to_owned),
         })
     }
 }
 
-/// The text that staging starts from.
 fn plain_code<'a>(place: &Path, text: &'a str) -> Cow<'a, str> {
     place.extension().filter(|e| *e == "dg").and_then(|_| crate::claims::plain_native(text)).map_or(Cow::Borrowed(text), Cow::Owned)
-}
-
-/// The names and stamps of the package's files that are not code.
-pub(super) fn resources_of(package: &Path) -> Option<String> {
-    let mut files = Vec::new();
-    super::collect_dir_files(package, package, true, &mut files).ok()?;
-    files.retain(|(_, path)| !super::stage::code(path));
-    files.sort();
-    Some(stamps_of(&files))
 }
 
 fn stamps_of(files: &[(String, PathBuf)]) -> String {

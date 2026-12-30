@@ -592,7 +592,9 @@ fn prepare_units(
             if let Some((original, out_copy)) = &scope.out_dir {
                 host::copy_package(original, out_copy)?;
             }
-            let mut rewriter = Rewriter { scope: &scope, macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
+            let expansion_cache_dir = work.join("file-cache");
+            let expansion_cache = (!immutable && scope.out_dir.is_none()).then_some(expansion_cache_dir.as_path());
+            let mut rewriter = Rewriter { scope: &scope, macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new(), expansion_cache };
             let mut files = Vec::new();
             source_files(&copy, true, &mut files)?;
             files.sort();
@@ -644,10 +646,8 @@ fn prepare_units(
         }
         if let Some(memo) = memo.filter(|_| !immutable && unit_model_check.is_none() && clean) {
             let macros = scope.definitions.keys().filter_map(|package| Some((package.clone(), macros.get(package)?.clone()))).collect();
-            let resources = if linked.again.is_empty() { None } else { files::resources_of(&package.dir) };
-            linked.is_tangled |= resources.is_none() && !linked.again.is_empty();
             let is_direct = direct_units.contains(&unit.name);
-            alone.push(files::Alone { unit: unit.name.clone(), root: relative.clone(), is_direct, scope: scope.clone(), memo, linked, macros, resources });
+            alone.push(files::Alone { unit: unit.name.clone(), root: relative.clone(), is_direct, scope: scope.clone(), memo, linked, macros });
         }
 
         let name = &unit.name;

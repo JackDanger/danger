@@ -27,9 +27,15 @@ struct Known<'a> {
 }
 
 impl Listing {
-    /// Lists `roots`, except for `skipped`. It takes from `earlier` what a folder had, if that
-    /// cannot have changed.
     pub(super) fn of(roots: &[PathBuf], skipped: &Path, earlier: &Listing) -> Result<Listing, String> {
+        Self::walk(roots, skipped, earlier, false)
+    }
+
+    pub(super) fn of_resources(roots: &[PathBuf], skipped: &Path, earlier: &Listing) -> Result<Listing, String> {
+        Self::walk(roots, skipped, earlier, true)
+    }
+
+    fn walk(roots: &[PathBuf], skipped: &Path, earlier: &Listing, resources: bool) -> Result<Listing, String> {
         let mut known = Known::default();
         for (file, _) in &earlier.files {
             known.files.entry(file.parent().unwrap_or(file)).or_default().push(file);
@@ -39,14 +45,17 @@ impl Listing {
         }
         let mut found = Listing::default();
         for root in roots {
-            found.add(root, true, skipped, earlier, &known)?;
+            found.add(root, true, skipped, earlier, &known, resources)?;
         }
         found.files.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(found)
     }
 
-    fn add(&mut self, folder: &Path, is_root: bool, skipped: &Path, earlier: &Listing, known: &Known<'_>) -> Result<(), String> {
+    fn add(&mut self, folder: &Path, is_root: bool, skipped: &Path, earlier: &Listing, known: &Known<'_>, resources: bool) -> Result<(), String> {
         if folder == skipped || self.folders.contains_key(folder) {
+            return Ok(());
+        }
+        if resources && !is_root && (folder.join("Cargo.toml").is_file() || folder.join("CACHEDIR.TAG").is_file()) {
             return Ok(());
         }
         let stamp = fs::metadata(folder).ok().as_ref().and_then(FileStamp::of_folder);
@@ -56,7 +65,7 @@ impl Listing {
                 self.files.extend(FileStamp::of(file).map(|stamp| (file.to_path_buf(), stamp)));
             }
             for inner in known.folders.get(folder).into_iter().flatten() {
-                self.add(inner, false, skipped, earlier, known)?;
+                self.add(inner, false, skipped, earlier, known, resources)?;
             }
             return Ok(());
         }
@@ -65,14 +74,28 @@ impl Listing {
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot inspect {}: {e}", folder.display()))?;
             let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+            if kind.is_symlink() {
+                continue;
+            }
             let (path, name) = (entry.path(), entry.file_name());
             let name = name.to_string_lossy();
+            if resources {
+                if matches!(name.as_ref(), "target" | ".git" | ".env" | "node_modules") {
+                    continue;
+                }
+                if kind.is_dir() {
+                    self.add(&path, false, skipped, earlier, known, true)?;
+                } else if kind.is_file() && !super::stage::code(&path) {
+                    self.files.extend(FileStamp::of(&path).map(|stamp| (path, stamp)));
+                }
+                continue;
+            }
             if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules") {
                 continue;
             }
             if kind.is_dir() {
                 if !(is_root && matches!(name.as_ref(), "tests" | "examples" | "benches" | "fuzz")) {
-                    self.add(&path, false, skipped, earlier, known)?;
+                    self.add(&path, false, skipped, earlier, known, false)?;
                 }
             } else if kind.is_file() && matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "rt" | "dg")) {
                 self.files.extend(FileStamp::of(&path).map(|stamp| (path, stamp)));
@@ -132,6 +155,44 @@ mod tests {
             assert_eq!(now.folders.keys().collect::<Vec<_>>(), clean.folders.keys().collect::<Vec<_>>());
             earlier = now;
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resource_listing_skips_subpackages_and_tracks_non_code_changes() {
+        let dir = std::env::temp_dir().join(format!("danger-res-listing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let make = |place: &str, text: &str| {
+            let path = dir.join(place);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        make("Cargo.toml", "[package]\nname = \"root\"\n");
+        make("src/lib.rs", "pub fn root() {}\n");
+        make("assets/data.txt", "v1");
+        make("crates/sub/Cargo.toml", "[package]\nname = \"sub\"\n");
+        make("crates/sub/assets/sub.txt", "s1");
+
+        let root_only = Listing::of_resources(&[dir.clone()], &dir.join("work"), &Listing::default()).unwrap();
+        assert!(root_only.files.iter().any(|(p, _)| p.ends_with("assets/data.txt")));
+        assert!(!root_only.files.iter().any(|(p, _)| p.ends_with("src/lib.rs")));
+        assert!(!root_only.files.iter().any(|(p, _)| p.ends_with("sub.txt")));
+
+        let both_roots = [dir.clone(), dir.join("crates/sub")];
+        let mut earlier = Listing::of_resources(&both_roots, &dir.join("work"), &Listing::default()).unwrap();
+        assert!(earlier.files.iter().any(|(p, _)| p.ends_with("assets/data.txt")));
+        assert!(earlier.files.iter().any(|(p, _)| p.ends_with("sub.txt")));
+
+        let past = SystemTime::now() - Duration::from_secs(60);
+        for folder in earlier.folders.keys() {
+            fs::File::open(folder).unwrap().set_modified(past).unwrap();
+        }
+        earlier = Listing::of_resources(&both_roots, &dir.join("work"), &earlier).unwrap();
+        assert!(earlier.folders.values().all(Option::is_some));
+
+        make("crates/sub/assets/sub.txt", "s2");
+        let after = Listing::of_resources(&both_roots, &dir.join("work"), &earlier).unwrap();
+        assert_ne!(after.files, earlier.files);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

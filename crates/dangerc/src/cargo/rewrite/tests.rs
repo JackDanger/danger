@@ -105,7 +105,7 @@ fn splices_includes_inside_macro_rules_bodies() {
     };
     let macros = HashMap::new();
     let mut expanders = HashMap::new();
-    let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
+    let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new(), expansion_cache: None };
 
     let input = r#"macro_rules! crate_root {
     (include!("extra.rs")) => {
@@ -153,7 +153,7 @@ fn strips_proc_macro_extern_crate_and_use_reexports() {
     scope.cfg.features.push("derive".to_string());
     let macros = HashMap::new();
     let mut expanders = HashMap::new();
-    let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
+    let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new(), expansion_cache: None };
 
     let input = r#"#[cfg(feature = "serde_derive")]
 extern crate serde_derive;
@@ -184,7 +184,7 @@ fn a_program_s_own_text_is_not_patched() {
     let scope = Scope::default();
     let macros = HashMap::new();
     let mut expanders = HashMap::new();
-    let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
+    let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new(), expansion_cache: None };
     let input = r##"const T: &[&str] = &["impl SmartDisplay for str {", "size_of_val::<[A]>(", "Layout::for_value::<[T]>(&self)", "\nextern {\n", r#"
 extern {
 #[no_mangle]
@@ -234,6 +234,7 @@ fn pub_use_bang_proc_macro_emits_builtin_proc_macro_stub() {
         expanders: &mut expanders,
         expansions: 0,
         emitted_macro_stubs: HashSet::new(),
+        expansion_cache: None,
     };
     let input = "pub use my_macros::gen_enum;\npub use my_macros::gen_enum as renamed_gen;\npub use my_macros::MyDerive;\n";
     let rewritten = rewriter.file(input, Path::new(".")).unwrap();
