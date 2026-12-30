@@ -218,6 +218,15 @@ expect [] => pass;
 expect [finish_early] => violates conservation;
 "#;
 
+const FAR: &str = "
+pub struct Far;
+impl crate::m316::Measure for Far {
+    fn size(&self) -> u64 {
+        3
+    }
+}
+";
+
 struct Package {
     dir: PathBuf,
 }
@@ -233,7 +242,9 @@ impl Package {
         let write = |file: String, text: String| fs::write(dir.join("src").join(file), text).unwrap();
         let mut names = Vec::new();
         for n in 0..rust {
-            write(format!("m{n}.rs"), RUST.replace("@N@", &n.to_string()));
+            // A few files also implement a trait of another one.
+            let far = if (320..323).contains(&n) { FAR } else { "" };
+            write(format!("m{n}.rs"), RUST.replace("@N@", &n.to_string()) + far);
             names.push(format!("m{n}"));
         }
         for n in 0..danger {
@@ -404,6 +415,12 @@ fn an_edit_of_a_large_package_is_quick() {
             "m315.rs",
             [store, made],
             ["impl<T> Store<T> {\n    pub fn before(&self) -> u64 {\n        @\n    }\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
+        (
+            "a method of a trait that other files implement",
+            "m316.rs",
+            ["    fn larger(&self, other: &Self) -> bool {", made],
+            ["    fn added@(&self) -> u64 {\n        @\n    }\n    fn larger(&self, other: &Self) -> bool {", "names: HashMap::new() }"],
         ),
     ] {
         let text = [old[0], old[1], run];

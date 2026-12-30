@@ -18,13 +18,14 @@ use crate::names::{Binding, NAMESPACES, Names, Namespace, Target};
 use crate::terms::trait_of;
 use crate::update::changes::{is_same, subject_of_impl};
 use crate::update::dependents::Dependents;
+use crate::update::file::relies_on;
 use crate::{Changes, Definitions, Error};
 use base::ItemId;
 use expansion::Writers;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use traits::Impls;
-use types::{Item, ItemKind, Items, Owner, Visibility};
+use types::{Head, Item, ItemKind, Items, Origin, Owner, Ty, Visibility};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Place {
@@ -142,6 +143,10 @@ impl Difference {
         Some(changes)
     }
 
+    fn find_added(&self, id: ItemId) -> Option<&Item> {
+        self.added.iter().find(|it| it.0.id() == id).map(|it| &it.0)
+    }
+
     fn has_harmless_names(&self, definitions: &Definitions, is_leaf: bool) -> bool {
         self.can_bind_all(definitions.names())
             && self
@@ -166,9 +171,54 @@ impl Difference {
                 return false;
             }
         }
-        self.removed
-            .iter()
-            .all(|id| kept.contains(id) || can_remove(definitions, *id))
+        self.has_no_other_reader(definitions, &kept)
+            && self
+                .removed
+                .iter()
+                .all(|id| kept.contains(id) || can_remove(definitions, *id))
+    }
+
+    /// Whether all that may depend on the methods of a trait that changes is among those put in.
+    fn has_no_other_reader(&self, definitions: &Definitions, put_in: &HashSet<ItemId>) -> bool {
+        let (items, mut traits) = (definitions.items(), HashSet::new());
+        for (new, _) in &self.added {
+            if matches!(items.find(new.id()), Some(old) if is_same(old, new)) {
+                continue;
+            }
+            match new.kind() {
+                ItemKind::Trait(_) => traits.insert(new.id()),
+                ItemKind::Function(it) => match it.owner() {
+                    Owner::Trait(id, _) | Owner::Final(id) => traits.insert(id),
+                    _ => false,
+                },
+                _ => false,
+            };
+        }
+        // Nothing reads one that wasn't there.
+        traits.retain(|id| items.find(*id).is_some());
+
+        for &id in &traits {
+            let is_sized_only = |item: Option<&Item>, is_new: bool| match item.map(|it| it.kind()) {
+                // Without a `self` in a method it may count as a trait for a type with no size.
+                Some(ItemKind::Trait(it)) => {
+                    !it.is_unsafe()
+                        && it.methods().iter().any(|method| {
+                            let own = if is_new { self.find_added(*method) } else { None };
+                            has_receiver(own.or_else(|| items.find(*method)))
+                        })
+                }
+                _ => false,
+            };
+            let old = items.find(id);
+            if !is_sized_only(old, false) || !is_sized_only(self.find_added(id).or(old), true) {
+                return false;
+            }
+        }
+        traits.is_empty()
+            || !items
+                .added()
+                .iter()
+                .any(|it| !put_in.contains(&it.id()) && reads_methods_of(definitions, it, &traits))
     }
 
     /// Whether only a header that looked these up, or that mentions them, could depend on them.
@@ -339,8 +389,47 @@ fn can_remove(definitions: &Definitions, id: ItemId) -> bool {
         return false;
     };
     let names = definitions.names();
+    if !is_outside_trait(item) && is_plain_function(item) {
+        // Its trait is there too, or another check refuses.
+        return true;
+    }
     is_outside_trait(item)
         && !matches!(definitions.home(id), Some(home) if names.may_be_imported(home.module, item.name()))
+}
+
+fn has_receiver(item: Option<&Item>) -> bool {
+    matches!(item.map(|it| it.kind()), Some(ItemKind::Function(it)) if it.receiver().is_some())
+}
+
+/// Whether the item's header, or what is derived for it, may depend on which methods one of these traits
+/// has. Any other takes from a trait only what [`can_replace`] compares.
+pub(super) fn reads_methods_of(
+    definitions: &Definitions,
+    item: &Item,
+    traits: &HashSet<ItemId>,
+) -> bool {
+    if traits.is_empty() {
+        return false;
+    }
+    let table = item.own_table();
+    let has_part = (0..table.len())
+        .any(|index| matches!(table.head_at(Ty::from_index(index)), Head::Part(_)));
+    let (is_special, implemented) = match item.kind() {
+        ItemKind::Impl(it) => (
+            it.origin() != Origin::Written
+                || has_part
+                || it.unsized_trait().is_some()
+                || !it.wide_heads().is_empty()
+                || item.is_impl_for_dyn(),
+            it.implements().and_then(|bound| trait_of(table.head_at(bound))),
+        ),
+        _ => (false, None),
+    };
+    let may_read = is_special
+        || !item.generics().maybe_sized().is_empty()
+        || definitions.unsized_twin(item.id()).is_some()
+        || definitions.items().twin_of(item.id()).is_some();
+    may_read && (relies_on(item, traits) || matches!(implemented, Some(id) if traits.contains(&id)))
 }
 
 fn can_replace(old: &Item, new: &Item) -> bool {
@@ -352,13 +441,51 @@ fn can_replace(old: &Item, new: &Item) -> bool {
         // An added one may take the number of one that is like it.
         (ItemKind::Impl(a), ItemKind::Impl(b)) => {
             is_same(old, new)
+                || a.implements().is_some()
+                    && old.visibility() == new.visibility()
+                    && old.stage() == new.stage()
+                    && old.own_table() == new.own_table()
+                    && old.generics() == new.generics()
+                    && has_other_members(a, b)
                 || a.implements().is_none()
                     && b.implements().is_none()
                     && subject_of_impl(old).is_some()
                     && subject_of_impl(old) == subject_of_impl(new)
         }
-        _ => is_outside_trait(old) && is_outside_trait(new),
+        (ItemKind::Trait(a), ItemKind::Trait(b)) => {
+            // `has_no_other_reader` is about the methods.
+            let has_same_kind = a.is_marker() == b.is_marker()
+                && a.is_unsafe() == b.is_unsafe()
+                && a.ghosts() == b.ghosts()
+                && a.has_contracts() == b.has_contracts()
+                && a.parts() == b.parts()
+                && a.constants() == b.constants()
+                && a.final_methods() == b.final_methods()
+                && a.inner_bounds() == b.inner_bounds();
+            has_same_kind
+                && old.visibility() == new.visibility()
+                && old.stage() == new.stage()
+                && old.own_table() == new.own_table()
+                && old.generics() == new.generics()
+        }
+        _ => is_plain_function(old) && is_plain_function(new),
     }
+}
+
+/// Whether two versions of a trait's impl differ at most in which members they have.
+fn has_other_members(old: &types::Impl, new: &types::Impl) -> bool {
+    let mut same = new.clone();
+    same.set_members(old.members().to_vec());
+    same == *old
+}
+
+/// Whether it is outside a trait, or a trait's method that has no hidden type and that no lang item is.
+fn is_plain_function(item: &Item) -> bool {
+    is_outside_trait(item)
+        || item.lang().is_none()
+            && !item.is_linked()
+            && item.returned_type().is_none()
+            && matches!(item.kind(), ItemKind::Function(it) if !it.is_async())
 }
 
 fn is_only_looked_up(names: &Names, binding: &Binding) -> bool {

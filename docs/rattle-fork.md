@@ -508,6 +508,10 @@ for that to take 10 to 50 ms in a package of 100,000 lines:
   whatever that has. What the type derived goes with it, and so do the later impls with the header of a
   new one, which are numbered in order, and the items whose headers rely on a changed one. The crate
   resolves again if an item in another file does.
+- **A trait may change its methods in place** (`has_no_other_reader` in `resolve/src/update/difference.rt`).
+  A header elsewhere takes only a trait's parts and bounds from it, and those have to stay. The exceptions
+  read the methods too: a derived impl, one for a type with no size, one that has an associated type in its
+  header, and the twins of a `?Sized` one. The crate resolves again if one of those isn't in the edit.
 - **An edit that adds items and changes others is made in steps** (`driver/src/scope/steps.rt`). Each
   step is an edit of its own: first the old text with the new items in it, then with the types that have
   changed, and then the rest. If a step can't be made in place, the whole edit is tried at once.
