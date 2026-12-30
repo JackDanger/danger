@@ -94,6 +94,11 @@ impl Own {
         Own { dag: Dag::new(), names: Map::default(), arrays: Map::default(), unknown: 0, scopes: vec![Vec::new()], read: 0, lost: None, model: None, sat: Sat::new(), work: 0 }
     }
 
+    /// Starts over, in the same memory.
+    pub fn forget(&mut self) {
+        *self = Own { sat: std::mem::take(&mut self.sat), ..Own::new() };
+    }
+
     pub fn work(&mut self) -> u64 {
         std::mem::take(&mut self.work)
     }

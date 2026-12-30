@@ -425,7 +425,7 @@ impl Solver {
     pub fn reset(&mut self) -> Result<(), Halt> {
         self.fixed = false;
         self.talk.reset();
-        self.own = own::Own::new();
+        self.own.forget();
         self.script.clear();
         self.whole = None;
         self.flat.clear();
