@@ -163,8 +163,6 @@ Where one does not hold yet, the gap is a request below.
   `search.rs` keeps running the draft checker while `rustc -O` compiles and then kills it (`postgres_deadlock.dg`
   20.2 s cold vs 1.9 s warm; `paxos.dg` 49.6 s vs 19.8 s; `audit` on `postgres_deadlock.dg` 81.5 s cold vs 20.9 s warm).
   Done when cold runs stop burning all cores in draft mode once an optimized build is guaranteed to pay off.
-- **Report every missing type annotation in one pass.** `sema.rs` stops at the first `let` binding across an
-  interleaving point whose type cannot be inferred. Done when `danger check` lists all missing types in a model at once.
 
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test

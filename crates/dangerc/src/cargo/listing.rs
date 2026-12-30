@@ -173,7 +173,7 @@ mod tests {
         make("crates/sub/Cargo.toml", "[package]\nname = \"sub\"\n");
         make("crates/sub/assets/sub.txt", "s1");
 
-        let root_only = Listing::of_resources(&[dir.clone()], &dir.join("work"), &Listing::default()).unwrap();
+        let root_only = Listing::of_resources(std::slice::from_ref(&dir), &dir.join("work"), &Listing::default()).unwrap();
         assert!(root_only.files.iter().any(|(p, _)| p.ends_with("assets/data.txt")));
         assert!(!root_only.files.iter().any(|(p, _)| p.ends_with("src/lib.rs")));
         assert!(!root_only.files.iter().any(|(p, _)| p.ends_with("sub.txt")));

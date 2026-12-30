@@ -98,6 +98,7 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
         });
     }
     let mut infos = Vec::new();
+    let mut missing_types: Vec<Error> = Vec::new();
     for proc in &program.procs {
         let linearization_labels = program.refinements.iter().flat_map(|r| &r.linearizable)
             .filter(|point| point.proc == proc.name).filter_map(|point| point.label.clone()).collect();
@@ -108,14 +109,23 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
             info.real_locals.insert(var.clone());
             types.insert(var.clone(), "usize".to_string());
         }
-        collect_hoisted(&proc.body, &mut info, &symbols, &mut types, true)?;
+        collect_hoisted(&proc.body, &mut info, &symbols, &mut types, true, &mut missing_types)?;
+        infos.push(info);
+    }
+    if !missing_types.is_empty() {
+        let mut first = missing_types.remove(0);
+        for extra in missing_types {
+            first.message.push_str(&format!("\n  line {}: {}", extra.line, extra.message));
+        }
+        return Err(first);
+    }
+    for (proc, info) in program.procs.iter().zip(&infos) {
         let mut initial = HashSet::new();
         if let Some((var, _, _)) = &proc.index {
             initial.insert(var.clone());
         }
-        let mut checker = Checker { program, symbols: &symbols, info: &info, proc, locks: Vec::new(), loops: 0, scopes: vec![initial] };
+        let mut checker = Checker { program, symbols: &symbols, info, proc, locks: Vec::new(), loops: 0, scopes: vec![initial] };
         checker.stmts(&proc.body)?;
-        infos.push(info);
     }
     Ok((symbols, infos))
 }
@@ -908,6 +918,7 @@ fn collect_hoisted(
     symbols: &Symbols,
     types: &mut BTreeMap<String, String>,
     lowered_level: bool,
+    missing_types: &mut Vec<Error>,
 ) -> Result<()> {
     if lowered_level {
         check_destructured(stmts)?;
@@ -922,26 +933,27 @@ fn collect_hoisted(
         }
         match &s.kind {
             StmtKind::Match { id, scrutinee, arms } if lowered_level && s.needs_lowering() => {
-                let Some(ty) = infer(scrutinee, symbols, types) else {
-                    return Err(Error::at(
+                if let Some(ty) = infer(scrutinee, symbols, types) {
+                    for (head, _) in arms {
+                        let (pattern, _) = arm_parts(head);
+                        if let Some(t) = pattern.iter().find(|t| t.is("mut") || t.is("ref")) {
+                            return Err(Error::at(
+                                t.line,
+                                format!("`{}` in a pattern whose arm contains an interleaving point (checker limit): bind the name, then copy it with `let`", t.text),
+                            ));
+                        }
+                        type_pattern(&pattern, &ty, types);
+                        info.real_locals.extend(binders(&pattern));
+                    }
+                    hoist(info, &format!("__dg_match_{id}"), ty, false, s.line)?;
+                    hoist(info, &format!("__dg_arm_{id}"), "usize".into(), false, s.line)?;
+                } else {
+                    missing_types.push(Error::at(
                         s.line,
                         "this matches a value across an interleaving point, so the value is part of the model state, and Danger cannot infer its type: \
                          bind it first, `let v: T = ..;`, and match on `v`",
                     ));
-                };
-                for (head, _) in arms {
-                    let (pattern, _) = arm_parts(head);
-                    if let Some(t) = pattern.iter().find(|t| t.is("mut") || t.is("ref")) {
-                        return Err(Error::at(
-                            t.line,
-                            format!("`{}` in a pattern whose arm contains an interleaving point (checker limit): bind the name, then copy it with `let`", t.text),
-                        ));
-                    }
-                    type_pattern(&pattern, &ty, types);
-                    info.real_locals.extend(binders(&pattern));
                 }
-                hoist(info, &format!("__dg_match_{id}"), ty, false, s.line)?;
-                hoist(info, &format!("__dg_arm_{id}"), "usize".into(), false, s.line)?;
             }
             StmtKind::Let { name, ty, aux, rhs, .. } => {
                 if RESERVED.contains(&name.as_str()) {
@@ -968,14 +980,15 @@ fn collect_hoisted(
                     types.insert(name.clone(), ty.clone());
                 }
                 if lowered_level || *aux {
-                    let Some(ty) = ty else {
+                    if let Some(ty) = ty {
+                        hoist(info, name, ty, *aux, s.line)?;
+                    } else {
                         let what = if name.starts_with("__dg_") { format!("`{}`", s.source) } else { format!("`let {name}`") };
-                        return Err(Error::at(
+                        missing_types.push(Error::at(
                             s.line,
                             format!("{what} needs a type: it lives across an interleaving point, so it is part of the model state, and Danger cannot infer it"),
                         ));
-                    };
-                    hoist(info, name, ty, *aux, s.line)?;
+                    }
                 }
             }
             StmtKind::For { var, iter, .. } if lowered_level && s.needs_lowering() => {
@@ -985,17 +998,18 @@ fn collect_hoisted(
                 if split_top(iter, "..").len() != 2 {
                     return Err(Error::at(s.line, "a `for` loop containing an interleaving point must range over `lo..hi` (checker limit)"));
                 }
-                let Some(ty) = infer(iter, symbols, types) else {
-                    return Err(Error::at(
+                if let Some(ty) = infer(iter, symbols, types) {
+                    let name = for_var(var, s.line);
+                    info.real_locals.insert(name.clone());
+                    types.insert(name.clone(), ty.clone());
+                    hoist(info, &name, ty.clone(), false, s.line)?;
+                    hoist(info, &format!("__end_{name}"), ty, false, s.line)?;
+                } else {
+                    missing_types.push(Error::at(
                         s.line,
                         format!("`for {var}` contains an interleaving point, so `{var}` is model state, and Danger cannot infer its type: suffix a literal (`0u64..`) or cast an end (`..n as u64`)"),
                     ));
-                };
-                let name = for_var(var, s.line);
-                info.real_locals.insert(name.clone());
-                types.insert(name.clone(), ty.clone());
-                hoist(info, &name, ty.clone(), false, s.line)?;
-                hoist(info, &format!("__end_{name}"), ty, false, s.line)?;
+                }
             }
             StmtKind::For { var, iter, .. } => {
                 if let Some(ty) = infer(iter, symbols, types) {
@@ -1013,7 +1027,7 @@ fn collect_hoisted(
             }
         }
         for child in s.children() {
-            collect_hoisted(child, info, symbols, types, lower_children)?;
+            collect_hoisted(child, info, symbols, types, lower_children, missing_types)?;
         }
     }
     Ok(())
@@ -1659,4 +1673,26 @@ fn rejects_fn_main_and_closure_in_lock_until() {
     let lock_closure = crate::parser::parse(crate::lexer::lex("shared buf: Mutex<Vec<u64>> = Vec::new(); proc p { lock b = buf until |b| b.len() > 0 {} }").unwrap());
     let err = lock_closure.err().unwrap();
     assert!(err.message.contains("boolean expression") && err.message.contains("not a closure"), "{}", err.message);
+}
+
+#[test]
+fn reports_all_missing_type_annotations_in_one_pass() {
+    let src = "\
+shared x: u64 = 0;
+proc p {
+    let a = ext();
+    store x = 1;
+    let b = ext();
+    store x = 2;
+}
+proc q {
+    let c = ext();
+    store x = 3;
+}
+";
+    let prog = crate::parser::parse(crate::lexer::lex(src).unwrap()).unwrap();
+    let err = analyze(&prog).err().expect("missing types should fail sema");
+    assert!(err.message.contains("`let a`"), "missing `let a`: {}", err.message);
+    assert!(err.message.contains("`let b`"), "missing `let b`: {}", err.message);
+    assert!(err.message.contains("`let c`"), "missing `let c`: {}", err.message);
 }
