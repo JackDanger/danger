@@ -378,17 +378,18 @@ Where one does not hold yet, the gap is a request below.
   and one that runs out of work names the lemmas that its last counterexample contradicts.
 - **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
-- **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 132 CPU-seconds for
-  `termination.dg`, 69 for `two_phase_commit.dg` and 20 for `mpmc_queue.dg`, and `prove --check` 22, 11 and 10.
-  Nearly all of it is z3. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
+- **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 130 CPU-seconds for
+  `paxos.dg`, 110 for `termination.dg`, 93 for `gzippy_ring.dg`, 85 for `two_phase_commit.dg` and 20 for
+  `mpmc_queue.dg`, and `prove --check` 55, 21, 0.7, 9 and 10. About two thirds of it is z3 and most of the rest
+  the built-in solver, half of which goes to making the clauses of a question. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
   folder for the program. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
   each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds
   for `gzippy_ring.dg`, 0.1 for `mpmc_queue.dg` and 3 for `termination.dg` and `two_phase_commit.dg`: each
   attempt builds the model and reads every claim at every step again, though z3 is not asked. With
   panic and deadlock proved too, that takes 17 for `two_phase_commit.dg`, over half of it under
   `Eval::messages`. An unchanged `prove` is answered in milliseconds. Tried
-  without gain: ending a step at the first guess it refutes; keeping the room of the watch lists of
-  `solver/own/sat.rs` between questions (1 to 3%); and sparing z3 the kept questions that it answers again
+  without gain: ending a step at the first guess it refutes; asking the built-in solver
+  for a verdict and a core at once; and sparing z3 the kept questions that it answers again
   before a new one (under 1% of the wait). Asking z3 for a core
   first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
   facts between claims, and each recheck from scratch then takes a twentieth longer. Done when finding takes under 10 s and

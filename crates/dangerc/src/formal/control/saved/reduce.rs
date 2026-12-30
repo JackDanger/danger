@@ -7,7 +7,7 @@ use super::super::eval::Kind;
 use super::super::facts::Fact;
 use super::super::infer::{parts, Case, Search};
 use super::super::solver::{Alone, Halt, Meter, Solver, Verdict};
-use super::super::term::{Set, T};
+use super::super::term::{Set, Terms, T};
 use super::clause::merged;
 use super::stuck::shrink;
 use super::written::{self, Names};
@@ -37,6 +37,12 @@ impl Need<'_> {
     /// Whether `shown` is to hold, and not to be ruled out.
     fn holds(&self) -> bool {
         !matches!(self.owner, None | Some(Item::Count(..)))
+    }
+
+    /// Says that the step shows the opposite.
+    fn broken(&self, terms: &Terms) -> String {
+        let parts: Vec<String> = self.shown.iter().map(|t| if self.holds() { format!("(not {})", terms.text(*t)) } else { terms.text(*t) }).collect();
+        format!("(assert (or false {}))\n", parts.join(" "))
     }
 }
 
@@ -356,6 +362,11 @@ fn known(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>, cost: 
 
 /// What `need` rests on, or nothing if `from` does not prove it.
 fn rests(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, from: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<BTreeSet<Item>>, Halt> {
+    // Most steps keep a fact by the fact itself, which others need already.
+    let itself: BTreeSet<Item> = need.owner.into_iter().filter(|o| from.contains(o)).collect();
+    if !itself.is_empty() && shown(search, z3, meter, need, &itself)? {
+        return Ok(Some(itself));
+    }
     let Some(used) = known(search, need, from, cost) else { return support(search, z3, meter, need, from, cost) };
     Ok(Some(if let Core::Of(core) = core(search, z3, meter, need, &used, cost)? { core } else { used }))
 }
@@ -406,13 +417,26 @@ enum Core {
     Unsaid,
 }
 
+/// Whether it is seen without z3 that nothing breaks `need` where all of `among` holds.
+fn shown(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>) -> Result<bool, Halt> {
+    let terms = &search.terms;
+    let from = assumed(search, need, among);
+    let (mut declared, mut text) = (Set::default(), String::new());
+    let given = need.base.iter().chain(from.iter().map(|(_, t)| t));
+    given.clone().chain(&need.shown).for_each(|t| terms.declare(*t, &mut declared, &mut text));
+    given.for_each(|t| text.push_str(&format!("(assert {})\n", terms.text(*t))));
+    text.push_str(&need.broken(terms));
+    z3.reset()?;
+    z3.send(&text)?;
+    Ok(z3.seems(meter)? == Some(Verdict::Unsat))
+}
+
 /// Those of `among` that the solver says it used to prove `need`.
 fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Core, Halt> {
     let terms = &search.terms;
     let mut from = assumed(search, need, among);
     // A core keeps the first ones where it can.
     from.sort_by_key(|(i, _)| cost.of(*i));
-    let hold = need.holds();
     let (mut declared, mut text) = (Set::default(), String::from("(set-option :produce-unsat-cores true)\n(set-option :smt.core.minimize true)\n"));
     for t in need.base.iter().chain(from.iter().map(|(_, t)| t)).chain(&need.shown) {
         terms.declare(*t, &mut declared, &mut text);
@@ -423,8 +447,7 @@ fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>
     for (n, (_, t)) in from.iter().enumerate() {
         text.push_str(&format!("(assert (! {} :named h{n}))\n", terms.text(*t)));
     }
-    let parts: Vec<String> = need.shown.iter().map(|t| if hold { format!("(not {})", terms.text(*t)) } else { terms.text(*t) }).collect();
-    text.push_str(&format!("(assert (or false {}))\n", parts.join(" ")));
+    text.push_str(&need.broken(terms));
     z3.reset()?;
     z3.send(&text)?;
     Ok(match z3.check(meter)? {
@@ -448,7 +471,6 @@ fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<
     }
     let terms = &search.terms;
     let from = assumed(search, need, among);
-    let hold = need.holds();
     let mut declared = Set::default();
     let mut text = String::new();
     for t in need.base.iter().chain(from.iter().map(|(_, t)| t)).chain(&need.shown) {
@@ -457,8 +479,7 @@ fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<
     for t in &need.base {
         text.push_str(&format!("(assert {})\n", terms.text(*t)));
     }
-    let parts: Vec<String> = need.shown.iter().map(|t| if hold { format!("(not {})", terms.text(*t)) } else { terms.text(*t) }).collect();
-    text.push_str(&format!("(assert (or false {}))\n", parts.join(" ")));
+    text.push_str(&need.broken(terms));
     z3.reset()?;
     z3.send(&text)?;
     let assert = |some: &BTreeSet<Item>| -> String {
