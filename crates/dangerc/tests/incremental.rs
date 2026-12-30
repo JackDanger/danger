@@ -456,6 +456,39 @@ fn a_library_that_calls_foreign_code_is_checked_after_each_edit() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The second build links foreign code from the image that the first one kept. No code of the program refers
+/// to the recipe of the struct that `div` returns.
+#[test]
+fn a_struct_from_foreign_code_is_laid_out_in_every_build() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let Some(rattle) = std::env::var_os("RATTLE") else { return };
+    let help = Command::new(rattle).arg("--help").output().unwrap();
+    if !String::from_utf8_lossy(&help.stdout).contains("--no-link") {
+        eprintln!("skipped: toolchain 0.1.38 and those before it can't do this");
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    for value in [17, 18, 19] {
+        let source = format!(
+            "#[repr(C)] struct Div {{ quot: i32, rem: i32 }}\n\
+             extern \"C\" {{ fn div(a: i32, b: i32) -> Div; }}\n\
+             fn main() {{ let it = unsafe {{ div({value}, 5) }}; println!(\"{{}} {{}}\", it.quot, it.rem); }}\n"
+        );
+        fs::write(pkg.join("src/main.rs"), source).unwrap();
+        let out = run_danger(&["fast"], &pkg, &target, &[("DANGER_NO_DAEMON", "1")]);
+        assert!(out.status.success(), "{value}: {}", String::from_utf8_lossy(&out.stderr));
+        let program = String::from_utf8(out.stdout).unwrap();
+        let said = Command::new(program.trim()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&said.stdout), format!("3 {}\n", value - 15));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A table that the compiler computes is kept for as long as all that it is made of is the same.
 #[test]
 fn a_computed_table_outlives_edits_of_other_code() {
@@ -849,8 +882,9 @@ done
             if words.contains("set") { println!("cargo:rustc-env=SET={words}"); }
         }"#);
         let main = |name: &str| {
-            format!("include!(concat!(env!(\"OUT_DIR\"), \"/words.rs\"));\nconst RAW: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/raw.txt\"));\nfn main() {{ let {name} = 1; }}")
+            format!("include!(\"part.rs\");\ninclude!(concat!(env!(\"OUT_DIR\"), \"/words.rs\"));\nconst RAW: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/raw.txt\"));\nfn main() {{ let {name} = 1; }}")
         };
+        p.write("app/src/part.rs", "const PART: u32 = 1;");
         p.write("app/src/main.rs", &main("first"));
         let edits = [
             ("one", "first", "rattle", false),
@@ -869,6 +903,7 @@ done
             std::thread::sleep(std::time::Duration::from_millis(20));
             let (source, log) = Project::built(&mut p.cmd_of(backend));
             assert!(source.contains(&format!("WORDS: &str = \"{words}\"")) && source.contains(name), "{at}: {source}\n{log}");
+            assert!(source.contains(&format!("RAW: &str = \"{words}\"")), "{at}: {source}");
             assert_eq!(source.contains("SET=set"), words == "set", "{at}: {source}");
             assert_eq!(log.contains("fast plan hit"), is_quick, "{at}: {log}");
             let mut raw = Vec::new();
