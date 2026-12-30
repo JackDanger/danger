@@ -60,7 +60,7 @@ fn reduced(report: &str, full: &str) -> String {
     if let Some(closed) = left.closed {
         out.put("closed", closed.to_string());
     }
-    out.copy(&all, &["error", "message", "wrote", "limits", "vacuous", "untriggered", "not_checked", "notes", "stale_acceptances", "protect_specs", "score", "totals", "suggested", "audit", "coverage", "checks", "suppressed", "warnings", "files", "carry", "sidecar", "moved", "mode", "binary", "trace", "detail", "core", "cause"]);
+    out.copy(&all, &["error", "message", "wrote", "limits", "vacuous", "untriggered", "unreachable_covers", "covered", "uncovered", "compatible", "mismatches", "not_checked", "notes", "stale_acceptances", "protect_specs", "score", "totals", "suggested", "audit", "coverage", "checks", "suppressed", "warnings", "files", "carry", "sidecar", "moved", "mode", "binary", "trace", "detail", "core", "cause"]);
     out.some("models", all.get("models").array().iter().map(|m| pick(m, &["input", "file", "outcome", "exit_code"])).collect());
     out.some("tries", all.get("tries").array().iter().map(whole).collect());
     out.some("accepted", left.accepted);

@@ -153,6 +153,9 @@ pub struct Audit {
     /// Why the audit has nothing to break, when the model has no process: its breaks are of
     /// processes' statements, so a spec alone gets none, and no break is not a strong claim.
     pub nothing: Option<String>,
+    /// `cover` goals reached and not reached while exploring the original program.
+    pub covered: Vec<String>,
+    pub uncovered: Vec<String>,
     /// Acceptances of a gap that is not there, each with its line and what is so instead.
     pub stale: Vec<(String, u32, String)>,
     pub build_seconds: f64,
@@ -847,6 +850,13 @@ fn read(output: &str, audit: &mut Audit) -> Result<(), String> {
                 started = true;
                 audit.cut = (end != "complete").then(|| end.to_string());
                 audit.states = states.parse().unwrap_or(0);
+            }
+            ["cover", name, status] => {
+                if status == "covered" {
+                    audit.covered.push(name.to_string());
+                } else {
+                    audit.uncovered.push(name.to_string());
+                }
             }
             ["original", how, claim, why] => {
                 audit.stopped = Some((how.into(), claim.into(), why.into()));

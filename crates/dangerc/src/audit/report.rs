@@ -513,6 +513,14 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     if request.verbose {
         eprintln!("danger: audit checker build {:.2} s, run {:.2} s", audit.build_seconds, audit.run_seconds);
     }
+    if !audit.covered.is_empty() || !audit.uncovered.is_empty() {
+        for name in &audit.covered {
+            println!("COVERED: {name}");
+        }
+        for name in &audit.uncovered {
+            println!("UNCOVERED: {name}");
+        }
+    }
     if outcome == "nothing_to_break" {
         println!("\nNothing to break: {}.", audit.nothing.as_deref().unwrap_or_default());
         println!("  next: check the spec with a variant for each mistake that matters, and `expect [VARIANT] spec NAME => violates CLAIM;`");
@@ -662,8 +670,17 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
     let stopped = audit.stopped.as_ref().map_or("null".to_string(), |(how, claim, why)| {
         format!("{{\"status\":{},\"claim\":{},\"reason\":{},\"next\":{}}}", quoted(how), quoted(claim), quoted(why), quoted(&format!("run `{}` and fix that first", command(request, audit, "check"))))
     });
+    let covers_field = if audit.covered.is_empty() && audit.uncovered.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ",\"covered\":{},\"uncovered\":{}",
+            list(audit.covered.iter().map(|s| quoted(s)).collect()),
+            list(audit.uncovered.iter().map(|s| quoted(s)).collect()),
+        )
+    };
     format!(
-        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"budget\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"lemmas\":{},\"contracts\":{},\"cheats\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
+        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"budget\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"lemmas\":{},\"contracts\":{},\"cheats\":{},\"stale_acceptances\":{}{covers_field},\"seconds\":{:.2}}}",
         quoted(&request.file.to_string_lossy()),
         list(audit.variants.iter().map(|v| quoted(v)).collect()),
         text(&audit.model),

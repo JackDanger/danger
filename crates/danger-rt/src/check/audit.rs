@@ -295,6 +295,7 @@ struct Original<S> {
     processes: usize,
     /// The most outcomes of one step.
     ways: usize,
+    covers: Vec<(String, bool)>,
 }
 
 /// Everything about the original that its processes, or its end, can show.
@@ -701,7 +702,18 @@ impl<S: Clone + Eq + Hash> Original<S> {
             expanded: 0,
             processes,
             ways: 0,
+            covers: Vec::new(),
         };
+        let cover_goals: Vec<_> = M::antecedents().into_iter().filter(|a| a.name.starts_with('\u{1e}')).collect();
+        let mut cover_seen = vec![false; cover_goals.len()];
+        let mut note_covers = |s: &S| {
+            for (k, g) in cover_goals.iter().enumerate() {
+                if !cover_seen[k] && quietly(|| (g.holds)(s)) == Ok(true) {
+                    cover_seen[k] = true;
+                }
+            }
+        };
+        note_covers(&init);
         let first = all.kept.note(&init);
         all.kept.push(first, &init);
         let mut known: HashMap<Vec<u32>, u32> = HashMap::from([(Vec::new(), 0)]);
@@ -753,6 +765,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
                         let had = all.kept.find(hash, &next.state);
                         if had.is_none() {
                             holds(&next.state)?;
+                            note_covers(&next.state);
                         }
                         for step in &claims.steps {
                             if let Ok(Err(why)) | Err(why) = quietly(|| step.check_step(&state, &next.state)) {
@@ -803,6 +816,11 @@ impl<S: Clone + Eq + Hash> Original<S> {
             return Err(Failure::Refused(race));
         }
         all.kept.settle();
+        all.covers = cover_goals
+            .into_iter()
+            .zip(cover_seen)
+            .map(|(g, hit)| (g.name['\u{1e}'.len_utf8()..].to_owned(), hit))
+            .collect();
         if !compares {
             return Ok(all);
         }
@@ -2158,6 +2176,9 @@ where
     }
     let bound = if options.states < asked { "memory" } else { "states" };
     out(format!("original\tpass\t{}\t{}", original.kept.len(), if original.complete() { "complete" } else { bound }));
+    for (name, hit) in &original.covers {
+        out(format!("cover\t{}\t{}", field(name), if *hit { "covered" } else { "uncovered" }));
+    }
     if options.quick && !original.complete() {
         return;
     }

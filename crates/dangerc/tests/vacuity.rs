@@ -242,3 +242,42 @@ invariant live_g: !(x == 0) || y == 0;
     assert!(brief.contains(r#""untriggered":["#) && brief.contains("`dead`: its guard `x > 5` is unsatisfiable"), "{brief}");
     assert!(!brief.contains("`live_g`"), "{brief}");
 }
+
+#[test]
+fn danger_prove_and_audit_report_cover_goals() {
+    if !start::live_z3() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vacuity").join("covers_prove_audit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("covers.dg");
+    std::fs::write(
+        &file,
+        r#"
+shared x: u64 = 0;
+proc p {
+    if load x < 2 {
+        fetch x += 1;
+    }
+}
+invariant bound: x <= 2;
+cover hit_one: x == 1;
+cover never_hit: x > 5;
+"#,
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+
+    let (code, text) = run(&["prove", path]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("UNREACHABLE: cover `never_hit`"), "{text}");
+    assert!(!text.contains("UNREACHABLE: cover `hit_one`"), "{text}");
+
+    let (code, brief) = run(&["prove", path, "--brief"]);
+    assert_eq!(code, 0, "{brief}");
+    assert!(brief.contains(r#""unreachable_covers":["never_hit"]"#), "{brief}");
+
+    let (_, audit_json) = run(&["audit", path, "--json"]);
+    assert!(audit_json.contains(r#""covered":["hit_one"]"#), "{audit_json}");
+    assert!(audit_json.contains(r#""uncovered":["never_hit"]"#), "{audit_json}");
+}

@@ -248,6 +248,8 @@ struct Answer {
     offer: Option<Offer>,
     /// Proved claims whose implication guard is unsatisfiable.
     untriggered: Vec<(String, String)>,
+    /// `cover` goals that hold in no reachable state allowed by proved invariants.
+    unreachable_covers: Vec<String>,
     notes: Vec<String>,
     next: Option<String>,
 }
@@ -536,6 +538,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         let mut out = by_case(request, &source.stem, &program, &plan, &spec.as_ref().map(|s| s.name.clone()).unwrap_or_default(), relower)?;
         if out.code == SETTLED {
             out.untriggered = super::super::unsatisfiable_guards(&program, &request.variants, &out.findings);
+            out.unreachable_covers = super::super::unreachable_covers(&program, &request.variants, &out.findings);
         }
         ledger.record(&program, request, &out);
         return Ok(narrowed(request, out));
@@ -584,6 +587,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     }
     if out.code == SETTLED {
         out.untriggered = super::super::unsatisfiable_guards(&program, &request.variants, &out.findings);
+        out.unreachable_covers = super::super::unreachable_covers(&program, &request.variants, &out.findings);
     }
     ledger.record(&program, request, &out);
     let mut out = narrowed(request, out);
@@ -1334,6 +1338,9 @@ impl Answer {
         for (claim, guard) in &self.untriggered {
             out.push_str(&format!("UNTRIGGERED: `{claim}`: its guard `{guard}` is unsatisfiable, so the claim was proved vacuously\n"));
         }
+        for goal in &self.unreachable_covers {
+            out.push_str(&format!("UNREACHABLE: cover `{goal}` holds in no reachable state\n"));
+        }
         out.push_str(&format!("{}\n", self.headline));
         for open in &self.open {
             out.push_str(&match open.given.as_slice() {
@@ -1437,8 +1444,13 @@ impl Answer {
         } else {
             format!(",\"untriggered\":{}", list(&untriggered_items))
         };
+        let unreachable_covers_field = if self.unreachable_covers.is_empty() {
+            String::new()
+        } else {
+            format!(",\"unreachable_covers\":{}", list(&self.unreachable_covers))
+        };
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"outcome\":{},\"status\":{},\"exit_code\":{}{top_cause},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]{untriggered_field}}}",
+            "{{\"version\":1,\"command\":\"prove\",\"outcome\":{},\"status\":{},\"exit_code\":{}{top_cause},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]{untriggered_field}{unreachable_covers_field}}}",
             quoted(status),
             quoted(status),
             self.code,

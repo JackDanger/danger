@@ -2462,3 +2462,94 @@ pub(crate) fn unsatisfiable_guards(program: &Program, selected: &[String], findi
     }
     out
 }
+
+/// Returns the names of `cover` goals that cannot hold in any state allowed by the model's shape
+/// constraints and proved state-only invariants.
+pub(crate) fn unreachable_covers(program: &Program, selected: &[String], findings: &[Finding]) -> Vec<String> {
+    if program.covers.is_empty() {
+        return Vec::new();
+    }
+    let proved: BTreeSet<&str> = findings
+        .iter()
+        .filter(|f| f.severity == super::Severity::Pass)
+        .filter_map(|f| {
+            f.certificate.as_ref().map(|c| c.invariant.as_str()).or_else(|| {
+                let start = f.message.find('`')? + 1;
+                let end = f.message[start..].find('`')? + start;
+                Some(&f.message[start..end])
+            })
+        })
+        .collect();
+    let mut terms = Terms::default();
+    let setup = Setup {
+        program,
+        selected,
+        unlimited: false,
+        pinned: &[],
+        offsets: &[],
+        witnesses: false,
+        asked: &[],
+        most: None,
+        promise: None,
+        facts: Vec::new(),
+        ordered: false,
+    };
+    let Ok(system) = steps::still(&setup, &mut terms) else {
+        return Vec::new();
+    };
+    let mut assumptions = system.shape.clone();
+    for inv in &program.invariants {
+        if !proved.contains(inv.name.as_str()) || inv.expr.iter().any(|t| t.is("old")) {
+            continue;
+        }
+        let line = inv.expr.first().map_or(1, |t| t.line);
+        let mut e = eval::Eval::new(&system.world, &mut terms, system.state.clone());
+        let Ok(val) = e.predicate(&inv.expr, line) else { continue };
+        if !e.sites.is_empty() || !e.risks.is_empty() || !e.facts.is_empty() || !e.skolems.is_empty() {
+            continue;
+        }
+        if let Ok(t) = e.truth(val, line) {
+            assumptions.push(t);
+        }
+    }
+    let meter = Meter::new(solver::scale(2_000_000), Instant::now() + std::time::Duration::from_secs(10));
+    let mut z3 = match solver::Solver::start(meter.guard()) {
+        Ok(z3) => z3,
+        Err(_) => return Vec::new(),
+    };
+    let mut declared = Default::default();
+    let mut setup_smt = String::new();
+    for t in &assumptions {
+        terms.declare(*t, &mut declared, &mut setup_smt);
+        setup_smt.push_str(&format!("(assert {})\n", terms.text(*t)));
+    }
+    if z3.send(&setup_smt).is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for goal in &program.covers {
+        let line = goal.expr.first().map_or(1, |t| t.line);
+        let mut e = eval::Eval::new(&system.world, &mut terms, system.state.clone());
+        let Ok(val) = e.predicate(&goal.expr, line) else { continue };
+        if !e.sites.is_empty() || !e.risks.is_empty() || !e.facts.is_empty() || !e.skolems.is_empty() {
+            continue;
+        }
+        let Ok(goal_t) = e.truth(val, line) else { continue };
+        if terms.as_bool(goal_t) == Some(false) {
+            out.push(goal.name.clone());
+            continue;
+        }
+        let mut text = String::new();
+        terms.declare(goal_t, &mut declared, &mut text);
+        text.push_str(&format!("(push)\n(assert {})\n", terms.text(goal_t)));
+        if z3.send(&text).is_err() {
+            break;
+        }
+        let verdict = z3.check_aside(&meter);
+        let _ = z3.send("(pop)\n");
+        if matches!(verdict, Ok(solver::Verdict::Unsat)) {
+            out.push(goal.name.clone());
+        }
+    }
+    out
+}

@@ -422,9 +422,9 @@ Where one does not hold yet, the gap is a request below.
   state or step reached (`UNTRIGGERED`), and `leads_to` whose left side none did; `danger prove`
   reports proved claims whose guard is unsatisfiable. Only `--explorer mir` is not yet asked.
   Done when the MIR explorer reports the same untriggered guards.
-- **Cover goals of the prover and the MIR explorer.** `cover` goals are asked by the explorer of
-  `danger check`; the MIR explorer and `danger audit` do not ask them, and `danger prove` cannot say
-  that a goal is unreachable. Done when each answers for goals as it does for claims.
+- **Cover goals of the MIR explorer.** `cover` goals are asked by `danger check`, `danger audit`, and
+  `danger prove` (which reports unreachable goals); only `--explorer mir` does not yet ask them. Done
+  when the MIR explorer answers for goals as it does for claims.
 - **Fresh handles without naming each place.** `fresh Key: u64 in objs, snap except 0;` and
   `fresh!(Key, v)` check a new handle against the places the pool names, in a spec or a program's
   plain variables. The places are the author's to list: one left out (a snapshot) hides the bug. Done
