@@ -351,3 +351,8 @@ CLAIM
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn branches_that_bind_the_same_names_by_tuple_lets_each_keep_their_own() {
+    expectations_hold("tuple_lets_in_branches.dg");
+}

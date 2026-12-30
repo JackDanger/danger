@@ -1178,6 +1178,19 @@ impl Checker<'_> {
         self.locks.iter().find(|h| h.guard == name)
     }
 
+    /// A `let` written as Rust, such as `let (a, b) = f();`, binds its names for what follows in the
+    /// block, as a `let` of one name does.
+    fn bind_let(&mut self, tokens: &[Token]) {
+        if !tokens.first().is_some_and(|t| t.is("let")) {
+            return;
+        }
+        let end = tokens.iter().position(|t| t.is("=")).unwrap_or(tokens.len());
+        let names: Vec<String> = inline_bindings(&tokens[..end]).into_iter().filter(|n| *n != "_").map(str::to_string).collect();
+        if let Some(frame) = self.scopes.last_mut() {
+            frame.extend(names);
+        }
+    }
+
     fn in_scope(&self, name: &str) -> bool {
         self.scopes.iter().any(|s| s.contains(name))
     }
@@ -1509,8 +1522,16 @@ impl Checker<'_> {
             }
             StmtKind::Receive { arms, timeout, .. } => self.receive(s, arms, timeout),
             StmtKind::Goto(_) => unreachable!("the parser resolves goto"),
-            StmtKind::Aux(tokens) => self.aux(tokens),
-            StmtKind::Rust(e) => self.real(e),
+            StmtKind::Aux(tokens) => {
+                self.aux(tokens)?;
+                self.bind_let(tokens);
+                Ok(())
+            }
+            StmtKind::Rust(e) => {
+                self.real(e)?;
+                self.bind_let(e);
+                Ok(())
+            }
             StmtKind::Label(_) | StmtKind::Pause => Ok(()),
             StmtKind::Start { proc, member } => {
                 let Some(sym) = self.symbols.procs.get(proc) else {
