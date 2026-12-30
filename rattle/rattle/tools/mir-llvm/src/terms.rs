@@ -247,6 +247,15 @@ impl<'p> Terms<'p> {
         None
     }
 
+    pub fn check_trait(&mut self, witness: Concrete, trait_id: ItemId) -> Result<(), String> {
+        if self.find_impl_for_trait(witness, trait_id, 8).is_some() {
+            return Ok(());
+        }
+        let (id, _) = self.impl_environment(witness)?;
+        let desc = self.describe(witness);
+        Err(format!("impl {id:#x} ({desc}) is not of trait {trait_id:#x}"))
+    }
+
     pub fn method(&mut self, witness: Concrete, trait_id: ItemId, index: u32) -> Result<(ItemId, Vec<Concrete>), String> {
         let (id, environment) = match self.find_impl_for_trait(witness, trait_id, 8) {
             Some(found) => found,

@@ -18,7 +18,7 @@ use crate::target::Target;
 use crate::terms::{Concrete, Environment, Node, Terms};
 use crate::unwind::{Facts, Known, UNWIND_THREAD_LOCAL_BYTES};
 use crate::weak::{self, Relaxing};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -230,6 +230,65 @@ enum ModuleChunk<'a> {
     Defined(String),
 }
 
+#[derive(Clone)]
+enum WitnessRequirement {
+    Trait(TermIndex, ItemId),
+    Method(TermIndex, ItemId, u32, Vec<TermIndex>),
+    Call(ItemId, Vec<TermIndex>),
+}
+
+fn collect_witness_requirements(body: &[Statement], base_len: u32, out: &mut Vec<WitnessRequirement>) {
+    for statement in body {
+        match statement {
+            Statement::Call(_, callee, _) | Statement::Assign(_, Rvalue::FunctionPointer(callee)) => match callee {
+                FunctionRef::Method(GenericArg::Known(witness), trait_id, index, extra) if *witness < base_len => {
+                    let extra_terms: Option<Vec<TermIndex>> = extra
+                        .iter()
+                        .map(|arg| match arg {
+                            GenericArg::Known(t) if *t < base_len => Some(*t),
+                            _ => None,
+                        })
+                        .collect();
+                    match extra_terms {
+                        Some(terms) => out.push(WitnessRequirement::Method(*witness, *trait_id, *index, terms)),
+                        None => out.push(WitnessRequirement::Trait(*witness, *trait_id)),
+                    }
+                }
+                FunctionRef::Function(id, args) if !args.is_empty() => {
+                    let arg_terms: Option<Vec<TermIndex>> = args
+                        .iter()
+                        .map(|arg| match arg {
+                            GenericArg::Known(t) if *t < base_len => Some(*t),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(terms) = arg_terms {
+                        out.push(WitnessRequirement::Call(*id, terms));
+                    }
+                }
+                _ => {}
+            },
+            Statement::ReadConstant(_, GenericArg::Known(witness), trait_id, _) if *witness < base_len => {
+                out.push(WitnessRequirement::Trait(*witness, *trait_id));
+            }
+            Statement::WithStorage(_, _, inner) | Statement::Block(inner) | Statement::Loop(inner) => {
+                collect_witness_requirements(inner, base_len, out);
+            }
+            Statement::Cond(_, then_body, else_body) => {
+                collect_witness_requirements(then_body, base_len, out);
+                collect_witness_requirements(else_body, base_len, out);
+            }
+            Statement::Switch(_, arms, default) => {
+                for arm in arms {
+                    collect_witness_requirements(&arm.body, base_len, out);
+                }
+                collect_witness_requirements(default, base_len, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub struct Module<'p> {
     pub terms: Terms<'p>,
     pub alias_attributes: bool,
@@ -265,6 +324,7 @@ pub struct Module<'p> {
     dispatchers: BTreeMap<DispatchKey, (String, BTreeSet<Concrete>)>,
     part_queries: BTreeSet<(u32, bool)>,
     part_tables: BTreeSet<u32>,
+    witness_requirements: HashMap<ItemId, Vec<WitnessRequirement>>,
     thread_locals: BTreeMap<ItemId, u64>,
     thread_local_size: u64,
     declarations: BTreeSet<String>,
@@ -306,6 +366,7 @@ impl<'p> Module<'p> {
             dispatchers: BTreeMap::new(),
             part_queries: BTreeSet::new(),
             part_tables: BTreeSet::new(),
+            witness_requirements: HashMap::new(),
             thread_locals: BTreeMap::new(),
             thread_local_size: 0,
             declarations: BTreeSet::new(),
@@ -1029,6 +1090,95 @@ impl<'p> Module<'p> {
             .collect()
     }
 
+    fn check_witness_bounds(&mut self, id: ItemId, arguments: &[Concrete]) -> Result<()> {
+        let mut visited = HashSet::new();
+        self.check_witness_bounds_inner(id, arguments, 8, &mut visited)
+    }
+
+    fn check_witness_bounds_inner(
+        &mut self,
+        id: ItemId,
+        arguments: &[Concrete],
+        depth: usize,
+        visited: &mut HashSet<(ItemId, Vec<Concrete>)>,
+    ) -> Result<()> {
+        if depth == 0 || !visited.insert((id, arguments.to_vec())) {
+            return Ok(());
+        }
+        let Some((_, function)) = self.program.functions.get(&id) else {
+            return Ok(());
+        };
+        let requirements = if let Some(cached) = self.witness_requirements.get(&id) {
+            cached.clone()
+        } else {
+            let base_len = function.generics.parameter_count + function.generics.terms.len() as u32;
+            let mut reqs = Vec::new();
+            collect_witness_requirements(&function.body, base_len, &mut reqs);
+            self.witness_requirements.insert(id, reqs.clone());
+            reqs
+        };
+        if requirements.is_empty() {
+            return Ok(());
+        }
+        let param_count = function.generics.parameter_count;
+        let mut env: Option<Environment> = None;
+        let mut resolve_term = |terms: &mut Terms<'p>, index: TermIndex| -> Option<Concrete> {
+            if index < param_count {
+                return arguments.get(index as usize).copied();
+            }
+            let environment = env.get_or_insert_with(|| terms.instantiate(&function.generics, arguments));
+            terms.lookup(environment, index).ok()
+        };
+        for req in requirements {
+            match req {
+                WitnessRequirement::Trait(term, trait_id) => {
+                    let Some(witness) = resolve_term(&mut self.terms, term) else { continue };
+                    if let Err(err) = self.terms.check_trait(witness, trait_id)
+                        && err.contains("is not of trait")
+                    {
+                        return Err(err);
+                    }
+                }
+                WitnessRequirement::Method(term, trait_id, index, extra) => {
+                    let Some(witness) = resolve_term(&mut self.terms, term) else { continue };
+                    let (sub_id, mut sub_args) = match self.terms.method(witness, trait_id, index) {
+                        Ok(found) => found,
+                        Err(err) if err.contains("is not of trait") => return Err(err),
+                        Err(_) => continue,
+                    };
+                    let mut ok = true;
+                    for t in extra {
+                        if let Some(c) = resolve_term(&mut self.terms, t) {
+                            sub_args.push(c);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && !sub_args.is_empty() {
+                        self.check_witness_bounds_inner(sub_id, &sub_args, depth - 1, visited)?;
+                    }
+                }
+                WitnessRequirement::Call(sub_id, arg_terms) => {
+                    let mut sub_args = Vec::with_capacity(arg_terms.len());
+                    let mut ok = true;
+                    for t in arg_terms {
+                        if let Some(c) = resolve_term(&mut self.terms, t) {
+                            sub_args.push(c);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && !sub_args.is_empty() {
+                        self.check_witness_bounds_inner(sub_id, &sub_args, depth - 1, visited)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn table_query(&mut self, part: u32) -> String {
         self.part_tables.insert(part);
         format!("@table.part.{part}.table")
@@ -1467,6 +1617,7 @@ pub struct FunctionEmitter<'m, 'p> {
     resume_labels: Vec<Option<String>>,
     /// How many enclosing `WithWitness` bodies are emitted once for each of several tables.
     witness_choices: u32,
+    in_open_witness: u32,
     /// The local bound to the stack slot in each enclosing `WithStorage`.
     storage: Vec<Local>,
     instance: usize,
@@ -1512,6 +1663,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             lane: None,
             resume_labels: Vec::new(),
             witness_choices: 0,
+            in_open_witness: 0,
             storage: Vec::new(),
             instance: 0,
             steps_in_bounds: false,
@@ -1663,7 +1815,9 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             let local_count = self.locals.len();
             self.environment = self.module.terms.opened(&outer, witness, terms);
             self.witness_choices += chooses;
+            self.in_open_witness += 1;
             let opened = self.declare_locals(variables).and_then(|_| self.body(body));
+            self.in_open_witness -= 1;
             self.witness_choices -= chooses;
             self.environment = outer;
             self.locals.truncate(local_count);
@@ -3061,6 +3215,9 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
 
     fn static_callee(&mut self, callee: &FunctionRef) -> Result<(InstanceId, Signature)> {
         let (id, arguments) = self.static_arguments(callee)?;
+        if self.in_open_witness > 0 && !arguments.is_empty() {
+            self.module.check_witness_bounds(id, &arguments)?;
+        }
         let program = self.module.program;
         let (_, function) = program.functions.get(&id).ok_or_else(|| {
             if let Some((name, _)) = program.statics.get(&id) {
@@ -4968,5 +5125,147 @@ mod tests {
         assert!(ir.contains("define internal i64 @dispatch.test(ptr %table, ptr %a0) inlinehint #0 {"), "{ir}");
         assert!(ir.contains("tail call i64 @"), "{ir}");
         assert!(ir.contains(", !prof !1"), "{ir}");
+    }
+
+    #[test]
+    fn open_witness_skips_unrelated_impl_for_static_callee() {
+        let wrapper_trait = 100;
+        let write_trait = 200;
+        let other_trait = 300;
+        let write_impl = 201;
+        let other_impl = 301;
+        let wrapper_impl = 101;
+        let write_str_fn = 202;
+        let write_fmt_fn = 203;
+        let opener_fn = 204;
+        let main_fn = 1;
+
+        let mut program = Program::load(&[]).unwrap();
+        program.impls.insert(
+            wrapper_impl,
+            Impl {
+                trait_id: wrapper_trait,
+                generics: Generics { parameter_count: 1, terms: vec![] },
+                parts: vec![0],
+                constants: vec![],
+                methods: vec![],
+            },
+        );
+        program.impls.insert(
+            write_impl,
+            Impl {
+                trait_id: write_trait,
+                generics: Generics::default(),
+                parts: vec![],
+                constants: vec![],
+                methods: vec![Method { function: write_str_fn, arguments: vec![] }],
+            },
+        );
+        program.impls.insert(
+            other_impl,
+            Impl {
+                trait_id: other_trait,
+                generics: Generics::default(),
+                parts: vec![],
+                constants: vec![],
+                methods: vec![],
+            },
+        );
+        program.functions.insert(
+            write_str_fn,
+            (
+                "app::write_str".into(),
+                Function {
+                    generics: Generics::default(),
+                    parameters: vec![],
+                    result: Ty::Unit,
+                    variables: vec![],
+                    entry: Entry::Start,
+                    body: vec![Statement::Return(Operand::Constant(Ty::Unit, 0))],
+                },
+            ),
+        );
+        program.functions.insert(
+            write_fmt_fn,
+            (
+                "std::fmt::Write::write_fmt".into(),
+                Function {
+                    generics: Generics { parameter_count: 1, terms: vec![] },
+                    parameters: vec![],
+                    result: Ty::Unit,
+                    variables: vec![Ty::Unit],
+                    entry: Entry::Start,
+                    body: vec![
+                        Statement::Call(
+                            0,
+                            FunctionRef::Method(GenericArg::Known(0), write_trait, 0, vec![]),
+                            vec![],
+                        ),
+                        Statement::Return(Operand::Constant(Ty::Unit, 0)),
+                    ],
+                },
+            ),
+        );
+        program.functions.insert(
+            opener_fn,
+            (
+                "app::open_write".into(),
+                Function {
+                    generics: Generics::default(),
+                    parameters: vec![Ty::RawPointer],
+                    result: Ty::Unit,
+                    variables: vec![],
+                    entry: Entry::Start,
+                    body: vec![
+                        Statement::WithWitness(
+                            Operand::Copy(0),
+                            wrapper_trait,
+                            vec![Term::Part(0, 0)],
+                            vec![Ty::Unit],
+                            vec![Statement::Call(
+                                1,
+                                FunctionRef::Function(write_fmt_fn, vec![GenericArg::Known(1)]),
+                                vec![],
+                            )],
+                        ),
+                        Statement::Return(Operand::Constant(Ty::Unit, 0)),
+                    ],
+                },
+            ),
+        );
+        program.functions.insert(
+            main_fn,
+            (
+                "app::main".into(),
+                Function {
+                    generics: Generics {
+                        parameter_count: 0,
+                        terms: vec![
+                            Term::Impl(write_impl, vec![]),
+                            Term::Impl(wrapper_impl, vec![0]),
+                            Term::Impl(other_impl, vec![]),
+                            Term::Impl(wrapper_impl, vec![2]),
+                        ],
+                    },
+                    parameters: vec![],
+                    result: Ty::Unit,
+                    variables: vec![Ty::RawPointer, Ty::RawPointer, Ty::Unit],
+                    entry: Entry::Start,
+                    body: vec![
+                        Statement::Assign(0, Rvalue::TablePointer(1)),
+                        Statement::Assign(1, Rvalue::TablePointer(3)),
+                        Statement::Call(2, FunctionRef::Function(opener_fn, vec![]), vec![Operand::Copy(0)]),
+                        Statement::Return(Operand::Constant(Ty::Unit, 0)),
+                    ],
+                },
+            ),
+        );
+
+        let mut module = Module::new(&program, Target::X86_64);
+        let ir = module.emit_program(main_fn).unwrap();
+        assert!(module.failures.is_empty(), "{:?}", module.failures);
+        assert!(ir.contains("std::fmt::Write::write_fmt<0xc9>#"), "{ir}");
+        assert!(!ir.contains("0x12d>#"), "{ir}");
+        assert!(!ir.contains("call void @rattle_unsupported()"), "{ir}");
     }
 }
