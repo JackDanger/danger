@@ -170,6 +170,11 @@ fn is_float(ty: Ty) -> bool {
     matches!(ty, Ty::Float(_) | Ty::MaybeNan(_))
 }
 
+/// The alignment of the byte at an offset from an address with an alignment.
+fn align_at(align: u64, offset: u64) -> u64 {
+    if offset == 0 { align } else { align.min(1 << offset.trailing_zeros()) }
+}
+
 fn is_pointer(ty: Ty) -> bool {
     matches!(ty, Ty::RawPointer | Ty::NonNull)
 }
@@ -2019,15 +2024,23 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                         let name = format!("%arg{argument}");
                         // `{name}` is only read by the prologue memcpy below and never written or captured.
                         self.parameters.push(format!("ptr nocapture readonly {name}"));
-                        writeln!(
-                            self.allocas,
-                            "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {name}, i64 {}, i1 false)",
-                            layout.align,
-                            slot.as_ref().unwrap(),
-                            layout.align,
-                            layout.size
-                        )
-                        .unwrap();
+                        let slot = slot.as_ref().unwrap();
+                        for (offset, size) in self.stretches(&layout) {
+                            let (to, from) = if offset == 0 {
+                                (slot.clone(), name.clone())
+                            } else {
+                                let (to, from) = (format!("{slot}.at{offset}"), format!("{name}.at{offset}"));
+                                writeln!(self.allocas, "  {to} = getelementptr i8, ptr {slot}, i64 {offset}").unwrap();
+                                writeln!(self.allocas, "  {from} = getelementptr i8, ptr {name}, i64 {offset}").unwrap();
+                                (to, from)
+                            };
+                            let align = align_at(layout.align, offset);
+                            writeln!(
+                                self.allocas,
+                                "  call void @llvm.memcpy.p0.p0.i64(ptr align {align} {to}, ptr align {align} {from}, i64 {size}, i1 false)"
+                            )
+                            .unwrap();
+                        }
                         self.scalar_param_args.push(None);
                         argument += 1;
                     }
@@ -2101,6 +2114,29 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         ));
     }
 
+    /// The parts of a value that a copy of it must move.
+    fn stretches(&mut self, layout: &Layout) -> Vec<(u64, u64)> {
+        match self.module.unwind {
+            Some(_) => layout.stretches(|field| self.module.layout(field).ok().map(|field| field.size)),
+            None => vec![(0, layout.size)],
+        }
+    }
+
+    /// Copies a value whose source is its own stack slot or shares no byte with the target.
+    ///
+    /// In a program that unwinds, a value being built stays in memory for its landing pad, and LLVM splits
+    /// that memory where the copies of it end. A copy of the padding too would join the field after it to
+    /// the padding, and each load of such a piece would wait for the store of the field.
+    fn copy_value(&mut self, copy: &str, layout: &Layout, (to, to_align): (&str, u64), (from, from_align): (&str, u64)) {
+        for (offset, size) in self.stretches(layout) {
+            let (to_align, from_align) = (align_at(to_align, offset), align_at(from_align, offset));
+            let (to, from) = (self.offset_pointer(to, offset), self.offset_pointer(from, offset));
+            self.line(&format!(
+                "call void @llvm.{copy}.p0.p0.i64(ptr align {to_align} {to}, ptr align {from_align} {from}, i64 {size}, i1 false)"
+            ));
+        }
+    }
+
     /// Tells LLVM that a pointer reread as a reference is not null: the semantics decode a `non_null`
     /// below 1 as a fault (`Layout/Scalars.antt`), so a run with no fault never holds one, which is
     /// the same fact a reference parameter's `nonnull` states and, unlike that attribute, outlives inlining.
@@ -2129,10 +2165,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         }
         let copy = self.alloca(layout.size, layout.align);
         let align = align.unwrap_or(layout.align).min(layout.align);
-        self.line(&format!(
-            "call void @llvm.memcpy.p0.p0.i64(ptr align {} {copy}, ptr align {align} {pointer}, i64 {}, i1 false)",
-            layout.align, layout.size
-        ));
+        self.copy_value("memcpy", &layout, (&copy, layout.align), (pointer, align));
         Ok(Value::Memory(ty, copy))
     }
 
@@ -2148,10 +2181,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             }
             Value::Memory(_, from) => {
                 let from = from.clone();
-                self.line(&format!(
-                    "call void @llvm.memmove.p0.p0.i64(ptr align {align} {pointer}, ptr align {align} {from}, i64 {}, i1 false)",
-                    layout.size
-                ));
+                self.copy_value("memmove", &layout, (pointer, align), (&from, align));
                 self.module.declare("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)");
             }
         }
@@ -2507,7 +2537,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                     }
                     (Pass::Pointer, Value::Memory(ty, from)) => {
                         let layout = self.module.layout(ty)?;
-                        self.copy_bytes("%result", &from, layout.size, layout.align);
+                        self.copy_value("memcpy", &layout, ("%result", layout.align), (&from, layout.align));
                         self.terminate("ret void");
                     }
                     (Pass::Pointer, Value::Scalar(..)) => return Err("returning a scalar into memory".into()),
@@ -3385,7 +3415,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 (Value::Memory(ty, pointer), _) => {
                     let layout = self.module.layout(ty)?;
                     let copy = self.alloca(layout.size, layout.align);
-                    self.copy_bytes(&copy, &pointer, layout.size, layout.align);
+                    self.copy_value("memcpy", &layout, (&copy, layout.align), (&pointer, layout.align));
                     texts.push(format!("ptr {copy}"));
                     used.push(Pass::Pointer);
                 }

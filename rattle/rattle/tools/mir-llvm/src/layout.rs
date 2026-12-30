@@ -46,6 +46,36 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The value's bytes as stretches with no padding between two fields, each an offset and a size.
+    /// One stretch, the whole value, unless every value has the same fields at the same offsets.
+    pub fn stretches(&self, mut size_of: impl FnMut(Concrete) -> Option<u64>) -> Vec<(u64, u64)> {
+        let whole = vec![(0, self.size)];
+        let Shape::Composite { variants, tagging: Tagging::Absent(_) } = &self.shape else { return whole };
+        let [only] = variants.as_slice() else { return whole };
+        let mut fields = Vec::new();
+        for (&ty, &offset) in only.fields.iter().zip(&only.offsets) {
+            match size_of(ty) {
+                Some(0) => {}
+                Some(size) => fields.push((offset, offset + size)),
+                None => return whole,
+            }
+        }
+        fields.sort_unstable();
+        let mut stretches: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in fields {
+            match stretches.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => stretches.push((start, end)),
+            }
+        }
+        let (Some(first), Some(last)) = (stretches.first().copied(), stretches.last_mut()) else { return whole };
+        last.1 = self.size;
+        if first.0 != 0 {
+            return whole;
+        }
+        stretches.into_iter().map(|(start, end)| (start, end - start)).collect()
+    }
+
     pub fn tag_location(&self) -> Option<(u64, u64)> {
         match &self.shape {
             Shape::Composite { tagging: Tagging::InFront { size }, .. } => Some((0, *size)),
@@ -559,5 +589,38 @@ impl Layouts {
             inhabited,
             shape: Shape::Composite { variants: laid_out, tagging: plan.tagging },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stretches(size: u64, tagging: Tagging, variants: &[&[(u64, u64)]]) -> Vec<(u64, u64)> {
+        let sizes: Vec<u64> = variants.iter().flat_map(|fields| fields.iter().map(|&(_, size)| size)).collect();
+        let mut next = 0;
+        let variants = variants
+            .iter()
+            .map(|fields| VariantLayout {
+                fields: fields.iter().map(|_| { next += 1; next - 1 }).collect(),
+                offsets: fields.iter().map(|&(offset, _)| offset).collect(),
+                tag: None,
+            })
+            .collect();
+        let shape = Shape::Composite { variants, tagging };
+        Layout { size, align: 8, niche: Niche::default(), inhabited: true, shape }
+            .stretches(|field| sizes.get(field as usize).copied())
+    }
+
+    #[test]
+    fn a_copy_leaves_out_the_padding_between_fields_alone() {
+        let absent = Tagging::Absent(Some(0));
+        assert_eq!(stretches(40, absent, &[&[(8, 24), (0, 2), (32, 4)]]), [(0, 2), (8, 32)]);
+        assert_eq!(stretches(16, absent, &[&[(0, 8), (8, 4)]]), [(0, 16)]);
+        assert_eq!(stretches(16, absent, &[&[(0, 8), (0, 2), (0, 16)]]), [(0, 16)]);
+        assert_eq!(stretches(8, absent, &[&[(0, 0), (4, 4)]]), [(0, 8)]);
+        assert_eq!(stretches(8, absent, &[&[]]), [(0, 8)]);
+        assert_eq!(stretches(24, Tagging::InFront { size: 1 }, &[&[(8, 2), (16, 8)]]), [(0, 24)]);
+        assert_eq!(stretches(24, absent, &[&[(0, 2), (8, 8)], &[(0, 1), (16, 8)]]), [(0, 24)]);
     }
 }
