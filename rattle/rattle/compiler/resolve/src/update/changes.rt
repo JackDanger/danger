@@ -19,11 +19,15 @@ use crate::update::dependents::Dependents;
 use crate::update::difference::is_plain;
 use crate::update::moved::Moved;
 use base::{ItemId, KeyFilter};
+use parallel::{concat, tasks};
+use pool::Pool;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use syntax::ParsedFile;
 use types::{Head, Item, ItemKind, Owner};
 use walk::Distinct;
+
+const ITEMS_COMPARED_PER_TASK: usize = 512;
 
 /// Where a function was in its file, and where an item in its body was and is, counted from its start.
 #[derive(Clone, Drop)]
@@ -57,7 +61,7 @@ pub struct Changes {
 }
 
 impl Changes {
-    pub fn between(old: &Definitions, new: &Definitions) -> Changes {
+    pub fn between(old: &Definitions, new: &Definitions, pool: &Pool) -> Changes {
         let mut changes = Changes::to(new);
         changes.showing = None;
         changes.is_everything = !old.names().has_same_fallbacks(new.names())
@@ -77,8 +81,8 @@ impl Changes {
         if !new.places.is_empty() {
             changes.push_moved(old, new, &mut pending);
         }
-        changes.push_different(old, new, shared, &mut pending);
-        changes.push_different(new, old, shared, &mut pending);
+        changes.push_different(old, new, shared, &mut pending, pool);
+        changes.push_different(new, old, shared, &mut pending, pool);
         changes.spread(new, pending);
         changes
     }
@@ -304,14 +308,30 @@ impl Changes {
         those: &Definitions,
         shared: usize,
         pending: &mut Vec<ItemId>,
+        pool: &Pool,
     ) {
-        for item in these.items().all_from(shared) {
-            if !matches!(those.items().find(item.id()), Some(other) if is_same(item, other)) {
-                if let Some(owner) = impl_around(item) {
-                    self.note_if_of_trait(these.items().find(owner), those.items().find(owner));
+        let all = these.items().all_from(shared);
+        let different = pool.map(
+            &tasks(pool, &all, ITEMS_COMPARED_PER_TASK),
+            |items| -> Vec<ItemId> {
+                let mut found = Vec::new();
+                for item in items.iter() {
+                    if !matches!(those.items().find(item.id()), Some(other) if is_same(item, other)) {
+                        found.push(item.id());
+                    }
                 }
-                self.push_item(item, pending);
+                found
+            },
+        );
+        for id in concat(different) {
+            let Some(item) = these.items().find(id) else {
+                self.is_everything = true;
+                return;
+            };
+            if let Some(owner) = impl_around(item) {
+                self.note_if_of_trait(these.items().find(owner), those.items().find(owner));
             }
+            self.push_item(item, pending);
         }
     }
 
