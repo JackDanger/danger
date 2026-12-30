@@ -362,7 +362,11 @@ Where one does not hold yet, the gap is a request below.
   `two_phase_commit.dg` or `termination.dg` slower, since the attempt beside them keeps the cores busy already. Nor does sifting the plain guesses during
   the first attempt: `termination.dg` gains 2 s and `two_phase_commit.dg` loses as much. Asking z3 for a core
   first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
-  facts between claims, and each recheck from scratch then takes a twentieth longer. Done when finding takes under 10 s and
+  facts between claims, and each recheck from scratch then takes a twentieth longer. Nor does it help to leave out the
+  check of the facts to save with numbers that wrap where the search already failed at that: over five pairs of runs
+  neither `termination.dg` nor `two_phase_commit.dg` got faster. The largest single cost in Danger's own code is
+  `Sat::propagate`, 22% of it for `termination.dg` and 7% for `two_phase_commit.dg`, so a faster one saves at most
+  about 7% and 4% of all CPU time. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
 - **Account for repeated solver work in directed search.** The search can reuse
   a checked local refutation and still ask Z3 to choose counterexamples. Done
