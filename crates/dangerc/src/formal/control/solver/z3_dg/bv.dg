@@ -61,14 +61,48 @@ impl ArrVal {
 type ReadEntry = (Vec<Lit>, Vec<Lit>);
 pub type BvModel = HashMap<String, (Sort, u128)>;
 
+/// Fast non-cryptographic FxHash for high-frequency gate & term hash tables (zero dependencies).
+#[derive(Clone, Default)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
 /// Complete QF_ABV bit-blasting engine backed by `sat.dg`.
 pub struct BvSolver {
     pub sat: Sat,
     vars: HashMap<String, (Sort, Vec<Lit>)>,
     arrays: HashMap<String, ArrVal>,
     reads: HashMap<u64, Vec<ReadEntry>>,
-    ands: HashMap<(Lit, Lit), Lit>,
-    xors: HashMap<(Lit, Lit), Lit>,
+    ands: FastMap<(Lit, Lit), Lit>,
+    xors: FastMap<(Lit, Lit), Lit>,
+    ites: FastMap<(Lit, Lit, Lit), Lit>,
+    term_cache: FastMap<Term, Vec<Lit>>,
     fixed_bits: HashMap<String, (u128, u128)>,
     next_arr_id: u64,
 }
@@ -90,8 +124,10 @@ impl BvSolver {
             vars: HashMap::new(),
             arrays: HashMap::new(),
             reads: HashMap::new(),
-            ands: HashMap::new(),
-            xors: HashMap::new(),
+            ands: FastMap::default(),
+            xors: FastMap::default(),
+            ites: FastMap::default(),
+            term_cache: FastMap::default(),
             fixed_bits: HashMap::new(),
             next_arr_id: 1,
         }
@@ -370,6 +406,18 @@ impl BvSolver {
     }
 
     pub fn encode_bits(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<Vec<Lit>, String> {
+        if matches!(term, Term::App { .. }) {
+            if let Some(cached) = self.term_cache.get(term) {
+                return Ok(cached.clone());
+            }
+            let res = self.encode_bits_inner(term, sorts)?;
+            self.term_cache.insert(term.clone(), res.clone());
+            return Ok(res);
+        }
+        self.encode_bits_inner(term, sorts)
+    }
+
+    fn encode_bits_inner(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<Vec<Lit>, String> {
         match term {
             Term::Bool(b) => Ok(vec![if *b { YES } else { NO }]),
             Term::BitVec { val, width } => {
@@ -814,7 +862,25 @@ impl BvSolver {
     }
 
     fn both(&mut self, a: Lit, b: Lit) -> Lit {
-        self.all(vec![a, b])
+        if a == NO || b == NO || a == (b ^ 1) {
+            return NO;
+        }
+        if a == YES || a == b {
+            return b;
+        }
+        if b == YES {
+            return a;
+        }
+        let pair = if a < b { (a, b) } else { (b, a) };
+        if let Some(&out) = self.ands.get(&pair) {
+            return out;
+        }
+        let out = self.sat.var();
+        self.sat.add(&[out ^ 1, pair.0]);
+        self.sat.add(&[out ^ 1, pair.1]);
+        self.sat.add(&[pair.0 ^ 1, pair.1 ^ 1, out]);
+        self.ands.insert(pair, out);
+        out
     }
 
     fn either(&mut self, a: Lit, b: Lit) -> Lit {
@@ -852,6 +918,10 @@ impl BvSolver {
             (_, YES) => self.either(c ^ 1, a),
             (_, NO) => self.both(c, a),
             _ => {
+                let key = (c, a, b);
+                if let Some(&out) = self.ites.get(&key) {
+                    return out;
+                }
                 let out = self.sat.var();
                 for (c, x) in [(c, a), (c ^ 1, b)] {
                     self.sat.add(&[c ^ 1, x ^ 1, out]);
@@ -859,6 +929,7 @@ impl BvSolver {
                 }
                 self.sat.add(&[a ^ 1, b ^ 1, out]);
                 self.sat.add(&[a, b, out ^ 1]);
+                self.ites.insert(key, out);
                 out
             }
         }

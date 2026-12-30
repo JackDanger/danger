@@ -98,11 +98,14 @@ impl ModelVal {
     }
 }
 
+type FunSig = (Vec<Sort>, Sort);
+
 #[derive(Clone)]
 struct FunDef {
     params: Vec<(String, Sort)>,
     ret: Sort,
     body: Term,
+    simp_body: Option<Term>,
 }
 
 #[derive(Clone, Default)]
@@ -112,8 +115,8 @@ struct ScopeFrame {
     named_len: usize,
     soft_len: usize,
     objectives_len: usize,
-    fun_defs: HashMap<String, FunDef>,
-    fun_sigs: HashMap<String, (Vec<Sort>, Sort)>,
+    fun_def_log_len: usize,
+    fun_sig_log_len: usize,
     datatypes: HashMap<String, DatatypeDecl>,
     sort_aliases: HashMap<String, (Vec<String>, Sort)>,
 }
@@ -135,9 +138,12 @@ pub struct Session {
     datatypes: HashMap<String, DatatypeDecl>,
     const_order: Vec<String>,
     const_sorts: HashMap<String, Sort>,
-    fun_sigs: HashMap<String, (Vec<Sort>, Sort)>,
+    fun_sigs: HashMap<String, FunSig>,
     fun_defs: HashMap<String, FunDef>,
+    fun_sig_log: Vec<(String, Option<FunSig>)>,
+    fun_def_log: Vec<(String, Option<FunDef>)>,
     assertions: Vec<Term>,
+    simp_assertions: Vec<Term>,
     named_assertions: Vec<(String, Term)>,
     soft_assertions: Vec<(Term, u64, Option<String>)>,
     objectives: Vec<(bool, Term)>,
@@ -173,7 +179,10 @@ impl Session {
             const_sorts: HashMap::new(),
             fun_sigs: HashMap::new(),
             fun_defs: HashMap::new(),
+            fun_sig_log: Vec::new(),
+            fun_def_log: Vec::new(),
             assertions: Vec::new(),
+            simp_assertions: Vec::new(),
             named_assertions: Vec::new(),
             soft_assertions: Vec::new(),
             objectives: Vec::new(),
@@ -263,13 +272,27 @@ impl Session {
                     }
                     self.const_sorts.insert(name.clone(), ret.clone());
                 }
-                self.fun_sigs.insert(name, (params, ret));
+                let prev = self.fun_sigs.insert(name.clone(), (params, ret));
+                if !self.scopes.is_empty() {
+                    self.fun_sig_log.push((name, prev));
+                }
                 Ok(None)
             }
             Command::DefineFun(name, params, ret, body) | Command::DefineFunRec(name, params, ret, body) => {
                 let psorts: Vec<Sort> = params.iter().map(|(_, s)| s.clone()).collect();
-                self.fun_sigs.insert(name.clone(), (psorts, ret.clone()));
-                self.fun_defs.insert(name, FunDef { params, ret, body });
+                let prev_sig = self.fun_sigs.insert(name.clone(), (psorts, ret.clone()));
+                if !self.scopes.is_empty() {
+                    self.fun_sig_log.push((name.clone(), prev_sig));
+                }
+                let simp_body = if params.is_empty() {
+                    Some(simplify_term(&self.inline_defs(&body, 0, false), &self.datatypes))
+                } else {
+                    None
+                };
+                let prev_def = self.fun_defs.insert(name.clone(), FunDef { params, ret, body, simp_body });
+                if !self.scopes.is_empty() {
+                    self.fun_def_log.push((name, prev_def));
+                }
                 Ok(None)
             }
             Command::DeclareDatatypes(decls) => {
@@ -303,7 +326,9 @@ impl Session {
                 if let Some(n) = name {
                     self.named_assertions.push((n, body.clone()));
                 }
+                let simp = simplify_term(&self.inline_defs(&body, 0, false), &self.datatypes);
                 self.assertions.push(body);
+                self.simp_assertions.push(simp);
                 Ok(None)
             }
             Command::AssertSoft(term, weight, group) => {
@@ -318,8 +343,8 @@ impl Session {
                         named_len: self.named_assertions.len(),
                         soft_len: self.soft_assertions.len(),
                         objectives_len: self.objectives.len(),
-                        fun_defs: self.fun_defs.clone(),
-                        fun_sigs: self.fun_sigs.clone(),
+                        fun_def_log_len: self.fun_def_log.len(),
+                        fun_sig_log_len: self.fun_sig_log.len(),
                         datatypes: self.datatypes.clone(),
                         sort_aliases: self.sort_aliases.clone(),
                     });
@@ -335,11 +360,34 @@ impl Session {
                             }
                         }
                         self.assertions.truncate(frame.assertions_len);
+                        self.simp_assertions.truncate(frame.assertions_len);
                         self.named_assertions.truncate(frame.named_len);
                         self.soft_assertions.truncate(frame.soft_len);
                         self.objectives.truncate(frame.objectives_len);
-                        self.fun_defs = frame.fun_defs;
-                        self.fun_sigs = frame.fun_sigs;
+                        while self.fun_def_log.len() > frame.fun_def_log_len {
+                            if let Some((k, prev)) = self.fun_def_log.pop() {
+                                match prev {
+                                    Some(v) => {
+                                        self.fun_defs.insert(k, v);
+                                    }
+                                    None => {
+                                        self.fun_defs.remove(&k);
+                                    }
+                                }
+                            }
+                        }
+                        while self.fun_sig_log.len() > frame.fun_sig_log_len {
+                            if let Some((k, prev)) = self.fun_sig_log.pop() {
+                                match prev {
+                                    Some(v) => {
+                                        self.fun_sigs.insert(k, v);
+                                    }
+                                    None => {
+                                        self.fun_sigs.remove(&k);
+                                    }
+                                }
+                            }
+                        }
                         self.datatypes = frame.datatypes;
                         self.sort_aliases = frame.sort_aliases;
                     }
@@ -357,6 +405,7 @@ impl Session {
             }
             Command::ResetAssertions => {
                 self.assertions.clear();
+                self.simp_assertions.clear();
                 self.named_assertions.clear();
                 self.soft_assertions.clear();
                 self.objectives.clear();
@@ -502,7 +551,10 @@ impl Session {
             if let Some(def) = self.fun_defs.get(&name) {
                 if def.params.is_empty() {
                     sorts.insert(name.clone(), def.ret.clone());
-                    let body = simplify_term(&self.inline_defs(&def.body, 0, false), &self.datatypes);
+                    let body = def
+                        .simp_body
+                        .clone()
+                        .unwrap_or_else(|| simplify_term(&self.inline_defs(&def.body, 0, false), &self.datatypes));
                     collect_var_names(&body, &mut work);
                     def_asserts.push(Term::eq(Term::Var(name), body));
                 }
@@ -706,11 +758,14 @@ impl Session {
         self.last_reason_unknown.clear();
 
         let mut sorts = self.const_sorts.clone();
-        let mut raw_asserts: Vec<Term> = self
-            .assertions
-            .iter()
-            .map(|a| simplify_term(&self.inline_defs(a, 0, false), &self.datatypes))
-            .collect();
+        let mut raw_asserts: Vec<Term> = if self.simp_assertions.len() == self.assertions.len() {
+            self.simp_assertions.clone()
+        } else {
+            self.assertions
+                .iter()
+                .map(|a| simplify_term(&self.inline_defs(a, 0, false), &self.datatypes))
+                .collect()
+        };
         let raw_assumps: Vec<Term> = assumptions
             .iter()
             .map(|a| simplify_term(&self.inline_defs(a, 0, false), &self.datatypes))
