@@ -176,3 +176,184 @@ expect [bump] => violates small;
     let run = p.run("app/m.dg", &["test"]);
     assert_eq!(run.code, 0, "{}", run.text);
 }
+
+#[test]
+fn aliases_rename_single_items_and_specs_and_refuse_clashes() {
+    let p = Project::new("alias");
+    p.file("app/table.dg", TABLE);
+    p.file(
+        "app/sub/model.dg",
+        r#"
+use table::Count as C;
+use table::{grow as bump, STEP as INC,};
+shared c: Mutex<u64> = 0;
+proc w[i in 0..3] {
+    lock x = c { if *x < 3 { *x = bump(*x); } }
+}
+#[linearizable(w => add)]
+refines C { n: *c }
+invariant inc_val: INC == 1;
+invariant top: *c < 3;
+model { ROWS = 3; }
+expect [] spec C => pass;
+expect [] => violates top;
+"#,
+    );
+    let run = p.run("app/sub/model.dg", &["test"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+
+    p.file(
+        "app/sub/clash.dg",
+        r#"
+use table::grow as bump;
+fn bump(x: u64) -> u64 { x }
+shared c: u64 = 0;
+proc w { store c = bump(1); }
+"#,
+    );
+    let clash = p.run("app/sub/clash.dg", &["check"]);
+    assert_eq!(clash.code, 4, "{}", clash.text);
+    assert!(clash.text.contains("alias `bump` clashes"), "{}", clash.text);
+
+    p.file(
+        "app/sub/dup_alias.dg",
+        r#"
+use table::{grow as f, status as f};
+shared c: u64 = 0;
+proc w { store c = f(1); }
+"#,
+    );
+    let dup = p.run("app/sub/dup_alias.dg", &["check"]);
+    assert_eq!(dup.code, 4, "{}", dup.text);
+    assert!(dup.text.contains("duplicate alias `f`"), "{}", dup.text);
+}
+
+#[test]
+fn pub_controls_visibility_and_warns_on_private_helper_needed_by_pub() {
+    let p = Project::new("pub");
+    p.file(
+        "app/libmod.dg",
+        r#"
+pub param LIMIT: u64 = 2;
+pub variant off;
+pub codes St: u64 { OK = 0, FULL = 1 }
+pub record Tag packs u64 { st: u1 of St }
+const INTERNAL: u64 = 1;
+fn secret(x: u64) -> u64 { x + 99 }
+pub fn api(x: u64) -> u64 { if off { x } else { x + INTERNAL } }
+pub spec Gate {
+    var v: u64 = 0;
+    action step() when v < LIMIT { v = api(v); }
+    invariant ok: v <= LIMIT;
+}
+"#,
+    );
+    p.file(
+        "app/sub/ok.dg",
+        r#"
+use libmod::{api, Gate, LIMIT, off, ST_OK, tag_pack};
+shared c: u64 = 1;
+proc w { store c = api(0); }
+invariant is_one: c == 1 && tag_pack(ST_OK) == ST_OK && LIMIT == 2;
+expect [] => pass;
+expect [off] => violates is_one;
+"#,
+    );
+    let ok = p.run("app/sub/ok.dg", &["test"]);
+    assert_eq!(ok.code, 0, "{}", ok.text);
+    assert!(!ok.text.contains("is private"), "{}", ok.text);
+
+    p.file(
+        "app/sub/priv_err.dg",
+        r#"
+use libmod::secret;
+shared c: u64 = 0;
+proc w { store c = secret(0); }
+"#,
+    );
+    let err = p.run("app/sub/priv_err.dg", &["check"]);
+    assert_eq!(err.code, 4, "{}", err.text);
+    assert!(err.text.contains("`secret`") && err.text.contains("is private"), "{}", err.text);
+
+    p.file(
+        "app/sub/priv_warn.dg",
+        r#"
+use libmod::INTERNAL;
+shared c: u64 = 1;
+proc w { store c = INTERNAL; }
+invariant is_one: c == 1;
+expect [] => pass;
+"#,
+    );
+    let warn = p.run("app/sub/priv_warn.dg", &["check"]);
+    assert_eq!(warn.code, 0, "{}", warn.text);
+    assert!(warn.text.contains("warning:") && warn.text.contains("`INTERNAL`") && warn.text.contains("is private"), "{}", warn.text);
+
+    p.file(
+        "app/sub/star.dg",
+        r#"
+use libmod::*;
+shared c: u64 = 1;
+proc w { store c = api(0); }
+invariant is_one: c == 1;
+expect [] => pass;
+"#,
+    );
+    let star = p.run("app/sub/star.dg", &["check"]);
+    assert_eq!(star.code, 0, "{}", star.text);
+    assert!(!star.text.contains("secret"), "{}", star.text);
+    p.file(
+        "app/sub/star_priv.dg",
+        r#"
+use libmod::*;
+shared c: u64 = 0;
+proc w { store c = secret(0); }
+"#,
+    );
+    let star_priv = p.run("app/sub/star_priv.dg", &["check"]);
+    assert_ne!(star_priv.code, 0, "{}", star_priv.text);
+}
+
+#[test]
+fn diamond_imports_emit_one_copy_even_when_one_branch_renames() {
+    let p = Project::new("diamond");
+    p.file(
+        "app/common.dg",
+        r#"
+pub const K: u64 = 7;
+pub fn add_k(x: u64) -> u64 { x + K }
+"#,
+    );
+    p.file(
+        "app/a.dg",
+        r#"
+use common::{K, add_k};
+const K: u64 = 100;
+pub fn from_a(x: u64) -> u64 { add_k(x) + K }
+"#,
+    );
+    p.file(
+        "app/b.dg",
+        r#"
+use common::{K, add_k};
+pub fn from_b(x: u64) -> u64 { add_k(x) + K }
+"#,
+    );
+    p.file(
+        "app/sub/main.dg",
+        r#"
+use a::from_a;
+use b::from_b;
+shared c: u64 = 0;
+proc w { store c = from_a(1) + from_b(2); }
+invariant sum_ok: c == 108 + 16 || c == 0;
+expect [] => pass;
+"#,
+    );
+    let emitted = p.run("app/sub/main.dg", &["emit", "--functions"]);
+    assert_eq!(emitted.code, 0, "{}", emitted.text);
+    assert_eq!(emitted.text.matches("fn add_k (").count(), 1, "{}", emitted.text);
+    assert_eq!(emitted.text.matches("= 7 ;").count(), 1, "{}", emitted.text);
+    let run = p.run("app/sub/main.dg", &["test"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+}

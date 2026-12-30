@@ -424,12 +424,6 @@ Where one does not hold yet, the gap is a request below.
   site that are left.
 ### Records and lints
 
-- **`use` as a module system: `pub`, `use m::X as Y`, and one copy per program.** `use` now imports
-  params, variants, specs, records, codes and shapes, finds modules in folders above, and renames
-  a clashing constant to `m__NAME` (docs/syntax.md, tests/use_imports.rs). But it is still textual.
-  Every item is visible, two importers of one module get two copies of it, `as` is refused, and a
-  spec that two models use is checked again in each. Done when `pub` marks a file's API, and a
-  `use` of a private item that another item needs is a warning.
 - **Ask the guards of more claims.** `danger check` reports an invariant `!G || C` whose guard no
   state reached (`UNTRIGGERED`), and a `leads_to` whose left side none did. A `transition`, a
   `forall` over processes (`forall p in w { !p.done() || .. }`) and the MIR explorer are not asked.

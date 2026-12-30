@@ -148,8 +148,28 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
     while !p.done() {
         let attrs = p.attributes()?;
         let line = p.line();
-        let word = p.peek_text();
-        let next_is_ident = p.tokens.get(p.at + 1).is_some_and(Token::is_ident);
+        let mut word = p.peek_text();
+        let mut next_is_ident = p.tokens.get(p.at + 1).is_some_and(Token::is_ident);
+        if word == "pub" {
+            let mut after = p.at + 1;
+            if p.tokens.get(after).is_some_and(|t| t.is("(")) {
+                let mut d = 0i32;
+                while let Some(tok) = p.tokens.get(after) {
+                    d += i32::from(tok.is("(")) - i32::from(tok.is(")"));
+                    after += 1;
+                    if d == 0 {
+                        break;
+                    }
+                }
+            }
+            if p.tokens.get(after).is_some_and(|t| matches!(t.text.as_str(), "param" | "variant" | "spec"))
+                && p.tokens.get(after + 1).is_some_and(Token::is_ident)
+            {
+                p.at = after;
+                word = p.peek_text();
+                next_is_ident = true;
+            }
+        }
         match word.as_str() {
             "shared" if next_is_ident => {
                 p.bump();
