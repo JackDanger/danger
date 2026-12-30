@@ -341,7 +341,7 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
         let fallbacks = std::mem::take(&mut module.intrinsic_fallbacks);
         let failures = std::mem::take(&mut module.failures);
         drop(module);
-        drop(program);
+        program.drop_parallel();
         sharder.write_to(dir, shards, shard_copies, cache.as_ref())?;
         (fallbacks, failures)
     } else {

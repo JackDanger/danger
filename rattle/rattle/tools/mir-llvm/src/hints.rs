@@ -1,14 +1,11 @@
 // Modified by Jack Danger for Danger, 2026.
+use crate::fx::{FxHashMap, FxHashSet};
 use crate::mir::ItemId;
-use std::collections::{HashMap, HashSet};
 
-/// What `rattle mir` wrote beside each crate's MIR, as `MIR.inline`: the hints that Rattle's own
-/// back end follows, which LLVM is given as rustc gives it `#[inline]`, `#[inline(always)]`,
-/// `#[inline(never)]` and `#[cold]`.
 #[derive(Debug, Default)]
 pub struct Hints {
-    inlining: HashMap<ItemId, Inlining>,
-    cold: HashSet<ItemId>,
+    inlining: FxHashMap<ItemId, Inlining>,
+    cold: FxHashSet<ItemId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

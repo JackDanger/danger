@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 pub struct ShardCache<'a> {
@@ -267,24 +267,45 @@ fn parse_meta_def(line: &str) -> Option<usize> {
     }
 }
 
-/// A constant's text up to this length is copied into each shard that reads it.
 const COPIED_CONSTANT_BYTES: usize = 4096;
-/// The lines of unoptimized IR up to which a function is copied into each shard that calls it.
 const COPIED_LINES: usize = 120;
-/// The same for a function that the program marks `#[inline]`.
 const COPIED_INLINE_LINES: usize = 600;
+
+fn module_prefix(name: &str) -> &str {
+    let s = name.strip_prefix("@\"").unwrap_or_else(|| name.strip_prefix('@').unwrap_or(name));
+    let s = s.strip_suffix('"').unwrap_or(s);
+    let end = s.find(['<', '#']).unwrap_or(s.len());
+    let path = &s[..end];
+    let Some(last_sep) = path.rfind("::") else {
+        return path;
+    };
+    let parent = &path[..last_sep];
+    let mut seps = 0usize;
+    let mut idx = 0usize;
+    let bytes = parent.as_bytes();
+    while idx + 1 < bytes.len() {
+        if bytes[idx] == b':' && bytes[idx + 1] == b':' {
+            seps += 1;
+            if seps == 3 {
+                return &parent[..idx];
+            }
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    parent
+}
 
 /// A shard may take this much text for one group of functions, however small the program is.
 const SMALLEST_GROUP_LIMIT: usize = 1 << 16;
 
-/// A function's definition.
 struct Func {
     name: String,
     text: String,
-    /// Where the return type starts, after `define` and any private linkage.
     signature: usize,
+    decl_end: usize,
     private: bool,
-    /// Whether a shard that calls the function gets a copy, for LLVM to inline.
     copied: bool,
 }
 
@@ -292,7 +313,12 @@ impl Func {
     fn new(name: String, text: String) -> Self {
         let start = "define ".len();
         let private_linkage = text.get(start..).map_or(0, |rest| rest.len() - strip_private_linkage(rest).len());
-        let header = text.lines().next().unwrap_or_default();
+        let first_nl = text.find('\n').unwrap_or(text.len());
+        let header = &text[..first_nl];
+        let sig_trimmed = header.trim_end();
+        let sig_trimmed = sig_trimmed.strip_suffix('{').unwrap_or(sig_trimmed).trim_end();
+        let sig_trimmed = sig_trimmed.strip_suffix(PERSONALITY).unwrap_or(sig_trimmed);
+        let decl_end = sig_trimmed.len().max(start + private_linkage);
         let attributes = header.rfind(") ").map_or("", |at| &header[at..]);
         let has = |word: &str| attributes.split(' ').any(|found| found == word);
         let limit = if has("inlinehint") || has("alwaysinline") { COPIED_INLINE_LINES } else { COPIED_LINES };
@@ -301,7 +327,7 @@ impl Func {
             && !has("noinline")
             && !attributes.contains(" section ")
             && text.bytes().filter(|&byte| byte == b'\n').take(limit + 1).count() <= limit;
-        Func { name, text, signature: start + private_linkage, private: private_linkage > 0, copied }
+        Func { name, text, signature: start + private_linkage, decl_end, private: private_linkage > 0, copied }
     }
 
     fn definition(&self, linkage: Linkage) -> [&str; 2] {
@@ -312,6 +338,11 @@ impl Func {
             Linkage::Copy => "define available_externally hidden ",
         };
         [head, &self.text[self.signature..]]
+    }
+
+    fn declaration(&self) -> [&str; 3] {
+        let head = if self.private { "declare hidden " } else { "declare " };
+        [head, &self.text[self.signature..self.decl_end], "\n"]
     }
 }
 
@@ -334,11 +365,11 @@ impl Partition {
     /// A function that only one other function refers to goes to that function's shard, so LLVM
     /// inlines it as it would in one module. The rest go by their names' hashes, which keeps a
     /// shard the same, and its object cached, when functions elsewhere change.
-    fn new(funcs: &[Func], refs: &[Vec<usize>], from_globals: &HashSet<usize>, count: usize, copies: bool) -> Self {
+    fn new(funcs: &[Func], refs: &[&[usize]], from_globals: &HashSet<usize>, count: usize, copies: bool) -> Self {
         let mut referrers: Vec<Option<usize>> = vec![None; funcs.len()];
         let mut is_root = vec![false; funcs.len()];
         for (from, targets) in refs.iter().enumerate() {
-            for &to in targets {
+            for &to in *targets {
                 if referrers[to].is_some() {
                     is_root[to] = true;
                 }
@@ -350,6 +381,13 @@ impl Partition {
         }
         let total: usize = funcs.iter().map(|func| func.text.len()).sum();
         let largest_group = ((total / count).next_power_of_two() / 2).max(SMALLEST_GROUP_LIMIT);
+        let max_module_bytes = largest_group;
+        let mut module_bytes: FxHashMap<&str, usize> = FxHashMap::default();
+        for (index, func) in funcs.iter().enumerate() {
+            if is_root[index] {
+                *module_bytes.entry(module_prefix(&func.name)).or_insert(0) += func.text.len();
+            }
+        }
         let mut home = vec![usize::MAX; funcs.len()];
         let mut roots: Vec<usize> = (0..funcs.len()).filter(|&index| is_root[index]).collect();
         roots.extend((0..funcs.len()).filter(|&index| !is_root[index]));
@@ -358,7 +396,15 @@ impl Partition {
             if home[root] != usize::MAX {
                 continue;
             }
-            let bucket = (fnv64(funcs[root].name.as_bytes()) as usize) % count;
+            let prefix = module_prefix(&funcs[root].name);
+            let mbytes = module_bytes.get(prefix).copied().unwrap_or(0);
+            let bucket = if mbytes <= max_module_bytes && !prefix.is_empty() {
+                (fnv64(prefix.as_bytes()) as usize) % count
+            } else {
+                let splits = mbytes.div_ceil(max_module_bytes).max(1);
+                let sub = (fnv64(funcs[root].name.as_bytes()) as usize) % splits;
+                ((fnv64(prefix.as_bytes()) as usize).wrapping_add(sub.wrapping_mul(0x9e3779b9))) % count
+            };
             let mut group = vec![root];
             let mut size = 0;
             while let Some(index) = group.pop() {
@@ -379,56 +425,117 @@ impl Partition {
         for (index, &bucket) in home.iter().enumerate() {
             shards[bucket].push(index);
         }
-        let mut shared: Vec<bool> = (0..funcs.len()).map(|index| !funcs[index].private || from_globals.contains(&index)).collect();
-        let mut copied: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); count];
-        for (bucket, shard) in shards.iter().enumerate() {
-            let mut queue: Vec<usize> = shard.clone();
-            while let Some(index) = queue.pop() {
-                for &to in &refs[index] {
-                    if home[to] == bucket {
-                        continue;
-                    }
-                    shared[to] = true;
-                    if copies && funcs[to].copied && copied[bucket].insert(to) {
-                        queue.push(to);
-                    }
-                }
-            }
-        }
-        let shards = shards
-            .into_iter()
-            .zip(copied)
-            .map(|(own, copied)| {
-                let own = own.into_iter().map(|index| (index, if shared[index] { Linkage::Shared } else { Linkage::Internal }));
-                let mut all: Vec<(usize, Linkage)> = own.chain(copied.into_iter().map(|index| (index, Linkage::Copy))).collect();
-                all.sort_unstable_by(|a, b| funcs[a.0].name.cmp(&funcs[b.0].name));
-                all
-            })
+        let shared: Vec<AtomicBool> = (0..funcs.len())
+            .map(|index| AtomicBool::new(!funcs[index].private || from_globals.contains(&index)))
             .collect();
+        let workers = std::thread::available_parallelism().map_or(8, |p| p.get()).min(count).max(1);
+        let chunk = count.div_ceil(workers).max(1);
+        let copied: Vec<Vec<usize>> = std::thread::scope(|scope| {
+            let shared = &shared;
+            let home = &home;
+            let handles: Vec<_> = shards
+                .chunks(chunk)
+                .enumerate()
+                .map(|(ci, slice)| {
+                    let base = ci * chunk;
+                    scope.spawn(move || {
+                        slice
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, shard)| {
+                                let bucket = base + offset;
+                                let mut seen: FxHashSet<usize> = FxHashSet::default();
+                                let mut queue: Vec<usize> = shard.clone();
+                                while let Some(index) = queue.pop() {
+                                    for &to in refs[index] {
+                                        if home[to] == bucket {
+                                            continue;
+                                        }
+                                        shared[to].store(true, Ordering::Relaxed);
+                                        if copies && funcs[to].copied && seen.insert(to) {
+                                            queue.push(to);
+                                        }
+                                    }
+                                }
+                                seen.into_iter().collect::<Vec<usize>>()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        let pairs: Vec<(Vec<usize>, Vec<usize>)> = shards.into_iter().zip(copied).collect();
+        let shards = std::thread::scope(|scope| {
+            let shared = &shared;
+            let handles: Vec<_> = pairs
+                .chunks(chunk)
+                .map(|slice| {
+                    scope.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|(own, copied)| {
+                                let own_iter = own.iter().map(|&index| {
+                                    let linkage = if shared[index].load(Ordering::Relaxed) {
+                                        Linkage::Shared
+                                    } else {
+                                        Linkage::Internal
+                                    };
+                                    (index, linkage)
+                                });
+                                let mut all: Vec<(usize, Linkage)> = own_iter
+                                    .chain(copied.iter().map(|&index| (index, Linkage::Copy)))
+                                    .collect();
+                                all.sort_unstable_by(|a, b| funcs[a.0].name.cmp(&funcs[b.0].name));
+                                all
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
         Partition { shards }
     }
 }
 
-/// The functions that each function refers to, other than itself.
-fn function_refs(funcs: &[Func]) -> Vec<Vec<usize>> {
-    let by_name: FxHashMap<&str, usize> = funcs.iter().enumerate().map(|(index, func)| (func.name.as_str(), index)).collect();
+struct FuncScan<'a> {
+    func_refs: Vec<usize>,
+    other_syms: Vec<&'a str>,
+    meta_refs: Vec<usize>,
+}
+
+fn scan_functions<'a>(funcs: &'a [Func], by_name: &FxHashMap<&'a str, usize>) -> Vec<FuncScan<'a>> {
     let workers = std::thread::available_parallelism().map_or(8, |p| p.get());
     let chunk = funcs.len().div_ceil(workers).max(1);
     std::thread::scope(|scope| {
-        let by_name = &by_name;
         let parts: Vec<_> = funcs
             .chunks(chunk)
             .map(|chunk| {
                 scope.spawn(move || {
-                    let refs_of = |func: &Func| {
-                        let (mut syms, mut metas) = (FxHashSet::default(), FxHashSet::default());
-                        scan_refs(&func.text, &mut syms, &mut metas);
-                        syms.remove(func.name.as_str());
-                        let mut refs: Vec<usize> = syms.iter().filter_map(|sym| by_name.get(sym).copied()).collect();
-                        refs.sort_unstable();
-                        refs
-                    };
-                    chunk.iter().map(refs_of).collect::<Vec<_>>()
+                    chunk
+                        .iter()
+                        .map(|func| {
+                            let (mut syms, mut metas) = (FxHashSet::default(), FxHashSet::default());
+                            scan_refs(&func.text, &mut syms, &mut metas);
+                            syms.remove(func.name.as_str());
+                            let mut func_refs = Vec::new();
+                            let mut other_syms = Vec::new();
+                            for sym in syms {
+                                if let Some(&idx) = by_name.get(sym) {
+                                    func_refs.push(idx);
+                                } else {
+                                    other_syms.push(sym);
+                                }
+                            }
+                            func_refs.sort_unstable();
+                            FuncScan {
+                                func_refs,
+                                other_syms,
+                                meta_refs: metas.into_iter().collect(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
@@ -447,6 +554,7 @@ pub struct Sharder {
     global_decl_map: FxHashMap<String, String>,
     constant_copies: FxHashMap<String, String>,
     func_decl_map: FxHashMap<String, String>,
+    raw_funcs: Vec<String>,
     funcs: Vec<Func>,
     seen_funcs: FxHashSet<String>,
     dup_funcs: usize,
@@ -467,6 +575,7 @@ impl Sharder {
             global_decl_map: FxHashMap::default(),
             constant_copies: FxHashMap::default(),
             func_decl_map: FxHashMap::default(),
+            raw_funcs: Vec::new(),
             funcs: Vec::new(),
             seen_funcs: FxHashSet::default(),
             dup_funcs: 0,
@@ -483,19 +592,59 @@ impl Sharder {
         if text.is_empty() {
             return;
         }
-        if let Some(nl) = text.find('\n')
-            && text.starts_with("define ")
-            && text.trim_end().ends_with('}')
-        {
+        if text.starts_with("define ") && text.trim_end().ends_with('}') && text.contains('\n') {
             self.seen_body = true;
-            let first_nl = text.find('\n').unwrap_or(nl);
-            let name = self.declare_defined(&text[..first_nl]);
             if !text.ends_with('\n') {
                 text.push('\n');
             }
-            self.push_func(name, text);
+            self.raw_funcs.push(text);
         } else {
             self.push_chunk(&text);
+        }
+    }
+
+    fn finish_raw_funcs(&mut self) {
+        let raw = std::mem::take(&mut self.raw_funcs);
+        if raw.is_empty() {
+            return;
+        }
+        let workers = std::thread::available_parallelism().map_or(8, |p| p.get());
+        let chunk = raw.len().div_ceil(workers).max(1);
+        let parsed: Vec<Func> = std::thread::scope(|scope| {
+            let mut it = raw.into_iter();
+            let mut handles = Vec::new();
+            let mut base = self.funcs.len();
+            loop {
+                let batch: Vec<String> = it.by_ref().take(chunk).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let start_idx = base;
+                base += batch.len();
+                handles.push(scope.spawn(move || {
+                    batch
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, text)| {
+                            let first_nl = text.find('\n').unwrap_or(text.len());
+                            let name = extract_func_name(&text[..first_nl])
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("__anon_{}", start_idx + i));
+                            Func::new(name, text)
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        self.seen_funcs.reserve(parsed.len());
+        self.funcs.reserve(parsed.len());
+        for func in parsed {
+            if self.seen_funcs.insert(func.name.clone()) {
+                self.funcs.push(func);
+            } else {
+                self.dup_funcs += 1;
+            }
         }
     }
 
@@ -609,8 +758,10 @@ impl Sharder {
         }
     }
 
-    pub fn write_to(self, out_dir: &Path, num_shards: usize, copies: bool, cache: Option<&ShardCache<'_>>) -> Result<(), String> {
+    pub fn write_to(mut self, out_dir: &Path, num_shards: usize, copies: bool, cache: Option<&ShardCache<'_>>) -> Result<(), String> {
         let t0 = Instant::now();
+        self.finish_raw_funcs();
+        self.seen_funcs = FxHashSet::default();
         fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
         if let Some(c) = cache {
             fs::create_dir_all(c.dir).map_err(|e| format!("{}: {e}", c.dir.display()))?;
@@ -618,9 +769,14 @@ impl Sharder {
         let n = num_shards.min(self.funcs.len().max(1)).max(1);
         let total_funcs = self.funcs.len();
         let funcs = &self.funcs;
-        let refs = function_refs(funcs);
+        let by_name: FxHashMap<&str, usize> = funcs
+            .iter()
+            .enumerate()
+            .map(|(index, func)| (func.name.as_str(), index))
+            .collect();
+        let scans = scan_functions(funcs, &by_name);
+        let refs: Vec<&[usize]> = scans.iter().map(|s| s.func_refs.as_slice()).collect();
         let from_globals = {
-            let by_name: FxHashMap<&str, usize> = funcs.iter().enumerate().map(|(index, func)| (func.name.as_str(), index)).collect();
             let (mut syms, mut metas) = (FxHashSet::default(), FxHashSet::default());
             scan_refs(&self.globals_defs, &mut syms, &mut metas);
             syms.iter().filter_map(|sym| by_name.get(sym).copied()).collect::<HashSet<usize>>()
@@ -733,7 +889,11 @@ impl Sharder {
                 sink(module_asm.as_bytes());
                 sink(globals_defs.as_bytes());
                 for &sym in &sorted_syms {
-                    if let Some(decl) = func_decl_map.get(sym) {
+                    if let Some(&idx) = by_name.get(sym) {
+                        for part in funcs[idx].declaration() {
+                            sink(part.as_bytes());
+                        }
+                    } else if let Some(decl) = func_decl_map.get(sym) {
                         sink(decl.as_bytes());
                     }
                 }
@@ -763,6 +923,8 @@ impl Sharder {
         let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let parallel_outcomes: std::sync::Mutex<Vec<(usize, ShardOutcome)>> = std::sync::Mutex::new(Vec::new());
 
+        let scans = &scans;
+        let by_name = &by_name;
         std::thread::scope(|scope| {
             for slice in indexed.chunks(chunk_size) {
                 let first_err = &first_err;
@@ -773,11 +935,22 @@ impl Sharder {
                     let mut local = Vec::with_capacity(slice.len());
                     for (s, bucket) in slice {
                         let shard_path = out_dir.join(format!("shard_{s:02}.ll"));
-                        let defined: FxHashSet<&str> = bucket.iter().map(|&(index, _)| funcs[index].name.as_str()).collect();
-                        let mut sym_refs = FxHashSet::default();
-                        let mut meta_refs = FxHashSet::default();
+                        let defined: FxHashSet<usize> = bucket.iter().map(|&(index, _)| index).collect();
+                        let mut sym_refs: FxHashSet<&str> = FxHashSet::default();
+                        let mut meta_refs: FxHashSet<usize> = FxHashSet::default();
                         for &(index, _) in bucket {
-                            scan_refs(&funcs[index].text, &mut sym_refs, &mut meta_refs);
+                            let scan = &scans[index];
+                            for &r in &scan.func_refs {
+                                if !defined.contains(&r) {
+                                    sym_refs.insert(funcs[r].name.as_str());
+                                }
+                            }
+                            for &sym in &scan.other_syms {
+                                sym_refs.insert(sym);
+                            }
+                            for &m in &scan.meta_refs {
+                                meta_refs.insert(m);
+                            }
                         }
                         let mut copied_constants: FxHashSet<&str> = FxHashSet::default();
                         let mut queue: Vec<&str> = if copies { sym_refs.iter().copied().collect() } else { Vec::new() };
@@ -793,7 +966,7 @@ impl Sharder {
                         }
                         let mut sorted_syms: Vec<&str> = sym_refs
                             .into_iter()
-                            .filter(|sym| !defined.contains(sym))
+                            .filter(|sym| !by_name.get(sym).is_some_and(|idx| defined.contains(idx)))
                             .collect();
                         sorted_syms.sort_unstable();
                         let meta_ids = collect_meta(&meta_refs);
@@ -812,7 +985,11 @@ impl Sharder {
                                 }
                             }
                             for &sym in &sorted_syms {
-                                if let Some(fdecl) = func_decl_map.get(sym) {
+                                if let Some(&idx) = by_name.get(sym) {
+                                    for part in funcs[idx].declaration() {
+                                        sink(part.as_bytes());
+                                    }
+                                } else if let Some(fdecl) = func_decl_map.get(sym) {
                                     sink(fdecl.as_bytes());
                                 }
                             }

@@ -1,9 +1,10 @@
+use crate::fx::FxHashMap;
 use crate::mir::ItemId;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Default)]
 pub struct Sections {
-    sections: HashMap<ItemId, String>,
+    sections: FxHashMap<ItemId, String>,
     used: BTreeSet<ItemId>,
 }
 

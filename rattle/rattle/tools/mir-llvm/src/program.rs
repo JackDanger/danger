@@ -1,25 +1,19 @@
 use crate::decode;
+use crate::fx::{FxHashMap, FxHashSet};
 use crate::mir::*;
-use std::collections::{HashMap, HashSet};
 
-/// A decoded unit, and the units it refers to if a file beside it lists them.
 type Decoded = (Unit, Option<Unit>);
 
 pub struct Program {
-    pub functions: HashMap<ItemId, (String, Function)>,
-    pub types: HashMap<ItemId, (String, TypeDefinition)>,
-    pub impls: HashMap<ItemId, Impl>,
-    pub impl_names: HashMap<ItemId, String>,
-    pub statics: HashMap<ItemId, (String, Static)>,
-    pub thread_locals: HashMap<ItemId, (String, ThreadLocal)>,
-    pub foreign_symbols: HashMap<ItemId, String>,
-    /// Each function's header from the `.references` file that `rattle mir` writes beside its MIR:
-    /// one letter a parameter (`s` for `&T`, `u` for `&mut T`, `-` for any other) and the header,
-    /// whose variables are the parameters' pointees.
-    pub references: HashMap<ItemId, (String, Function)>,
-    /// The functions the verdict's claim lists in `steps`: for each, the proof shows that a call
-    /// moves its pointer within one live block (`keeps_steps` in Danger's `docs/proof-track.md`).
-    pub steps: HashSet<ItemId>,
+    pub functions: FxHashMap<ItemId, (String, Function)>,
+    pub types: FxHashMap<ItemId, (String, TypeDefinition)>,
+    pub impls: FxHashMap<ItemId, Impl>,
+    pub impl_names: FxHashMap<ItemId, String>,
+    pub statics: FxHashMap<ItemId, (String, Static)>,
+    pub thread_locals: FxHashMap<ItemId, (String, ThreadLocal)>,
+    pub foreign_symbols: FxHashMap<ItemId, String>,
+    pub references: FxHashMap<ItemId, (String, Function)>,
+    pub steps: FxHashSet<ItemId>,
 }
 
 pub const INPUT_BYTES: ItemId = 2000;
@@ -41,16 +35,37 @@ pub fn item_id(path: &[&str]) -> ItemId {
 impl Program {
     fn empty() -> Program {
         Program {
-            functions: HashMap::new(),
-            types: HashMap::new(),
-            impls: HashMap::new(),
-            impl_names: HashMap::new(),
-            statics: HashMap::new(),
-            thread_locals: HashMap::new(),
-            foreign_symbols: HashMap::new(),
-            references: HashMap::new(),
-            steps: HashSet::new(),
+            functions: FxHashMap::default(),
+            types: FxHashMap::default(),
+            impls: FxHashMap::default(),
+            impl_names: FxHashMap::default(),
+            statics: FxHashMap::default(),
+            thread_locals: FxHashMap::default(),
+            foreign_symbols: FxHashMap::default(),
+            references: FxHashMap::default(),
+            steps: FxHashSet::default(),
         }
+    }
+
+    pub fn drop_parallel(self) {
+        let Program {
+            functions,
+            types,
+            impls,
+            impl_names,
+            statics,
+            thread_locals,
+            foreign_symbols,
+            references,
+            steps,
+        } = self;
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(functions));
+            scope.spawn(move || drop(types));
+            scope.spawn(move || drop(impls));
+            scope.spawn(move || drop(references));
+            drop((impl_names, statics, thread_locals, foreign_symbols, steps));
+        });
     }
 
     /// Each crate's MIR, as `rattle mir` writes it, with the `.references` file beside it if any.

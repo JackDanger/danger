@@ -21,7 +21,7 @@ use crate::target::Target;
 use crate::terms::{Concrete, Environment, Node, Terms};
 use crate::unwind::{Facts, Known, UNWIND_THREAD_LOCAL_BYTES};
 use crate::weak::{self, Relaxing};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -1073,7 +1073,7 @@ impl<'p> Module<'p> {
         let mut emitter = FunctionEmitter::new(self, environment.clone(), &signature);
         emitter.reference_attributes = reference_attributes;
         emitter.feature_set = feature_set;
-        emitter.constants = arch::constant_locals(function);
+        emitter.function_id = Some(id);
         emitter.instance = instance.0;
         emitter.steps_in_bounds = program.steps.contains(&id) && is_bare_step(function);
         emitter.relaxed = relaxed;
@@ -1223,7 +1223,7 @@ impl<'p> Module<'p> {
     }
 
     fn check_witness_bounds(&mut self, id: ItemId, arguments: &[Concrete]) -> Result<()> {
-        let mut visited = HashSet::new();
+        let mut visited = FxHashSet::default();
         self.check_witness_bounds_inner(id, arguments, 8, &mut visited)
     }
 
@@ -1232,7 +1232,7 @@ impl<'p> Module<'p> {
         id: ItemId,
         arguments: &[Concrete],
         depth: usize,
-        visited: &mut HashSet<(ItemId, Vec<Concrete>)>,
+        visited: &mut FxHashSet<(ItemId, Vec<Concrete>)>,
     ) -> Result<()> {
         if depth == 0 || !visited.insert((id, arguments.to_vec())) {
             return Ok(());
@@ -1839,7 +1839,8 @@ pub struct FunctionEmitter<'m, 'p> {
     proof_facts: Option<FnProofFacts>,
     scalar_param_args: Vec<Option<(Ty, String)>>,
     feature_set: u32,
-    constants: HashMap<Local, u128>,
+    function_id: Option<ItemId>,
+    constants: Option<FxHashMap<Local, u128>>,
     /// Where a call that unwinds lands, if anywhere.
     pad: Option<Pad>,
     pad_label: Option<String>,
@@ -1864,7 +1865,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             environment,
             locals: Vec::new(),
             allocas: String::new(),
-            code: String::new(),
+            code: String::with_capacity(512),
             parameters: Vec::new(),
             scopes: Vec::new(),
             fresh_pair: None,
@@ -1884,7 +1885,8 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             proof_facts: None,
             scalar_param_args: Vec::new(),
             feature_set: 0,
-            constants: HashMap::new(),
+            function_id: None,
+            constants: None,
             pad: None,
             pad_label: None,
             call_never_unwinds: false,

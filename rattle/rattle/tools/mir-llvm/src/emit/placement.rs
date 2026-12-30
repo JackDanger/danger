@@ -2,9 +2,9 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Placement {
-    featured: HashMap<(ItemId, Vec<Concrete>, u32), InstanceId>,
-    inherited: HashMap<usize, u32>,
-    wants: HashMap<ItemId, bool>,
+    featured: FxHashMap<(ItemId, Vec<Concrete>, u32), InstanceId>,
+    inherited: FxHashMap<usize, u32>,
+    wants: FxHashMap<ItemId, bool>,
 }
 
 impl<'p> Module<'p> {

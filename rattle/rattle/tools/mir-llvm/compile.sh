@@ -212,7 +212,13 @@ if [ "$hosted" = true ] && [ "$library" = false ]; then
     else
       mir_bytes=$(wc -c "${inputs[@]}" 2>/dev/null | tail -n 1 | awk '{print $1}')
     fi
-    if [ "${mir_bytes:-0}" -gt 5242880 ]; then
+    if [ "${mir_bytes:-0}" -gt 104857600 ]; then
+      shards=512
+    elif [ "${mir_bytes:-0}" -gt 31457280 ]; then
+      shards=256
+    elif [ "${mir_bytes:-0}" -gt 15728640 ]; then
+      shards=128
+    elif [ "${mir_bytes:-0}" -gt 5242880 ]; then
       shards=64
     fi
   fi

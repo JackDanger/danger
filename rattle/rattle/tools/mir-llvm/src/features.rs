@@ -1,13 +1,14 @@
 // Modified by Jack Danger for Danger, 2026.
+use crate::fx::FxHashMap;
 use crate::mir::ItemId;
 use crate::target::Target;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 #[derive(Debug)]
 pub struct Features {
     target: Target,
     cpu: Option<String>,
-    own: HashMap<ItemId, BTreeSet<String>>,
+    own: FxHashMap<ItemId, BTreeSet<String>>,
     baseline: BTreeSet<String>,
     global: Vec<String>,
     sets: Vec<BTreeSet<String>>,
@@ -16,7 +17,7 @@ pub struct Features {
 impl Features {
     pub fn plain(target: Target) -> Features {
         let baseline = closure(target, &cpu_features(target, None).iter().map(|f| f.to_string()).collect());
-        Features { target, cpu: None, own: HashMap::new(), baseline, global: Vec::new(), sets: vec![BTreeSet::new()] }
+        Features { target, cpu: None, own: FxHashMap::default(), baseline, global: Vec::new(), sets: vec![BTreeSet::new()] }
     }
 
     pub fn new(target: Target, cpu: Option<&str>, global: &[String]) -> Result<Features, String> {
@@ -39,7 +40,7 @@ impl Features {
             kept.push(flag.clone());
         }
         let baseline = closure(target, &baseline);
-        Ok(Features { target, cpu: cpu.map(str::to_string), own: HashMap::new(), baseline, global: kept, sets: vec![BTreeSet::new()] })
+        Ok(Features { target, cpu: cpu.map(str::to_string), own: FxHashMap::default(), baseline, global: kept, sets: vec![BTreeSet::new()] })
     }
 
     pub fn read(&mut self, paths: &[String]) -> Result<(), String> {

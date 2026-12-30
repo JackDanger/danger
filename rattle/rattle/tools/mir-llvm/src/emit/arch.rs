@@ -256,10 +256,10 @@ fn module_of(isa: Isa) -> [&'static str; 3] {
     }
 }
 
-fn rows_by_id() -> &'static HashMap<ItemId, (usize, bool)> {
-    static TABLE: OnceLock<HashMap<ItemId, (usize, bool)>> = OnceLock::new();
+fn rows_by_id() -> &'static FxHashMap<ItemId, (usize, bool)> {
+    static TABLE: OnceLock<FxHashMap<ItemId, (usize, bool)>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut table = HashMap::new();
+        let mut table = FxHashMap::default();
         for (index, row) in ROWS.iter().enumerate() {
             let [first, second, third] = module_of(row.isa);
             let declared = format!("extern-{}", row.name);
@@ -286,16 +286,16 @@ fn xgetbv_id() -> ItemId {
     crate::program::item_id(&["core", "arch", "x86_64", "_xgetbv"])
 }
 
-pub(super) fn constant_locals(function: &Function) -> HashMap<Local, u128> {
-    let mut writes: HashMap<Local, u32> = HashMap::new();
-    let mut constants = HashMap::new();
+pub(super) fn constant_locals(function: &Function) -> crate::fx::FxHashMap<Local, u128> {
+    let mut writes: crate::fx::FxHashMap<Local, u32> = crate::fx::FxHashMap::default();
+    let mut constants = crate::fx::FxHashMap::default();
     count_writes(&function.body, &mut writes, &mut constants);
     let parameters = function.parameters.len() as Local;
     constants.retain(|local, _| *local >= parameters && writes.get(local) == Some(&1));
     constants
 }
 
-fn count_writes(body: &[Statement], writes: &mut HashMap<Local, u32>, constants: &mut HashMap<Local, u128>) {
+fn count_writes(body: &[Statement], writes: &mut crate::fx::FxHashMap<Local, u32>, constants: &mut crate::fx::FxHashMap<Local, u128>) {
     for statement in body {
         match statement {
             Statement::Assign(local, rvalue) => {
@@ -1152,10 +1152,20 @@ impl FunctionEmitter<'_, '_> {
         Ok(true)
     }
 
-    fn constant_of(&self, operand: &Operand) -> Option<u128> {
+    fn constant_of(&mut self, operand: &Operand) -> Option<u128> {
         match operand {
             Operand::Constant(_, bits) => Some(*bits),
-            Operand::Copy(local) => self.constants.get(local).copied(),
+            Operand::Copy(local) => {
+                if self.constants.is_none() {
+                    let map = self
+                        .function_id
+                        .and_then(|id| self.module.program.functions.get(&id))
+                        .map(|(_, f)| constant_locals(f))
+                        .unwrap_or_default();
+                    self.constants = Some(map);
+                }
+                self.constants.as_ref().and_then(|m| m.get(local).copied())
+            }
         }
     }
 
