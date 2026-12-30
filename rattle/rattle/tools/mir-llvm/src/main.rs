@@ -254,6 +254,21 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
         };
         std::fs::write(&output, text).map_err(|e| format!("{output}: {e}"))?;
     }
+    if !module.intrinsic_fallbacks.is_empty() {
+        let sites: Vec<String> = module
+            .intrinsic_fallbacks
+            .iter()
+            .map(|fb| {
+                let needs: Vec<String> = fb.missing_features.iter().map(|f| format!("+{f}")).collect();
+                format!("{} -> {} (missing {})", fb.caller_path, fb.intrinsic_path, needs.join(","))
+            })
+            .collect();
+        eprintln!(
+            "mir-llvm: note: {} intrinsic call(s) fell back to portable body due to missing #[target_feature]: {}",
+            module.intrinsic_fallbacks.len(),
+            sites.join("; ")
+        );
+    }
     if !module.failures.is_empty() {
         for failure in &module.failures {
             eprintln!("unsupported: {failure}");

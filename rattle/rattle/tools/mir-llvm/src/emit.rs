@@ -289,6 +289,13 @@ fn collect_witness_requirements(body: &[Statement], base_len: u32, out: &mut Vec
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IntrinsicFallback {
+    pub caller_path: String,
+    pub intrinsic_path: String,
+    pub missing_features: Vec<&'static str>,
+}
+
 pub struct Module<'p> {
     pub terms: Terms<'p>,
     pub alias_attributes: bool,
@@ -330,6 +337,7 @@ pub struct Module<'p> {
     thread_local_size: u64,
     declarations: BTreeSet<String>,
     pub failures: Vec<String>,
+    pub intrinsic_fallbacks: Vec<IntrinsicFallback>,
 }
 
 impl<'p> Module<'p> {
@@ -373,6 +381,7 @@ impl<'p> Module<'p> {
             thread_local_size: 0,
             declarations: BTreeSet::new(),
             failures: Vec::new(),
+            intrinsic_fallbacks: Vec::new(),
         }
     }
 

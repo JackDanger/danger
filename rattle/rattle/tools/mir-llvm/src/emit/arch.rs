@@ -1,3 +1,4 @@
+// Modified by Jack Danger for Danger, 2026.
 use super::*;
 use std::sync::OnceLock;
 
@@ -983,6 +984,31 @@ impl FunctionEmitter<'_, '_> {
         let native = matches!((row.isa, self.module.target), (Isa::X86, Target::X86_64) | (Isa::Arm, Target::Aarch64));
         let enabled = row.needs.is_empty() || (native && self.module.features.has_all(self.feature_set, row.needs));
         if !enabled && !declared {
+            if native {
+                let missing_features: Vec<&'static str> = row
+                    .needs
+                    .iter()
+                    .copied()
+                    .filter(|need| !self.module.features.has(self.feature_set, need))
+                    .collect();
+                if !missing_features.is_empty() {
+                    let caller_id = self.module.instance_list[self.instance].0;
+                    let caller_path = self
+                        .module
+                        .program
+                        .functions
+                        .get(&caller_id)
+                        .map(|(name, _)| name.clone())
+                        .unwrap_or_else(|| format!("{caller_id:#x}"));
+                    let [first, second, third] = module_of(row.isa);
+                    let intrinsic_path = format!("{first}::{second}::{third}::{}", row.name);
+                    self.module.intrinsic_fallbacks.push(IntrinsicFallback {
+                        caller_path,
+                        intrinsic_path,
+                        missing_features,
+                    });
+                }
+            }
             return Ok(false);
         }
         if !native && !row.needs.is_empty() {
@@ -1198,7 +1224,8 @@ impl FunctionEmitter<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Modified by Jack Danger for Danger, 2026.
+use super::*;
 
     #[test]
     fn every_row_has_a_lowering() {
@@ -1244,5 +1271,176 @@ mod tests {
             assert!(code.declares[0].starts_with(&format!("declare <16 x i8> {instruction}(")), "{name}: {:?}", code.declares);
             assert_eq!(code.declares[0].matches("<16 x i8>").count(), arguments + 1, "{name}: {}", code.declares[0]);
         }
+    }
+
+    #[test]
+    fn unfeatured_aes_intrinsic_records_fallback_and_featured_caller_emits_hw_instruction() {
+        let vec_type_id = 100;
+        let caller_id = 200;
+        let vaesdq_id = crate::program::item_id(&["core", "arch", "aarch64", "vaesdq_u8"]);
+
+        let vec16 = TypeDefinition {
+            generics: Generics::default(),
+            variants: vec![vec![Ty::Int(IntTy::U64), Ty::Int(IntTy::U64)]],
+            repr: Repr {
+                orders: vec![vec![0, 1]],
+                discriminants: vec![0],
+                tag: None,
+                align: 16,
+                valid: None,
+                pack: None,
+                form: Form::Rust,
+            },
+            hides_niche: false,
+        };
+        let vec_generics = Generics { parameter_count: 0, terms: vec![Term::Named(vec_type_id, vec![])] };
+
+        let portable_body = Function {
+            generics: vec_generics.clone(),
+            parameters: vec![Ty::Term(0), Ty::Term(0)],
+            result: Ty::Term(0),
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Return(Operand::Copy(0))],
+        };
+        let caller = Function {
+            generics: vec_generics,
+            parameters: vec![Ty::Term(0), Ty::Term(0)],
+            result: Ty::Term(0),
+            variables: vec![Ty::Term(0)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Call(
+                    2,
+                    FunctionRef::Function(vaesdq_id, vec![]),
+                    vec![Operand::Copy(0), Operand::Copy(1)],
+                ),
+                Statement::Return(Operand::Copy(2)),
+            ],
+        };
+
+        let mut program = Program::load(&[]).unwrap();
+        program.types.insert(vec_type_id, ("uint8x16_t".into(), vec16));
+        program.functions.insert(vaesdq_id, ("core::arch::aarch64::vaesdq_u8".into(), portable_body));
+        program.functions.insert(caller_id, ("demo::aes_round".into(), caller));
+
+        // Without #[target_feature(enable = "aes")], the caller falls back to the portable body
+        // and records a fallback diagnostic naming the caller, intrinsic, and missing feature.
+        let mut unfeatured = Module::new(&program, Target::Aarch64);
+        let inst = unfeatured.instance(caller_id, vec![]);
+        let ir = unfeatured.instance_text(inst, caller_id, &[], "@demo_aes_round").unwrap();
+        assert!(
+            !ir.contains("@llvm.aarch64.crypto.aesd"),
+            "unfeatured caller should fall back to portable body, got:\n{ir}"
+        );
+        assert_eq!(
+            unfeatured.intrinsic_fallbacks,
+            vec![IntrinsicFallback {
+                caller_path: "demo::aes_round".into(),
+                intrinsic_path: "core::arch::aarch64::vaesdq_u8".into(),
+                missing_features: vec!["aes"],
+            }]
+        );
+
+        // With #[target_feature(enable = "aes")], the caller emits the hardware instruction
+        // with zero fallbacks.
+        let mut featured = Module::new(&program, Target::Aarch64);
+        featured
+            .features
+            .add("test.features", &format!("features {caller_id:#x} aes\n"))
+            .unwrap();
+        let inst = featured.instance(caller_id, vec![]);
+        let ir = featured.instance_text(inst, caller_id, &[], "@demo_aes_round").unwrap();
+        assert!(
+            ir.contains("@llvm.aarch64.crypto.aesd"),
+            "featured caller should emit hardware AES instruction, got:\n{ir}"
+        );
+        assert!(
+            featured.intrinsic_fallbacks.is_empty(),
+            "featured caller should have zero fallbacks, got: {:?}",
+            featured.intrinsic_fallbacks
+        );
+    }
+
+    #[test]
+    fn unfeatured_x86_avx2_intrinsic_records_fallback_and_featured_caller_emits_hw_instruction() {
+        let vec_type_id = 101;
+        let caller_id = 201;
+        let shuf_id = crate::program::item_id(&["core", "arch", "x86_64", "_mm256_shuffle_epi8"]);
+
+        let vec32 = TypeDefinition {
+            generics: Generics::default(),
+            variants: vec![vec![
+                Ty::Int(IntTy::U64),
+                Ty::Int(IntTy::U64),
+                Ty::Int(IntTy::U64),
+                Ty::Int(IntTy::U64),
+            ]],
+            repr: Repr {
+                orders: vec![vec![0, 1, 2, 3]],
+                discriminants: vec![0],
+                tag: None,
+                align: 32,
+                valid: None,
+                pack: None,
+                form: Form::Rust,
+            },
+            hides_niche: false,
+        };
+        let vec_generics = Generics { parameter_count: 0, terms: vec![Term::Named(vec_type_id, vec![])] };
+
+        let portable_body = Function {
+            generics: vec_generics.clone(),
+            parameters: vec![Ty::Term(0), Ty::Term(0)],
+            result: Ty::Term(0),
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Return(Operand::Copy(0))],
+        };
+        let caller = Function {
+            generics: vec_generics,
+            parameters: vec![Ty::Term(0), Ty::Term(0)],
+            result: Ty::Term(0),
+            variables: vec![Ty::Term(0)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Call(
+                    2,
+                    FunctionRef::Function(shuf_id, vec![]),
+                    vec![Operand::Copy(0), Operand::Copy(1)],
+                ),
+                Statement::Return(Operand::Copy(2)),
+            ],
+        };
+
+        let mut program = Program::load(&[]).unwrap();
+        program.types.insert(vec_type_id, ("__m256i".into(), vec32));
+        program.functions.insert(shuf_id, ("core::arch::x86_64::_mm256_shuffle_epi8".into(), portable_body));
+        program.functions.insert(caller_id, ("demo::avx2_shuffle".into(), caller));
+
+        // Baseline x86_64 lacks avx2 -> fallback recorded.
+        let mut unfeatured = Module::new(&program, Target::X86_64);
+        let inst = unfeatured.instance(caller_id, vec![]);
+        let ir = unfeatured.instance_text(inst, caller_id, &[], "@demo_avx2_shuffle").unwrap();
+        assert!(!ir.contains("@llvm.x86.avx2.pshuf.b"), "expected fallback, got:\n{ir}");
+        assert_eq!(
+            unfeatured.intrinsic_fallbacks,
+            vec![IntrinsicFallback {
+                caller_path: "demo::avx2_shuffle".into(),
+                intrinsic_path: "core::arch::x86_64::_mm256_shuffle_epi8".into(),
+                missing_features: vec!["avx2"],
+            }]
+        );
+
+        // With #[target_feature(enable = "avx2")] -> emits hardware intrinsic with zero fallbacks.
+        let mut featured = Module::new(&program, Target::X86_64);
+        featured
+            .features
+            .add("test.features", &format!("features {caller_id:#x} avx2\n"))
+            .unwrap();
+        let inst = featured.instance(caller_id, vec![]);
+        let ir = featured.instance_text(inst, caller_id, &[], "@demo_avx2_shuffle").unwrap();
+        assert!(ir.contains("@llvm.x86.avx2.pshuf.b"), "expected AVX2 intrinsic, got:\n{ir}");
+        assert!(featured.intrinsic_fallbacks.is_empty());
     }
 }

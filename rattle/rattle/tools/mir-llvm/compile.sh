@@ -127,6 +127,71 @@ write_response() {
   sed 's/[\\"]/\\&/g; s/^/"/; s/$/"/' > "$response_file"
 }
 
+if command -v sha256sum >/dev/null 2>&1; then
+  hash_stdin() { sha256sum | cut -c1-64; }
+  hash_cmd=sha256sum
+else
+  hash_stdin() { shasum -a 256 | cut -c1-64; }
+  hash_cmd="shasum -a 256"
+fi
+
+# Content-hash cache for C runtime objects, keyed by compiler version, target,
+# mode, flags, all runtime headers/includes, and each C source file's contents.
+rt_cache_dir=${DANGER_LLVM_RUNTIME_CACHE:-${TMPDIR:-/tmp}/danger-llvm-rt-cache}
+rt_base_key=
+init_runtime_cache() {
+  local clang_ver headers_hash mode panic_mode
+  clang_ver=$("$clang" --version 2>/dev/null | head -n 1 || true)
+  headers_hash=$(
+    cd "$here/runtime" &&
+    find . -type f \( -name '*.h' -o -name '*.inc' \) | LC_ALL=C sort |
+    tr '\n' '\0' | { xargs -0 $hash_cmd 2>/dev/null || true; } | hash_stdin
+  )
+  mode=$([ "$hosted" = true ] && echo hosted || echo freestanding)
+  panic_mode=$([ "$unwind" = true ] && echo unwind || echo abort)
+  rt_base_key=$(printf '%s\0' \
+    "$clang_ver" \
+    "$triple" \
+    "$mode" \
+    "$panic_mode" \
+    "$headers_hash" \
+    ${1+"$@"} | hash_stdin)
+}
+
+runtime_cache_key() {
+  local src=$1
+  shift
+  {
+    printf '%s\0' "$rt_base_key" "${src#"$here/"}" ${1+"$@"}
+    cat "$src"
+  } | hash_stdin
+}
+
+publish_runtime_object() {
+  local obj=$1 cached=$2 tmp
+  [[ -f $obj ]] || return 0
+  mkdir -p "$rt_cache_dir" 2>/dev/null || return 0
+  tmp=$(mktemp "$cached.tmp.XXXXXX" 2>/dev/null) || return 0
+  if cp -f "$obj" "$tmp" && mv -f "$tmp" "$cached"; then
+    return 0
+  fi
+  rm -f "$tmp"
+}
+
+compile_hosted_runtime() {
+  local object=$1 key cached
+  local hosted_flags=("${runtime_machine[@]}" -fPIC -fno-stack-protector)
+  init_runtime_cache "${hosted_flags[@]}"
+  key=$(runtime_cache_key "$here/runtime/hosted.c")
+  cached="$rt_cache_dir/$key.o"
+  if [[ -f $cached ]]; then
+    cp -f "$cached" "$object"
+    return 0
+  fi
+  "$clang" "${hosted_flags[@]}" -c "$here/runtime/hosted.c" -o "$object"
+  publish_runtime_object "$object" "$cached"
+}
+
 emit_options+=(--target-cpu "${target_cpu:-$cpu}")
 [ -n "$target_features" ] && emit_options+=(--target-feature "$target_features")
 # The runtime and unwinder use the target baseline. Program-only feature
@@ -176,7 +241,7 @@ if [ "$hosted" = true ] && [ "$library" = false ]; then
         mv -f "$tmp" "$cached"
       ' _ "$clang" "${shard_flags[@]}"
     fi
-    "$clang" "${runtime_machine[@]}" -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
+    compile_hosted_runtime "$output.hosted.o"
     if [ -n "$response_file" ]; then
       { cat "$shard_dir/ll/objects.txt"; printf '%s\n' "$output.hosted.o"; } | write_response
     else
@@ -200,7 +265,7 @@ if [ "$hosted" = true ]; then
     hosted_lto=(-flto)
   fi
   "$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${hosted_lto[@]+"${hosted_lto[@]}"} -fPIC -c "$output.ll" -o "$output.program.o"
-  "$clang" "${runtime_machine[@]}" -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
+  compile_hosted_runtime "$output.hosted.o"
   if [[ -n $response_file ]]; then
     printf '%s\n' "$output.program.o" "$output.hosted.o" | write_response
   else
@@ -237,20 +302,39 @@ for limit in "${DANGER_JOBS:-}" "${PARALLEL:-}" "${CARGO_BUILD_JOBS:-}" "${NUM_J
     0*|*[!0-9]*) runtime_jobs=1 ;;
   esac
 done
+init_runtime_cache "${runtime_flags[@]}"
 runtime_pids=()
+runtime_miss_objs=()
+runtime_miss_caches=()
 wait_runtime() {
   local pid
   for pid in ${runtime_pids[@]+"${runtime_pids[@]}"}; do wait "$pid"; done
   runtime_pids=()
 }
 runtime_object() {
+  local source=$1 object=$2 key cached
+  shift 2
+  key=$(runtime_cache_key "$source" ${1+"$@"})
+  cached="$rt_cache_dir/$key.o"
+  if [[ -f $cached ]]; then
+    cp -f "$cached" "$object"
+    return 0
+  fi
+  runtime_miss_objs+=("$object")
+  runtime_miss_caches+=("$cached")
   if (( runtime_jobs == 1 )); then
-    "$clang" "${runtime_flags[@]}" "$@"
+    "$clang" "${runtime_flags[@]}" ${1+"$@"} -c "$source" -o "$object"
   else
-    "$clang" "${runtime_flags[@]}" "$@" &
+    "$clang" "${runtime_flags[@]}" ${1+"$@"} -c "$source" -o "$object" &
     runtime_pids+=("$!")
     if (( ${#runtime_pids[@]} == runtime_jobs )); then wait_runtime; fi
   fi
+}
+save_runtime_cache() {
+  local i
+  for ((i = 0; i < ${#runtime_miss_objs[@]}; i++)); do
+    publish_runtime_object "${runtime_miss_objs[$i]}" "${runtime_miss_caches[$i]}"
+  done
 }
 # On failure or interruption, drain the current batch before the caller
 # can remove its staging directory. A bare wait also covers a signal
@@ -259,21 +343,22 @@ trap 'trap "" HUP INT TERM; wait' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-runtime_object -c "$here/runtime/runtime.c" -o "$output.runtime.o"
+runtime_object "$here/runtime/runtime.c" "$output.runtime.o"
 builtins=()
 for source in "$here"/runtime/compiler-rt/*.c; do
   name=${source##*/}
   object="$output.${name%.c}.o"
-  runtime_object -c "$source" -o "$object"
+  runtime_object "$source" "$object"
   builtins+=("$object")
 done
 for source in "$here"/runtime/musl/*.c; do
   name=${source##*/}
   object="$output.musl-${name%.c}.o"
-  runtime_object -I"$here/runtime/musl/include" -c "$source" -o "$object"
+  runtime_object "$source" "$object" -I"$here/runtime/musl/include"
   builtins+=("$object")
 done
 wait_runtime
+save_runtime_cache
 trap - EXIT HUP INT TERM
 link=(-static -nostdlib -fuse-ld=lld ${link_flags[@]+"${link_flags[@]}"})
 objects=("$output.runtime.o" ${builtins[@]+"${builtins[@]}"} ${unwinder[@]+"${unwinder[@]}"} ${atomics[@]+"${atomics[@]}"})

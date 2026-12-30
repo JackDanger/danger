@@ -1,3 +1,4 @@
+// Modified by Jack Danger for Danger, 2026.
 use crate::mir::ItemId;
 use crate::target::Target;
 use std::collections::{BTreeSet, HashMap};
@@ -56,7 +57,7 @@ impl Features {
         self.add(path, &text)
     }
 
-    fn add(&mut self, path: &str, text: &str) -> Result<(), String> {
+    pub(crate) fn add(&mut self, path: &str, text: &str) -> Result<(), String> {
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let mut words = line.split_whitespace();
             let (Some("features"), Some(id), Some(names), None) = (words.next(), words.next(), words.next(), words.next()) else {
