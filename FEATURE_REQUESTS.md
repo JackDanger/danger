@@ -40,11 +40,11 @@ Where one does not hold yet, the gap is a request below.
   passes `-flto` to clang on single-module builds even when runtime objects are not bitcode (`not measured` here
   because clang-19 is absent). Done when measured on a clang-19 host and kept only if it beats `-fno-lto` at runtime.
 - **Resolve only what an edit of a header reaches.** `danger fast` resolves the whole crate again when an
-  edit takes out or renames a `pub use` or a type with an associated constant. It does so too when an edit
-  changes the header of an item in a function's body, a constant that a header reads, a trait's associated
-  types or constants, or a trait's methods where an impl in another file is derived, is for a type with no
-  size, or has an associated type in its header. In a package of 93,000 lines that takes about 105 to 170 ms
-  on a busy machine, against 15 to 50 ms for other edits. Done when `tests/edit_speed.rs` holds such an edit to 100 ms.
+  edit changes the header of an item in a function's body, a constant that a header reads, a trait's
+  associated types or constants, or a trait's methods where an impl in another file is derived, is for a
+  type with no size, or has an associated type in its header. In a package of 93,000 lines that takes about
+  105 to 170 ms on a busy machine, against 15 to 50 ms for other edits. Done when `tests/edit_speed.rs` holds
+  such an edit to 100 ms.
 
 ### Superset of Rust and Rattle
 

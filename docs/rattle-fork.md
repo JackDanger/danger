@@ -508,16 +508,18 @@ for that to take 10 to 50 ms in a package of 100,000 lines:
   whatever that has. What the type derived goes with it, and so do the later impls with the header of a
   new one, which are numbered in order, and the items whose headers rely on a changed one. The crate
   resolves again if an item in another file does.
-- **A type, alias, constant or trait may go, or get another name, in place** (`resolve/src/update/gone.rt`).
-  Whatever depends on one has to name it, or an item of its file that does. So the driver looks for the name
-  in every text of the crate, and the item goes (with its impls and trait methods, and dropping removed
-  constants from `Computing`) if none has it. An expansion's text has no space between its words, so there
-  any place with those letters counts. Where other files use the item under its new name, that is added
-  first, and the old one goes after they have changed.
-- **A file's private imports change with what uses them** (`imports_of` in `replaced.rt`). The changed items
-  may be in up to four places, and what is between them stays as it is. Only the file sees such an import, so
-  the driver looks for the names that go in its text and in what its own macros wrote. The crate resolves
-  again for a `pub use`, a glob import, or a file where a macro wrote a module.
+- **A type, alias, constant, trait or `pub use` may go, or get another name, in place**
+  (`resolve/src/update/gone.rt`). Whatever depends on one has to name it, or an item of its file that does.
+  So the driver looks for the name in every text of the crate, and the item or non-trait `pub use` goes
+  (with its impls, trait methods, and associated constants, dropping removed constants from `Computing`) if
+  none has it. An expansion's text has no space between its words, so there any place with those letters
+  counts. Where other files use the item or `pub use` under its new name, that is added first, and the old
+  one goes after they have changed.
+- **A file's imports change with what uses them** (`imports_of` in `replaced.rt`). The changed items may be
+  in up to four places, and what is between them stays as it is. Only the file sees a private import, so the
+  driver looks for its names in the file's text and in what its own macros wrote; for a `pub use`, it checks
+  every text in the crate. The crate resolves again for a trait `pub use`, a glob import, or a file with an
+  out-of-line or macro-written module.
 - **A trait may change its methods in place** (`has_no_other_reader` in `resolve/src/update/difference.rt`).
   A header elsewhere takes only a trait's parts and bounds from it, and those have to stay. The exceptions
   read the methods too: a derived impl, one for a type with no size, one that has an associated type in its

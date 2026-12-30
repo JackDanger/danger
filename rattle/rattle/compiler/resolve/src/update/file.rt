@@ -54,7 +54,7 @@ impl Definitions {
             || after.has_extern_block()
             || before.crate_wide_but_constants() != after.crate_wide_but_constants()
             || !is_subsequence(
-                &before.outlines_without(old.text(), is_leaf, &gone.items)?,
+                &before.outlines_without(old.text(), is_leaf, gone)?,
                 &after.outlines(new.text(), is_leaf)?,
             )
         {
@@ -197,6 +197,13 @@ impl<'s> Contents<'s> {
         })
     }
 
+    /// Whether this file declares a submodule in another file.
+    pub(super) fn has_external_module(&self) -> bool {
+        self.others
+            .iter()
+            .any(|entry| matches!(entry.item.kind(), ItemKind::Module { items: None, .. }))
+    }
+
     /// Whether an expansion with it adds no module, no macro and no name that other files can import.
     fn is_closed(&self) -> bool {
         self.is_leaf()
@@ -252,22 +259,27 @@ impl<'s> Contents<'s> {
         found
     }
 
-    /// The same, without each constant that a module has under a name.
+    /// The same, without each named constant of a module, impl or trait.
     pub(super) fn crate_wide_but_constants(&self) -> Vec<(ItemId, Option<usize>, String)> {
         let mut plain = HashSet::new();
         for entry in &self.others {
-            if entry.parent.is_none()
+            let is_const_owner = match entry.parent {
+                None => true,
+                Some(parent) => matches!(
+                    self.others.get(parent).map(|it| it.item.kind()),
+                    Some(ItemKind::Impl(_) | ItemKind::Trait(_))
+                ),
+            };
+            if is_const_owner
                 && matches!(entry.item.kind(), ItemKind::Const { name, .. } if name.as_str() != "_")
                 && crate::attributes::find(entry.item.attributes(), "test").is_none()
                 && !is_linked_by_name(entry.item)
             {
-                plain.insert((entry.module, String::from(entry.header)));
+                plain.insert((entry.module, entry.parent, String::from(entry.header)));
             }
         }
         let mut found = self.crate_wide();
-        found.retain(|(module, parent, header)| {
-            parent.is_some() || !plain.contains(&(*module, header.clone()))
-        });
+        found.retain(|key| !plain.contains(key));
         found
     }
 
@@ -289,7 +301,7 @@ impl<'s> Contents<'s> {
         &self,
         text: &'s str,
         is_leaf: bool,
-        gone: &[String],
+        gone: &NamesGone,
     ) -> Option<Vec<(ItemId, &'s str)>> {
         let mut outlines = Vec::new();
         let mut dropped = HashSet::new();
@@ -301,9 +313,22 @@ impl<'s> Contents<'s> {
             match entry.item.kind() {
                 ItemKind::Function(_) => {}
                 ItemKind::Use(_) if is_leaf => {}
+                ItemKind::Use(_) => {
+                    let outline = without_fields(text, entry)?;
+                    let is_gone_import = if matches!(entry.item.visibility(), Visibility::Private) {
+                        has_any_name(outline, &gone.imports)
+                    } else {
+                        has_any_name(outline, &gone.public_imports)
+                    };
+                    if has_any_name(outline, &gone.items) || is_gone_import {
+                        dropped.insert(index);
+                    } else {
+                        outlines.push((entry.module, outline));
+                    }
+                }
                 _ => {
                     let outline = without_fields(text, entry)?;
-                    if has_any_name(outline, gone) {
+                    if has_any_name(outline, &gone.items) {
                         dropped.insert(index);
                     } else {
                         outlines.push((entry.module, outline));

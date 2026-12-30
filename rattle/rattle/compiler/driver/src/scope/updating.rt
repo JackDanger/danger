@@ -17,6 +17,7 @@ use base::{ItemId, Span};
 use pool::Pool;
 use resolve::{
     Changes, Derived, Expansion, Extension, NamesGone, Rounds, has_name, imported_names,
+    public_imported_names,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -91,6 +92,7 @@ fn update_each(
             inner,
             expanded,
             replaced,
+            removed_written,
         }) = update_file(session, module, &file, pool)
         else {
             // The text of a step may have an error that the file has not.
@@ -129,7 +131,7 @@ fn update_each(
             keeps_items = false;
             session.remove_file(id);
         }
-        match absorb(session, changes, waiting) {
+        match absorb(session, changes, removed_written, waiting) {
             Absorbed::Whole => {}
             Absorbed::ButValues => keeps_values = false,
             Absorbed::Refused => return Ok(Update::Refused),
@@ -159,7 +161,12 @@ enum Absorbed {
     Refused,
 }
 
-fn absorb(session: &mut Session, mut changes: Changes, waiting: &mut Vec<Changes>) -> Absorbed {
+fn absorb(
+    session: &mut Session,
+    mut changes: Changes,
+    removed_written: bool,
+    waiting: &mut Vec<Changes>,
+) -> Absorbed {
     let (definitions, computing) = (
         &session.passes.scope.definitions,
         &session.passes.scope.computing,
@@ -168,7 +175,7 @@ fn absorb(session: &mut Session, mut changes: Changes, waiting: &mut Vec<Changes
         Absorbed::Refused
     } else if !changes.has_new_values() && keeps_constants(session, &changes) {
         Absorbed::Whole
-    } else if (changes.has_new_values() || changes.is_of_functions())
+    } else if (changes.has_new_values() || changes.is_of_functions() || removed_written)
         && !changes.may_be_in_headers(definitions)
         && !changes.touches(&computing.number_reads)
     {
@@ -411,6 +418,20 @@ struct Updated {
     expanded: Vec<(Expansion, Vec<Member>)>,
     /// The expansions that are gone.
     replaced: Vec<ItemId>,
+    /// Whether a written constant was removed and `computing.reads` may still mention it.
+    removed_written: bool,
+}
+
+fn has_external_module(file: &syntax::File<'_>) -> bool {
+    let items = file.items();
+    for index in 0..items.len() {
+        if let Some(item) = items.get(index)
+            && matches!(item.kind(), syntax::ItemKind::Module { items: None, .. })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The names of items and imports that the edit takes out of this file, as far as nothing may mean them.
@@ -423,15 +444,18 @@ fn names_gone(
     let mut gone = NamesGone {
         items: item_names(old),
         imports: imported_names(old.file()),
+        public_imports: public_imported_names(old.file()),
     };
     let text = new.source().as_str();
     gone.items.retain(|it| !has_name(text, it.as_str()));
     gone.imports.retain(|it| !has_name(text, it.as_str()));
-    if gone.items.is_empty() && gone.imports.is_empty() {
+    gone.public_imports.retain(|it| !has_name(text, it.as_str()));
+    if gone.items.is_empty() && gone.imports.is_empty() && gone.public_imports.is_empty() {
         return gone;
     }
 
     // What the file's own types derive comes from its text.
+    let has_child = has_external_module(old.file());
     let expansions = &session.passes.scope.expansions;
     let own: HashSet<ItemId> = family_of(expansions, module)
         .iter()
@@ -440,18 +464,29 @@ fn names_gone(
     // An expansion's text has no space between its words.
     for it in expansions {
         let text = it.file.source().as_str();
+        gone.public_imports.retain(|it| !text.contains(it.as_str()));
         if own.contains(&it.id) {
             // Only what is in the file can see its private imports.
             gone.imports.retain(|it| !text.contains(it.as_str()));
         } else {
             gone.items.retain(|it| !text.contains(it.as_str()));
+            if has_child {
+                gone.imports.retain(|it| !text.contains(it.as_str()));
+            }
         }
     }
-    if !gone.items.is_empty() {
+    if !gone.items.is_empty()
+        || !gone.public_imports.is_empty()
+        || (has_child && !gone.imports.is_empty())
+    {
         for (id, resolved) in session.batches.files.iter() {
             if *id != module && !own.contains(id) {
                 let text = resolved.file.source().as_str();
                 gone.items.retain(|it| !has_name(text, it.as_str()));
+                gone.public_imports.retain(|it| !has_name(text, it.as_str()));
+                if has_child {
+                    gone.imports.retain(|it| !has_name(text, it.as_str()));
+                }
             }
         }
     }
@@ -500,7 +535,7 @@ fn update_file(
         .copied()
         .collect();
     let (rounds, again, last) = (Rounds::enough(), Rounds::enough(), Rounds::enough());
-    let (mut made, mut replaced) = (Vec::new(), Vec::new());
+    let (mut made, mut replaced, mut removed_written) = (Vec::new(), Vec::new(), false);
     let mut updated = match hoisted {
         Some(_) => Some(scope.definitions.update_hoisted(before, &located, after)?),
         None => scope.definitions.update_functions(before, &located, after),
@@ -528,7 +563,7 @@ fn update_file(
             scope
                 .computing
                 .add_constants(scope.definitions.items(), &renewed.locations);
-            scope.computing.remove_missing(scope.definitions.items());
+            removed_written = scope.computing.remove_missing(scope.definitions.items());
             made = renewed.expansions;
             replaced = renewed.replaced;
             (renewed.changes, renewed.locations)
@@ -576,6 +611,7 @@ fn update_file(
         inner,
         expanded,
         replaced,
+        removed_written,
     })
 }
 

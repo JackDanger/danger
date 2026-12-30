@@ -11,7 +11,7 @@ demo directory (362 MiB) is omitted from this monorepo copy.
 Per Section 4(b) of the [Apache License, Version 2.0](LICENSE), all modified source, proof,
 script, build, and documentation files carry prominent modification notices (`Modified by Jack
 Danger for Danger, 2026`), and this document provides an overview and complete inventory of
-all **1165 modified files**. The initial import also included 419 new files.
+all **1166 modified files**. The initial import also included 419 new files.
 
 ## Summary of Fork Modifications and Extensions
 
@@ -40,8 +40,9 @@ all **1165 modified files**. The initial import also included 419 new files.
   loads/stores (`arm64/src/buf/copies/doubles.rt`), and 2x inner-loop unrolling for proved-safe
   kernels (`arm64/src/emit.rt`).
 - **Incremental header edits:** In-place removal and renaming of types, type aliases, constants,
-  and traits (with their impls, trait methods, and `Computing` state) without resolving the whole
-  crate (`resolve/src/update/{gone,difference,file,replaced}.rt`, `driver/src/{constants,scope/steps,scope/updating}.rt`).
+  traits (with their impls, trait methods, associated constants, and `Computing` state), and non-trait
+  `pub use` re-exports without resolving the whole crate (`resolve/src/{lib,update,update/{gone,difference,file,replaced}}.rt`,
+  `driver/src/{constants,scope/steps,scope/updating}.rt`).
 - **Developer tooling & AnTT fix:** Fast-loop iteration scripts (`rattle/dev/{fastloop,seed,smoke}.sh`)
   and artifact handling fix in `antt/crates/antt-elab/src/artifact.rs`.
 
@@ -58,7 +59,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/tests/errors/tests/conditions.stderr` — Golden compiler stderr test fixture
 - `rattle/tests/errors/tests/in_macro.stderr` — Golden compiler stderr test fixture
 
-## Complete List of Modified Files (1165)
+## Complete List of Modified Files (1166)
 
 ### Root (2)
 
@@ -74,7 +75,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `x86-model/x86-user/antt/X86User/Exec/PlainHost.antt`
 - `x86-model/x86-user/lean/X86User/Exec/PlainHost.lean`
 
-### rattle/ (1160)
+### rattle/ (1161)
 
 - `rattle/bazel/BUILD.bazel`
 - `rattle/bazel/limits.bzl`
@@ -497,6 +498,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/compiler/resolve/src/headers/type_definition/repr.rt`
 - `rattle/compiler/resolve/src/interface.rt`
 - `rattle/compiler/resolve/src/interface/file.rt`
+- `rattle/compiler/resolve/src/lib.rt`
 - `rattle/compiler/resolve/src/macros.rt`
 - `rattle/compiler/resolve/src/macros/whereabouts.rt`
 - `rattle/compiler/resolve/src/names/lookup.rt`

@@ -474,6 +474,24 @@ fn an_edit_of_a_large_package_is_quick() {
             [store, made],
             ["pub trait RenamedTrait@ {\n    fn tag(&self) -> u64;\n}\n\nimpl RenamedTrait@ for Shape {\n    fn tag(&self) -> u64 {\n        @\n    }\n}\n\npub fn uses_trait() -> u64 {\n    Shape::Empty.tag()\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
         ),
+        (
+            "another name for a `pub use`",
+            "m325.rs",
+            [store, made],
+            ["pub use crate::m324::Shape as ExportedShape@;\n\npub fn uses_export() -> ExportedShape@ {\n    ExportedShape@::Circle { radius: @ }\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
+        (
+            "another name for a type with an associated constant",
+            "m326.rs",
+            [store, made],
+            ["pub struct WithConst@(u64);\n\nimpl WithConst@ {\n    pub const FACTOR: u64 = 5 + @;\n}\n\npub fn uses_with_const() -> u64 {\n    WithConst@::FACTOR\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
+        (
+            "another name for a trait with an associated constant",
+            "m327.rs",
+            [store, made],
+            ["pub trait TraitWithConst@ {\n    const TAG: u64;\n    const DEFAULT: u64 = 1 + @;\n    fn tag(&self) -> u64;\n}\n\nimpl TraitWithConst@ for Shape {\n    const TAG: u64 = @;\n    fn tag(&self) -> u64 {\n        Self::TAG ^ Self::DEFAULT\n    }\n}\n\npub fn uses_trait_const() -> u64 {\n    Shape::Empty.tag()\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
     ] {
         let text = [old[0], old[1], run];
         let taken = rust.edit_all(file, &text, |index, n| match index {
