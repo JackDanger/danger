@@ -590,29 +590,38 @@ fn c_scalar(rust: &str) -> String {
 
 /// C: the function each effect calls, which the host defines. A scalar passes by value and an array
 /// as a pointer to its items; a scalar result is returned, and an array's or a tuple's parts are
-/// written through pointers after the arguments.
+/// written through pointers after the arguments. Any other value crosses in the wire form of a post:
+/// an argument as a pointer to its bytes and their length, a result as bytes the host hands to
+/// `put(slot, bytes, len)`, which copies them, before it returns.
 pub fn effect_prototypes(program: &Program) -> String {
-    use crate::parser::effects_abi::{abi, parts, Abi};
+    use crate::parser::effects_abi::{abi, parts, words, Abi};
     let mut out = String::new();
+    if program.effects.iter().any(|e| e.params.iter().any(|(_, t)| abi(t).is_none()) || e.ret.as_ref().is_some_and(|r| !words(r))) {
+        out.push_str("#ifndef DANGER_PUT_DEFINED\n#define DANGER_PUT_DEFINED\n// Takes an effect's result in the wire form: the host calls it once, and it copies the bytes.\ntypedef void (*danger_put)(void *slot, const std::uint8_t *bytes, std::size_t len);\n#endif\n");
+    }
     for e in &program.effects {
         let mut params = Vec::new();
         for (p, ty) in &e.params {
             match abi(ty) {
                 Some(Abi::Scalar(t)) => params.push(format!("{} {p}", c_scalar(&t))),
                 Some(Abi::Array(t, len)) => params.push(format!("const {} *{p} /* [{}] */", c_scalar(&t), render(&len))),
-                None => unreachable!("an effect's parameters have a C form"),
+                None => params.push(format!("const std::uint8_t *{p} /* {} in the wire form */, std::size_t {p}_len", render(ty))),
             }
         }
         let mut ret = "void".to_string();
         if let Some(r) = &e.ret {
-            match abi(r) {
-                Some(Abi::Scalar(t)) => ret = c_scalar(&t),
-                _ => {
-                    for (k, part) in parts(r).iter().enumerate() {
-                        match abi(part) {
-                            Some(Abi::Scalar(t)) => params.push(format!("{} *out{k}", c_scalar(&t))),
-                            Some(Abi::Array(t, len)) => params.push(format!("{} *out{k} /* [{}] */", c_scalar(&t), render(&len))),
-                            None => unreachable!("an effect's result has a C form"),
+            if !words(r) {
+                params.push(format!("danger_put put /* {} in the wire form */, void *slot", render(r)));
+            } else {
+                match abi(r) {
+                    Some(Abi::Scalar(t)) => ret = c_scalar(&t),
+                    _ => {
+                        for (k, part) in parts(r).iter().enumerate() {
+                            match abi(part) {
+                                Some(Abi::Scalar(t)) => params.push(format!("{} *out{k}", c_scalar(&t))),
+                                Some(Abi::Array(t, len)) => params.push(format!("{} *out{k} /* [{}] */", c_scalar(&t), render(&len))),
+                                None => unreachable!("a result of words has a C form"),
+                            }
                         }
                     }
                 }

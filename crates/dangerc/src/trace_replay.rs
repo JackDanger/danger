@@ -555,14 +555,14 @@ fn signature(body: &[Token], known: &BTreeSet<String>) -> Option<(String, Vec<(S
 
 /// A struct's or a variant's fields: by name, by position, or none.
 #[derive(Debug)]
-enum Fields {
+pub(crate) enum Fields {
     Named(Vec<(String, Vec<Token>)>),
     Tuple(Vec<Vec<Token>>),
     Unit,
 }
 
 impl Fields {
-    fn types(&self) -> Vec<&[Token]> {
+    pub(crate) fn types(&self) -> Vec<&[Token]> {
         match self {
             Fields::Named(f) => f.iter().map(|(_, t)| t.as_slice()).collect(),
             Fields::Tuple(f) => f.iter().map(Vec::as_slice).collect(),
@@ -573,7 +573,7 @@ impl Fields {
 
 /// A struct or an enum of the program, without generics.
 #[derive(Debug)]
-enum TypeDef {
+pub(crate) enum TypeDef {
     Struct(String, Fields),
     Enum(String, Vec<(String, Fields)>),
 }
@@ -623,7 +623,7 @@ fn fields(tokens: &[Token]) -> Option<Fields> {
     }
 }
 
-fn type_def(body: &[Token]) -> Option<TypeDef> {
+pub(crate) fn type_def(body: &[Token]) -> Option<TypeDef> {
     let body = bare(body);
     let [keyword, name, rest @ ..] = body else { return None };
     if rest.first().is_some_and(|t| t.is("<")) {
@@ -871,7 +871,7 @@ fn effects(program: &Program, known: &BTreeSet<String>) -> Result<String, String
         for e in program.effects.iter().filter(|e| &e.spec == s) {
             let n = &e.name;
             let got: String = e.params.iter().enumerate().map(|(k, (_, ty))| format!("let a{k}: {} = arg(args, {k}, \"`{n}`\")?; ", render(ty))).collect();
-            let pass: String = (0..e.params.len()).map(|k| format!(", a{k}")).collect();
+            let pass: String = (0..e.params.len()).map(|k| format!(", a{k}.clone()")).collect();
             let ret = e.ret.as_ref().map_or("()".to_string(), |r| render(r));
             writeln!(
                 out,

@@ -57,6 +57,32 @@ fn depths(tokens: &[Token]) -> Vec<i32> {
         .collect()
 }
 
+/// `tokens` split at each `sep` outside brackets and, where a type is written (`NAME: TYPE`, up to an
+/// `in` that starts a domain), outside its generics, which `split_top` reads as comparisons:
+/// `name: String, out: Result<Part, Fault> in [..]` is two parameters.
+pub(crate) fn split_typed(tokens: &[Token], sep: &str) -> Vec<Tokens> {
+    let mut parts = vec![Vec::new()];
+    let (mut depth, mut angle, mut typed) = (0i32, 0i32, true);
+    for t in tokens {
+        match t.text.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "<" if typed => angle += 1,
+            ">" if typed => angle -= 1,
+            ">>" if typed => angle -= 2,
+            "in" if depth == 0 => typed = false,
+            _ => {}
+        }
+        if depth == 0 && angle <= 0 && t.is(sep) {
+            parts.push(Vec::new());
+            (angle, typed) = (0, true);
+        } else {
+            parts.last_mut().unwrap().push(t.clone());
+        }
+    }
+    parts
+}
+
 /// How a value crosses to the host in C: a scalar by value, an array by a pointer to its items.
 #[derive(Clone, Debug)]
 pub enum Abi {
@@ -87,10 +113,31 @@ pub fn abi(ty: &[Token]) -> Option<Abi> {
     }
 }
 
+/// The names of the standard library a value in the wire form may hold.
+const WIRE_STD: &[&str] = &["String", "Vec", "Option", "Result", "Box", "char", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool"];
+
+/// Whether a value of the type crosses to the host in the wire form of `STEM_post`, as bytes: an
+/// owned type made of the standard's `WIRE_STD`, tuples, arrays and the file's own structs and enums
+/// (a capitalized name, which [`wire_items`] finds).
+pub fn wire(ty: &[Token]) -> bool {
+    !ty.is_empty()
+        && ty.iter().all(|t| match t.text.as_str() {
+            "(" | ")" | "[" | "]" | "<" | ">" | "," | ";" => true,
+            text if t.is_ident() => WIRE_STD.contains(&text) || text.starts_with(|c: char| c.is_ascii_uppercase()),
+            text => text.chars().all(|c| c.is_ascii_digit() || c == '_') || text.ends_with("usize") && text.trim_end_matches("usize").chars().all(|c| c.is_ascii_digit()),
+        })
+}
+
+/// Whether the result of an effect passes as words (a scalar, or the parts of an array or a tuple
+/// through pointers), not in the wire form.
+pub fn words(ret: &[Token]) -> bool {
+    abi(ret).is_some() || parts(ret).iter().all(|p| abi(p).is_some())
+}
+
 /// The parts of a result type: a tuple's, or the type itself.
 pub fn parts(ty: &[Token]) -> Vec<Tokens> {
     match ty {
-        [open, inner @ .., close] if open.is("(") && close.is(")") => split_top(inner, ",").into_iter().filter(|p| !p.is_empty()).collect(),
+        [open, inner @ .., close] if open.is("(") && close.is(")") => split_typed(inner, ",").into_iter().filter(|p| !p.is_empty()).collect(),
         _ => vec![ty.to_vec()],
     }
 }
@@ -122,7 +169,7 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
     let open = at + 2;
     let close = close_of(tokens, open).ok_or_else(|| bad("its parameters"))?;
     let mut params = Vec::new();
-    for part in split_top(&tokens[open + 1..close], ",") {
+    for part in split_typed(&tokens[open + 1..close], ",") {
         if part.is_empty() {
             continue;
         }
@@ -130,8 +177,8 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
         if !p.is_ident() || !colon.is(":") || ty.is_empty() {
             return Err(bad("each parameter is `NAME: TYPE`"));
         }
-        if abi(ty).is_none() {
-            return Err(Error::at(line, format!("effect `{name}`: `{}: {}`: an effect's parameter is an integer, a bool or an array of them, which C passes as a pointer", p.text, render(ty))));
+        if abi(ty).is_none() && !wire(ty) {
+            return Err(Error::at(line, format!("effect `{name}`: `{}: {}`: an effect's parameter is an integer, a bool or an array of them, which C passes by value or as a pointer, or an owned value of String, Vec, Option, Result, Box, char, tuples, arrays and this file's structs and enums, which crosses as bytes in the wire form", p.text, render(ty))));
         }
         params.push((p.text.clone(), ty.to_vec()));
     }
@@ -146,8 +193,8 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
             k += 1;
         }
         let ret = tokens[start..k].to_vec();
-        if ret.is_empty() || parts(&ret).iter().any(|p| abi(p).is_none()) {
-            return Err(Error::at(line, format!("effect `{name}`: its result `{}` is an integer, a bool, an array of them, or a tuple of those", render(&ret))));
+        if ret.is_empty() || !words(&ret) && !wire(&ret) {
+            return Err(Error::at(line, format!("effect `{name}`: its result `{}` is an integer, a bool, an array of them, or a tuple of those, or an owned value that crosses as bytes in the wire form (String, Vec, Option, Result, Box, char, tuples, arrays and this file's structs and enums)", render(&ret))));
         }
         Some(ret)
     } else {
@@ -177,6 +224,133 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
     }
     let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), waits, line };
     Ok((effect, k))
+}
+
+/// The file's structs and enums, without generics, by name: what [`wire_items`] reads.
+fn type_defs(tokens: &[Token]) -> Vec<crate::trace_replay::TypeDef> {
+    let depth = depths(tokens);
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        if depth[i] != 0 || !(tokens[i].is("struct") || tokens[i].is("enum")) || !tokens.get(i + 1).is_some_and(Token::is_ident) {
+            continue;
+        }
+        let end = match tokens.get(i + 2).map(|t| t.text.as_str()) {
+            Some("{") => close_of(tokens, i + 2),
+            Some("(") => close_of(tokens, i + 2).map(|c| c + 1),
+            Some(";") => Some(i + 2),
+            _ => None,
+        };
+        if let Some(end) = end.filter(|&e| e < tokens.len()) {
+            out.extend(crate::trace_replay::type_def(&tokens[i..=end]));
+        }
+    }
+    out
+}
+
+/// Rust: `__DgPut`, `__DgGet` and `__DgJson` of each struct and enum of the file that an effect's
+/// wire-form argument or result holds, in the wire form of `STEM_post` and the JSON of
+/// `danger replay`.
+fn wire_items(tokens: &[Token], effects: &[Effect]) -> Result<String> {
+    use crate::trace_replay::{Fields, TypeDef};
+    let defs = type_defs(tokens);
+    let name_of = |d: &TypeDef| match d {
+        TypeDef::Struct(n, _) | TypeDef::Enum(n, _) => n.clone(),
+    };
+    let mut wanted: Vec<(String, u32, String)> = Vec::new();
+    for e in effects {
+        let mut types: Vec<&Tokens> = e.params.iter().filter(|(_, t)| abi(t).is_none()).map(|(_, t)| t).collect();
+        types.extend(e.ret.iter().filter(|r| !words(r)));
+        for ty in types {
+            for t in ty.iter().filter(|t| t.is_ident() && !WIRE_STD.contains(&t.text.as_str())) {
+                wanted.push((t.text.clone(), e.line, e.name.clone()));
+            }
+        }
+    }
+    let mut done: Vec<String> = Vec::new();
+    let mut out = String::new();
+    while let Some((name, line, effect)) = wanted.pop() {
+        if done.contains(&name) {
+            continue;
+        }
+        let Some(def) = defs.iter().find(|d| name_of(d) == name) else {
+            return Err(Error::at(line, format!("effect `{effect}`: `{name}` crosses to the host in the wire form, which this file's own structs and enums have (without generics), and String, Vec, Option, Result, Box, char, integers, bools, tuples and arrays")));
+        };
+        done.push(name.clone());
+        let types: Vec<&[Token]> = match def {
+            TypeDef::Struct(_, f) => f.types(),
+            TypeDef::Enum(_, vs) => vs.iter().flat_map(|(_, f)| f.types()).collect(),
+        };
+        for ty in types {
+            if !wire(ty) {
+                return Err(Error::at(line, format!("effect `{effect}`: `{name}` holds a `{}`, which has no wire form", render(ty))));
+            }
+            for t in ty.iter().filter(|t| t.is_ident() && !WIRE_STD.contains(&t.text.as_str())) {
+                wanted.push((t.text.clone(), line, effect.clone()));
+            }
+        }
+        // The fields bound by a pattern, and how each is written, read and shown.
+        let pattern = |path: &str, f: &Fields| -> (String, Vec<String>) {
+            match f {
+                Fields::Unit => (path.to_string(), Vec::new()),
+                Fields::Named(fs) => {
+                    let names: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
+                    (format!("{path} {{ {} }}", names.join(", ")), names)
+                }
+                Fields::Tuple(ts) => {
+                    let names: Vec<String> = (0..ts.len()).map(|k| format!("__dg_f{k}")).collect();
+                    (format!("{path}({})", names.join(", ")), names)
+                }
+            }
+        };
+        let build = |path: &str, f: &Fields| -> String {
+            match f {
+                Fields::Unit => path.to_string(),
+                Fields::Named(fs) => format!("{path} {{ {} }}", fs.iter().map(|(n, t)| format!("{n}: <{}>::get(__dg_b)?", render(t))).collect::<Vec<_>>().join(", ")),
+                Fields::Tuple(ts) => format!("{path}({})", ts.iter().map(|t| format!("<{}>::get(__dg_b)?", render(t))).collect::<Vec<_>>().join(", ")),
+            }
+        };
+        // As `danger replay` reads it: named fields an object, one field the field, several an array.
+        let json = |f: &Fields, names: &[String]| -> String {
+            match f {
+                Fields::Unit => "\"null\".to_string()".into(),
+                Fields::Named(_) => {
+                    let parts: Vec<String> = names.iter().map(|n| format!("format!(\"\\\"{n}\\\":{{}}\", {n}.j())")).collect();
+                    format!("format!(\"{{{{{{}}}}}}\", [{}].join(\",\"))", parts.join(", "))
+                }
+                Fields::Tuple(_) if names.len() == 1 => format!("{}.j()", names[0]),
+                Fields::Tuple(_) => format!("format!(\"[{{}}]\", [{}].join(\",\"))", names.iter().map(|n| format!("{n}.j()")).collect::<Vec<_>>().join(", ")),
+            }
+        };
+        let allow = "#[native]\n#[allow(unused_variables, non_snake_case, clippy::all)]\n";
+        match def {
+            TypeDef::Struct(n, f) => {
+                let (pat, names) = pattern(n, f);
+                let puts: String = names.iter().map(|x| format!("{x}.put(__dg_b); ")).collect();
+                writeln!(out, "{allow}impl __DgPut for {n} {{ fn put(&self, __dg_b: &mut Vec<u8>) {{ let {pat} = self; {puts}}} }}").unwrap();
+                writeln!(out, "{allow}impl __DgGet for {n} {{ fn get(__dg_b: &mut &[u8]) -> Option<Self> {{ Some({}) }} }}", build(n, f)).unwrap();
+                writeln!(out, "{allow}impl __DgJson for {n} {{ fn j(&self) -> String {{ let {pat} = self; {} }} }}", json(f, &names)).unwrap();
+            }
+            TypeDef::Enum(n, vs) => {
+                let (mut puts, mut gets, mut shows) = (String::new(), String::new(), String::new());
+                for (k, (v, f)) in vs.iter().enumerate() {
+                    let path = format!("{n}::{v}");
+                    let (pat, names) = pattern(&path, f);
+                    let each: String = names.iter().map(|x| format!("{x}.put(__dg_b); ")).collect();
+                    write!(puts, "{pat} => {{ {k}u32.put(__dg_b); {each}}} ").unwrap();
+                    write!(gets, "{k} => Some({}), ", build(&path, f)).unwrap();
+                    if matches!(f, Fields::Unit) {
+                        write!(shows, "{pat} => \"\\\"{v}\\\"\".to_string(), ").unwrap();
+                    } else {
+                        write!(shows, "{pat} => format!(\"{{{{\\\"{v}\\\":{{}}}}}}\", {}), ", json(f, &names)).unwrap();
+                    }
+                }
+                writeln!(out, "{allow}impl __DgPut for {n} {{ fn put(&self, __dg_b: &mut Vec<u8>) {{ match self {{ {puts}}} }} }}").unwrap();
+                writeln!(out, "{allow}impl __DgGet for {n} {{ fn get(__dg_b: &mut &[u8]) -> Option<Self> {{ match u32::get(__dg_b)? {{ {gets}_ => None }} }} }}").unwrap();
+                writeln!(out, "{allow}impl __DgJson for {n} {{ fn j(&self) -> String {{ match self {{ {shows}}} }} }}").unwrap();
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Writes the effects of `tokens` as the language: the items each needs and each call as statements.
@@ -219,6 +393,7 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Effect>)> {
     }
     let mut items = String::from("#[native] const __DG_HOSTED: bool = true;\n#[model] const __DG_HOSTED: bool = false;\n");
     items.push_str(RECORDER);
+    items.push_str(&wire_items(&rest, &effects)?);
     let used: BTreeSet<&str> = effects.iter().map(|e| e.spec.as_str()).collect();
     for spec in specs.iter().filter(|s| used.contains(s.name.as_str())) {
         state(&mut items, spec);
@@ -271,7 +446,7 @@ fn bind_actions(mut tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Spec>)> {
                 let open = i + 2;
                 let close = close_of(&item, open).unwrap_or(item.len() - 1);
                 let mut params = Vec::new();
-                for part in split_top(&item[open + 1..close], ",") {
+                for part in split_typed(&item[open + 1..close], ",") {
                     if part.is_empty() {
                         continue;
                     }
@@ -691,27 +866,40 @@ fn host(out: &mut String, effect: &Effect) {
     let name = &effect.name;
     let mut c_params = Vec::new();
     let mut passed = Vec::new();
+    let mut prepare = String::new();
     for (p, ty) in &effect.params {
-        match abi(ty).unwrap() {
-            Abi::Scalar(t) => {
+        match abi(ty) {
+            Some(Abi::Scalar(t)) => {
                 c_params.push(format!("{p}: {t}"));
                 passed.push(p.clone());
             }
-            Abi::Array(t, _) => {
+            Some(Abi::Array(t, _)) => {
                 c_params.push(format!("{p}: *const {t}"));
                 passed.push(format!("{p}.as_ptr()"));
+            }
+            // In the wire form: a pointer to the bytes and their length.
+            None => {
+                write!(prepare, "let __dg_w_{p}: Vec<u8> = __dg_wire(&{p}); ").unwrap();
+                c_params.push(format!("{p}: *const u8, {p}_len: usize"));
+                passed.push(format!("__dg_w_{p}.as_ptr(), __dg_w_{p}.len()"));
             }
         }
     }
     let ret = effect.ret.clone();
-    let (c_ret, prepare, finish) = match ret.as_deref() {
-        None => (String::new(), String::new(), String::new()),
-        Some(ret) => match (abi(ret), parts(ret)) {
-            (Some(Abi::Scalar(t)), _) => (format!(" -> {t}"), String::new(), String::new()),
-            (_, parts) => {
-                let mut prepare = String::new();
+    let (c_ret, finish) = match ret.as_deref() {
+        None => (String::new(), String::new()),
+        Some(ret) if !words(ret) => {
+            // The host answers in the wire form, through `put(slot, bytes, len)`, which copies them.
+            prepare.push_str("let mut __dg_got: Option<Vec<u8>> = None; ");
+            c_params.push("__dg_put: extern \"C\" fn(*mut std::ffi::c_void, *const u8, usize), __dg_slot: *mut std::ffi::c_void".into());
+            passed.push("__dg_put_bytes, &mut __dg_got as *mut Option<Vec<u8>> as *mut std::ffi::c_void".into());
+            (String::new(), format!("__dg_unwire::<{}>(__dg_got, \"{name}\")", render(ret)))
+        }
+        Some(ret) => match abi(ret) {
+            Some(Abi::Scalar(t)) => (format!(" -> {t}"), String::new()),
+            whole => {
                 let mut outs = Vec::new();
-                for (k, part) in parts.iter().enumerate() {
+                for (k, part) in parts(ret).iter().enumerate() {
                     write!(prepare, "let mut __dg_o{k}: {} = {}; ", render(part), blank(part)).unwrap();
                     match abi(part).unwrap() {
                         Abi::Scalar(t) => {
@@ -725,8 +913,8 @@ fn host(out: &mut String, effect: &Effect) {
                     }
                     outs.push(format!("__dg_o{k}"));
                 }
-                let finish = if outs.len() == 1 && abi(ret).is_some() { outs[0].clone() } else { format!("({})", outs.join(", ")) };
-                (String::new(), prepare, finish)
+                let finish = if outs.len() == 1 && whole.is_some() { outs[0].clone() } else { format!("({})", outs.join(", ")) };
+                (String::new(), finish)
             }
         },
     };
@@ -734,11 +922,11 @@ fn host(out: &mut String, effect: &Effect) {
     let params: String = effect.params.iter().map(|(p, ty)| format!("{p}: {}", render(ty))).collect::<Vec<_>>().join(", ");
     writeln!(out, "#[native]\nextern \"C\" {{\n    #[link_name = \"{name}\"]\n    fn __dg_host_{name}({}){c_ret};\n}}", c_params.join(", ")).unwrap();
     let call = format!("unsafe {{ __dg_host_{name}({}) }}", passed.join(", "));
-    let value = if finish.is_empty() { call } else { format!("{{ {prepare}{call}; {finish} }}") };
+    let value = if finish.is_empty() && prepare.is_empty() { call } else if finish.is_empty() { format!("{{ {prepare}{call} }}") } else { format!("{{ {prepare}{call}; {finish} }}") };
     let args: Vec<String> = effect.params.iter().map(|(p, _)| format!("__DgJson::j(&{p})")).collect();
     writeln!(
         out,
-        "#[native]\n#[allow(unused_mut, clippy::all)]\nfn __dg_eff_{name}({params}) -> {rust_ret} {{ danger_rt::native::life::point(); if !__dg_tracing() {{ return {value}; }} __dg_traced(\"{name}\", &[{}], || {value}) }}",
+        "#[native]\n#[allow(unused_mut, clippy::all)]\nfn __dg_eff_{name}({params}) -> {rust_ret} {{ danger_rt::native::life::point(); if !__dg_tracing() {{ return {value}; }} let __dg_args = [{}]; __dg_traced(\"{name}\", &__dg_args, || {value}) }}",
         args.join(", ")
     )
     .unwrap();
@@ -771,6 +959,172 @@ impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJso
 impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson, G: __DgJson, H: __DgJson, I: __DgJson, J: __DgJson> __DgJson for (A, B, C, D, E, F, G, H, I, J) { fn j(&self) -> String { format!("[{},{},{},{},{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j(), self.6.j(), self.7.j(), self.8.j(), self.9.j()) } }
 impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson, G: __DgJson, H: __DgJson, I: __DgJson, J: __DgJson, K: __DgJson> __DgJson for (A, B, C, D, E, F, G, H, I, J, K) { fn j(&self) -> String { format!("[{},{},{},{},{},{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j(), self.6.j(), self.7.j(), self.8.j(), self.9.j(), self.10.j()) } }
 impl<A: __DgJson, B: __DgJson, C: __DgJson, D: __DgJson, E: __DgJson, F: __DgJson, G: __DgJson, H: __DgJson, I: __DgJson, J: __DgJson, K: __DgJson, L: __DgJson> __DgJson for (A, B, C, D, E, F, G, H, I, J, K, L) { fn j(&self) -> String { format!("[{},{},{},{},{},{},{},{},{},{},{},{}]", self.0.j(), self.1.j(), self.2.j(), self.3.j(), self.4.j(), self.5.j(), self.6.j(), self.7.j(), self.8.j(), self.9.j(), self.10.j(), self.11.j()) } }
+#[native]
+fn __dg_jstr(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() { match c { '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"), '\n' => o.push_str("\\n"), '\r' => o.push_str("\\r"), '\t' => o.push_str("\\t"), c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)), c => o.push(c) } }
+    o.push('"');
+    o
+}
+#[native]
+impl __DgJson for String { fn j(&self) -> String { __dg_jstr(self) } }
+#[native]
+impl __DgJson for char { fn j(&self) -> String { __dg_jstr(&self.to_string()) } }
+#[native]
+impl<T: __DgJson> __DgJson for Vec<T> { fn j(&self) -> String { format!("[{}]", self.iter().map(__DgJson::j).collect::<Vec<_>>().join(",")) } }
+#[native]
+impl<T: __DgJson> __DgJson for Option<T> { fn j(&self) -> String { match self { Some(v) => v.j(), None => "null".to_string() } } }
+#[native]
+impl<T: __DgJson> __DgJson for Box<T> { fn j(&self) -> String { (**self).j() } }
+#[native]
+impl<T: __DgJson, E: __DgJson> __DgJson for Result<T, E> { fn j(&self) -> String { match self { Ok(v) => format!("{{\"Ok\":{}}}", v.j()), Err(e) => format!("{{\"Err\":{}}}", e.j()) } } }
+/// The wire form of `STEM_post`: integers little-endian at their width (`usize` and `isize` as 8
+/// bytes), a `bool` and an `Option`'s tag as one byte, a `char` as a `u32`, a `String` or `Vec` as a
+/// `u32` length and the items, an enum (and a `Result`: `Ok` 0, `Err` 1) as a `u32` variant index
+/// and its fields, a struct, tuple or array as its fields in order.
+#[native]
+pub trait __DgPut { fn put(&self, b: &mut Vec<u8>); }
+#[native]
+pub trait __DgGet: Sized { fn get(b: &mut &[u8]) -> Option<Self>; }
+#[native]
+fn __dg_bytes<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> { if b.len() < n { return None; } let (h, t) = b.split_at(n); *b = t; Some(h) }
+#[native]
+fn __dg_wire<T: __DgPut>(v: &T) -> Vec<u8> { let mut b = Vec::new(); v.put(&mut b); b }
+#[native]
+extern "C" fn __dg_put_bytes(slot: *mut std::ffi::c_void, bytes: *const u8, len: usize) {
+    let got = if len == 0 || bytes.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec() };
+    unsafe { *(slot as *mut Option<Vec<u8>>) = Some(got); }
+}
+#[native]
+fn __dg_unwire<T: __DgGet>(got: Option<Vec<u8>>, name: &str) -> T {
+    let Some(bytes) = got else { panic!("effect {name}: the host returned without an answer: it calls put(slot, bytes, len) once") };
+    let mut b: &[u8] = &bytes;
+    match T::get(&mut b) { Some(v) if b.is_empty() => v, _ => panic!("effect {name}: the host's {} bytes are not its result in the wire form", bytes.len()) }
+}
+#[native]
+impl __DgPut for u8 { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&self.to_le_bytes()) } }
+#[native]
+impl __DgPut for u16 { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&self.to_le_bytes()) } }
+#[native]
+impl __DgPut for u32 { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&self.to_le_bytes()) } }
+#[native]
+impl __DgPut for u64 { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&self.to_le_bytes()) } }
+#[native]
+impl __DgPut for usize { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&(*self as u64).to_le_bytes()) } }
+#[native]
+impl __DgPut for i8 { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&self.to_le_bytes()) } }
+#[native]
+impl __DgPut for i16 { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&self.to_le_bytes()) } }
+#[native]
+impl __DgPut for i32 { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&self.to_le_bytes()) } }
+#[native]
+impl __DgPut for i64 { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&self.to_le_bytes()) } }
+#[native]
+impl __DgPut for isize { fn put(&self, b: &mut Vec<u8>) { b.extend_from_slice(&(*self as i64).to_le_bytes()) } }
+#[native]
+impl __DgPut for bool { fn put(&self, b: &mut Vec<u8>) { b.push(*self as u8) } }
+#[native]
+impl __DgPut for char { fn put(&self, b: &mut Vec<u8>) { (*self as u32).put(b) } }
+#[native]
+impl __DgPut for () { fn put(&self, _: &mut Vec<u8>) {} }
+#[native]
+impl __DgPut for String { fn put(&self, b: &mut Vec<u8>) { (self.len() as u32).put(b); b.extend_from_slice(self.as_bytes()) } }
+#[native]
+impl<T: __DgPut> __DgPut for Vec<T> { fn put(&self, b: &mut Vec<u8>) { (self.len() as u32).put(b); for x in self { x.put(b) } } }
+#[native]
+impl<T: __DgPut, const N: usize> __DgPut for [T; N] { fn put(&self, b: &mut Vec<u8>) { for x in self { x.put(b) } } }
+#[native]
+impl<T: __DgPut> __DgPut for Option<T> { fn put(&self, b: &mut Vec<u8>) { match self { None => b.push(0), Some(v) => { b.push(1); v.put(b) } } } }
+#[native]
+impl<T: __DgPut> __DgPut for Box<T> { fn put(&self, b: &mut Vec<u8>) { (**self).put(b) } }
+#[native]
+impl<T: __DgPut, E: __DgPut> __DgPut for Result<T, E> { fn put(&self, b: &mut Vec<u8>) { match self { Ok(v) => { 0u32.put(b); v.put(b) } Err(e) => { 1u32.put(b); e.put(b) } } } }
+#[native]
+impl __DgGet for u8 { fn get(b: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(__dg_bytes(b, 1)?.try_into().ok()?)) } }
+#[native]
+impl __DgGet for u16 { fn get(b: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(__dg_bytes(b, 2)?.try_into().ok()?)) } }
+#[native]
+impl __DgGet for u32 { fn get(b: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(__dg_bytes(b, 4)?.try_into().ok()?)) } }
+#[native]
+impl __DgGet for u64 { fn get(b: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(__dg_bytes(b, 8)?.try_into().ok()?)) } }
+#[native]
+impl __DgGet for usize { fn get(b: &mut &[u8]) -> Option<Self> { usize::try_from(u64::get(b)?).ok() } }
+#[native]
+impl __DgGet for i8 { fn get(b: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(__dg_bytes(b, 1)?.try_into().ok()?)) } }
+#[native]
+impl __DgGet for i16 { fn get(b: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(__dg_bytes(b, 2)?.try_into().ok()?)) } }
+#[native]
+impl __DgGet for i32 { fn get(b: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(__dg_bytes(b, 4)?.try_into().ok()?)) } }
+#[native]
+impl __DgGet for i64 { fn get(b: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(__dg_bytes(b, 8)?.try_into().ok()?)) } }
+#[native]
+impl __DgGet for isize { fn get(b: &mut &[u8]) -> Option<Self> { isize::try_from(i64::get(b)?).ok() } }
+#[native]
+impl __DgGet for bool { fn get(b: &mut &[u8]) -> Option<Self> { match __dg_bytes(b, 1)?[0] { 0 => Some(false), 1 => Some(true), _ => None } } }
+#[native]
+impl __DgGet for char { fn get(b: &mut &[u8]) -> Option<Self> { char::from_u32(u32::get(b)?) } }
+#[native]
+impl __DgGet for () { fn get(_: &mut &[u8]) -> Option<Self> { Some(()) } }
+#[native]
+impl __DgGet for String { fn get(b: &mut &[u8]) -> Option<Self> { let n = u32::get(b)? as usize; String::from_utf8(__dg_bytes(b, n)?.to_vec()).ok() } }
+#[native]
+impl<T: __DgGet> __DgGet for Vec<T> { fn get(b: &mut &[u8]) -> Option<Self> { let n = u32::get(b)? as usize; if n > b.len() { return None; } let mut v = Vec::with_capacity(n); for _ in 0..n { v.push(T::get(b)?); } Some(v) } }
+#[native]
+impl<T: __DgGet, const N: usize> __DgGet for [T; N] { fn get(b: &mut &[u8]) -> Option<Self> { let mut v = Vec::with_capacity(N); for _ in 0..N { v.push(T::get(b)?); } v.try_into().ok() } }
+#[native]
+impl<T: __DgGet> __DgGet for Option<T> { fn get(b: &mut &[u8]) -> Option<Self> { match __dg_bytes(b, 1)?[0] { 0 => Some(None), 1 => Some(Some(T::get(b)?)), _ => None } } }
+#[native]
+impl<T: __DgGet> __DgGet for Box<T> { fn get(b: &mut &[u8]) -> Option<Self> { T::get(b).map(Box::new) } }
+#[native]
+impl<T: __DgGet, E: __DgGet> __DgGet for Result<T, E> { fn get(b: &mut &[u8]) -> Option<Self> { match u32::get(b)? { 0 => Some(Ok(T::get(b)?)), 1 => Some(Err(E::get(b)?)), _ => None } } }
+#[native]
+impl<T0: __DgPut> __DgPut for (T0,) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); } }
+#[native]
+impl<T0: __DgGet> __DgGet for (T0,) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?,)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut> __DgPut for (T0, T1) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet> __DgGet for (T0, T1) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut> __DgPut for (T0, T1, T2) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet> __DgGet for (T0, T1, T2) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut, T3: __DgPut> __DgPut for (T0, T1, T2, T3) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); self.3.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet, T3: __DgGet> __DgGet for (T0, T1, T2, T3) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?, T3::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut, T3: __DgPut, T4: __DgPut> __DgPut for (T0, T1, T2, T3, T4) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); self.3.put(b); self.4.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet, T3: __DgGet, T4: __DgGet> __DgGet for (T0, T1, T2, T3, T4) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?, T3::get(b)?, T4::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut, T3: __DgPut, T4: __DgPut, T5: __DgPut> __DgPut for (T0, T1, T2, T3, T4, T5) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); self.3.put(b); self.4.put(b); self.5.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet, T3: __DgGet, T4: __DgGet, T5: __DgGet> __DgGet for (T0, T1, T2, T3, T4, T5) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?, T3::get(b)?, T4::get(b)?, T5::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut, T3: __DgPut, T4: __DgPut, T5: __DgPut, T6: __DgPut> __DgPut for (T0, T1, T2, T3, T4, T5, T6) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); self.3.put(b); self.4.put(b); self.5.put(b); self.6.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet, T3: __DgGet, T4: __DgGet, T5: __DgGet, T6: __DgGet> __DgGet for (T0, T1, T2, T3, T4, T5, T6) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?, T3::get(b)?, T4::get(b)?, T5::get(b)?, T6::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut, T3: __DgPut, T4: __DgPut, T5: __DgPut, T6: __DgPut, T7: __DgPut> __DgPut for (T0, T1, T2, T3, T4, T5, T6, T7) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); self.3.put(b); self.4.put(b); self.5.put(b); self.6.put(b); self.7.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet, T3: __DgGet, T4: __DgGet, T5: __DgGet, T6: __DgGet, T7: __DgGet> __DgGet for (T0, T1, T2, T3, T4, T5, T6, T7) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?, T3::get(b)?, T4::get(b)?, T5::get(b)?, T6::get(b)?, T7::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut, T3: __DgPut, T4: __DgPut, T5: __DgPut, T6: __DgPut, T7: __DgPut, T8: __DgPut> __DgPut for (T0, T1, T2, T3, T4, T5, T6, T7, T8) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); self.3.put(b); self.4.put(b); self.5.put(b); self.6.put(b); self.7.put(b); self.8.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet, T3: __DgGet, T4: __DgGet, T5: __DgGet, T6: __DgGet, T7: __DgGet, T8: __DgGet> __DgGet for (T0, T1, T2, T3, T4, T5, T6, T7, T8) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?, T3::get(b)?, T4::get(b)?, T5::get(b)?, T6::get(b)?, T7::get(b)?, T8::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut, T3: __DgPut, T4: __DgPut, T5: __DgPut, T6: __DgPut, T7: __DgPut, T8: __DgPut, T9: __DgPut> __DgPut for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); self.3.put(b); self.4.put(b); self.5.put(b); self.6.put(b); self.7.put(b); self.8.put(b); self.9.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet, T3: __DgGet, T4: __DgGet, T5: __DgGet, T6: __DgGet, T7: __DgGet, T8: __DgGet, T9: __DgGet> __DgGet for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?, T3::get(b)?, T4::get(b)?, T5::get(b)?, T6::get(b)?, T7::get(b)?, T8::get(b)?, T9::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut, T3: __DgPut, T4: __DgPut, T5: __DgPut, T6: __DgPut, T7: __DgPut, T8: __DgPut, T9: __DgPut, T10: __DgPut> __DgPut for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); self.3.put(b); self.4.put(b); self.5.put(b); self.6.put(b); self.7.put(b); self.8.put(b); self.9.put(b); self.10.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet, T3: __DgGet, T4: __DgGet, T5: __DgGet, T6: __DgGet, T7: __DgGet, T8: __DgGet, T9: __DgGet, T10: __DgGet> __DgGet for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?, T3::get(b)?, T4::get(b)?, T5::get(b)?, T6::get(b)?, T7::get(b)?, T8::get(b)?, T9::get(b)?, T10::get(b)?)) } }
+#[native]
+impl<T0: __DgPut, T1: __DgPut, T2: __DgPut, T3: __DgPut, T4: __DgPut, T5: __DgPut, T6: __DgPut, T7: __DgPut, T8: __DgPut, T9: __DgPut, T10: __DgPut, T11: __DgPut> __DgPut for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11) { fn put(&self, b: &mut Vec<u8>) { self.0.put(b); self.1.put(b); self.2.put(b); self.3.put(b); self.4.put(b); self.5.put(b); self.6.put(b); self.7.put(b); self.8.put(b); self.9.put(b); self.10.put(b); self.11.put(b); } }
+#[native]
+impl<T0: __DgGet, T1: __DgGet, T2: __DgGet, T3: __DgGet, T4: __DgGet, T5: __DgGet, T6: __DgGet, T7: __DgGet, T8: __DgGet, T9: __DgGet, T10: __DgGet, T11: __DgGet> __DgGet for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11) { fn get(b: &mut &[u8]) -> Option<Self> { Some((T0::get(b)?, T1::get(b)?, T2::get(b)?, T3::get(b)?, T4::get(b)?, T5::get(b)?, T6::get(b)?, T7::get(b)?, T8::get(b)?, T9::get(b)?, T10::get(b)?, T11::get(b)?)) } }
 #[native]
 fn __dg_trace_file() -> &'static Option<std::sync::Mutex<std::fs::File>> {
     static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
@@ -858,14 +1212,17 @@ fn calls(tokens: &[Token], effects: &[Effect]) -> Result<(Vec<Token>, BTreeSet<S
             return Err(refuse());
         }
         let head = &tokens[start..i];
+        // A result in the wire form may have no value to start from: it is held as an `Option`.
+        let held = effect.ret.as_ref().is_some_and(|r| !words(r));
+        let taken = if held { format!("__dg_r{fresh}.take().expect(\"effect {}: its answer\")", effect.name) } else { format!("__dg_r{fresh}") };
         let tail = match head {
             [] => String::new(),
             // A `let` without a type takes the result's, as a pattern that a later step reads must.
             [l, .., eq] if l.is("let") && eq.is("=") => match (&effect.ret, head.iter().any(|t| t.is(":"))) {
-                (Some(ret), false) => format!("{}: {} = __dg_r{fresh};", render(&head[..head.len() - 1]), render(ret)),
-                _ => format!("{} = __dg_r{fresh};", render(&head[..head.len() - 1])),
+                (Some(ret), false) => format!("{}: {} = {taken};", render(&head[..head.len() - 1]), render(ret)),
+                _ => format!("{} = {taken};", render(&head[..head.len() - 1])),
             },
-            [.., eq] if eq.is("=") && !head.iter().any(|t| t.is("let")) => format!("{} = __dg_r{fresh};", render(&head[..head.len() - 1])),
+            [.., eq] if eq.is("=") && !head.iter().any(|t| t.is("let")) => format!("{} = {taken};", render(&head[..head.len() - 1])),
             _ => return Err(refuse()),
         };
         if !tail.is_empty() && effect.ret.is_none() {
@@ -878,25 +1235,34 @@ fn calls(tokens: &[Token], effects: &[Effect]) -> Result<(Vec<Token>, BTreeSet<S
         let mut code = String::new();
         let mut names = Vec::new();
         for (k, (arg, (_, ty))) in args.iter().zip(&effect.params).enumerate() {
-            writeln!(code, "let __dg_a{fresh}_{k}: {} = {};", render(ty), render(arg)).unwrap();
+            // A value in the wire form is copied, so that the local it came from stays whole in every step.
+            let copy = if abi(ty).is_some() { "" } else { ".clone()" };
+            writeln!(code, "let __dg_a{fresh}_{k}: {} = ({}){copy};", render(ty), render(arg)).unwrap();
             names.push(format!("__dg_a{fresh}_{k}"));
         }
-        let list = names.join(", ");
-        let with = if names.is_empty() { String::new() } else { format!(", {list}") };
+        // The spec's helpers take their arguments by value: one in the wire form is a copy each time.
+        let again: Vec<String> = names.iter().zip(&effect.params).map(|(a, (_, ty))| if abi(ty).is_some() { a.clone() } else { format!("{a}.clone()") }).collect();
+        let with = if names.is_empty() { String::new() } else { format!(", {}", again.join(", ")) };
         let (s, n) = (&effect.spec, &effect.name);
-        let assign = |value: &str| if effect.ret.is_some() { format!("__dg_r{fresh} = {value};") } else { format!("{value};") };
+        let assign = |value: &str| match (&effect.ret, held) {
+            (Some(_), true) => format!("__dg_r{fresh} = Some({value});"),
+            (Some(_), false) => format!("__dg_r{fresh} = {value};"),
+            (None, _) => format!("{value};"),
+        };
         // `waits`: the call is disabled until the action allows an answer, as a `lock .. until` is.
         if effect.waits {
             waiting.extend(holder(i));
         }
         let wait = if effect.waits { format!(" until __dg_eff_{n}_count(&*__dg_s{fresh}{with}) > 0") } else { String::new() };
-        if let Some(ret) = &effect.ret {
-            writeln!(code, "let mut __dg_r{fresh}: {} = {};", render(ret), blank(ret)).unwrap();
+        match &effect.ret {
+            Some(ret) if held => writeln!(code, "let mut __dg_r{fresh}: Option<{}> = None;", render(ret)).unwrap(),
+            Some(ret) => writeln!(code, "let mut __dg_r{fresh}: {} = {};", render(ret), blank(ret)).unwrap(),
+            None => {}
         }
         writeln!(
             code,
             "if __DG_HOSTED {{ {} }} else {{ lock __dg_s{fresh} = {s}{wait} {{ let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here (with `waits` the call would wait for one)\"); let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {} }} }}",
-            assign(&format!("__dg_eff_{n}({list})")),
+            assign(&format!("__dg_eff_{n}({})", again.join(", "))),
             effect.action,
             assign(&format!("__dg_eff_{n}_take(&mut *__dg_s{fresh}{with}, __dg_k{fresh})"))
         )
@@ -921,5 +1287,8 @@ pub fn host_only(item: &crate::ast::RustItem) -> bool {
         || named("__dg_trace_file")
         || named("__dg_tracing")
         || named("__dg_traced")
+        || ["__dg_jstr", "__dg_bytes", "__dg_wire", "__dg_put_bytes", "__dg_unwire", "__DgPut", "__DgGet"].iter().any(|n| named(n))
         || (item.keyword == "extern" && item.body.iter().any(|t| t.text.starts_with("__dg_host_")))
+        // The wire form's codec, and the trace's JSON of what only a wire-form value holds.
+        || (item.keyword == "impl" && item.only == Some(crate::ast::Only::Native) && item.body.iter().any(|t| t.is("__DgPut") || t.is("__DgGet") || t.is("__DgJson")))
 }

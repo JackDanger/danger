@@ -14,7 +14,7 @@ use crate::sugar::{clause_expr, monitor_gotos, quantify, split_top, toks};
 pub(crate) mod effects;
 pub use effects::host_only;
 pub mod effects_abi {
-    pub use super::effects::{abi, parts, Abi};
+    pub use super::effects::{abi, parts, words, Abi};
 }
 mod storage;
 mod restarts;

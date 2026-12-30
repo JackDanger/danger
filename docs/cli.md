@@ -524,7 +524,17 @@ parameters are the action's first parameters, by name and type. The action's rem
 are the host's choices: the checker tries each value of their domains that passes the guard, so
 every answer the spec allows. `returns VAR` names the spec variable whose value after the step is
 the result; without it, the result is the last choice (or the tuple of the last ones, for a tuple
-result). A result is an integer, a bool, an array of them, or a tuple of up to 12 of those. A parameter of a bound action may have no domain (`v: u64`); such an action is taken only
+result). A result is an integer, a bool, an array of them, or a tuple of up to 12 of those, which
+pass as words; or any other owned value of `String`, `Vec`, `Option`, `Result`, `Box`, `char`,
+tuples, arrays and the file's own structs and enums (without generics), which crosses in the wire
+form of a post (a `char` as a `u32`, a `Result` as the enum `Ok` 0, `Err` 1). Such an argument is
+`const uint8_t *NAME, size_t NAME_len`, and such a result comes back through the last two
+parameters, `danger_put put, void *slot`: the host calls `put(slot, bytes, len)` once before it
+returns, and the call copies the bytes. An answer that is missing, malformed or longer than its
+value panics the calling process (`fixtures/hosted/rich.dg`, whose `rich.cpp` reads and writes the
+form by hand). The trace writes these values as `danger replay` reads them: a struct as an object of
+its fields, an enum variant as its name or `{"Variant": ..}`, a `Result` as `{"Ok": ..}` or
+`{"Err": ..}`, an `Option` as `null` or its value. A parameter of a bound action may have no domain (`v: u64`); such an action is taken only
 through its effects. A typed choice that the guard fixes by an equality among its top-level `&&`s
 (`out == ver[p]`) is computed and checked against its domain, not looped over, so a call costs only
 the choices the guard leaves free (`fixtures/hosted/pinned.dg`). A typed integer choice over a range

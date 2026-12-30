@@ -293,3 +293,57 @@ fn a_choice_that_the_guard_fixes_is_computed_not_enumerated() {
     std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut said).unwrap();
     assert!(status.success() && said.contains("\"outcome\":\"pass\""), "{said}");
 }
+
+#[test]
+fn strings_structs_enums_and_results_cross_to_the_host_in_the_wire_form() {
+    // The model: each answer the spec allows, of a type that is not a word; the variant misreads one.
+    let test = start::danger().args(["test"]).arg(fixture("rich.dg")).arg("--brief").output().unwrap();
+    assert!(test.status.success(), "{}", String::from_utf8_lossy(&test.stdout));
+    let dir = scratch().join("rich");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A value without a wire form is refused where the effect is declared.
+    let text = std::fs::read_to_string(fixture("rich.dg")).unwrap();
+    let bad = dir.join("borrowed.dg");
+    std::fs::write(&bad, text.replace("effect cat_get(name: String)", "effect cat_get(name: &str)")).unwrap();
+    let out = start::danger().args(["check"]).arg(&bad).arg("--brief").output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", String::from_utf8_lossy(&out.stdout));
+    let bad = dir.join("unknown.dg");
+    std::fs::write(&bad, text.replace("struct Part { name: String, level: u32 }", "struct Part { name: String, level: u32, at: std::time::Instant }")).unwrap();
+    let out = start::danger().args(["check"]).arg(&bad).arg("--brief").output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(4), "{said}");
+    assert!(said.contains("which has no wire form"), "{said}");
+    if !have_cxx() {
+        return;
+    }
+    let host = host_of("rich.dg", "rich.cpp", &dir);
+    let header = std::fs::read_to_string(dir.join("rich.h")).unwrap();
+    assert!(header.contains("void cat_get(const std::uint8_t *name /* String in the wire form */, std::size_t name_len, danger_put put"), "{header}");
+    // The host's answers, decoded from its bytes, hold against the spec, a busy one too; and the
+    // trace writes each value as `danger replay` reads it.
+    for mode in ["OK", "BUSY"] {
+        let trace = dir.join(format!("{mode}.jsonl"));
+        let _ = std::fs::remove_file(&trace);
+        let ran = Command::new(&host).env(mode, "1").env("DANGER_EFFECT_TRACE", &trace).output().unwrap();
+        assert!(ran.status.success(), "{mode}: {}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        let out = start::danger().args(["replay"]).arg(fixture("rich.dg")).arg("--trace").arg(&trace).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{mode}: {said}");
+        assert!(said.contains("VERDICT PASS checked=6 unchecked=0"), "{said}");
+    }
+    let text = std::fs::read_to_string(dir.join("OK.jsonl")).unwrap();
+    assert!(text.contains(r#""effect":"cat_put","args":[{"name":"alpha","level":1}]"#), "{text}");
+    assert!(text.contains(r#""result":{"Ok":{"name":"alpha","level":1}}"#) && text.contains(r#""result":["alpha"]"#), "{text}");
+    assert!(std::fs::read_to_string(dir.join("BUSY.jsonl")).unwrap().contains(r#""result":{"Err":{"Busy":"#));
+    // A host that gives back a level it never kept: the program's assertion stops it, and replay
+    // names the answer the spec does not allow.
+    let trace = dir.join("LIE.jsonl");
+    let _ = std::fs::remove_file(&trace);
+    let ran = Command::new(&host).env("LIE", "1").env("DANGER_EFFECT_TRACE", &trace).output().unwrap();
+    assert!(!ran.status.success());
+    let out = start::danger().args(["replay"]).arg(fixture("rich.dg")).arg("--trace").arg(&trace).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    // Whichever client asks first, the level it reads is 7 past the one it gave.
+    assert!(said.contains(r#"is no answer `Catalog.get` allows"#) && (said.contains(r#""level": 8"#) || said.contains(r#""level": 9"#)), "{said}");
+}

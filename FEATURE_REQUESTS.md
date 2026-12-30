@@ -248,9 +248,6 @@ Where one does not hold yet, the gap is a request below.
   anything else is looped over its domain. Done when a bound on an expression of the choice
   (`c + 1 < hi`, `c / 2 == h`) and a `!=` that leaves a small domain narrow it too, and when a range
   domain of a non-integer type (`char`) is cut by bounds.
-- **Effects of richer types.** An effect's arguments and result are integers, bools, arrays and tuples
-  (the C ABI the host links). Done when a `String`, struct or `Result` crosses it, in the same wire form
-  as `STEM_post`.
 - **A reply to the host.** `STEM_post` sends to a process; nothing returns. Done when a
   `STEM_call(pid, msg, len, &reply)` blocks until the process replies, and returns -3 at once and
   wakes every blocked caller on a cancel.
