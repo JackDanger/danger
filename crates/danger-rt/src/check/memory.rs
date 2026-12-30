@@ -14,6 +14,7 @@ pub(super) fn has_room_for(more: u64) -> bool {
 
 /// Has the allocator give blocks larger than this back as soon as they are freed. The tables of the tree are made
 /// anew as they grow, by any thread, and glibc would keep the old ones for the thread that made them.
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(unused_variables))]
 pub fn give_back_blocks_over(bytes: std::ffi::c_int) {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
