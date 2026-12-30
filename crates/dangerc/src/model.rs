@@ -736,6 +736,11 @@ fn boundary_liveness(blocks: &[Block], hoisted: &[Hoisted]) -> Vec<Vec<usize>> {
         }
     };
 
+    let read = |tokens: &[Token], use_set: &mut BTreeSet<usize>, def_set: &BTreeSet<usize>| {
+        let named = tokens.iter().flat_map(Token::names).filter_map(|name| name_to_idx.get(name));
+        use_set.extend(named.filter(|idx| !def_set.contains(idx)));
+    };
+
     let add_reads = |text: &str, use_set: &mut BTreeSet<usize>, def_set: &BTreeSet<usize>| {
         if text.trim().is_empty() {
             return;
@@ -744,15 +749,7 @@ fn boundary_liveness(blocks: &[Block], hoisted: &[Hoisted]) -> Vec<Vec<usize>> {
             mark_all_used(use_set, def_set);
             return;
         };
-        for t in &tokens {
-            if t.is_ident() {
-                if let Some(&idx) = name_to_idx.get(t.text.as_str()) {
-                    if !def_set.contains(&idx) {
-                        use_set.insert(idx);
-                    }
-                }
-            }
-        }
+        read(&tokens, use_set, def_set);
     };
 
     let process_stmts = |text: &str, allow_def: bool, protected: &BTreeSet<String>, use_set: &mut BTreeSet<usize>, def_set: &mut BTreeSet<usize>| {
@@ -790,28 +787,12 @@ fn boundary_liveness(blocks: &[Block], hoisted: &[Hoisted]) -> Vec<Vec<usize>> {
                 && !st[2..].iter().any(|t| t.is("break") || t.is("return"));
             if is_plain_assign {
                 if let Some(&lhs_idx) = name_to_idx.get(st[0].text.as_str()) {
-                    for t in &st[2..] {
-                        if t.is_ident() {
-                            if let Some(&idx) = name_to_idx.get(t.text.as_str()) {
-                                if !def_set.contains(&idx) {
-                                    use_set.insert(idx);
-                                }
-                            }
-                        }
-                    }
+                    read(&st[2..], use_set, def_set);
                     def_set.insert(lhs_idx);
                     continue;
                 }
             }
-            for t in st {
-                if t.is_ident() {
-                    if let Some(&idx) = name_to_idx.get(t.text.as_str()) {
-                        if !def_set.contains(&idx) {
-                            use_set.insert(idx);
-                        }
-                    }
-                }
-            }
+            read(st, use_set, def_set);
         }
     };
 

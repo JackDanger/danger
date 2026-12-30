@@ -2036,3 +2036,16 @@ invariant ok: b == 0 || b == a;
     let (code_cross, _, out_cross) = run_local_check("dead_local_cross", cross_step);
     assert_eq!(code_cross, 0, "cross-step local model should pass:\n{out_cross}");
 }
+
+/// A string names variables in braces, and what it prints may be stored.
+#[test]
+fn a_local_that_only_a_string_reads_is_kept() {
+    for (k, text) in [r#"format!("{x}")"#, r#"format!("{:>x$}", 7).len().to_string()"#].iter().enumerate() {
+        let source = format!(
+            "shared total: u64 = 0;\nshared seen: u64 = 0;\nproc a {{\n    let x: usize = choose(1..4);\n    let t: u64 = load total;\n    store total = t + 1;\n    let text: String = {text};\n    store seen = text.parse::<u64>().unwrap();\n}}\ninvariant small: seen < 3;\n"
+        );
+        let (code, _, out) = run_local_check(&format!("read_by_a_string_{k}"), &source);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("INVARIANT VIOLATED: `small`"), "{out}");
+    }
+}

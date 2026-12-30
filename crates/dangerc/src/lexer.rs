@@ -25,6 +25,12 @@ impl Token {
     pub fn is_ident(&self) -> bool {
         self.kind == Kind::Ident
     }
+
+    /// The names that it may read: its own, or those in a string, where `{x:>w$}` reads two variables.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let text = if self.is_ident() || self.kind == Kind::Literal && self.text.contains('{') { self.text.as_str() } else { "" };
+        text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|name| !name.is_empty())
+    }
 }
 
 const PUNCTS: &[&str] = &[

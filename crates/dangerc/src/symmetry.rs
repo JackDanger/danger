@@ -147,7 +147,7 @@ fn set<'a>(program: &'a Program, infos: &'a [ProcInfo], eliminated: &'a [BTreeSe
     let printed = messages(&tokens);
     for (at, token) in tokens.iter().enumerate() {
         if token.kind == Kind::Literal {
-            let names_it = [index.as_str(), "me", "__me", "__L", "__g"].iter().any(|name| token.text.contains(&format!("{{{name}")));
+            let names_it = [index.as_str(), "me", "__me", "__L", "__g"].iter().any(|name| token.names().any(|read| read == *name));
             if names_it && !printed.contains(&at) {
                 return None;
             }

@@ -96,8 +96,9 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     )?;
     if let Some(race) = Race::from_trace(&trace) {
         println!(
-            "\n  {warn}× FAIL{reset}  racy      {warn}{} of 4{reset}   1 increment lost",
-            race.count
+            "\n  {warn}× FAIL{reset}  racy      {warn}{} of 4{reset}   {} lost",
+            race.count,
+            if race.count == 3 { "1 increment" } else { "2 increments" }
         );
         excerpt(&source.text, racy, accent, reset);
         println!("\n  {bold}Counterexample{reset}  ·  four steps from the checker’s trace\n");
@@ -204,7 +205,7 @@ impl Race {
                     ("read", count, false)
                 } else if stmt.ends_with("store count = seen + 1;") {
                     let value = slot.take()? + 1;
-                    let stale = count == value;
+                    let stale = count >= value;
                     count = value;
                     ("write", value, stale)
                 } else {
@@ -226,14 +227,14 @@ impl Race {
                 stale,
             });
         }
-        if events.len() != 8 || count != 3 {
+        if events.len() != 8 || count > 3 {
             return None;
         }
         let read = events.iter().find(|e| e.stale)?.value - 1;
         events.retain(|e| {
             (e.verb == "read" && e.value == read) || (e.verb == "write" && e.value == read + 1)
         });
-        (events.len() == 4).then_some(Self {
+        (events.len() == 4 && count >= 2).then_some(Self {
             events,
             read,
             count,

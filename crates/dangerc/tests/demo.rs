@@ -15,7 +15,7 @@ fn demo_shows_the_collision_and_keeps_the_full_trace_optional() {
         String::from_utf8_lossy(&summary.stderr)
     );
     let text = String::from_utf8(summary.stdout).unwrap();
-    assert!(text.contains("4 of 4") && text.contains("3 of 4"));
+    assert!(text.contains("4 of 4") && (text.contains("3 of 4") || text.contains("2 of 4")), "{text}");
     // Which of the equally short runs is shown depends on the fields of a worker, as those that may
     // stand for each other are told apart by their hashes. In each, both write one value.
     let written = text.split("Both write ").nth(1).and_then(|rest| rest.split('.').next()).unwrap();

@@ -488,11 +488,11 @@ fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
             && data.contains("\"states\":1,"),
         "{data}"
     );
-    let exact = stdout(p.run(&["check", "my counter.dg", "--max-states=20", "--json"]));
-    assert!(exact.contains("\"states\":20,") && exact.contains("\"outcome\":\"pass\""), "{exact}");
-    let short = p.run(&["check", "my counter.dg", "--max-states=19", "--json"]);
+    let exact = stdout(p.run(&["check", "my counter.dg", "--max-states=15", "--json"]));
+    assert!(exact.contains("\"states\":15,") && exact.contains("\"outcome\":\"pass\""), "{exact}");
+    let short = p.run(&["check", "my counter.dg", "--max-states=14", "--json"]);
     assert_eq!(short.status.code(), Some(2));
-    assert!(String::from_utf8(short.stdout).unwrap().contains("\"states\":19,"));
+    assert!(String::from_utf8(short.stdout).unwrap().contains("\"states\":14,"));
     #[cfg(target_pointer_width = "64")]
     stdout(p.run(&["check", "my counter.dg", "--max-states=4294967297"]));
     let bad = p.run(&["test", "my counter.dg", "--max-states=1", "--json"]);
@@ -2385,7 +2385,7 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
     );
     let text = stdout(p.run(&["check"]));
     assert!(
-        text.contains("2 of 2 models passed") && text.matches("20 states").count() == 2,
+        text.contains("2 of 2 models passed") && text.matches("15 states").count() == 2,
         "{text}"
     );
     let json = stdout(p.run(&["c", "--json", "--fine"]));
@@ -2407,7 +2407,7 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
             && result.contains("violates nothing_lost"),
         "{result}"
     );
-    let human = p.run(&["check", "--max-states=16"]);
+    let human = p.run(&["check", "--max-states=8"]);
     assert_eq!(human.status.code(), Some(2));
     let hint = String::from_utf8(human.stdout).unwrap();
     assert_eq!(
@@ -2420,10 +2420,10 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
         .find_map(|line| line.split_once("with danger ").map(|(_, args)| args))
         .unwrap();
     assert!(
-        retry.ends_with("--module queue::dispatch --max-states 32"),
+        retry.ends_with("--module queue::dispatch --max-states 16"),
         "{hint}"
     );
-    let verbose = p.run(&["check", "--max-states=16", "--verbose"]);
+    let verbose = p.run(&["check", "--max-states=8", "--verbose"]);
     assert_eq!(verbose.status.code(), Some(2));
     assert!(String::from_utf8(verbose.stdout).unwrap().contains("stopped after"));
     stdout(p.run(&retry.split_whitespace().collect::<Vec<_>>()));

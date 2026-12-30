@@ -57,7 +57,7 @@ fn kept_in(stmts: &[Stmt], name: &str, mut declared: bool) -> bool {
             StmtKind::Receive { arms, .. } => arms.iter().any(|a| a.from.as_deref().is_some_and(is)),
             _ => false,
         };
-        let used = set || s.tokens().into_iter().flatten().any(|t| t.is(name));
+        let used = set || s.tokens().into_iter().flatten().any(|t| t.names().any(is));
         if used && !declared {
             return false;
         }
@@ -104,7 +104,7 @@ pub fn claimed(program: &Program, constraints: &[Tokens]) -> BTreeSet<String> {
         all.extend(property.formula.parts());
     }
     all.extend(program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e)));
-    all.into_iter().flatten().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect()
+    all.into_iter().flatten().flat_map(|t| t.names()).map(str::to_owned).collect()
 }
 
 #[cfg(test)]
@@ -124,5 +124,6 @@ mod tests {
         assert_eq!(of("for i in 0..2u8 { store s = i; } for i in 0..3u8 { store s = i; }"), ["i"]);
         assert_eq!(of("loop { let told: u8 = load s; let r: u8 = load s; if r == told { break; } }"), ["r"]);
         assert_eq!(of("{ let v: u8 = load s; } store s = v;"), [] as [&str; 0]);
+        assert_eq!(of("{ let v: u8 = load s; } store s = format!(\"{v}\").len() as u8;"), [] as [&str; 0]);
     }
 }
