@@ -562,13 +562,13 @@ fn compare_expectations(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VarType {
+enum ScalarType {
     Bool,
     Unsigned(u32),
     Signed(u32),
 }
 
-impl VarType {
+impl ScalarType {
     fn parse(ty: &str) -> Option<Self> {
         match ty.trim() {
             "bool" => Some(Self::Bool),
@@ -588,6 +588,17 @@ impl VarType {
         matches!(self, Self::Bool)
     }
 
+    fn is_signed(self) -> bool {
+        matches!(self, Self::Signed(_))
+    }
+
+    fn bits(self) -> u32 {
+        match self {
+            Self::Bool => 1,
+            Self::Unsigned(b) | Self::Signed(b) => b,
+        }
+    }
+
     fn bounds(self) -> Option<(i128, i128)> {
         match self {
             Self::Bool => None,
@@ -602,6 +613,45 @@ impl VarType {
             }
         }
     }
+
+    fn smt_bv_sort(self) -> String {
+        match self {
+            Self::Bool => "Bool".to_owned(),
+            Self::Unsigned(b) | Self::Signed(b) => format!("(_ BitVec {b})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VarType {
+    Scalar(ScalarType),
+    Array { elem: ScalarType, len: Option<u64> },
+}
+
+fn parse_array_len(tokens: &[Token], params: &[crate::ast::Param]) -> Option<u64> {
+    if let [tok] = tokens {
+        if tok.kind == Kind::Literal {
+            return parse_int_literal(&tok.text).and_then(|(v, _)| u64::try_from(v).ok());
+        }
+        if let Some(p) = params.iter().find(|p| p.name == tok.text) {
+            return parse_array_len(&p.value, &[]);
+        }
+    }
+    None
+}
+
+fn parse_var_type(tokens: &[Token], params: &[crate::ast::Param]) -> Option<VarType> {
+    if let [open, inner @ .., close] = tokens {
+        if open.is("[") && close.is("]") {
+            let parts = crate::sugar::split_top(inner, ";");
+            if let [elem_toks, len_toks] = parts.as_slice() {
+                let elem = ScalarType::parse(&crate::lexer::render(elem_toks))?;
+                return Some(VarType::Array { elem, len: parse_array_len(len_toks, params) });
+            }
+            return None;
+        }
+    }
+    ScalarType::parse(&crate::lexer::render(tokens)).map(VarType::Scalar)
 }
 
 fn smt_int(v: i128) -> String {
@@ -615,26 +665,34 @@ fn smt_int(v: i128) -> String {
 fn collect_env(program: &Program, spec: Option<&Spec>) -> BTreeMap<String, VarType> {
     let mut env = BTreeMap::new();
     for p in &program.params {
-        if let Some(vt) = VarType::parse(&crate::lexer::render(&p.ty)) {
-            env.insert(p.name.clone(), vt);
+        if let Some(vt) = ScalarType::parse(&crate::lexer::render(&p.ty)) {
+            env.insert(p.name.clone(), VarType::Scalar(vt));
         }
     }
     if let Some(s) = spec {
         for v in &s.vars {
-            if let Some(vt) = VarType::parse(&crate::lexer::render(&v.ty)) {
+            if let Some(vt) = parse_var_type(&v.ty, &program.params) {
                 env.insert(v.name.clone(), vt);
             }
         }
     } else {
         for s in &program.shared {
-            if let SharedKind::Atomic { prim } = &s.kind {
-                if let Some(vt) = VarType::parse(prim) {
-                    env.insert(s.name.clone(), vt);
+            match &s.kind {
+                SharedKind::Atomic { prim } => {
+                    if let Some(vt) = ScalarType::parse(prim) {
+                        env.insert(s.name.clone(), VarType::Scalar(vt));
+                    }
                 }
+                SharedKind::AtomicArray { prim, len } => {
+                    if let Some(elem) = ScalarType::parse(prim) {
+                        env.insert(s.name.clone(), VarType::Array { elem, len: parse_array_len(len, &program.params) });
+                    }
+                }
+                SharedKind::Mutex { .. } => {}
             }
         }
         for a in &program.auxes {
-            if let Some(vt) = VarType::parse(&crate::lexer::render(&a.ty)) {
+            if let Some(vt) = parse_var_type(&a.ty, &program.params) {
                 env.insert(a.name.clone(), vt);
             }
         }
@@ -644,7 +702,7 @@ fn collect_env(program: &Program, spec: Option<&Spec>) -> BTreeMap<String, VarTy
 
 struct SmtExpr {
     smt: String,
-    ty: Option<VarType>, // None = untyped integer literal
+    ty: Option<ScalarType>,
     is_bool: bool,
 }
 
@@ -686,7 +744,7 @@ impl<'a> ExprParser<'a> {
             if !lhs.is_bool || !rhs.is_bool {
                 return None;
             }
-            lhs = SmtExpr { smt: format!("(or {} {})", lhs.smt, rhs.smt), ty: Some(VarType::Bool), is_bool: true };
+            lhs = SmtExpr { smt: format!("(or {} {})", lhs.smt, rhs.smt), ty: Some(ScalarType::Bool), is_bool: true };
         }
         Some(lhs)
     }
@@ -698,7 +756,7 @@ impl<'a> ExprParser<'a> {
             if !lhs.is_bool || !rhs.is_bool {
                 return None;
             }
-            lhs = SmtExpr { smt: format!("(and {} {})", lhs.smt, rhs.smt), ty: Some(VarType::Bool), is_bool: true };
+            lhs = SmtExpr { smt: format!("(and {} {})", lhs.smt, rhs.smt), ty: Some(ScalarType::Bool), is_bool: true };
         }
         Some(lhs)
     }
@@ -725,7 +783,7 @@ impl<'a> ExprParser<'a> {
             "<" | "<=" | ">" | ">=" => format!("({op} {} {})", lhs.smt, rhs.smt),
             _ => return None,
         };
-        Some(SmtExpr { smt, ty: Some(VarType::Bool), is_bool: true })
+        Some(SmtExpr { smt, ty: Some(ScalarType::Bool), is_bool: true })
     }
 
     fn parse_add(&mut self) -> Option<SmtExpr> {
@@ -738,7 +796,7 @@ impl<'a> ExprParser<'a> {
             }
             let ty = combine_int_types(lhs.ty, rhs.ty)?;
             let smt = format!("({op} {} {})", lhs.smt, rhs.smt);
-            if let Some((min, max)) = ty.and_then(VarType::bounds) {
+            if let Some((min, max)) = ty.and_then(ScalarType::bounds) {
                 self.guards.push(format!("(and (>= {smt} {}) (<= {smt} {}))", smt_int(min), smt_int(max)));
             }
             lhs = SmtExpr { smt, ty, is_bool: false };
@@ -756,7 +814,7 @@ impl<'a> ExprParser<'a> {
             let ty = combine_int_types(lhs.ty, rhs.ty)?;
             let smt = format!("(* {} {})", lhs.smt, rhs.smt);
             self.nonlinear = true;
-            if let Some((min, max)) = ty.and_then(VarType::bounds) {
+            if let Some((min, max)) = ty.and_then(ScalarType::bounds) {
                 self.guards.push(format!("(and (>= {smt} {}) (<= {smt} {}))", smt_int(min), smt_int(max)));
             }
             lhs = SmtExpr { smt, ty, is_bool: false };
@@ -770,7 +828,7 @@ impl<'a> ExprParser<'a> {
             if !inner.is_bool {
                 return None;
             }
-            return Some(SmtExpr { smt: format!("(not {})", inner.smt), ty: Some(VarType::Bool), is_bool: true });
+            return Some(SmtExpr { smt: format!("(not {})", inner.smt), ty: Some(ScalarType::Bool), is_bool: true });
         }
         if self.eat("-") {
             let inner = self.parse_unary()?;
@@ -778,7 +836,7 @@ impl<'a> ExprParser<'a> {
                 return None;
             }
             let smt = format!("(- {})", inner.smt);
-            if let Some((min, max)) = inner.ty.and_then(VarType::bounds) {
+            if let Some((min, max)) = inner.ty.and_then(ScalarType::bounds) {
                 self.guards.push(format!("(and (>= {smt} {}) (<= {smt} {}))", smt_int(min), smt_int(max)));
             }
             return Some(SmtExpr { smt, ty: inner.ty, is_bool: false });
@@ -799,10 +857,12 @@ impl<'a> ExprParser<'a> {
             Kind::Ident => {
                 self.pos += 1;
                 match tok.text.as_str() {
-                    "true" => Some(SmtExpr { smt: "true".to_owned(), ty: Some(VarType::Bool), is_bool: true }),
-                    "false" => Some(SmtExpr { smt: "false".to_owned(), ty: Some(VarType::Bool), is_bool: true }),
+                    "true" => Some(SmtExpr { smt: "true".to_owned(), ty: Some(ScalarType::Bool), is_bool: true }),
+                    "false" => Some(SmtExpr { smt: "false".to_owned(), ty: Some(ScalarType::Bool), is_bool: true }),
                     name => {
-                        let &vt = self.env.get(name)?;
+                        let VarType::Scalar(vt) = *self.env.get(name)? else {
+                            return None;
+                        };
                         self.used.insert(name.to_owned());
                         Some(SmtExpr { smt: name.to_owned(), ty: Some(vt), is_bool: vt.is_bool() })
                     }
@@ -818,7 +878,7 @@ impl<'a> ExprParser<'a> {
     }
 }
 
-fn combine_int_types(a: Option<VarType>, b: Option<VarType>) -> Option<Option<VarType>> {
+fn combine_int_types(a: Option<ScalarType>, b: Option<ScalarType>) -> Option<Option<ScalarType>> {
     match (a, b) {
         (Some(ta), Some(tb)) if ta == tb => Some(Some(ta)),
         (Some(_), Some(_)) => None,
@@ -827,19 +887,19 @@ fn combine_int_types(a: Option<VarType>, b: Option<VarType>) -> Option<Option<Va
     }
 }
 
-fn parse_int_literal(raw: &str) -> Option<(i128, Option<VarType>)> {
+fn parse_int_literal(raw: &str) -> Option<(i128, Option<ScalarType>)> {
     let clean = raw.replace('_', "");
     let suffixes = [
-        ("u8", VarType::Unsigned(8)),
-        ("u16", VarType::Unsigned(16)),
-        ("u32", VarType::Unsigned(32)),
-        ("u64", VarType::Unsigned(64)),
-        ("usize", VarType::Unsigned(64)),
-        ("i8", VarType::Signed(8)),
-        ("i16", VarType::Signed(16)),
-        ("i32", VarType::Signed(32)),
-        ("i64", VarType::Signed(64)),
-        ("isize", VarType::Signed(64)),
+        ("u8", ScalarType::Unsigned(8)),
+        ("u16", ScalarType::Unsigned(16)),
+        ("u32", ScalarType::Unsigned(32)),
+        ("u64", ScalarType::Unsigned(64)),
+        ("usize", ScalarType::Unsigned(64)),
+        ("i8", ScalarType::Signed(8)),
+        ("i16", ScalarType::Signed(16)),
+        ("i32", ScalarType::Signed(32)),
+        ("i64", ScalarType::Signed(64)),
+        ("isize", ScalarType::Signed(64)),
     ];
     let (digits, ty) = suffixes
         .iter()
@@ -855,9 +915,379 @@ fn parse_int_literal(raw: &str) -> Option<(i128, Option<VarType>)> {
     Some((val, ty))
 }
 
+fn needs_bv(tokens: &[Token], env: &BTreeMap<String, VarType>) -> bool {
+    tokens.iter().any(|t| {
+        matches!(t.text.as_str(), "&" | "|" | "^" | "<<" | ">>" | "/" | "%" | "[" | "]" | "as")
+            || matches!(env.get(&t.text), Some(VarType::Array { .. }))
+    })
+}
+
+fn bv_lit(bits: u32, v: i128) -> Option<String> {
+    let max_u = if bits >= 64 { u64::MAX as i128 } else { (1i128 << bits) - 1 };
+    let min_s = -(1i128 << (bits - 1));
+    if v < min_s || v > max_u {
+        return None;
+    }
+    let raw = if v < 0 {
+        if bits == 64 { (v as i64) as u64 as u128 } else { (1u128 << bits) - v.unsigned_abs() }
+    } else {
+        v as u128
+    };
+    Some(format!("(_ bv{raw} {bits})"))
+}
+
+fn bv_resize(expr: &str, from: ScalarType, to: ScalarType) -> String {
+    let (fw, tw) = (from.bits(), to.bits());
+    if fw == tw {
+        expr.to_owned()
+    } else if tw < fw {
+        format!("((_ extract {} 0) {expr})", tw - 1)
+    } else if from.is_signed() {
+        format!("((_ sign_extend {}) {expr})", tw - fw)
+    } else {
+        format!("((_ zero_extend {}) {expr})", tw - fw)
+    }
+}
+
+#[derive(Clone)]
+enum BvExpr {
+    Bool(String),
+    Int { smt: String, ty: Option<ScalarType>, lit: Option<i128> },
+}
+
+struct BvExprParser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+    env: &'a BTreeMap<String, VarType>,
+    used: BTreeSet<String>,
+    used_array: bool,
+    guards: Vec<String>,
+}
+
+impl<'a> BvExprParser<'a> {
+    fn peek(&self) -> Option<&'a Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn eat(&mut self, text: &str) -> bool {
+        if self.peek().is_some_and(|t| t.text == text) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unify_ints(&self, a: &BvExpr, b: &BvExpr) -> Option<(String, String, ScalarType)> {
+        let (BvExpr::Int { smt: sa, ty: ta, lit: la }, BvExpr::Int { smt: sb, ty: tb, lit: lb }) = (a, b) else {
+            return None;
+        };
+        let ty = match (*ta, *tb) {
+            (Some(x), Some(y)) if x == y => x,
+            (Some(_), Some(_)) => return None,
+            (Some(x), None) | (None, Some(x)) => x,
+            (None, None) => ScalarType::Unsigned(64),
+        };
+        let sa = if ta.is_none() { bv_lit(ty.bits(), (*la)?)? } else { sa.clone() };
+        let sb = if tb.is_none() { bv_lit(ty.bits(), (*lb)?)? } else { sb.clone() };
+        Some((sa, sb, ty))
+    }
+
+    fn parse_bool_expr(&mut self) -> Option<String> {
+        match self.parse_or()? {
+            BvExpr::Bool(s) if self.pos == self.tokens.len() => Some(s),
+            _ => None,
+        }
+    }
+
+    fn parse_or(&mut self) -> Option<BvExpr> {
+        let mut lhs = self.parse_and()?;
+        while self.eat("||") {
+            let (BvExpr::Bool(a), BvExpr::Bool(b)) = (lhs, self.parse_and()?) else { return None };
+            lhs = BvExpr::Bool(format!("(or {a} {b})"));
+        }
+        Some(lhs)
+    }
+
+    fn parse_and(&mut self) -> Option<BvExpr> {
+        let mut lhs = self.parse_bitor()?;
+        while self.eat("&&") {
+            let (BvExpr::Bool(a), BvExpr::Bool(b)) = (lhs, self.parse_bitor()?) else { return None };
+            lhs = BvExpr::Bool(format!("(and {a} {b})"));
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitor(&mut self) -> Option<BvExpr> {
+        let mut lhs = self.parse_bitxor()?;
+        while self.eat("|") {
+            let rhs = self.parse_bitxor()?;
+            let (a, b, ty) = self.unify_ints(&lhs, &rhs)?;
+            lhs = BvExpr::Int { smt: format!("(bvor {a} {b})"), ty: Some(ty), lit: None };
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Option<BvExpr> {
+        let mut lhs = self.parse_bitand()?;
+        while self.eat("^") {
+            let rhs = self.parse_bitand()?;
+            let (a, b, ty) = self.unify_ints(&lhs, &rhs)?;
+            lhs = BvExpr::Int { smt: format!("(bvxor {a} {b})"), ty: Some(ty), lit: None };
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Option<BvExpr> {
+        let mut lhs = self.parse_cmp()?;
+        while self.eat("&") {
+            let rhs = self.parse_cmp()?;
+            let (a, b, ty) = self.unify_ints(&lhs, &rhs)?;
+            lhs = BvExpr::Int { smt: format!("(bvand {a} {b})"), ty: Some(ty), lit: None };
+        }
+        Some(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> Option<BvExpr> {
+        let lhs = self.parse_shift()?;
+        let op = match self.peek().map(|t| t.text.as_str()) {
+            Some(op @ ("==" | "!=" | "<" | "<=" | ">" | ">=")) => {
+                self.pos += 1;
+                op
+            }
+            _ => return Some(lhs),
+        };
+        let rhs = self.parse_shift()?;
+        if let (BvExpr::Bool(a), BvExpr::Bool(b)) = (&lhs, &rhs) {
+            return match op {
+                "==" => Some(BvExpr::Bool(format!("(= {a} {b})"))),
+                "!=" => Some(BvExpr::Bool(format!("(distinct {a} {b})"))),
+                _ => None,
+            };
+        }
+        let (a, b, ty) = self.unify_ints(&lhs, &rhs)?;
+        let smt = match (op, ty.is_signed()) {
+            ("==", _) => format!("(= {a} {b})"),
+            ("!=", _) => format!("(distinct {a} {b})"),
+            ("<", false) => format!("(bvult {a} {b})"),
+            ("<=", false) => format!("(bvule {a} {b})"),
+            (">", false) => format!("(bvugt {a} {b})"),
+            (">=", false) => format!("(bvuge {a} {b})"),
+            ("<", true) => format!("(bvslt {a} {b})"),
+            ("<=", true) => format!("(bvsle {a} {b})"),
+            (">", true) => format!("(bvsgt {a} {b})"),
+            (">=", true) => format!("(bvsge {a} {b})"),
+            _ => return None,
+        };
+        Some(BvExpr::Bool(smt))
+    }
+
+    fn parse_shift(&mut self) -> Option<BvExpr> {
+        let mut lhs = self.parse_add()?;
+        while let Some(op @ ("<<" | ">>")) = self.peek().map(|t| t.text.as_str()) {
+            self.pos += 1;
+            let rhs = self.parse_add()?;
+            let BvExpr::Int { smt: la, ty: lt, lit: ll } = lhs else { return None };
+            let BvExpr::Int { smt: ra, ty: rt, lit: rl } = rhs else { return None };
+            let ty = lt.unwrap_or(ScalarType::Unsigned(64));
+            let w = ty.bits();
+            let a = if lt.is_none() { bv_lit(w, ll?)? } else { la };
+            let rty = rt.unwrap_or(ScalarType::Unsigned(64));
+            let r_raw = if rt.is_none() { bv_lit(rty.bits(), rl?)? } else { ra };
+            let b = bv_resize(&r_raw, rty, ty);
+            self.guards.push(format!("(bvult {b} (_ bv{w} {w}))"));
+            let smt = match (op, ty.is_signed()) {
+                ("<<", _) => format!("(bvshl {a} {b})"),
+                (">>", false) => format!("(bvlshr {a} {b})"),
+                (">>", true) => format!("(bvashr {a} {b})"),
+                _ => return None,
+            };
+            lhs = BvExpr::Int { smt, ty: Some(ty), lit: None };
+        }
+        Some(lhs)
+    }
+
+    fn parse_add(&mut self) -> Option<BvExpr> {
+        let mut lhs = self.parse_mul()?;
+        while let Some(op @ ("+" | "-")) = self.peek().map(|t| t.text.as_str()) {
+            self.pos += 1;
+            let rhs = self.parse_mul()?;
+            let (a, b, ty) = self.unify_ints(&lhs, &rhs)?;
+            let bv_op = if op == "+" { "bvadd" } else { "bvsub" };
+            let ext = if ty.is_signed() { "sign_extend" } else { "zero_extend" };
+            let res = format!("({bv_op} {a} {b})");
+            let wide = format!("({bv_op} ((_ {ext} 1) {a}) ((_ {ext} 1) {b}))");
+            self.guards.push(format!("(= {wide} ((_ {ext} 1) {res}))"));
+            lhs = BvExpr::Int { smt: res, ty: Some(ty), lit: None };
+        }
+        Some(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Option<BvExpr> {
+        let mut lhs = self.parse_unary()?;
+        while let Some(op @ ("*" | "/" | "%")) = self.peek().map(|t| t.text.as_str()) {
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            let (a, b, ty) = self.unify_ints(&lhs, &rhs)?;
+            let w = ty.bits();
+            let smt = match op {
+                "*" => {
+                    let ext = if ty.is_signed() { "sign_extend" } else { "zero_extend" };
+                    let res = format!("(bvmul {a} {b})");
+                    let wide = format!("(bvmul ((_ {ext} {w}) {a}) ((_ {ext} {w}) {b}))");
+                    self.guards.push(format!("(= {wide} ((_ {ext} {w}) {res}))"));
+                    res
+                }
+                "/" | "%" => {
+                    self.guards.push(format!("(distinct {b} (_ bv0 {w}))"));
+                    if ty.is_signed() {
+                        let min_bv = format!("(_ bv{} {w})", 1u128 << (w - 1));
+                        let neg_one = bv_lit(w, -1)?;
+                        self.guards.push(format!("(not (and (= {a} {min_bv}) (= {b} {neg_one})))"));
+                    }
+                    let bv_op = match (op, ty.is_signed()) {
+                        ("/", false) => "bvudiv",
+                        ("/", true) => "bvsdiv",
+                        ("%", false) => "bvurem",
+                        ("%", true) => "bvsrem",
+                        _ => return None,
+                    };
+                    format!("({bv_op} {a} {b})")
+                }
+                _ => return None,
+            };
+            lhs = BvExpr::Int { smt, ty: Some(ty), lit: None };
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<BvExpr> {
+        if self.eat("!") {
+            return match self.parse_unary()? {
+                BvExpr::Bool(s) => Some(BvExpr::Bool(format!("(not {s})"))),
+                BvExpr::Int { smt, ty: Some(ty), .. } => Some(BvExpr::Int { smt: format!("(bvnot {smt})"), ty: Some(ty), lit: None }),
+                BvExpr::Int { lit: Some(v), .. } => Some(BvExpr::Int { smt: bv_lit(64, v)?, ty: None, lit: Some(!v) }),
+                _ => None,
+            };
+        }
+        if self.eat("-") {
+            return match self.parse_unary()? {
+                BvExpr::Int { lit: Some(v), ty, .. } => {
+                    let nv = v.checked_neg()?;
+                    if let Some(t) = ty {
+                        Some(BvExpr::Int { smt: bv_lit(t.bits(), nv)?, ty: Some(t), lit: None })
+                    } else {
+                        Some(BvExpr::Int { smt: String::new(), ty: None, lit: Some(nv) })
+                    }
+                }
+                BvExpr::Int { smt, ty: Some(ty), .. } if ty.is_signed() => {
+                    let w = ty.bits();
+                    self.guards.push(format!("(distinct {smt} (_ bv{} {w}))", 1u128 << (w - 1)));
+                    Some(BvExpr::Int { smt: format!("(bvneg {smt})"), ty: Some(ty), lit: None })
+                }
+                _ => None,
+            };
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Option<BvExpr> {
+        let mut expr = self.parse_primary()?;
+        while self.eat("as") {
+            let tok = self.peek()?;
+            let target = ScalarType::parse(&tok.text)?;
+            self.pos += 1;
+            if target.is_bool() {
+                return None;
+            }
+            expr = match expr {
+                BvExpr::Int { lit: Some(v), ty: None, .. } => {
+                    BvExpr::Int { smt: bv_lit(target.bits(), v)?, ty: Some(target), lit: None }
+                }
+                BvExpr::Int { smt, ty: Some(from), .. } => {
+                    BvExpr::Int { smt: bv_resize(&smt, from, target), ty: Some(target), lit: None }
+                }
+                BvExpr::Bool(b) => {
+                    let one = bv_lit(target.bits(), 1)?;
+                    let zero = bv_lit(target.bits(), 0)?;
+                    BvExpr::Int { smt: format!("(ite {b} {one} {zero})"), ty: Some(target), lit: None }
+                }
+                _ => return None,
+            };
+        }
+        Some(expr)
+    }
+
+    fn parse_primary(&mut self) -> Option<BvExpr> {
+        if self.eat("(") {
+            let inner = self.parse_or()?;
+            if !self.eat(")") {
+                return None;
+            }
+            return Some(inner);
+        }
+        let tok = self.peek()?;
+        match tok.kind {
+            Kind::Ident => {
+                self.pos += 1;
+                match tok.text.as_str() {
+                    "true" => Some(BvExpr::Bool("true".to_owned())),
+                    "false" => Some(BvExpr::Bool("false".to_owned())),
+                    name => match *self.env.get(name)? {
+                        VarType::Scalar(vt) => {
+                            self.used.insert(name.to_owned());
+                            if vt.is_bool() {
+                                Some(BvExpr::Bool(name.to_owned()))
+                            } else {
+                                Some(BvExpr::Int { smt: name.to_owned(), ty: Some(vt), lit: None })
+                            }
+                        }
+                        VarType::Array { elem, len } => {
+                            if !self.eat("[") {
+                                return None;
+                            }
+                            let idx = self.parse_or()?;
+                            if !self.eat("]") {
+                                return None;
+                            }
+                            let idx_bv = match idx {
+                                BvExpr::Int { lit: Some(v), ty: None, .. } => bv_lit(64, v)?,
+                                BvExpr::Int { smt, ty: Some(t), .. } => bv_resize(&smt, t, ScalarType::Unsigned(64)),
+                                _ => return None,
+                            };
+                            if let Some(n) = len {
+                                self.guards.push(format!("(bvult {idx_bv} (_ bv{n} 64))"));
+                            }
+                            self.used.insert(name.to_owned());
+                            self.used_array = true;
+                            let sel = format!("(select {name} {idx_bv})");
+                            if elem.is_bool() {
+                                Some(BvExpr::Bool(sel))
+                            } else {
+                                Some(BvExpr::Int { smt: sel, ty: Some(elem), lit: None })
+                            }
+                        }
+                    },
+                }
+            }
+            Kind::Literal => {
+                self.pos += 1;
+                let (val, ty) = parse_int_literal(&tok.text)?;
+                if let Some(t) = ty {
+                    Some(BvExpr::Int { smt: bv_lit(t.bits(), val)?, ty: Some(t), lit: None })
+                } else {
+                    Some(BvExpr::Int { smt: String::new(), ty: None, lit: Some(val) })
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Checks via Z3 whether `new_expr => old_expr` holds over all values of the model's shared/param
-/// (or spec) scalar state. Returns `true` ONLY when Z3 proves `!(new => old)` is `unsat`.
-/// Strictly sound: any untranslatable expression, type mismatch, or solver unavailability returns `false`.
+/// (or spec) state, using `QF_LIA`/`QF_NIA` for scalar integer claims and `QF_BV`/`QF_ABV` when
+/// bitwise operations, division, casts, or array indexing appear. Strictly sound: returns `true`
+/// ONLY when Z3 proves `!(new => old)` is `unsat`.
 fn implies_via_z3(
     base_prog: &Program,
     curr_prog: &Program,
@@ -867,7 +1297,6 @@ fn implies_via_z3(
 ) -> bool {
     let base_env = collect_env(base_prog, spec.map(|(b, _)| b));
     let curr_env = collect_env(curr_prog, spec.map(|(_, c)| c));
-    // Require any variable present in both baseline and current to have the same type.
     let mut env = BTreeMap::new();
     for (k, &vt) in &curr_env {
         if let Some(&bvt) = base_env.get(k) {
@@ -881,59 +1310,81 @@ fn implies_via_z3(
         env.entry(k.clone()).or_insert(bvt);
     }
 
-    let mut new_parser = ExprParser {
-        tokens: new_expr,
-        pos: 0,
-        env: &env,
-        used: BTreeSet::new(),
-        guards: Vec::new(),
-        nonlinear: false,
-    };
-    let Some(new_smt) = new_parser.parse_bool_expr() else {
-        return false;
-    };
-
-    let mut old_parser = ExprParser {
-        tokens: old_expr,
-        pos: 0,
-        env: &env,
-        used: BTreeSet::new(),
-        guards: Vec::new(),
-        nonlinear: false,
-    };
-    let Some(old_smt) = old_parser.parse_bool_expr() else {
-        return false;
+    let script = if needs_bv(new_expr, &env) || needs_bv(old_expr, &env) {
+        let mut new_p = BvExprParser { tokens: new_expr, pos: 0, env: &env, used: BTreeSet::new(), used_array: false, guards: Vec::new() };
+        let Some(new_smt) = new_p.parse_bool_expr() else { return false };
+        let mut old_p = BvExprParser { tokens: old_expr, pos: 0, env: &env, used: BTreeSet::new(), used_array: false, guards: Vec::new() };
+        let Some(old_smt) = old_p.parse_bool_expr() else { return false };
+        let logic = if new_p.used_array || old_p.used_array { "QF_ABV" } else { "QF_BV" };
+        let mut s = format!("(set-logic {logic})\n");
+        let used: BTreeSet<&String> = new_p.used.iter().chain(&old_p.used).collect();
+        for name in used {
+            match env[name] {
+                VarType::Scalar(vt) => s.push_str(&format!("(declare-const {name} {})\n", vt.smt_bv_sort())),
+                VarType::Array { elem, .. } => s.push_str(&format!("(declare-const {name} (Array (_ BitVec 64) {}))\n", elem.smt_bv_sort())),
+            }
+        }
+        s.push_str(&format!("(assert {new_smt})\n"));
+        for g in &new_p.guards {
+            s.push_str(&format!("(assert {g})\n"));
+        }
+        let old_full = if old_p.guards.is_empty() { old_smt } else { format!("(and {old_smt} {})", old_p.guards.join(" ")) };
+        s.push_str(&format!("(assert (not {old_full}))\n(check-sat)\n"));
+        s
+    } else {
+        let mut new_parser = ExprParser {
+            tokens: new_expr,
+            pos: 0,
+            env: &env,
+            used: BTreeSet::new(),
+            guards: Vec::new(),
+            nonlinear: false,
+        };
+        let Some(new_smt) = new_parser.parse_bool_expr() else {
+            return false;
+        };
+        let mut old_parser = ExprParser {
+            tokens: old_expr,
+            pos: 0,
+            env: &env,
+            used: BTreeSet::new(),
+            guards: Vec::new(),
+            nonlinear: false,
+        };
+        let Some(old_smt) = old_parser.parse_bool_expr() else {
+            return false;
+        };
+        let logic = if new_parser.nonlinear || old_parser.nonlinear { "QF_NIA" } else { "QF_LIA" };
+        let mut s = format!("(set-logic {logic})\n");
+        let used: BTreeSet<&String> = new_parser.used.iter().chain(&old_parser.used).collect();
+        for name in used {
+            let VarType::Scalar(vt) = env[name] else { return false };
+            match vt {
+                ScalarType::Bool => s.push_str(&format!("(declare-const {name} Bool)\n")),
+                _ => {
+                    s.push_str(&format!("(declare-const {name} Int)\n"));
+                    if let Some((min, max)) = vt.bounds() {
+                        s.push_str(&format!("(assert (and (>= {name} {}) (<= {name} {})))\n", smt_int(min), smt_int(max)));
+                    }
+                }
+            }
+        }
+        s.push_str(&format!("(assert {})\n", new_smt.smt));
+        for g in &new_parser.guards {
+            s.push_str(&format!("(assert {g})\n"));
+        }
+        let old_full = if old_parser.guards.is_empty() {
+            old_smt.smt
+        } else {
+            format!("(and {} {})", old_smt.smt, old_parser.guards.join(" "))
+        };
+        s.push_str(&format!("(assert (not {old_full}))\n(check-sat)\n"));
+        s
     };
 
     if crate::formal::z3::prepare().is_err() {
         return false;
     }
-
-    let logic = if new_parser.nonlinear || old_parser.nonlinear { "QF_NIA" } else { "QF_LIA" };
-    let mut script = format!("(set-logic {logic})\n");
-    let used: BTreeSet<&String> = new_parser.used.iter().chain(&old_parser.used).collect();
-    for name in used {
-        let vt = env[name];
-        match vt {
-            VarType::Bool => script.push_str(&format!("(declare-const {name} Bool)\n")),
-            _ => {
-                script.push_str(&format!("(declare-const {name} Int)\n"));
-                if let Some((min, max)) = vt.bounds() {
-                    script.push_str(&format!("(assert (and (>= {name} {}) (<= {name} {})))\n", smt_int(min), smt_int(max)));
-                }
-            }
-        }
-    }
-    script.push_str(&format!("(assert {})\n", new_smt.smt));
-    for g in &new_parser.guards {
-        script.push_str(&format!("(assert {g})\n"));
-    }
-    let old_full = if old_parser.guards.is_empty() {
-        old_smt.smt
-    } else {
-        format!("(and {} {})", old_smt.smt, old_parser.guards.join(" "))
-    };
-    script.push_str(&format!("(assert (not {old_full}))\n(check-sat)\n"));
 
     let Ok(mut child) = crate::formal::z3::command()
         .args(["-in", "-smt2"])
@@ -1202,5 +1653,34 @@ spec Counter {
         let (v_weak, s_weak) = compare_programs_detailed("m.dg", "HEAD", &base, &weaker);
         assert!(s_weak.is_empty());
         assert!(v_weak.iter().any(|v| v.kind == "modified_invariant" && v.id == "Counter.bound"), "{v_weak:?}");
+    }
+
+    #[test]
+    fn bitwise_and_array_semantic_strengthening_and_weakening() {
+        let base_bv = parse_str("shared flags: u8 = 0; shared x: u8 = 0; invariant m: (flags & 1) == 0 && x < 4; proc p {}");
+        let stronger_bv = parse_str("shared flags: u8 = 0; shared x: u8 = 0; invariant m: (flags & 3) == 0 && (x >> 2) == 0; proc p {}");
+        let (v, s) = compare_programs_detailed("m.dg", "HEAD", &base_bv, &stronger_bv);
+        assert!(v.is_empty(), "{v:?}");
+        assert_eq!(s, vec!["m".to_owned()]);
+
+        let base_bv2 = parse_str("shared x: u8 = 0; invariant m: (x & 0xf) < 8; proc p {}");
+        let stronger_bv2 = parse_str("shared x: u8 = 0; invariant m: (x & 0xf) < 4; proc p {}");
+        assert!(compare_programs_detailed("m.dg", "HEAD", &base_bv2, &stronger_bv2).0.is_empty());
+
+        let weaker_bv = parse_str("shared flags: u8 = 0; shared x: u8 = 0; invariant m: (flags & 1) == 0; proc p {}");
+        let strict_bv = parse_str("shared flags: u8 = 0; shared x: u8 = 0; invariant m: (flags & 3) == 0; proc p {}");
+        assert!(!compare_programs_detailed("m.dg", "HEAD", &strict_bv, &weaker_bv).0.is_empty());
+
+        let base_arr = parse_str("shared a: [u8; 4] = [0; 4]; shared i: u8 = 0; invariant bound: a[0] <= 10; invariant dyn: a[i as usize] < 8; invariant mask: (a[0] & 1) == 0; proc p {}");
+        let strong_arr = parse_str("shared a: [u8; 4] = [0; 4]; shared i: u8 = 0; invariant bound: a[0] <= 5 && a[1] <= 5; invariant dyn: a[i as usize] < 4; invariant mask: (a[0] & 3) == 0; proc p {}");
+        let (va, sa) = compare_programs_detailed("m.dg", "HEAD", &base_arr, &strong_arr);
+        assert!(va.is_empty(), "{va:?}");
+        assert_eq!(sa.len(), 3, "{sa:?}");
+
+        let weak_arr = parse_str("shared a: [u8; 4] = [0; 4]; invariant bound: a[1] <= 5; proc p {}");
+        let orig_arr = parse_str("shared a: [u8; 4] = [0; 4]; invariant bound: a[0] <= 5; proc p {}");
+        assert!(!compare_programs_detailed("m.dg", "HEAD", &orig_arr, &weak_arr).0.is_empty());
+        let loose_arr = parse_str("shared a: [u8; 4] = [0; 4]; invariant bound: a[0] <= 10; proc p {}");
+        assert!(!compare_programs_detailed("m.dg", "HEAD", &orig_arr, &loose_arr).0.is_empty());
     }
 }

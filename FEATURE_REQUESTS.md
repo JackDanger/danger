@@ -418,12 +418,6 @@ Where one does not hold yet, the gap is a request below.
   helper facts spent its work limit", after 6-17 s and 22 MB, and they name no site that stays
   open. Done when a spec's built-ins prove from its lemmas, or the report names the step and the
   site that are left.
-- **Ablate `requires` preconditions.** `--receipt FILE` emits
-  tamper-evident `danger-proof-receipt/v1` JSON receipts across `check`, `test`, `audit`, and `prove`
-  (`crates/dangerc/src/cli/receipt.rs`), with an in-crate `verify_receipt` helper; `danger audit`
-  ablates top-level and `spec`-scoped `lemma`s, and `--protect-specs` accepts Z3-proved semantic
-  strengthenings (`new => old`). Done when `danger audit` also ablates `requires` preconditions, and `--protect-specs` handles bitwise
-  and array predicates in semantic strengthening.
 ### Records and lints
 
 - **`use` as a module system: `pub`, `use m::X as Y`, and one copy per program.** `use` now imports
