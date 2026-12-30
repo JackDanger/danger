@@ -3,7 +3,7 @@
  * a mismatch, a partial run or a missing completion line fails the test. */
 #include <stdint.h>
 #include <stddef.h>
-#define COMPLETE "6231519 checks"
+#define COMPLETE "6232063 checks"
 #if defined(__linux__) && defined(__aarch64__)
 // A static executable allows Linux AArch64 testing under QEMU without
 // a cross libc. The only system calls are write and exit.
@@ -78,6 +78,11 @@ extern int32_t sqlite_memcmp_slice(const uint8_t *, size_t, const uint8_t *, siz
 extern int32_t sqlite_ascii_upper_slice(uint8_t *, size_t, const uint8_t *, size_t);
 extern int32_t sqlite_ascii_lower_slice(uint8_t *, size_t, const uint8_t *, size_t);
 extern uint32_t sqlite_pager_cksum_slice(uint32_t, const uint8_t *, size_t);
+extern uint32_t sqlite_btree_cell_offset(const uint8_t *, size_t, size_t);
+extern uint32_t sqlite_btree_mid_index(uint32_t, uint32_t);
+extern uint32_t sqlite_vdbe_int_serial_type(int64_t);
+extern int32_t sqlite_ascii_tolower_byte(uint8_t);
+extern uint32_t sqlite_utf8_lead_len(uint8_t);
 
 #define CHECK(q)                                                                               \
     do {                                                                                       \
@@ -190,7 +195,36 @@ static int exercise(void) {
             }
         }
     }
-    return total == 6231519u ? report() : 114;
+    // Exercise the 5 additional safe contracted B-tree / VDBE / UTF-8 kernels.
+    for (unsigned i = 0; i < 256; ++i) {
+        CHECK(sqlite_ascii_tolower_byte((uint8_t)i) == lower((int)i));
+        uint32_t exp_utf8 = i < 0x80 ? 1u : (i < 0xE0 ? 2u : (i < 0xF0 ? 3u : 4u));
+        CHECK(sqlite_utf8_lead_len((uint8_t)i) == exp_utf8);
+    }
+    const int64_t int_cases[] = {
+        0, 1, -1, 127, -128, 128, -129, 32767, -32768, 32768, -32769,
+        8388607, -8388608, 8388608, -8388609, 2147483647LL, -2147483648LL,
+        2147483648LL, -2147483649LL, 140737488355327LL, -140737488355328LL,
+        140737488355328LL, INT64_MAX, INT64_MIN
+    };
+    const uint32_t int_expect[] = {
+        8, 9, 1, 1, 1, 2, 2, 2, 2, 3, 3,
+        3, 3, 4, 4, 4, 4,
+        5, 5, 5, 5,
+        6, 6, 6
+    };
+    for (size_t i = 0; i < sizeof int_cases / sizeof int_cases[0]; ++i) {
+        CHECK(sqlite_vdbe_int_serial_type(int_cases[i]) == int_expect[i]);
+    }
+    CHECK(sqlite_btree_mid_index(0, 0) == 0);
+    CHECK(sqlite_btree_mid_index(0, 10) == 5);
+    CHECK(sqlite_btree_mid_index(3, 10) == 6);
+    CHECK(sqlite_btree_mid_index(UINT32_MAX - 10, UINT32_MAX) == UINT32_MAX - 5);
+    CHECK(sqlite_btree_cell_offset(a, 0, 0) == 0);
+    CHECK(sqlite_btree_cell_offset(a, 1, 0) == 0);
+    CHECK(sqlite_btree_cell_offset(a, 16, 4) == (((uint32_t)a[4] << 8) | (uint32_t)a[5]));
+    CHECK(sqlite_btree_cell_offset(a, 16, 15) == 0);
+    return total == 6232063u ? report() : 114;
 }
 
 #ifdef STATIC_ARM64

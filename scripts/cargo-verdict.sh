@@ -69,8 +69,7 @@ case $backend in
   *) echo "$usage" >&2; exit 2 ;;
 esac
 case $target in
-  x86_64) ;;
-  aarch64) [ "$backend" = llvm ] || { echo "only --backend llvm targets aarch64" >&2; exit 2; } ;;
+  x86_64|aarch64) ;;
   *) echo "no target $target" >&2; exit 2 ;;
 esac
 
@@ -107,7 +106,7 @@ resolve_clang() {
   done
   echo clang-19
 }
-if [ "$target" = aarch64 ] && [ -z "$check" ]; then
+if [ "$target" = aarch64 ] && [ "$backend" = llvm ] && [ -z "$check" ]; then
   mir_llvm=$(resolve_mir_llvm)
   if ! grep -q 'rattle_aarch64_epoll_ctl_add' "$mir_llvm/runtime/runtime.c"; then
     echo "cargo-verdict: the AArch64 runtime needs the system-call conversions for the x86-64 proof. Update MIR_LLVM on the build host." >&2
@@ -124,7 +123,11 @@ while read -r root; do verdict_logic+=(--logic "$root"); done < "$kit/linux_logi
 
 options=()
 if [[ $target == aarch64 && $("$rattle" --help 2>&1 || true) == *"--target TARGET"* ]]; then
-  options+=(--target aarch64-linux)
+  if [ "$backend" != llvm ] && [ "$(uname -s)" = Darwin ]; then
+    options+=(--target arm64-macos)
+  else
+    options+=(--target aarch64-linux)
+  fi
 fi
 while IFS= read -r word; do [ -z "$word" ] || options+=("${word//@DIR@/$dir}"); done < "$dir/options.txt"
 names=() roots=() below=()

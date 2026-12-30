@@ -15,12 +15,13 @@ from check import require, run
 
 
 KERNELS = {
-    "logest_add_delta", "sqlite_ascii_lower_slice", "sqlite_ascii_upper_slice",
+    "logest_add_delta", "sqlite_ascii_lower_slice", "sqlite_ascii_tolower_byte",
+    "sqlite_ascii_upper_slice", "sqlite_btree_cell_offset", "sqlite_btree_mid_index",
     "sqlite_date_days_of_month", "sqlite_hex_to_int", "sqlite_is_all_zero",
     "sqlite_logest_add", "sqlite_memcmp_slice", "sqlite_pager_cksum_slice",
-    "sqlite_varint_len", "sqlite_vdbe_one_byte_serial_type_len",
-    "sqlite_vdbe_serial_type_len", "sqlite_wal_frame_page", "sqlite_wal_hash",
-    "sqlite_where_range_adjust",
+    "sqlite_utf8_lead_len", "sqlite_varint_len", "sqlite_vdbe_int_serial_type",
+    "sqlite_vdbe_one_byte_serial_type_len", "sqlite_vdbe_serial_type_len",
+    "sqlite_wal_frame_page", "sqlite_wal_hash", "sqlite_where_range_adjust",
 }
 
 
@@ -144,11 +145,22 @@ def exercise(args):
     require(not args.target or args.target == machine, "wrong target")
     inputs = root / "inputs"
     last = f"{int(count)-1}.rtm"
-    for captured, expected in ((last+".contracts.rs", source), (last+".rs", checked),
-                               ("0.pfacts", facts)):
+    for captured, expected in ((last+".contracts.rs", source), (last+".rs", checked)):
         require(digest(inputs / captured) == digest(expected), f"changed {expected}")
+    captured_facts = inputs / "0.pfacts"
+    base_facts_text = facts.read_text()
+    captured_facts_text = captured_facts.read_text()
+    require(captured_facts_text.startswith(base_facts_text), f"changed {facts}")
+    extra_lines = [
+        line for line in captured_facts_text[len(base_facts_text):].splitlines() if line.strip()
+    ]
+    for line in extra_lines:
+        require(
+            line.startswith(("param_range ", "param_nonzero ", "param_pow2 ", "tv_compare ")),
+            f"unexpected extra pfacts line: {line}",
+        )
     mirs = [inputs / f"{i}.rtm" for i in range(int(count))]
-    common = [mirror, "--proof-facts", facts, "--verify-codegen", "--target", machine,
+    common = [mirror, "--proof-facts", captured_facts, "--verify-codegen", "--target", machine,
               "--target-triple", triple, "--target-datalayout", layout]
     emitted = run(*common, "--crate", crate, "--output", direct, *mirs)
     (out / "direct.log").write_text(emitted)

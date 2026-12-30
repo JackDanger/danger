@@ -241,12 +241,21 @@ fn danger_owns_build_help_and_backend_selection() {
             "--target=aarch64",
         ],
     ] {
+        // A native ARM64 --verdict build without a prepared proof kit fails closed
+        // (never silently falls back to --unproved).
         let mut proof = args.clone();
         proof.push("--verdict");
-        let out = build(&proof);
+        let out = start::danger()
+            .current_dir(&dir)
+            .env("RATTLE_PROOFS", dir.join("no-such-kit"))
+            .env("DANGER_TARGET_DIR", dir.join("cache"))
+            .arg("build")
+            .args(&proof)
+            .output()
+            .unwrap();
         assert!(!out.status.success());
         let error = String::from_utf8_lossy(&out.stderr);
-        assert!(error.contains("--verdict on aarch64") && error.contains("--unproved"), "{error}");
+        assert!(error.contains("No matching proof kit") && error.contains("--unproved"), "{error}");
 
         // A native ARM64 build reaches the selected host. Capture the
         // request so this test needs neither a cross compiler nor hardware.

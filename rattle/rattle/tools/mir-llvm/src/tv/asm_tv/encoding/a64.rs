@@ -334,6 +334,7 @@ pub(super) fn encode(i: &Insn) -> Option<u32> {
                 | d
         }
         ("csel", [_, a, b, cc]) => 0x1a80_0000 | rm(b)? | condition(cc)? << 12 | rn(a)? | d,
+        ("csinc", [_, a, b, cc]) => 0x1a80_0400 | rm(b)? | condition(cc)? << 12 | rn(a)? | d,
         ("cset", [_, cc]) => 0x1a9f_07e0 | (condition(cc)? ^ 1) << 12 | d,
         ("rev", [_, a]) => 0x5ac0_0800 | u32::from(width == 64) << 10 | rn(a)? | d,
         ("cneg", [_, a, cc]) => 0x5a80_0400 | rm(a)? | (condition(cc)? ^ 1) << 12 | rn(a)? | d,

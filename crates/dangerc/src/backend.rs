@@ -222,12 +222,6 @@ pub fn supports(backend: Backend, target: Target, verdict: bool) -> Result<(), S
             return Err("a riscv64 build has no --verdict yet; pass --unproved, or build for x86_64 or aarch64".to_string());
         }
     }
-    if verdict && target == Target::Aarch64 && matches!(backend, Backend::Rattle | Backend::RattleO3) {
-        return Err(format!(
-            "the {} back end does not support --verdict on aarch64 yet; use --backend llvm, build for x86_64, or pass --unproved",
-            backend.name()
-        ));
-    }
     Ok(())
 }
 
@@ -292,11 +286,21 @@ impl Build<'_> {
             _ => {
                 let bytes = self.remote_build(edition, false)?.download(false)?;
                 if self.verdict && self.target == Target::Aarch64 {
-                    let validation = crate::arm64_validate::validate_verdict_output(
-                        &bytes,
-                        self.output,
-                        self.machine == Machine::Weak,
-                    )?;
+                    let validation = if matches!(self.backend, Backend::Rattle | Backend::RattleO3) {
+                        let contract = crate::arm64_validate::OrderingContract::verified_rattle_arm64();
+                        crate::arm64_validate::validate_verdict_binary_with_relink(
+                            &bytes,
+                            None,
+                            &contract,
+                            &[],
+                        )?
+                    } else {
+                        crate::arm64_validate::validate_verdict_output(
+                            &bytes,
+                            self.output,
+                            self.machine == Machine::Weak,
+                        )?
+                    };
                     if verbose {
                         eprintln!(
                             "danger: arm64-validate ok ({}, {} instructions, verdict {}, relink={})",
@@ -613,10 +617,15 @@ impl Build<'_> {
         );
         let remote_source = stage_source(&mut script, self.source, self.project_root, name, true)?;
         let crate_dir_flag = if self.project_root.is_some() { " --crate-dir \"$dir/crate\"" } else { "" };
+        let target_flag = if self.target == Target::Aarch64 {
+            format!(" --target {}", self.target.name())
+        } else {
+            String::new()
+        };
         let level = match self.backend {
-            Backend::RattleO3 => " -O3".to_string(),
+            Backend::RattleO3 => format!(" -O3{target_flag}"),
             Backend::Llvm => format!(" --llvm --target {}{cpu}", self.target.name()),
-            _ => String::new(),
+            _ => target_flag,
         };
         let lib = if library { " --lib" } else { "" };
         let mut proof_facts_flags = String::new();

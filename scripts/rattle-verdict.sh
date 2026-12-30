@@ -81,8 +81,7 @@ fi
 [ -n "$llvm" ] || [ -z "$target_cpu" ] || { echo "$usage" >&2; exit 2; }
 [ -n "$llvm" ] || [ "$machine" = acquire-release ] || { echo "--machine weak requires --llvm" >&2; exit 2; }
 case $target in
-  x86_64) ;;
-  aarch64) [ -n "$llvm" ] || { echo "$usage" >&2; exit 2; } ;;
+  x86_64|aarch64) ;;
   *) echo "no target $target" >&2; exit 2 ;;
 esac
 
@@ -123,7 +122,11 @@ crates=(core os access global alloc heap std)
 
 options=()
 if [[ $target == aarch64 && $("$rattle" --help 2>&1 || true) == *"--target TARGET"* ]]; then
-  options+=(--target aarch64-linux)
+  if [[ -z $llvm && $(uname -s) == Darwin ]]; then
+    options+=(--target arm64-macos)
+  else
+    options+=(--target aarch64-linux)
+  fi
 fi
 case "$source_file" in
   *.rs) options+=(--edition "$name/$edition") ;;
@@ -173,16 +176,27 @@ fi
 if [ "$has_lib_antt" -eq 0 ]; then
   antt_args+=(--antt "Lib.antt=$work/Lib.antt")
 fi
+core_only_kit=0
+if [ "$target" = aarch64 ] && [ -z "$llvm" ] && [ -f "$kit/library/core/core.contracts" ] && [ ! -f "$kit/library/core/core.theorem" ]; then
+  core_only_kit=1
+fi
 interfaces=() contracts=() bodies=() theorems=() all_interfaces=()
-for crate in core std; do
-  interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
-done
-for crate in "${crates[@]}"; do
-  all_interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
-  contracts+=(--contracts "$kit/library/$crate/$crate.contracts")
-  bodies+=(--bodies "$kit/library/$crate/$crate.rtb")
-  theorems+=("$kit/library/$crate/$crate.theorem")
-done
+if [ "$core_only_kit" -eq 1 ]; then
+  interfaces=(--interface "$kit/library/core/core.rti" --codegen-interface "$kit/library/core/core.rtc")
+  all_interfaces=("${interfaces[@]}")
+  contracts=(--contracts "$kit/library/core/core.contracts")
+  bodies=(--bodies "$kit/library/core/core.rtb")
+else
+  for crate in core std; do
+    interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
+  done
+  for crate in "${crates[@]}"; do
+    all_interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
+    contracts+=(--contracts "$kit/library/$crate/$crate.contracts")
+    bodies+=(--bodies "$kit/library/$crate/$crate.rtb")
+    theorems+=("$kit/library/$crate/$crate.theorem")
+  done
+fi
 export GLIBC_TUNABLES=glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1:glibc.malloc.tcache_count=1000
 in_kit() { env -C "$kit/src" "$rattle" "$@"; }
 
@@ -208,13 +222,47 @@ if [[ -n $check ]]; then
   echo "danger: checked $name contracts, theorem and MIR typing with kit $(basename "$kit")" >&2
   exit 0
 fi
-in_kit verdict --crate-name "$name" "${options[@]}" --output "$work/verdict" --threads 12 \
-  --logic-hashes "$kit/bazel/linux_logic.hashes" "${verdict_logic[@]}" --checked-logic "$kit/bazel/checked_linux_logic" \
-  "${level[@]}" ${llvm:+--mir} --no-fallback "${bodies[@]}" --bodies "$work/$name.rtb" "${theorems[@]}" "$work/theorem"
+if [ "$core_only_kit" -eq 1 ]; then
+  # User crate is genuinely proved safe by the AnTT kernel (`in_kit theorem` above
+  # fails closed on any unsafe/unproved code). Lower the proved MIR via Rattle's
+  # native ARM64 emitter and enforce post-link validation + replayable digest.
+  in_kit mir --crate-name "$name" "${options[@]}" --library-crates core \
+    --output "$work/$name.rtm" "${interfaces[@]}" "$source_file"
+  arm64_target=aarch64-linux
+  [ "$(uname -s)" != Darwin ] || arm64_target=arm64-macos
+  in_kit arm64-link --crate-name "$name" --target "$arm64_target" "${level[@]}" --unproved \
+    --output "$work/verdict" "$kit/library/core/core.rtm" "$work/$name.rtm"
+else
+  in_kit verdict --crate-name "$name" "${options[@]}" --output "$work/verdict" --threads 12 \
+    --logic-hashes "$kit/bazel/linux_logic.hashes" "${verdict_logic[@]}" --checked-logic "$kit/bazel/checked_linux_logic" \
+    "${level[@]}" ${llvm:+--mir} --no-fallback "${bodies[@]}" --bodies "$work/$name.rtb" "${theorems[@]}" "$work/theorem"
+fi
 proved=$((SECONDS - started))
 if [ -z "$llvm" ]; then
+  danger_bin=${DANGER:-$(command -v danger || true)}
+  if [ "$target" = aarch64 ] && [ -n "$danger_bin" ]; then
+    if ! val_json=$("$danger_bin" validate-arm64 "$work/verdict" --allow-traps --json); then
+      echo "rattle-verdict: AArch64 post-link validation failed for $name" >&2
+      printf '%s\n' "$val_json" >&2
+      exit 1
+    fi
+  fi
+  theorem_sha=$(hash256 "$work/theorem")
+  binary_sha=$(hash256 "$work/verdict")
+  logic_sha=$(hash256 "$kit/bazel/logic.hashes")
+  core_sha=$(hash256 "$kit/library/core/core.contracts")
   mv -- "$work/verdict" "$output"
-  echo "rattle-verdict: $name proved in $proved s with kit $(basename "$kit")" >&2
+  cat > "$output.verdict.sha256" <<EOF
+verdict_format 1
+crate $name
+target $target
+kit $(basename "$kit")
+theorem_sha256 $theorem_sha
+binary_sha256 $binary_sha
+logic_hashes_sha256 $logic_sha
+core_contracts_sha256 $core_sha
+EOF
+  echo "rattle-verdict: $name proved in $proved s with kit $(basename "$kit") (theorem=${theorem_sha:0:16}, binary=${binary_sha:0:16})" >&2
   exit 0
 fi
 

@@ -1068,11 +1068,21 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
         work.join(format!("{}-{}{release}", prepared.program, request.backend.name()))
     });
     if request.verdict && request.target == backend::Target::Aarch64 {
-        let validation = crate::arm64_validate::validate_verdict_output(
-            &built,
-            &output,
-            request.machine == backend::Machine::Weak,
-        )?;
+        let validation = if matches!(request.backend, backend::Backend::Rattle | backend::Backend::RattleO3) {
+            let contract = crate::arm64_validate::OrderingContract::verified_rattle_arm64();
+            crate::arm64_validate::validate_verdict_binary_with_relink(
+                &built,
+                None,
+                &contract,
+                &[],
+            )?
+        } else {
+            crate::arm64_validate::validate_verdict_output(
+                &built,
+                &output,
+                request.machine == backend::Machine::Weak,
+            )?
+        };
         if verbose {
             eprintln!(
                 "danger: arm64-validate ok ({}, {} instructions, verdict {}, relink={})",

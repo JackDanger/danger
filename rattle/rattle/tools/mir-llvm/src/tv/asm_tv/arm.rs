@@ -494,6 +494,16 @@ impl Machine {
                         .ite(&self.arm_operand(yes, bits)?, &self.arm_operand(no, bits)?),
                 )?;
             }
+            ("csinc", [dst, yes, no, cc]) => {
+                let bits = reg(dst)?.1;
+                let inc = self.arm_operand(no, bits)?.add(&lit(bits, 1));
+                self.arm_put(
+                    dst,
+                    self.flags
+                        .condition(cc)?
+                        .ite(&self.arm_operand(yes, bits)?, &inc),
+                )?;
+            }
             ("rev", [dst, src]) => self.arm_put(dst, self.arm_read(src)?.swap_bytes())?,
             ("cneg", [dst, src, cc]) => {
                 let x = self.arm_read(src)?;

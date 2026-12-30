@@ -80,7 +80,7 @@ def exercise(obj, out, runner):
     if image.format != "elf64-x86-64":
         hashes["receipt"] = validate_arm64(obj, exe, relink, symbols, image.darwin)
     result = run(*runner, exe)
-    require(result == "6231519 checks\n", f"caller did not finish: {result!r}")
+    require(result == "6232063 checks\n", f"caller did not finish: {result!r}")
     require(digest(exe) == digest(relink) == hashes["executable"] and digest(source) == hashes["source"]
             and digest(obj) == hashes["object"], "files changed during test")
     with (out / "report.json").open("x") as report:

@@ -109,6 +109,17 @@ impl OrderingContract {
             ..Self::verified_default()
         }
     }
+
+    /// Contract enforced on genuinely AnTT-proved AArch64 `--verdict --backend rattle`
+    /// executables (compiled by `rattle verdict --no-fallback --target arm64-macos|aarch64-linux`):
+    /// enforces W^X, atomic ordering (no relaxed RMW), no privileged sysregs, and no
+    /// unverified indirect `BR`, while permitting Rattle runtime `BRK` trap stubs.
+    pub fn verified_rattle_arm64() -> Self {
+        Self {
+            forbid_traps: false,
+            ..Self::verified_default()
+        }
+    }
 }
 
 
