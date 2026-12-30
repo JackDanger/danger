@@ -1693,9 +1693,9 @@ impl Search<'_, '_> {
     }
 
     /// One whose answers only choose what to look at next. No verdict may rest on them.
-    pub fn guide(&self, alone: Alone) -> Result<Solver, Halt> {
+    pub fn guide(&self) -> Result<Solver, Halt> {
         let mut z3 = self.solver()?;
-        z3.alone = alone;
+        z3.alone = Alone::Any;
         Ok(z3)
     }
 
@@ -1909,7 +1909,7 @@ impl Search<'_, '_> {
                 let workers: Vec<_> = (0..WORKERS.min(check.len()))
                     .map(|_| {
                         scope.spawn(|| {
-                            let mut z3 = if guided { this.guide(Alone::Any) } else { this.solver() }?;
+                            let mut z3 = if guided { this.guide() } else { this.solver() }?;
                             let mut lost = BTreeSet::new();
                             while let Some(slot) = check.get(next.fetch_add(1, Relaxed)) {
                                 let case = slot.map_or(start, |i| &cases_ref[i]);

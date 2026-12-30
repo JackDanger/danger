@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use super::super::eval::Kind;
 use super::super::facts::Fact;
 use super::super::infer::{parts, Case, Search};
-use super::super::solver::{Alone, Halt, Meter, Solver, Verdict};
+use super::super::solver::{Halt, Meter, Solver, Verdict};
 use super::super::term::{Set, Terms, T};
 use super::clause::merged;
 use super::stuck::shrink;
@@ -233,7 +233,7 @@ fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>,
             for (mut need, used) in now.into_iter().zip(used) {
                 let Some(used) = used.flatten() else {
                     let whole: BTreeSet<Item> = (0..kept.pool.len()).filter(|k| kept.alive[*k]).map(Item::Fact).chain(from.iter().copied()).collect();
-                    let used = support(search, &mut search.guide(Alone::Any)?, kept.meter, &need, &whole, &Cost { needed, text })?.unwrap_or_default();
+                    let used = support(search, &mut search.guide()?, kept.meter, &need, &whole, &Cost { needed, text })?.unwrap_or_default();
                     let about = used.iter().find_map(|i| if let Item::Fact(k) = i { (!text.contains_key(i)).then_some(&kept.pool[*k]) } else { None });
                     let claim = wanted.iter().find(|w| need.owner.is_none_or(|o| reached(&needs, BTreeSet::from([**w])).contains(&o)));
                     if let Some(fact) = about {
@@ -380,7 +380,7 @@ fn abreast<J: Sync, O: Send>(search: &Search<'_, '_>, jobs: &[J], each: impl Fn(
     let workers = std::thread::available_parallelism().map_or(1, usize::from).min(ABREAST).min(jobs.len());
     let (next, end) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
     let work = || -> Result<Vec<(usize, O)>, Halt> {
-        let mut z3 = search.guide(Alone::Any)?;
+        let mut z3 = search.guide()?;
         let mut out = Vec::new();
         loop {
             let n = next.fetch_add(1, Relaxed);

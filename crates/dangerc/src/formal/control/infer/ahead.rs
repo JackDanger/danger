@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use super::super::saved::trail;
 use super::super::term::Set;
-use super::super::solver::{Alone, Halt, Meter, Solver, Verdict};
+use super::super::solver::{Halt, Meter, Solver, Verdict};
 use super::ask::{Question, LAST_WAVE};
 use super::{Case, Kind, Say, Search, Site};
 
@@ -85,7 +85,7 @@ impl Search<'_, '_> {
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| -> Result<(), Halt> {
-                    let mut z3 = self.guide(Alone::Any)?;
+                    let mut z3 = self.guide()?;
                     while let Some(errand) = errands.get(next.fetch_add(1, Relaxed)) {
                         self.glance(&mut z3, checked, errand, &failed, &meter)?;
                     }

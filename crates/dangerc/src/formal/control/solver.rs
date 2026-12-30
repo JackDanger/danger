@@ -441,9 +441,6 @@ pub enum Alone {
     Shown,
     /// Any answer: it only chooses what a search looks at next.
     Any,
-    /// Only that there is no counterexample, for a search that learns from them, and learns less from
-    /// others than from those of z3. It too may only choose what to look at next.
-    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -777,8 +774,8 @@ impl Solver {
         (self.unread, self.before) = (unread, before);
         meter.charge(work / SCALE)?;
         let verdict = match found {
-            Some(true) if self.alone != Alone::None => Verdict::Sat,
-            Some(false) if self.alone != Alone::Shown => Verdict::Unsat,
+            Some(true) => Verdict::Sat,
+            Some(false) if self.alone == Alone::Any => Verdict::Unsat,
             _ => return Ok(None),
         };
         self.answered = OWN;
@@ -1045,14 +1042,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn directed_search_keeps_refutations_but_gets_its_models_from_z3() {
+    fn a_proof_takes_counterexamples_from_the_built_in_solver_but_not_refutations() {
         let meter = Meter::new(1_000_000, Instant::now() + GUARD);
         let Ok(mut solver) = Solver::start(meter.guard()) else { return };
         solver.off = false;
-        solver.alone = Alone::None;
         solver.send("(declare-const x (_ BitVec 8))\n(assert (= x #x02))\n").unwrap();
-        assert_eq!(solver.by_itself(&meter).unwrap(), None);
+        assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Sat));
         solver.send("(assert (= x #x03))\n").unwrap();
+        assert_eq!(solver.by_itself(&meter).unwrap(), None);
+        solver.alone = Alone::Any;
         assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Unsat));
     }
 
