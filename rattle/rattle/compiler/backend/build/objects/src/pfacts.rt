@@ -18,7 +18,7 @@ use base::ItemId;
 use encoding::{Decoder, to_payload};
 use mir::{
     AbortKind, ArmBuf, BinaryOp, Body, BodyBuf, Function, FunctionRef, IntTy, Intrinsic, List,
-    Local, Mode, Operand, PackedFunction, Place, Rvalue, Statement, Ty,
+    Local, Mode, Operand, Ordering, PackedFunction, Rvalue, Statement, Ty,
 };
 use mir_library::{Bodies, Defined, Source};
 use std::collections::{HashMap, HashSet};
@@ -676,12 +676,13 @@ fn rewrite_body(
         match stmt {
             Statement::Assign(to, rval) => {
                 // 1. Atomic order lowering on x86-64 TSO:
-                //    - monotonic/relaxed/acquire/acq_rel AtomicLoad -> plain Rvalue::Load
-                //    - monotonic/relaxed/release/acq_rel AtomicStore -> plain Statement::Store
+                //    Downgrade SeqCst AtomicLoad/AtomicStore to AcquireRelease so x86-64
+                //    emits plain `mov` instead of `xchg` while keeping the op atomic and
+                //    barrier-safe through `mir_optimizer` (-O3) and spin-loops.
                 if let Some(ord) = facts.atomic_order {
                     if let Rvalue::Intrinsic(ref intr, ref ops) = rval {
                         match *intr {
-                            Intrinsic::AtomicLoad(_, ty)
+                            Intrinsic::AtomicLoad(Ordering::SeqCst, ty)
                                 if matches!(
                                     ord,
                                     ProvedAtomicOrder::Monotonic
@@ -689,20 +690,18 @@ fn rewrite_body(
                                         | ProvedAtomicOrder::AcqRel
                                 ) =>
                             {
-                                let mut it = ops.clone();
-                                if let Some(ptr) = it.next() {
-                                    state.clear_local(to);
-                                    let place = Place {
-                                        pointer: ptr,
-                                        ty,
-                                        projections: List::empty(),
-                                    };
-                                    out.push(&Statement::Assign(to, Rvalue::Load(place)));
-                                    *changed = true;
-                                    continue;
-                                }
+                                state.clear_local(to);
+                                out.push(&Statement::Assign(
+                                    to,
+                                    Rvalue::Intrinsic(
+                                        Intrinsic::AtomicLoad(Ordering::AcquireRelease, ty),
+                                        ops.clone(),
+                                    ),
+                                ));
+                                *changed = true;
+                                continue;
                             }
-                            Intrinsic::AtomicStore(_, ty)
+                            Intrinsic::AtomicStore(Ordering::SeqCst, ty)
                                 if matches!(
                                     ord,
                                     ProvedAtomicOrder::Monotonic
@@ -710,22 +709,16 @@ fn rewrite_body(
                                         | ProvedAtomicOrder::AcqRel
                                 ) =>
                             {
-                                let mut it = ops.clone();
-                                if let (Some(ptr), Some(val)) = (it.next(), it.next()) {
-                                    state.clear_local(to);
-                                    let place = Place {
-                                        pointer: ptr,
-                                        ty,
-                                        projections: List::empty(),
-                                    };
-                                    out.push(&Statement::Store(place, val));
-                                    out.push(&Statement::Assign(
-                                        to,
-                                        Rvalue::Operand(Operand::Constant(Ty::Unit, 0)),
-                                    ));
-                                    *changed = true;
-                                    continue;
-                                }
+                                state.clear_local(to);
+                                out.push(&Statement::Assign(
+                                    to,
+                                    Rvalue::Intrinsic(
+                                        Intrinsic::AtomicStore(Ordering::AcquireRelease, ty),
+                                        ops.clone(),
+                                    ),
+                                ));
+                                *changed = true;
+                                continue;
                             }
                             _ => {}
                         }
