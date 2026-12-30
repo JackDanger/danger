@@ -5,7 +5,7 @@ when you finish one.
 
 ## Invariants
 
-Per Jack, 2026-12-26. Every change keeps these or moves toward them. A request that breaks one is
+Every change keeps these or moves toward them. A request that breaks one is
 turned down, however useful it is.
 
 1. **Danger is very fast to use.** Nobody, person or agent, waits on it without a reason.
@@ -30,7 +30,7 @@ Where one does not hold yet, the gap is a request below.
 - **Search first.** Extend an entry that covers yours.
 - **When it ships, delete the entry** in the same commit. Git keeps the history.
 - **A wrong result is a bug, not a request.** Fix a false proof, a miscompiled program or a missed
-  failure now, or tell Jack.
+  failure now, or open an issue.
 
 ## Requests
 
@@ -40,14 +40,14 @@ Where one does not hold yet, the gap is a request below.
   an edit changes a constant, a `const fn`, an item in a function's body, or a function whose own macro
   writes items. In gzippy that takes about 150 ms, against 20 ms for other edits. Done when
   `tests/edit_speed.rs` holds such an edit to 100 ms.
-- **Search less below a function with many callees.** The fast back end decides what to inline by
+- **Search less below a function with many callees.** The fast backend decides what to inline by
   searching all that a function reaches. A `main` that calls 24 functions, each of which calls 25 more,
   takes about 170 ms to make again after any edit below it. Done when that takes under 50 ms.
 - **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1–0.2 s after an edit.
   Unused mailbox, lock-pending, weak-ordering `loc`, and transition `__View` machinery is now omitted from
   generated Rust (14–25% less generated code, ~10–12% faster edit-to-check on `peterson.dg`), leaving `rustc`
   codegen and the linker. Done when an edit-to-check cycle finishes under 50 ms (faster linking or the fast
-  back end).
+  backend).
 
 ### Superset of Rust and Rattle
 
@@ -62,10 +62,10 @@ Where one does not hold yet, the gap is a request below.
 - **Every crate builds unchanged.** `crates/dangerc/src/cargo/patches.rs` edits the source of
   listed third-party crates so that they build. Each patch marks a Rust feature Danger lacks. Done
   when that table is empty.
-- **Unwinding on every back end (blocked: needs a decision from Jack to change it).** The decision is that
-  only LLVM unwinds, and only for a program that asks (`docs/unwinding.md`). The other back ends refuse such
+- **Unwinding on every backend (blocked: needs a maintainer decision to change it).** The decision is that
+  only LLVM unwinds, and only for a program that asks (`docs/unwinding.md`). The other backends refuse such
   a program, name the setting that asked, and say to use `--backend llvm`. If the decision changes, the
-  Rattle back ends need landing pads and unwind tables, and their proofs a rule for a caught panic. Done when
+  Rattle backends need landing pads and unwind tables, and their proofs a rule for a caught panic. Done when
   `tools/mir-llvm/tests/programs/unwind_*.rs` run alike with each.
 - **A panic of the library's core carries its text.** `unwrap()` and `expect(..)` on `None`, an index out
   of range and an overflow unwind with `()` as the payload (`report` in `core/src/panicking.rt`), where
@@ -106,7 +106,7 @@ Where one does not hold yet, the gap is a request below.
   the source nests, so a deep enough source ends the compiler for lack of stack. They are the last lines of
   `compiler/cli/tests/recursion/arm64.txt`, and `library.txt` lacks them. Done when each is a loop or has a
   limit that an error names, and `tools/stack-depth` passes for x86-64 again.
-- **Run every test program on the ARM64 back end.** Nothing runs `rattle/rattle/tests` there. Upcasting a trait
+- **Run every test program on the ARM64 backend.** Nothing runs `rattle/rattle/tests` there. Upcasting a trait
   object recurses until the stack ends (`tests/dialect/upcasts`), `TypeId` and `type_name` give a stand-in
   (`dyn_ids`, `type_names`), and `boxed_number`, `objects`, `unions` and `first_programs/bank` do not compile.
   Done when a script compares each program with its `expected.txt` under `qemu-aarch64` and all agree.
@@ -116,7 +116,7 @@ Where one does not hold yet, the gap is a request below.
   qemu) was started in a worktree at 48f2ad83c and left with a partial `build/aarch64-seed/tree` (1.7 GB),
   not installed. Done when the native toolchain is installed, the MIR explorer agrees with `--explorer
   local` on the examples, and the time `danger check` saves through it is measured.
-- **Finish RISC-V.** `--target riscv64` builds with the LLVM back end and has run only under `qemu`. It has no
+- **Finish RISC-V.** `--target riscv64` builds with the LLVM backend and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
 - **Wire PTX, SPIR-V, and Windows x86-64 target models into `danger check` and codegen.**
@@ -130,14 +130,14 @@ Where one does not hold yet, the gap is a request below.
   min/max both by lane and across the vector, saturating add/sub, widen, the pairwise `v*` family,
   `vtbl2`/`vqtbl2` lookups, `vuzp`/`vzip` in their 64- and 128-bit forms, `vld1q_dup`, the `x2`
   pair loads and stores, and the rev/hadd/tst/bsl ones) as bodies over the portable `simd_*`
-  operations, which the back end lowers opcode by opcode. `interface` passes with
+  operations, which the backend lowers opcode by opcode. `interface` passes with
   `--target aarch64-linux`, and the workspace reach got past `vsimd` once the pair types landed.
   Done when each body maps to its instruction (or a small family), checked by comparing
-  `qemu-aarch64` runs of `bench/` and the same program through the LLVM back end.
-- **Run the back ends A/B on one box.** `scripts/backends.sh` compares every back end's build of a
+  `qemu-aarch64` runs of `bench/` and the same program through the LLVM backend.
+- **Run the backends A/B on one box.** `scripts/backends.sh` compares every backend's build of a
   model against rustc's, but only through a remote `DANGER_BUILD_HOST`. The three intrinsics that
   lockzippy and jumpzippy reach for (`vpaddq_u8`, `vaesdq_u8`, `vaesimcq_u8`) landed with a
-  differential proof over the ecosystem models built by the rustc and llvm back ends, each checked
+  differential proof over the ecosystem models built by the rustc and llvm backends, each checked
   against the portable reference in the same run, plus FIPS-197 C.3. Done when the same script
   runs on an aarch64 host without a build host: it stages its own binaries locally.
 
@@ -221,7 +221,7 @@ Where one does not hold yet, the gap is a request below.
   beside an unoptimized one that takes longer than 2 s, and starts over once it is there. The build
   costs 7 to 18 s of processor time. Done when an audit starts over only if it ends sooner for it.
 
-- **`--lib` with the llvm back end.** `danger build --lib` links with the rustc back end only. Done when
+- **`--lib` with the llvm backend.** `danger build --lib` links with the rustc backend only. Done when
   `--backend llvm --lib` writes the archive from the MIR the MIR explorer checks, and a content hash
   ties the checked MIR to the linked one.
 - **Crashes in the model of a linked runtime.** `STEM_shutdown` and a panicking process end the
@@ -231,7 +231,7 @@ Where one does not hold yet, the gap is a request below.
 - **Branch protection without nightly.** A `--lib` archive for aarch64 carries BTI and PAC by building
   the standard library with a nightly `cargo -Zbuild-std` (`crates/dangerc/src/protect.rs`), once a
   compiler, about a minute. Done when it needs no nightly toolchain (a stable `-Zbranch-protection`, or a
-  protected std that Danger ships), and when the llvm back end sets `branch-target-enforcement` too.
+  protected std that Danger ships), and when the llvm backend sets `branch-target-enforcement` too.
 - **Narrow a choice by a bound on another choice's expression.** A choice is fixed by `c == EXPR`,
   cut by `c < EXPR`-style bounds, or a union of these under a `||` (`parser/effects.rs` `pinned`);
   anything else is looped over its domain. Done when a bound on an expression of the choice
@@ -615,3 +615,9 @@ step and a `next`.
   first lists the domain, at run time. Done when `danger check` names such a domain (a constant one, after
   `param`s and `const`s) before it builds the checker, and the `danger check` that `danger prove` suggests for
   a CTI (`formal/control/saved/command.rs`, `check_line`) is left out for such a spec.
+
+### Install and release
+
+- **The installer follows each release.** `install.sh` and `install.ps1` pin a version and the digest of its
+  `SHA256SUMS`, and each release has needed a hand edit. 0.1.29 was still pinned when 0.1.37 shipped.
+  Done looks like this: after publishing, the release workflow commits the new pin, or a CI check fails while the pin lags the latest tag.
