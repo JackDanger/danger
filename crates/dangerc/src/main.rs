@@ -613,6 +613,7 @@ struct Source {
     facts: facts::Facts,
     /// `danger build FILE.dg --lib`: the native program is a library that a host links.
     lib: bool,
+    quiet_stderr: bool,
 }
 
 impl Source {
@@ -647,7 +648,7 @@ impl Source {
         let home = Home::find()?;
         let key = home::source_key(file);
         let crate_dir = home.work.join("danger").join(format!("{stem}-{key}"));
-        Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true, facts: facts::Facts::default(), lib: false })
+        Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true, facts: facts::Facts::default(), lib: false, quiet_stderr: false })
     }
 
     /// Run the same validation for a standalone file and a batch of package models.
@@ -854,7 +855,9 @@ impl Source {
         let output = build.rustc_output(build.source, extra)?;
         let rendered = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
-            eprint!("{rendered}");
+            if !self.quiet_stderr {
+                eprint!("{rendered}");
+            }
             // A warning is worth saying again, so such a build is not remembered.
             if let Some(stamp) = stamp.filter(|_| rendered.is_empty()) {
                 stamp.built();
@@ -872,8 +875,13 @@ impl Source {
             diagnose::explain(&self.display, &self.text, &native, &String::from_utf8_lossy(&output.stderr), &rendered)
         });
         Err(explained.unwrap_or_else(|| {
-            eprint!("{rendered}");
-            format!("rustc rejected {}", build.source.display())
+            if self.quiet_stderr {
+                let snippet: String = rendered.lines().filter(|l| !l.trim().is_empty()).take(8).collect::<Vec<_>>().join("\n");
+                format!("rustc rejected {}: {snippet}", build.source.display())
+            } else {
+                eprint!("{rendered}");
+                format!("rustc rejected {}", build.source.display())
+            }
         }))
     }
 
@@ -891,9 +899,17 @@ impl Source {
         diagnose::explain(&self.display, &self.text, &generated.checker, &String::from_utf8_lossy(&output.stderr), said)
     }
 
-    fn checker_error(&self, dir: &Path) -> String {
+    fn checker_error(&self, dir: &Path, rendered: &str) -> String {
+        let diag = if self.quiet_stderr && !rendered.trim().is_empty() {
+            let snippet: String = rendered.lines().filter(|l| !l.trim().is_empty()).take(8).collect::<Vec<_>>().join("\n");
+            format!(" {snippet}\n  ")
+        } else if self.quiet_stderr {
+            " See ".to_owned()
+        } else {
+            " See the Rust diagnostic above and ".to_owned()
+        };
         format!(
-            "could not compile the checker for {}. See the Rust diagnostic above and the generated file {}.\n  \
+            "could not compile the checker for {}.{diag}the generated file {}.\n  \
              The local checker compiles one .dg file in isolation. If {} uses Cargo dependencies, check its package with --explorer mir.",
             self.display,
             dir.join("src").join("check.rs").display(),
@@ -928,7 +944,9 @@ impl Source {
         let quick = quick::Quick { made, runtime: &runtime, shared: &shared, target: &target_dir, source: &source, name: &bin, variants };
         match quick.build() {
             quick::Built::Checker(binary, said) => {
-                eprint!("{said}");
+                if !self.quiet_stderr {
+                    eprint!("{said}");
+                }
                 if self.show_timings {
                     eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
                 }
@@ -966,11 +984,15 @@ impl Source {
             });
             write_if_changed(&source, &unmarked)?;
             return Err(explained.unwrap_or_else(|| {
-                eprint!("{rendered}");
-                self.checker_error(&self.crate_dir)
+                if !self.quiet_stderr {
+                    eprint!("{rendered}");
+                }
+                self.checker_error(&self.crate_dir, &rendered)
             }));
         }
-        eprint!("{rendered}");
+        if !self.quiet_stderr {
+            eprint!("{rendered}");
+        }
         if self.show_timings {
             eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
         }
@@ -2941,7 +2963,8 @@ fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String>
             return Ok(protect_specs::emit_failure(&invocation.command, file, &check, invocation.json));
         }
     }
-    let source = Source::load(file)?;
+    let mut source = Source::load(file)?;
+    source.quiet_stderr = invocation.json;
     // The local explorer looks for a bug before it waits for a proof.
     let searches_first = invocation.prove && invocation.command == "check"
         && invocation.explorer != Some(Explorer::Mir) && !source.program.unwinds;

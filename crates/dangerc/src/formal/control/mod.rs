@@ -1818,10 +1818,11 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             *finding = stuck_at(job.module, &all.goals[*g], failure, false, said.clone(), &caveat);
         }
     }
+    let has_stuck = tried.failed.iter().any(|(g, f)| *g < all.goals.len() && !f.real && f.stuck.is_some());
     let mut report = Report {
         until: BTreeSet::new(),
         more: false, open: BTreeMap::new(), refused: Vec::new(),
-        next: (tried.missed > 0).then_some(line),
+        next: (tried.missed > 0 && (offer.is_some() || has_stuck)).then_some(line),
         offer,
         proved: tried.missed == 0,
         findings: tried.findings,

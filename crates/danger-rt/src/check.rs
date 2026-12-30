@@ -3380,7 +3380,7 @@ impl<M: Model> Explorer<M> {
         words::settles(claim, &phrased("without", "with"));
         Ok(Waits {
             late: None,
-            reason: format!(": {who} {} for ever", if one { "waits" } else { "wait" }),
+            reason: format!(": {who} {} making progress", if one { "stops" } else { "stop" }),
             next: format!(
                 "change the program so that {who} {} a turn, or {} if the real locks and scheduler promise that",
                 if one { "gets" } else { "get" },

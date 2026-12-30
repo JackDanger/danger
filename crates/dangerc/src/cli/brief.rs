@@ -56,12 +56,18 @@ fn reduced(report: &str, full: &str) -> String {
     out.copy(&all, &["error", "message", "wrote", "limits", "vacuous", "untriggered", "not_checked", "notes", "stale_acceptances", "protect_specs", "score", "totals", "suggested", "audit"]);
     out.some("models", all.get("models").array().iter().map(|m| pick(m, &["input", "file", "outcome", "exit_code"])).collect());
     out.some("tries", all.get("tries").array().iter().map(whole).collect());
+    out.some("accepted", left.accepted);
     out.put("open", format!("[{}]", left.open.join(",")));
-    let next = match all.get("next") {
+    let mut next = match all.get("next") {
         Json::Str(one) => vec![quoted(one)],
         Json::Array(all) => all.iter().map(whole).collect(),
         _ => Vec::new(),
     };
+    if next.is_empty() && all.get("audit").get("outcome").str() == Some("weak") {
+        if let Some(advice) = all.get("audit").get("next").str() {
+            next.push(quoted(advice));
+        }
+    }
     out.put("next", format!("[{}]", next.join(",")));
     out.put("full", quoted(full));
     out.object()
@@ -86,15 +92,29 @@ fn outcome(all: &Json) -> String {
 #[derive(Default)]
 struct Left {
     open: Vec<String>,
+    accepted: Vec<String>,
     settled: Option<usize>,
     closed: Option<usize>,
 }
 
 impl Left {
+    fn note_accepted(&mut self, id: &Json, item: &Json) {
+        let reason = item.get("accepted");
+        if !reason.is_null() {
+            let mut one = Fields::default();
+            one.put("id", whole(id));
+            one.put("reason", cut(reason));
+            self.accepted.push(one.object());
+        }
+    }
+
     fn gather(&mut self, all: &Json, file: &Json) {
         let claims = all.get("claims").array();
         if !claims.is_empty() {
             *self.settled.get_or_insert(0) += claims.iter().filter(|c| done(c)).count();
+            for c in claims {
+                self.note_accepted(c.get("id"), c);
+            }
             for c in claims.iter().filter(|c| !done(c)) {
                 self.open.push(entry("claim", c.get("id"), c, &said(c, "weak"), c.get("reason"), c.get("next"), file, &[]).object());
             }
@@ -118,15 +138,24 @@ impl Left {
         let breaks = all.get("breaks").array();
         if !breaks.is_empty() {
             *self.closed.get_or_insert(0) += breaks.iter().filter(|b| !todo(b)).count();
+            for b in breaks {
+                self.note_accepted(b.get("id"), b);
+            }
         }
         for b in breaks.iter().filter(|b| todo(b)) {
             self.open.push(entry("break", b.get("id"), b, b.get("status").text(), b.get("break"), b.get("next"), file, &[]).object());
+        }
+        for l in all.get("lemmas").array() {
+            self.note_accepted(l.get("name"), l);
         }
         for l in all.get("lemmas").array().iter().filter(|l| todo(l)) {
             self.open.push(entry("lemma", l.get("name"), l, l.get("status").text(), l.get("reason"), l.get("next"), file, &[]).object());
         }
         for c in all.get("contracts").array().iter().filter(|c| todo(c)) {
             self.open.push(entry("contract", c.get("function"), c, c.get("status").text(), c.get("reason"), c.get("next"), file, &["clause", "expr"]).object());
+        }
+        for c in all.get("cheats").array() {
+            self.note_accepted(c.get("function"), c);
         }
         for c in all.get("cheats").array().iter().filter(|c| todo(c)) {
             self.open.push(entry("cheat", c.get("function"), c, c.get("status").text(), c.get("reason"), c.get("next"), file, &["cheats", "suggestions", "refused_regressed"]).object());
@@ -164,7 +193,8 @@ impl Left {
             if let Json::Object(fields) = &mut from {
                 fields.retain(|(name, _)| name != "line");
             }
-            self.open.push(entry("case", &claim, &from, &said(case, "fail"), &reason, next, file, &[CASE, &["error"]].concat()).object());
+            let outcome = if matches!(case.get("matched"), Json::Bool(false)) { "mismatch".to_owned() } else { said(case, "fail") };
+            self.open.push(entry("case", &claim, &from, &outcome, &reason, next, file, &[CASE, &["error"]].concat()).object());
         }
     }
 }
@@ -296,9 +326,23 @@ mod tests {
         let brief = Json::parse(&reduced(&report, "")).unwrap();
         envelope(&brief);
         let [open] = brief.get("open").array() else { panic!("{brief:?}") };
-        assert_eq!((open.get("claim").text(), open.get("mode").text(), open.get("reason").text()), ("c", "fine", "expected violates c, got pass"));
+        assert_eq!((open.get("claim").text(), open.get("mode").text(), open.get("outcome").text(), open.get("reason").text()), ("c", "fine", "mismatch", "expected violates c, got pass"));
         assert_eq!(open.get("next").text(), "danger check m.dg");
         assert!(brief.get("skipped").is_null() && !open.get("replay").array().is_empty());
+    }
+
+    #[test]
+    fn brief_surfaces_weak_audit_next_and_accepted_items() {
+        let test_report = r#"{"version":1,"command":"test","input":"m.dg","outcome":"pass","exit_code":0,"passed":2,"failed":0,"audit":{"outcome":"weak","breaks":4,"unnoticed":["b1"],"undecided":[],"claims":[],"next":"danger audit m.dg"},"results":[]}"#;
+        let brief = Json::parse(&reduced(test_report, "")).unwrap();
+        envelope(&brief);
+        assert_eq!(brief.get("next").strings(), ["danger audit m.dg"]);
+
+        let audit_report = r#"{"version":1,"command":"audit","file":"m.dg","outcome":"strong","exit_code":0,"breaks":[{"id":"break_nowait","status":"unnoticed","break":"dropped","accepted":"cas handles it","next":null}],"lemmas":[],"cheats":[]}"#;
+        let brief2 = Json::parse(&reduced(audit_report, "")).unwrap();
+        envelope(&brief2);
+        let [acc] = brief2.get("accepted").array() else { panic!("{brief2:?}") };
+        assert_eq!((acc.get("id").text(), acc.get("reason").text()), ("break_nowait", "cas handles it"));
     }
 
     #[test]

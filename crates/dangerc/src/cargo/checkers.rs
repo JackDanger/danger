@@ -246,11 +246,11 @@ impl Batch {
         let checker = match (&job.binary, &job.draft) {
             (Some(binary), _) => Checker::ready(source, binary),
             (None, Some(draft)) => {
-                let failed = move || source.checker_error(&self.root.join(id));
+                let failed = move || source.checker_error(&self.root.join(id), "");
                 Checker::drafted(source, &job.features, draft, Box::new(move || self.optimized(id).ok_or_else(failed)))
             }
             (None, None) if job.error.is_some() => return Err(job.error.clone().unwrap_or_default()),
-            (None, None) => return Err(source.checker_error(&self.root.join(id))),
+            (None, None) => return Err(source.checker_error(&self.root.join(id), "")),
         };
         Ok((checker, job.weak))
     }

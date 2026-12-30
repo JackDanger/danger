@@ -430,6 +430,7 @@ fn beside(source: &Source, program: Program, what: &str) -> Source {
         show_timings: false,
         facts: crate::facts::Facts::default(),
         lib: false,
+        quiet_stderr: source.quiet_stderr,
     }
 }
 

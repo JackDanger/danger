@@ -274,7 +274,9 @@ fn of_file(request: &Request) -> Result<Audit, String> {
         let program = crate::parser::parse(tokens).map_err(locate)?;
         return contract_audit(request, &program, &display);
     }
-    audit(&Source::load(&request.file)?, request)
+    let mut source = Source::load(&request.file)?;
+    source.quiet_stderr = request.json;
+    audit(&source, request)
 }
 
 fn contract_audit(request: &Request, program: &Program, display: &str) -> Result<Audit, String> {

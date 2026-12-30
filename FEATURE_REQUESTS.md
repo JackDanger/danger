@@ -36,6 +36,10 @@ Where one does not hold yet, the gap is a request below.
 
 ### Fast build
 
+- **Benchmark single-module `-flto` double-O3 compile time vs runtime speed.** `rattle/rattle/tools/mir-llvm/compile.sh`
+  passes `-flto` to clang on single-module builds even when runtime objects are not bitcode (`not measured` here
+  because clang-19 is absent). Done when measured on a clang-19 host and kept only if it beats `-fno-lto` at runtime.
+
 - **Resolve only what an edit of a header in a body reaches.** `danger fast` resolves the whole crate again
   when an edit changes the header of an item in a function's body, a constant that a header reads, or a
   function whose own macro writes items. In a package of 92,000 lines that takes about 300 ms, against 20
@@ -129,6 +133,13 @@ Where one does not hold yet, the gap is a request below.
   Done when each body maps to its instruction (or a small family), checked by comparing
   `qemu-aarch64` runs of `bench/` and the same program through the LLVM backend.
 ### Checker
+
+- **Avoid wasted draft-vs-optimized `race()` work on cold checks and audits.** When a check takes >1 s,
+  `search.rs` keeps running the draft checker while `rustc -O` compiles and then kills it (`postgres_deadlock.dg`
+  20.2 s cold vs 1.9 s warm; `paxos.dg` 49.6 s vs 19.8 s; `audit` on `postgres_deadlock.dg` 81.5 s cold vs 20.9 s warm).
+  Done when cold runs stop burning all cores in draft mode once an optimized build is guaranteed to pay off.
+- **Report every missing type annotation in one pass.** `sema.rs` stops at the first `let` binding across an
+  interleaving point whose type cannot be inferred. Done when `danger check` lists all missing types in a model at once.
 
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
