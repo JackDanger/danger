@@ -239,9 +239,7 @@ impl<'p> Terms<'p> {
         if depth == 0 {
             return None;
         }
-        let parts_len = implementation.parts.len();
-        for idx in 0..parts_len {
-            let term = program.impls[&id].parts[idx];
+        for &term in &implementation.parts {
             if let Ok(part_witness) = self.lookup(&environment, term)
                 && let Some(found) = self.find_impl_for_trait(part_witness, trait_id, depth - 1)
             {
@@ -267,9 +265,7 @@ impl<'p> Terms<'p> {
         if depth == 0 {
             return;
         }
-        let parts_len = implementation.parts.len();
-        for idx in 0..parts_len {
-            let term = program.impls[&id].parts[idx];
+        for &term in &implementation.parts {
             if let Ok(part_witness) = self.lookup(&environment, term) {
                 self.collect_reachable_traits(part_witness, depth - 1, out);
             }

@@ -255,7 +255,9 @@ fn danger_owns_build_help_and_backend_selection() {
             .unwrap();
         assert!(!out.status.success());
         let error = String::from_utf8_lossy(&out.stderr);
-        assert!(error.contains("No matching proof kit") && error.contains("--unproved"), "{error}");
+        // Without Rattle it is refused before it looks for a kit.
+        let no_kit = error.contains("No matching proof kit") && error.contains("--unproved");
+        assert!(no_kit || error.contains("Rattle is not configured"), "{error}");
 
         // A native ARM64 build reaches the selected host. Capture the
         // request so this test needs neither a cross compiler nor hardware.
