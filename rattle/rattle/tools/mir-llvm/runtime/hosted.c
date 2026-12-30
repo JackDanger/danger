@@ -438,6 +438,8 @@ i64 rattle_hosted_exit_group(i64 status, i64 b, i64 c, i64 d, i64 e, i64 f) {
     exit((int)(status & 0xff));
 }
 
+/* A library (RATTLE_LIBRARY) has no main: the code that links it starts it, from its own threads. */
+#ifndef RATTLE_LIBRARY
 static void *run_main(void *status) {
     *(u8 *)status = rattle_main_function();
     return 0;
@@ -473,6 +475,7 @@ int main(int count, char **arguments, char **variables) {
     if (failed || pthread_join(thread, 0) != 0) rattle_resource_abort();
     exit(status);
 }
+#endif
 
 #ifdef RATTLE_UNWINDS
 #include "unwind.c"

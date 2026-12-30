@@ -77,6 +77,7 @@ mod symmetry;
 mod unpack;
 mod vacuity;
 mod covered;
+mod alike;
 #[cfg(test)]
 mod tests;
 
@@ -155,18 +156,19 @@ impl Invocation {
 /// The claims that `danger check --only` names: the search judges these and the built-in ones.
 static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
-/// `program` with only the declared claims that `only` names, its own and its specs'.
+/// `program` with only the declared claims that `only` names, its own and its specs'. A spec's claim
+/// may be named `SPEC.CLAIM`, as an `expect` names it, or by its name alone.
 fn keep_only(program: &mut Program, only: &[String]) -> Result<(), String> {
     const BUILT_IN: [&str; 4] = ["panic", "overflow", "deadlock", "leak"];
-    let mut declared: Vec<&str> = program.invariants.iter().chain(&program.lemmas).chain(&program.transitions).map(|c| c.name.as_str()).collect();
-    declared.extend(program.properties.iter().map(|p| p.name.as_str()));
+    let mut declared: Vec<String> = program.invariants.iter().chain(&program.lemmas).chain(&program.transitions).map(|c| c.name.clone()).collect();
+    declared.extend(program.properties.iter().map(|p| p.name.clone()));
     for spec in &program.specs {
-        declared.extend(spec.invariants.iter().chain(&spec.lemmas).map(|c| c.name.as_str()));
-        declared.extend(spec.properties.iter().map(|p| p.name.as_str()));
+        let names = spec.invariants.iter().chain(&spec.lemmas).map(|c| &c.name).chain(spec.properties.iter().map(|p| &p.name));
+        declared.extend(names.flat_map(|c| [c.clone(), format!("{}.{c}", spec.name)]));
     }
-    if let Some(name) = only.iter().find(|n| !declared.contains(&n.as_str()) && !BUILT_IN.contains(&n.as_str())) {
-        let all: Vec<String> = declared.iter().copied().chain(BUILT_IN).map(|c| format!("`{c}`")).collect();
-        return Err(format!("--only {name}: no claim has that name; the claims are {}", all.join(", ")));
+    if let Some(name) = only.iter().find(|n| !declared.contains(n) && !BUILT_IN.contains(&n.as_str())) {
+        let all: Vec<String> = declared.iter().map(String::as_str).filter(|c| !c.contains('.')).chain(BUILT_IN).map(|c| format!("`{c}`")).collect();
+        return Err(format!("--only {name}: no claim has that name; the claims are {}, and a spec's claim may also be named `SPEC.CLAIM`", all.join(", ")));
     }
     let kept = |name: &str| only.iter().any(|n| n == name);
     program.invariants.retain(|c| kept(&c.name));
@@ -174,6 +176,8 @@ fn keep_only(program: &mut Program, only: &[String]) -> Result<(), String> {
     program.transitions.retain(|c| kept(&c.name));
     program.properties.retain(|p| kept(&p.name));
     for spec in &mut program.specs {
+        let of = format!("{}.", spec.name);
+        let kept = |name: &str| kept(name) || kept(&format!("{of}{name}"));
         spec.invariants.retain(|c| kept(&c.name));
         spec.lemmas.retain(|c| kept(&c.name));
         spec.properties.retain(|p| kept(&p.name));
@@ -402,6 +406,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         return Err("--prod goes with `danger emit FILE.dg --abi rust|cpp` (and with `danger lint`)".into());
     }
     if !only.is_empty() {
+        if invocation.command == "test" {
+            return Err("--only: `danger test` runs every `expect`; check one claim with `danger check FILE.dg --only CLAIM` (a spec's as `SPEC.CLAIM`), or prove one with `danger prove FILE.dg --only CLAIM`".into());
+        }
         if invocation.command != "check" || !is_dg {
             return Err("--only takes `danger check` on a .dg file; `danger prove --only` proves one claim".into());
         }
@@ -748,8 +755,27 @@ impl Source {
         let draft = wanted_at_once(invocation, backend) && !slow.exists();
         // `--lib`: a static library that a host links, with the C entry `{stem}_danger_start`.
         let staticlib = invocation.lib && invocation.command == "build";
-        if staticlib && backend != Backend::Rustc {
-            return Err(format!("{}: --lib builds a static library with the rustc back end only; drop --backend", self.display));
+        if staticlib && !matches!(backend, Backend::Rustc | Backend::Llvm) {
+            return Err(format!("{}: --lib builds a static library with the rustc or the llvm back end", self.display));
+        }
+        if staticlib && backend == Backend::Llvm && invocation.libc.is_some() {
+            return Err(format!("{}: --libc goes with the rustc back end's --lib", self.display));
+        }
+        if staticlib {
+            // What was checked is what the library runs only where a shared fn can't tell the two apart.
+            let alike = alike::of(&self.program);
+            if let Some(refusal) = alike.refusal(&self.display) {
+                return Err(refusal);
+            }
+            eprintln!("danger: {}", alike.summary());
+            if !alike.bounded.is_empty() {
+                let tests = self.home.work.join("danger-build/lib").join(&self.key).join(format!("{}_bound_tests.rs", self.stem));
+                if let Some(dir) = tests.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+                }
+                write_if_changed(&tests, &alike.bound_tests(&self.program))?;
+                eprintln!("danger: tests to write at the production bounds: {}", tests.display());
+            }
         }
         let output = invocation.output.clone().unwrap_or_else(|| {
             let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
@@ -794,6 +820,11 @@ impl Source {
             output: &output,
         };
         if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
+        if staticlib && backend == Backend::Llvm {
+            self.llvm_library(&build, &output, invocation.verbose)?;
+            println!("{}", output.display());
+            return Ok(ExitCode::SUCCESS);
+        }
         if staticlib {
             let mut options = vec!["--crate-type=staticlib".to_string()];
             options.extend(protected.as_ref().map(protect::Toolchain::options).unwrap_or_default());
@@ -821,6 +852,32 @@ impl Source {
         // Windows cannot replace a program that runs, so there the next build waits for it.
         let _running = cfg!(windows).then_some(lock);
         backend::run_program(&output, backend, target, &invocation.passthrough)
+    }
+
+    /// `--lib --backend llvm`: the archive that mir-llvm compiles from the crate's MIR. The native
+    /// source unwinds, since a cancel unwinds a process, and has a `main` that nothing calls, since
+    /// only a crate with one gets Rattle's default allocator. The archive's `.danger.mir` section
+    /// names the MIR it was compiled from.
+    fn llvm_library(&self, build: &backend::Build<'_>, output: &Path, verbose: bool) -> Result<(), String> {
+        let native = std::fs::read_to_string(self.native_source()).map_err(|e| format!("cannot read {}: {e}", self.native_source().display()))?;
+        let unwinds = if native.starts_with("#![panic(unwind)]") { "" } else { "#![panic(unwind)] " };
+        let source = self.crate_dir.join(format!("{}.llvm.rs", self.stem));
+        write_if_changed(&source, &format!("{unwinds}{native}\nfn main() {{}}\n"))?;
+        let object = backend::Build { source: &source, verdict: false, ..*build }.compile_hosted_library("2021", verbose)?;
+        if let Some(dir) = output.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        std::fs::write(output, staticlib::archive_of(&object)).map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+        self.seal_library(output, Path::new("rustc"), verbose)?;
+        let note = staticlib::archived_section(output, ".danger.mir")?
+            .ok_or_else(|| format!("{}: {} has no .danger.mir section, so nothing says which MIR it was compiled from", self.display, output.display()))?;
+        let note = String::from_utf8_lossy(&note);
+        let sha = note.lines().next().and_then(|l| l.strip_prefix("rtm-sha256 ")).filter(|s| s.len() == 64)
+            .ok_or_else(|| format!("{}: the .danger.mir section of {} names no MIR", self.display, output.display()))?;
+        if verbose {
+            eprintln!("danger: {} compiled from MIR sha256 {sha}, {} functions", output.display(), note.lines().count() - 1);
+        }
+        Ok(())
     }
 
     /// Leaves the static library at `output` exporting the Danger C ABI and nothing else

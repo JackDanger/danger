@@ -92,6 +92,22 @@ pub fn unsafe_exports(source: &str) -> String {
     out
 }
 
+/// An archive of `object` alone, as [`seal`] takes it.
+pub fn archive_of(object: &[u8]) -> Vec<u8> {
+    ar::archive("danger.o", object, &[])
+}
+
+/// The bytes of the section `name` in the first object of the archive at `path` that has it.
+pub fn archived_section(path: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    for object in ar::members(&bytes)? {
+        if let Some(found) = elf::section(object, name)? {
+            return Ok(Some(found.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug, PartialEq)]
 enum Token {
     Ident(String),
@@ -490,6 +506,29 @@ pub mod elf {
         Ok(Object { symbols, groups })
     }
 
+    /// The contents of the section `name`, if the object has one.
+    pub fn section<'a>(bytes: &'a [u8], name: &str) -> Result<Option<&'a [u8]>, String> {
+        if bytes.get(..4) != Some(b"\x7fELF") || bytes.get(4) != Some(&2) || bytes.get(5) != Some(&1) {
+            return Err("not a 64-bit little-endian ELF object".into());
+        }
+        let u16_at = |o: usize| -> Result<usize, String> { bytes.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(truncated) };
+        let u32_at = |o: usize| -> Result<usize, String> { bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(truncated) };
+        let u64_at = |o: usize| -> Result<usize, String> { bytes.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(truncated) };
+        let (shoff, shentsize, shnum, names_index) = (u64_at(0x28)?, u16_at(0x3a)?, u16_at(0x3c)?, u16_at(0x3e)?);
+        let header = |i: usize| shoff + i * shentsize;
+        let names_at = u64_at(header(names_index) + 24)?;
+        for i in 0..shnum {
+            let sh = header(i);
+            let at = names_at + u32_at(sh)?;
+            let found = bytes.get(at..).and_then(|n| n.split(|b| *b == 0).next()).ok_or_else(truncated)?;
+            if found == name.as_bytes() {
+                let (offset, size) = (u64_at(sh + 24)?, u64_at(sh + 32)?);
+                return bytes.get(offset..offset + size).map(Some).ok_or_else(truncated);
+            }
+        }
+        Ok(None)
+    }
+
     fn truncated() -> String {
         "a truncated ELF object".into()
     }
@@ -499,6 +538,25 @@ pub mod elf {
 mod ar {
     fn header(out: &mut Vec<u8>, name: &str, size: usize) {
         out.extend(format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 644).as_bytes());
+    }
+
+    /// The members of an archive, the index and the name table left out.
+    pub fn members(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+        let mut at = 8;
+        if bytes.get(..at) != Some(b"!<arch>\n") {
+            return Err("not an archive".into());
+        }
+        let mut found = Vec::new();
+        while at + 60 <= bytes.len() {
+            let head = &bytes[at..at + 60];
+            let size: usize = std::str::from_utf8(&head[48..58]).ok().and_then(|s| s.trim().parse().ok()).ok_or("an archive member without a size")?;
+            let body = bytes.get(at + 60..at + 60 + size).ok_or("a truncated archive")?;
+            if !matches!(&head[..2], b"/ " | b"//") {
+                found.push(body);
+            }
+            at += 60 + size + size % 2;
+        }
+        Ok(found)
     }
 
     pub fn archive(member: &str, object: &[u8], symbols: &[String]) -> Vec<u8> {

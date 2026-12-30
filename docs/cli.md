@@ -612,6 +612,17 @@ the exports; and an archive of that one object. The tools are the toolchain's `r
 else `ld.lld`/`ld` and `llvm-objcopy`/`objcopy` on `PATH`. `danger build --lib --verbose` prints the
 exports, and `nm -g --defined-only libSTEM.a` shows them.
 
+`danger build FILE.dg --lib --backend llvm` builds the archive from Rattle's MIR of the native program
+instead (`scripts/rattle-build.sh --staticlib`): mir-llvm emits the crate's exports under their C
+names, and the object holds the program, mir-llvm's hosted runtime without its `main`, and a
+`.danger.mir` section whose first line is `rtm-sha256 HEX`, the SHA-256 of the crate's MIR that
+`compile.sh --mir-sha256` checks again just before it compiles that file, followed by the SHA-256 of
+each of the crate's functions (`mir-llvm digests --erase-unwind`). The native source is built with
+`#![panic(unwind)]`, since a cancel unwinds a waiting process, and with a `main` that nothing calls,
+since only a crate with one gets Rattle's default allocator. The archive is sealed as above.
+`--verbose` prints the MIR's hash. It needs a toolchain whose mir-llvm has `digests`, clang-19 and
+ld.lld; `--libc` goes with the rustc back end only.
+
 So a host may link several Danger libraries and other Rust static libraries, each with its own std,
 into one binary, with `-Wl,--whole-archive` or without, with LTO or without:
 

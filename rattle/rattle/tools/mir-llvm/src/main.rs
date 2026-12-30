@@ -88,6 +88,10 @@ const USAGE: &str = "usage:
       with their tails and the variables only they read, and compare its encoding with the same
       function in the crate's abort MIR; it fails if any differs. Functions that only the unwind
       MIR has, such as core::panicking::unwind's, are counted apart
+  mir-llvm digests [--erase-unwind] MIR
+      print each function of one crate's MIR as the SHA-256 of its encoding and its name, a line
+      each; --erase-unwind first erases the checks after calls of `rattle mir --panic unwind` MIR,
+      as erase does, so that a function reads the same in an unwind build and an abort one
   mir-llvm roundtrip MIR...
       decode and encode every function again, and count those whose bytes differ";
 
@@ -103,6 +107,7 @@ fn main() {
         Some("dump") if arguments.len() >= 2 => dump_command(&arguments[1], &arguments[2..]),
         Some("erase") if arguments.len() == 3 => erase_command(&arguments[1], &arguments[2]),
         Some("roundtrip") => roundtrip_command(&arguments[1..]),
+        Some("digests") => digests_command(&arguments[1..]),
         Some("ops-test") => ops_test_command(&arguments[1..]),
         _ => Err(USAGE.to_string()),
     };
@@ -419,6 +424,26 @@ fn roundtrip_command(paths: &[String]) -> Result<(), String> {
     }
     println!("{total} functions, {differing} differ after encoding");
     if differing == 0 { Ok(()) } else { Err("the encoder does not reproduce the files".into()) }
+}
+
+fn digests_command(arguments: &[String]) -> Result<(), String> {
+    let (erase, path) = match arguments {
+        [flag, path] if flag == "--erase-unwind" => (true, path),
+        [path] => (false, path),
+        _ => return Err(USAGE.to_string()),
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut lines = Vec::new();
+    for (_, name, packed) in decode::entries(&bytes)?.functions {
+        let mut function = decode::function(packed).map_err(|e| format!("{name}: {e}"))?;
+        if erase {
+            unwind::erase(&mut function);
+        }
+        lines.push(format!("{}\t{name}", sha256::hex_digest(&encode::packed_function(&function))));
+    }
+    lines.sort_by(|a, b| a[65..].cmp(&b[65..]));
+    println!("{}", lines.join("\n"));
+    Ok(())
 }
 
 fn erase_command(unwind_path: &str, abort_path: &str) -> Result<(), String> {

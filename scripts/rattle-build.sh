@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--lib] [--crate-name NAME] [--edition YEAR] [--target x86_64|aarch64|riscv64] [--release] [--target-cpu NAME] [--machine acquire-release|weak] [--no-alias-attributes] [--proof-facts FILE]... [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--lib | --staticlib] [--crate-name NAME] [--edition YEAR] [--target x86_64|aarch64|riscv64] [--release] [--target-cpu NAME] [--machine acquire-release|weak] [--no-alias-attributes] [--proof-facts FILE]... [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Builds a standalone program on the Rattle build host. With --lib, checks the library's interfaces
-and MIR without a main function or linker, then writes compiled to OUTPUT. With --release,
+and MIR without a main function or linker, then writes compiled to OUTPUT. With --staticlib, for the llvm
+back end, writes OUTPUT as one relocatable object of the crate's exports for foreign code to link:
+the hosted runtime without its main, and a .danger.mir section with the SHA-256 of the crate's MIR,
+which compile.sh checks again before it compiles it, and the digest of each of its functions. With --release,
 the program and its standard library are built without debug assertions, so integer overflow wraps
 as in Rust's release builds; otherwise it panics. --target-cpu sets the processor that LLVM builds
 may assume. --no-alias-attributes leaves noalias and readonly off an LLVM build's parameters, to
@@ -23,12 +26,13 @@ section 7 measures an unwind crate against rustc -O.
   CLANG           the clang that compiles an llvm build (default clang-19)
 install.sh's toolchain sets each of these when \`danger build\` runs it on this machine."
 
-backend='' check='' edition=2021 crate_name='' target=x86_64 release='' target_cpu='' unwinds=''
+backend='' check='' staticlib='' edition=2021 crate_name='' target=x86_64 release='' target_cpu='' unwinds=''
 features=() emit_options=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
     --lib) check=1; shift ;;
+    --staticlib) staticlib=1; shift ;;
     --crate-name) crate_name=$2; shift 2 ;;
     --edition)
       case ${2:-} in
@@ -53,6 +57,7 @@ while [ $# -gt 0 ]; do
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
 source_file=${positional[0]} output=${positional[1]}
+[[ -z $staticlib || ( $backend == llvm && -z $check ) ]] || { echo "--staticlib is for the llvm back end, without --lib" >&2; exit 2; }
 if [[ -n $check ]]; then
   [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
   [[ -z $unwinds && ${#emit_options[@]} -eq 0 ]] || { echo "LLVM emission options require a program. Omit --lib." >&2; exit 2; }
@@ -184,6 +189,13 @@ case $backend in
     done
     "$rattle" mir ${panic_options[@]+"${panic_options[@]}"} --crate-name "$name" --output "$output.rtm" --library-crates "$crate_list" ${options[@]+"${options[@]}"} \
       "${interfaces[@]}" "$source_file"
+    if [[ -n $staticlib ]]; then
+      sha256=$("${hash256_cmd[@]}" < "$output.rtm" | cut -c1-64)
+      { echo "rtm-sha256 $sha256"; "$mir_llvm/target/release/mir-llvm" digests ${unwinds:+--erase-unwind} "$output.rtm"; } > "$output.note"
+      DANGER_MIR_NOTE=$output.note MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang LLD=$lld CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --lib --hosted \
+        --mir-sha256 "$sha256" --crate "$name" --target "$target" ${emit_options[@]+"${emit_options[@]}"} --output "$output" "${library_mir[@]}" "$output.rtm"
+      exit 0
+    fi
     MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" ${emit_options[@]+"${emit_options[@]}"} \
       --output "$output" "${library_mir[@]}" "$output.rtm"
     ;;

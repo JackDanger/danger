@@ -2941,6 +2941,30 @@ fn a_check_of_one_claim_judges_only_that_claim() {
     assert!(!ok && text.contains("--only nope: no claim has that name"), "{text}");
     let (ok, text) = run(&["check", "m.dg", "--only", "byte", "--prove"]);
     assert!(!ok && text.contains("danger prove FILE.dg --only CLAIM"), "{text}");
+    let (ok, text) = run(&["test", "m.dg", "--only", "byte"]);
+    assert!(!ok && text.contains("`danger test` runs every `expect`"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A spec's claim is named for `--only` as an `expect` names it, `SPEC.CLAIM`, or by its name alone.
+#[test]
+fn a_check_of_one_claim_takes_a_spec_claim_by_its_spec_name() {
+    let dir = std::env::temp_dir().join(format!("danger-cli-check-only-spec-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let spec = "spec Table {\n    var a: u64 = 0;\n    action t() when a < 3 { a = a + 1; }\n    invariant small: a < 2;\n    invariant within: a < 5;\n}\nexpect [] spec Table => violates Table.small;\n";
+    fs::write(dir.join("m.dg"), spec).unwrap();
+    let run = |args: &[&str]| {
+        let out = start::danger().current_dir(&dir).args(args).output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (ok, text) = run(&["check", "m.dg", "--spec", "Table", "--only", "Table.within"]);
+    assert!(ok, "only `Table.within` is judged: {text}");
+    let (ok, text) = run(&["check", "m.dg", "--spec", "Table", "--only", "within"]);
+    assert!(ok, "{text}");
+    let (ok, text) = run(&["check", "m.dg", "--spec", "Table", "--only", "Table.small"]);
+    assert!(!ok && text.contains("small"), "{text}");
+    let (ok, text) = run(&["check", "m.dg", "--spec", "Table", "--only", "Other.small"]);
+    assert!(!ok && text.contains("--only Other.small: no claim has that name") && text.contains("`SPEC.CLAIM`"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
 

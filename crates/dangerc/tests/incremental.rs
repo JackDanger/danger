@@ -1588,3 +1588,56 @@ fn a_dg_program_with_exports_builds_with_the_llvm_back_end() {
     let _ = run_danger(&["daemon", "stop"], &dir, &target, &[]);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The mir-llvm of the toolchain that `DANGER_TOOLCHAIN` names, if it builds hosted libraries: its
+/// `digests` command came with them.
+fn hosted_mir_llvm() -> Option<PathBuf> {
+    let tool = PathBuf::from(std::env::var_os("DANGER_TOOLCHAIN")?).join("mir-llvm/target/release/mir-llvm");
+    let out = Command::new(&tool).output().ok()?;
+    String::from_utf8_lossy(&out.stderr).contains("mir-llvm digests").then_some(tool)
+}
+
+/// `--lib --backend llvm`: mir-llvm compiles the archive from the crate's MIR, and the C++ host that
+/// `danger build --lib` serves links it as it links the rustc one. The archive says which MIR it is.
+#[test]
+fn a_hosted_library_built_by_the_llvm_back_end_serves_its_host() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    if !on_path("clang-19") || !on_path("ld.lld") || !on_path("c++") {
+        eprintln!("skipped: a hosted llvm library needs clang-19, ld.lld and c++ on PATH");
+        return;
+    }
+    let Some(_) = hosted_mir_llvm() else {
+        eprintln!("skipped: the toolchain that DANGER_TOOLCHAIN names has no mir-llvm that builds hosted libraries (`mir-llvm digests`)");
+        return;
+    };
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hosted");
+    let dir = temp_dir();
+    let target = dir.join("t");
+    let lib = dir.join("libcalls.a");
+    let out = run_danger(&["build", fixtures.join("calls.dg").to_str().unwrap(), "--lib", "--backend", "llvm", "--verbose", "-o", lib.to_str().unwrap()], &dir, &target, &[]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{said}");
+    let sha = said.split("compiled from MIR sha256 ").nth(1).map(|s| s[..64].to_owned()).unwrap_or_else(|| panic!("{said}"));
+    let archive = fs::read(&lib).unwrap();
+    let note = format!("rtm-sha256 {sha}\n");
+    assert!(archive.windows(note.len()).any(|w| w == note.as_bytes()), "the .danger.mir section of {} lacks {note}", lib.display());
+    let entry: &[u8] = b"\tcalls::calls_call\n";
+    assert!(archive.windows(entry.len()).any(|w| w == entry), "the section names no digest of calls_call");
+
+    let header = dir.join("calls.h");
+    let out = run_danger(&["emit", fixtures.join("calls.dg").to_str().unwrap(), "--abi", "cpp", "-o", header.to_str().unwrap()], &dir, &target, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let host = dir.join("calls");
+    let built = Command::new("c++").args(["-std=c++20", "-O1", "-I"]).arg(&dir).arg(fixtures.join("calls.cpp")).arg(&lib)
+        .args(["-lpthread", "-ldl", "-o"]).arg(&host).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    // A cancel unwinds the processes that wait: with an abort build each would end the host.
+    for _ in 0..3 {
+        let ran = Command::new("timeout").arg("120").arg(&host).output().unwrap();
+        assert!(ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("calls ok"), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    }
+    let _ = run_danger(&["daemon", "stop"], &dir, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}

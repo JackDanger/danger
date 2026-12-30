@@ -34,7 +34,7 @@ compiler-rt's helpers (runtime/outline_atomics.sh) that use LSE when the core ha
 rustc's -C target-cpu and -C target-feature do: on AArch64 an acquire load is \`ldar\`, and \`ldapr\`,
 which faults on a core without RCpc such as Cortex-A72, only with --target-cpu native or
 neoverse-n1 or --target-feature +rcpc. The runtime and the unwinder are built for the baseline."
-crate= verdict= output= response_file= target=x86_64 opt=3 unwind=false hosted=false library=false lto=true inputs=() emit_options=() target_cpu= target_features=
+crate= verdict= mir_sha256= output= response_file= target=x86_64 opt=3 unwind=false hosted=false library=false lto=true inputs=() emit_options=() target_cpu= target_features=
 while [ $# -gt 0 ]; do
   case $1 in
     --crate) crate=$2; shift 2 ;;
@@ -51,6 +51,7 @@ while [ $# -gt 0 ]; do
     --lib) library=true emit_options+=("$1"); shift ;;
     --shims) emit_options+=("$1" "$2"); shift 2 ;;
     --verified) verdict=$2; shift 2 ;;
+    --mir-sha256) mir_sha256=$2; shift 2 ;;
     --sha256|--references|--machine|--features|--hints|--proof-facts) emit_options+=("$1" "$2"); shift 2 ;;
     *) inputs+=("$1"); shift ;;
   esac
@@ -184,6 +185,7 @@ compile_hosted_runtime() {
   local object=$1 key cached included
   local hosted_flags=("${runtime_machine[@]}" -fPIC -fno-stack-protector)
   [ "$unwind" = false ] || hosted_flags+=(-DRATTLE_UNWINDS -funwind-tables)
+  [ "$library" = false ] || hosted_flags+=(-DRATTLE_LIBRARY)
   init_runtime_cache "${hosted_flags[@]}"
   included=$(cat "$here/runtime/runtime.c" "$here/runtime/unwind.c" | hash_stdin)
   key=$(runtime_cache_key "$here/runtime/hosted.c" "$included")
@@ -258,7 +260,29 @@ if [ "$hosted" = true ] && [ "$library" = false ]; then
     exit 0
   fi
 fi
+if [ -n "$mir_sha256" ]; then
+  # The crate's MIR is the last input: what is compiled is what was hashed when it was written.
+  [ "$library" = true ] && [ "$hosted" = true ] || { echo "--mir-sha256 goes with --lib --hosted" >&2; exit 2; }
+  found=$(hash_stdin < "${inputs[${#inputs[@]}-1]}")
+  [ "$found" = "$mir_sha256" ] || { echo "the crate's MIR ${inputs[${#inputs[@]}-1]} has SHA-256 $found, not $mir_sha256" >&2; exit 1; }
+fi
 "$tool" emit --target "$target" ${emit_options[@]+"${emit_options[@]}"} --output "$output.ll" "${program[@]}"
+if [ "$library" = true ] && [ "$hosted" = true ]; then
+  # A library that foreign code links and starts: the program, the hosted runtime without main,
+  # and the .danger.mir section, if any, that names what it was compiled from (DANGER_MIR_NOTE).
+  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" -fPIC -c "$output.ll" -o "$output.program.o"
+  compile_hosted_runtime "$output.hosted.o"
+  objects=("$output.program.o" "$output.hosted.o")
+  if [ -n "${DANGER_MIR_NOTE:-}" ]; then
+    "$clang" --target=$triple -x assembler -c -o "$output.mir.o" - <<END_OF_NOTE
+  .section .danger.mir,"",@progbits
+  .incbin "$DANGER_MIR_NOTE"
+END_OF_NOTE
+    objects+=("$output.mir.o")
+  fi
+  "$lld" -r "${objects[@]}" -o "$output"
+  exit 0
+fi
 if [ "$library" = true ]; then
   # Library consumers can use any native linker. An unlinked -flto
   # output is LLVM bitcode, even when the output is named *.o.

@@ -232,9 +232,11 @@ Where one does not hold yet, the gap is a request below.
   beside an unoptimized one that takes longer than 2 s, and starts over once it is there. The build
   costs 7 to 18 s of processor time. Done when an audit starts over only if it ends sooner for it.
 
-- **`--lib` with the llvm backend.** `danger build --lib` links with the rustc backend only. Done when
-  `--backend llvm --lib` writes the archive from the MIR the MIR explorer checks, and a content hash
-  ties the checked MIR to the linked one.
+- **The MIR explorer checks the MIR that `--lib --backend llvm` ships.** The archive names the MIR it
+  was compiled from (`.danger.mir`), but the MIR explorer's `rattle mir --danger-model` refuses
+  `#[model]`, `#[native]`, `param` and `model {}`, so no hosted library has a checked MIR to compare
+  with. Done when the explorer takes them and `danger build --lib` refuses a shared function whose
+  explorer MIR digest differs from its native one.
 - **Crashes in the model of a linked runtime.** `STEM_shutdown` and a panicking process end the
   program, but the checker explores no run that crashes and starts again. Done when `restarts N;` lets
   the checker reset processes, shared state and the network at any step, up to N times, while spec

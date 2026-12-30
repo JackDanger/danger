@@ -168,6 +168,7 @@ impl Machine {
 }
 
 /// One native build of a single-file program (or a Rattle crate directory with sibling modules and proofs/).
+#[derive(Clone, Copy)]
 pub struct Build<'a> {
     pub source: &'a Path,
     /// Optional crate directory holding sibling `.rt`/`.rs`/`.dg` modules and optional `proofs/`/`specs/`.
@@ -546,6 +547,28 @@ impl Build<'_> {
             eprintln!("danger: Rattle library {:.2} s", started.elapsed().as_secs_f64());
         }
         Ok(())
+    }
+
+    /// The llvm back end's object of a library that foreign code links: the crate's exports, the
+    /// hosted runtime without main, and the `.danger.mir` section (`rattle-build.sh --staticlib`).
+    pub fn compile_hosted_library(&self, edition: &str, verbose: bool) -> Result<Vec<u8>, String> {
+        self.validate()?;
+        if self.backend != Backend::Llvm {
+            return Err(format!("a hosted library is built by the llvm back end, not {}", self.backend.name()));
+        }
+        let started = Instant::now();
+        let mut build = self.remote_build(edition, false)?;
+        let plain = "rattle-build.sh\" --backend llvm ";
+        if !build.script.contains(plain) {
+            return Err("the build host's script runs no llvm build".into());
+        }
+        build.script = build.script.replacen(plain, "rattle-build.sh\" --backend llvm --staticlib ", 1);
+        build.description = format!("llvm library build of {}", self.source.display());
+        let object = build.download(false)?;
+        if verbose {
+            eprintln!("danger: llvm library {:.2} s", started.elapsed().as_secs_f64());
+        }
+        Ok(object)
     }
 
     /// Sends the program (or crate directory) and `scripts/rattle-build.sh` to the build host's

@@ -367,3 +367,37 @@ fn a_host_calls_a_process_and_waits_for_its_reply_until_a_cancel() {
         assert!(String::from_utf8_lossy(&ran.stdout).contains("calls ok"));
     }
 }
+
+/// A library whose shared fn `cost` is checked at the model's bounds, and maybe tells the builds apart.
+fn bounded_library(cost: &str) -> String {
+    format!(
+        "param HOSTED: bool = true;\nparam LIMIT: u64 = 1_000_000;\nmodel {{ HOSTED = false; LIMIT = 3; }}\n\
+         #[native]\nfn get() -> u64 {{ 7 }}\n#[model]\nfn get() -> u64 {{ 2 }}\n\
+         pub fn cost(x: u64) -> u64 {{ {cost} }}\n\
+         shared total: u64 = 0;\nproc adder[i in 0..2] {{\n    fetch total += cost(get());\n}}\n"
+    )
+}
+
+/// A shared fn runs in the checker and in the library under one name, so one that branches on
+/// `HOSTED` or `MODEL` is refused. One that names a bound the model shrinks is built, reported, and
+/// given a test to write at the production bound.
+#[test]
+fn a_library_refuses_a_shared_fn_that_tells_the_builds_apart() {
+    let dir = scratch().join("alike");
+    std::fs::create_dir_all(&dir).unwrap();
+    let telling = dir.join("telling.dg");
+    std::fs::write(&telling, bounded_library("if HOSTED { x } else { x + 1 }")).unwrap();
+    let out = start::danger().args(["build"]).arg(&telling).arg("--lib").arg("-o").arg(dir.join("libtelling.a")).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("the shared fn `cost` names HOSTED") && said.contains("`#[model]` fn and a `#[native]` fn"), "{said}");
+
+    let bounded = dir.join("bounded.dg");
+    std::fs::write(&bounded, bounded_library("x.min(LIMIT)")).unwrap();
+    let out = start::danger().args(["build"]).arg(&bounded).arg("--lib").arg("-o").arg(dir.join("libbounded.a")).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("danger: 1 shared fns from the same text, 1 model-only, 1 native-only; 1 use bounds the model shrinks: cost"), "{said}");
+    let tests = said.split("tests to write at the production bounds: ").nth(1).and_then(|l| l.lines().next()).unwrap_or_else(|| panic!("{said}"));
+    let stub = std::fs::read_to_string(tests.trim()).unwrap();
+    assert!(stub.contains("fn cost_at_production_bounds()") && stub.contains("LIMIT = 1_000_000 (checked at 3)"), "{stub}");
+}

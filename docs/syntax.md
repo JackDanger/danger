@@ -451,7 +451,10 @@ explorers only when their selected verdicts agree.
 **Verdicts**
 - `pass`
 - `violates NAME, ..`: an invariant, transition, property, monitor or `refines` (named by its spec).
-  A run must break each claim you name, and the first failure found must be one of them
+  A run must break each claim you name, and the first failure found must be one of them. The list
+  means all of them, not any one: when the search breaks one named claim and ends without breaking
+  another, the `expect` fails with `No run that this search made breaks ..`, or is undecided when a
+  bound cut the search short. Name only the claims the variant must break.
 - `assertion`: including panics and unhandled messages
 - `deadlock`
 - `proved CLAIM` or `proved CLAIM given CLAIM, ..`: [a proof](claims.md#expecting-a-proof) that rests on exactly those claims

@@ -347,6 +347,8 @@ pub struct Module<'p> {
     thread_local_size: u64,
     declarations: BTreeSet<String>,
     pub failures: Vec<String>,
+    /// A library's C entries: each symbol with the instance it names.
+    exports: Vec<(String, InstanceId)>,
     pub intrinsic_fallbacks: Vec<IntrinsicFallback>,
 }
 
@@ -394,6 +396,7 @@ impl<'p> Module<'p> {
             thread_local_size: 0,
             declarations: BTreeSet::new(),
             failures: Vec::new(),
+            exports: Vec::new(),
             intrinsic_fallbacks: Vec::new(),
         }
     }
@@ -683,15 +686,24 @@ impl<'p> Module<'p> {
 
     fn prepare_library(&mut self, crate_name: &str) {
         let prefix = format!("{crate_name}::");
+        let own = |function: &crate::mir::Function, name: &str| name.starts_with(&prefix) && function.generics.parameter_count == 0;
         let roots: Vec<ItemId> = self
             .program
             .functions
             .iter()
-            .filter(|(_, (name, function))| name.starts_with(&prefix) && function.parameters.is_empty())
+            .filter(|(_, (name, function))| own(function, name) && function.parameters.is_empty())
             .map(|(&id, _)| id)
             .collect();
         for id in roots {
             self.instance(id, Vec::new());
+        }
+        // `#[unsafe(no_mangle)] extern "C" fn`: the library defines the symbol, for the code that links it.
+        for crossing in crate::foreign::crossings(self.program) {
+            let Some(symbol) = crossing.symbol.clone().filter(|_| crossing.role == crate::foreign::Role::Entry) else { continue };
+            if self.program.functions.get(&crossing.function).is_some_and(|(name, function)| own(function, name)) {
+                let instance = self.instance(crossing.function, Vec::new());
+                self.exports.push((symbol, instance));
+            }
         }
     }
 
@@ -856,6 +868,16 @@ impl<'p> Module<'p> {
                 )
                 .unwrap();
             }
+        } else if self.unwind.is_some() {
+            // A library that unwinds: the runtime's raise reads the area size, and its functions have tables.
+            writeln!(
+                entry_out,
+                "@rattle_unwind_area_bytes = constant i64 {reserved}\n@rattle_thread_local_size = constant i64 {}\nattributes #{FUNCTION_ATTRIBUTES} = {{ uwtable {base_attrs} }}",
+                self.thread_local_size.max(reserved),
+            )
+            .unwrap();
+            self.declare("declare i32 @rattle_personality(...)");
+            self.declare("declare void @rattle_caught(ptr) nounwind");
         } else {
             writeln!(
                 entry_out,
@@ -865,6 +887,11 @@ impl<'p> Module<'p> {
             .unwrap();
         }
         sink(ModuleChunk::Text(&entry_out));
+        let mut exported = String::new();
+        for (symbol, instance) in &self.exports {
+            writeln!(exported, "@\"{symbol}\" = alias i8, ptr {}", self.instance_name(*instance)).unwrap();
+        }
+        sink(ModuleChunk::Text(&exported));
         for (part, is_size) in self.part_queries.clone() {
             let text = self.part_query_text(part, is_size);
             sink(ModuleChunk::Defined(text));
