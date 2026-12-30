@@ -129,6 +129,9 @@ pub struct Audit {
     pub cut: Option<String>,
     /// The bytes of one state, and the bytes the original's states may take.
     pub bound: Option<(usize, usize)>,
+    /// The states the original may keep, and what sets that number: `max-states`, `memory-mb`,
+    /// `memory` (the fixed memory bound), `quick` or `default`.
+    pub budget: Option<(usize, String)>,
     pub findings: Vec<Finding>,
     pub suggestions: Vec<Suggestion>,
     /// Claims to try for a break whose suggestion does not stand.
@@ -768,6 +771,10 @@ fn read(output: &str, audit: &mut Audit) -> Result<(), String> {
         let number = |text: &str| text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|&k| k < ran.len()).ok_or(format!("the audit's checker wrote `{line}`"));
         match fields[..] {
             ["bound", bytes, all] => audit.bound = bytes.parse().ok().zip(all.parse().ok()),
+            ["bound", bytes, all, states, limit] => {
+                audit.bound = bytes.parse().ok().zip(all.parse().ok());
+                audit.budget = states.parse().ok().map(|states| (states, limit.to_string()));
+            }
             ["original", "pass", states, end] => {
                 started = true;
                 audit.cut = (end != "complete").then(|| end.to_string());

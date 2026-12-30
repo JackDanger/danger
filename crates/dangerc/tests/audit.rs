@@ -583,11 +583,27 @@ fn the_memory_of_an_audit_is_set_by_memory_mb_and_named_when_it_cuts() {
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("more states than the audit's memory bound allows (") && text.contains("bytes fill its 768 KB; --memory-mb sets it)"), "{text}");
     assert!(text.contains("--memory-mb 4`"), "the next step names the flag: {text}");
+    assert!(text.contains(" states, set by --memory-mb, below the 3000000 that --max-states asks for: states of "), "the header names what sets the budget: {text}");
     let (_, text) = suite.audit(model, &["--memory-mb", "64"]);
     assert!(!text.contains("Undecided") && text.contains(" 0 undecided,"), "{text}");
     let (code, text) = suite.run(&["audit", "m.dg", "--memory-mb", "none"]);
     assert_eq!(code, 4, "{text}");
     assert!(text.contains("--memory-mb takes a positive integer"), "{text}");
+}
+
+/// `--max-states` sets how many states an audit keeps when it is the smaller bound, and the
+/// header and the JSON say so, with the number.
+#[test]
+fn the_states_of_an_audit_are_set_by_max_states_when_it_is_the_smaller_bound() {
+    let suite = Suite::new("max-states");
+    let model = "shared count: u64 = 0;\nproc worker[i in 0..2] {\n    for k in 0u64..20 { fetch count += 1; }\n}\ninvariant exact: !(forall p in worker { p.done() }) || count == 40;\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(model, &["--max-states", "50", "--memory-mb", "64"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("state budget: 50 states, set by --max-states"), "{text}");
+    let (_, json) = suite.audit(model, &["--max-states", "50", "--json"]);
+    assert!(json.contains(r#""budget":{"states":50,"set_by":"max-states""#), "{json}");
+    let (_, text) = suite.audit(model, &[]);
+    assert!(text.contains("state budget: 400000 states, the default bound; --max-states sets it"), "{text}");
 }
 
 /// A model that takes items from another `.dg` file with `use` has them written in, so the local

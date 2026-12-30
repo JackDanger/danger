@@ -81,6 +81,30 @@ fn place(suggestion: &Suggestion) -> String {
     format!(" with {}", labels.join(" and "))
 }
 
+/// The states the original may keep, and what sets that number, in words.
+pub fn budget(request: &Request, audit: &Audit) -> Option<String> {
+    let (states, by) = audit.budget.as_ref()?;
+    let size = audit.bound.map(|(bytes, all)| {
+        let room = if all >= 1 << 20 { format!("{} MB", all >> 20) } else { format!("{} KB", all >> 10) };
+        format!("states of {bytes} bytes fill {room}")
+    });
+    let size = size.unwrap_or_default();
+    let why = match by.as_str() {
+        "max-states" => "set by --max-states".to_string(),
+        "memory-mb" => match request.states {
+            Some(asked) => format!("set by --memory-mb, below the {asked} that --max-states asks for: {size}"),
+            None => format!("set by --memory-mb: {size}"),
+        },
+        "memory" => match request.states {
+            Some(asked) => format!("set by the audit's memory bound, below the {asked} that --max-states asks for: {size}; --memory-mb raises it"),
+            None => format!("set by the audit's memory bound: {size}; --memory-mb raises it"),
+        },
+        "quick" => "the quick audit's bound".to_string(),
+        _ => "the default bound; --max-states sets it".to_string(),
+    };
+    Some(format!("state budget: {states} states, {why}"))
+}
+
 /// The one thing to do about a finding.
 fn next(request: &Request, audit: &Audit, k: usize) -> String {
     let finding = &audit.findings[k];
@@ -283,6 +307,9 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     with.extend(audit.model.iter().map(|m| format!("model {m}")));
     let with = if with.is_empty() { String::new() } else { format!(" ({})", with.join(" ")) };
     println!("danger audit {file}{with}");
+    if let Some(budget) = budget(request, audit) {
+        println!("  {budget}");
+    }
     if let Some((how, claim, why)) = &audit.stopped {
         let what = match how.as_str() {
             "broken" => format!("the program itself breaks `{claim}`: {why}"),
@@ -636,12 +663,13 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         format!("{{\"status\":{},\"claim\":{},\"reason\":{},\"next\":{}}}", quoted(how), quoted(claim), quoted(why), quoted(&format!("run `{}` and fix that first", command(request, audit, "check"))))
     });
     format!(
-        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"lemmas\":{},\"contracts\":{},\"cheats\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
+        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"budget\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"lemmas\":{},\"contracts\":{},\"cheats\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
         quoted(&request.file.to_string_lossy()),
         list(audit.variants.iter().map(|v| quoted(v)).collect()),
         text(&audit.model),
         audit.states,
         audit.cut.is_none() && audit.stopped.is_none(),
+        audit.budget.as_ref().map_or("null".into(), |(states, by)| format!("{{\"states\":{states},\"set_by\":{},\"text\":{}}}", quoted(by), quoted(&budget(request, audit).unwrap_or_default()))),
         list(findings),
         list(remarks),
         list(lemmas),

@@ -2110,9 +2110,18 @@ where
         None if options.wide => (4 * ORIGINAL_BYTES, 4 * FRESH_BYTES),
         None => (ORIGINAL_BYTES, FRESH_BYTES),
     };
-    options.states = options.states.min(original_bytes / bytes);
+    let room = original_bytes / bytes;
+    // What sets the number of states the original may keep: the smaller of the two bounds.
+    let limit = match (room < options.states, options.memory.is_some()) {
+        (true, true) => "memory-mb",
+        (true, false) => "memory",
+        (false, _) if options.quick => "quick",
+        (false, _) if options.wide => "max-states",
+        (false, _) => "default",
+    };
+    options.states = options.states.min(room);
     options.fresh = options.fresh.min(fresh_bytes / bytes).max(1);
-    out(format!("bound\t{bytes}\t{original_bytes}"));
+    out(format!("bound\t{bytes}\t{original_bytes}\t{}\t{limit}", options.states));
     let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::breaks()).collect());
     let mut original = match Original::explore::<M>(options.states, !numbers.is_empty()) {
         Ok(original) => original,
