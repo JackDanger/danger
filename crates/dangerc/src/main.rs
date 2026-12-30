@@ -61,6 +61,7 @@ mod repeat_payload;
 mod single_slot;
 mod ops;
 mod parser;
+mod predicates;
 mod positions;
 mod protect_specs;
 mod quick;

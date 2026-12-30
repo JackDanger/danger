@@ -357,3 +357,35 @@ expect [] => pass;
     let run = p.run("app/sub/main.dg", &["test"]);
     assert_eq!(run.code, 0, "{}", run.text);
 }
+
+#[test]
+fn imported_predicate_expands_for_check_and_prove() {
+    let p = Project::new("predicate");
+    p.file(
+        "app/preds.dg",
+        r#"
+pub predicate busy(p): worker[p].at("label step1") || worker[p].at("label step2");
+"#,
+    );
+    p.file(
+        "app/sub/main.dg",
+        r#"
+use preds::busy;
+shared x: u64 = 0;
+proc worker[p in 0..2] {
+    label step1;
+    store x = 1;
+    label step2;
+    store x = 1;
+}
+invariant quiet: forall p in 0..2 { !busy(p) || x <= 1 };
+expect [] => pass;
+"#,
+    );
+    let check = p.run("app/sub/main.dg", &["check"]);
+    assert_eq!(check.code, 0, "{}", check.text);
+    if start::live_z3() {
+        let prove = p.run("app/sub/main.dg", &["prove"]);
+        assert_eq!(prove.code, 0, "{}", prove.text);
+    }
+}

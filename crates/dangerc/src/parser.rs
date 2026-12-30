@@ -66,6 +66,7 @@ pub fn expanded(tokens: Vec<Token>) -> Result<Vec<Token>> {
 type Expanded = (Vec<Token>, Vec<crate::codes::Codes>, Vec<crate::names::Names>, Vec<crate::records::Record>, Vec<(String, Tokens)>, Vec<crate::coverage::Matrix>);
 
 fn expand(tokens: Vec<Token>) -> Result<Expanded> {
+    let tokens = crate::predicates::expand(tokens)?;
     let (tokens, _) = crate::fresh::expand(tokens)?;
     let (tokens, codes) = crate::codes::expand(tokens)?;
     let (tokens, names) = crate::names::expand(tokens)?;

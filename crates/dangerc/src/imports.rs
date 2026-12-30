@@ -39,7 +39,7 @@ struct Use {
 }
 
 /// The Danger items that a `use` can name, beside the Rust ones that the parser reads.
-const DANGER: [&str; 7] = ["param", "variant", "spec", "record", "codes", "names", "shape"];
+const DANGER: [&str; 8] = ["param", "variant", "spec", "record", "codes", "names", "shape", "predicate"];
 
 /// One item taken from another file.
 struct Item {
@@ -382,7 +382,7 @@ fn within(tokens: Tokens, file: &Path, state: &mut ResolveState) -> Result<Token
 /// the body of `mod h { .. }`, which sees them as an inline module does. Any other `#[path]` module
 /// stays as it is.
 fn opened(tokens: Tokens, file: &Path, state: &mut ResolveState) -> Result<Tokens> {
-    const HOISTED: [&str; 6] = ["param", "variant", "shape", "codes", "names", "record"];
+    const HOISTED: [&str; 7] = ["param", "variant", "shape", "codes", "names", "record", "predicate"];
     if !tokens.iter().any(|t| t.is("path")) {
         return Ok(tokens);
     }
@@ -478,9 +478,9 @@ fn rename(tokens: &[Token], renames: &BTreeMap<String, String>, line: u32) -> To
 
 /// The top-level names this file declares, each with the text of its item.
 fn local_names(tokens: &[Token]) -> BTreeMap<String, String> {
-    const ITEMS: [&str; 19] = [
+    const ITEMS: [&str; 20] = [
         "fn", "const", "static", "struct", "enum", "type", "trait", "param", "union", "variant", "spec", "shared", "aux", "ghost", "proc", "machine", "monitor",
-        "record", "shape",
+        "record", "shape", "predicate",
     ];
     let mut out = BTreeMap::new();
     for item in top_items(tokens) {

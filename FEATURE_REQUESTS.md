@@ -315,9 +315,6 @@ Where one does not hold yet, the gap is a request below.
   message from one sender, and lets two of one kind overtake each other. After `send Msg::Data { n: 1 };
   send Msg::Data { n: 2 }` to a default mailbox, `check` settles that 2 is not received first, and
   `--prove` does not. Done when a receiver of numbered messages is proved to see the numbers rise.
-- **Name a predicate over processes.** The lemmas of `paxos.dg` repeat `proposer[p].at("..") || ..` for the same
-  three places, since a `fn` cannot read a process. Done when a claim can name such a predicate once and
-  use it at any `p`.
 - **Write `by` for the user.** `danger prove` finds which hypotheses each step used, and a long proof still
   needs its `by` lists by hand. Done when a proof that ends without them prints the lists that make it fast,
   and one that runs out of work names the lemmas that its last counterexample contradicts.
