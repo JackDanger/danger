@@ -557,3 +557,107 @@ fn builtin_z3_dg_proves_real_examples_without_external_z3() {
         );
     }
 }
+
+#[test]
+fn numbers_that_happen_to_be_equal_in_a_model_need_not_be() {
+    let head = "(declare-fun f (Int) Int)\n(declare-fun p (Int) Bool)\n(declare-const x Int)\n(declare-const y Int)\n";
+    let ask = |asserts: &str| run_z3_dg(&format!("{head}{asserts}(check-sat)\n"));
+    assert_eq!(ask("(assert (and (<= 0 x) (<= x 5) (<= 0 y) (<= y 5)))\n(assert (not (= (f x) (f y))))\n"), "sat");
+    assert_eq!(ask("(assert (and (<= 0 x) (<= x 0) (<= 0 y) (<= y 0)))\n(assert (not (= (f x) (f y))))\n"), "unsat");
+    assert_eq!(ask("(assert (= y (+ x 1)))\n(assert (< (f y) (f (+ 1 x))))\n"), "unsat");
+    assert_eq!(ask("(assert (= y (+ x 1)))\n(assert (p y))\n(assert (not (p (+ 1 x))))\n"), "unsat");
+}
+
+#[test]
+fn a_core_names_what_the_answer_rests_on_beside_what_is_always_true() {
+    let script = "(set-option :produce-unsat-cores true)\n(declare-const x Int)\n(declare-const y Int)\n(assert (! (= 1 1) :named h0))\n\
+        (assert (! (<= y 3) :named h1))\n(assert (! (<= 7 x) :named h2))\n(assert (! (<= x 5) :named h3))\n(check-sat)\n(get-unsat-core)\n";
+    assert_eq!(run_z3_dg(script), "unsat\n(h2 h3)");
+    assert_eq!(run_z3_dg("(set-option :produce-unsat-cores true)\n(declare-const x Int)\n(assert (! (<= x 5) :named h0))\n(assert (! (= 1 2) :named h1))\n(check-sat)\n(get-unsat-core)\n"), "unsat\n(h1)");
+}
+
+/// Random questions about numbers, an array and a function.
+struct Asked(u64);
+
+impl Asked {
+    fn roll(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) % n
+    }
+
+    fn number(&mut self, deep: u32) -> String {
+        let kind = self.roll(if deep > 0 { 9 } else { 3 });
+        let mut one = || self.number(deep.saturating_sub(1));
+        match kind {
+            0 | 1 => ["x", "y", "z", "w"][self.roll(4) as usize].to_owned(),
+            2 => self.roll(4).to_string(),
+            3 => format!("(+ {} {})", one(), one()),
+            4 => format!("(- {} {})", one(), one()),
+            5 => format!("(f {})", one()),
+            6 => format!("(select a {})", one()),
+            7 => format!("(select (store a {} {}) {})", one(), one(), one()),
+            _ => format!("(ite {} {} {})", self.truth(0), self.number(deep - 1), self.number(deep - 1)),
+        }
+    }
+
+    fn truth(&mut self, deep: u32) -> String {
+        match self.roll(if deep > 0 { 8 } else { 5 }) {
+            order @ 0..=4 => format!("({} {} {})", ["<=", "<", "=", ">=", "="][order as usize], self.number(deep.min(1) + 1), self.number(1)),
+            5 => format!("(not {})", self.truth(deep - 1)),
+            joined => format!("({} {} {})", if joined == 6 { "and" } else { "or" }, self.truth(deep - 1), self.truth(deep - 1)),
+        }
+    }
+}
+
+/// The two solvers agree, and what the built-in one says an answer rests on is enough for z3.
+#[test]
+fn the_built_in_solver_agrees_with_z3_on_random_questions() {
+    let z3 = |script: &str| {
+        let mut child = Command::new("z3").args(["-smt2", "-in"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+        child.stdin.take()?.write_all(script.as_bytes()).ok()?;
+        Some(String::from_utf8(child.wait_with_output().ok()?.stdout).unwrap())
+    };
+    if z3("(check-sat)").is_none() {
+        return;
+    }
+    let mut dice = Asked(0x9e37_79b9_7f4a_7c15);
+    let asked: Vec<(String, Vec<String>)> = (0..400)
+        .map(|_| {
+            let mut head = String::from("(declare-fun f (Int) Int)\n(declare-const a (Array Int Int))\n");
+            for name in ["x", "y", "z", "w"] {
+                head += &format!("(declare-const {name} Int)\n");
+                if dice.roll(5) > 0 {
+                    head += &format!("(assert (and (<= 0 {name}) (<= {name} {})))\n", 1 + dice.roll(5));
+                }
+            }
+            (head, (0..2 + dice.roll(5)).map(|_| dice.truth(2)).collect())
+        })
+        .collect();
+    let script: String = asked
+        .iter()
+        .map(|(head, all)| {
+            let named: String = all.iter().enumerate().map(|(n, t)| format!("(assert (! {t} :named h{n}))\n")).collect();
+            format!("(reset)\n(set-option :produce-unsat-cores true)\n{head}{named}(check-sat)\n(get-unsat-core)\n")
+        })
+        .collect();
+    let verdicts = |out: &str| -> Vec<String> { out.lines().filter(|l| ["sat", "unsat", "unknown"].contains(l)).map(str::to_owned).collect() };
+    let (ours, theirs) = (run_z3_dg(&script), z3(&script).unwrap());
+    let (said, expected) = (verdicts(&ours), verdicts(&theirs));
+    assert_eq!((said.len(), expected.len()), (asked.len(), asked.len()), "{ours}");
+    for (n, (head, all)) in asked.iter().enumerate() {
+        assert_eq!(said[n], expected[n], "question {n}:\n{head}{}", all.join("\n"));
+    }
+    let cores = ours.lines().zip(ours.lines().skip(1)).filter(|(verdict, _)| *verdict == "unsat").map(|(_, core)| core);
+    let refuted = asked.iter().zip(&said).filter(|(_, verdict)| *verdict == "unsat").map(|(question, _)| question);
+    let mut rests = String::new();
+    let mut count = 0;
+    for ((head, all), core) in refuted.zip(cores) {
+        let few: String = core.trim_matches(['(', ')']).split_whitespace().map(|h| format!("(assert {})\n", all[h[1..].parse::<usize>().unwrap()])).collect();
+        rests += &format!("(reset)\n{head}{few}(check-sat)\n");
+        count += 1;
+    }
+    assert!(count > 40, "{count}");
+    assert_eq!(verdicts(&z3(&rests).unwrap()), vec!["unsat"; count]);
+}

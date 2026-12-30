@@ -50,6 +50,7 @@ use super::smt2::{
     format_bv, parse_command, parse_sexprs, Command, DatatypeDecl, SExpr, Sort, Term,
 };
 use super::tactics::{parse_tactic, simplify_term};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +146,8 @@ pub struct Session {
     assertions: Vec<Term>,
     simp_assertions: Vec<Term>,
     named_assertions: Vec<(String, Term)>,
+    /// The name of each formula that is being solved, if it has one.
+    names: Vec<Option<String>>,
     soft_assertions: Vec<(Term, u64, Option<String>)>,
     objectives: Vec<(bool, Term)>,
     scopes: Vec<ScopeFrame>,
@@ -184,6 +187,7 @@ impl Session {
             assertions: Vec::new(),
             simp_assertions: Vec::new(),
             named_assertions: Vec::new(),
+            names: Vec::new(),
             soft_assertions: Vec::new(),
             objectives: Vec::new(),
             scopes: Vec::new(),
@@ -829,16 +833,22 @@ impl Session {
         // MBQI loop: if no unexpanded Foralls exist, runs exactly once.
         let max_mbqi_rounds = if unexpanded_foralls.is_empty() { 1 } else { 8 };
         for round in 0..max_mbqi_rounds {
-            if raw_asserts.iter().chain(&raw_assumps).any(|t| matches!(t, Term::Bool(false))) {
+            let named: HashMap<&Term, &str> = self.named_assertions.iter().map(|(n, t)| (t, n.as_str())).collect();
+            let name = |at: usize| self.assertions.get(at).and_then(|raw| named.get(raw)).map(|n| (*n).to_owned());
+            if let Some(at) = raw_asserts.iter().chain(&raw_assumps).position(|t| matches!(t, Term::Bool(false))) {
+                self.last_core = name(at).into_iter().collect();
+                self.last_unsat_assumptions = at.checked_sub(raw_asserts.len()).map(|at| assumptions[at].clone()).into_iter().collect();
                 self.last_verdict = Some(Verdict::Unsat);
                 self.last_proof = "(proof (unsat))".to_owned();
                 return Verdict::Unsat;
             }
-            let non_trivial: Vec<Term> = raw_asserts
+            let (names, non_trivial): (Vec<Option<String>>, Vec<Term>) = raw_asserts
                 .iter()
-                .filter(|t| !matches!(t, Term::Bool(true)))
-                .cloned()
-                .collect();
+                .enumerate()
+                .filter(|(_, t)| !matches!(t, Term::Bool(true)))
+                .map(|(at, t)| (name(at), t.clone()))
+                .unzip();
+            self.names = names;
             let v = if non_trivial.is_empty() && raw_assumps.iter().all(|t| matches!(t, Term::Bool(true))) {
                 self.populate_default_model(&sorts);
                 Verdict::Sat
@@ -1104,9 +1114,8 @@ impl Session {
             }
         } else {
             // Track named assertions via assumption literals so `get-unsat-core` is exact!
-            let named_set: HashMap<&Term, &str> = self.named_assertions.iter().map(|(n, t)| (t, n.as_str())).collect();
-            for (raw, simp) in self.assertions.iter().zip(asserts.iter()) {
-                if let Some(&n) = named_set.get(raw) {
+            for (name, simp) in self.names.iter().zip(asserts) {
+                if let Some(n) = name {
                     let Ok(l) = bv.encode_bool(simp, sorts) else { return None };
                     assumed_lits.push(l);
                     lit_to_name.insert(l, n.to_owned());
@@ -1215,6 +1224,13 @@ impl Session {
             })
             .collect();
 
+        // Each theory sees a name where a term of the other stands inside one of its own.
+        let mut parted = Parted { sigs: &self.fun_sigs, names: HashMap::new(), axioms: Vec::new() };
+        let pre_asserts: Vec<Term> = pre_asserts.iter().map(|a| parted.part(a, sorts)).collect();
+        let pre_assumps: Vec<Term> = pre_assumps.iter().map(|a| parted.part(a, sorts)).collect();
+        let mut theory_axioms: Vec<Term> = theory_axioms.iter().map(|a| parted.part(a, sorts)).collect();
+        theory_axioms.append(&mut parted.axioms);
+
         // Phase B: Lift non-Bool `ite` expressions (including those produced by array ROW & `abs`)
         // into fresh variables with defining implications.
         let mut ite_counter = 0usize;
@@ -1237,8 +1253,10 @@ impl Session {
 
         // NIA/NRA outer refinement loop: runs once when no nonlinear products exist.
         let max_nia_rounds = if nia_prods.is_empty() { 1 } else { 16 };
+        let before = self.work_total;
         for nia_round in 0..max_nia_rounds {
-            let v = self.solve_cdcl_t_linear(&lifted_asserts, &lifted_assumps, sorts, limit);
+            let left = limit.saturating_sub(self.work_total - before);
+            let v = self.solve_cdcl_t_linear(&lifted_asserts, &lifted_assumps, sorts, left);
             if v != Verdict::Sat || nia_prods.is_empty() {
                 return v;
             }
@@ -1314,10 +1332,9 @@ impl Session {
                 tseitin.sat.add(&[l]);
             }
         } else {
-            let named_set: HashMap<&Term, &str> = self.named_assertions.iter().map(|(n, t)| (t, n.as_str())).collect();
             for (idx, simp) in lifted_asserts.iter().enumerate() {
                 let l = tseitin.encode(simp);
-                if let Some(&n) = self.assertions.get(idx).and_then(|raw| named_set.get(raw)) {
+                if let Some(n) = self.names.get(idx).and_then(Option::as_ref) {
                     assumed_lits.push(l);
                     lit_to_name.insert(l, n.to_owned());
                 } else {
@@ -1333,8 +1350,9 @@ impl Session {
 
         let max_theory_rounds = 2048;
         for _ in 0..max_theory_rounds {
-            let sat_res = sat.solve(&assumed_lits, limit);
-            self.work_total += sat.work;
+            let before = sat.work;
+            let sat_res = sat.solve(&assumed_lits, limit.saturating_sub(before));
+            self.work_total += sat.work - before;
             match sat_res {
                 None => {
                     self.last_reason_unknown = "resource limit".to_owned();
@@ -1420,45 +1438,70 @@ impl Session {
                 None
             };
 
-            // 3. Nelson-Oppen equality sharing: propagate LIA-derived equalities (`v == c`, `u == v`)
-            // into EUF so combined `QF_AUFLIA` constraints (e.g. `w = 5 /\ select(a, w) != select(a, 5)`)
-            // are detected and blocked soundly.
+            // 3. Nelson-Oppen equality sharing. Terms that have one value in the LIA model need not be equal in
+            // another, so a conflict that rests on such a guess is a lemma about that equality, which SAT then decides.
             if let Some(ref m) = lia_model {
-                let mut no_conflict = false;
-                let mut by_val: Vec<(String, BigRat)> = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                by_val.sort_by(|a, b| a.0.cmp(&b.0));
-                for (name, rat) in &by_val {
-                    if rat.is_int() {
-                        let vn = euf.intern(name.clone(), Vec::new());
-                        let cn = euf.intern(format!("#int:{}", rat.floor()), Vec::new());
-                        if euf.assert_eq(vn, cn, usize::MAX).is_err() {
-                            no_conflict = true;
-                            break;
-                        }
+                let mut alike: BTreeMap<(bool, BigRat), Vec<(NodeId, Term)>> = BTreeMap::new();
+                let mut named: Vec<(&String, &BigRat)> = m.iter().collect();
+                named.sort();
+                for (name, value) in named {
+                    if let Some(node) = euf.known(name) {
+                        let real = matches!(sorts.get(name), Some(Sort::Real));
+                        alike.entry((real, value.clone())).or_default().push((node, Term::Var(name.clone())));
                     }
                 }
-                if !no_conflict {
-                    for i in 0..by_val.len() {
-                        for j in (i + 1)..by_val.len() {
-                            if by_val[i].1 == by_val[j].1 {
-                                let n1 = euf.intern(by_val[i].0.clone(), Vec::new());
-                                let n2 = euf.intern(by_val[j].0.clone(), Vec::new());
-                                if euf.assert_eq(n1, n2, usize::MAX).is_err() {
-                                    no_conflict = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if no_conflict {
-                            break;
-                        }
+                for ((real, value), all) in &mut alike {
+                    if let Some(node) = euf.known(&format!("#int:{}", value.floor())).filter(|_| !real && value.is_int()) {
+                        all.push((node, Term::Int(value.floor())));
                     }
                 }
-                if no_conflict {
-                    let clause: Vec<Lit> = active.iter().map(|(l, _, _)| l ^ 1).collect();
-                    if clause.is_empty() {
-                        return Verdict::Unsat;
+                // A number has its own value, whatever stands beside it.
+                let mut valued: Vec<(NodeId, bool, Term, BigRat)> = euf
+                    .numbers()
+                    .filter_map(|(node, digits)| {
+                        let n = BigInt::parse_decimal(digits)?;
+                        Some((node, false, Term::Int(n.clone()), BigRat::from_int(n)))
+                    })
+                    .collect();
+                valued.extend(alike.iter().flat_map(|((real, value), all)| {
+                    all.iter().filter(|(_, term)| matches!(term, Term::Var(_))).map(|(node, term)| (*node, *real, term.clone(), value.clone()))
+                }));
+                let guesses: Vec<(NodeId, NodeId, Term)> = alike
+                    .into_values()
+                    .flat_map(|all| {
+                        let pairs: Vec<_> = all.windows(2).map(|two| (two[0].0, two[1].0, Term::app("=", vec![two[0].1.clone(), two[1].1.clone()]))).collect();
+                        pairs
+                    })
+                    .collect();
+                let mut lemma = guesses.iter().enumerate().find_map(|(n, (a, b, _))| euf.assert_eq(*a, *b, active.len() + n).err()).map(|reasons| (reasons, None));
+                // What the functions make equal has to have one value.
+                let mut classes: HashMap<(NodeId, bool), (NodeId, Term, BigRat)> = HashMap::new();
+                for (node, real, term, value) in valued.into_iter().filter(|_| lemma.is_none()) {
+                    match classes.entry((euf.find(node), real)) {
+                        Entry::Vacant(place) => {
+                            place.insert((node, term, value));
+                        }
+                        Entry::Occupied(place) if place.get().2 != value => {
+                            lemma = Some((euf.explain(place.get().0, node), Some(Term::app("=", vec![place.get().1.clone(), term]))));
+                            break;
+                        }
+                        Entry::Occupied(_) => {}
                     }
+                }
+                if let Some((reasons, follows)) = lemma {
+                    let (sure, guessed): (Vec<usize>, Vec<usize>) = reasons.into_iter().partition(|r| *r < active.len());
+                    let first = active.len();
+                    let mut clause: Vec<Lit> = sure.into_iter().map(|i| active[i].0 ^ 1).collect();
+                    let mut tseitin = Tseitin {
+                        sat: &mut sat,
+                        yes,
+                        sorts,
+                        bool_vars: &mut bool_vars,
+                        atom_to_lit: &mut atom_to_lit,
+                        lit_to_atom: &mut lit_to_atom,
+                    };
+                    clause.extend(guessed.into_iter().map(|r| tseitin.encode(&guesses[r - first].2) ^ 1));
+                    clause.extend(follows.map(|equal| tseitin.encode(&equal)));
                     sat.add(&clause);
                     continue;
                 }
@@ -1944,6 +1987,49 @@ fn lower_select(arr: &Term, idx: &Term, arr_defs: &HashMap<String, Term>, depth:
     }
 }
 
+/// Gives a name to each number that a function or an array is asked about, and to each that one answers.
+struct Parted<'a> {
+    sigs: &'a HashMap<String, FunSig>,
+    names: HashMap<Term, String>,
+    axioms: Vec<Term>,
+}
+
+impl Parted<'_> {
+    fn part(&mut self, term: &Term, sorts: &mut HashMap<String, Sort>) -> Term {
+        match term {
+            Term::Annot { inner, named, patterns } => {
+                Term::Annot { inner: Box::new(self.part(inner, sorts)), named: named.clone(), patterns: patterns.clone() }
+            }
+            Term::App { op, indices, args } => {
+                let args: Vec<Term> = args.iter().map(|a| self.part(a, sorts)).collect();
+                let answers = match (op.as_str(), args.first()) {
+                    ("select", Some(Term::Var(array))) => match sorts.get(array) {
+                        Some(Sort::Array(_, elem)) => Some((**elem).clone()),
+                        _ => None,
+                    },
+                    _ => self.sigs.get(op).filter(|_| !args.is_empty()).map(|sig| sig.1.clone()),
+                };
+                let Some(answers) = answers else { return Term::App { op: op.clone(), indices: indices.clone(), args } };
+                let args = args.into_iter().map(|a| if is_arith_term(&a, sorts) && !matches!(a, Term::Var(_) | Term::Int(_)) { self.name(a, None, sorts) } else { a }).collect();
+                let read = Term::App { op: op.clone(), indices: indices.clone(), args };
+                if matches!(answers, Sort::Int | Sort::Real) { self.name(read, Some(answers), sorts) } else { read }
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn name(&mut self, term: Term, sort: Option<Sort>, sorts: &mut HashMap<String, Sort>) -> Term {
+        if let Some(name) = self.names.get(&term) {
+            return Term::Var(name.clone());
+        }
+        let name = format!("__part_{}", self.names.len());
+        sorts.insert(name.clone(), sort.unwrap_or_else(|| infer_ite_sort(&term, sorts)));
+        self.names.insert(term.clone(), name.clone());
+        self.axioms.push(Term::eq(Term::Var(name.clone()), term));
+        Term::Var(name)
+    }
+}
+
 fn lift_non_bool_ites(
     term: &Term,
     sorts: &mut HashMap<String, Sort>,
@@ -2095,6 +2181,13 @@ fn feed_euf(euf: &mut EufSolver, atom: &Term, pol: bool, reason: usize) -> Resul
                 euf.assert_eq(ids[0], ids[1], reason)?;
             }
             Ok(())
+        }
+        // Whether a predicate holds is a value like any other, and the two differ.
+        Term::App { op, args, .. } if !args.is_empty() && !matches!(op.as_str(), "<" | "<=" | ">" | ">=") => {
+            let holds = intern_euf(euf, atom);
+            let (yes, no) = (intern_euf(euf, &Term::Bool(true)), intern_euf(euf, &Term::Bool(false)));
+            euf.assert_eq(holds, if pol { yes } else { no }, reason)?;
+            euf.assert_neq(yes, no, reason)
         }
         _ => Ok(()),
     }

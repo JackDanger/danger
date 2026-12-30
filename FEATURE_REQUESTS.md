@@ -370,6 +370,10 @@ Where one does not hold yet, the gap is a request below.
   a checked local refutation and still ask Z3 to choose counterexamples. Done
   when a trace reports time and work units separately for local hits, misses
   and the remaining Z3 calls, including unsatisfiable cores.
+- **Keep the built-in solver's arithmetic between rounds.** `solver.dg` fills a new `LiaSolver` and `EufSolver`
+  for each assignment that SAT finds and learns one lemma from it. With `DANGER_Z3=builtin` a check of
+  `two_phase_commit.dg` takes about 20 s, nearly all of it in five questions about integers. Done when it takes
+  under 2 s and `the_built_in_solver_agrees_with_z3_on_random_questions` still passes.
 - **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
   whole script sent again, though only one function changed. Not measured. Done when mutants share one
   session with `push`/`pop` and the terms of everything the change does not reach.
