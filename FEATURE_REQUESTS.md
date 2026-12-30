@@ -39,14 +39,12 @@ Where one does not hold yet, the gap is a request below.
 - **Benchmark single-module `-flto` double-O3 compile time vs runtime speed.** `rattle/rattle/tools/mir-llvm/compile.sh`
   passes `-flto` to clang on single-module builds even when runtime objects are not bitcode (`not measured` here
   because clang-19 is absent). Done when measured on a clang-19 host and kept only if it beats `-fno-lto` at runtime.
-
-- **Resolve only what an edit of a header in a body reaches.** `danger fast` resolves the whole crate again
-  when an edit changes the header of an item in a function's body, a constant that a header reads, or a
-  function whose own macro writes items. In a package of 92,000 lines that takes about 300 ms, against 20
-  to 40 ms for other edits. Done when `tests/edit_speed.rs` holds such an edit to 100 ms.
-- **Search less below a function with many callees.** The fast backend decides what to inline by
-  searching all that a function reaches. A `main` that calls 24 functions, each of which calls 25 more,
-  takes about 170 ms to make again after any edit below it. Done when that takes under 50 ms.
+- **Resolve only what an edit of a header reaches.** `danger fast` resolves the whole crate again when an
+  edit adds an import, a type, a field, a variant, a trait method or an impl to the crate's root, or to a file
+  that has a `macro_rules!`, an item in a body or a `#[derive(Debug)]`. It does so too when an edit changes the
+  header of an item in a function's body, or a constant that a header reads. In a package of 92,000 lines
+  that takes about 105 to 140 ms on a busy machine, against 15 to 40 ms for other edits. Done when
+  `tests/edit_speed.rs` holds such an edit to 100 ms.
 - **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1–0.2 s after an edit.
   Unused mailbox, lock-pending, weak-ordering `loc`, and transition `__View` machinery is now omitted from
   generated Rust (14–25% less generated code, ~10–12% faster edit-to-check on `peterson.dg`), leaving `rustc`

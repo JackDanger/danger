@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! The same steps for one file, which an update in place takes.
 
@@ -7,19 +8,21 @@ use super::checks::is_computed_constant;
 use super::{ImplNames, Location, Place, Resolver};
 use crate::collect::{Source, Tree};
 use crate::resolver::stages::own_type_and_trait;
+use crate::definitions::Home;
 use crate::{Definitions, Error};
 use base::ItemId;
 use pool::Pool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use traits::Impls;
 use types::proved::Inference;
-use types::{FullName, Head, LangItem, Sort};
+use types::{FullName, Head, Item, LangItem, Sort, Ty};
 
 /// Adds one file's items and names to definitions that have all the other files'. After `None`, it may
-/// have added some of them.
+/// have added some of them. `old` are the file's items before, whose constants have been computed.
 pub(crate) fn resolve_file<'s>(
     definitions: &mut Definitions,
     source: Source<'s>,
+    old: &[(Item, Option<Home>)],
     pool: &Pool,
 ) -> Option<Vec<Location<'s>>> {
     let path = match definitions.names().path_of(source.module()) {
@@ -60,11 +63,11 @@ pub(crate) fn resolve_file<'s>(
         || !own_names.is_empty()
         || definitions.depends_on_reach
         || definitions.bounded.count() > 0
-        || has_computed_constant(definitions, &locations)
         || splits_a_type(definitions, &locations)
     {
         return None;
     }
+    keep_values(definitions, old, &locations)?;
     add_witnesses(definitions, &impls?, &locations)?;
     Some(super::locations_of(&locations))
 }
@@ -77,12 +80,44 @@ fn declares_again(definitions: &Definitions, tree: &Tree<'_>) -> bool {
         .any(|(_, entry)| items.find(entry.path.id()).is_some())
 }
 
-/// It may name another file's constant now, and so close a cycle. What the others name stays.
-fn has_computed_constant(definitions: &Definitions, locations: &[Place<'_>]) -> bool {
-    let items = definitions.items();
-    locations
-        .iter()
-        .any(|it| matches!(items.find(it.id), Some(item) if is_computed_constant(item)))
+/// Gives each computed constant the value that it had. It gives `None` if one is new or has another header,
+/// or if a header waits for a constant's number. Whoever updates the file has to see whether a value read
+/// anything that has changed. One that names another constant now did, so none can close a cycle here.
+fn keep_values(
+    definitions: &mut Definitions,
+    old: &[(Item, Option<Home>)],
+    locations: &[Place<'_>],
+) -> Option<()> {
+    let mut before: HashMap<ItemId, &Item> = HashMap::new();
+    for (item, _) in old {
+        if item.constant().is_some() {
+            before.insert(item.id(), item);
+        }
+    }
+
+    for location in locations {
+        let item = definitions.items().find(location.id)?;
+        if waits_for_number(item) {
+            return None;
+        }
+        if is_computed_constant(item) {
+            let same = before.get(&location.id).copied()?;
+            let mut kept = item.clone();
+            let ((owner, _), (_, value)) = (item.constant()?, same.constant()?);
+            kept.set_constant(owner, value);
+            kept.set_variant(same.variant());
+            if kept != *same {
+                return None;
+            }
+            definitions.items_mut().insert(kept);
+        }
+    }
+    Some(())
+}
+
+fn waits_for_number(item: &Item) -> bool {
+    let table = item.table();
+    (0..table.len()).any(|index| matches!(table.head_at(Ty::from_index(index)), Head::Uncomputed(..)))
 }
 
 /// Whether the file has only one of a type and an impl that shapes its definition.

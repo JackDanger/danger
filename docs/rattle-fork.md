@@ -500,6 +500,11 @@ for that to take 10 to 50 ms in a package of 100,000 lines:
   constant, a static or a `const fn` computes the constants again, but resolves nothing. Those whose
   values differ from before mark the bodies that noted them. The crate resolves again if a header may
   have read the constant, as the length in `[u8; SIZE]` does.
+- **A file with constants is resolved alone** (`resolve/src/resolver/file.rt`, `keep_values`). An added
+  import, type or impl, or a new field, resolves its file and no other, and each constant keeps its value.
+  The crate resolves again if a constant read something that changed, if a header in the file has a
+  computed number, or if the file has a `macro_rules!`, an item in a body, or a derive that is expanded, such
+  as `Debug`.
 
 To check a change to any of these, build `compiler/driver/tests/random_edits` and the program that
 `tests/generate` writes. It edits three crates at random and compares each rebuild with a clean one.
