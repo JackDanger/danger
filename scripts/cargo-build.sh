@@ -129,7 +129,12 @@ hosted_rattle() {
   # references, the system linker makes that and the libraries an image, and \`rattle link\` adds
   # the Rattle code to the image, as Bazel's rattle_binary does with cc_deps.
   [ "$target" = x86_64 ] || { echo "a Rattle build that links native libraries needs --target x86_64" >&2; exit 2; }
-  command -v "$clang" > /dev/null || { echo "a Rattle build that links native libraries needs $clang and ld.lld on PATH" >&2; exit 1; }
+  local image_linker=("$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld)
+  if ! command -v "$clang" > /dev/null; then
+    [ "$(uname -sm)" = "Linux x86_64" ] && command -v cc > /dev/null \
+      || { echo "a Rattle build that calls foreign code needs cc on x86_64 Linux, or $clang and ld.lld, on PATH" >&2; exit 1; }
+    image_linker=(cc)
+  fi
   require_sources
   local std_key std_dir stage c deps dep rtg below i name root
   std_key=$(
@@ -376,7 +381,7 @@ PY
         "${hash256_cmd[@]}" < "$out/$program.imports.o"
         printf '%s\n' "${native_args[@]}"
         for w in "${native_args[@]}"; do
-          [ -f "$w" ] && "${hash256_cmd[@]}" < "$w"
+          [ ! -f "$w" ] || "${hash256_cmd[@]}" < "$w"
         done
       } | "${hash256_cmd[@]}" | cut -c1-32
     )
@@ -385,7 +390,7 @@ PY
   if [ -n "$img_cached" ] && [ -f "$img_cached" ]; then
     ln "$img_cached" "$out/$program.image" 2>/dev/null || cp "$img_cached" "$out/$program.image"
   else
-    "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
+    "${image_linker[@]}" -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
       -lpthread -ldl -lm -o "$out/$program.image"
     undef_syms=$(ldd -r "$out/$program.image" 2>&1 | sed -n 's/^undefined symbol: \([^[:space:]]*\).*/\1/p' | LC_ALL=C sort -u || true)
     if [ -n "$undef_syms" ]; then
@@ -393,8 +398,8 @@ PY
       while IFS= read -r sym; do
         [ -z "$sym" ] || printf 'void %s(void) { __builtin_trap(); }\n' "$sym" >> "$out/$program.stubs.c"
       done <<< "$undef_syms"
-      "$clang" --target=x86_64-unknown-linux-gnu -O2 -fPIC -c "$out/$program.stubs.c" -o "$out/$program.stubs.o"
-      "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" "$out/$program.stubs.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
+      "${image_linker[@]}" -O2 -fPIC -c "$out/$program.stubs.c" -o "$out/$program.stubs.o"
+      "${image_linker[@]}" -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" "$out/$program.stubs.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
         -lpthread -ldl -lm -o "$out/$program.image"
     fi
     if [ -n "$img_cached" ]; then

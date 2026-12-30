@@ -370,6 +370,36 @@ fn an_edit_runs_a_build_script_that_names_no_input() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The first call of foreign code, and each of another function, need a new image. None needs a build script.
+#[test]
+fn foreign_calls_come_and_go() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let steps = [
+        ("fn main() { println!(\"none\"); }", "none"),
+        ("extern \"C\" { fn abs(x: i32) -> i32; } fn main() { println!(\"{}\", unsafe { abs(-3) }); }", "3"),
+        ("extern \"C\" { fn abs(x: i32) -> i32; } fn main() { println!(\"{}\", unsafe { abs(-4) }); }", "4"),
+        ("extern \"C\" { fn abs(x: i32) -> i32; fn labs(x: i64) -> i64; } fn main() { println!(\"{}\", unsafe { labs(-5) + abs(1) as i64 }); }", "6"),
+        ("fn main() { println!(\"no more\"); }", "no more"),
+    ];
+    for (source, expected) in steps {
+        fs::write(pkg.join("src/main.rs"), source).unwrap();
+        for _ in 0..2 {
+            let out = run_danger(&["fast"], &pkg, &target, &[]);
+            assert!(out.status.success(), "{expected}: {}", String::from_utf8_lossy(&out.stderr));
+            let run = Command::new(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim()).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+        }
+    }
+    let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A table that the compiler computes is kept for as long as all that it is made of is the same.
 #[test]
 fn a_computed_table_outlives_edits_of_other_code() {
@@ -672,6 +702,45 @@ done
         assert!(cached.contains("\"new\"") && !cached.contains("include!"), "{cached}");
     }
 
+    #[test]
+    fn an_edit_of_a_file_outside_the_package_reaches_the_one_that_includes_it() {
+        let p = Project::new();
+        p.write("app/src/main.rs", "const NOTE: &str = include_str!(\"../../note.txt\");\nfn main() {}");
+        for note in ["one", "three"] {
+            p.write("note.txt", note);
+            let (source, _) = p.build(&[]);
+            assert!(source.contains(&format!("NOTE: &str = \"{note}\";")), "{source}");
+        }
+    }
+
+    /// Such a script runs after each edit, and Cargo is asked only if it prints or writes something else.
+    #[test]
+    fn an_edit_runs_a_build_script_that_names_all_sources() {
+        let p = Project::new();
+        p.write("app/build/part.rs", "fn part() -> String { std::fs::read_to_string(\"src/part.txt\").unwrap() }");
+        p.write("app/build.rs", r#"include!("build/part.rs");
+        fn main() {
+            println!("cargo:rerun-if-changed=src");
+            println!("cargo:rustc-env=PART={}", part());
+        }"#);
+        p.write("app/src/part.txt", "a");
+        let edits = [
+            ("app/src/main.rs", "fn main() { let first = 1; }", "PART=a", false),
+            ("app/src/main.rs", "fn main() { let second = 2; }", "PART=a", true),
+            ("app/src/part.txt", "bc", "PART=bc", false),
+            ("app/src/main.rs", "fn main() { let third = 3; }", "PART=bc", true),
+            ("app/build/part.rs", "fn part() -> String { \"new\".into() }", "PART=new", false),
+        ];
+        for (file, text, expected, is_quick) in edits {
+            p.write(file, text);
+            // A file that changed while Cargo ran is never taken as an input.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let (source, log) = p.build(&[]);
+            assert!(source.contains(expected) && (!file.ends_with("main.rs") || source.contains(text)), "{file}: {source}");
+            assert_eq!(log.contains("fast plan hit"), is_quick, "{file}: {log}");
+        }
+    }
+
     /// `include!` puts the text of `part.rs` in the staged `main.rs`.
     #[test]
     fn an_edit_of_an_included_source_reaches_the_file_that_includes_it() {
@@ -920,7 +989,7 @@ mod daemon_watchdog_tests {
             if UnixStream::connect(&sock).is_ok() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         (child, sock)
     }

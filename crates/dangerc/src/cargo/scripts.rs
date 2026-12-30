@@ -12,6 +12,7 @@ use super::files::{Inputs, state_of};
 use super::json::Json;
 use super::metadata::{Graph, Selection};
 use super::rerun::{Run, Script, runs_in};
+use super::tokens::Tokens;
 use super::unit_cache::contents_of;
 use crate::cli::quoted;
 
@@ -163,6 +164,14 @@ fn local_scripts(graph: &Graph) -> impl Iterator<Item = &super::metadata::Packag
     graph.packages.values().filter(|package| package.build_script.is_some() && !super::is_immutable_package(&package.id))
 }
 
+/// Links the package with libc, as rustc links each program.
+pub fn link_libc(outputs: &mut HashMap<String, Output>, package: &str) {
+    let libraries = &mut outputs.entry(package.to_owned()).or_default().linked_libs;
+    if !libraries.iter().any(|library| library == "c") {
+        libraries.push("c".into());
+    }
+}
+
 /// Whether a report that `remembered` kept at `path` is still what Cargo would say.
 pub fn still_hold(path: &Path) -> bool {
     Kept::read(path).is_some_and(|mut kept| kept.holds(path))
@@ -172,7 +181,7 @@ pub fn still_hold(path: &Path) -> bool {
 struct Kept {
     report: Report,
     inputs: Inputs,
-    /// Those that named no input.
+    /// The local ones, which run here again after a change.
     scripts: Vec<Script>,
 }
 
@@ -182,12 +191,12 @@ impl Kept {
         if !self.inputs.hold() {
             return false;
         }
-        let before: Vec<String> = self.scripts.iter().map(|script| script.state.clone()).collect();
+        let before: Vec<Inputs> = self.scripts.iter().map(|script| script.inputs.clone()).collect();
         if !self.scripts.iter_mut().all(Script::holds) {
             let _ = std::fs::remove_file(path);
             return false;
         }
-        if self.scripts.iter().zip(&before).any(|(script, state)| script.state != *state) {
+        if self.scripts.iter().zip(&before).any(|(script, inputs)| script.inputs != *inputs) {
             // Without this they only run again.
             self.write(path);
         }
@@ -214,6 +223,31 @@ impl Kept {
 /// The file in which Cargo keeps what a script printed, given the folder of its run. Cargo 1.101 moved it.
 fn printed(run: &Path) -> Option<PathBuf> {
     ["output", "run/stdout"].map(|name| run.join(name)).into_iter().find(|file| file.is_file())
+}
+
+/// The files that a script of the package in `folder` is compiled from, or None if that is not plain.
+fn sources_of(script: &Path, folder: &Path) -> Option<Vec<PathBuf>> {
+    let (mut sources, mut open) = (Vec::new(), vec![script.to_owned()]);
+    while let Some(file) = open.pop() {
+        let text = std::fs::read_to_string(&file).ok()?;
+        let tokens = Tokens::lex(&text).ok()?;
+        let is_named = |word: &str| (0..tokens.len()).filter(|at| tokens.is_ident(*at, word) && tokens.is_punct(at + 1, b'!')).count();
+        let has_module = (0..tokens.len()).any(|at| tokens.is_ident(at, "mod") && tokens.is_punct(at + 2, b';'));
+        let named = super::stage::names(&text);
+        if has_module || named.len() != ["include", "include_str", "include_bytes"].map(is_named).iter().sum::<usize>() {
+            return None;
+        }
+        for it in named {
+            let path = it.from(folder, file.parent()?);
+            if it.is_code() && !sources.contains(&path) && path != file {
+                open.push(path);
+            } else {
+                sources.push(path);
+            }
+        }
+        sources.push(file);
+    }
+    Some(sources)
 }
 
 /// What decides whether Cargo runs a script of `graph` again: what each script printed, or its whole
@@ -250,18 +284,19 @@ fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime, states
             }
         }
         if is_local {
-            let text = std::fs::read_to_string(script).ok()?;
-            if text.contains("mod ") || text.contains("include!") || text.contains("include_") || changed_since(script) {
-                return None;
+            for source in sources_of(script, &package.dir)? {
+                if changed_since(&source) {
+                    return None;
+                }
+                found.path(source);
             }
-            found.path(script.clone());
         }
         let Some(output) = report.outputs.get(&package.id) else { continue };
         let out_dir = output.out_dir.as_ref()?;
         let printed = printed(out_dir.parent()?)?;
         let printed_text = std::fs::read_to_string(&printed).ok()?;
         found.path(printed.clone());
-        let mut is_told = false;
+        let (mut is_told, mut named) = (false, Inputs::default());
         for line in printed_text.lines() {
             let Some((name, value)) = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")).and_then(|l| l.split_once('=')) else { continue };
             match name {
@@ -271,28 +306,31 @@ fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime, states
                     if !path.exists() || changed_since(&path) {
                         return None;
                     }
-                    found.path(path);
+                    named.path(path);
                 }
-                "rerun-if-env-changed" => found.variable(value),
+                "rerun-if-env-changed" => named.variable(value),
                 _ => continue,
             }
             is_told = true;
         }
-        if is_told || !is_local {
+        if !is_local {
+            found.extend(named);
             continue;
         }
-        let state = states.get(package.id.as_str())?.clone();
+        if !is_told {
+            named.path_as(package.dir.clone(), states.get(package.id.as_str())?.clone());
+        }
         let is_its_run = |run: &&Run| run.variable("OUT_DIR").is_some_and(|dir| Path::new(dir) == out_dir) && run.program.is_file();
         match report.runs.iter().find(is_its_run) {
             Some(run) => scripts.push(Script {
                 folder: package.dir.clone(),
-                state,
+                inputs: named,
                 run: run.clone(),
                 printed,
                 out_dir: out_dir.clone(),
                 made: contents_of(out_dir)?,
             }),
-            None => found.path(package.dir.clone()),
+            None => found.extend(named),
         }
     }
     Some((found, scripts))

@@ -351,6 +351,24 @@ impl Inputs {
         self.paths.insert(path, state);
     }
 
+    pub(super) fn extend(&mut self, other: Self) {
+        self.paths.extend(other.paths);
+        self.variables.extend(other.variables);
+    }
+
+    /// The path as it was before, in this state.
+    pub(super) fn path_as(&mut self, path: PathBuf, state: String) {
+        self.paths.insert(path, state);
+    }
+
+    /// The same inputs as they are now.
+    pub(super) fn now(&self) -> Self {
+        Self {
+            paths: self.paths.keys().map(|path| (path.clone(), state_of(path))).collect(),
+            variables: self.variables.keys().map(|name| (name.clone(), value_of(name))).collect(),
+        }
+    }
+
     pub(super) fn variable(&mut self, name: &str) {
         self.variables.insert(name.to_owned(), value_of(name));
     }

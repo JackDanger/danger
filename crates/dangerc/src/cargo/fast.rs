@@ -12,6 +12,7 @@ use crate::daemon::{self, DirectRattleSpec, FileStamp};
 use super::files::{Alone, Inputs};
 use super::json::Json;
 use super::listing::Listing;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -143,7 +144,12 @@ pub(super) fn try_local_rattle(
 
     let stage_units = plan.stage_dir.join("units");
     let origins = plan.origins.clone();
-    let rewrite = move |buf: &mut Vec<u8>| {
+    let told = Cell::new(None);
+    let rewrite = |buf: &mut Vec<u8>| {
+        if let Some(it) = Foreign::told_in(buf) {
+            told.set(Some(it));
+            buf.clear();
+        }
         rewrite_staged_paths(buf, &stage_units, &origins);
     };
 
@@ -183,14 +189,28 @@ pub(super) fn try_local_rattle(
         daemon::run_direct_once(&spec, Some(&rewrite))
     };
     if let Err(err) = run_result {
-        if let Some(image_path) = hosted_image {
-            if err.contains("image") || err.contains("undefined") || err.contains("stub") {
-                let _ = fs::remove_file(&image_path);
-                let _ = fs::remove_file(&plan_path);
-                return Ok(Outcome::NeedHostedImage(image_path));
+        let marker = foreign_marker(work, &plan_key);
+        let is_marked = marker.is_file();
+        match told.get() {
+            Some(Foreign::Missing) if !is_marked && request.backend == Backend::Rattle && request.target == backend::Target::X86_64 => {
+                fs::write(&marker, "").map_err(|e| format!("cannot write {}: {e}", marker.display()))?;
+            }
+            Some(Foreign::None) if is_marked => {
+                fs::remove_file(&marker).map_err(|e| format!("cannot remove {}: {e}", marker.display()))?;
+            }
+            Some(Foreign::Missing) => return Err("the program calls foreign code, which only `--backend rattle` on x86_64 and `--backend llvm` link".into()),
+            Some(Foreign::None) => return Err("a build script links a library that the program calls nothing of, and `--backend rattle` cannot leave it out".into()),
+            Some(Foreign::Other) | None => {
+                if let Some(image_path) = hosted_image.filter(|_| told.get().is_some()) {
+                    let _ = fs::remove_file(&image_path);
+                    let _ = fs::remove_file(&plan_path);
+                    return Ok(Outcome::NeedHostedImage(image_path));
+                }
+                return Err(err);
             }
         }
-        return Err(err);
+        let _ = fs::remove_file(&plan_path);
+        return try_local_rattle(request, host_cfg, work, verbose);
     }
 
     let elapsed = build_started.elapsed().as_secs_f64();
@@ -407,7 +427,10 @@ fn build_plan(
         has_dg,
     )?;
     graph.narrow_to_artifacts(&report.artifacts);
-    let outputs = report.outputs;
+    let mut outputs = report.outputs;
+    if foreign_marker(work, plan_key).is_file() {
+        scripts::link_libc(&mut outputs, &graph.root);
+    }
     let (units_list, macros) = units(&graph, request)?;
     let mut macro_sources = Inputs::default();
     for package in graph.reached_from(&macros) {
@@ -743,6 +766,14 @@ fn build_plan(
         }
     }
 
+    for alone in &prepared.alone {
+        // A script may write its files again, and what it made is known already.
+        let is_made = |path: &Path| alone.scope.out_dir.as_ref().is_some_and(|(made, _)| path.starts_with(made));
+        for path in alone.linked.read.iter().filter(|path| path.is_absolute() && !is_made(path)) {
+            add_watch(path.clone());
+        }
+    }
+
     if let Some(image_path) = &hosted_image {
         extra_options.push("--image".to_string());
         extra_options.push(image_path.to_string_lossy().into_owned());
@@ -911,6 +942,32 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
     // Without the new stamps, the next command looks at the same edits again.
     let _ = save_plan(plan_path, plan);
     true
+}
+
+/// What the compiler says of a program's calls of foreign code. It links them only with an image, which the
+/// system's linker makes of libc, of the libraries and of the names that the program calls.
+#[derive(Clone, Copy, PartialEq)]
+enum Foreign {
+    /// There are some, and no image was given.
+    Missing,
+    /// There are none, and one was.
+    None,
+    /// The image was made for other calls.
+    Other,
+}
+
+impl Foreign {
+    fn told_in(errors: &[u8]) -> Option<Self> {
+        let text = String::from_utf8_lossy(errors);
+        [(Self::Missing, "so it needs an `--image`"), (Self::None, "so it takes no `--image`"), (Self::Other, "/hosted-images/")]
+            .into_iter()
+            .find_map(|(it, words)| text.contains(words).then_some(it))
+    }
+}
+
+/// It is there once the program was found to call foreign code that no build script told of.
+fn foreign_marker(work: &Path, plan_key: &str) -> PathBuf {
+    work.join(format!("foreign-{plan_key}"))
 }
 
 /// Repeats what staging does to one local file that was edited, in each crate that has it. None if

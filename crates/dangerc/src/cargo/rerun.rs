@@ -1,11 +1,12 @@
-//! A build script that names no input has to run again after any change in its package. Asking Cargo to do so
-//! also checks the whole package with rustc, which takes seconds. So Danger runs the script that Cargo
+//! A build script has to run again after a change of what it reads, and one that names no input after any
+//! change in its package. Many name all of `src`. Asking Cargo to run it also checks the whole package with
+//! rustc, which takes seconds. So Danger runs the script that Cargo
 //! compiled itself, in the environment that Cargo gave it, and asks Cargo only if it does something else.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::files::state_of;
+use super::files::Inputs;
 use super::json::Json;
 use super::unit_cache::contents_of;
 use crate::cli::quoted;
@@ -67,11 +68,12 @@ fn words(command: &str) -> Option<Vec<String>> {
     None
 }
 
-/// A script that named no input, with what it did when its package was in this state.
+/// A script, with what it did when its inputs were in this state.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Script {
     pub folder: PathBuf,
-    pub state: String,
+    /// What it named, or its whole package.
+    pub inputs: Inputs,
     pub run: Run,
     /// The file that has what it printed.
     pub printed: PathBuf,
@@ -81,15 +83,15 @@ pub(super) struct Script {
 }
 
 impl Script {
-    /// Whether it would still do the same. It runs if anything in its package has changed.
+    /// Whether it would still do the same. It runs if an input has changed.
     pub(super) fn holds(&mut self) -> bool {
-        let state = state_of(&self.folder);
-        if state == self.state {
+        let inputs = self.inputs.now();
+        if inputs == self.inputs {
             return true;
         }
         let holds = self.does_the_same();
         if holds {
-            self.state = state;
+            self.inputs = inputs;
         }
         holds
     }
@@ -107,9 +109,9 @@ impl Script {
         let path = |path: &Path| quoted(&path.to_string_lossy());
         let variables: Vec<String> = self.run.variables.iter().map(|(a, b)| format!("[{},{}]", quoted(a), quoted(b))).collect();
         format!(
-            "{{\"folder\":{},\"state\":{},\"program\":{},\"variables\":[{}],\"printed\":{},\"out_dir\":{},\"made\":{}}}",
+            "{{\"folder\":{},\"inputs\":{},\"program\":{},\"variables\":[{}],\"printed\":{},\"out_dir\":{},\"made\":{}}}",
             path(&self.folder),
-            quoted(&self.state),
+            self.inputs.json(),
             path(&self.run.program),
             variables.join(","),
             path(&self.printed),
@@ -123,7 +125,7 @@ impl Script {
         let pair = |pair: &Json| <[String; 2]>::try_from(pair.strings()).ok().map(|[a, b]| (a, b));
         Some(Self {
             folder: text("folder")?.into(),
-            state: text("state")?,
+            inputs: Inputs::read(json.get("inputs"))?,
             run: Run {
                 program: text("program")?.into(),
                 variables: json.get("variables").array().iter().map(pair).collect::<Option<_>>()?,
@@ -193,8 +195,10 @@ mod tests {
         std::fs::write(root.join("printed"), "it\n1").unwrap();
         std::fs::write(out_dir.join("b"), "2").unwrap();
         let variables = vec![("TOLD".to_owned(), "it".to_owned()), ("OUT_DIR".to_owned(), out_dir.to_string_lossy().into_owned())];
+        let mut inputs = Inputs::default();
+        inputs.path(folder.clone());
         let script = Script {
-            state: state_of(&folder),
+            inputs,
             made: contents_of(&out_dir).unwrap(),
             run: Run { program, variables },
             printed: root.join("printed"),

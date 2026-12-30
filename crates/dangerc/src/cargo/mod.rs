@@ -1021,7 +1021,10 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
     let bin_name = if request.lib { None } else { units_initial.last().map(|unit| unit.target.name.clone()) };
     let report = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release, has_dg)?;
     graph.narrow_to_artifacts(&report.artifacts);
-    let outputs = report.outputs;
+    let mut outputs = report.outputs;
+    if save_image.is_some() {
+        scripts::link_libc(&mut outputs, &graph.root);
+    }
     let (units, macros) = units(&graph, request)?;
     if verbose { eprintln!("danger: build scripts {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len()); }
     let started = Instant::now();

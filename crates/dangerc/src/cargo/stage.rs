@@ -23,6 +23,17 @@ pub(super) struct Named {
     is_code: bool,
 }
 
+impl Named {
+    /// The file, given the folder of the package and that of the file that names it.
+    pub(super) fn from(&self, package: &Path, folder: &Path) -> PathBuf {
+        if self.from_package { package.join(self.path.trim_start_matches('/')) } else { folder.join(&self.path) }
+    }
+
+    pub(super) fn is_code(&self) -> bool {
+        self.is_code
+    }
+}
+
 pub(super) fn names(text: &str) -> Vec<Named> {
     if !text.contains("include") && !text.contains("path") {
         return Vec::new();
