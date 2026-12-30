@@ -61,7 +61,7 @@ fn daemon_help_and_status_succeed() {
     let help = run_danger(&["daemon", "--help"], &dir, &target, &[]);
     assert!(help.status.success(), "stderr: {}", String::from_utf8_lossy(&help.stderr));
     let stdout = String::from_utf8_lossy(&help.stdout);
-    assert!(stdout.contains("danger daemon <status|stop>"), "stdout: {stdout}");
+    assert!(stdout.contains("danger daemon <status|stop [--all]>"), "stdout: {stdout}");
 
     let status = run_danger(&["daemon", "status"], &dir, &target, &[]);
     assert!(status.status.success(), "stderr: {}", String::from_utf8_lossy(&status.stderr));
@@ -751,5 +751,413 @@ done
             !third_path.starts_with(&bundled_canon),
             "edited stdlib must not reuse bundled stdlib:\n{third}"
         );
+    }
+}
+
+#[cfg(unix)]
+mod daemon_watchdog_tests {
+    use super::{start, temp_dir};
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    fn spawn_fake_daemon(dir: &Path, child_script: &str) -> (Child, std::path::PathBuf) {
+        let sock = dir.join("d.sock");
+        let reg = dir.join("reg");
+        fs::create_dir_all(&reg).unwrap();
+        let child = start::with_toolchain()
+            .args([
+                "__rattle-daemon",
+                "--sock",
+                sock.to_str().unwrap(),
+                "--meta",
+                dir.join("d.meta").to_str().unwrap(),
+                "--err",
+                dir.join("d.err").to_str().unwrap(),
+                "--config",
+                "cfg",
+                "--label",
+                "fake",
+                "--output",
+                dir.join("out").to_str().unwrap(),
+                "--idle-secs",
+                "60",
+                "--trim-secs",
+                "0",
+                "--",
+                "/bin/sh",
+                "-c",
+                child_script,
+            ])
+            .env("DANGER_DAEMON_REGISTRY_DIR", &reg)
+            .spawn()
+            .expect("spawn __rattle-daemon");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if UnixStream::connect(&sock).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (child, sock)
+    }
+
+    fn send_cmd(sock: &Path, cmd: &str) -> String {
+        let mut s = UnixStream::connect(sock).expect("connect to fake daemon");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(cmd.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        line
+    }
+
+    fn wait_exit(child: &mut Child, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn unlinking_socket_terminates_daemon_and_child() {
+        let dir = temp_dir();
+        let pid_file = dir.join("child.pid");
+        let script = format!(
+            "echo $$ > '{}'; echo ok; while IFS= read -r _; do echo ok; done",
+            pid_file.display()
+        );
+        let (mut daemon, sock) = spawn_fake_daemon(&dir, &script);
+        let pong = send_cmd(&sock, "PING\n");
+        assert!(pong.starts_with("PONG "), "got: {pong}");
+
+        let child_pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        fs::remove_file(&sock).unwrap();
+
+        let exited = wait_exit(&mut daemon, Duration::from_secs(5));
+        if !exited {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+        }
+        assert!(exited, "daemon should exit promptly once its socket is unlinked");
+
+        let alive_deadline = Instant::now() + Duration::from_secs(2);
+        let mut child_dead = false;
+        while Instant::now() < alive_deadline {
+            let status = std::process::Command::new("kill")
+                .args(["-0", &child_pid])
+                .output()
+                .unwrap();
+            if !status.status.success() {
+                child_dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(child_dead, "child pid {child_pid} should be killed with daemon");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_socket_does_not_unlink_new_socket() {
+        let dir = temp_dir();
+        let (mut daemon, sock) =
+            spawn_fake_daemon(&dir, "echo ok; while IFS= read -r _; do echo ok; done");
+        let pong = send_cmd(&sock, "PING\n");
+        assert!(pong.starts_with("PONG "), "got: {pong}");
+
+        fs::remove_file(&sock).unwrap();
+        fs::write(&sock, b"replacement").unwrap();
+
+        let exited = wait_exit(&mut daemon, Duration::from_secs(5));
+        if !exited {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+        }
+        assert!(exited, "old daemon should exit once its socket inode is replaced");
+        assert_eq!(
+            fs::read(&sock).unwrap(),
+            b"replacement",
+            "old daemon must not unlink the replacement file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_command_forwards_and_falls_back_for_legacy_child() {
+        let dir = temp_dir();
+        let (mut trim_daemon, trim_sock) = spawn_fake_daemon(
+            &dir,
+            "echo ok; while IFS= read -r l; do if [ \"$l\" = trim ]; then echo trimmed; else echo ok; fi; done",
+        );
+        assert_eq!(send_cmd(&trim_sock, "BUILD cfg\n"), "OK 0\n");
+        assert_eq!(send_cmd(&trim_sock, "TRIM\n"), "TRIMMED\n");
+        assert_eq!(send_cmd(&trim_sock, "BUILD cfg\n"), "OK 0\n");
+        assert_eq!(send_cmd(&trim_sock, "STOP\n"), "BYE\n");
+        assert!(wait_exit(&mut trim_daemon, Duration::from_secs(3)));
+
+        let legacy_dir = temp_dir();
+        let (mut legacy_daemon, legacy_sock) = spawn_fake_daemon(
+            &legacy_dir,
+            "echo ok; while IFS= read -r _; do echo ok; done",
+        );
+        assert_eq!(send_cmd(&legacy_sock, "BUILD cfg\n"), "OK 0\n");
+        assert_eq!(send_cmd(&legacy_sock, "TRIM\n"), "UNSUPPORTED\n");
+        assert_eq!(send_cmd(&legacy_sock, "TRIM\n"), "SKIPPED\n");
+        assert_eq!(send_cmd(&legacy_sock, "BUILD cfg\n"), "OK 0\n");
+        assert_eq!(send_cmd(&legacy_sock, "STOP\n"), "BYE\n");
+        assert!(wait_exit(&mut legacy_daemon, Duration::from_secs(3)));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&legacy_dir);
+    }
+
+    #[test]
+    fn prebuilt_dependency_rti_works_with_incremental_daemon() {
+        if !super::has_local_rattle_toolchain() {
+            return;
+        }
+        let rattle = std::env::var_os("RATTLE")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file());
+        let sources = std::env::var_os("RATTLE_SOURCES")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir());
+        let (Some(rattle), Some(sources)) = (rattle, sources) else {
+            return;
+        };
+        let is_arm64 = cfg!(target_arch = "aarch64");
+        let dir = temp_dir();
+        let dep_dir = dir.join("mydep");
+        let app_dir = dir.join("app");
+        let out_dir = dir.join("out");
+        let std_dir = dir.join("std");
+        fs::create_dir_all(dep_dir.join("src")).unwrap();
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&std_dir).unwrap();
+
+        let dep_lib = dep_dir.join("src/lib.rs");
+        fs::write(&dep_lib, "pub fn bonus() -> u32 { 41 }\n").unwrap();
+        let app_main = app_dir.join("src/main.rs");
+        fs::write(&app_main, "fn main() { println!(\"v1:{}\", mydep::bonus() + 1); }\n").unwrap();
+
+        let stdlib = "core,os,access,heap,global,alloc,std";
+        let target_flag = if cfg!(target_arch = "aarch64") {
+            if cfg!(target_os = "macos") { Some("arm64-macos") } else { Some("aarch64-linux") }
+        } else {
+            None
+        };
+        let run_step = |args: &[String]| {
+            let out = std::process::Command::new(&rattle).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "rattle {args:?} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let std_crates: [(&str, &[&str]); 7] = [
+            ("core", &[]),
+            ("os", &["core"]),
+            ("global", &["core"]),
+            ("access", &["core", "os"]),
+            ("alloc", &["core", "global"]),
+            ("heap", &["core", "access", "os"]),
+            ("std", &["core", "access", "alloc", "global", "heap", "os"]),
+        ];
+        for (name, deps) in std_crates {
+            let root = sources.join("library").join(name).join("src/lib.rt");
+            let mut common = vec![
+                "--library-crates".to_string(),
+                stdlib.to_string(),
+                "--crate-name".to_string(),
+                name.to_string(),
+                "--threads".to_string(),
+                "2".to_string(),
+            ];
+            if let Some(tf) = target_flag {
+                common.push("--target".into());
+                common.push(tf.into());
+            }
+            for d in deps {
+                common.push("--interface".into());
+                common.push(std_dir.join(format!("{d}.rti")).to_string_lossy().into_owned());
+                common.push("--codegen-interface".into());
+                common.push(std_dir.join(format!("{d}.rtc")).to_string_lossy().into_owned());
+            }
+            let mut iface = vec!["interface".into()];
+            iface.extend(common.clone());
+            iface.extend([
+                "--output".into(),
+                std_dir.join(format!("{name}.rti")).to_string_lossy().into_owned(),
+                "--codegen-output".into(),
+                std_dir.join(format!("{name}.rtc")).to_string_lossy().into_owned(),
+                root.to_string_lossy().into_owned(),
+            ]);
+            run_step(&iface);
+
+            let mut bodies = vec!["bodies".into()];
+            bodies.extend(common);
+            bodies.extend([
+                "--output".into(),
+                std_dir.join(format!("{name}.rtb")).to_string_lossy().into_owned(),
+            ]);
+            if !is_arm64 {
+                bodies.extend([
+                    "--export-output".into(),
+                    std_dir.join(format!("{name}.rtg")).to_string_lossy().into_owned(),
+                ]);
+            }
+            bodies.push(root.to_string_lossy().into_owned());
+            run_step(&bodies);
+
+            if !is_arm64 {
+                let rts = std_dir.join(format!("{name}.rts"));
+                let rto = std_dir.join(format!("{name}.rto"));
+                let mut obj = vec![
+                    "object".into(),
+                    "--library-crates".into(),
+                    stdlib.into(),
+                    "--crate-name".into(),
+                    name.into(),
+                    "--threads".into(),
+                    "2".into(),
+                    "--output".into(),
+                    rts.to_string_lossy().into_owned(),
+                    std_dir.join(format!("{name}.rtb")).to_string_lossy().into_owned(),
+                ];
+                for d in deps {
+                    obj.push(std_dir.join(format!("{d}.rtg")).to_string_lossy().into_owned());
+                }
+                run_step(&obj);
+                std::os::unix::fs::symlink(format!("{name}.rts"), &rto).unwrap();
+            }
+        }
+
+        // Precompile `mydep` to `.rti`/`.rtc`/`.rtb`/`.rtg`/`.rts`/`.rto` exactly like `daemon/deps.rs`.
+        let mut dep_common = vec![
+            "--library-crates".to_string(),
+            stdlib.to_string(),
+            "--crate-name".to_string(),
+            "mydep".to_string(),
+            "--max-macro-steps".to_string(),
+            "67108864".to_string(),
+            "--threads".to_string(),
+            "2".to_string(),
+            "--edition".to_string(),
+            "mydep/2021".to_string(),
+        ];
+        if let Some(tf) = target_flag {
+            dep_common.push("--target".into());
+            dep_common.push(tf.into());
+        }
+        for d in ["core", "std"] {
+            dep_common.push("--interface".into());
+            dep_common.push(std_dir.join(format!("{d}.rti")).to_string_lossy().into_owned());
+            dep_common.push("--codegen-interface".into());
+            dep_common.push(std_dir.join(format!("{d}.rtc")).to_string_lossy().into_owned());
+        }
+        let mut dep_iface = vec!["interface".into()];
+        dep_iface.extend(dep_common.clone());
+        dep_iface.extend([
+            "--output".into(),
+            out_dir.join("mydep.rti").to_string_lossy().into_owned(),
+            "--codegen-output".into(),
+            out_dir.join("mydep.rtc").to_string_lossy().into_owned(),
+            dep_lib.to_string_lossy().into_owned(),
+        ]);
+        run_step(&dep_iface);
+
+        let mut dep_bodies = vec!["bodies".into()];
+        dep_bodies.extend(dep_common);
+        dep_bodies.extend([
+            "--output".into(),
+            out_dir.join("mydep.rtb").to_string_lossy().into_owned(),
+        ]);
+        if !is_arm64 {
+            dep_bodies.extend([
+                "--export-output".into(),
+                out_dir.join("mydep.rtg").to_string_lossy().into_owned(),
+            ]);
+        }
+        dep_bodies.push(dep_lib.to_string_lossy().into_owned());
+        run_step(&dep_bodies);
+
+        if !is_arm64 {
+            let rts = out_dir.join("mydep.rts");
+            let rto = out_dir.join("mydep.rto");
+            let mut dep_obj = vec![
+                "object".into(),
+                "--library-crates".into(),
+                stdlib.into(),
+                "--crate-name".into(),
+                "mydep".into(),
+                "--threads".into(),
+                "2".into(),
+                "--output".into(),
+                rts.to_string_lossy().into_owned(),
+                out_dir.join("mydep.rtb").to_string_lossy().into_owned(),
+            ];
+            for (n, _) in std_crates {
+                dep_obj.push(std_dir.join(format!("{n}.rtg")).to_string_lossy().into_owned());
+            }
+            run_step(&dep_obj);
+            std::os::unix::fs::symlink("mydep.rts", &rto).unwrap();
+        }
+
+        // Load `mydep` as Origin::Built (`.rti`) in `rattle build --incremental`, edit `app`, and rebuild.
+        let app_bin = dir.join("app-bin");
+        let mut cmd = std::process::Command::new(&rattle);
+        cmd.args([
+            "build", "--unproved", "--incremental",
+            "--crate-name", "app",
+            "--output", app_bin.to_str().unwrap(),
+            "--library-crates", stdlib,
+            "--threads", "2",
+            "--edition", "app/2021",
+        ]);
+        if let Some(tf) = target_flag {
+            cmd.args(["--target", tf]);
+        }
+        for (n, _) in std_crates {
+            cmd.arg(format!("{n}={}", std_dir.join(format!("{n}.rti")).display()));
+        }
+        cmd.arg(format!("mydep={}", out_dir.join("mydep.rti").display()));
+        cmd.arg(format!("app={},core,std,mydep", app_main.display()));
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ok", "round 1 failed");
+        let run1 = std::process::Command::new(&app_bin).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "v1:42");
+
+        fs::write(&app_main, "fn main() { println!(\"v2:{}\", mydep::bonus() + 2); }\n").unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ok", "round 2 failed");
+        let run2 = std::process::Command::new(&app_bin).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "v2:43");
+
+        drop(stdin);
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

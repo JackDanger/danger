@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const PLAN_VERSION: &str = "fast-plan-v6";
+const PLAN_VERSION: &str = "fast-plan-v7";
 
 struct FastPlan {
     // Only plans with a closed set of inputs may bypass Cargo next time.
@@ -121,8 +121,9 @@ pub(super) fn try_local_rattle(
             }
             match build_plan(
                 request,
-                &tc.rattle,
+                &tc,
                 &stdlib_key,
+                &stdlib_specs,
                 &plan_key,
                 work,
                 verbose,
@@ -272,8 +273,9 @@ pub(super) fn watch_local_rattle(
             }
             match build_plan(
                 request,
-                &tc.rattle,
+                &tc,
                 &stdlib_key,
+                &stdlib_specs,
                 &plan_key,
                 work,
                 verbose,
@@ -361,12 +363,14 @@ fn compute_key(
 
 fn build_plan(
     request: &Request,
-    rattle_path: &Path,
+    tc: &backend::LocalToolchain,
     stdlib_key: &str,
+    stdlib_specs: &[String],
     plan_key: &str,
     work: &Path,
     verbose: bool,
 ) -> Result<PlanBuild, String> {
+    let rattle_path = &tc.rattle;
     let platform = metadata::TargetPlatform::for_build(request.target, true);
     let started = Instant::now();
     let mut graph = metadata::Graph::load(&request.manifest, work, &request.selection, platform)?;
@@ -472,7 +476,22 @@ fn build_plan(
     fs::create_dir_all(&stage_units_dir)
         .map_err(|e| format!("cannot create {}: {e}", stage_units_dir.display()))?;
 
-    // Sync only non-direct crates into persistent `inc-stage/<plan_key>/units/<name>`
+    // Load options written by prepare_units before deciding which immutable deps can be prebuilt.
+    let options_text = fs::read_to_string(prepared.dir.join("options.txt"))
+        .map_err(|e| format!("cannot read options.txt: {e}"))?;
+    let stage_str = stage_dir.to_string_lossy();
+    let raw_opts: Vec<String> = options_text
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.replace("@DIR@", &stage_str))
+        .collect();
+    let proc_macro_opts = extract_proc_macro_options(&raw_opts);
+    let stdlib_dir = stdlib_specs
+        .first()
+        .and_then(|s| s.split_once('='))
+        .and_then(|(_, p)| Path::new(p).parent().map(Path::to_path_buf));
+
+    // Sync only non-direct, non-prebuilt crates into persistent `inc-stage/<plan_key>/units/<name>`
     // preserving mtimes of unchanged files so Rattle's incremental session stays warm!
     let mut active_staged_names = HashSet::new();
     let mut watch_set: BTreeMap<PathBuf, Option<FileStamp>> = BTreeMap::new();
@@ -480,15 +499,109 @@ fn build_plan(
         let stamp = FileStamp::of(&path);
         watch_set.insert(path, stamp);
     };
-    let mut user_specs = Vec::with_capacity(units_list.len());
+    let mut prebuilt_specs = Vec::new();
+    let mut source_specs = Vec::with_capacity(units_list.len());
+    let mut prebuilt: HashMap<String, daemon::deps::PrebuiltDep> = HashMap::new();
+    let mut transitive_deps: HashMap<String, Vec<String>> = HashMap::new();
     let mut local_dirs = Vec::new();
     let mut direct_manifest_dirs: HashMap<String, PathBuf> = HashMap::new();
+    let can_prebuild = daemon::deps::enabled() && stdlib_dir.is_some();
 
     for unit in &units_list {
         let pkg = graph.package(&unit.package)?;
         if !is_immutable_package(&pkg.id) {
             local_dirs.push(pkg.dir.clone());
         }
+        let mut trans_order = Vec::new();
+        let mut seen_trans = HashSet::new();
+        for (_, dep) in &unit.deps {
+            if let Some(sub) = transitive_deps.get(dep) {
+                for s in sub {
+                    if seen_trans.insert(s.clone()) {
+                        trans_order.push(s.clone());
+                    }
+                }
+            }
+            if seen_trans.insert(dep.clone()) {
+                trans_order.push(dep.clone());
+            }
+        }
+        let deps_all_prebuilt = unit.deps.iter().all(|(_, dep)| prebuilt.contains_key(dep));
+        let relative = unit
+            .target
+            .root
+            .strip_prefix(&pkg.dir)
+            .map_err(|_| format!("{}'s root is outside its folder", pkg.name))?;
+
+        if can_prebuild
+            && is_immutable_package(&pkg.id)
+            && unit.name != prepared.program
+            && deps_all_prebuilt
+        {
+            if let Some(std_dir) = &stdlib_dir {
+                let src_unit = prepared.dir.join("units").join(&unit.name);
+                let root_file = src_unit.join(relative);
+                let mut direct_deps = vec![
+                    ("core".to_string(), std_dir.clone()),
+                    ("std".to_string(), std_dir.clone()),
+                ];
+                let mut direct_dep_keys = Vec::with_capacity(unit.deps.len());
+                for (_, dep) in &unit.deps {
+                    if let Some(pb) = prebuilt.get(dep) {
+                        direct_deps.push((dep.clone(), pb.dir.clone()));
+                        direct_dep_keys.push(pb.key.clone());
+                    }
+                }
+                let mut transitive_rtgs: Vec<PathBuf> = daemon::stdlib::STDLIB_CRATES
+                    .iter()
+                    .map(|(n, _)| std_dir.join(format!("{n}.rtg")))
+                    .collect();
+                for dep in &trans_order {
+                    if let Some(pb) = prebuilt.get(dep) {
+                        transitive_rtgs.push(pb.dir.join(format!("{dep}.rtg")));
+                    }
+                }
+                let crate_options =
+                    extract_crate_options(&raw_opts, &unit.name, &pkg.dir, &src_unit);
+                let dep_spec = daemon::deps::DepBuildSpec {
+                    crate_name: &unit.name,
+                    package_id: &pkg.id,
+                    root_file: &root_file,
+                    unit_dir: &src_unit,
+                    direct_deps,
+                    direct_dep_keys,
+                    transitive_rtgs,
+                    crate_options,
+                    proc_macros: proc_macro_opts.clone(),
+                };
+                match daemon::deps::ensure_dep_built(
+                    tc,
+                    request.target,
+                    request.release,
+                    stdlib_key,
+                    &dep_spec,
+                ) {
+                    Ok(built) => {
+                        add_watch(built.dir.join(".complete"));
+                        prebuilt_specs.push(format!(
+                            "{}={}",
+                            unit.name,
+                            built.dir.join(format!("{}.rti", unit.name)).display()
+                        ));
+                        prebuilt.insert(unit.name.clone(), built);
+                        transitive_deps.insert(unit.name.clone(), trans_order);
+                        continue;
+                    }
+                    Err(err) => {
+                        if verbose {
+                            eprintln!("danger: dep prebuild fallback for {}: {err}", unit.name);
+                        }
+                    }
+                }
+            }
+        }
+        transitive_deps.insert(unit.name.clone(), trans_order);
+
         let is_direct = prepared.direct_units.contains(&unit.name);
         let root_path = if is_direct {
             direct_manifest_dirs.insert(unit.name.clone(), pkg.dir.clone());
@@ -506,11 +619,6 @@ fn build_plan(
                 }
                 add_watch(dest.to_owned());
             })?;
-            let relative = unit
-                .target
-                .root
-                .strip_prefix(&pkg.dir)
-                .map_err(|_| format!("{}'s root is outside its folder", pkg.name))?;
             dst_unit.join(relative)
         };
         let mut deps = String::from("core,std");
@@ -518,8 +626,11 @@ fn build_plan(
             deps.push(',');
             deps.push_str(dep);
         }
-        user_specs.push(format!("{}={},{}", unit.name, root_path.display(), deps));
+        source_specs.push(format!("{}={},{}", unit.name, root_path.display(), deps));
     }
+    // Rattle requires all prebuilt `.rti` crates to precede source crates.
+    let mut user_specs = prebuilt_specs;
+    user_specs.extend(source_specs);
 
     if request.lib {
         let lib_check_rs = stage_dir.join("__dg_lib_check.rs");
@@ -546,23 +657,22 @@ fn build_plan(
         }
     }
 
-    // Load options written by prepare_units, expanding `@DIR@` to `stage_dir`
-    // and pointing direct crates' `CARGO_MANIFEST_DIR` at their real package dir.
-    let options_text = fs::read_to_string(prepared.dir.join("options.txt"))
-        .map_err(|e| format!("cannot read options.txt: {e}"))?;
-    let stage_str = stage_dir.to_string_lossy();
-    let raw_opts: Vec<String> = options_text
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| l.replace("@DIR@", &stage_str))
-        .collect();
+    // Filter out per-crate options for prebuilt crates and point direct crates'
+    // `CARGO_MANIFEST_DIR` at their real package dir.
     let mut extra_options = Vec::with_capacity(raw_opts.len());
     let mut idx = 0;
     while idx < raw_opts.len() {
-        if raw_opts[idx] == "--env" && idx + 1 < raw_opts.len() {
+        let flag = raw_opts[idx].as_str();
+        if matches!(flag, "--edition" | "--feature" | "--cfg" | "--env" | "--extern")
+            && idx + 1 < raw_opts.len()
+        {
             let val = &raw_opts[idx + 1];
             if let Some((crate_name, rest)) = val.split_once('/') {
-                if rest.starts_with("CARGO_MANIFEST_DIR=") {
+                if prebuilt.contains_key(crate_name) {
+                    idx += 2;
+                    continue;
+                }
+                if flag == "--env" && rest.starts_with("CARGO_MANIFEST_DIR=") {
                     if let Some(real_dir) = direct_manifest_dirs.get(crate_name) {
                         extra_options.push("--env".to_string());
                         extra_options.push(format!(
@@ -574,6 +684,20 @@ fn build_plan(
                     }
                 }
             }
+            extra_options.push(raw_opts[idx].clone());
+            extra_options.push(raw_opts[idx + 1].clone());
+            idx += 2;
+            continue;
+        }
+        if flag == "--no-debug-assertions" && idx + 1 < raw_opts.len() {
+            if prebuilt.contains_key(&raw_opts[idx + 1]) {
+                idx += 2;
+                continue;
+            }
+            extra_options.push(raw_opts[idx].clone());
+            extra_options.push(raw_opts[idx + 1].clone());
+            idx += 2;
+            continue;
         }
         extra_options.push(raw_opts[idx].clone());
         idx += 1;
@@ -651,6 +775,73 @@ fn build_plan(
         user_specs,
         extra_options,
     })))
+}
+
+fn extract_proc_macro_options(raw_opts: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut idx = 0;
+    while idx + 1 < raw_opts.len() {
+        if raw_opts[idx] == "--proc-macro" {
+            out.push(raw_opts[idx].clone());
+            out.push(raw_opts[idx + 1].clone());
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    out
+}
+
+fn extract_crate_options(
+    raw_opts: &[String],
+    crate_name: &str,
+    manifest_dir: &Path,
+    src_unit: &Path,
+) -> Vec<String> {
+    let prefix = format!("{crate_name}/");
+    let mut out = Vec::new();
+    let mut idx = 0;
+    while idx + 1 < raw_opts.len() {
+        let flag = raw_opts[idx].as_str();
+        let val = raw_opts[idx + 1].as_str();
+        if matches!(flag, "--edition" | "--feature" | "--cfg" | "--env" | "--extern") {
+            if let Some(rest) = val.strip_prefix(&prefix) {
+                out.push(flag.to_string());
+                if flag == "--env" && rest.starts_with("CARGO_MANIFEST_DIR=") {
+                    out.push(format!("{crate_name}/CARGO_MANIFEST_DIR={}", manifest_dir.display()));
+                } else if flag == "--env" {
+                    if let Some(out_val) = rest.strip_prefix("OUT_DIR=") {
+                        let unit_marker = format!("/units/{crate_name}/");
+                        if let Some((_, rel)) = out_val.split_once(&unit_marker) {
+                            out.push(format!("{crate_name}/OUT_DIR={}", src_unit.join(rel).display()));
+                        } else {
+                            out.push(val.to_string());
+                        }
+                    } else {
+                        out.push(val.to_string());
+                    }
+                } else {
+                    out.push(val.to_string());
+                }
+            }
+            idx += 2;
+            continue;
+        }
+        if flag == "--no-debug-assertions" {
+            if val == crate_name {
+                out.push(flag.to_string());
+                out.push(val.to_string());
+            }
+            idx += 2;
+            continue;
+        }
+        if flag == "--proc-macro" {
+            idx += 2;
+            continue;
+        }
+        idx += 1;
+    }
+    out
 }
 
 fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path: &Path, stdlib_key: &str) -> bool {

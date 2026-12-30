@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const STDLIB_CRATES: [(&str, &[&str]); 7] = [
+pub(crate) const STDLIB_CRATES: [(&str, &[&str]); 7] = [
     ("core", &[]),
     ("os", &["core"]),
     ("global", &["core"]),

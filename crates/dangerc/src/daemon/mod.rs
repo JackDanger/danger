@@ -9,17 +9,19 @@
 use crate::backend::{Backend, Target};
 use crate::cli::toolchain::sha256_bytes;
 use crate::home::Home;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 
-mod stdlib;
+pub(crate) mod deps;
+pub(crate) mod stdlib;
 
 pub(crate) use self::stdlib::{
     current_exe_stamp, enabled, ensure_stdlib_built, rattle_target_flag, seal_bundled_stdlib,
@@ -27,14 +29,88 @@ pub(crate) use self::stdlib::{
 };
 use self::stdlib::STDLIB_LIST;
 
-const DEFAULT_IDLE_SECS: u64 = 1800;
+const DEFAULT_IDLE_SECS: u64 = 300;
 /// How long a daemon stays idle before it ends for a machine that is short of memory. It may hold a gigabyte.
 const SHORT_IDLE_SECS: u64 = 120;
-/// The time of the last activity while a build runs.
-const BUSY: u64 = u64::MAX;
+const EPHEMERAL_IDLE_SECS: u64 = 60;
+const DEFAULT_TRIM_IDLE_SECS: u64 = 10;
+const DEFAULT_MAX_DAEMONS: usize = 3;
+const DEFAULT_MAX_DAEMON_MB: u64 = 2048;
+const DEFAULT_DAEMON_THREADS: usize = 4;
 
 fn has_idled_enough(idle: u64, limit: u64, is_memory_short: impl FnOnce() -> bool) -> bool {
     idle >= limit || (idle >= SHORT_IDLE_SECS && is_memory_short())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn is_ephemeral_path(path: &Path) -> bool {
+    path.starts_with("/tmp")
+        || path.starts_with("/var/tmp")
+        || path.starts_with(std::env::temp_dir())
+}
+
+fn default_idle_secs_for(
+    sock: &Path,
+    output: &Path,
+    work_dir: Option<&Path>,
+    env_override: Option<&str>,
+) -> u64 {
+    if let Some(val) = env_override.and_then(|v| v.parse::<u64>().ok()) {
+        return val;
+    }
+    if is_ephemeral_path(sock)
+        || is_ephemeral_path(output)
+        || work_dir.is_some_and(is_ephemeral_path)
+    {
+        EPHEMERAL_IDLE_SECS
+    } else {
+        DEFAULT_IDLE_SECS
+    }
+}
+
+fn trim_idle_secs() -> u64 {
+    std::env::var("DANGER_DAEMON_TRIM_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_TRIM_IDLE_SECS)
+}
+
+fn max_daemons() -> usize {
+    std::env::var("DANGER_MAX_DAEMONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_DAEMONS)
+}
+
+fn max_daemon_mb() -> u64 {
+    std::env::var("DANGER_DAEMON_MAX_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_DAEMON_MB)
+}
+
+pub(super) fn daemon_threads() -> Option<usize> {
+    if let Ok(raw) = std::env::var("DANGER_RATTLE_THREADS") {
+        let trimmed = raw.trim();
+        if trimmed == "0" {
+            return None;
+        }
+        if let Ok(n) = trimmed.parse::<usize>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(DEFAULT_DAEMON_THREADS);
+    Some(avail.clamp(1, DEFAULT_DAEMON_THREADS))
 }
 
 /// Resolve `.pfacts` paths for a Rattle build: prefers `RATTLE_PROOF_FACTS` when set,
@@ -100,6 +176,14 @@ impl DirectRattleSpec {
         args.push(STDLIB_LIST.to_string());
         args.push("--max-macro-steps".to_string());
         args.push("67108864".to_string());
+        if matches!(mode, Some("--incremental" | "--watch"))
+            && !self.extra_options.iter().any(|o| o == "--threads")
+        {
+            if let Some(threads) = daemon_threads() {
+                args.push("--threads".to_string());
+                args.push(threads.to_string());
+            }
+        }
         args.extend(self.extra_options.iter().cloned());
         args.extend(self.stdlib_specs.iter().cloned());
         args.extend(self.user_specs.iter().cloned());
@@ -111,8 +195,9 @@ impl DirectRattleSpec {
             .map(FileStamp::encode)
             .unwrap_or_default();
         let mut material = format!(
-            "daemon-cfg-v2\nrattle:{}:{rattle_stamp}\nstdlib:{stdlib_key}\n",
-            self.rattle.display()
+            "daemon-cfg-v2\nrattle:{}:{rattle_stamp}\nstdlib:{stdlib_key}\nthreads:{:?}\n",
+            self.rattle.display(),
+            daemon_threads()
         );
         // A relative --output belongs to the requesting directory, not the
         // directory from which a previous daemon happened to be started.
@@ -351,6 +436,261 @@ fn daemons_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[cfg(unix)]
+fn registry_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("DANGER_DAEMON_REGISTRY_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            crate::home::cache_dir()
+                .or_else(|| Some(std::env::temp_dir()))
+                .map(|d| d.join("daemons").join("registry"))
+        })?;
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+#[cfg(unix)]
+fn registry_entry_path(sock: &Path) -> Option<PathBuf> {
+    let key = &sha256_bytes(sock.to_string_lossy().as_bytes())[..24];
+    Some(registry_dir()?.join(format!("{key}.entry")))
+}
+
+#[cfg(unix)]
+struct RegistryEntry {
+    sock: PathBuf,
+    label: String,
+    child_pid: u32,
+    last_used: u64,
+}
+
+#[cfg(unix)]
+struct RegistryRecord<'a> {
+    pid: u32,
+    child_pid: u32,
+    sock: &'a Path,
+    meta: &'a Path,
+    err_path: &'a Path,
+    label: &'a str,
+    last_used: u64,
+}
+
+#[cfg(unix)]
+fn write_registry_entry(path: &Path, rec: &RegistryRecord<'_>) {
+    let Some(parent) = path.parent() else { return };
+    let _ = fs::create_dir_all(parent);
+    let content = format!(
+        "pid={}\nchild_pid={}\nsock={}\nmeta={}\nerr={}\nlabel={}\nlast_used={}\n",
+        rec.pid,
+        rec.child_pid,
+        rec.sock.display(),
+        rec.meta.display(),
+        rec.err_path.display(),
+        rec.label,
+        rec.last_used,
+    );
+    let tmp = path.with_extension(format!("tmp.{}", rec.pid));
+    if fs::write(&tmp, content).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+#[cfg(unix)]
+fn read_registry_entry(path: &Path) -> Option<RegistryEntry> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut sock = None;
+    let mut label = String::new();
+    let mut child_pid = 0u32;
+    let mut last_used = 0u64;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("sock=") {
+            sock = Some(PathBuf::from(v));
+        } else if let Some(v) = line.strip_prefix("label=") {
+            label = v.to_string();
+        } else if let Some(v) = line.strip_prefix("child_pid=") {
+            child_pid = v.parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("last_used=") {
+            last_used = v.parse().unwrap_or(0);
+        }
+    }
+    Some(RegistryEntry {
+        sock: sock?,
+        label,
+        child_pid,
+        last_used,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_rss_mb(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kib: u64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kib.div_ceil(1024))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_rss_mb(_pid: u32) -> Option<u64> {
+    None
+}
+
+struct PongInfo {
+    pid: String,
+    last_used: Option<u64>,
+    child_pid: Option<u32>,
+}
+
+fn parse_pong(reply: &str) -> Option<PongInfo> {
+    let mut parts = reply.split_whitespace();
+    if parts.next()? != "PONG" {
+        return None;
+    }
+    let pid = parts.next()?.to_string();
+    let _cfg = parts.next()?;
+    let last_used = parts
+        .next()
+        .and_then(|_| parts.next())
+        .and_then(|v| v.parse::<u64>().ok());
+    let child_pid = parts.next().and_then(|v| v.parse::<u32>().ok());
+    Some(PongInfo {
+        pid,
+        last_used,
+        child_pid,
+    })
+}
+
+#[cfg(unix)]
+fn sock_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn cleanup_and_kill(
+    child_handle: &Arc<Mutex<Option<std::process::Child>>>,
+    sock: &Path,
+    bound_id: Option<(u64, u64)>,
+    meta: &Path,
+    err_path: &Path,
+    reg_entry: Option<&Path>,
+) {
+    if let Ok(mut guard) = child_handle.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    if bound_id.is_some() && sock_identity(sock) == bound_id {
+        let _ = fs::remove_file(sock);
+    }
+    let _ = fs::remove_file(meta);
+    let _ = fs::remove_file(err_path);
+    if let Some(entry) = reg_entry {
+        let _ = fs::remove_file(entry);
+    }
+}
+
+#[cfg(unix)]
+fn evict_excess_daemons(incoming_sock: &Path) {
+    let max_d = max_daemons();
+    let max_mb = max_daemon_mb();
+    if max_d == 0 && max_mb == 0 {
+        return;
+    }
+    let Some(reg_dir) = registry_dir() else {
+        return;
+    };
+    evict_excess_daemons_in(&reg_dir, incoming_sock, max_d, max_mb);
+}
+
+#[cfg(unix)]
+fn evict_excess_daemons_in(reg_dir: &Path, incoming_sock: &Path, max_d: usize, max_mb: u64) {
+    use std::os::unix::net::UnixStream;
+
+    if max_d == 0 && max_mb == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(reg_dir) else {
+        return;
+    };
+    let mut alive_count = 0usize;
+    let mut total_rss_mb = 0u64;
+    let mut evictable: Vec<(u64, u64, PathBuf, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if entry_path.extension().and_then(|e| e.to_str()) != Some("entry") {
+            continue;
+        }
+        let Some(parsed) = read_registry_entry(&entry_path) else {
+            let _ = fs::remove_file(&entry_path);
+            continue;
+        };
+        if parsed.sock == incoming_sock {
+            continue;
+        }
+        match UnixStream::connect(&parsed.sock) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+                let _ = stream.write_all(b"PING\n");
+                let mut reply = String::new();
+                let mut reader = BufReader::new(stream);
+                if reader.read_line(&mut reply).is_ok() {
+                    if let Some(pong) = parse_pong(&reply) {
+                        let last_used = pong.last_used.unwrap_or(parsed.last_used);
+                        let child_pid = pong.child_pid.unwrap_or(parsed.child_pid);
+                        let rss_mb = read_proc_rss_mb(child_pid).unwrap_or(0);
+                        alive_count += 1;
+                        total_rss_mb = total_rss_mb.saturating_add(rss_mb);
+                        evictable.push((last_used, rss_mb, parsed.sock, entry_path));
+                    } else {
+                        let rss_mb = read_proc_rss_mb(parsed.child_pid).unwrap_or(0);
+                        alive_count += 1;
+                        total_rss_mb = total_rss_mb.saturating_add(rss_mb);
+                    }
+                } else {
+                    let rss_mb = read_proc_rss_mb(parsed.child_pid).unwrap_or(0);
+                    alive_count += 1;
+                    total_rss_mb = total_rss_mb.saturating_add(rss_mb);
+                }
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&entry_path);
+            }
+        }
+    }
+
+    evictable.sort_by_key(|(last_used, _, _, _)| *last_used);
+    for (_, rss_mb, sock, entry_path) in evictable {
+        let over_count = max_d > 0 && alive_count >= max_d;
+        let over_mem = max_mb > 0 && total_rss_mb >= max_mb;
+        if !over_count && !over_mem {
+            break;
+        }
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.write_all(b"STOP\n");
+            let mut reply = String::new();
+            let mut reader = BufReader::new(stream);
+            let _ = reader.read_line(&mut reply);
+        }
+        let _ = fs::remove_file(&entry_path);
+        alive_count = alive_count.saturating_sub(1);
+        total_rss_mb = total_rss_mb.saturating_sub(rss_mb);
+    }
+}
+
 /// Run an incremental build through the persistent local `rattle build --incremental`
 /// daemon for `daemon_key` (spawning it transparently on first call or config change).
 #[cfg(unix)]
@@ -413,6 +753,7 @@ pub(crate) fn run_via_daemon(
         }
 
         // Spawn a fresh persistent daemon and connect as soon as it binds the socket.
+        evict_excess_daemons(&sock);
         let previous = FileStamp::of(&spec.output);
         spawn_daemon(&sock, &meta, &err_path, &config_hash, label, spec)?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -531,10 +872,14 @@ fn spawn_daemon(
 
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot find current danger executable: {e}"))?;
-    let idle_secs: u64 = std::env::var("DANGER_DAEMON_IDLE_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_IDLE_SECS);
+    let env_idle = std::env::var("DANGER_DAEMON_IDLE_SECS").ok();
+    let idle_secs = default_idle_secs_for(
+        sock,
+        &spec.output,
+        spec.work_dir.as_deref(),
+        env_idle.as_deref(),
+    );
+    let trim_secs = trim_idle_secs();
     let mut cmd = Command::new(exe);
     cmd.arg("__rattle-daemon")
         .arg("--sock")
@@ -550,7 +895,9 @@ fn spawn_daemon(
         .arg("--output")
         .arg(&spec.output)
         .arg("--idle-secs")
-        .arg(idle_secs.to_string());
+        .arg(idle_secs.to_string())
+        .arg("--trim-secs")
+        .arg(trim_secs.to_string());
     if let Some(wd) = &spec.work_dir {
         cmd.arg("--cwd").arg(wd);
     }
@@ -597,17 +944,31 @@ pub(crate) fn dispatch(raw: &[OsString]) -> Result<Option<ExitCode>, String> {
                 return Ok(Some(ExitCode::SUCCESS));
             }
             "stop" => {
+                let stop_all = match raw.get(2).and_then(|s| s.to_str()) {
+                    None => false,
+                    Some("--all") => true,
+                    Some(other) => {
+                        return Err(format!(
+                            "unknown `danger daemon stop` option `{other}` (use `--all`)"
+                        ));
+                    }
+                };
                 #[cfg(unix)]
-                daemon_stop_all()?;
+                daemon_stop(stop_all)?;
                 #[cfg(not(unix))]
-                println!("No daemons running.");
+                {
+                    let _ = stop_all;
+                    println!("No daemons running.");
+                }
                 return Ok(Some(ExitCode::SUCCESS));
             }
             "-h" | "--help" | "help" => {
                 println!(
-                    "Usage: danger daemon <status|stop>\n\n\
+                    "Usage: danger daemon <status|stop [--all]>\n\n\
                      Manage persistent local incremental Rattle build daemons.\n\
-                     Set DANGER_NO_DAEMON=1 to disable the daemon."
+                     Env: DANGER_NO_DAEMON=1, DANGER_MAX_DAEMONS=3, DANGER_DAEMON_MAX_MB=2048,\n\
+                          DANGER_DAEMON_IDLE_SECS=300 (60 for /tmp), DANGER_DAEMON_TRIM_SECS=10,\n\
+                          DANGER_RATTLE_THREADS=4 (0 = all cores)."
                 );
                 return Ok(Some(ExitCode::SUCCESS));
             }
@@ -622,11 +983,10 @@ pub(crate) fn dispatch(raw: &[OsString]) -> Result<Option<ExitCode>, String> {
 }
 
 #[cfg(unix)]
-fn daemon_status() -> Result<(), String> {
-    use std::os::unix::net::UnixStream;
-
+fn collect_daemon_sockets(include_global: bool) -> Result<Vec<(PathBuf, Option<PathBuf>, bool)>, String> {
     let dir = daemons_dir()?;
-    let mut alive = 0usize;
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
     let entries = fs::read_dir(&dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
@@ -634,30 +994,94 @@ fn daemon_status() -> Result<(), String> {
         if path.extension().and_then(|e| e.to_str()) != Some("sock") {
             continue;
         }
+        seen.insert(path.clone());
+        let reg = registry_entry_path(&path).filter(|p| p.exists());
+        found.push((path, reg, true));
+    }
+    if include_global {
+        if let Some(reg_dir) = registry_dir() {
+            if let Ok(entries) = fs::read_dir(&reg_dir) {
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    if entry_path.extension().and_then(|e| e.to_str()) != Some("entry") {
+                        continue;
+                    }
+                    let Some(parsed) = read_registry_entry(&entry_path) else {
+                        let _ = fs::remove_file(&entry_path);
+                        continue;
+                    };
+                    if seen.insert(parsed.sock.clone()) {
+                        found.push((parsed.sock, Some(entry_path), false));
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(unix)]
+fn daemon_status() -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+
+    let mut alive = 0usize;
+    let now = now_secs();
+    for (path, reg_entry, _) in collect_daemon_sockets(true)? {
         let meta_path = path.with_extension("meta");
+        let err_path = path.with_extension("err");
         match UnixStream::connect(&path) {
             Ok(mut stream) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.write_all(b"PING\n");
                 let mut reply = String::new();
                 let mut reader = BufReader::new(stream);
-                if reader.read_line(&mut reply).is_ok() && reply.starts_with("PONG ") {
-                    alive += 1;
-                    let meta = fs::read_to_string(&meta_path).unwrap_or_default();
-                    let label = meta
-                        .lines()
-                        .find_map(|l| l.strip_prefix("label="))
-                        .unwrap_or("unknown");
-                    let pid = reply.split_whitespace().nth(1).unwrap_or("?");
-                    println!("  pid={pid}  {label}");
-                } else {
-                    let _ = fs::remove_file(&path);
-                    let _ = fs::remove_file(&meta_path);
+                if reader.read_line(&mut reply).is_ok() {
+                    if let Some(pong) = parse_pong(&reply) {
+                        alive += 1;
+                        let meta = fs::read_to_string(&meta_path).unwrap_or_default();
+                        let label = meta
+                            .lines()
+                            .find_map(|l| l.strip_prefix("label="))
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                reg_entry
+                                    .as_deref()
+                                    .and_then(read_registry_entry)
+                                    .map(|e| e.label)
+                            })
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let child_pid = pong.child_pid.or_else(|| {
+                            reg_entry
+                                .as_deref()
+                                .and_then(read_registry_entry)
+                                .map(|e| e.child_pid)
+                        });
+                        let rss_part = child_pid
+                            .and_then(read_proc_rss_mb)
+                            .map(|mb| format!("  rss={mb} MiB"))
+                            .unwrap_or_default();
+                        let idle_part = pong
+                            .last_used
+                            .map(|t| format!("  idle={}s", now.saturating_sub(t)))
+                            .unwrap_or_default();
+                        println!("  pid={}{rss_part}{idle_part}  {label}", pong.pid);
+                        continue;
+                    }
+                }
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(&meta_path);
+                let _ = fs::remove_file(&err_path);
+                if let Some(entry) = reg_entry {
+                    let _ = fs::remove_file(entry);
                 }
             }
             Err(_) => {
                 let _ = fs::remove_file(&path);
                 let _ = fs::remove_file(&meta_path);
+                let _ = fs::remove_file(&err_path);
+                if let Some(entry) = reg_entry {
+                    let _ = fs::remove_file(entry);
+                }
             }
         }
     }
@@ -670,20 +1094,16 @@ fn daemon_status() -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn daemon_stop_all() -> Result<(), String> {
+fn daemon_stop(stop_all: bool) -> Result<(), String> {
     use std::os::unix::net::UnixStream;
 
-    let dir = daemons_dir()?;
+    let include_global =
+        stop_all || std::env::var_os("DANGER_TARGET_DIR").is_none_or(|v| v.is_empty());
     let mut stopped = 0usize;
-    let entries = fs::read_dir(&dir)
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("sock") {
-            continue;
-        }
+    for (path, reg_entry, _) in collect_daemon_sockets(include_global)? {
         if let Ok(mut stream) = UnixStream::connect(&path) {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = stream.write_all(b"STOP\n");
             let mut reply = String::new();
             let mut reader = BufReader::new(stream);
@@ -693,6 +1113,9 @@ fn daemon_stop_all() -> Result<(), String> {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("meta"));
         let _ = fs::remove_file(path.with_extension("err"));
+        if let Some(entry) = reg_entry.or_else(|| registry_entry_path(&path)) {
+            let _ = fs::remove_file(entry);
+        }
     }
     println!("Stopped {stopped} incremental build daemon(s).");
     Ok(())
@@ -710,6 +1133,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
     let mut output_path = String::new();
     let mut cwd: Option<PathBuf> = None;
     let mut idle_secs = DEFAULT_IDLE_SECS;
+    let mut trim_secs = trim_idle_secs();
     let mut rattle_cmd: Vec<OsString> = Vec::new();
 
     let mut i = 0;
@@ -733,6 +1157,12 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
             "--idle-secs" => {
                 idle_secs = val.to_string_lossy().parse().unwrap_or(DEFAULT_IDLE_SECS);
             }
+            "--trim-secs" => {
+                trim_secs = val
+                    .to_string_lossy()
+                    .parse()
+                    .unwrap_or(DEFAULT_TRIM_IDLE_SECS);
+            }
             _ => return Err(format!("unknown daemon option {key}")),
         }
         i += 2;
@@ -753,6 +1183,8 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
             return Ok(());
         }
     };
+    let bound_id = sock_identity(&sock);
+    let reg_entry = registry_entry_path(&sock);
 
     let _ = fs::write(
         &meta,
@@ -784,45 +1216,139 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot spawn rattle --incremental: {e}"))?;
+    let child_pid = child.id();
     let mut child_in = child.stdin.take().ok_or("rattle stdin missing")?;
     let mut child_out = BufReader::new(child.stdout.take().ok_or("rattle stdout missing")?);
+    let child_handle = Arc::new(Mutex::new(Some(child)));
 
-    let now_secs = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    };
-    let last_activity = Arc::new(AtomicU64::new(now_secs()));
+    let start_ts = now_secs();
+    if let Some(entry) = reg_entry.as_deref() {
+        write_registry_entry(
+            entry,
+            &RegistryRecord {
+                pid: std::process::id(),
+                child_pid,
+                sock: &sock,
+                meta: &meta,
+                err_path: &err_path,
+                label: &label,
+                last_used: start_ts,
+            },
+        );
+    }
+
+    let last_activity = Arc::new(AtomicU64::new(start_ts));
+    let busy = Arc::new(AtomicBool::new(false));
+    let trimmed = Arc::new(AtomicBool::new(false));
     let shutting_down = Arc::new(AtomicBool::new(false));
+
     let watchdog_activity = Arc::clone(&last_activity);
+    let watchdog_busy = Arc::clone(&busy);
+    let watchdog_trimmed = Arc::clone(&trimmed);
     let watchdog_stop = Arc::clone(&shutting_down);
+    let watchdog_child = Arc::clone(&child_handle);
     let watchdog_sock = sock.clone();
+    let watchdog_meta = meta.clone();
+    let watchdog_err = err_path.clone();
+    let watchdog_reg = reg_entry.clone();
     std::thread::spawn(move || {
-        let check_interval = Duration::from_secs(idle_secs.clamp(1, 5));
+        let check_interval = Duration::from_secs(idle_secs.clamp(1, 2));
         while !watchdog_stop.load(Ordering::Relaxed) {
             std::thread::sleep(check_interval);
             if watchdog_stop.load(Ordering::Relaxed) {
                 break;
             }
+            if watchdog_busy.load(Ordering::Acquire) {
+                continue;
+            }
+            if bound_id.is_some() && sock_identity(&watchdog_sock) != bound_id {
+                if !watchdog_busy.load(Ordering::Acquire) && !watchdog_stop.load(Ordering::Relaxed)
+                {
+                    cleanup_and_kill(
+                        &watchdog_child,
+                        &watchdog_sock,
+                        bound_id,
+                        &watchdog_meta,
+                        &watchdog_err,
+                        watchdog_reg.as_deref(),
+                    );
+                    std::process::exit(0);
+                }
+                continue;
+            }
+            let child_dead = watchdog_child
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().and_then(|c| c.try_wait().ok().flatten()))
+                .is_some();
+            if child_dead
+                && !watchdog_busy.load(Ordering::Acquire)
+                && !watchdog_stop.load(Ordering::Relaxed)
+            {
+                cleanup_and_kill(
+                    &watchdog_child,
+                    &watchdog_sock,
+                    bound_id,
+                    &watchdog_meta,
+                    &watchdog_err,
+                    watchdog_reg.as_deref(),
+                );
+                std::process::exit(0);
+            }
             let elapsed = now_secs().saturating_sub(watchdog_activity.load(Ordering::Relaxed));
             if has_idled_enough(elapsed, idle_secs, danger_rt::check::memory_is_short) {
-                if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&watchdog_sock) {
-                    let _ = s.write_all(b"STOP\n");
+                if bound_id.is_some() && sock_identity(&watchdog_sock) == bound_id {
+                    if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&watchdog_sock) {
+                        let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+                        let _ = s.write_all(b"STOP\n");
+                    }
+                }
+                for _ in 0..20 {
+                    if watchdog_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if !watchdog_stop.load(Ordering::Relaxed) {
+                    cleanup_and_kill(
+                        &watchdog_child,
+                        &watchdog_sock,
+                        bound_id,
+                        &watchdog_meta,
+                        &watchdog_err,
+                        watchdog_reg.as_deref(),
+                    );
+                    std::process::exit(0);
                 }
                 break;
+            }
+            if trim_secs > 0
+                && elapsed >= trim_secs
+                && !watchdog_trimmed.load(Ordering::Relaxed)
+                && bound_id.is_some()
+                && sock_identity(&watchdog_sock) == bound_id
+            {
+                if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&watchdog_sock) {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                    if s.write_all(b"TRIM\n").is_ok() {
+                        let mut reply = String::new();
+                        let mut r = BufReader::new(s);
+                        let _ = r.read_line(&mut reply);
+                    }
+                }
             }
         }
     });
 
     let mut initial_round_pending = true;
+    let mut supports_trim = true;
     let mut err_offset: u64 = 0;
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
             break;
         };
-        last_activity.store(now_secs(), Ordering::Relaxed);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut line = String::new();
         let read_ok = {
@@ -834,25 +1360,69 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
         }
         let req = line.trim();
         if req == "PING" {
-            let _ = stream
-                .write_all(format!("PONG {} {config_hash}\n", std::process::id()).as_bytes());
+            let _ = stream.write_all(
+                format!(
+                    "PONG {} {config_hash} idle {} {child_pid}\n",
+                    std::process::id(),
+                    last_activity.load(Ordering::Relaxed)
+                )
+                .as_bytes(),
+            );
             continue;
         }
         if req == "STOP" {
             let _ = stream.write_all(b"BYE\n");
             break;
         }
+        if req == "TRIM" {
+            if !initial_round_pending && supports_trim && !trimmed.load(Ordering::Relaxed) {
+                busy.store(true, Ordering::Release);
+                if child_in.write_all(b"trim\n").is_err() || child_in.flush().is_err() {
+                    busy.store(false, Ordering::Release);
+                    let _ = stream.write_all(b"DEAD\n");
+                    break;
+                }
+                let mut status_line = String::new();
+                let got = child_out.read_line(&mut status_line);
+                if !matches!(got, Ok(n) if n > 0) || !status_line.ends_with('\n') {
+                    busy.store(false, Ordering::Release);
+                    let _ = stream.write_all(b"DEAD\n");
+                    break;
+                }
+                match status_line.trim() {
+                    "trimmed" => {
+                        trimmed.store(true, Ordering::Release);
+                        let _ = stream.write_all(b"TRIMMED\n");
+                    }
+                    "ok" | "failed" => {
+                        err_offset = err_read.metadata().map(|m| m.len()).unwrap_or(err_offset);
+                        supports_trim = false;
+                        let _ = stream.write_all(b"UNSUPPORTED\n");
+                    }
+                    _ => {
+                        let _ = stream.write_all(b"SKIPPED\n");
+                    }
+                }
+                busy.store(false, Ordering::Release);
+            } else {
+                let _ = stream.write_all(b"SKIPPED\n");
+            }
+            continue;
+        }
         if let Some(wanted) = req.strip_prefix("BUILD ") {
             if wanted != config_hash {
                 let _ = stream.write_all(b"MISMATCH\n");
                 break;
             }
-            last_activity.store(BUSY, Ordering::Relaxed);
+            busy.store(true, Ordering::Release);
+            trimmed.store(false, Ordering::Release);
+            last_activity.store(now_secs(), Ordering::Relaxed);
             if initial_round_pending {
                 initial_round_pending = false;
             } else {
                 err_offset = err_read.metadata().map(|m| m.len()).unwrap_or(err_offset);
                 if child_in.write_all(b"\n").is_err() || child_in.flush().is_err() {
+                    busy.store(false, Ordering::Release);
                     let _ = stream.write_all(b"DEAD\n");
                     break;
                 }
@@ -860,6 +1430,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
             let mut status_line = String::new();
             let got = child_out.read_line(&mut status_line);
             if !matches!(got, Ok(n) if n > 0) || !status_line.ends_with('\n') {
+                busy.store(false, Ordering::Release);
                 let _ = stream.write_all(b"DEAD\n");
                 break;
             }
@@ -889,17 +1460,36 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
             if !diag.is_empty() {
                 let _ = stream.write_all(&diag);
             }
-            last_activity.store(now_secs(), Ordering::Relaxed);
+            let done_ts = now_secs();
+            last_activity.store(done_ts, Ordering::Relaxed);
+            if let Some(entry) = reg_entry.as_deref() {
+                write_registry_entry(
+                    entry,
+                    &RegistryRecord {
+                        pid: std::process::id(),
+                        child_pid,
+                        sock: &sock,
+                        meta: &meta,
+                        err_path: &err_path,
+                        label: &label,
+                        last_used: done_ts,
+                    },
+                );
+            }
+            busy.store(false, Ordering::Release);
         }
     }
 
-    shutting_down.store(true, Ordering::Relaxed);
+    shutting_down.store(true, Ordering::Release);
     drop(child_in);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = fs::remove_file(&sock);
-    let _ = fs::remove_file(&meta);
-    let _ = fs::remove_file(&err_path);
+    cleanup_and_kill(
+        &child_handle,
+        &sock,
+        bound_id,
+        &meta,
+        &err_path,
+        reg_entry.as_deref(),
+    );
     Ok(())
 }
 
@@ -995,5 +1585,137 @@ mod tests {
         assert!(found_added.ends_with("sample.rs.pfacts"), "{found_added}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_paths_get_shorter_idle_timeout() {
+        use super::{default_idle_secs_for, DEFAULT_IDLE_SECS, EPHEMERAL_IDLE_SECS};
+        use std::path::Path;
+
+        assert_eq!(
+            default_idle_secs_for(
+                Path::new("/home/u/.cache/danger/daemons/a.sock"),
+                Path::new("/home/u/proj/out"),
+                Some(Path::new("/home/u/proj")),
+                None
+            ),
+            DEFAULT_IDLE_SECS
+        );
+        assert_eq!(
+            default_idle_secs_for(
+                Path::new("/tmp/test/a.sock"),
+                Path::new("/home/u/proj/out"),
+                None,
+                None
+            ),
+            EPHEMERAL_IDLE_SECS
+        );
+        assert_eq!(
+            default_idle_secs_for(
+                Path::new("/home/u/a.sock"),
+                Path::new("/var/tmp/out"),
+                None,
+                None
+            ),
+            EPHEMERAL_IDLE_SECS
+        );
+        assert_eq!(
+            default_idle_secs_for(
+                Path::new("/tmp/test/a.sock"),
+                Path::new("/tmp/test/out"),
+                None,
+                Some("42")
+            ),
+            42
+        );
+    }
+
+    #[test]
+    fn parse_pong_accepts_legacy_and_extended_replies() {
+        let legacy = super::parse_pong("PONG 1234 abcdef\n").unwrap();
+        assert_eq!(legacy.pid, "1234");
+        assert_eq!(legacy.last_used, None);
+        assert_eq!(legacy.child_pid, None);
+
+        let extended = super::parse_pong("PONG 5678 abcdef idle 1700000000 5679\n").unwrap();
+        assert_eq!(extended.pid, "5678");
+        assert_eq!(extended.last_used, Some(1_700_000_000));
+        assert_eq!(extended.child_pid, Some(5679));
+
+        assert!(super::parse_pong("BAD 1 2\n").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_registry_lru_evicts_oldest_idle_daemon() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        let root = std::env::temp_dir().join(format!("dlru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let reg = root.join("reg");
+        std::fs::create_dir_all(&reg).unwrap();
+
+        let spawn_fake = |name: &str, last_used: u64| {
+            let sock = root.join(format!("{name}.sock"));
+            let listener = UnixListener::bind(&sock).unwrap();
+            let stopped = Arc::new(Mutex::new(false));
+            let stopped_bg = Arc::clone(&stopped);
+            let entry = reg.join(format!("{name}.entry"));
+            let meta = root.join(format!("{name}.meta"));
+            let err_path = root.join(format!("{name}.err"));
+            super::write_registry_entry(
+                &entry,
+                &super::RegistryRecord {
+                    pid: std::process::id(),
+                    child_pid: 0,
+                    sock: &sock,
+                    meta: &meta,
+                    err_path: &err_path,
+                    label: name,
+                    last_used,
+                },
+            );
+            let handle = std::thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(mut stream) = incoming else { break };
+                    let mut line = String::new();
+                    let _ = BufReader::new(&stream).read_line(&mut line);
+                    match line.trim() {
+                        "PING" => {
+                            let _ = stream.write_all(
+                                format!("PONG 1 cfg idle {last_used} 0\n").as_bytes(),
+                            );
+                        }
+                        "STOP" => {
+                            *stopped_bg.lock().unwrap() = true;
+                            let _ = stream.write_all(b"BYE\n");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            (sock, entry, stopped, handle)
+        };
+
+        let (old_sock, old_entry, old_stopped, old_h) = spawn_fake("old", 100);
+        let (new_sock, new_entry, new_stopped, new_h) = spawn_fake("new", 200);
+
+        super::evict_excess_daemons_in(&reg, &root.join("incoming.sock"), 2, 0);
+
+        assert!(*old_stopped.lock().unwrap(), "oldest daemon should be evicted");
+        assert!(!old_entry.exists(), "evicted registry entry should be removed");
+        assert!(!*new_stopped.lock().unwrap(), "newer daemon should stay alive");
+        assert!(new_entry.exists(), "newer registry entry should remain");
+
+        if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&new_sock) {
+            let _ = s.write_all(b"STOP\n");
+        }
+        let _ = old_h.join();
+        let _ = new_h.join();
+        let _ = old_sock;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
