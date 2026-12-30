@@ -197,6 +197,28 @@ impl<M> Mailboxes<M> {
         woke
     }
 
+    /// The host's wait for a reply to its call from `me`, a pid past the processes: the first
+    /// message queued there, or `None` once `ended` is set (and the box woken), as a cancel does.
+    /// The host is no process, so its wait is not counted as one that is idle.
+    pub fn await_reply(&self, me: usize, ended: &std::sync::atomic::AtomicBool) -> Option<(usize, M)> {
+        let (queue, ready) = &self.boxes[me];
+        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(reply) = queue.pop_front() {
+                return Some(reply);
+            }
+            if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            queue = ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Takes what is queued for `me`: a reply that came after its caller stopped waiting.
+    pub fn clear(&self, me: usize) {
+        self.boxes[me].0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// Wakes every receiver, under each queue's lock so that none misses it: for a cancel.
     pub fn wake_all(&self) {
         for (queue, ready) in &self.boxes {

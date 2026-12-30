@@ -7,6 +7,8 @@
 //!                                            ends the run; after a shutdown, its status
 //! int32_t  STEM_shutdown(int32_t mode);      0 drains, 1 cancels; returns once every thread ended
 //! int32_t  STEM_post(uint32_t pid, const uint8_t *msg, size_t len);
+//! int32_t  STEM_call(uint32_t pid, const uint8_t *msg, size_t len, uint64_t *reply);
+//!                                            posts, then waits for the reply sent to the call
 //! uint32_t STEM_pid_PROC(uint32_t index);    the pid of PROC[index], or UINT32_MAX
 //! int32_t  STEM_cancelled(void);             1 once a shutdown cancels, for the host's effects
 //! int32_t  STEM_danger_start(void);          start, then join: what `main` does
@@ -284,6 +286,31 @@ pub fn postable<'a>(program: &'a Program, items: &[Item]) -> Vec<(&'a Proc, Opti
     program.procs.iter().filter_map(|p| p.mailbox.as_ref().map(|m| (p, shape(&m.message, items)))).collect()
 }
 
+/// How a reply of the type widens to the `uint64_t` that `STEM_call` gives the host, if it does:
+/// an integer (a signed one sign-extended) or a bool.
+fn widened(reply: &str) -> Option<&'static str> {
+    match reply {
+        "u8" | "u16" | "u32" | "u64" | "usize" | "bool" => Some(" as u64"),
+        "i8" | "i16" | "i32" | "i64" | "isize" => Some(" as i64 as u64"),
+        _ => None,
+    }
+}
+
+/// The processes the host may call (`STEM_call`): a mailbox it can post to, whose `reply` is a word.
+pub fn callable<'a>(program: &'a Program, items: &[Item]) -> Vec<(&'a Proc, Shape, String)> {
+    postable(program, items)
+        .into_iter()
+        .filter_map(|(p, shape)| {
+            let reply = render(p.mailbox.as_ref()?.reply.as_ref()?);
+            widened(&reply)?;
+            Some((p, shape?, reply))
+        })
+        .collect()
+}
+
+/// The pids past the host's own at which callers wait for replies, as many calls at once.
+const CALL_SLOTS: usize = 64;
+
 /// The library's C entries: its life (start, join, shutdown), the post and each process's pid.
 pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
     let items = items(program);
@@ -298,8 +325,28 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
     out.push_str("#[derive(Default)]\npub struct Run { pub generation: u64, pub waited: Vec<JoinHandle<()>>, pub others: Vec<JoinHandle<()>> }\n");
     out.push_str("pub enum State { Idle, Running(Run), Ending(u64), Done(u64, i32) }\n");
     out.push_str("pub static RUN: std::sync::Mutex<State> = std::sync::Mutex::new(State::Idle);\npub static LIFE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);\npub static PANICKED: AtomicBool = AtomicBool::new(false);\n");
+    let calls = if rt.mail { callable(program, &items) } else { Vec::new() };
     if rt.mail {
         writeln!(out, "pub static MAILBOXES: std::sync::RwLock<Option<&'static danger_rt::native::{transport}<__Message>>> = std::sync::RwLock::new(None);").unwrap();
+    }
+    if !calls.is_empty() {
+        // Each call waits at a pid of its own past the host's, so that a reply finds its caller.
+        writeln!(out, "pub const CALL_SLOTS: usize = {CALL_SLOTS};").unwrap();
+        out.push_str(
+            "/// The pids at which no call waits, and whether the run that made them has ended.
+             pub struct Calls { pub free: std::sync::Mutex<Vec<usize>>, pub freed: std::sync::Condvar, pub ended: AtomicBool }
+             pub static CALLS: std::sync::RwLock<Option<&'static Calls>> = std::sync::RwLock::new(None);
+             fn take_slot(calls: &Calls) -> Option<usize> {
+             \x20   let mut free = calls.free.lock().unwrap_or_else(|e| e.into_inner());
+             \x20   loop {
+             \x20       if calls.ended.load(SeqCst) { return None; }
+             \x20       if let Some(slot) = free.pop() { return Some(slot); }
+             \x20       free = calls.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+             \x20   }
+}
+             fn give_slot(calls: &Calls, slot: usize) { calls.free.lock().unwrap_or_else(|e| e.into_inner()).push(slot); calls.freed.notify_one(); }
+\n",
+        );
     }
     out.push_str(
         "/// Spawns a process: it is alive until its function returns, and a cancel ends it quietly.\n\
@@ -319,8 +366,17 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
     out.push_str("pub fn start() -> i32 {\n    let mut generation = LIFE.lock().unwrap_or_else(|e| e.into_inner());\n    let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());\n    if matches!(*run, State::Running(_)) { return -3; }\n    *generation += 1;\n    quiet_cancels();\n    life::reset();\n    PANICKED.store(false, SeqCst);\n");
     out.push_str("    let globals: &'static __Globals = Box::leak(Box::new(__Globals::new()));\n");
     if rt.mail {
-        writeln!(out, "    let mailboxes: &'static danger_rt::native::{transport}<__Message> = Box::leak(Box::new(danger_rt::native::{transport}::new(pid::total() + 1)));").unwrap();
+        let slots = if calls.is_empty() { "" } else { " + CALL_SLOTS" };
+        writeln!(out, "    let mailboxes: &'static danger_rt::native::{transport}<__Message> = Box::leak(Box::new(danger_rt::native::{transport}::new(pid::total() + 1{slots})));").unwrap();
         out.push_str("    *MAILBOXES.write().unwrap_or_else(|e| e.into_inner()) = Some(mailboxes);\n    life::on_cancel(Box::new(move || mailboxes.wake_all()));\n");
+        if !calls.is_empty() {
+            // A cancel ends every call at once: it marks the run's calls ended, then wakes each wait.
+            out.push_str(
+                "    let calls: &'static Calls = Box::leak(Box::new(Calls { free: std::sync::Mutex::new((pid::total() + 1..pid::total() + 1 + CALL_SLOTS).rev().collect()), freed: std::sync::Condvar::new(), ended: AtomicBool::new(false) }));\n\
+                 \x20   *CALLS.write().unwrap_or_else(|e| e.into_inner()) = Some(calls);\n\
+                 \x20   life::on_cancel(Box::new(move || { calls.ended.store(true, SeqCst); drop(calls.free.lock()); calls.freed.notify_all(); mailboxes.wake_all(); }));\n",
+            );
+        }
     }
     if rt.gated {
         out.push_str("    let gates: &'static danger_rt::native::Gates = Box::leak(Box::new(danger_rt::native::Gates::new(pid::total())));\n    life::on_cancel(Box::new(move || gates.wake_all()));\n");
@@ -420,6 +476,37 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
     } else {
         out.push_str("    let _ = (to, &mut bytes);\n    -1\n}\n");
     }
+    // The call: the post from a pid of its own, and the wait for the reply sent to it.
+    out.push_str("pub fn call(to: usize, mut bytes: &[u8], reply: &mut u64) -> i32 {\n");
+    if calls.is_empty() {
+        out.push_str("    let _ = (to, &mut bytes, reply);\n    -1\n}\n");
+    } else {
+        out.push_str("    let __b = &mut bytes;\n    let Some(mailboxes) = *MAILBOXES.read().unwrap_or_else(|e| e.into_inner()) else { return -3 };\n    let Some(calls) = *CALLS.read().unwrap_or_else(|e| e.into_inner()) else { return -3 };\n");
+        for (proc, shape, ty) in &calls {
+            let n = &proc.name;
+            writeln!(
+                out,
+                "    if to >= pid::base_{n}() && to < pid::base_{n}() + pid::count_{n}() {{\n\
+                 \x20       let __m: Option<{msg}> = {{ let __m = {read}; if __b.is_empty() {{ __m }} else {{ None }} }};\n\
+                 \x20       let Some(message) = __m else {{ return -2 }};\n\
+                 \x20       let Some(slot) = take_slot(calls) else {{ return -3 }};\n\
+                 \x20       life::POSTING.fetch_add(1, SeqCst);\n\
+                 \x20       if !life::OPEN.load(SeqCst) {{ life::POSTING.fetch_sub(1, SeqCst); give_slot(calls, slot); return -3; }}\n\
+                 \x20       mailboxes.clear(slot);\n\
+                 \x20       mailboxes.send(to, slot, __Envelope::wrap(message));\n\
+                 \x20       life::POSTING.fetch_sub(1, SeqCst);\n\
+                 \x20       let got = mailboxes.await_reply(slot, &calls.ended);\n\
+                 \x20       give_slot(calls, slot);\n\
+                 \x20       return match got {{ Some((_, m)) => {{ *reply = (<{ty} as __Envelope>::unwrap(m)){wide}; 0 }} None => -3 }};\n\
+                 \x20   }}",
+                msg = gen::message_type(proc),
+                read = decode(shape),
+                wide = widened(ty).unwrap(),
+            )
+            .unwrap();
+        }
+        out.push_str("    -1\n}\n");
+    }
     out.push_str("}\n\n");
     // The C entries.
     writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_start() -> i32 {{ __dg_lib::start() }}").unwrap();
@@ -439,6 +526,16 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
          \x20   }};\n\
          \x20   life::POSTING.fetch_sub(1, SeqCst);\n\
          \x20   posted\n}}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "/// # Safety\n/// `msg` points at `len` bytes, or `len` is 0; `reply` is null or points at a `u64`.\n#[no_mangle]\npub unsafe extern \"C\" fn {name}_call(pid: u32, msg: *const u8, len: usize, reply: *mut u64) -> i32 {{\n\
+         \x20   let bytes: &[u8] = if len == 0 || msg.is_null() {{ &[] }} else {{ unsafe {{ std::slice::from_raw_parts(msg, len) }} }};\n\
+         \x20   let mut got: u64 = 0;\n\
+         \x20   let called = __dg_lib::call(pid as usize, bytes, &mut got);\n\
+         \x20   if called == 0 && !reply.is_null() {{ unsafe {{ *reply = got; }} }}\n\
+         \x20   called\n}}"
     )
     .unwrap();
     for proc in &program.procs {
@@ -513,6 +610,7 @@ pub fn cpp(program: &Program, stem: &str) -> (String, String) {
         ("std::int32_t", "cancelled", "void"),
         ("std::int32_t", "danger_start", "void"),
         ("std::int32_t", "post", "std::uint32_t pid, const std::uint8_t *msg, std::size_t len"),
+        ("std::int32_t", "call", "std::uint32_t pid, const std::uint8_t *msg, std::size_t len, std::uint64_t *reply"),
     ] {
         writeln!(decls, "{ret} {stem}_{f}({args});").unwrap();
     }
@@ -531,9 +629,10 @@ pub fn cpp(program: &Program, stem: &str) -> (String, String) {
          constexpr std::int32_t SHUTDOWN_DRAIN = 0, SHUTDOWN_CANCEL = 1;\n",
     );
     let mut tagged = std::collections::BTreeSet::new();
+    let calls: Vec<String> = callable(program, &items).iter().map(|(p, _, _)| p.name.clone()).collect();
     for (proc, shape) in postable(program, &items) {
         let p = &proc.name;
-        let post = |name: &str, fields: &[(String, Shape)], tag: Option<usize>| -> String {
+        let wrapper = |name: &str, fields: &[(String, Shape)], tag: Option<usize>, call: bool| -> String {
             let mut params = vec!["std::uint32_t index".to_string()];
             let mut puts = String::new();
             if let Some(tag) = tag {
@@ -548,10 +647,26 @@ pub fn cpp(program: &Program, stem: &str) -> (String, String) {
                 puts.push_str(&cpp_put(s, &arg, 0));
                 puts.push(' ');
             }
+            if call {
+                params.push("std::uint64_t *reply".into());
+            }
+            let (entry, reply) = if call { ("call", ", reply") } else { ("post", "") };
             format!(
-                "inline std::int32_t {name}({}) {{ std::vector<std::uint8_t> b; {puts}return {stem}_post({stem}_pid_{p}(index), b.data(), b.size()); }}\n",
+                "inline std::int32_t {name}({}) {{ std::vector<std::uint8_t> b; {puts}return {stem}_{entry}({stem}_pid_{p}(index), b.data(), b.size(){reply}); }}\n",
                 params.join(", ")
             )
+        };
+        // `STEM_post_..`, and for a process the host may call, `STEM_call_..`, which waits for the reply.
+        let post = |name: &str, fields: &[(String, Shape)], tag: Option<usize>| -> String {
+            let mut out = String::new();
+            for call in [false, true] {
+                if call && !calls.contains(p) {
+                    continue;
+                }
+                let name = if call { name.replacen(&format!("{stem}_post_"), &format!("{stem}_call_"), 1) } else { name.to_string() };
+                out.push_str(&wrapper(&name, fields, tag, call));
+            }
+            out
         };
         match &shape {
             None => writeln!(body, "// {p}: its message `{}` has no wire form, so the host cannot post to it", render(&proc.mailbox.as_ref().unwrap().message)).unwrap(),

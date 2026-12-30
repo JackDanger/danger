@@ -150,6 +150,13 @@ fn symbols(program: &Program) -> Result<Symbols> {
                 symbols.message_types.push(message.clone());
             }
         }
+        // A reply travels too, to a process or to the host that called (`STEM_call`), which no
+        // mailbox of the program declares.
+        if let Some(reply) = proc.mailbox.as_ref().and_then(|m| m.reply.as_ref()).map(|r| render(r)) {
+            if !symbols.message_types.contains(&reply) {
+                symbols.message_types.push(reply);
+            }
+        }
         symbols.procs.insert(
             proc.name.clone(),
             ProcSym {

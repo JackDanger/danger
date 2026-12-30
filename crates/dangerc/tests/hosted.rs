@@ -347,3 +347,21 @@ fn strings_structs_enums_and_results_cross_to_the_host_in_the_wire_form() {
     // Whichever client asks first, the level it reads is 7 past the one it gave.
     assert!(said.contains(r#"is no answer `Catalog.get` allows"#) && (said.contains(r#""level": 8"#) || said.contains(r#""level": 9"#)), "{said}");
 }
+
+#[test]
+fn a_host_calls_a_process_and_waits_for_its_reply_until_a_cancel() {
+    let test = start::danger().args(["test"]).arg(fixture("calls.dg")).arg("--brief").output().unwrap();
+    assert!(test.status.success(), "{}", String::from_utf8_lossy(&test.stdout));
+    if !have_cxx() {
+        return;
+    }
+    let dir = scratch().join("calls");
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = host_of("calls.dg", "calls.cpp", &dir);
+    // Replies that found the wrong caller, or a caller that a cancel left waiting, would fail a run.
+    for _ in 0..10 {
+        let ran = Command::new("timeout").arg("120").arg(&host).output().unwrap();
+        assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        assert!(String::from_utf8_lossy(&ran.stdout).contains("calls ok"));
+    }
+}

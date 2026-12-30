@@ -248,9 +248,8 @@ Where one does not hold yet, the gap is a request below.
   anything else is looped over its domain. Done when a bound on an expression of the choice
   (`c + 1 < hi`, `c / 2 == h`) and a `!=` that leaves a small domain narrow it too, and when a range
   domain of a non-integer type (`char`) is cut by bounds.
-- **A reply to the host.** `STEM_post` sends to a process; nothing returns. Done when a
-  `STEM_call(pid, msg, len, &reply)` blocks until the process replies, and returns -3 at once and
-  wakes every blocked caller on a cancel.
+- **A reply to the host of any type.** `STEM_call` gives a reply that is an integer or a `bool`, as a
+  `uint64_t`. Done when a reply of any type with a wire form comes back as bytes (`danger_put`).
 - **Seal `--lib` archives on every platform, and see every export.** `danger build --lib` makes every
   symbol but the Danger C ABI local (`crates/dangerc/src/staticlib.rs`, `tests/lib_symbols.rs`), for
   ELF only: on macOS and Windows it refuses. Done when Mach-O seals with `ld -r

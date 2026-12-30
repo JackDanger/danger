@@ -475,6 +475,7 @@ rustc backend. It prints nothing while it runs. Its C entries, for `rt.dg` with 
 | `int rt_shutdown(int mode)` | `0` drain: refuses new posts, waits until every post is taken in and every process waits with nothing to do, then cancels. `1` cancel: cancels at once. Returns once every thread ended | the run's status, -1 for a bad mode, -3 if not running |
 | `int rt_cancelled(void)` | | 1 once a shutdown has cancelled |
 | `int rt_post(uint32_t pid, const uint8_t *msg, size_t len)` | puts a message in a process's mailbox, as from the host | 0, -1 no such mailbox, -2 malformed message, -3 not running |
+| `int rt_call(uint32_t pid, const uint8_t *msg, size_t len, uint64_t *reply)` | posts as `rt_post` does, from a pid of the call's own, and waits until the process sends to that sender (`mailbox<M, reply R>`, and `X from caller => { send to caller: r; }`), for a process whose `R` is an integer or a `bool` | 0 with `*reply` set (a signed `R` sign-extended), -1 no such mailbox or none that replies a word, -2 malformed message, -3 not running, or a shutdown's cancel came first: it wakes every waiting call at once |
 | `uint32_t rt_pid_PROC(uint32_t index)` | the pid of `PROC[index]` | the pid, or `UINT32_MAX` |
 | `int rt_danger_start(void)` | `rt_start` then `rt_join`, which the native program's `main` also calls | as `rt_join` |
 
@@ -504,7 +505,10 @@ the same way, so that a host linked with musl finds no glibc-only name such as
 
 `danger emit FILE.dg --abi cpp` writes these entries as an `extern "C"` block, with typed wrappers
 that write the wire form: `rt_post_PROC_VARIANT(index, fields..)` for an enum mailbox,
-`rt_post_PROC(index, msg..)` otherwise, and an `enum class MsgTag`. It also writes the C prototype of
+`rt_post_PROC(index, msg..)` otherwise, and an `enum class MsgTag`; for a process that replies a
+word, `rt_call_PROC_VARIANT(index, fields.., uint64_t *reply)` too. Up to 64 calls wait at once;
+another waits for one of them to end. A drain does not wait for a call's reply: a call that no
+process answers ends with -3 at the cancel that follows (`fixtures/hosted/calls.dg`, `calls.cpp`). It also writes the C prototype of
 each `effect` that the host implements (an array argument as `const T *`, an array or tuple result as
 out-parameters).
 
