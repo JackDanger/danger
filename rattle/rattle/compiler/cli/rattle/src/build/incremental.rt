@@ -27,6 +27,7 @@ use pool::Pool;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -38,6 +39,7 @@ pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Resu
         Target::Arm64Linux => Some(Arm64State::new(arm64_macos::Arm64Os::Linux, arguments)),
         Target::X86_64Linux | Target::Riscv64Linux => None,
     };
+    let scratches = Scratches::new();
     let mut build = Build {
         crates: Vec::new(),
         bases: Bases::new(),
@@ -45,8 +47,8 @@ pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Resu
         executable: Executable::new(arguments.output),
         edited: Vec::new(),
         arm64,
+        scratches: scratches.share(),
     };
-    let scratches = Scratches::new();
     for it in listed {
         let kept = Kept::new(it, arguments, scratches.share());
         build.crates.push(Some(kept));
@@ -240,6 +242,7 @@ struct Build {
     edited: Vec<(usize, usize)>,
     /// Present only for `--target arm64-macos | aarch64-linux`.
     arm64: Option<Arm64State>,
+    scratches: Scratches,
 }
 
 impl Build {
@@ -285,7 +288,16 @@ impl Build {
             }
         }
         if !watches {
-            return wait_for_line();
+            loop {
+                match read_command()? {
+                    Input::Rebuild => return Ok(true),
+                    Input::End => return Ok(false),
+                    Input::Trim => {
+                        self.trim_memory(pool);
+                        io::stdout().write_all("trimmed\n".as_bytes())?;
+                    }
+                }
+            }
         }
 
         self.wait_for_change(listed, pool);
@@ -294,14 +306,45 @@ impl Build {
 
     #[never_panics]
     #[unconfined]
+    fn trim_memory(&mut self, pool: &Pool) {
+        let dropped = self.scratches.take_all();
+        drop(dropped);
+
+        let threads = pool.threads();
+        if threads > 1 {
+            let slots = vec![0usize; threads];
+            let entered = AtomicUsize::new(0);
+            let _ = pool.map(&slots, |_| {
+                std::alloc::release_kept();
+                entered.fetch_add(1, Ordering::Relaxed);
+                let mut waits = 0usize;
+                while entered.load(Ordering::Relaxed) < threads && waits < 5 {
+                    let _ = thread::try_sleep(Duration::from_millis(1));
+                    waits += 1;
+                }
+                std::alloc::release_kept();
+                0usize
+            });
+        }
+        std::alloc::release_kept();
+    }
+
+    #[never_panics]
+    #[unconfined]
     fn wait_for_change(&mut self, listed: &[Crate<'_>], pool: &Pool) {
         // On one thread, a look's time is all that it costs.
         let alone = pool.alone();
+        let idle_since = milliseconds();
+        let mut trimmed = false;
         loop {
             let start = milliseconds();
             round::look(listed, &mut self.crates, &alone);
             if self.take_changes(listed, pool) {
                 return;
+            }
+            if !trimmed && milliseconds().saturating_sub(idle_since) >= 10_000 {
+                self.trim_memory(pool);
+                trimmed = true;
             }
             if self.pause(pause_after(milliseconds().saturating_sub(start)))
                 && self.take_changes(listed, pool)
@@ -486,14 +529,39 @@ fn answer(outcome: &Result<(), String>) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Input {
+    Rebuild,
+    Trim,
+    End,
+}
+
 #[never_panics]
 #[unconfined]
-fn wait_for_line() -> io::Result<bool> {
+fn read_command() -> io::Result<Input> {
     let mut byte = [0u8];
-    while byte[0] != b'\n' {
+    let mut buf = [0u8; 16];
+    let mut len = 0usize;
+    let mut saw_any = false;
+    loop {
         if io::stdin().read(&mut byte)? == 0 {
-            return Ok(false);
+            return Ok(if saw_any { Input::Rebuild } else { Input::End });
+        }
+        saw_any = true;
+        if byte[0] == b'\n' {
+            break;
+        }
+        if len < buf.len() {
+            buf[len] = byte[0];
+            len += 1;
         }
     }
-    Ok(true)
+    while len > 0 && (buf[len - 1] == b'\r' || buf[len - 1] == b' ') {
+        len -= 1;
+    }
+    if len == 4 && buf[0] == b't' && buf[1] == b'r' && buf[2] == b'i' && buf[3] == b'm' {
+        Ok(Input::Trim)
+    } else {
+        Ok(Input::Rebuild)
+    }
 }
